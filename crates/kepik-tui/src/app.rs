@@ -908,10 +908,16 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     // structural glyphs. Let users opt out of those glyphs without changing
     // the locale used for their messages and draft.
     let force_ascii = std::env::var("KEPIK_TUI_ASCII").as_deref() == Ok("1");
+    #[cfg(windows)]
+    let colorterm = std::env::var("COLORTERM")
+        .ok()
+        .or_else(|| Some("truecolor".to_owned()));
+    #[cfg(not(windows))]
+    let colorterm = std::env::var("COLORTERM").ok();
     let mut capability_profile = CapabilityProfile::detect(
         no_color,
         std::env::var("TERM").ok().as_deref(),
-        std::env::var("COLORTERM").ok().as_deref(),
+        colorterm.as_deref(),
         stdout.is_terminal(),
         columns,
         rows,

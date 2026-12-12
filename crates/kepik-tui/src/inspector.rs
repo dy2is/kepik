@@ -313,7 +313,10 @@ pub(crate) fn info_detail_rows_with_timeout(
     // full. It is a fact of the session, so the tab shows it verbatim
     // rather than shortening it.
     if let Some(cwd) = view.cwd.as_deref() {
-        rows.push(("Directory".to_owned(), cwd.to_owned()));
+        rows.push((
+            "Directory".to_owned(),
+            crate::chrome::strip_windows_verbatim_prefix(cwd).into_owned(),
+        ));
     }
     if let Some(model) = view.model.as_deref() {
         rows.push(("Model".to_owned(), model.to_owned()));

@@ -13,10 +13,11 @@
 //! Live state lives in `state::HelpView`.
 
 use crate::capability::GlyphTier;
-use crate::diff_view::clip_cells;
+use crate::diff_view::{clip_cells, tone_mix};
 use crate::picker::{island_frame, island_styles, layout_tier, IslandRung, LayoutTier};
 use crate::surface::{centered_island, structural_glyph, CellStyle, Rect, Surface};
-use crate::theme::Theme;
+use crate::theme::{contrast_ratio, Theme};
+use crossterm::style::Color;
 
 // ── Content bounds ────────────────────────────────────────────────────────────
 
@@ -755,11 +756,14 @@ pub(crate) fn paint_help(
         fg: theme.faint,
         ..base
     };
-    // Keycap chip: the dim key ink on the chip wash — a contrast-validated
-    // pair at load (spec §2) — instead of bare key words in help rows.
+    // Refined M3E tonal keycap: subtle elevated neutral surface background
+    // (`surface_container_highest`) + crisp tinted accent foreground (`primary`,
+    // contrast-stepped if needed to guarantee WCAG AA >= 4.5:1 in both dark and
+    // light modes). Never a glaring solid primary/accent background fill.
+    let keycap_bg = theme.surface_container_highest;
     let keycap = CellStyle {
-        fg: theme.chip_ink,
-        bg: theme.chip,
+        fg: help_keycap_fg(theme, keycap_bg),
+        bg: keycap_bg,
         bold: true,
         ..CellStyle::default()
     };
@@ -1090,6 +1094,23 @@ pub(crate) fn paint_help(
             ex += surface.text(ex, hint_y, interior.right().saturating_sub(ex), text, style);
         }
     }
+}
+
+/// Pick a crisp tinted accent ink for Help overlay keycaps on a subtle tonal
+/// surface (`bg`), preserving WCAG AA contrast (>= 4.5:1) in both dark and
+/// light modes.
+fn help_keycap_fg(theme: &Theme, bg: Color) -> Color {
+    const KEYCAP_AA_FLOOR: f64 = 4.5;
+    if contrast_ratio(theme.primary, bg).is_none_or(|ratio| ratio >= KEYCAP_AA_FLOOR) {
+        return theme.primary;
+    }
+    for percent in [15, 30, 50, 70, 100] {
+        let candidate = tone_mix(theme.primary, theme.bright, percent);
+        if contrast_ratio(candidate, bg).is_some_and(|ratio| ratio >= KEYCAP_AA_FLOOR) {
+            return candidate;
+        }
+    }
+    theme.chip_ink
 }
 
 fn availability_style(availability: &Availability, theme: &Theme, base: CellStyle) -> CellStyle {
@@ -1628,13 +1649,32 @@ mod tests {
         let rows = build_rows("");
         let theme = theme();
         let buffer = paint_with(100, 30, &rows, "", 0, GlyphTier::UnicodeSafe);
-        // The keys column is a chip: the chip-wash fill with its validated
-        // ink (spec §2), not the old bold-on-fill label.
-        let has_chip = buffer
-            .iter()
-            .flat_map(|row| row.iter())
-            .any(|cell| cell.style.bg == theme.chip && cell.style.fg == theme.chip_ink);
-        assert!(has_chip, "no keycap chip painted in the help island");
+        let keycap_bg = theme.surface_container_highest;
+        let keycap_fg = help_keycap_fg(&theme, keycap_bg);
+        // The keys column is a calm M3E tonal keycap: elevated neutral surface
+        // with crisp tinted accent ink (never a solid primary fill).
+        let has_chip = buffer.iter().flat_map(|row| row.iter()).any(|cell| {
+            cell.style.bg == keycap_bg && cell.style.fg == keycap_fg && cell.style.bold
+        });
+        assert!(has_chip, "no tonal keycap chip painted in the help island");
+        // Keycap contrast clears WCAG AA (>= 4.5:1) in both dark and light modes.
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
+            let mode_theme = Theme::stock_for_tests(mode);
+            let bg = mode_theme.surface_container_highest;
+            let fg = help_keycap_fg(&mode_theme, bg);
+            let ratio = contrast_ratio(fg, bg).unwrap();
+            assert!(
+                ratio >= 4.5,
+                "{mode:?}: help keycap contrast {ratio:.2}:1 < 4.5:1"
+            );
+            assert_ne!(
+                bg, mode_theme.primary,
+                "{mode:?}: keycap bg must not be solid primary"
+            );
+        }
         // Mode annotations are prose: the chip wash never reaches them.
         let lines = surface_text(&buffer, Rect::new(0, 0, 100, 30));
         assert!(lines.iter().any(|line| line.contains("(find active)")));

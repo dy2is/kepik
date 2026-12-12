@@ -84,7 +84,17 @@ fn request_theme_reload_with(
 /// session or print a panic report into the alternate screen mid-frame.
 fn load_theme(command: ThemeCommand, active_mode: ThemeMode) -> io::Result<Theme> {
     catch_theme_panic(move || match command {
-        ThemeCommand::Reload => Theme::try_load_mode(active_mode),
+        ThemeCommand::Reload => {
+            #[cfg(windows)]
+            let mode = if crate::prefs::load().theme_mode == crate::prefs::ThemeMode::Auto {
+                ThemeMode::from_preference(crate::prefs::ThemeMode::Auto)
+            } else {
+                active_mode
+            };
+            #[cfg(not(windows))]
+            let mode = active_mode;
+            Theme::try_load_mode(mode)
+        }
         ThemeCommand::Select(mode) | ThemeCommand::Detected(mode) => Theme::select_mode(mode),
     })
 }

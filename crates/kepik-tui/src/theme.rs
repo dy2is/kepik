@@ -25,14 +25,23 @@ impl ThemeMode {
         }
     }
 
-    /// Resolve the persisted `theme_mode` preference. `Auto` — also returned
-    /// for a missing or corrupt prefs file — keeps the historical startup
-    /// behavior (dark); only an explicit `/theme light` selects light.
+    /// Resolve the persisted `theme_mode` preference. On Windows, `Auto` reads
+    /// `AppsUseLightTheme` from the system registry (falling back to dark); on
+    /// other platforms `Auto` keeps the historical dark startup default.
     pub(crate) fn from_preference(preference: crate::prefs::ThemeMode) -> Self {
         match preference {
-            crate::prefs::ThemeMode::Auto | crate::prefs::ThemeMode::Dark => Self::Dark,
+            crate::prefs::ThemeMode::Auto => Self::system_default(),
+            crate::prefs::ThemeMode::Dark => Self::Dark,
             crate::prefs::ThemeMode::Light => Self::Light,
         }
+    }
+
+    fn system_default() -> Self {
+        #[cfg(windows)]
+        if let Some(mode) = win32_theme::read_system_theme_mode() {
+            return mode;
+        }
+        Self::Dark
     }
 
     /// The preference spelling persisted for this mode.
@@ -162,13 +171,10 @@ pub struct Theme {
 
 impl Theme {
     pub fn load() -> Self {
-        let home = crate::prefs::env_home_os().map(PathBuf::from);
-        let matugen_path = std::env::var_os("MATUGEN_COLORS_PATH").map(PathBuf::from);
-        // Honor the persisted `/theme dark|light` choice; `Auto` (the default,
-        // also returned for missing or corrupt prefs) keeps the historical
-        // dark startup.
+        // Honor the persisted `/theme dark|light` choice; `Auto` follows the
+        // Windows 11 system theme on Windows and keeps dark on other platforms.
         let mode = ThemeMode::from_preference(crate::prefs::load().theme_mode);
-        Self::load_from_sources_mode(home.as_deref(), matugen_path.as_deref(), mode)
+        Self::try_load_mode(mode).unwrap_or_else(|_| Self::stock_theme(mode))
     }
 
     /// Read and validate a replacement palette. Callers retain their current
@@ -177,12 +183,205 @@ impl Theme {
         Self::try_load_mode(ThemeMode::Dark)
     }
 
-    /// Load the selected source scheme. Unspecified roles come from the
-    /// canonical Kern stock theme for that mode, not a second guessed palette.
+    /// Load the selected source scheme. Matugen/file sources take priority; on
+    /// Windows when no file source exists, the Windows 11 DWM accent color is
+    /// expanded into a full M3E tonal palette. Unspecified roles come from the
+    /// canonical Kern stock theme for that mode.
     pub fn try_load_mode(mode: ThemeMode) -> io::Result<Self> {
         let home = crate::prefs::env_home_os().map(PathBuf::from);
         let matugen_path = std::env::var_os("MATUGEN_COLORS_PATH").map(PathBuf::from);
-        Self::try_load_sources_mode(home.as_deref(), matugen_path.as_deref(), mode)
+        match Self::try_load_sources_mode(home.as_deref(), matugen_path.as_deref(), mode) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                #[cfg(windows)]
+                if let Some((r, g, b)) = win32_theme::read_accent_rgb() {
+                    return Ok(Self::from_accent_rgb(r, g, b, mode));
+                }
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    /// Generate a harmonious Material 3 Expressive tonal palette from a single
+    /// RGB accent seed (e.g. Windows 11 DWM `AccentColor`) and a target mode.
+    /// Pure Rust and platform-independent so every contrast invariant is
+    /// testable on Linux as well as Windows.
+    pub fn from_accent_rgb(r: u8, g: u8, b: u8, mode: ThemeMode) -> Self {
+        let (raw_hue, raw_sat, _) = rgb_to_hsl(r, g, b);
+        let is_neutral = raw_sat < 0.05;
+        let hue = if is_neutral { 215.0 } else { raw_hue };
+
+        let sat_surf = if is_neutral {
+            0.04
+        } else {
+            match mode {
+                ThemeMode::Dark => (raw_sat * 0.14).clamp(0.05, 0.12),
+                ThemeMode::Light => (raw_sat * 0.16).clamp(0.05, 0.14),
+            }
+        };
+        let sat_primary = if is_neutral {
+            0.38
+        } else {
+            raw_sat.clamp(0.45, 0.78)
+        };
+        let sat_secondary = if is_neutral {
+            0.22
+        } else {
+            (raw_sat * 0.45).clamp(0.22, 0.42)
+        };
+        let sat_tertiary = if is_neutral {
+            0.36
+        } else {
+            (raw_sat * 0.65).clamp(0.38, 0.65)
+        };
+        let sat_accent = if is_neutral {
+            0.42
+        } else {
+            (raw_sat * 0.72).clamp(0.42, 0.72)
+        };
+
+        let (
+            lowest,
+            chrome,
+            card,
+            dock,
+            element,
+            chip,
+            outline,
+            outline_variant,
+            on_surface,
+            on_surface_variant,
+            bright,
+            anchor,
+            primary_seed,
+            secondary_seed,
+            tertiary_seed,
+            accent_seed,
+            success_seed,
+            warning_seed,
+            error_seed,
+        ) = match mode {
+            ThemeMode::Dark => (
+                hsl_to_color(hue, sat_surf, 0.08),
+                hsl_to_color(hue, sat_surf, 0.115),
+                hsl_to_color(hue, sat_surf, 0.155),
+                hsl_to_color(hue, sat_surf, 0.195),
+                hsl_to_color(hue, sat_surf, 0.24),
+                hsl_to_color(hue, sat_surf, 0.285),
+                hsl_to_color(hue, sat_surf * 0.8, 0.56),
+                hsl_to_color(hue, sat_surf * 0.8, 0.44),
+                hsl_to_color(hue, 0.08, 0.90),
+                hsl_to_color(hue, 0.07, 0.69),
+                hsl_to_color(hue, 0.08, 0.95),
+                PURE_WHITE,
+                hsl_to_color(hue, sat_primary, 0.74),
+                hsl_to_color((hue + 24.0) % 360.0, sat_secondary, 0.72),
+                hsl_to_color((hue + 60.0) % 360.0, sat_tertiary, 0.76),
+                hsl_to_color((hue + 335.0) % 360.0, sat_accent, 0.78),
+                Color::Rgb {
+                    r: 0x9e,
+                    g: 0xce,
+                    b: 0x6a,
+                },
+                Color::Rgb {
+                    r: 0xe0,
+                    g: 0xaf,
+                    b: 0x68,
+                },
+                Color::Rgb {
+                    r: 0xff,
+                    g: 0x7f,
+                    b: 0x96,
+                },
+            ),
+            ThemeMode::Light => (
+                hsl_to_color(hue, sat_surf, 0.96),
+                hsl_to_color(hue, sat_surf, 0.925),
+                hsl_to_color(hue, sat_surf, 0.885),
+                hsl_to_color(hue, sat_surf, 0.835),
+                hsl_to_color(hue, sat_surf, 0.785),
+                hsl_to_color(hue, sat_surf, 0.74),
+                hsl_to_color(hue, sat_surf * 0.8, 0.40),
+                hsl_to_color(hue, sat_surf * 0.8, 0.52),
+                hsl_to_color(hue, 0.10, 0.16),
+                hsl_to_color(hue, 0.08, 0.31),
+                hsl_to_color(hue, 0.10, 0.10),
+                PURE_BLACK,
+                hsl_to_color(hue, sat_primary, 0.36),
+                hsl_to_color((hue + 24.0) % 360.0, sat_secondary, 0.38),
+                hsl_to_color((hue + 60.0) % 360.0, sat_tertiary, 0.36),
+                hsl_to_color((hue + 335.0) % 360.0, sat_accent, 0.32),
+                Color::Rgb {
+                    r: 0x0a,
+                    g: 0x61,
+                    b: 0x14,
+                },
+                Color::Rgb {
+                    r: 0x7e,
+                    g: 0x52,
+                    b: 0x00,
+                },
+                Color::Rgb {
+                    r: 0xa9,
+                    g: 0x07,
+                    b: 0x28,
+                },
+            ),
+        };
+
+        // Ensure primary clears the 4.5:1 AA text floor on the highest
+        // container rung so both standard UI accents and tonal keycaps read
+        // cleanly across every hue.
+        let primary = step_to_contrast(primary_seed, element, AA_TEXT_CONTRAST, anchor);
+        let secondary = step_to_contrast(secondary_seed, dock, AA_UI_CONTRAST, anchor);
+        let info_soft_preview = tone_mix(primary, chrome, 16);
+        let tertiary = step_to_contrast(
+            step_to_contrast(tertiary_seed, lowest, AA_UI_CONTRAST, anchor),
+            info_soft_preview,
+            AA_UI_CONTRAST,
+            anchor,
+        );
+        let accent = step_to_contrast(accent_seed, dock, AA_UI_CONTRAST, anchor);
+        let success = step_to_contrast(success_seed, lowest, AA_TEXT_CONTRAST, anchor);
+        let warning = step_to_contrast(warning_seed, lowest, AA_TEXT_CONTRAST, anchor);
+        let error = step_to_contrast(error_seed, lowest, AA_TEXT_CONTRAST, anchor);
+
+        let primary_container = tone_mix(
+            primary,
+            chrome,
+            match mode {
+                ThemeMode::Dark => 24,
+                ThemeMode::Light => 20,
+            },
+        );
+        let candidates = ink_candidates(on_surface, bright);
+        let on_primary_container = contrast_ink(primary_container, &candidates);
+
+        let mut colors: HashMap<&'static str, Color> = HashMap::new();
+        colors.insert("primary", primary);
+        colors.insert("primary_container", primary_container);
+        colors.insert("on_primary_container", on_primary_container);
+        colors.insert("secondary", secondary);
+        colors.insert("tertiary", tertiary);
+        colors.insert("accent", accent);
+        colors.insert("success", success);
+        colors.insert("warning", warning);
+        colors.insert("error", error);
+        colors.insert("on_surface", on_surface);
+        colors.insert("on_surface_variant", on_surface_variant);
+        colors.insert("bright", bright);
+        colors.insert("surface_container_lowest", lowest);
+        colors.insert("surface_container_low", chrome);
+        colors.insert("surface_container", card);
+        colors.insert("surface_container_high", dock);
+        colors.insert("surface_container_highest", element);
+        colors.insert("menu", element);
+        colors.insert("chip", chip);
+        colors.insert("outline", outline);
+        colors.insert("outline_variant", outline_variant);
+
+        let stock = Self::stock_theme(mode);
+        Self::assemble(mode, &colors, &stock)
     }
 
     /// Deliberate mode selection can use its stock palette when no source is
@@ -203,6 +402,7 @@ impl Theme {
 
     /// Startup load for a resolved mode. A missing or unreadable source falls
     /// back to that mode's stock palette rather than guessing the other mode.
+    #[cfg(test)]
     fn load_from_sources_mode(
         home: Option<&Path>,
         matugen_path: Option<&Path>,
@@ -1530,6 +1730,193 @@ fn xdg_dir(env: &str, home: Option<&Path>, fallback: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(value));
     }
     home.map(|home| home.join(fallback))
+}
+
+/// Convert an 8-bit RGB triple to HSL (`hue` in `0.0..360.0`, `sat` and
+/// `light` in `0.0..=1.0`). Pure Rust, dependency-free.
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let (rf, gf, bf) = (
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+    );
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let light = (max + min) / 2.0;
+    if delta == 0.0 {
+        return (0.0, 0.0, light);
+    }
+    let sat = if light > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let hue = if max == rf {
+        ((gf - bf) / delta + if gf < bf { 6.0 } else { 0.0 }) * 60.0
+    } else if max == gf {
+        ((bf - rf) / delta + 2.0) * 60.0
+    } else {
+        ((rf - gf) / delta + 4.0) * 60.0
+    };
+    (
+        hue.rem_euclid(360.0),
+        sat.clamp(0.0, 1.0),
+        light.clamp(0.0, 1.0),
+    )
+}
+
+/// Convert HSL (`hue_deg` in degrees, `sat` and `light` in `0.0..=1.0`) to
+/// `Color::Rgb`.
+fn hsl_to_color(hue_deg: f64, sat: f64, light: f64) -> Color {
+    let sat = sat.clamp(0.0, 1.0);
+    let light = light.clamp(0.0, 1.0);
+    if sat == 0.0 {
+        let v = (light * 255.0).round().clamp(0.0, 255.0) as u8;
+        return Color::Rgb { r: v, g: v, b: v };
+    }
+    let hue = hue_deg.rem_euclid(360.0) / 360.0;
+    let q = if light < 0.5 {
+        light * (1.0 + sat)
+    } else {
+        light + sat - light * sat
+    };
+    let p = 2.0 * light - q;
+    let hue_to_rgb = |mut t: f64| -> f64 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            return p + (q - p) * 6.0 * t;
+        }
+        if t < 1.0 / 2.0 {
+            return q;
+        }
+        if t < 2.0 / 3.0 {
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        }
+        p
+    };
+    let channel = |t: f64| -> u8 { (hue_to_rgb(t) * 255.0).round().clamp(0.0, 255.0) as u8 };
+    Color::Rgb {
+        r: channel(hue + 1.0 / 3.0),
+        g: channel(hue),
+        b: channel(hue - 1.0 / 3.0),
+    }
+}
+
+/// Gently step `color` toward `target` until it clears `floor` contrast against
+/// `bg`. Preserves the original color verbatim when it already clears.
+fn step_to_contrast(color: Color, bg: Color, floor: f64, target: Color) -> Color {
+    if contrast_ratio(color, bg).is_none_or(|ratio| ratio >= floor) {
+        return color;
+    }
+    let mut best = color;
+    let mut best_ratio = contrast_ratio(color, bg);
+    for percent in (5..=100).step_by(5) {
+        let candidate = tone_mix(color, target, percent);
+        let ratio = contrast_ratio(candidate, bg);
+        if ratio.is_some_and(|value| best_ratio.is_none_or(|current| value > current)) {
+            best = candidate;
+            best_ratio = ratio;
+        }
+        if ratio.is_some_and(|value| value >= floor) {
+            return candidate;
+        }
+    }
+    best
+}
+
+/// Decode a Windows DWM `AccentColor` REG_DWORD (`0xAABBGGRR`) into `(r, g, b)`.
+#[cfg(any(windows, test))]
+pub(crate) fn decode_abgr_dword(dword: u32) -> (u8, u8, u8) {
+    let r = (dword & 0xFF) as u8;
+    let g = ((dword >> 8) & 0xFF) as u8;
+    let b = ((dword >> 16) & 0xFF) as u8;
+    (r, g, b)
+}
+
+/// Decode a Windows DWM `ColorizationColor` REG_DWORD (`0xAARRGGBB`) into
+/// `(r, g, b)`.
+#[cfg(any(windows, test))]
+pub(crate) fn decode_argb_dword(dword: u32) -> (u8, u8, u8) {
+    let r = ((dword >> 16) & 0xFF) as u8;
+    let g = ((dword >> 8) & 0xFF) as u8;
+    let b = (dword & 0xFF) as u8;
+    (r, g, b)
+}
+
+#[cfg(windows)]
+mod win32_theme {
+    use super::ThemeMode;
+    use std::ffi::c_void;
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    fn encode_utf16_nul(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_hkcu_dword(subkey: &str, value: &str) -> Option<u32> {
+        let subkey_w = encode_utf16_nul(subkey);
+        let value_w = encode_utf16_nul(value);
+        let mut data: u32 = 0;
+        let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `subkey_w` and `value_w` are NUL-terminated UTF-16 buffers,
+        // and `data`/`data_size` point to valid stack-allocated u32 values.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                value_w.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut data as *mut u32).cast::<c_void>(),
+                &mut data_size,
+            )
+        };
+        (status == ERROR_SUCCESS && data_size == std::mem::size_of::<u32>() as u32).then_some(data)
+    }
+
+    pub(super) fn read_accent_rgb() -> Option<(u8, u8, u8)> {
+        if let Some(dword) = read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "AccentColor") {
+            return Some(super::decode_abgr_dword(dword));
+        }
+        read_hkcu_dword(r"Software\Microsoft\Windows\DWM", "ColorizationColor")
+            .map(super::decode_argb_dword)
+    }
+
+    pub(super) fn read_system_theme_mode() -> Option<ThemeMode> {
+        read_hkcu_dword(
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        )
+        .map(|value| {
+            if value == 0 {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        })
+    }
 }
 
 /// Source priority: the explicit MATUGEN_COLORS_PATH, then the lampshell
@@ -3706,5 +4093,68 @@ mod tests {
             CapabilityProfile::detect(false, Some("dumb"), Some("truecolor"), true, 80, 24, true);
         assert_eq!(dumb.color, ColorTier::Monochrome);
         assert_eq!(dumb.glyph, GlyphTier::Ascii);
+    }
+
+    #[test]
+    fn decode_abgr_dword_and_argb_dword_extract_rgb_channels() {
+        // Windows 11 DWM AccentColor uses 0xAABBGGRR byte order.
+        // Example: Windows Blue #0078D4 -> R=0x00, G=0x78, B=0xD4 -> 0xFFD47800.
+        assert_eq!(decode_abgr_dword(0xFF_D4_78_00), (0x00, 0x78, 0xD4));
+        assert_eq!(decode_abgr_dword(0xFF_11_22_33), (0x33, 0x22, 0x11));
+        assert_eq!(decode_abgr_dword(0x00_00_00_00), (0x00, 0x00, 0x00));
+        // ColorizationColor uses 0xAARRGGBB byte order.
+        assert_eq!(decode_argb_dword(0xC4_00_78_D4), (0x00, 0x78, 0xD4));
+        assert_eq!(decode_argb_dword(0xFF_33_22_11), (0x33, 0x22, 0x11));
+    }
+
+    #[test]
+    fn from_accent_rgb_satisfies_all_wcag_pairs_and_surface_ladders_across_accents() {
+        let accents = [
+            ("windows_blue", (0x00, 0x78, 0xD4)),
+            ("iris_purple", (0x74, 0x4D, 0xA9)),
+            ("teal", (0x00, 0xB7, 0xC3)),
+            ("coral_red", (0xE7, 0x48, 0x56)),
+            ("gold", (0xFF, 0xB9, 0x00)),
+            ("forest_green", (0x10, 0x7C, 0x10)),
+            ("pure_black", (0x00, 0x00, 0x00)),
+            ("pure_white", (0xFF, 0xFF, 0xFF)),
+            ("mid_grey", (0x80, 0x80, 0x80)),
+            ("neon_yellow", (0xFF, 0xFF, 0x00)),
+        ];
+        for (name, (r, g, b)) in accents {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let theme = Theme::from_accent_rgb(r, g, b, mode);
+                assert_eq!(theme.mode, mode, "{name} {mode:?}: mode mismatch");
+                for (fg_role, bg_role, floor) in PAINTED_PAIRS {
+                    let fg = theme.role_color(fg_role).unwrap();
+                    let bg = theme.role_color(bg_role).unwrap();
+                    let ratio = contrast_ratio(fg, bg).unwrap();
+                    assert!(
+                        ratio >= floor,
+                        "{name} {mode:?}: {fg_role} on {bg_role} contrast {ratio:.2}:1 < {floor:.2}:1"
+                    );
+                }
+                for pair in SURFACE_LADDER.windows(2) {
+                    let low = theme.role_color(pair[0]).unwrap();
+                    let high = theme.role_color(pair[1]).unwrap();
+                    let ratio = contrast_ratio(low, high).unwrap();
+                    assert!(
+                        ratio >= MIN_STEP_RATIO,
+                        "{name} {mode:?}: ladder {} -> {} step {ratio:.3} < {MIN_STEP_RATIO}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+                let chrome = theme.role_color("surface_container_low").unwrap();
+                for wash in WASH_STEPS {
+                    let wash_color = theme.role_color(wash).unwrap();
+                    let ratio = contrast_ratio(wash_color, chrome).unwrap();
+                    assert!(
+                        ratio >= MIN_STEP_RATIO,
+                        "{name} {mode:?}: wash {wash} vs chrome {ratio:.3} < {MIN_STEP_RATIO}"
+                    );
+                }
+            }
+        }
     }
 }

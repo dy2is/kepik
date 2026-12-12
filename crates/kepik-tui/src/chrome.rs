@@ -337,13 +337,14 @@ pub(crate) fn slim_status_runs(
             false,
         ));
     }
-    let cwd = view
+    let cwd_raw = view
         .cwd
         .as_deref()
         .unwrap_or_default()
         .chars()
         .filter(|character| !character.is_control())
         .collect::<String>();
+    let cwd = strip_windows_verbatim_prefix(&cwd_raw);
     let mut dropped = 0;
     if !cwd.is_empty() {
         if matches!(band, LayoutBand::Minimal | LayoutBand::Recovery) {
@@ -424,6 +425,22 @@ pub(crate) fn slim_status_runs(
 
 fn ellipsize_glyph(text: &str, width: usize, glyph: GlyphTier) -> String {
     ellipsize_with_marker(text, width, structural_glyph(glyph, '…', '~'))
+}
+
+/// Strip Windows extended-length verbatim path prefixes for clean TUI display
+/// (`\\?\UNC\server\share` -> `\\server\share`, `\\?\C:\foo` -> `C:\foo`).
+/// Pure display helper: never mutates actual filesystem paths.
+pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\unc\"))
+    {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 fn ellipsize_tail_glyph(text: &str, width: usize, glyph: GlyphTier) -> String {
@@ -2034,5 +2051,47 @@ mod tests {
         );
         assert!(rows.contains(&("Stall".to_owned(), "no updates 12s".to_owned())));
         assert!(rows.contains(&("Wait".to_owned(), "wait 4s".to_owned())));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_cleans_display_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\Dysis\Documents\Projects\kepik"),
+            r"C:\Users\Dysis\Documents\Projects\kepik"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\unc\server\share"),
+            r"\\server\share"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/home/marty/kepik"),
+            "/home/marty/kepik"
+        );
+    }
+
+    #[test]
+    fn status_bar_strips_windows_verbatim_prefix_from_cwd() {
+        let mut view = live_view();
+        view.cwd = Some(r"\\?\C:\Users\Dysis\Documents\Projects\kepik".to_owned());
+        let runs = slim_status_runs(
+            &view,
+            "connected",
+            &theme(),
+            GlyphTier::UnicodeSafe,
+            0,
+            band(),
+            120,
+            &facts(0, false, None, None),
+        );
+        let text = text_of(&runs);
+        assert!(!text.contains(r"\\?\"), "verbatim prefix leaked: {text:?}");
+        assert!(
+            text.contains(r"Projects\kepik"),
+            "workspace path missing: {text:?}"
+        );
     }
 }
