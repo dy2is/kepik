@@ -20,6 +20,7 @@ pub mod change_set;
 pub mod check_receipt;
 pub mod check_runner;
 pub mod classify;
+pub mod craft;
 pub mod row;
 pub mod schema;
 pub mod tier;
@@ -38,6 +39,7 @@ pub use classify::{
     classify_diff, classify_task, intent_from_prompt, irreversible_effect, ClassifierInputs,
     IntentFacts, PostureFacts, TierDecision, WorkspaceFacts,
 };
+pub use craft::{evaluate_craft_for_paths, CraftConfig, CraftFinding, CraftReport, CraftSeverity};
 pub use row::{PlanRow, RowDecision, RowError, RowInvalid, VerdictKind, VerdictRow};
 pub use schema::is_quality_kind;
 pub use tier::{ProcessLevel, ReviewDepth, Tier, TierSpec, TIER_SPECS};
