@@ -236,27 +236,32 @@ async fn advertised_read_schema_is_the_canonical_registry_schema() {
 
     let canonical = crate::tools::registry::read_tool_schema();
     let advertised = requests[0]["tools"].as_array().expect("tools array");
-    assert_eq!(advertised.len(), 1);
-    assert_eq!(advertised[0]["function"]["name"], canonical.name);
+    // Slice 1.1: the read-only discovery family rides with `read`, so the
+    // provider sees four tools; `read` keeps the canonical registry schema.
+    assert_eq!(advertised.len(), 4);
+    let read_entry = advertised
+        .iter()
+        .find(|tool| tool["function"]["name"] == canonical.name)
+        .expect("read is advertised");
+    assert_eq!(read_entry["function"]["name"], canonical.name);
+    assert_eq!(read_entry["function"]["description"], canonical.description);
+    assert_eq!(read_entry["function"]["parameters"], canonical.input_schema);
     assert_eq!(
-        advertised[0]["function"]["description"],
-        canonical.description
-    );
-    assert_eq!(
-        advertised[0]["function"]["parameters"],
-        canonical.input_schema
-    );
-    assert_eq!(
-        advertised[0]["function"]["parameters"]["properties"]["limit"]["maximum"],
+        read_entry["function"]["parameters"]["properties"]["limit"]["maximum"],
         20_000
     );
     assert_eq!(
-        advertised[0]["function"]["parameters"]["additionalProperties"],
+        read_entry["function"]["parameters"]["additionalProperties"],
         false
     );
 
-    // The engine advertises exactly the registry selection.
-    assert_eq!(advertised_tool_schemas(true), vec![canonical]);
+    // The engine advertises exactly the registry selection: the canonical
+    // read schema plus the read-only discovery family (slice 1.1).
+    {
+        let mut advertised = advertised_tool_schemas(true);
+        advertised.retain(|schema| schema.name == "read");
+        assert_eq!(advertised, vec![canonical]);
+    }
     // And the registry validation agrees with what was advertised: the bounds
     // and the closed object are enforced by the same schema.
     assert!(crate::tools::registry::validate_builtin_arguments(
@@ -330,14 +335,20 @@ fn unavailable_and_effectful_descriptors_are_never_advertised() {
 #[test]
 fn the_registry_selection_advertises_only_the_available_read_only_descriptor() {
     // The live registry, in both gate states: only the read-only, available
-    // `read` descriptor may ever reach a provider.
+    // descriptors may ever reach a provider — `read` plus the discovery
+    // family (slice 1.1); every effectful or unavailable descriptor stays
+    // off the wire.
     for requested in [false, true] {
         let advertised = select_advertised_tool_schemas(
             true,
             crate::tools::registry::builtin_descriptors(requested),
         );
-        assert_eq!(advertised.len(), 1);
-        assert_eq!(advertised[0].name, "read");
+        let mut names: Vec<&str> = advertised
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["glob", "grep", "list_dir", "read"]);
         for descriptor in crate::tools::registry::builtin_descriptors(requested) {
             if !descriptor.available || descriptor.effect.is_effectful() {
                 assert!(

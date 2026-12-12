@@ -4072,12 +4072,14 @@ mod effects_scope_advertisement_tests {
     }
 
     /// No scope ever advertises a descriptor outside its closed contract, and
-    /// the default scope advertises only `read`.
+    /// the default scope advertises exactly the read-only slice: `read` plus
+    /// the discovery family (slice 1.1).
     #[test]
     fn no_scope_advertises_outside_its_contract() {
         let none = advertised_tool_schemas_in_scope(true, EffectsScope::None);
-        assert_eq!(none.len(), 1);
-        assert_eq!(none[0].name, "read");
+        let mut none_names: Vec<&str> = none.iter().map(|schema| schema.name.as_str()).collect();
+        none_names.sort_unstable();
+        assert_eq!(none_names, ["glob", "grep", "list_dir", "read"]);
 
         let write_edit = advertised_tool_schemas_in_scope(true, EffectsScope::WriteEdit);
         let mut names: Vec<&str> = write_edit
@@ -4085,7 +4087,7 @@ mod effects_scope_advertisement_tests {
             .map(|schema| schema.name.as_str())
             .collect();
         names.sort_unstable();
-        assert_eq!(names, ["edit", "read", "write"]);
+        assert_eq!(names, ["edit", "glob", "grep", "list_dir", "read", "write"]);
     }
 
     /// Synthetic proof that a descriptor outside the scope is never advertised
@@ -4156,9 +4158,12 @@ mod effects_scope_advertisement_tests {
             .into_iter()
             .map(|schema| schema.name)
             .collect();
+        let mut expected = vec!["glob", "grep", "list_dir", "read"];
+        expected.sort();
+        let mut names_sorted = names.clone();
+        names_sorted.sort();
         assert_eq!(
-            names,
-            vec!["read"],
+            names_sorted, expected,
             "advertisement must follow the host-intersected scope"
         );
     }
@@ -4224,6 +4229,9 @@ mod effects_scope_advertisement_tests {
             .map(|schema| schema.name)
             .collect();
         names.sort();
-        assert_eq!(names, vec!["edit", "read", "write"]);
+        assert_eq!(
+            names,
+            vec!["edit", "glob", "grep", "list_dir", "read", "write"]
+        );
     }
 }

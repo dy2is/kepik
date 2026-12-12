@@ -36,7 +36,10 @@ fn descriptors_are_deterministic_and_closed_world() {
         .iter()
         .map(|descriptor| descriptor.name.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["read", "edit", "write", "exec", "proc", "fetch"]);
+    assert_eq!(
+        names,
+        ["read", "glob", "grep", "list_dir", "edit", "write", "exec", "proc", "fetch"]
+    );
     assert!(first.iter().all(|descriptor| {
         descriptor.input_schema["type"] == "object"
             && descriptor.input_schema["additionalProperties"] == false

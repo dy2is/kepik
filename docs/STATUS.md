@@ -1,6 +1,6 @@
 # Kepik Verified Status
 
-**Snapshot date:** 2026-12-11
+**Snapshot date:** 2026-12-12
 **Baseline commit:** `18dd802` (`refactor(identity): rename workspace, binaries, env vars, paths, and protocol from kern to kepik`)
 **Backup archive tag:** `archive/pre-kepik-cleanup` (at `66a17d9`, preserving legacy Python & historical docs in Git history)
 
@@ -8,11 +8,12 @@
 
 | Check | Command | Observed result |
 |---|---|---|
-| Format | `cargo fmt --all -- --check` | **exit 0** |
+| Format | `cargo fmt --all -- --check` | **exit 0** (0 diffs) |
 | Lint | `cargo clippy --workspace --all-targets --all-features --locked -j 4 -- -D warnings` | **exit 0** (0 warnings) |
-| Tests | `cargo test --workspace --locked --no-fail-fast -j 4` + isolated `w22_approval_timeout` (2×) | **3,964 passed, 0 failed, 20 ignored** across 140 suites *(note: `w22_approval_timeout` timed out once under full-suite parallel load and passed 5/5 twice in isolation)* |
+| Tests | `cargo test --workspace --locked --no-fail-fast -j 4` | **3,996 passed, 0 failed, 20 ignored** across 141 suites (no flakes; the historical `w22_approval_timeout` name no longer exists — timing-sensitive coverage is now deterministic `approval_timeout_*` unit tests in `kepik-tui`) |
 | Release build | `cargo build --workspace --release --locked -j 4` | **exit 0** (`kepik`, `kepik-daemon`, `kepik-tui`, `kepik-devtools`, `no-false-success`) |
 | CLI check | `./target/release/kepik --version` | `kepik 0.6.0 (protocol kepik.ws.v1, schema 1)` |
+| Mutation proof | delete the `..` traversal guard in `tools/discovery.rs::validate_pattern` | both owning suites **fail naming traversal** (`glob_zero_components_and_traversal_are_refused`, `discovery_dispatch_executes_refuses_escapes_and_rides_the_read_posture`); restored from the byte-identical mirror, suites back to **27 + 24 passed** |
 
 *(Test count dropped from 4,588 to 3,964 solely because 624 tests belonging to deleted Python-parity devtools modules and SYN-05 Python fixture packages were intentionally retired in commit `646f739`.)*
 
@@ -26,7 +27,7 @@
 | **Daemon & WebSocket actor** | **Done** | Local WS server (`127.0.0.1:8791`), attach/replay/reconnect tail, controlled `shutdown` RPC, per-session actors. Restart/update RPCs remain gated off. |
 | **TUI client (M3E)** | **Working / tuning open** | Daemon-only client with Material 3 Expressive themes, Thinking disclosure, Swarm inspector, approval modal, `/recover call=decision`. Loopback PTY p95 was **89.165 ms** (target ≤ 50 ms; see [`qualification/KEPIK-K9-PTY-OBSERVATIONS.md`](qualification/KEPIK-K9-PTY-OBSERVATIONS.md)). |
 | **CLI launcher** | **Done** | `kepik launch` spawns daemon + TUI, defaults to `--project`, supports `--staged <dir>` and `--read-only`, loopback preflight and clean child teardown. See [`qualification/KEPIK-LAUNCH.md`](qualification/KEPIK-LAUNCH.md). |
-| **Workspace file tools** | **Done (Linux)** | `read`, `write`, `edit` with dir-fd confinement, symlink/escape refusal, `KEPIK_HOME` overlap refusal, session-cwd binding, full action/effect/terminal receipts, fail-closed `/recover` settlement ([`decisions/001-project-effects.md`](decisions/001-project-effects.md), [`decisions/002-in-doubt-settlement.md`](decisions/002-in-doubt-settlement.md)). **Missing:** `glob`/`grep`/`list_dir`, safe `exec`, and native Windows containment. |
+| **Workspace file tools** | **Done (Linux)** | `read`, `write`, `edit`, `glob`, `grep`, `list_dir` with dir-fd confinement (`tools/discovery.rs`: pinned-root fd duplication, `O_NOFOLLOW` component walk, never follows dir symlinks), symlink/escape refusal, absolute/`..` pattern refusal with 1024-char / 64-component bounds, bounded honest outputs (list_dir 500 entries; glob limit≤200 depth 12; grep matches≤200, >8 MiB + binary skips counted), `KEPIK_HOME` overlap refusal, session-cwd binding, full action/effect/terminal receipts, fail-closed `/recover` settlement ([`decisions/001-project-effects.md`](decisions/001-project-effects.md), [`decisions/002-in-doubt-settlement.md`](decisions/002-in-doubt-settlement.md)). **Missing:** safe `exec`, and native Windows containment. |
 | **Context & memory spine** | **Done (default ON)** | `KEPIK_CONTEXT_SPINE` defaults ON, bounded prompt growth, fresh-session recall, quality rows excluded from episode digest. See [`qualification/KEPIK-PERSISTED-CONTEXT-GAP.md`](qualification/KEPIK-PERSISTED-CONTEXT-GAP.md). |
 | **Subagent runner** | **Done (opt-in)** | Gated behind `KEPIK_SUBAGENTS` (default OFF). Nested child engine with own journal, depth ≤ 2, step/token/wall-clock caps, cancel propagation, live TUI Swarm rendering, and `mode=rw` inheritance under `project` posture ([`decisions/003-subagent-wiring.md`](decisions/003-subagent-wiring.md)). |
 | **Providers** | **Partial (fixtures only)** | Loopback coverage for OpenAI Responses, Gemini, Anthropic Messages, compatible Chat, and Poe-shaped turns ([`providers/KEPIK-NATIVE-PROVIDERS.md`](providers/KEPIK-NATIVE-PROVIDERS.md), [`providers/KEPIK-PROVIDER-ROUTE-ADMISSION.md`](providers/KEPIK-PROVIDER-ROUTE-ADMISSION.md), [`providers/KEPIK-RESPONSES-FAILURES.md`](providers/KEPIK-RESPONSES-FAILURES.md)). Direct live provider auth/routing is not yet enabled; `gemini-4-neon` remains the pilot fallback. |

@@ -4251,9 +4251,13 @@ impl EffectsCapabilities {
     }
 
     /// Exact tool-name boundary. Order matches the canonical registry order.
+    /// Slice 1.1: the read-only discovery family rides with `read` in every
+    /// mutating posture; Off/On stay empty.
     pub(crate) const fn enabled_tools(self) -> &'static [&'static str] {
         match self.posture {
-            EffectsPosture::Staged | EffectsPosture::Project => &["read", "edit", "write"],
+            EffectsPosture::Staged | EffectsPosture::Project => {
+                &["read", "edit", "write", "glob", "grep", "list_dir"]
+            }
             EffectsPosture::Off | EffectsPosture::On => &[],
         }
     }
@@ -4416,7 +4420,7 @@ impl ScopedEffectsToolHost {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(async move {
             let reason = format!(
-                "tool '{}' is not enabled in the {} effects posture (only read, edit, and write are available); no effect was executed",
+                "tool '{}' is not enabled in the {} effects posture (read, edit, write, glob, grep, and list_dir are available); no effect was executed",
                 call.name,
                 self.capabilities.posture().as_str()
             );
@@ -4608,7 +4612,10 @@ mod effects_host_tests {
     async fn staged_host_exposes_exactly_read_edit_write() {
         let workspace = tempdir().unwrap();
         let (host, _state) = staged_host(workspace.path());
-        assert_eq!(host.allowed_tools(), &["read", "edit", "write"]);
+        assert_eq!(
+            host.allowed_tools(),
+            &["read", "edit", "write", "glob", "grep", "list_dir"]
+        );
     }
 
     #[tokio::test]
@@ -4806,7 +4813,10 @@ mod effects_host_tests {
     async fn project_host_writes_without_approval_and_still_refuses_escapes_and_families() {
         let workspace = tempdir().unwrap();
         let (host, state) = project_host(workspace.path());
-        assert_eq!(host.allowed_tools(), &["read", "edit", "write"]);
+        assert_eq!(
+            host.allowed_tools(),
+            &["read", "edit", "write", "glob", "grep", "list_dir"]
+        );
 
         let write = tool_call(
             "call-project-write",
@@ -4940,7 +4950,10 @@ mod effects_host_tests {
         let report = daemon.capability_report_for(capabilities);
         assert_eq!(report["effects_posture"], json!("project"));
         assert_eq!(report["tools_posture"], json!("project"));
-        assert_eq!(report["enabled_tools"], json!(["read", "edit", "write"]));
+        assert_eq!(
+            report["enabled_tools"],
+            json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+        );
         assert_eq!(report["approval_required_tools"], json!([]));
         assert_eq!(report["effect_families"], json!(["workspace:rw"]));
         assert_eq!(report["effects_ready"], json!(true));
@@ -4991,16 +5004,32 @@ mod effects_host_tests {
             .map(|name| name.as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(report_tools, host_tools);
-        assert_eq!(host_tools, ["read", "edit", "write"]);
+        assert_eq!(
+            host_tools,
+            ["read", "edit", "write", "glob", "grep", "list_dir"]
+        );
         let catalog = report["tools"]
             .as_array()
             .unwrap()
             .iter()
             .map(|descriptor| descriptor["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
+        // The host allowlist and the report catalog hold the same set; the
+        // catalog order follows the registry (read, then the discovery
+        // family, then edit/write), so compare as sorted sets and pin the
+        // catalog order separately.
+        let mut catalog_sorted = catalog.clone();
+        catalog_sorted.sort();
+        let mut host_sorted = host_tools.clone();
+        host_sorted.sort();
         assert_eq!(
-            catalog, host_tools,
+            catalog_sorted, host_sorted,
             "the report catalog must equal the host set"
+        );
+        assert_eq!(
+            catalog,
+            ["read", "glob", "grep", "list_dir", "edit", "write"],
+            "the mutating catalog keeps registry order"
         );
         assert_eq!(report["approval_required_tools"], json!(["edit", "write"]));
 

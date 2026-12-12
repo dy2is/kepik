@@ -276,6 +276,29 @@ impl RootedDir {
         Ok((metadata.dev(), metadata.ino()))
     }
 
+    /// Read-only access to the pinned root descriptor. Discovery tools
+    /// duplicate this fd (F_DUPFD_CLOEXEC) to list the root itself without
+    /// re-resolving its pathname; no write path uses it.
+    pub(crate) fn root_fd(&self) -> &fs::File {
+        &self.root
+    }
+
+    /// A fresh owned `RootedDir` over the SAME pinned directory entry,
+    /// duplicated from this descriptor (never re-opened by pathname), so a
+    /// companion tool shares this session's root identity.
+    pub(crate) fn dup(&self) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let duplicated = unsafe { libc::fcntl(self.root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicated < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            root_path: self.root_path.clone(),
+            root: unsafe { fs::File::from_raw_fd(duplicated) },
+        })
+    }
+
     pub(crate) fn resolve_parent(&self, path: &str) -> io::Result<ResolvedParent> {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::ffi::OsStrExt;

@@ -203,7 +203,10 @@ async fn project_write_needs_no_approval_and_records_receipts() {
     let caps = daemon.capabilities_report();
     assert_eq!(caps["effects_posture"], json!("project"));
     assert_eq!(caps["tools_posture"], json!("project"));
-    assert_eq!(caps["enabled_tools"], json!(["read", "edit", "write"]));
+    assert_eq!(
+        caps["enabled_tools"],
+        json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+    );
     assert_eq!(caps["approval_required_tools"], json!([]));
     assert_eq!(caps["effect_families"], json!(["workspace:rw"]));
     assert_eq!(caps["effects_ready"], json!(true));

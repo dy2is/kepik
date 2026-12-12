@@ -78,6 +78,14 @@ impl FsTool {
         self.rooted.root_identity()
     }
 
+    /// Duplicate the session-pinned root descriptor so a companion tool (the
+    /// read-only discovery family) observes the SAME open directory as this
+    /// capability instead of re-pinning the root by path per call. The
+    /// duplicate is a fresh owned descriptor over the same directory entry.
+    pub(crate) fn dup_rooted_dir(&self) -> io::Result<crate::tools::capability::RootedDir> {
+        self.rooted.dup()
+    }
+
     /// Check that the configured path still names the directory opened for
     /// this capability. Effects continue to use the held handle, not the path.
     pub fn verify_root_path(&self) -> io::Result<()> {
@@ -367,7 +375,7 @@ fn component_cstring(value: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_regular_read_handle(resolved: &ResolvedParent) -> io::Result<fs::File> {
+pub(crate) fn open_regular_read_handle(resolved: &ResolvedParent) -> io::Result<fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
 
     let name = component_cstring(&resolved.name)?;

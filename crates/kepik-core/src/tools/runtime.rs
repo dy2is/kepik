@@ -656,7 +656,10 @@ impl RuntimeToolHost {
             self.persist_non_effect(&call, &mut result, "refused", identity);
             return result;
         }
-        if self.read_only && call.tool != "read" {
+        if self.read_only
+            && call.tool != "read"
+            && !matches!(call.tool.as_str(), "glob" | "grep" | "list_dir")
+        {
             let mut result = ToolResult::rejected(
                 &call,
                 ToolErrorKind::Constraint,
@@ -671,7 +674,7 @@ impl RuntimeToolHost {
                     &call,
                     ToolErrorKind::Constraint,
                     format!(
-                        "tool '{}' is not enabled in the {} effects scope (only read, edit, and write are available); no effect was executed",
+                        "tool '{}' is not enabled in the {} effects scope (read, glob, grep, list_dir, edit, and write are available); no effect was executed",
                         call.tool,
                         scope.as_str()
                     ),
@@ -1228,6 +1231,102 @@ impl RuntimeToolHost {
                         format!("wrote {}\n{}", path, edit.diff),
                     ),
                     Err(error) => file_mutation_error(call, error),
+                }
+            }
+            "list_dir" => {
+                let path = call
+                    .arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".");
+                // The discovery host observes the session-pinned root
+                // descriptor (no per-call re-pin by path).
+                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
+                match discovery.list_dir(path) {
+                    Ok(listing) => {
+                        let mut result =
+                            ToolResult::new(call, ToolStatus::Succeeded, true, listing.text);
+                        result.meta = serde_json::json!({
+                            "root": listing.root,
+                            "count": listing.count,
+                            "truncated": listing.truncated,
+                        });
+                        result
+                    }
+                    Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error.to_string()),
+                }
+            }
+            "glob" => {
+                let pattern = match string_argument(call, "pattern") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                let path = call
+                    .arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".");
+                let limit = call
+                    .arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100) as usize;
+                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
+                match discovery.glob(pattern, path, limit) {
+                    Ok(outcome) => {
+                        let mut result =
+                            ToolResult::new(call, ToolStatus::Succeeded, true, outcome.text);
+                        result.meta = serde_json::json!({
+                            "root": outcome.root,
+                            "count": outcome.count,
+                            "truncated": outcome.truncated,
+                        });
+                        result
+                    }
+                    Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error.to_string()),
+                }
+            }
+            "grep" => {
+                let pattern = match string_argument(call, "pattern") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                let path = call
+                    .arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".");
+                let include = call.arguments.get("glob").and_then(Value::as_str);
+                let case_insensitive = call
+                    .arguments
+                    .get("case_insensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let max_matches = call
+                    .arguments
+                    .get("max_matches")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100) as usize;
+                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
+                match discovery.grep(pattern, path, include, case_insensitive, max_matches) {
+                    Ok(outcome) => {
+                        let mut result =
+                            ToolResult::new(call, ToolStatus::Succeeded, true, outcome.text);
+                        result.meta = serde_json::json!({
+                            "root": outcome.root,
+                            "matches": outcome.matches,
+                            "files_scanned": outcome.files_scanned,
+                            "files_skipped_binary": outcome.files_skipped_binary,
+                            "files_skipped_size": outcome.files_skipped_size,
+                            "truncated": outcome.truncated,
+                        });
+                        result
+                    }
+                    Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error.to_string()),
                 }
             }
             "exec" => self.execute_process(call, cancellation).await,

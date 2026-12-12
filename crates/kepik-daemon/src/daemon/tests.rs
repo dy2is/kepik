@@ -5174,8 +5174,16 @@ async fn read_only_slice_executes_one_read_tool_end_to_end() {
     let bodies = provider.await.unwrap();
     assert_eq!(bodies.len(), 2, "one tool continuation");
     let first_tools = bodies[0]["tools"].as_array().unwrap();
-    assert_eq!(first_tools.len(), 1, "{}", bodies[0]);
-    assert_eq!(first_tools[0]["function"]["name"], json!("read"));
+    // Slice 1.1: read posture advertises `read` plus the discovery family.
+    assert_eq!(first_tools.len(), 4, "{}", bodies[0]);
+    let first_names: Vec<&str> = first_tools
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        first_names.contains(&"read"),
+        "read must be advertised: {first_names:?}"
+    );
     let forbidden = ["edit", "write", "exec", "proc", "fetch"];
     assert!(!forbidden.iter().any(|name| {
         first_tools
@@ -5302,7 +5310,17 @@ async fn production_default_resolves_read_only_and_refuses_write_without_mutatio
         .iter()
         .map(|tool| tool["function"]["name"].clone())
         .collect();
-    assert_eq!(advertised, vec![json!("read")]);
+    // Slice 1.1: the read posture advertises the read-only slice exactly:
+    // `read` plus the discovery family, in registry order.
+    assert_eq!(
+        advertised,
+        vec![
+            json!("read"),
+            json!("glob"),
+            json!("grep"),
+            json!("list_dir")
+        ]
+    );
     assert!(!target.exists(), "a refused write must not create a file");
     let refusal = events
         .iter()
@@ -5441,7 +5459,12 @@ async fn subagents_gate_controls_advertisement_and_child_execution_at_the_bounda
         !off_catalog.contains(&"spawn"),
         "gate OFF must not list spawn: {off_catalog:?}"
     );
-    assert_eq!(advertised_tool_names(&off_bodies[0]), ["read"]);
+    // Slice 1.1: the read-only discovery family is advertised alongside
+    // `read` in every read posture; order follows the canonical registry.
+    assert_eq!(
+        advertised_tool_names(&off_bodies[0]),
+        ["read", "glob", "grep", "list_dir"]
+    );
     assert_eq!(off_bodies.len(), 1, "gate OFF: exactly one parent request");
     assert!(
         !off_events

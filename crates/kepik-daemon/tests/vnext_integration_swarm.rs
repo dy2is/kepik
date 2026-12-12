@@ -406,13 +406,14 @@ async fn check_deepthink_chat(depth: &str) {
         .unwrap();
     assert_eq!(bodies.len(), 2);
     for body in &bodies {
-        let tools: Vec<_> = body["tools"]
+        let mut tools: Vec<_> = body["tools"]
             .as_array()
             .unwrap()
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(tools, ["read"]);
+        tools.sort_unstable();
+        assert_eq!(tools, ["glob", "grep", "list_dir", "read"]);
     }
     assert!(!socket
         .events

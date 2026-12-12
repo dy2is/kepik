@@ -440,7 +440,7 @@ fn real_help_and_version_do_not_create_runtime_state() {
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
             format!(
-                "kern {} (protocol {}, schema {})\n",
+                "kepik {} (protocol {}, schema {})\n",
                 env!("CARGO_PKG_VERSION"),
                 kepik_types::PROTOCOL,
                 kepik_types::SCHEMA_VERSION

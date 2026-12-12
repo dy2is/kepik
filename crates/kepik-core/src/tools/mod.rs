@@ -1,6 +1,7 @@
 pub mod approval;
 pub mod capability;
 pub mod computer;
+pub mod discovery;
 pub mod families;
 pub mod fs;
 pub mod mcp;

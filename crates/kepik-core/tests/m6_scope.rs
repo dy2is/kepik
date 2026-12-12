@@ -2,8 +2,10 @@
 //!
 //! The user authorization (CLAUDE.md "APPROVED SECOND SLICE") admits exactly
 //! `read`, `write`, and `edit`, inside a disposable workspace, with approval.
-//! These tests pin the descriptor-level contract: the default scope exposes
-//! only `read`, `EffectsScope::WriteEdit` exposes exactly `{read, write, edit}`,
+//! Slice 1.1 adds the read-only discovery family (`glob`, `grep`, `list_dir`),
+//! which rides with `read` in every scope. These tests pin the descriptor-level
+//! contract: the default scope exposes exactly the read-only slice,
+//! `EffectsScope::WriteEdit` exposes exactly `{read, write, edit}` plus that family,
 //! no scope can ever expose a process/network/other family, and a host that
 //! enforces only the default boundary refuses every non-advertised tool before
 //! any policy or approval is consulted.
@@ -37,14 +39,16 @@ fn call(name: &str, arguments: Value) -> ToolCall {
 
 #[test]
 fn default_scope_exposes_only_read() {
-    assert_eq!(available_names(EffectsScope::None), ["read"]);
+    let mut names = available_names(EffectsScope::None);
+    names.sort();
+    assert_eq!(names, ["glob", "grep", "list_dir", "read"]);
 }
 
 #[test]
 fn write_edit_scope_exposes_exactly_read_write_edit() {
     let mut names = available_names(EffectsScope::WriteEdit);
     names.sort();
-    assert_eq!(names, ["edit", "read", "write"]);
+    assert_eq!(names, ["edit", "glob", "grep", "list_dir", "read", "write"]);
 }
 
 #[test]
@@ -53,7 +57,10 @@ fn no_scope_exposes_process_network_or_other_families() {
     // quarantine reason in every scope. This is the hard ceiling on the slice.
     for scope in [EffectsScope::None, EffectsScope::WriteEdit] {
         for descriptor in builtin_descriptors(scope) {
-            let admitted = matches!(descriptor.name.as_str(), "read" | "write" | "edit");
+            let admitted = matches!(
+                descriptor.name.as_str(),
+                "read" | "write" | "edit" | "glob" | "grep" | "list_dir"
+            );
             if !admitted {
                 assert!(
                     !descriptor.available,
@@ -82,7 +89,10 @@ fn default_scope_admits_nothing_but_the_read_only_family() {
     for descriptor in builtin_descriptors(EffectsScope::None) {
         assert_eq!(
             EffectsScope::None.admits(&descriptor),
-            descriptor.name == "read",
+            matches!(
+                descriptor.name.as_str(),
+                "read" | "glob" | "grep" | "list_dir"
+            ),
             "default scope admission drifted for {}",
             descriptor.name
         );
@@ -129,6 +139,8 @@ async fn read_only_host_refuses_non_advertised_tool_before_policy() {
         ("exec", json!({"cmd": "printf nope"})),
         ("proc", json!({"op": "status", "handle": "proc-1"})),
         ("fetch", json!({"url": "https://example.invalid/"})),
+        // The read-only scope must still refuse the mutating families; the
+        // discovery family itself is now admitted there (slice 1.1).
     ];
     for (name, arguments) in forbidden {
         let result = host.execute(&call(name, arguments)).await;

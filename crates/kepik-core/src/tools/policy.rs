@@ -240,11 +240,17 @@ impl PolicyEngine {
         context: PolicyEvaluationContext<'_>,
     ) -> PolicyDecision {
         let mutation = matches!(call.tool.as_str(), "write" | "edit");
-        if mutation || call.tool == "read" {
+        if mutation
+            || call.tool == "read"
+            || matches!(call.tool.as_str(), "glob" | "grep" | "list_dir")
+        {
+            // Discovery paths are optional and default to the workspace root.
+            let discovery = matches!(call.tool.as_str(), "glob" | "grep" | "list_dir");
             let Some(path) = call
                 .arguments
                 .get("path")
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| discovery.then_some("."))
             else {
                 return reject("filesystem tool requires a non-empty rooted path");
             };
@@ -265,6 +271,15 @@ impl PolicyEngine {
         let context = context.base;
         match call.tool.as_str() {
             "read" => {
+                if context.workspace_read {
+                    PolicyDecision::Allow
+                } else {
+                    reject("workspace read capability is not granted")
+                }
+            }
+            // Slice 1.1: the discovery family observes like `read` and rides
+            // with it in every context; no workspace_write is consulted.
+            "glob" | "grep" | "list_dir" => {
                 if context.workspace_read {
                     PolicyDecision::Allow
                 } else {

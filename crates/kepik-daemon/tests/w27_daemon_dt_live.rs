@@ -257,8 +257,13 @@ async fn opted_in_chat_routes_adaptively_and_stores_only_its_own_read_evidence()
     assert_eq!(requests.len(), 4);
     for request in requests {
         let tools = request["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["function"]["name"], "read");
+        assert_eq!(tools.len(), 4);
+        let mut names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["glob", "grep", "list_dir", "read"]);
     }
 }
 

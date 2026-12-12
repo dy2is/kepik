@@ -9,7 +9,7 @@ use kepik_core::tools::receipt::DurableCallState;
 use kepik_core::tools::ToolCallEnvelope;
 use kepik_core::tools::{
     ApprovalBroker, ApprovalDecision, ApprovalWait, PolicyContext, PolicyDecision, PolicyEngine,
-    ReceiptLedger,
+    ReceiptLedger, ToolHost,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -105,6 +105,98 @@ fn rooted_path_guard_runs_before_the_read_capability_grant() {
             matches!(decision, PolicyDecision::Reject { .. }),
             "path {path} must be rejected, got {decision:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 1.1: read-only workspace discovery (`glob`, `grep`, `list_dir`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn discovery_tools_ride_with_read_in_every_policy_context() {
+    // Same admission as `read`: allowed with the default (read-granted)
+    // context, refused without the read capability, in both scope shapes.
+    let policy = PolicyEngine;
+    for tool in ["glob", "grep", "list_dir"] {
+        assert_eq!(
+            policy.evaluate(&envelope(tool, json!({})), PolicyContext::default()),
+            PolicyDecision::Allow,
+            "{tool} with a default (read) context must be allowed"
+        );
+        assert_eq!(
+            policy.evaluate(&envelope(tool, json!({"path": "src"})), rooted()),
+            PolicyDecision::Allow,
+            "{tool} under a rooted context must be allowed"
+        );
+        let no_read = PolicyContext {
+            workspace_read: false,
+            ..PolicyContext::default()
+        };
+        assert!(
+            matches!(
+                policy.evaluate(&envelope(tool, json!({})), no_read),
+                PolicyDecision::Reject { .. }
+            ),
+            "{tool} must be refused when workspace read is not granted"
+        );
+    }
+}
+
+#[test]
+fn discovery_paths_reject_absolute_and_parent_traversal() {
+    // Negative controls first: the discovery family inherits the rooted
+    // relative-path guard, so an escaping path is rejected before any
+    // capability or approval is consulted.
+    let policy = PolicyEngine;
+    for tool in ["glob", "grep", "list_dir"] {
+        for path in ["/etc", "../outside", "a/../../outside", "a\\..\\outside"] {
+            let decision = policy.evaluate(
+                &envelope(tool, json!({"path": path})),
+                PolicyContext {
+                    workspace_root: Some(PathBuf::from("/workspace")),
+                    ..PolicyContext::default()
+                },
+            );
+            assert!(
+                matches!(decision, PolicyDecision::Reject { .. }),
+                "{tool} {path:?} must be rejected, got {decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scope_admission_covers_the_read_only_discovery_family_in_both_scopes() {
+    use kepik_core::tools::registry::{builtin_descriptor, EffectsScope};
+    use kepik_core::tools::ToolEffect;
+    for name in ["glob", "grep", "list_dir"] {
+        let descriptor = builtin_descriptor(name).expect("registered descriptor");
+        assert_eq!(descriptor.effect, ToolEffect::ReadOnly);
+        assert!(descriptor.available, "{name} must ship as available");
+        assert!(!descriptor.approval_required, "{name} needs no approval");
+        assert!(
+            EffectsScope::None.admits(&descriptor),
+            "the read-only scope must admit {name}"
+        );
+        assert!(
+            EffectsScope::WriteEdit.admits(&descriptor),
+            "the write-edit scope must admit {name}"
+        );
+        assert!(
+            EffectsScope::None.admits_name(name),
+            "{name} by name (None)"
+        );
+        assert!(
+            EffectsScope::WriteEdit.admits_name(name),
+            "{name} by name (WriteEdit)"
+        );
+    }
+    // The closed set stays closed: process/network families are not admitted
+    // through the same widening.
+    for name in ["exec", "proc", "fetch"] {
+        let descriptor = builtin_descriptor(name).expect("registered descriptor");
+        assert!(!EffectsScope::None.admits(&descriptor), "{name} in None");
+        assert!(!EffectsScope::None.admits_name(name), "{name} by name");
     }
 }
 
@@ -515,6 +607,177 @@ fn not_executed_result_without_an_action_settles_only_with_matching_arguments() 
         ledger.recover_call(&changed).unwrap(),
         DurableCallState::InDoubt { .. }
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Slice 1.1: end-to-end dispatch through the public RuntimeToolHost API.
+// ---------------------------------------------------------------------------
+
+/// Provider-shaped call, mirroring the m6_scope harness helper.
+fn provider_call(name: &str, arguments: serde_json::Value) -> kepik_core::provider::ToolCall {
+    // The call id must be unique per invocation: the receipt ledger treats a
+    // reused id with different arguments as an in-doubt call-id conflict, not
+    // a fresh dispatch.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    kepik_core::provider::ToolCall {
+        id: format!("call-discovery-{seq}-{name}"),
+        name: name.into(),
+        arguments,
+        provider_index: 0,
+        args_repaired: false,
+        error: None,
+        provider_id: None,
+    }
+}
+
+/// The discovery family dispatches end-to-end with durable receipts and
+/// honest meta; escapes are refused without executing; the read-only
+/// posture admits the family exactly like `read`.
+#[tokio::test]
+async fn discovery_dispatch_executes_refuses_escapes_and_rides_the_read_posture() {
+    use kepik_core::tools::policy::MutationApproval;
+    use kepik_core::tools::registry::EffectsScope;
+    use kepik_core::tools::{RuntimeToolHost, ToolStatus};
+
+    let workspace = tempdir().unwrap();
+    std::fs::write(workspace.path().join("a.txt"), "needle here\n").unwrap();
+    let journal = Arc::new(Mutex::new(
+        Journal::new(workspace.path().join("kern-home"), "session").unwrap(),
+    ));
+    let host = RuntimeToolHost::new(journal.clone(), workspace.path(), "session")
+        .unwrap()
+        .with_effects_scope(EffectsScope::WriteEdit)
+        .with_validated_file_arguments()
+        .with_context(PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            workspace_root: Some(workspace.path().to_owned()),
+            ..PolicyContext::default()
+        });
+
+    let listing = host.execute(&provider_call("list_dir", json!({}))).await;
+    assert_eq!(listing.status, ToolStatus::Succeeded, "{listing:?}");
+    assert!(listing.executed);
+    assert!(
+        listing
+            .text
+            .lines()
+            .any(|line| line.starts_with("a.txt (12 bytes)")),
+        "{}",
+        listing.text
+    );
+    assert_eq!(listing.meta["truncated"], json!(false));
+
+    let globbed = host
+        .execute(&provider_call("glob", json!({"pattern": "*.txt"})))
+        .await;
+    assert_eq!(globbed.status, ToolStatus::Succeeded, "{globbed:?}");
+    assert_eq!(globbed.text, "a.txt");
+
+    let grepped = host
+        .execute(&provider_call("grep", json!({"pattern": "needle"})))
+        .await;
+    assert_eq!(grepped.status, ToolStatus::Succeeded, "{grepped:?}");
+    // The journal under `kern-home` legitimately holds receipt rows quoting
+    // the pattern, so the honest assertion is: the fixture file matches first
+    // with its line number, and at least one match was found.
+    assert_eq!(
+        grepped.text.lines().next(),
+        Some("a.txt:1:needle here"),
+        "{}",
+        grepped.text
+    );
+    assert!(
+        grepped.meta["matches"].as_u64().is_some_and(|n| n >= 1),
+        "{}",
+        grepped.meta
+    );
+
+    // Escape refusals: policy rejects path escapes before dispatch
+    // (not executed); a traversal-bearing glob pattern is refused inside
+    // dispatch after the effect-start boundary (Failed but nothing read
+    // outside the root — the pattern names nothing beneath the root).
+    for (tool, arguments, expected) in [
+        ("list_dir", json!({"path": "/etc"}), ToolStatus::Rejected),
+        (
+            "list_dir",
+            json!({"path": "../outside"}),
+            ToolStatus::Rejected,
+        ),
+        (
+            "glob",
+            json!({"pattern": "../outside/*.txt"}),
+            ToolStatus::Failed,
+        ),
+        ("grep", json!({"path": "../outside"}), ToolStatus::Rejected),
+    ] {
+        let refused = host.execute(&provider_call(tool, arguments)).await;
+        assert_ne!(refused.status, ToolStatus::Succeeded, "{tool}: {refused:?}");
+        assert_eq!(refused.status, expected, "{tool}: {refused:?}");
+        if expected == ToolStatus::Rejected {
+            assert!(!refused.executed, "{tool} must not execute");
+        }
+    }
+
+    let read_only = RuntimeToolHost::new(
+        Arc::new(Mutex::new(
+            Journal::new(workspace.path().join("kern-home-ro"), "ro-session").unwrap(),
+        )),
+        workspace.path(),
+        "ro-session",
+    )
+    .unwrap()
+    .with_read_only_tools();
+    let allowed = read_only
+        .execute(&provider_call("list_dir", json!({})))
+        .await;
+    assert_eq!(allowed.status, ToolStatus::Succeeded, "{allowed:?}");
+}
+
+/// Sub-agent parity (slice 1.1): a mode=rw child inherits the parent's
+/// project grant through exactly the constructor the subagent executor uses
+/// (`RuntimeToolHost::for_project`, engine/src/subagent_exec.rs) and can
+/// invoke the discovery family against the same rooted workspace without a
+/// per-effect approval.
+#[tokio::test]
+async fn rw_child_host_for_project_admits_the_discovery_family() {
+    use kepik_core::tools::{RuntimeToolHost, ToolStatus};
+
+    let workspace = tempdir().unwrap();
+    std::fs::create_dir(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/lib.rs"), "fn child() {}\n").unwrap();
+    let journal = Arc::new(Mutex::new(
+        Journal::new(workspace.path().join("kern-home-child"), "child-session").unwrap(),
+    ));
+    let files = kepik_core::tools::FsTool::new(workspace.path()).unwrap();
+    let child_host = RuntimeToolHost::for_project(journal, files, "child-session");
+
+    let listing = child_host
+        .execute(&provider_call("list_dir", json!({"path": "src"})))
+        .await;
+    assert_eq!(listing.status, ToolStatus::Succeeded, "{listing:?}");
+    assert_eq!(
+        listing.text.lines().collect::<Vec<_>>(),
+        vec!["lib.rs (14 bytes)"],
+        "{}",
+        listing.text
+    );
+
+    let globbed = child_host
+        .execute(&provider_call("glob", json!({"pattern": "src/*.rs"})))
+        .await;
+    assert_eq!(globbed.status, ToolStatus::Succeeded, "{globbed:?}");
+    assert_eq!(globbed.text, "src/lib.rs");
+
+    // The child host keeps the exact closed scope: a process family is still
+    // refused before policy or dispatch.
+    let exec = child_host
+        .execute(&provider_call("exec", json!({"cmd": "printf not-run"})))
+        .await;
+    assert_ne!(exec.status, ToolStatus::Succeeded, "{exec:?}");
+    assert!(!exec.executed);
 }
 
 #[test]

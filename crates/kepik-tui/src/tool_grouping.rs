@@ -116,7 +116,7 @@ pub(crate) fn tool_noun(name: &str) -> String {
         "grep" => "grep".into(),
         "glob" => "glob".into(),
         "fetch" => "fetch".into(),
-        "list" => "list".into(),
+        "list" | "list_dir" => "list".into(),
         "search" => "search".into(),
         other => other.into(),
     }
@@ -143,7 +143,7 @@ pub(crate) fn is_quiet_tool_call(name: &str, _has_diff: bool) -> bool {
     let tool = name.split_ascii_whitespace().next().unwrap_or("");
     match tool.to_ascii_lowercase().as_str() {
         "exec" | "spawn" | "computer" | "proc" | "write" | "edit" => false,
-        "read" | "search" | "fetch" | "list" | "glob" | "grep" => true,
+        "read" | "search" | "fetch" | "list" | "list_dir" | "glob" | "grep" => true,
         _ => false,
     }
 }

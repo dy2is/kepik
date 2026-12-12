@@ -78,14 +78,18 @@ impl EffectsScope {
         }
         match self {
             EffectsScope::None => {
-                descriptor.name == "read" && descriptor.effect == ToolEffect::ReadOnly
+                (descriptor.name == "read"
+                    || matches!(descriptor.name.as_str(), "glob" | "grep" | "list_dir"))
+                    && descriptor.effect == ToolEffect::ReadOnly
             }
             EffectsScope::WriteEdit => {
-                matches!(descriptor.name.as_str(), "read" | "write" | "edit")
+                (matches!(descriptor.name.as_str(), "read" | "write" | "edit")
                     && matches!(
                         descriptor.effect,
                         ToolEffect::ReadOnly | ToolEffect::WorkspaceMutation
-                    )
+                    ))
+                    || (matches!(descriptor.name.as_str(), "glob" | "grep" | "list_dir")
+                        && descriptor.effect == ToolEffect::ReadOnly)
             }
         }
     }
@@ -96,8 +100,13 @@ impl EffectsScope {
     /// workspace tool host.
     pub fn admits_name(self, name: &str) -> bool {
         match self {
-            EffectsScope::None => name == "read",
-            EffectsScope::WriteEdit => matches!(name, "read" | "write" | "edit"),
+            EffectsScope::None => matches!(name, "read" | "glob" | "grep" | "list_dir"),
+            EffectsScope::WriteEdit => {
+                matches!(
+                    name,
+                    "read" | "write" | "edit" | "glob" | "grep" | "list_dir"
+                )
+            }
         }
     }
 
@@ -210,6 +219,67 @@ pub fn builtin_descriptors_with(
                         "maximum": 20000,
                         "description": "Maximum number of lines."
                     }
+                }),
+            ),
+            tool_result_schema(),
+            ToolEffect::ReadOnly,
+            true,
+            false,
+            None,
+        ),
+        descriptor(
+            "glob",
+            "Find workspace files by glob pattern (`*`, `**`, `?`) without modifying anything.",
+            object_schema(
+                &["pattern"],
+                json!({
+                    "pattern": bounded_string(1, 1024, "Rooted-relative glob pattern; ** spans directories. Matched against the path relative to the search directory; a pattern without / also matches the basename at any depth. Absolute and .. patterns are refused; at most 64 components."),
+                    "path": bounded_string(1, 4096, "Rooted-relative search directory; the workspace root when omitted."),
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of matches reported."
+                    }
+                }),
+            ),
+            tool_result_schema(),
+            ToolEffect::ReadOnly,
+            true,
+            false,
+            None,
+        ),
+        descriptor(
+            "grep",
+            "Search a regular expression across workspace text files without modifying anything.",
+            object_schema(
+                &["pattern"],
+                json!({
+                    "pattern": bounded_string(1, 1024, "Regular expression matched against each line."),
+                    "path": bounded_string(1, 4096, "Rooted-relative search directory; the workspace root when omitted."),
+                    "glob": bounded_string(1, 1024, "Optional include filter using glob syntax; matched against the path relative to the search directory, and a filter without / also matches the basename at any depth. Absolute and .. filters are refused; at most 64 components."),
+                    "case_insensitive": {"type": "boolean"},
+                    "max_matches": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of matching lines reported."
+                    }
+                }),
+            ),
+            tool_result_schema(),
+            ToolEffect::ReadOnly,
+            true,
+            false,
+            None,
+        ),
+        descriptor(
+            "list_dir",
+            "List one directory level inside the workspace without modifying anything.",
+            object_schema(
+                &[],
+                json!({
+                    "path": bounded_string(1, 4096, "Rooted-relative directory; the workspace root when omitted.")
                 }),
             ),
             tool_result_schema(),
@@ -546,6 +616,21 @@ mod tests {
         assert!(first
             .iter()
             .any(|tool| tool.name == "read" && tool.available));
+        // Slice 1.1: the read-only discovery family rides with `read` in the
+        // default scope; it is available and carries no approval.
+        assert_eq!(
+            first
+                .iter()
+                .filter(|tool| matches!(tool.name.as_str(), "glob" | "grep" | "list_dir"))
+                .map(|tool| (tool.name.as_str(), tool.available, tool.approval_required))
+                .collect::<Vec<_>>(),
+            [
+                ("glob", true, false),
+                ("grep", true, false),
+                ("list_dir", true, false)
+            ],
+            "the discovery family must be available and approval-free in the default scope"
+        );
     }
 
     #[test]
@@ -606,7 +691,10 @@ mod tests {
             .filter(|tool| tool.available)
             .map(|tool| tool.name.as_str())
             .collect();
-        assert_eq!(available, ["read", "edit", "write"]);
+        assert_eq!(
+            available,
+            ["read", "glob", "grep", "list_dir", "edit", "write"]
+        );
         // Process and network families stay unavailable in every scope.
         for name in ["exec", "proc", "fetch"] {
             let descriptor = builtin_descriptor(name).expect("registered");

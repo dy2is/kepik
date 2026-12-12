@@ -259,7 +259,10 @@ async fn staged_write_and_edit_advertise_scoped_tools_require_approval_and_recor
         .result
         .unwrap();
     assert_eq!(caps["effects_posture"], json!("staged"));
-    assert_eq!(caps["enabled_tools"], json!(["read", "edit", "write"]));
+    assert_eq!(
+        caps["enabled_tools"],
+        json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+    );
     assert_eq!(caps["approval_required_tools"], json!(["edit", "write"]));
     assert_eq!(caps["effects_ready"], json!(true));
     assert!(caps["effects_blocked_reason"].is_null());
@@ -364,7 +367,10 @@ async fn staged_write_and_edit_advertise_scoped_tools_require_approval_and_recor
         .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     advertised_names.sort_unstable();
-    assert_eq!(advertised_names, vec!["edit", "read", "write"]);
+    assert_eq!(
+        advertised_names,
+        vec!["edit", "glob", "grep", "list_dir", "read", "write"]
+    );
     for forbidden in ["exec", "proc", "fetch", "search", "scrape", "py", "ask"] {
         assert!(
             !advertised_names.iter().any(|name| name == forbidden),
