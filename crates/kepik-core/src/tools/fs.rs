@@ -1,4 +1,6 @@
-use crate::tools::capability::{ResolvedParent, RootedDir};
+#[cfg(not(windows))]
+use crate::tools::capability::ResolvedParent;
+use crate::tools::capability::RootedDir;
 use fs2::FileExt;
 use similar::TextDiff;
 use std::fs;
@@ -6,6 +8,275 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
+
+/// Platform-independent Windows path and lexical containment helpers.
+///
+/// Always compiled on every target so Windows escape vectors, verbatim prefix
+/// normalization, case-insensitive root containment, and NTFS reparse-point
+/// attribute checks can be tested directly on Linux CI as well as enforced at
+/// runtime on Windows.
+pub mod windows_containment {
+    use std::io::{self, ErrorKind};
+
+    /// Win32 `FILE_ATTRIBUTE_REPARSE_POINT` (0x0400): set on NTFS symlinks,
+    /// directory junctions, mount points, and AppExecLinks.
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    /// Win32 `FILE_ATTRIBUTE_DEVICE` (0x0040): reserved for system devices.
+    pub const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
+
+    /// Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (0x0020_0000): instruct
+    /// `CreateFileW` not to follow a reparse point on open, closing the TOCTOU
+    /// window between `symlink_metadata` and `OpenOptions::open`.
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    const RESERVED_DOS_DEVICES: [&str; 24] = [
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+        "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+        "LPT8", "LPT9",
+    ];
+
+    /// Return `true` if a Win32 file-attributes bitmask marks a reparse point
+    /// (NTFS symlink, directory junction, volume mount point, etc.).
+    pub const fn is_reparse_point(file_attributes: u32) -> bool {
+        (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    /// Return `true` if a Win32 file-attributes bitmask marks a system device.
+    pub const fn is_device_attribute(file_attributes: u32) -> bool {
+        (file_attributes & FILE_ATTRIBUTE_DEVICE) != 0
+    }
+
+    /// Return `true` if a single path component names a reserved DOS device
+    /// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, `CONIN$`,
+    /// `CONOUT$`, or superscript COM/LPT variants), with or without extensions
+    /// or trailing spaces.
+    pub fn is_reserved_dos_device_name(component: &str) -> bool {
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or(component)
+            .trim_end_matches(' ');
+        if RESERVED_DOS_DEVICES
+            .iter()
+            .any(|device| stem.eq_ignore_ascii_case(device))
+        {
+            return true;
+        }
+        matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "COM\u{00B9}"
+                | "COM\u{00B2}"
+                | "COM\u{00B3}"
+                | "LPT\u{00B9}"
+                | "LPT\u{00B2}"
+                | "LPT\u{00B3}"
+        )
+    }
+
+    /// Validate a relative path against all Windows path-escape classes and
+    /// return its clean, non-empty path components.
+    ///
+    /// Rejects:
+    /// - empty paths, NUL bytes, and ASCII control characters (`< 0x20`)
+    /// - absolute / rooted paths (`/foo`, `\foo`)
+    /// - UNC paths (`\\server\share`, `//server/share`)
+    /// - device and verbatim prefixes (`\\?\`, `\\.\`, `\??\`)
+    /// - drive-letter and drive-relative prefixes (`C:\foo`, `C:/foo`, `C:foo`)
+    /// - NTFS Alternate Data Streams (`file.txt:stream`, `file.txt::$DATA`)
+    /// - parent directory traversal (`..`)
+    /// - illegal Windows filename characters (`< > : " | ? *`)
+    /// - trailing dots or spaces (which Win32 silently strips)
+    /// - reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
+    ///   `LPT1`-`LPT9`, with or without extensions)
+    pub fn validate_windows_relative_path(path: &str) -> io::Result<Vec<String>> {
+        if path.is_empty() || path.contains('\0') {
+            return Err(denied("empty or NUL path"));
+        }
+        if path.bytes().any(|byte| byte < 0x20) {
+            return Err(denied("path contains control character"));
+        }
+        if path.starts_with(r"\\?\")
+            || path.starts_with(r"\\.\")
+            || path.starts_with(r"\??\")
+            || path.starts_with("//?/")
+            || path.starts_with("//./")
+        {
+            return Err(denied("Windows device or verbatim prefix is not allowed"));
+        }
+        if path.starts_with(r"\\") || path.starts_with("//") {
+            return Err(denied("UNC path is not allowed"));
+        }
+        if path.starts_with('/') || path.starts_with('\\') {
+            return Err(denied("absolute or rooted path is not allowed"));
+        }
+        let bytes = path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(denied("Windows drive prefix is not allowed"));
+        }
+
+        let mut components = Vec::new();
+        for segment in path.split(['/', '\\']) {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                return Err(denied("parent traversal is not allowed"));
+            }
+            if segment.contains(':') {
+                return Err(denied(
+                    "alternate data stream or drive specifier is not allowed",
+                ));
+            }
+            if segment
+                .chars()
+                .any(|ch| matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+            {
+                return Err(denied(
+                    "path component contains invalid Windows filename character",
+                ));
+            }
+            if segment.ends_with('.') || segment.ends_with(' ') {
+                return Err(denied("path component has unsafe trailing dot or space"));
+            }
+            if is_reserved_dos_device_name(segment) {
+                return Err(denied("reserved Windows device name is not allowed"));
+            }
+            components.push(segment.to_owned());
+        }
+
+        if components.is_empty() {
+            return Err(denied("path has no filename"));
+        }
+        Ok(components)
+    }
+
+    /// Normalize a Windows path string by stripping `\\?\` (and converting
+    /// `\\?\UNC\` to `\\`), unifying separators to `\`, collapsing repeated
+    /// internal separators, and trimming trailing separators (except on a
+    /// drive root such as `C:\`).
+    pub fn normalize_windows_verbatim_path(path: &str) -> String {
+        let unified = path.replace('/', "\\");
+        let stripped = if let Some(rest) = unified.strip_prefix(r"\\?\") {
+            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+                format!(r"\\{}", &rest[4..])
+            } else {
+                rest.to_owned()
+            }
+        } else {
+            unified
+        };
+
+        let is_unc = stripped.starts_with(r"\\");
+        let body = if is_unc {
+            stripped.trim_start_matches('\\')
+        } else {
+            stripped.as_str()
+        };
+
+        let mut collapsed = String::with_capacity(stripped.len());
+        if is_unc {
+            collapsed.push_str(r"\\");
+        }
+        let mut prev_slash = false;
+        for ch in body.chars() {
+            if ch == '\\' {
+                if !prev_slash {
+                    collapsed.push('\\');
+                }
+                prev_slash = true;
+            } else {
+                collapsed.push(ch);
+                prev_slash = false;
+            }
+        }
+
+        let bytes = collapsed.as_bytes();
+        let is_drive_root = bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if !is_drive_root {
+            while collapsed.ends_with('\\') && (!is_unc || collapsed.len() > 2) {
+                collapsed.pop();
+            }
+        }
+        collapsed
+    }
+
+    /// Return `true` iff `candidate` is lexically equal to or strictly beneath
+    /// `root` under Windows case-insensitive path-boundary rules after
+    /// normalizing `\\?\` / `\\?\UNC\` verbatim prefixes.
+    ///
+    /// Rejects prefix confusion (`C:\work` vs `C:\workspace`), cross-drive
+    /// paths (`C:` vs `D:`), UNC/drive mismatches, device namespaces (`\\.\`),
+    /// NUL bytes, and any unnormalized `.` or `..` components.
+    pub fn is_contained_in_windows_root(root: &str, candidate: &str) -> bool {
+        if root.is_empty()
+            || candidate.is_empty()
+            || root.contains('\0')
+            || candidate.contains('\0')
+        {
+            return false;
+        }
+        if is_device_namespace(root) || is_device_namespace(candidate) {
+            return false;
+        }
+
+        let norm_root = normalize_windows_verbatim_path(root);
+        let norm_candidate = normalize_windows_verbatim_path(candidate);
+
+        let Some((root_unc, root_parts)) = split_normalized_windows_path(&norm_root) else {
+            return false;
+        };
+        let Some((cand_unc, cand_parts)) = split_normalized_windows_path(&norm_candidate) else {
+            return false;
+        };
+        if root_unc != cand_unc || cand_parts.len() < root_parts.len() {
+            return false;
+        }
+        root_parts
+            .iter()
+            .zip(cand_parts.iter())
+            .all(|(r, c)| r.to_lowercase() == c.to_lowercase())
+    }
+
+    fn is_device_namespace(path: &str) -> bool {
+        path.starts_with(r"\\.\")
+            || path.starts_with(r"\??\")
+            || path.starts_with("//./")
+            || path.starts_with("/??/")
+    }
+
+    fn split_normalized_windows_path(path: &str) -> Option<(bool, Vec<&str>)> {
+        if let Some(rest) = path.strip_prefix(r"\\") {
+            let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+            if parts.len() < 2 || parts.iter().any(|s| *s == "." || *s == "..") {
+                return None;
+            }
+            return Some((true, parts));
+        }
+
+        let bytes = path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            // Require either bare `C:` or `C:\...` (reject drive-relative `C:foo`).
+            if bytes.len() > 2 && bytes[2] != b'\\' {
+                return None;
+            }
+            let parts: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() || parts.iter().any(|s| *s == "." || *s == "..") {
+                return None;
+            }
+            return Some((false, parts));
+        }
+
+        None
+    }
+
+    fn denied(message: &str) -> io::Error {
+        io::Error::new(ErrorKind::PermissionDenied, message)
+    }
+}
 
 const DEFAULT_READ_LIMIT: usize = 400;
 const MAX_READ_LIMIT: usize = 20_000;
@@ -62,6 +333,8 @@ impl FsTool {
                 "workspace is not a directory",
             ));
         }
+        #[cfg(windows)]
+        verify_windows_no_reparse_dir(&root)?;
         let rooted = Arc::new(RootedDir::new(root.clone())?);
         Ok(Self {
             workspace_root: root,
@@ -83,7 +356,14 @@ impl FsTool {
     /// capability instead of re-pinning the root by path per call. The
     /// duplicate is a fresh owned descriptor over the same directory entry.
     pub(crate) fn dup_rooted_dir(&self) -> io::Result<crate::tools::capability::RootedDir> {
-        self.rooted.dup()
+        #[cfg(target_os = "linux")]
+        {
+            self.rooted.dup()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            RootedDir::new(self.workspace_root.clone())
+        }
     }
 
     /// Check that the configured path still names the directory opened for
@@ -105,11 +385,15 @@ impl FsTool {
                 "open workspace no longer matches its configured path",
             ))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            verify_windows_root_path(&self.workspace_root)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Err(io::Error::new(
                 ErrorKind::Unsupported,
-                "pinned workspace containment is only available on Linux",
+                "pinned workspace containment is only available on Linux and Windows",
             ))
         }
     }
@@ -120,10 +404,19 @@ impl FsTool {
     /// effect authority; reads and edits retain the component-wise directory
     /// handles produced by `RootedDir` instead.
     pub fn resolve(&self, path: &str) -> io::Result<PathBuf> {
-        let resolved = self.rooted.resolve_parent(path)?;
-        let file = open_regular_read_handle(&resolved)?;
-        reject_hard_link_for_mutation(&file, HardLinkUse::Read)?;
-        Ok(resolved.display_path)
+        #[cfg(windows)]
+        {
+            let resolved = resolve_windows_parent(&self.workspace_root, path)?;
+            let _file = open_windows_regular_read(&resolved)?;
+            Ok(resolved.display_path)
+        }
+        #[cfg(not(windows))]
+        {
+            let resolved = self.rooted.resolve_parent(path)?;
+            let file = open_regular_read_handle(&resolved)?;
+            reject_hard_link_for_mutation(&file, HardLinkUse::Read)?;
+            Ok(resolved.display_path)
+        }
     }
 
     /// Resolve a relative create destination's parent.
@@ -131,8 +424,43 @@ impl FsTool {
     /// The returned pathname is diagnostic only. Effectful operations use the
     /// retained directory descriptor so a symlink swap cannot redirect them.
     pub fn resolve_for_create(&self, path: &str) -> io::Result<PathBuf> {
-        let resolved = self.rooted.resolve_parent(path)?;
-        Ok(resolved.display_path)
+        #[cfg(windows)]
+        {
+            let resolved = resolve_windows_parent(&self.workspace_root, path)?;
+            Ok(resolved.display_path)
+        }
+        #[cfg(not(windows))]
+        {
+            let resolved = self.rooted.resolve_parent(path)?;
+            Ok(resolved.display_path)
+        }
+    }
+
+    /// Ensure a relative subdirectory chain exists beneath the workspace root
+    /// without traversing or following symlinks or NTFS reparse points.
+    pub fn ensure_dir_all(&self, relative_dir: &str) -> io::Result<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let components = crate::tools::capability::validate_relative(relative_dir)?;
+            let _dir = self.rooted.ensure_dir_all(relative_dir)?;
+            let mut display_path = self.workspace_root.clone();
+            for component in components {
+                display_path.push(component);
+            }
+            Ok(display_path)
+        }
+        #[cfg(windows)]
+        {
+            windows_ensure_dir_all(&self.workspace_root, relative_dir)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = relative_dir;
+            Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "race-resistant filesystem containment is unavailable on this platform",
+            ))
+        }
     }
 
     pub fn edit_file(
@@ -141,25 +469,82 @@ impl FsTool {
         expected: &str,
         replacement: &str,
     ) -> io::Result<EditResult> {
-        let resolved = self.rooted.resolve_parent(path)?;
-        let lock = open_lock(&resolved)?;
+        #[cfg(windows)]
+        {
+            self.edit_file_windows(path, expected, replacement)
+        }
+        #[cfg(not(windows))]
+        {
+            let resolved = self.rooted.resolve_parent(path)?;
+            let lock = open_lock(&resolved)?;
+            lock.lock_exclusive()?;
+
+            // The hard-link policy is deliberately asymmetric: reads are pinned to
+            // an already-open inode and are safe, while mutation refuses nlink > 1.
+            // Replacing one name of a multiply-linked inode would silently split the
+            // names and make rollback/publish semantics ambiguous.
+            let mut target = match open_regular_read_handle(&resolved) {
+                Ok(file) => {
+                    reject_hard_link_for_mutation(&file, HardLinkUse::Mutation)?;
+                    Some(TargetSnapshot::from_file(file)?)
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let old = match target.as_mut() {
+                Some(snapshot) => read_utf8(&mut snapshot.file)?,
+                None => String::new(),
+            };
+            if old != expected {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "edit precondition failed; file was not changed",
+                ));
+            }
+            let diff = TextDiff::from_lines(old.as_str(), replacement)
+                .unified_diff()
+                .header(path, path)
+                .to_string();
+
+            // Refuse if the resolved parent was moved out of the root after the
+            // component-wise walk. All subsequent operations use this held fd.
+            self.rooted
+                .ensure_parent_is_beneath_root(&resolved.directory)?;
+            atomic_replace(
+                &resolved,
+                replacement.as_bytes(),
+                target.as_ref(),
+                fs::File::sync_all,
+            )?;
+            FileExt::unlock(&lock).map_err(after_publication)?;
+            Ok(EditResult {
+                path: resolved.display_path,
+                diff,
+                bytes_written: replacement.len(),
+            })
+        }
+    }
+
+    #[cfg(windows)]
+    fn edit_file_windows(
+        &self,
+        path: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> io::Result<EditResult> {
+        let resolved = resolve_windows_parent(&self.workspace_root, path)?;
+        let lock = windows_open_lock(&resolved)?;
         lock.lock_exclusive()?;
 
-        // The hard-link policy is deliberately asymmetric: reads are pinned to
-        // an already-open inode and are safe, while mutation refuses nlink > 1.
-        // Replacing one name of a multiply-linked inode would silently split the
-        // names and make rollback/publish semantics ambiguous.
-        let mut target = match open_regular_read_handle(&resolved) {
-            Ok(file) => {
-                reject_hard_link_for_mutation(&file, HardLinkUse::Mutation)?;
-                Some(TargetSnapshot::from_file(file)?)
+        let (old, existed) = match open_windows_regular_read(&resolved) {
+            Ok(mut file) => {
+                let content = read_utf8(&mut file)?;
+                // Close the target handle before atomic replacement on Windows.
+                drop(file);
+                (content, true)
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) if error.kind() == ErrorKind::NotFound => (String::new(), false),
             Err(error) => return Err(error),
-        };
-        let old = match target.as_mut() {
-            Some(snapshot) => read_utf8(&mut snapshot.file)?,
-            None => String::new(),
         };
         if old != expected {
             return Err(io::Error::new(
@@ -172,15 +557,11 @@ impl FsTool {
             .header(path, path)
             .to_string();
 
-        // Refuse if the resolved parent was moved out of the root after the
-        // component-wise walk. All subsequent operations use this held fd.
-        self.rooted
-            .ensure_parent_is_beneath_root(&resolved.directory)?;
-        atomic_replace(
+        windows_atomic_replace(
+            &self.workspace_root,
             &resolved,
             replacement.as_bytes(),
-            target.as_ref(),
-            fs::File::sync_all,
+            existed,
         )?;
         FileExt::unlock(&lock).map_err(after_publication)?;
         Ok(EditResult {
@@ -191,70 +572,40 @@ impl FsTool {
     }
 
     pub fn read_file(&self, path: &str, max_lines: usize) -> io::Result<String> {
-        let resolved = match self.rooted.resolve_parent(path) {
-            Ok(resolved) => resolved,
-            Err(error) => return Err(read_error(path, error)),
-        };
-        let file = match open_regular_read_handle(&resolved) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(missing_file_error(&resolved));
-            }
-            Err(error) => return Err(error),
-        };
-        reject_hard_link_for_mutation(&file, HardLinkUse::Read)?;
-
-        // The opened descriptor is the authority. Parent and final-component
-        // symlink swaps cannot redirect a read after this point.
-        let limit = max_lines.clamp(1, MAX_READ_LIMIT);
-        let mut bytes = Vec::new();
-        file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)?;
-        let capped = bytes.len() as u64 > MAX_READ_BYTES;
-        if capped {
-            bytes.truncate(MAX_READ_BYTES as usize);
-        }
-        let content = match String::from_utf8(bytes) {
-            Ok(content) => content,
-            Err(error) if capped => {
-                let valid_bytes = error.utf8_error().valid_up_to();
-                String::from_utf8(error.into_bytes()[..valid_bytes].to_vec())
-                    .expect("valid_up_to identifies a valid UTF-8 prefix")
-            }
-            Err(_) => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "read target is not UTF-8",
-                ));
-            }
-        };
-        let total = content.lines().count();
-        let shown = total.min(limit);
-        let mut output = format!(
-            "{}  ({} lines, showing 1-{})",
-            resolved.display_path.display(),
-            total,
-            shown
-        );
-        if total == 0 {
-            output.push_str("\n(empty file)");
-        } else {
-            output.push('\n');
-            for (index, line) in content.lines().take(shown).enumerate() {
-                let _width = UnicodeWidthStr::width(line);
-                if index > 0 {
-                    output.push('\n');
+        #[cfg(windows)]
+        {
+            let resolved = match resolve_windows_parent(&self.workspace_root, path) {
+                Ok(resolved) => resolved,
+                Err(error) => return Err(read_error(path, error)),
+            };
+            let file = match open_windows_regular_read(&resolved) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(windows_missing_file_error(&resolved));
                 }
-                output.push_str(&format!("{:>5}\t{line}", index + 1));
-            }
+                Err(error) => return Err(error),
+            };
+            format_read_output(file, &resolved.display_path, max_lines)
         }
-        if capped {
-            output.push_str(&format!(
-                "\n... (truncated: file larger than {MAX_READ_BYTES} bytes)"
-            ));
-        } else if total > shown {
-            output.push_str(&format!("\n... (truncated after {limit} lines)"));
+        #[cfg(not(windows))]
+        {
+            let resolved = match self.rooted.resolve_parent(path) {
+                Ok(resolved) => resolved,
+                Err(error) => return Err(read_error(path, error)),
+            };
+            let file = match open_regular_read_handle(&resolved) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(missing_file_error(&resolved));
+                }
+                Err(error) => return Err(error),
+            };
+            reject_hard_link_for_mutation(&file, HardLinkUse::Read)?;
+
+            // The opened descriptor is the authority. Parent and final-component
+            // symlink swaps cannot redirect a read after this point.
+            format_read_output(file, &resolved.display_path, max_lines)
         }
-        Ok(output)
     }
 
     pub fn default_read_limit() -> usize {
@@ -264,6 +615,58 @@ impl FsTool {
     pub fn max_read_limit() -> usize {
         MAX_READ_LIMIT
     }
+}
+
+fn format_read_output(file: fs::File, display_path: &Path, max_lines: usize) -> io::Result<String> {
+    let limit = max_lines.clamp(1, MAX_READ_LIMIT);
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)?;
+    let capped = bytes.len() as u64 > MAX_READ_BYTES;
+    if capped {
+        bytes.truncate(MAX_READ_BYTES as usize);
+    }
+    let content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(error) if capped => {
+            let valid_bytes = error.utf8_error().valid_up_to();
+            String::from_utf8(error.into_bytes()[..valid_bytes].to_vec())
+                .expect("valid_up_to identifies a valid UTF-8 prefix")
+        }
+        Err(_) => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "read target is not UTF-8",
+            ));
+        }
+    };
+    let total = content.lines().count();
+    let shown = total.min(limit);
+    let mut output = format!(
+        "{}  ({} lines, showing 1-{})",
+        display_path.display(),
+        total,
+        shown
+    );
+    if total == 0 {
+        output.push_str("\n(empty file)");
+    } else {
+        output.push('\n');
+        for (index, line) in content.lines().take(shown).enumerate() {
+            let _width = UnicodeWidthStr::width(line);
+            if index > 0 {
+                output.push('\n');
+            }
+            output.push_str(&format!("{:>5}\t{line}", index + 1));
+        }
+    }
+    if capped {
+        output.push_str(&format!(
+            "\n... (truncated: file larger than {MAX_READ_BYTES} bytes)"
+        ));
+    } else if total > shown {
+        output.push_str(&format!("\n... (truncated after {limit} lines)"));
+    }
+    Ok(output)
 }
 
 fn read_error(path: &str, error: io::Error) -> io::Error {
@@ -277,6 +680,7 @@ fn read_error(path: &str, error: io::Error) -> io::Error {
 /// Build a missing-file error with near matches listed from the pinned parent
 /// directory. Listing is done through the held directory fd, so it cannot be
 /// redirected by a later rename or symlink swap of the parent path.
+#[cfg(not(windows))]
 fn missing_file_error(resolved: &ResolvedParent) -> io::Error {
     let requested = &resolved.display_path;
     let mut message = format!("error: no such file: {}", requested.display());
@@ -287,6 +691,7 @@ fn missing_file_error(resolved: &ResolvedParent) -> io::Error {
     io::Error::new(ErrorKind::NotFound, message)
 }
 
+#[cfg(not(windows))]
 fn list_suggestions(resolved: &ResolvedParent, requested: &Path) -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
@@ -301,26 +706,7 @@ fn list_suggestions(resolved: &ResolvedParent, requested: &Path) -> Vec<String> 
                 Ok(listing) => listing,
                 Err(_) => return Vec::new(),
             };
-        let path_len = requested.to_string_lossy().len().max(1);
-        let mut near = listing
-            .filter_map(Result::ok)
-            .map(|entry| {
-                let candidate = parent.join(entry.file_name());
-                let distance =
-                    edit_distance(&requested.to_string_lossy(), &candidate.to_string_lossy());
-                (distance, candidate)
-            })
-            .filter(|(distance, _)| 1.0 - (*distance as f64 / path_len as f64) >= 0.6)
-            .collect::<Vec<_>>();
-        near.sort_by(|(left_distance, left_path), (right_distance, right_path)| {
-            left_distance
-                .cmp(right_distance)
-                .then_with(|| right_path.cmp(left_path))
-        });
-        near.into_iter()
-            .take(3)
-            .map(|(_, candidate)| candidate.to_string_lossy().into_owned())
-            .collect()
+        rank_suggestions(listing, parent, requested)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -329,6 +715,31 @@ fn list_suggestions(resolved: &ResolvedParent, requested: &Path) -> Vec<String> 
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn rank_suggestions(listing: fs::ReadDir, parent: &Path, requested: &Path) -> Vec<String> {
+    let path_len = requested.to_string_lossy().len().max(1);
+    let mut near = listing
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let candidate = parent.join(entry.file_name());
+            let distance =
+                edit_distance(&requested.to_string_lossy(), &candidate.to_string_lossy());
+            (distance, candidate)
+        })
+        .filter(|(distance, _)| 1.0 - (*distance as f64 / path_len as f64) >= 0.6)
+        .collect::<Vec<_>>();
+    near.sort_by(|(left_distance, left_path), (right_distance, right_path)| {
+        left_distance
+            .cmp(right_distance)
+            .then_with(|| right_path.cmp(left_path))
+    });
+    near.into_iter()
+        .take(3)
+        .map(|(_, candidate)| candidate.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", windows))]
 fn edit_distance(left: &str, right: &str) -> usize {
     let right = right.chars().collect::<Vec<_>>();
     let mut previous = (0..=right.len()).collect::<Vec<_>>();
@@ -347,12 +758,14 @@ fn edit_distance(left: &str, right: &str) -> usize {
     previous[right.len()]
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Copy)]
 enum HardLinkUse {
     Read,
     Mutation,
 }
 
+#[cfg(not(windows))]
 fn reject_hard_link_for_mutation(file: &fs::File, usage: HardLinkUse) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -399,7 +812,7 @@ pub(crate) fn open_regular_read_handle(resolved: &ResolvedParent) -> io::Result<
     Ok(file)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn open_regular_read_handle(_resolved: &ResolvedParent) -> io::Result<fs::File> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
@@ -428,7 +841,7 @@ fn open_lock(resolved: &ResolvedParent) -> io::Result<fs::File> {
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn open_lock(_resolved: &ResolvedParent) -> io::Result<fs::File> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
@@ -436,6 +849,7 @@ fn open_lock(_resolved: &ResolvedParent) -> io::Result<fs::File> {
     ))
 }
 
+#[cfg(not(windows))]
 struct TargetSnapshot {
     file: fs::File,
     #[cfg(target_os = "linux")]
@@ -450,6 +864,7 @@ struct TargetSnapshot {
     gid: libc::gid_t,
 }
 
+#[cfg(not(windows))]
 impl TargetSnapshot {
     fn from_file(file: fs::File) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
@@ -667,7 +1082,7 @@ fn create_temp(resolved: &ResolvedParent) -> io::Result<(fs::File, std::ffi::OsS
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn atomic_replace(
     _resolved: &ResolvedParent,
     _bytes: &[u8],
@@ -678,6 +1093,337 @@ fn atomic_replace(
         ErrorKind::Unsupported,
         "race-resistant atomic replacement is unavailable on this platform",
     ))
+}
+
+#[cfg(windows)]
+struct WindowsResolvedParent {
+    parent_dir: PathBuf,
+    name: String,
+    display_path: PathBuf,
+}
+
+#[cfg(windows)]
+fn verify_windows_no_reparse_dir(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    let metadata = fs::symlink_metadata(dir)?;
+    if metadata.file_type().is_symlink()
+        || windows_containment::is_reparse_point(metadata.file_attributes())
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to traverse Windows symlink or reparse point",
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::NotADirectory,
+            "filesystem parent component is not a directory",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_root_path(workspace_root: &Path) -> io::Result<()> {
+    verify_windows_no_reparse_dir(workspace_root)?;
+    let canonical = fs::canonicalize(workspace_root)?;
+    verify_windows_no_reparse_dir(&canonical)?;
+    let expected =
+        windows_containment::normalize_windows_verbatim_path(&workspace_root.to_string_lossy());
+    let actual = windows_containment::normalize_windows_verbatim_path(&canonical.to_string_lossy());
+    if expected.to_lowercase() == actual.to_lowercase() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "open workspace no longer matches its configured path",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn ensure_windows_parent_contained(workspace_root: &Path, parent_dir: &Path) -> io::Result<()> {
+    verify_windows_root_path(workspace_root)?;
+    verify_windows_no_reparse_dir(parent_dir)?;
+    let canonical_root = fs::canonicalize(workspace_root)?;
+    let canonical_parent = fs::canonicalize(parent_dir)?;
+    verify_windows_no_reparse_dir(&canonical_parent)?;
+    if !windows_containment::is_contained_in_windows_root(
+        &canonical_root.to_string_lossy(),
+        &canonical_parent.to_string_lossy(),
+    ) {
+        return Err(invalid_path());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve_windows_parent(workspace_root: &Path, path: &str) -> io::Result<WindowsResolvedParent> {
+    let mut components = windows_containment::validate_windows_relative_path(path)?;
+    let name = components.pop().ok_or_else(invalid_path)?;
+    verify_windows_root_path(workspace_root)?;
+    let canonical_root = fs::canonicalize(workspace_root)?;
+
+    let mut current = canonical_root.clone();
+    let mut display_path = workspace_root.to_path_buf();
+    for component in components {
+        current.push(&component);
+        verify_windows_no_reparse_dir(&current)?;
+        display_path.push(&component);
+    }
+
+    let canonical_parent = fs::canonicalize(&current)?;
+    verify_windows_no_reparse_dir(&canonical_parent)?;
+    if !windows_containment::is_contained_in_windows_root(
+        &canonical_root.to_string_lossy(),
+        &canonical_parent.to_string_lossy(),
+    ) {
+        return Err(invalid_path());
+    }
+
+    display_path.push(&name);
+    Ok(WindowsResolvedParent {
+        parent_dir: canonical_parent,
+        name,
+        display_path,
+    })
+}
+
+#[cfg(windows)]
+fn windows_ensure_dir_all(workspace_root: &Path, relative_dir: &str) -> io::Result<PathBuf> {
+    let components = windows_containment::validate_windows_relative_path(relative_dir)?;
+    verify_windows_root_path(workspace_root)?;
+    let canonical_root = fs::canonicalize(workspace_root)?;
+
+    let mut current = canonical_root.clone();
+    let mut display_path = workspace_root.to_path_buf();
+    for component in components {
+        current.push(&component);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        verify_windows_no_reparse_dir(&current)?;
+        let canonical_current = fs::canonicalize(&current)?;
+        verify_windows_no_reparse_dir(&canonical_current)?;
+        if !windows_containment::is_contained_in_windows_root(
+            &canonical_root.to_string_lossy(),
+            &canonical_current.to_string_lossy(),
+        ) {
+            return Err(invalid_path());
+        }
+        current = canonical_current;
+        display_path.push(&component);
+    }
+    Ok(display_path)
+}
+
+#[cfg(windows)]
+fn open_windows_regular_read(resolved: &WindowsResolvedParent) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    let target = resolved.parent_dir.join(&resolved.name);
+    let metadata = fs::symlink_metadata(&target)?;
+    if metadata.file_type().is_symlink()
+        || windows_containment::is_reparse_point(metadata.file_attributes())
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to open Windows symlink or reparse point",
+        ));
+    }
+    if windows_containment::is_device_attribute(metadata.file_attributes()) || !metadata.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "filesystem target is not a regular file",
+        ));
+    }
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(windows_containment::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&target)?;
+    let open_meta = file.metadata()?;
+    if open_meta.file_type().is_symlink()
+        || windows_containment::is_reparse_point(open_meta.file_attributes())
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to open Windows symlink or reparse point",
+        ));
+    }
+    if windows_containment::is_device_attribute(open_meta.file_attributes()) || !open_meta.is_file()
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "filesystem target is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_open_lock(resolved: &WindowsResolvedParent) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    let lock_path = resolved
+        .parent_dir
+        .join(format!(".{}.kepik.lock", resolved.name));
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink()
+            || windows_containment::is_reparse_point(meta.file_attributes())
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing to open Windows symlink or reparse point lock file",
+            ));
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(windows_containment::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&lock_path)?;
+    let open_meta = file.metadata()?;
+    if open_meta.file_type().is_symlink()
+        || windows_containment::is_reparse_point(open_meta.file_attributes())
+        || !open_meta.is_file()
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to use non-regular Windows lock file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_create_temp(resolved: &WindowsResolvedParent) -> io::Result<(fs::File, PathBuf)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    for attempt in 0..TEMP_ATTEMPTS {
+        let suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!(
+                ".{}.{}.{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos()),
+                attempt
+            )
+        };
+        let temp_path = resolved
+            .parent_dir
+            .join(format!(".{}.kepik-tmp{suffix}", resolved.name));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(windows_containment::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&temp_path)
+        {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if meta.file_type().is_symlink()
+                    || windows_containment::is_reparse_point(meta.file_attributes())
+                {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "refusing to write to Windows reparse point temporary file",
+                    ));
+                }
+                return Ok((file, temp_path));
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "could not reserve a unique temporary file",
+    ))
+}
+
+#[cfg(windows)]
+fn windows_atomic_replace(
+    workspace_root: &Path,
+    resolved: &WindowsResolvedParent,
+    bytes: &[u8],
+    existed: bool,
+) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    ensure_windows_parent_contained(workspace_root, &resolved.parent_dir)?;
+    let (mut temp, temp_path) = windows_create_temp(resolved)?;
+    let target_path = resolved.parent_dir.join(&resolved.name);
+
+    let result = (|| {
+        temp.write_all(bytes)?;
+        temp.sync_all()?;
+        // Release the handle before renaming on Windows.
+        drop(temp);
+
+        ensure_windows_parent_contained(workspace_root, &resolved.parent_dir)?;
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || windows_containment::is_reparse_point(meta.file_attributes())
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "refusing to replace Windows symlink or reparse point",
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "filesystem target is not a regular file",
+                    ));
+                }
+                if !existed {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "target appeared concurrently during atomic creation",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if existed {
+                    return Err(io::Error::new(
+                        ErrorKind::WouldBlock,
+                        "target disappeared during atomic replacement",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+
+        fs::rename(&temp_path, &target_path)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn windows_missing_file_error(resolved: &WindowsResolvedParent) -> io::Error {
+    let requested = &resolved.display_path;
+    let mut message = format!("error: no such file: {}", requested.display());
+    let suggestions = match (requested.parent(), fs::read_dir(&resolved.parent_dir)) {
+        (Some(parent), Ok(listing)) => rank_suggestions(listing, parent, requested),
+        _ => Vec::new(),
+    };
+    if !suggestions.is_empty() {
+        message.push_str(&format!("\ndid you mean: {}", suggestions.join(", ")));
+    }
+    io::Error::new(ErrorKind::NotFound, message)
 }
 
 #[cfg(test)]
@@ -875,5 +1621,151 @@ mod tests {
     fn validate_relative_is_shared_with_component_walker() {
         assert!(crate::tools::capability::validate_relative("dir/file").is_ok());
         assert!(crate::tools::capability::validate_relative("/absolute").is_err());
+    }
+
+    #[test]
+    fn ensure_dir_all_creates_nested_directories_inside_workspace() {
+        let root = tempdir().unwrap();
+        let tool = FsTool::new(root.path()).unwrap();
+        let created = tool.ensure_dir_all("nested/deep/dir").unwrap();
+        assert!(created.is_dir());
+        assert!(tool.ensure_dir_all("../outside").is_err());
+    }
+
+    #[test]
+    fn windows_validator_accepts_clean_relative_paths() {
+        assert_eq!(
+            windows_containment::validate_windows_relative_path("src/main.rs").unwrap(),
+            vec!["src", "main.rs"]
+        );
+        assert_eq!(
+            windows_containment::validate_windows_relative_path(r"src\tools\fs.rs").unwrap(),
+            vec!["src", "tools", "fs.rs"]
+        );
+        assert_eq!(
+            windows_containment::validate_windows_relative_path("./a//b\\c.txt").unwrap(),
+            vec!["a", "b", "c.txt"]
+        );
+        // Non-reserved names that merely start with a DOS device prefix must pass.
+        assert_eq!(
+            windows_containment::validate_windows_relative_path("console/nullable/com10.rs")
+                .unwrap(),
+            vec!["console", "nullable", "com10.rs"]
+        );
+    }
+
+    #[test]
+    fn windows_validator_rejects_all_escape_classes() {
+        let cases = [
+            "",
+            ".",
+            "./",
+            "foo\0bar",
+            "foo\nbar.txt",
+            "../outside",
+            r"..\outside",
+            r"a\..\..\outside",
+            "/etc/passwd",
+            r"\Windows\System32\drivers\etc\hosts",
+            r"C:\Windows\System32\cmd.exe",
+            "C:/Windows/win.ini",
+            "c:relative.txt",
+            "C:",
+            r"\\server\share\file.txt",
+            "//server/share/file.txt",
+            r"\\?\C:\Windows\win.ini",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Windows\win.ini",
+            "file.txt:hidden",
+            "file.txt::$DATA",
+            "dir:stream/file.txt",
+            "trailing-dot.",
+            "trailing-space ",
+            "dir/file.txt.",
+            "dir/file.txt ",
+            "bad<name>.txt",
+            "bad|pipe.txt",
+            "bad?wild.txt",
+            "bad*star.txt",
+            "CON",
+            "con.txt",
+            "PRN",
+            "aux.rs",
+            "NUL.tar.gz",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.md",
+            "dir/CON.json",
+            "CONIN$",
+            "CONOUT$",
+        ];
+        for path in cases {
+            let err = windows_containment::validate_windows_relative_path(path)
+                .expect_err(&format!("expected rejection for {path:?}"));
+            assert_eq!(
+                err.kind(),
+                ErrorKind::PermissionDenied,
+                "wrong error kind for {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_root_containment_is_case_insensitive_and_normalizes_verbatim() {
+        assert!(windows_containment::is_contained_in_windows_root(
+            r"C:\Users\Dev\Work",
+            r"c:\users\dev\work\src\main.rs"
+        ));
+        assert!(windows_containment::is_contained_in_windows_root(
+            r"\\?\C:\Users\Dev\Work",
+            r"C:\Users\Dev\Work\src\main.rs"
+        ));
+        assert!(windows_containment::is_contained_in_windows_root(
+            r"C:\Users\Dev\Work",
+            r"\\?\C:\USERS\DEV\WORK"
+        ));
+        assert!(windows_containment::is_contained_in_windows_root(
+            r"\\?\UNC\filesrv\repo\work",
+            r"\\FILESRV\REPO\work\sub\file.rs"
+        ));
+        // Prefix boundary, cross-drive, traversal, and device namespace escapes must fail.
+        assert!(!windows_containment::is_contained_in_windows_root(
+            r"C:\Users\Dev\Work",
+            r"C:\Users\Dev\Workspace\file.rs"
+        ));
+        assert!(!windows_containment::is_contained_in_windows_root(
+            r"C:\Users\Dev\Work",
+            r"D:\Users\Dev\Work\file.rs"
+        ));
+        assert!(!windows_containment::is_contained_in_windows_root(
+            r"C:\Users\Dev\Work",
+            r"C:\Users\Dev\Work\..\Other\file.rs"
+        ));
+        assert!(!windows_containment::is_contained_in_windows_root(
+            r"C:\Users\Dev\Work",
+            r"\\.\C:\Users\Dev\Work\file.rs"
+        ));
+        assert!(!windows_containment::is_contained_in_windows_root(
+            r"C:\Users\Dev\Work",
+            r"\\filesrv\share\Work\file.rs"
+        ));
+    }
+
+    #[test]
+    fn windows_reparse_point_attribute_helper_detects_reparse_flag() {
+        assert!(!windows_containment::is_reparse_point(0));
+        assert!(!windows_containment::is_reparse_point(0x0000_0020)); // FILE_ATTRIBUTE_ARCHIVE
+        assert!(!windows_containment::is_reparse_point(0x0000_0010)); // FILE_ATTRIBUTE_DIRECTORY
+        assert!(windows_containment::is_reparse_point(
+            windows_containment::FILE_ATTRIBUTE_REPARSE_POINT
+        ));
+        assert!(windows_containment::is_reparse_point(
+            0x0000_0010 | windows_containment::FILE_ATTRIBUTE_REPARSE_POINT
+        ));
+        assert!(windows_containment::is_device_attribute(
+            windows_containment::FILE_ATTRIBUTE_DEVICE
+        ));
+        assert!(!windows_containment::is_device_attribute(0x0000_0080));
     }
 }
