@@ -324,6 +324,10 @@ impl PolicyEngine {
                 {
                     return reject("network host capability is not granted");
                 }
+                if context.workspace_write && context.mutation_approval == MutationApproval::Granted
+                {
+                    return PolicyDecision::Allow;
+                }
                 PolicyDecision::RequireApproval {
                     family: call.tool.clone(),
                     description: format!("{} execution", call.tool),

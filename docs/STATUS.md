@@ -1,3 +1,8 @@
+## 2026-12-12  Block 1 / Slice 1.2
+
+- Approved and implemented bounded, Bubblewrap-confined, journaled `exec` for `KEPIK_EFFECTS=project` only. `staged` and read-only postures remain process-refusing; `mode=rw` project children inherit the bounded executor.
+- Evidence: `cargo test -p kepik-core --test project_exec --locked` (six real Bubblewrap and fail-closed controls).
+
 # Kepik Verified Status
 
 **Snapshot date:** 2026-12-12

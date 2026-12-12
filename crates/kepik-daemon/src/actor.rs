@@ -2368,6 +2368,7 @@ impl SessionActor {
         payload.effects_scope = Some(match effective_scope {
             EffectsScope::None => "none".to_owned(),
             EffectsScope::WriteEdit => "write_edit".to_owned(),
+            EffectsScope::WriteEditExec => "write_edit_exec".to_owned(),
         });
 
         let event = DeepThinkWireEvent::Phase(payload.clone());

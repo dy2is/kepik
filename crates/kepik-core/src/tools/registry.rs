@@ -48,6 +48,8 @@ pub enum EffectsScope {
     None,
     /// The second slice: `read`, `write`, and `edit` only.
     WriteEdit,
+    /// Project effects: rooted filesystem effects plus bounded isolated exec.
+    WriteEditExec,
 }
 
 /// Explicit capability gates resolved once by the trusted product boundary.
@@ -82,14 +84,17 @@ impl EffectsScope {
                     || matches!(descriptor.name.as_str(), "glob" | "grep" | "list_dir"))
                     && descriptor.effect == ToolEffect::ReadOnly
             }
-            EffectsScope::WriteEdit => {
-                (matches!(descriptor.name.as_str(), "read" | "write" | "edit")
+            EffectsScope::WriteEdit | EffectsScope::WriteEditExec => {
+                ((matches!(descriptor.name.as_str(), "read" | "write" | "edit")
                     && matches!(
                         descriptor.effect,
                         ToolEffect::ReadOnly | ToolEffect::WorkspaceMutation
                     ))
                     || (matches!(descriptor.name.as_str(), "glob" | "grep" | "list_dir")
-                        && descriptor.effect == ToolEffect::ReadOnly)
+                        && descriptor.effect == ToolEffect::ReadOnly))
+                    || (self == EffectsScope::WriteEditExec
+                        && descriptor.name == "exec"
+                        && descriptor.effect == ToolEffect::Process)
             }
         }
     }
@@ -101,12 +106,14 @@ impl EffectsScope {
     pub fn admits_name(self, name: &str) -> bool {
         match self {
             EffectsScope::None => matches!(name, "read" | "glob" | "grep" | "list_dir"),
-            EffectsScope::WriteEdit => {
-                matches!(
-                    name,
-                    "read" | "write" | "edit" | "glob" | "grep" | "list_dir"
-                )
-            }
+            EffectsScope::WriteEdit => matches!(
+                name,
+                "read" | "write" | "edit" | "glob" | "grep" | "list_dir"
+            ),
+            EffectsScope::WriteEditExec => matches!(
+                name,
+                "read" | "write" | "edit" | "glob" | "grep" | "list_dir" | "exec"
+            ),
         }
     }
 
@@ -115,6 +122,7 @@ impl EffectsScope {
         match self {
             EffectsScope::None => "none",
             EffectsScope::WriteEdit => "write_edit",
+            EffectsScope::WriteEditExec => "write_edit_exec",
         }
     }
 }
@@ -204,7 +212,9 @@ pub fn builtin_descriptors_with(
     scope: impl Into<EffectsScope>,
     gates: ToolGates,
 ) -> Vec<ToolDescriptor> {
-    let write_edit = scope.into() == EffectsScope::WriteEdit;
+    let scope = scope.into();
+    let write_edit = matches!(scope, EffectsScope::WriteEdit | EffectsScope::WriteEditExec);
+    let exec = scope == EffectsScope::WriteEditExec;
     let mut descriptors = vec![
         descriptor(
             "read",
@@ -341,9 +351,9 @@ pub fn builtin_descriptors_with(
             ),
             tool_result_schema(),
             ToolEffect::Process,
-            false,
+            exec,
             true,
-            Some("process sandbox is not qualified for daemon use".into()),
+            (!exec).then(|| "bounded exec is available only in project effects".into()),
         ),
         descriptor(
             "proc",

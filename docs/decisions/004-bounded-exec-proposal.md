@@ -1,6 +1,6 @@
 # ADR-004 — Bounded, Bubblewrap-Confined, Journaled `exec` (Proposal)
 
-Status: **Proposed (awaiting explicit user approval)**
+Status: **Approved & Implemented (2026-12-12)**
 
 ## Context
 
@@ -41,3 +41,9 @@ Expose a bounded, Linux bubblewrap-confined, journaled `exec` tool **only** afte
 - Explicit user approval of this ADR and the exact `kepik launch` / `KEPIK_EFFECTS` opt-in surface.
 - Positive test: bounded workspace command runs inside `bwrap`, writes/tests inside the workspace, and records truthful exit-status & output-cap receipts.
 - Negative controls: real `bwrap` execution proves `~/.kepik`, `~/.kern`, outside-project paths, network egress (under `Isolated`), and `bwrap`-missing fallback are all refused fail-closed; timeout kills child process group and records `timed_out = true`.
+
+## Implementation record
+
+Slice 1.2 is implemented. `KEPIK_EFFECTS=project` alone selects `WriteEditExec`: the project host constructs `SandboxConfig::detect(..., NetworkMode::Isolated)` and `ProcessSupervisor`, then uses its existing `plan_shell` and supervised process path. `staged`, `off`, read-only sessions, and read-only children retain scopes that reject `exec`; a project `mode=rw` child is constructed with the same bounded supervisor while `mode=ro` remains read-only.
+
+Terminal `tool_result` receipts retain `exit_code`, `timed_out`, `cancelled`, and `output_truncated` as top-level durable fields in addition to result metadata. The integration target `project_exec` exercises actual Bubblewrap success, non-zero exit, path/state/network isolation, missing-backend refusal without host fallback, process-group timeout, and posture refusal.

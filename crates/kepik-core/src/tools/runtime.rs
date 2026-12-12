@@ -250,6 +250,30 @@ impl RuntimeToolHost {
             .with_context(context)
     }
 
+    /// Construct the approval-free project host with bounded bubblewrap exec.
+    pub fn for_project_with_exec(
+        journal: Arc<Mutex<Journal>>,
+        fs: FsTool,
+        session_id: impl Into<String>,
+        kepik_home: impl AsRef<std::path::Path>,
+    ) -> io::Result<Self> {
+        let session_id = session_id.into();
+        let output_dir = journal
+            .lock()
+            .expect("journal lock poisoned")
+            .session_dir()
+            .join("processes");
+        let sandbox = super::sandbox::SandboxConfig::detect(
+            fs.workspace_root(),
+            kepik_home,
+            super::sandbox::NetworkMode::Isolated,
+        )?;
+        let supervisor = ProcessSupervisor::new(sandbox, output_dir)?;
+        Ok(Self::for_project(journal, fs, session_id)
+            .with_effects_scope(EffectsScope::WriteEditExec)
+            .with_process_supervisor(supervisor))
+    }
+
     fn with_fs_and_approval_mode(
         journal: Arc<Mutex<Journal>>,
         fs: FsTool,
@@ -669,6 +693,15 @@ impl RuntimeToolHost {
             return result;
         }
         if let Some(scope) = self.effects_scope {
+            if call.tool == "exec" && scope != EffectsScope::WriteEditExec {
+                let mut result = ToolResult::rejected(
+                    &call,
+                    ToolErrorKind::Constraint,
+                    "exec requires the project effects scope; no effect was executed",
+                );
+                self.persist_non_effect(&call, &mut result, "refused", identity);
+                return result;
+            }
             if call.tool != "spawn" && !scope.admits_name(&call.tool) {
                 let mut result = ToolResult::rejected(
                     &call,
@@ -2731,10 +2764,13 @@ mod tests {
                     .expect("a scoped refusal must never wait for an approval");
             assert_eq!(result.status, ToolStatus::Rejected, "tool {name}");
             assert!(!result.executed, "tool {name} executed");
+            let expected_refusal = if name == "exec" {
+                "exec requires the project effects scope"
+            } else {
+                "not enabled in the write_edit effects scope"
+            };
             assert!(
-                result
-                    .text
-                    .contains("not enabled in the write_edit effects scope"),
+                result.text.contains(expected_refusal),
                 "tool {name}: {}",
                 result.text
             );

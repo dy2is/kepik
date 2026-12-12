@@ -1212,7 +1212,11 @@ impl Daemon {
     /// Configured post-synthesis [`EffectsScope`] derived from startup posture.
     pub(crate) fn configured_effects_scope(&self) -> EffectsScope {
         if self.config.effects.is_mutating() {
-            EffectsScope::WriteEdit
+            if self.config.effects == EffectsPosture::Project {
+                EffectsScope::WriteEditExec
+            } else {
+                EffectsScope::WriteEdit
+            }
         } else {
             EffectsScope::None
         }
@@ -1402,7 +1406,9 @@ impl Daemon {
             subagents: self.config.subagents,
         };
         let mut tools = builtin_descriptors_with(
-            if mutating {
+            if project {
+                EffectsScope::WriteEditExec
+            } else if mutating {
                 EffectsScope::WriteEdit
             } else {
                 EffectsScope::None
@@ -1473,7 +1479,7 @@ impl Daemon {
                 "thinking_effects_scope": "none",
             },
             "reason": if project {
-                "project effects: read, edit, and write inside the session workspace without per-write approval; exec, network, and paths outside the workspace are refused"
+                "project effects: rooted discovery, read, edit, write, and bounded bubblewrap-confined exec without per-command approval; network and outside paths are refused"
             } else if mutating {
                 "staged effects: only read, edit, and write inside the disposable workspace; every write/edit requires approval"
             } else {
@@ -3559,6 +3565,7 @@ impl Daemon {
                 tool_journal,
                 session_id,
                 self.config.approval_timeout(),
+                &self.config.kepik_home,
             )?
             .with_deepthink_guard(
                 self.config.deepthink_enabled(),
@@ -3597,7 +3604,11 @@ impl Daemon {
             let effective_scope = if thinking_locked {
                 EffectsScope::None
             } else {
-                EffectsScope::WriteEdit
+                if self.config.effects == EffectsPosture::Project {
+                    EffectsScope::WriteEditExec
+                } else {
+                    EffectsScope::WriteEdit
+                }
             };
             // Only the staged posture publishes approval gates; the project
             // posture has none to publish, so no broker is registered.
@@ -4255,8 +4266,9 @@ impl EffectsCapabilities {
     /// mutating posture; Off/On stay empty.
     pub(crate) const fn enabled_tools(self) -> &'static [&'static str] {
         match self.posture {
-            EffectsPosture::Staged | EffectsPosture::Project => {
-                &["read", "edit", "write", "glob", "grep", "list_dir"]
+            EffectsPosture::Staged => &["read", "edit", "write", "glob", "grep", "list_dir"],
+            EffectsPosture::Project => {
+                &["read", "edit", "write", "glob", "grep", "list_dir", "exec"]
             }
             EffectsPosture::Off | EffectsPosture::On => &[],
         }
@@ -4273,7 +4285,8 @@ impl EffectsCapabilities {
 
     pub(crate) const fn effect_families(self) -> &'static [&'static str] {
         match self.posture {
-            EffectsPosture::Staged | EffectsPosture::Project => &["workspace:rw"],
+            EffectsPosture::Staged => &["workspace:rw"],
+            EffectsPosture::Project => &["workspace:rw", "workspace:rw+process"],
             EffectsPosture::Off | EffectsPosture::On => &[],
         }
     }
@@ -4328,6 +4341,7 @@ fn build_scoped_effects_host(
     journal: Arc<Mutex<Journal>>,
     session_id: &str,
     approval_timeout: std::time::Duration,
+    kepik_home: &Path,
 ) -> io::Result<ScopedEffectsToolHost> {
     let (posture, host) = match root {
         ScopedEffectsRoot::Staged(root) => {
@@ -4346,7 +4360,12 @@ fn build_scoped_effects_host(
         }
         ScopedEffectsRoot::Project(files) => (
             EffectsPosture::Project,
-            RuntimeToolHost::for_project(journal, FsTool::clone(files), session_id),
+            RuntimeToolHost::for_project_with_exec(
+                journal,
+                FsTool::clone(files),
+                session_id,
+                kepik_home,
+            )?,
         ),
     };
     Ok(ScopedEffectsToolHost {
@@ -4485,7 +4504,11 @@ impl ToolHost for ScopedEffectsToolHost {
             && self.capabilities.allows("edit")
             && self.capabilities.allows("write")
         {
-            EffectsScope::WriteEdit
+            if self.capabilities.posture() == EffectsPosture::Project {
+                EffectsScope::WriteEditExec
+            } else {
+                EffectsScope::WriteEdit
+            }
         } else {
             EffectsScope::None
         }
@@ -4569,6 +4592,7 @@ mod effects_host_tests {
             journal,
             "s_staged",
             std::time::Duration::from_secs(300),
+            state.path(),
         )
         .unwrap();
         (host, state)
@@ -4801,6 +4825,7 @@ mod effects_host_tests {
             journal,
             "s_project",
             std::time::Duration::from_secs(300),
+            state.path(),
         )
         .unwrap();
         (host, state)
@@ -4815,7 +4840,7 @@ mod effects_host_tests {
         let (host, state) = project_host(workspace.path());
         assert_eq!(
             host.allowed_tools(),
-            &["read", "edit", "write", "glob", "grep", "list_dir"]
+            &["read", "edit", "write", "glob", "grep", "list_dir", "exec"]
         );
 
         let write = tool_call(
@@ -4850,14 +4875,14 @@ mod effects_host_tests {
             "edited\n"
         );
 
-        let exec = tool_call(
-            "call-project-exec",
-            "exec",
-            json!({"cmd": "printf not-run"}),
+        let forbidden = tool_call(
+            "call-project-fetch",
+            "fetch",
+            json!({"url": "https://example.invalid/"}),
         );
         let refused = tokio::time::timeout(
             Duration::from_secs(5),
-            host.execute_cancellable(&exec, &TurnCancellation::default()),
+            host.execute_cancellable(&forbidden, &TurnCancellation::default()),
         )
         .await
         .expect("a scoped refusal must never wait");
@@ -4952,16 +4977,19 @@ mod effects_host_tests {
         assert_eq!(report["tools_posture"], json!("project"));
         assert_eq!(
             report["enabled_tools"],
-            json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+            json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
         );
         assert_eq!(report["approval_required_tools"], json!([]));
-        assert_eq!(report["effect_families"], json!(["workspace:rw"]));
+        assert_eq!(
+            report["effect_families"],
+            json!(["workspace:rw", "workspace:rw+process"])
+        );
         assert_eq!(report["effects_ready"], json!(true));
         assert!(report["effects_workspace"].is_null());
         assert!(
             report["reason"]
                 .as_str()
-                .is_some_and(|reason| reason.contains("without per-write approval")),
+                .is_some_and(|reason| reason.contains("without per-command approval")),
             "{report}"
         );
     }
@@ -4990,6 +5018,7 @@ mod effects_host_tests {
             Arc::new(Mutex::new(Journal::new(state.path(), "s_diverge").unwrap())),
             "s_diverge",
             std::time::Duration::from_secs(300),
+            state.path(),
         )
         .unwrap();
         let host_tools = host

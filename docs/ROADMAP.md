@@ -1,3 +1,4 @@
+- **Block 1, Slice 1.2  complete (2026-12-12):** bounded Bubblewrap-confined journaled project `exec`; receipt truth, timeout/process-group handling, no-fallback controls, and child parity covered by integration tests.
 # Kepik Roadmap — Unified Execution Plan
 
 This is the single active plan for bringing Kepik from its clean Rust-only baseline to a daily-usable, anti-slop personal agent harness. Every slice must ship with live wiring, a positive test, a negative control, and observed gate output.

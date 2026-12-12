@@ -229,7 +229,10 @@ impl super::Engine {
             // scope: a host that enforces `WriteEdit` but has no approval-free
             // project grant is staged; a host that enforces no write boundary
             // is read-only.
-            let reason = if parent_scope == EffectsScope::WriteEdit {
+            let reason = if matches!(
+                parent_scope,
+                EffectsScope::WriteEdit | EffectsScope::WriteEditExec
+            ) {
                 SUBAGENT_RW_CHILD_DISABLED
             } else {
                 SUBAGENT_READ_ONLY_PARENT_RW_REFUSAL
@@ -254,7 +257,12 @@ impl super::Engine {
         )?;
         let tool_journal = Arc::new(Mutex::new(Journal::open_existing(&kepik_home, &child_sid)?));
         let child_host = if child_can_write {
-            RuntimeToolHost::for_project(tool_journal, files.clone(), &child_sid)
+            RuntimeToolHost::for_project_with_exec(
+                tool_journal,
+                files.clone(),
+                &child_sid,
+                &kepik_home,
+            )?
         } else {
             RuntimeToolHost::from_open_workspace(tool_journal, files.clone(), &child_sid)
                 .with_read_only_tools()

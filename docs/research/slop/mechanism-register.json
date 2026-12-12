@@ -259,6 +259,29 @@
       "negative_control": "quality::check_receipt::tests::subsequent_edit_invalidates_older_check_receipt, quality::check_receipt::tests::uncertain_mutation_blocks_even_with_green_check_receipt, quality::check_receipt::tests::zero_or_missing_collected_count_is_unverified, quality::check_receipt::tests::non_authoritative_exit_status_or_piped_command_is_unverified",
       "cost": "S",
       "removal_condition": "Remove only when an engine-owned completion gate and CheckRunner supersede this substrate with equivalent change-set binding, fail-closed uncertain-mutation blocking, protected-oracle detection, and zero-collection/authoritative-exit invariants."
+    },
+    {
+      "id": "tools.project_exec_bwrap",
+      "owner": "kepik-core",
+      "contract": "Only the trusted project scope can run exec, through the existing isolated Bubblewrap sandbox and ProcessSupervisor, with action/effect_started/tool_result receipt truth and hard timeout/output limits. Missing Bubblewrap never falls back to host execution.",
+      "paths": [
+        "crates/kepik-core/src/tools/registry.rs",
+        "crates/kepik-core/src/tools/runtime.rs",
+        "crates/kepik-core/src/tools/sandbox.rs",
+        "crates/kepik-core/src/tools/process.rs",
+        "crates/kepik-daemon/src/daemon.rs"
+      ],
+      "tests": [
+        "project_exec::real_bwrap_exec_succeeds_without_approval_and_journals_truth",
+        "project_exec::real_bwrap_nonzero_exit_is_truthful",
+        "project_exec::real_bwrap_hides_host_state_outside_paths_and_network",
+        "project_exec::missing_bwrap_fails_closed_without_host_fallback",
+        "project_exec::timeout_kills_process_group_and_records_timed_out",
+        "project_exec::none_and_staged_scopes_refuse_exec_before_spawn"
+      ],
+      "negative_control": "project_exec::missing_bwrap_fails_closed_without_host_fallback; project_exec::none_and_staged_scopes_refuse_exec_before_spawn",
+      "cost": "M",
+      "removal_condition": "Remove only if project builds retain equivalent engine-backed receipts, contained execution, network isolation, bounded process lifetime/output, and posture-negative controls without this mechanism."
     }
   ]
 }

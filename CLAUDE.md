@@ -46,7 +46,7 @@ See [`docs/decisions/001-project-effects.md`](docs/decisions/001-project-effects
 - Raw `kepik-daemon` defaults to `KEPIK_EFFECTS=off`; `KEPIK_EFFECTS=staged` keeps per-effect manual approval in a disposable `KEPIK_EFFECTS_WORKSPACE`; `KEPIK_EFFECTS=on` remains refused at startup.
 
 **NOT authorized (until explicitly approved and implemented with containment):**
-- Shell/process execution (`exec`), internet/network/web tools, MCP mounts, or writing outside the launch directory (absolute paths, `..`, symlinks escaping root, session `cwd` mismatch, or launch directory overlapping `KEPIK_HOME`).
+- Internet/network/web tools, MCP mounts, or writing outside the launch directory (absolute paths, `..`, symlinks escaping root, session `cwd` mismatch, or launch directory overlapping `KEPIK_HOME`).
 - Silent authority switch / cutover of native storage, touching `~/.kern`, or pushing to a remote without explicit authorization.
 
 ## Anti-Slop & Craft Principles (Binding Design Input)

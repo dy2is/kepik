@@ -671,6 +671,10 @@ impl ReceiptLedger {
                     .get("effect_id")
                     .and_then(Value::as_str),
                 "attempt": result.meta.get("attempt").and_then(Value::as_u64),
+                "exit_code": result.meta.get("exit_code").cloned().unwrap_or(Value::Null),
+                "timed_out": result.meta.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+                "cancelled": result.meta.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+                "output_truncated": result.meta.get("output_truncated").and_then(Value::as_bool).unwrap_or(false),
             }),
         )?;
         Ok(format!("ev:{}", event.n().unwrap_or_default()))

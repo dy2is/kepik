@@ -205,10 +205,13 @@ async fn project_write_needs_no_approval_and_records_receipts() {
     assert_eq!(caps["tools_posture"], json!("project"));
     assert_eq!(
         caps["enabled_tools"],
-        json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+        json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
     );
     assert_eq!(caps["approval_required_tools"], json!([]));
-    assert_eq!(caps["effect_families"], json!(["workspace:rw"]));
+    assert_eq!(
+        caps["effect_families"],
+        json!(["workspace:rw", "workspace:rw+process"])
+    );
     assert_eq!(caps["effects_ready"], json!(true));
     assert!(caps["effects_workspace"].is_null());
 
@@ -298,17 +301,17 @@ async fn project_write_needs_no_approval_and_records_receipts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn project_exec_is_refused_before_policy_with_no_effect_and_no_gate() {
+async fn project_fetch_is_refused_before_policy_with_no_effect_and_no_gate() {
     let state = tempdir().unwrap();
     let project = tempdir().unwrap();
 
     let (base_url, provider) = spawn_mock_provider(vec![
         tool_call_sse(
-            "prov-project-exec",
-            "exec",
-            &json!({"cmd": "printf not-run"}),
+            "prov-project-fetch",
+            "fetch",
+            &json!({"url": "https://example.invalid/"}),
         ),
-        answer_sse("exec was refused"),
+        answer_sse("fetch was refused"),
     ])
     .await;
 
@@ -372,7 +375,7 @@ async fn project_exec_is_refused_before_policy_with_no_effect_and_no_gate() {
         .iter()
         .find(|event| event.kind() == Some("tool_result"))
         .expect("refusal tool_result");
-    assert_eq!(result.get("tool"), Some(&json!("exec")));
+    assert_eq!(result.get("tool"), Some(&json!("fetch")));
     assert_ne!(result.get("status"), Some(&json!("succeeded")));
     assert_eq!(result.get("executed"), Some(&json!(false)));
     assert!(

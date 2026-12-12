@@ -103,7 +103,10 @@ fn select_advertised_tool_schemas_in_scope(
 /// and the subagent child grant, so the two cannot disagree.
 fn intersect_effects_scope(configured: EffectsScope, host: EffectsScope) -> EffectsScope {
     match (configured, host) {
-        (EffectsScope::WriteEdit, EffectsScope::WriteEdit) => EffectsScope::WriteEdit,
+        (EffectsScope::WriteEditExec, EffectsScope::WriteEditExec) => EffectsScope::WriteEditExec,
+        (EffectsScope::WriteEditExec, EffectsScope::WriteEdit)
+        | (EffectsScope::WriteEdit, EffectsScope::WriteEditExec)
+        | (EffectsScope::WriteEdit, EffectsScope::WriteEdit) => EffectsScope::WriteEdit,
         _ => EffectsScope::None,
     }
 }
