@@ -16,6 +16,7 @@ Build **the best personal agent harness in Rust**, with first-class provider API
 - **Default state & config paths:** `~/.kepik` (state), `~/.config/kepik/tui.json` (TUI prefs), protocol `kepik.ws.v1`.
 - **Legacy refusal guard:** Kepik must never read, write, or cut over into legacy `~/.kern`. Always keep the refusal guard on `~/.kern`.
 - **Never introduce `kern`, `wright`, `wright-core`, or Python runtime code.**
+- **CLI default & no migration CLI:** Bare `kepik` launches the daemon + TUI directly (`launch` is the default command); there is NO legacy `kern` migration CLI — never reintroduce `migrate` subcommands.
 
 ## Language Convention
 
@@ -28,7 +29,7 @@ Build **the best personal agent harness in Rust**, with first-class provider API
 - `crates/kepik-core` — engine, providers, tools/sandbox/receipts, journal & native storage, memory/context spine, quality policy, subagent execution.
 - `crates/kepik-daemon` — WebSocket server (`127.0.0.1:8791`), per-session actors, config & posture enforcement, provider catalog.
 - `crates/kepik-tui` — **daemon-only terminal client** (no `kepik-core` dependency, no local engine, journal, provider, or effect queue).
-- `crates/kepik-cli` — product CLI (`kepik launch`, `status`, `doctor`, `version`, `quality`).
+- `crates/kepik-cli` — product CLI (`kepik [launch]`, `status`, `doctor`, `install`, `version`, `quality`).
 - `crates/kepik-devtools` — non-product development/evidence tooling (`fixture-scan`, `model-evidence`, `pty-bench`, `chat-check`, `no-false-success`). Never a shipped product surface or gate authority.
 
 ## TUI Design Requirement (Non-Negotiable)

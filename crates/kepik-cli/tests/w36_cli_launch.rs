@@ -1008,3 +1008,40 @@ fn non_zero_tui_exit_is_reported_accurately_and_reaps_the_daemon() {
         "failed TUI cleanup must not send SIGINT"
     );
 }
+
+#[test]
+fn bare_kepik_invokes_launch_directly_and_supports_implicit_launch_flags() {
+    let root = tempdir().unwrap();
+
+    // 1. Implicit launch flags without the `launch` subcommand match `kepik launch`.
+    let implicit_dry_run = Command::new(env!("CARGO_BIN_EXE_kepik"))
+        .args(["--dry-run", "--bind", "127.0.0.1:8795"])
+        .current_dir(root.path())
+        .env_remove("KEPIK_API_KEY")
+        .env_remove("KEPIK_HOME")
+        .output()
+        .unwrap();
+    assert!(implicit_dry_run.status.success(), "{implicit_dry_run:?}");
+    let stdout = String::from_utf8_lossy(&implicit_dry_run.stdout);
+    assert!(stdout.contains("KEPIK_EFFECTS=project"), "{stdout}");
+    assert!(
+        stdout.contains("KEPIK_DAEMON_BIND=127.0.0.1:8795"),
+        "{stdout}"
+    );
+
+    // 2. Bare `kepik` with zero arguments enters the launch path (default bind 127.0.0.1:8791)
+    //    instead of failing with a usage error.
+    let _hold_default_port = std::net::TcpListener::bind("127.0.0.1:8791").ok();
+    let bare = Command::new(env!("CARGO_BIN_EXE_kepik"))
+        .current_dir(root.path())
+        .env_remove("KEPIK_API_KEY")
+        .env_remove("KEPIK_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(bare.status.code(), Some(1), "{bare:?}");
+    let bare_stderr = String::from_utf8_lossy(&bare.stderr);
+    assert!(
+        bare_stderr.contains("cannot launch: loopback address 127.0.0.1:8791 is already in use"),
+        "bare kepik must invoke launch directly: {bare_stderr}"
+    );
+}

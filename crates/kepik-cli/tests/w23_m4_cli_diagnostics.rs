@@ -1,6 +1,6 @@
 //! M4 CLI diagnostics: truthful and redaction-safe `doctor --json`,
 //! fail-closed configuration statuses, exact exit codes, and strictly read-only
-//! `doctor` / `migrate inspect` behaviour.
+//! `doctor` / `status` behaviour.
 //!
 //! Every test runs the shipped `kepik-cli` binary in a disposable temp
 //! directory with an explicitly scrubbed environment. `KEPIK_HOME` is never the
@@ -307,39 +307,18 @@ fn read_only_slice_without_an_explicit_kepik_home_is_reported_invalid() {
 }
 
 #[test]
-fn unsupported_runtime_refuses_state_commands_before_any_effect() {
+fn unsupported_runtime_refuses_launch_before_any_effect() {
     let root = tempdir().unwrap();
     let home = root.path().join("native");
-    let source = root.path().join("source.jsonl");
-    let destination = root.path().join("destination");
-    std::fs::write(
-        &source,
-        b"{\"n\":0,\"ts\":1,\"kind\":\"user\",\"text\":\"hello\"}\n",
-    )
-    .unwrap();
 
-    let output = cli(
-        &home,
-        &[
-            "migrate",
-            "stage",
-            "--apply",
-            source.to_str().unwrap(),
-            destination.to_str().unwrap(),
-        ],
-        &[("KEPIK_RUNTIME", "python")],
-        &[],
-    );
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("KEPIK_RUNTIME"), "{stderr}");
-    assert!(!destination.exists());
+    for args in [vec![], vec!["launch", "--dry-run"]] {
+        let output = cli(&home, &args, &[("KEPIK_RUNTIME", "python")], &[]);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("KEPIK_RUNTIME"), "{args:?}: {stderr}");
+    }
     assert!(!home.exists());
-    assert_eq!(
-        std::fs::read(&source).unwrap(),
-        b"{\"n\":0,\"ts\":1,\"kind\":\"user\",\"text\":\"hello\"}\n"
-    );
 }
 
 #[test]
@@ -488,21 +467,10 @@ fn doctor_never_echoes_secrets_from_the_environment() {
 }
 
 #[test]
-fn doctor_and_migrate_inspect_never_create_or_mutate_files() {
+fn doctor_and_status_never_create_or_mutate_files() {
     let root = tempdir().unwrap();
     let home = root.path().join("native");
-    let session = home.join("sessions").join(SESSION_ID);
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("MIGRATION.json"), b"{}").unwrap();
-    let source = root.path().join("source.jsonl");
-    std::fs::write(
-        &source,
-        b"{\"n\":0,\"ts\":1,\"kind\":\"user\",\"text\":\"hello\"}\n",
-    )
-    .unwrap();
-    let legacy_root = root.path().join("legacy-root");
-    std::fs::create_dir_all(&legacy_root).unwrap();
-    // A real staged journal so journal-inspect has durable rows to read.
     {
         let mut journal =
             kepik_core::NativeJournal::create_session(&home, SESSION_ID, Map::new()).unwrap();
@@ -513,27 +481,8 @@ fn doctor_and_migrate_inspect_never_create_or_mutate_files() {
     let commands: &[(Vec<&str>, bool)] = &[
         (vec!["doctor", "--json"], true),
         (vec!["doctor"], true),
-        (vec!["migrate", "inspect", source.to_str().unwrap()], true),
-        (
-            vec!["migrate", "journal-inspect", session.to_str().unwrap()],
-            true,
-        ),
-        (
-            vec![
-                "migrate",
-                "restore-intent-inspect",
-                session.to_str().unwrap(),
-            ],
-            false,
-        ),
-        (
-            vec!["migrate", "retention-inspect", home.to_str().unwrap()],
-            false,
-        ),
-        (
-            vec!["migrate", "root-inspect", legacy_root.to_str().unwrap()],
-            false,
-        ),
+        (vec!["status", "--json"], true),
+        (vec!["status"], true),
     ];
     for (args, must_succeed) in commands {
         let output = cli(&home, args, &[], &[]);
@@ -555,7 +504,7 @@ fn doctor_and_migrate_inspect_never_create_or_mutate_files() {
 }
 
 #[test]
-fn journal_inspect_does_not_create_a_missing_lock_file() {
+fn doctor_does_not_create_a_missing_lock_file() {
     let root = tempdir().unwrap();
     let home = root.path().join("native");
     let mut journal =
@@ -565,12 +514,7 @@ fn journal_inspect_does_not_create_a_missing_lock_file() {
     std::fs::remove_file(session.join(".native-journal.lock")).unwrap();
     let before = snapshot(&session);
 
-    let output = cli(
-        &home,
-        &["migrate", "journal-inspect", session.to_str().unwrap()],
-        &[],
-        &[],
-    );
+    let output = cli(&home, &["doctor", "--json"], &[], &[]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(snapshot(&session), before);
     assert!(!session.join(".native-journal.lock").exists());
@@ -580,17 +524,18 @@ fn journal_inspect_does_not_create_a_missing_lock_file() {
 fn invalid_flags_and_subcommands_exit_two_with_clean_english_diagnostics() {
     let root = tempdir().unwrap();
     let home = root.path().join("native");
-    let session = home.join("sessions").join("s1");
-    let session = session.to_str().unwrap().to_owned();
 
     let cases: Vec<(Vec<String>, &str)> = vec![
         (vec!["bogus".into()], "unknown command: bogus"),
+        (vec!["migrate".into()], "unknown command: migrate"),
         (
             vec!["migrate".into(), "bogus".into()],
-            "unknown migrate subcommand: bogus",
+            "unknown command: migrate",
         ),
-        (Vec::new(), "missing command"),
-        (vec!["migrate".into()], "missing migrate subcommand"),
+        (
+            vec!["--bogus".into()],
+            "unexpected launch argument: --bogus",
+        ),
         (
             vec!["doctor".into(), "extra".into()],
             "unexpected argument: extra",
@@ -611,58 +556,6 @@ fn invalid_flags_and_subcommands_exit_two_with_clean_english_diagnostics() {
             vec!["version".into(), "extra".into()],
             "unexpected argument: extra",
         ),
-        (
-            vec![
-                "migrate".into(),
-                "journal-inspect".into(),
-                "--tail".into(),
-                "3".into(),
-                "--tail".into(),
-                "4".into(),
-                session.clone(),
-            ],
-            "duplicate argument: --tail",
-        ),
-        (
-            vec![
-                "migrate".into(),
-                "journal-inspect".into(),
-                "--tail".into(),
-                "nope".into(),
-                session.clone(),
-            ],
-            "tail limit must be an integer",
-        ),
-        (
-            vec![
-                "migrate".into(),
-                "journal-inspect".into(),
-                "--tail".into(),
-                "0".into(),
-                session.clone(),
-            ],
-            "tail limit must be between 1 and 100",
-        ),
-        (
-            vec![
-                "migrate".into(),
-                "restore-inspect".into(),
-                "session".into(),
-                "not-a-number".into(),
-                "workspace".into(),
-            ],
-            "checkpoint ID must be a nonnegative integer",
-        ),
-        (
-            vec![
-                "migrate".into(),
-                "import".into(),
-                "--apply=false".into(),
-                "src".into(),
-                "dst".into(),
-            ],
-            "unexpected argument: --apply=false",
-        ),
     ];
     for (args, needle) in cases {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -674,8 +567,6 @@ fn invalid_flags_and_subcommands_exit_two_with_clean_english_diagnostics() {
         assert!(stderr.contains(needle), "{args:?}: {stderr}");
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
-    assert!(!root.path().join("--apply=false").exists());
-    assert!(!root.path().join("src").exists());
     assert!(!home.exists());
 }
 
@@ -685,41 +576,14 @@ fn malformed_journal_contents_never_reach_the_diagnostic_output() {
     let home = root.path().join("native");
     let session = home.join("sessions").join(SESSION_ID);
     std::fs::create_dir_all(&session).unwrap();
-    // A torn final line: the journal is unparsable and its bytes carry a
-    // secret. Neither the secret nor the raw parse error may be printed.
     let raw = b"{\"schema\":\"kepik.native.events/1\",\"seq\":0,\"event_id\":\"ev_1\",\"ts\":1.0,\"kind\":\"user\",\"payload\":{\"text\":\"sk-live-SECRET-0123456789\"}}\n{\"torn\":";
     std::fs::write(session.join("events.jsonl"), raw).unwrap();
 
-    let output = cli(
-        &home,
-        &["migrate", "journal-inspect", session.to_str().unwrap()],
-        &[],
-        &[],
-    );
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(!stdout.contains("sk-live-SECRET"), "{stdout}");
-    let report: Value = serde_json::from_slice(stdout.as_bytes()).unwrap();
-    assert_eq!(report["ok"], false);
-    // The error is a class, not the raw decoder message. Depending on whether
-    // the first record validates, the stable schema carries either one
-    // warning string or one bounded open-error string.
-    match &report["error"] {
-        Value::Array(errors) => {
-            assert_eq!(errors.len(), 1);
-            assert!(errors[0].as_str().unwrap().contains("torn"), "{stdout}");
-        }
-        Value::String(error) => {
-            assert!(error.contains("could not read native journal"), "{stdout}");
-        }
-        other => panic!("unexpected error shape: {other:?}; {stdout}"),
-    }
-
     let doctor = cli(&home, &["doctor", "--json"], &[], &[]);
+    assert!(doctor.status.success(), "{doctor:?}");
     let doctor_stdout = String::from_utf8(doctor.stdout).unwrap();
     assert!(!doctor_stdout.contains("sk-live-SECRET"), "{doctor_stdout}");
     assert!(!doctor_stdout.contains("torn"), "{doctor_stdout}");
-    // The malformed journal is left exactly as it was found.
     assert_eq!(std::fs::read(session.join("events.jsonl")).unwrap(), raw);
 }
 

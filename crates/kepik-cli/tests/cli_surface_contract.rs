@@ -1,39 +1,28 @@
-//! Stable command-surface contracts for the shipped `kepik-cli` binary.
+//! Stable command-surface contracts for the shipped `kepik` CLI binary.
 use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::tempdir;
 
-const HELP: &str = r#"kepik — Rust agent harness
+const HELP: &str = r#"kepik — Rust personal agent harness
+
+Usage:
+  kepik [launch] [options]    Start the daemon and open the TUI in the current directory
+  kepik <command> [options]
 
 Commands:
-  version
-  doctor [--json]
+  launch [options]            Start the daemon and open the TUI (default when run with no args)
+  doctor [--json]             Check runtime environment, paths, and daemon status
   quality classify --diff <path|-> [--json]
-    Deterministic proposal tier for a unified diff; never the gate's authority.
+                              Deterministic proposal tier for a unified diff
   quality report --session <id> [--kepik-home <root>] [--mode <mode>]
-    Read-only quality journal fold (session-report/1); never a verdict writer.
-  migrate inspect <source-events.jsonl>
-  migrate root-inspect <source-kern-root>
-  migrate journal-inspect [--tail N] <native-session-dir>
-  migrate import [--apply] <source-events.jsonl> <native-session-dir>
-  migrate stage [--apply] <source-events.jsonl> <native-session-dir>
-  migrate root-import <source-kern-root> <native-kern-root>
-  migrate root-stage <source-kern-root> <native-kern-root>
-  migrate verify <native-session-dir>
-  migrate root-verify <native-kern-root>
-  migrate restore-inspect <native-session-dir> <checkpoint-id> <workspace-root>
-  migrate undo-inspect <native-session-dir> <workspace-root>
-    Read-only receipt inverse plan; does not apply or authorize undo.
-  migrate restore-intent-inspect <native-session-dir>
-    Read-only pending restore-intent summary; never repairs, recovers, or mutates.
-  migrate retention-inspect <native-kern-root>
-    Read-only orphan/scratch inventory; no deletion operation is available.
-
-One-way native conversion is staged and never activates the Rust runtime globally.
-Inspect commands are read-only; originals remain untouched.
-Import/stage preview the conversion by default and write nothing; --apply writes the staged destination.
-Root-import/root-stage still write immediately (root dry-run pending).
-Restore inspection plans only: there is no apply command.
+                              Read-only quality journal fold (session-report/1)
+  install local [--from <dir>] [--bin-dir <dir>] [--state-dir <dir>] [--json]
+                              Atomically install/update kepik binaries with SHA-256 verification
+  install status [--bin-dir <dir>] [--state-dir <dir>] [--json]
+                              Show installed binaries and rollback availability
+  install rollback [--bin-dir <dir>] [--state-dir <dir>] [--json]
+                              Atomically restore the previous binary generation
+  version                     Print version and protocol metadata
 "#;
 
 fn cli(root: &Path, arguments: &[&str]) -> Output {
@@ -61,7 +50,12 @@ fn help_output_is_stable_on_both_supported_flags() {
         let output = cli(&home, &[flag]);
         assert!(output.status.success(), "{flag}: {output:?}");
         assert!(output.stderr.is_empty(), "{flag}: {output:?}");
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), HELP, "{flag}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout, HELP, "{flag}");
+        assert!(stdout.contains("launch"), "{flag}");
+        assert!(stdout.contains("install"), "{flag}");
+        assert!(!stdout.contains("migrate"), "{flag}");
+        assert!(!stdout.contains("kern-root"), "{flag}");
     }
     assert!(!home.exists());
 }
@@ -76,13 +70,12 @@ fn unknown_commands_are_usage_errors_without_help_on_stdout() {
         "kepik: unknown command: frobnicate\n",
     );
     assert_usage_error(
-        cli(&home, &["migrate", "frobnicate"]),
-        "kepik: unknown migrate subcommand: frobnicate\n",
-    );
-    assert_usage_error(cli(&home, &[]), "kepik: missing command (try --help)\n");
-    assert_usage_error(
         cli(&home, &["migrate"]),
-        "kepik: missing migrate subcommand\n",
+        "kepik: unknown command: migrate\n",
+    );
+    assert_usage_error(
+        cli(&home, &["migrate", "inspect"]),
+        "kepik: unknown command: migrate\n",
     );
     assert!(!home.exists());
 }
@@ -97,47 +90,37 @@ fn invalid_arguments_have_specific_messages_and_do_not_mutate_state() {
         "kepik: unexpected argument: extra\n",
     );
     assert_usage_error(
-        cli(&home, &["migrate", "inspect"]),
-        "kepik: missing legacy source\n",
-    );
-    for command in ["import", "stage"] {
-        assert_usage_error(
-            cli(
-                &home,
-                &["migrate", command, "--apply", "--apply", "source", "dest"],
-            ),
-            "kepik: duplicate argument: --apply\n",
-        );
-    }
-    assert!(!home.exists());
-    assert!(!root.path().join("dest").exists());
-}
-
-#[test]
-fn unsupported_options_are_not_treated_as_paths() {
-    let root = tempdir().unwrap();
-    let home = root.path().join("missing-home");
-    assert_usage_error(
-        cli(&home, &["migrate", "inspect", "--typo"]),
+        cli(&home, &["doctor", "--typo"]),
         "kepik: unexpected argument: --typo\n",
     );
-    for command in ["root-import", "root-stage"] {
-        assert_usage_error(
-            cli(&home, &["migrate", command, "source", "--typo"]),
-            "kepik: unexpected argument: --typo\n",
-        );
-    }
-    assert!(!root.path().join("--typo").exists());
+    assert_usage_error(
+        cli(&home, &["--typo"]),
+        "kepik: unexpected launch argument: --typo\n",
+    );
+    assert_usage_error(
+        cli(&home, &["launch", "--dry-run", "--dry-run"]),
+        "kepik: duplicate launch option: --dry-run\n",
+    );
     assert!(!home.exists());
 }
 
 #[test]
-fn missing_input_file_is_an_operational_error() {
+fn operational_failure_exits_one_without_mutating_state() {
     let root = tempdir().unwrap();
     let home = root.path().join("missing-home");
-    let output = cli(&home, &["migrate", "inspect", "missing.jsonl"]);
+    let bin_dir = root.path().join("missing-bin");
+    let output = cli(
+        &home,
+        &[
+            "install",
+            "rollback",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ],
+    );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(output.stderr.starts_with(b"kepik: "), "{output:?}");
     assert!(!home.exists());
+    assert!(!bin_dir.exists());
 }

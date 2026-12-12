@@ -24,11 +24,7 @@
 //!   `identity_mismatch_count`, `denied_or_rejected_count`, `uncertain_count`,
 //!   `valid`.
 
-use kepik_core::{
-    dry_run_legacy_import, dry_run_legacy_stage, import_legacy, inspect_legacy,
-    inspect_legacy_root, migrate_root, stage_legacy_root, stage_legacy_session, verify_native_root,
-    verify_native_session, version_manifest, MANIFEST_VERSION,
-};
+use kepik_core::{version_manifest, MANIFEST_VERSION};
 use kepik_types::{NATIVE_JOURNAL_ROLE, PROTOCOL, SCHEMA_VERSION, STORAGE_CONTRACT};
 use serde_json::{json, to_string_pretty, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -44,7 +40,6 @@ mod output;
 mod quality;
 
 const DEFAULT_TAIL_LIMIT: usize = 20;
-const MAX_TAIL_LIMIT: usize = 100;
 // Mirrors the daemon's private startup configuration; the CLI does not
 // construct a daemon or run its mutating workspace qualification.
 const DEFAULT_MODEL: &str = "gemini-4-neon";
@@ -55,37 +50,26 @@ const LAUNCH_HELP: &str = "Launch Kepik with one command (daemon + TUI client):\
 const DEFAULT_LAUNCH_BIND: &str = "127.0.0.1:8791";
 const DAEMON_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
-const HELP: &str = r#"kepik — Rust agent harness
+const HELP: &str = r#"kepik — Rust personal agent harness
+
+Usage:
+  kepik [launch] [options]    Start the daemon and open the TUI in the current directory
+  kepik <command> [options]
 
 Commands:
-  version
-  doctor [--json]
+  launch [options]            Start the daemon and open the TUI (default when run with no args)
+  doctor [--json]             Check runtime environment, paths, and daemon status
   quality classify --diff <path|-> [--json]
-    Deterministic proposal tier for a unified diff; never the gate's authority.
+                              Deterministic proposal tier for a unified diff
   quality report --session <id> [--kepik-home <root>] [--mode <mode>]
-    Read-only quality journal fold (session-report/1); never a verdict writer.
-  migrate inspect <source-events.jsonl>
-  migrate root-inspect <source-kern-root>
-  migrate journal-inspect [--tail N] <native-session-dir>
-  migrate import [--apply] <source-events.jsonl> <native-session-dir>
-  migrate stage [--apply] <source-events.jsonl> <native-session-dir>
-  migrate root-import <source-kern-root> <native-kern-root>
-  migrate root-stage <source-kern-root> <native-kern-root>
-  migrate verify <native-session-dir>
-  migrate root-verify <native-kern-root>
-  migrate restore-inspect <native-session-dir> <checkpoint-id> <workspace-root>
-  migrate undo-inspect <native-session-dir> <workspace-root>
-    Read-only receipt inverse plan; does not apply or authorize undo.
-  migrate restore-intent-inspect <native-session-dir>
-    Read-only pending restore-intent summary; never repairs, recovers, or mutates.
-  migrate retention-inspect <native-kern-root>
-    Read-only orphan/scratch inventory; no deletion operation is available.
-
-One-way native conversion is staged and never activates the Rust runtime globally.
-Inspect commands are read-only; originals remain untouched.
-Import/stage preview the conversion by default and write nothing; --apply writes the staged destination.
-Root-import/root-stage still write immediately (root dry-run pending).
-Restore inspection plans only: there is no apply command.
+                              Read-only quality journal fold (session-report/1)
+  install local [--from <dir>] [--bin-dir <dir>] [--state-dir <dir>] [--json]
+                              Atomically install/update kepik binaries with SHA-256 verification
+  install status [--bin-dir <dir>] [--state-dir <dir>] [--json]
+                              Show installed binaries and rollback availability
+  install rollback [--bin-dir <dir>] [--state-dir <dir>] [--json]
+                              Atomically restore the previous binary generation
+  version                     Print version and protocol metadata
 "#;
 
 fn usage() {
@@ -173,7 +157,7 @@ fn run() -> io::Result<()> {
                 }
             };
             reject_extra(&mut args)?;
-            return doctor(json, startup);
+            doctor(json, startup)
         }
         Some("status") => {
             let json = match args.next().as_deref() {
@@ -188,21 +172,19 @@ fn run() -> io::Result<()> {
             if args.next().is_some() {
                 return Err(usage_error("expected status [--json]"));
             }
-            return status(json);
+            status(json)
         }
-        Some("print-launch") => {
-            return match (args.next().as_deref(), args.next(), args.next()) {
-                (Some("--help"), None, None) => {
-                    print!("{STARTUP_HELP}");
-                    Ok(())
-                }
-                (Some("--staged"), Some(path), None) => print_launch(Path::new(&path)),
-                (Some("--project"), None, None) => print_project_launch(),
-                _ => Err(usage_error(
-                    "expected print-launch --project or print-launch --staged <workspace>",
-                )),
-            };
-        }
+        Some("print-launch") => match (args.next().as_deref(), args.next(), args.next()) {
+            (Some("--help"), None, None) => {
+                print!("{STARTUP_HELP}");
+                Ok(())
+            }
+            (Some("--staged"), Some(path), None) => print_launch(Path::new(&path)),
+            (Some("--project"), None, None) => print_project_launch(),
+            _ => Err(usage_error(
+                "expected print-launch --project or print-launch --staged <workspace>",
+            )),
+        },
         Some("launch") => {
             let mut help_args = args.clone();
             if help_args.next().as_deref() == Some("--help") {
@@ -210,201 +192,20 @@ fn run() -> io::Result<()> {
                 print!("{LAUNCH_HELP}");
                 return Ok(());
             }
-            return launch(parse_launch_args(&mut args)?);
+            launch(parse_launch_args(&mut args)?)
         }
-        Some("quality") => {
-            return quality::run(&mut args);
+        Some("quality") => quality::run(&mut args),
+        Some("install") => install::run(&mut args),
+        Some("rollback") => install::run_rollback(&mut args),
+        None => launch(parse_launch_args(&mut std::iter::empty())?),
+        Some(flag) if flag.starts_with('-') => {
+            let mut launch_args = std::iter::once(flag.to_owned()).chain(args);
+            launch(parse_launch_args(&mut launch_args)?)
         }
-        Some("install") => {
-            return install::run(&mut args);
-        }
-        Some("rollback") => {
-            return install::run_rollback(&mut args);
-        }
-        _ => {}
-    }
-    let subcommand = args.next();
-    match (first.as_deref(), subcommand.as_deref()) {
-        (Some("migrate"), Some("journal-inspect")) => {
-            let (tail_limit, session) = parse_journal_inspect_args(&mut args)?;
-            let report = inspect_staged_session(Path::new(&session), tail_limit);
-            println!("{}", to_string_pretty(&report).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("retention-inspect")) => {
-            let home = required_path(&mut args, "native Kern root")?;
-            reject_extra(&mut args)?;
-            let report = kepik_core::inspect_native_retention(
-                Path::new(&home),
-                std::time::SystemTime::now(),
-                std::time::Duration::from_secs(3600),
-                std::time::Duration::from_secs(86400),
-                &[],
-            )?;
-            println!("{}", to_string_pretty(&report).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("undo-inspect")) => {
-            let session = required_path(&mut args, "native session directory")?;
-            let workspace = required_path(&mut args, "workspace root")?;
-            reject_extra(&mut args)?;
-            let mut journal =
-                kepik_core::NativeJournal::open(Path::new(&session).join("events.jsonl"))?;
-            let plan = journal.plan_receipt_undo(Path::new(&workspace))?;
-            println!("{}", to_string_pretty(&plan).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("restore-intent-inspect")) => {
-            let session = required_path(&mut args, "native session directory")?;
-            reject_extra(&mut args)?;
-            let report = kepik_core::inspect_native_restore_intent(Path::new(&session))?;
-            println!("{}", to_string_pretty(&report).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("restore-inspect")) => {
-            let session = required_path(&mut args, "native session directory")?;
-            let id = args
-                .next()
-                .ok_or_else(|| missing("checkpoint ID"))?
-                .parse::<u64>()
-                .map_err(|_| {
-                    io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "checkpoint ID must be a nonnegative integer",
-                    )
-                })?;
-            let workspace = required_path(&mut args, "workspace root")?;
-            reject_extra(&mut args)?;
-            let mut journal =
-                kepik_core::NativeJournal::open(Path::new(&session).join("events.jsonl"))?;
-            let plan = journal.plan_restore(id, Path::new(&workspace))?;
-            println!("{}", to_string_pretty(&plan).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("root-inspect")) => {
-            let source = required_path(&mut args, "source Kern root")?;
-            reject_extra(&mut args)?;
-            let report = inspect_legacy_root(source)?;
-            println!("{}", to_string_pretty(&report).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("inspect")) => {
-            let source = required_path(&mut args, "legacy source")?;
-            reject_extra(&mut args)?;
-            let report = inspect_legacy(source).map_err(|error| {
-                io::Error::new(error.kind(), "could not inspect the legacy journal")
-            })?;
-            println!(
-                "{}",
-                to_string_pretty(&serde_json::json!({
-                    "event_count": report.event_count,
-                    "unknown_kinds": report.unknown_kinds,
-                    "warnings": report.warnings,
-                    "missing_artifacts": report.missing_artifacts,
-                }))
-                .map_err(json_error)?
-            );
-            Ok(())
-        }
-        (Some("migrate"), Some("import")) => {
-            let (apply, positional) = parse_apply_args(&mut args)?;
-            let source = positional.first().ok_or_else(|| missing("legacy source"))?;
-            let destination = positional
-                .get(1)
-                .ok_or_else(|| missing("native destination"))?;
-            if apply {
-                let manifest = import_legacy(source, destination)?;
-                println!("{}", to_string_pretty(&manifest).map_err(json_error)?);
-            } else {
-                let plan = dry_run_legacy_import(source, destination)?;
-                println!("{}", to_string_pretty(&plan).map_err(json_error)?);
-            }
-            Ok(())
-        }
-        (Some("migrate"), Some("stage")) => {
-            let (apply, positional) = parse_apply_args(&mut args)?;
-            let source = positional.first().ok_or_else(|| missing("legacy source"))?;
-            let destination = positional
-                .get(1)
-                .ok_or_else(|| missing("native destination"))?;
-            if apply {
-                let staged = stage_legacy_session(source, destination)?;
-                println!("{}", to_string_pretty(&staged).map_err(json_error)?);
-            } else {
-                let plan = dry_run_legacy_stage(source, destination)?;
-                println!("{}", to_string_pretty(&plan).map_err(json_error)?);
-            }
-            Ok(())
-        }
-        (Some("migrate"), Some("root-import")) => {
-            let source = required_path(&mut args, "legacy Kern root")?;
-            let destination = required_path(&mut args, "native Kern root")?;
-            reject_extra(&mut args)?;
-            let manifest = migrate_root(source, destination)?;
-            println!("{}", to_string_pretty(&manifest).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("root-stage")) => {
-            let source = required_path(&mut args, "legacy Kern root")?;
-            let destination = required_path(&mut args, "native Kern root")?;
-            reject_extra(&mut args)?;
-            let staged = stage_legacy_root(source, destination)?;
-            println!("{}", to_string_pretty(&staged).map_err(json_error)?);
-            Ok(())
-        }
-        (Some("migrate"), Some("verify")) => {
-            let destination = required_path(&mut args, "native session directory")?;
-            reject_extra(&mut args)?;
-            let verification = verify_native_session(Path::new(&destination))?;
-            let valid = verification.valid;
-            let mut report = serde_json::to_value(&verification).map_err(json_error)?;
-            insert_value(
-                &mut report,
-                "staged_inspection",
-                inspect_staged_session(Path::new(&destination), DEFAULT_TAIL_LIMIT),
-            );
-            println!("{}", to_string_pretty(&report).map_err(json_error)?);
-            if !valid {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "native session verification failed",
-                ));
-            }
-            Ok(())
-        }
-        (Some("migrate"), Some("root-verify")) => {
-            let destination = required_path(&mut args, "native Kern root")?;
-            reject_extra(&mut args)?;
-            let verification = verify_native_root(Path::new(&destination))?;
-            let valid = verification.valid;
-            let mut report = serde_json::to_value(&verification).map_err(json_error)?;
-            insert_value(
-                &mut report,
-                "staged_inspection",
-                inspect_native_root(Path::new(&destination), DEFAULT_TAIL_LIMIT),
-            );
-            println!("{}", to_string_pretty(&report).map_err(json_error)?);
-            if !valid {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "native root verification failed",
-                ));
-            }
-            Ok(())
-        }
-        (Some("migrate"), Some(command)) => Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "unknown migrate subcommand: {}",
-                diagnostic_argument(command)
-            ),
-        )),
-        (Some("migrate"), None) => Err(missing("migrate subcommand")),
-        (Some(command), _) => Err(io::Error::new(
+        Some(command) => Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!("unknown command: {}", diagnostic_argument(command)),
         )),
-        (None, _) => Err(missing("command (try --help)")),
     }
 }
 
@@ -1307,64 +1108,6 @@ fn insert_value(object: &mut Value, key: &str, value: Value) {
     }
 }
 
-fn parse_journal_inspect_args(
-    args: &mut impl Iterator<Item = String>,
-) -> io::Result<(usize, String)> {
-    let mut tail_limit = DEFAULT_TAIL_LIMIT;
-    let mut tail_seen = false;
-    let mut positional = Vec::new();
-    while let Some(arg) = args.next() {
-        if arg == "--tail" {
-            // A repeated `--tail` is ambiguous (last-wins would silently ignore
-            // the first); it is a usage error like a duplicate `--apply`.
-            if tail_seen {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "duplicate argument: --tail",
-                ));
-            }
-            tail_seen = true;
-            let value = args.next().ok_or_else(|| missing("tail limit"))?;
-            tail_limit = value.parse().map_err(|_| {
-                io::Error::new(ErrorKind::InvalidInput, "tail limit must be an integer")
-            })?;
-            if !(1..=MAX_TAIL_LIMIT).contains(&tail_limit) {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("tail limit must be between 1 and {MAX_TAIL_LIMIT}"),
-                ));
-            }
-        } else if arg.starts_with('-') {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("unexpected argument: {}", diagnostic_argument(&arg)),
-            ));
-        } else {
-            positional.push(arg);
-        }
-    }
-    if positional.len() != 1 {
-        return Err(if positional.is_empty() {
-            missing("native session directory")
-        } else {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "unexpected argument: {}",
-                    diagnostic_argument(&positional[1])
-                ),
-            )
-        });
-    }
-    Ok((tail_limit, positional.remove(0)))
-}
-
-/// Read-only inventory of every staged session under `<root>/sessions`.
-/// A missing root yields an empty inventory; diagnostics never create it.
-fn inspect_native_root(root: &Path, tail_limit: usize) -> Value {
-    staged_root_summary(Some(&root.join("sessions")), tail_limit)
-}
-
 fn staged_root_summary(sessions_path: Option<&Path>, tail_limit: usize) -> Value {
     let mut sessions = Vec::new();
     let mut valid_session_count = 0usize;
@@ -1929,17 +1672,6 @@ fn has_refused_flags(flags: &Value) -> bool {
     refused_flags(flags).next().is_some()
 }
 
-fn required_path(args: &mut impl Iterator<Item = String>, name: &str) -> io::Result<String> {
-    let arg = args.next().ok_or_else(|| missing(name))?;
-    if arg.starts_with('-') {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("unexpected argument: {}", diagnostic_argument(&arg)),
-        ));
-    }
-    Ok(arg)
-}
-
 fn reject_extra(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
     if let Some(extra) = args.next() {
         return Err(io::Error::new(
@@ -1948,42 +1680,6 @@ fn reject_extra(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Collect converter positionals, extracting the explicit `--apply` opt-in.
-/// Conversion is dry-run by default; unknown options and extra positionals
-/// are usage errors (exit 2).
-fn parse_apply_args(args: &mut impl Iterator<Item = String>) -> io::Result<(bool, Vec<String>)> {
-    let mut apply = false;
-    let mut positional = Vec::new();
-    for arg in args {
-        if arg == "--apply" {
-            if apply {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "duplicate argument: --apply",
-                ));
-            }
-            apply = true;
-        } else if arg.starts_with('-') {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("unexpected argument: {}", diagnostic_argument(&arg)),
-            ));
-        } else {
-            positional.push(arg);
-        }
-    }
-    if positional.len() > 2 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "unexpected argument: {}",
-                diagnostic_argument(&positional[2])
-            ),
-        ));
-    }
-    Ok((apply, positional))
 }
 
 fn usage_error(message: impl Into<String>) -> io::Error {

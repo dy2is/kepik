@@ -1,4 +1,4 @@
-//! Stable, read-only diagnostics for staged native journals.
+//! Stable, read-only diagnostics for native journals via `doctor --json`.
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -135,116 +135,6 @@ fn doctor_json_schema_has_stable_expected_keys() {
 }
 
 #[test]
-fn journal_inspect_summarizes_tail_and_verifies_receipts_without_writing() {
-    let root = tempdir().unwrap();
-    let home = staged_home(root.path());
-    let session = home.join("sessions").join(SESSION_ID);
-    let journal_path = session.join("events.jsonl");
-    let before = std::fs::read(&journal_path).unwrap();
-    let lock_before = std::fs::read(session.join(".native-journal.lock")).unwrap();
-    let entries_before = std::fs::read_dir(&session).unwrap().count();
-
-    let report = parse_success(&cli(
-        &home,
-        &[
-            "migrate",
-            "journal-inspect",
-            "--tail",
-            "3",
-            session.to_str().unwrap(),
-        ],
-    ));
-
-    assert_eq!(
-        keys(&report),
-        BTreeSet::from([
-            "error",
-            "journal_tail",
-            "native_live_authority",
-            "ok",
-            "receipt_verification",
-            "schema",
-            "session_id",
-            "state_mutated",
-        ])
-    );
-    assert_eq!(report["schema"], "kepik.cli.staged-session-inspection/1");
-    assert_eq!(report["ok"], true);
-    assert_eq!(report["state_mutated"], false);
-    assert_eq!(report["native_live_authority"], false);
-    assert_eq!(report["error"], Value::Null);
-
-    let tail = &report["journal_tail"];
-    assert_eq!(
-        keys(tail),
-        BTreeSet::from([
-            "event_count",
-            "events",
-            "kind_counts",
-            "schema",
-            "tail_event_count",
-            "tail_kind_counts",
-            "tail_limit",
-        ])
-    );
-    assert_eq!(tail["schema"], "kepik.cli.journal-tail-summary/1");
-    assert_eq!(tail["event_count"], 6);
-    assert_eq!(tail["tail_limit"], 3);
-    assert_eq!(tail["tail_event_count"], 3);
-    assert_eq!(tail["kind_counts"]["meta"], 1);
-    assert_eq!(tail["kind_counts"]["tool_result"], 1);
-    assert_eq!(tail["tail_kind_counts"]["tool_result"], 1);
-    assert_eq!(tail["tail_kind_counts"]["assistant"], 1);
-    assert_eq!(tail["tail_kind_counts"]["turn_end"], 1);
-    assert_eq!(
-        tail["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|event| event["kind"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["tool_result", "assistant", "turn_end"]
-    );
-    assert_eq!(
-        keys(&tail["events"][0]),
-        BTreeSet::from(["event_id", "kind", "seq", "ts"])
-    );
-
-    let receipts = &report["receipt_verification"];
-    assert_eq!(
-        keys(receipts),
-        BTreeSet::from([
-            "action_count",
-            "denied_or_rejected_count",
-            "duplicate_action_count",
-            "duplicate_result_count",
-            "identity_mismatch_count",
-            "missing_result_count",
-            "orphan_result_count",
-            "result_count",
-            "schema",
-            "uncertain_count",
-            "valid",
-            "verified_count",
-        ])
-    );
-    assert_eq!(
-        receipts["schema"],
-        "kepik.cli.receipt-verification-summary/1"
-    );
-    assert_eq!(receipts["action_count"], 1);
-    assert_eq!(receipts["result_count"], 1);
-    assert_eq!(receipts["verified_count"], 1);
-    assert_eq!(receipts["valid"], true);
-    assert_eq!(std::fs::read(&journal_path).unwrap(), before);
-    assert_eq!(
-        std::fs::read(session.join(".native-journal.lock")).unwrap(),
-        lock_before
-    );
-    assert_eq!(std::fs::read_dir(&session).unwrap().count(), entries_before);
-}
-
-#[test]
 fn receipt_verification_fails_closed_for_missing_or_orphaned_results() {
     let root = tempdir().unwrap();
     let home = root.path().join("native");
@@ -267,13 +157,9 @@ fn receipt_verification_fails_closed_for_missing_or_orphaned_results() {
             })),
         )
         .unwrap();
-    let session = home.join("sessions").join(SESSION_ID);
 
-    let report = parse_success(&cli(
-        &home,
-        &["migrate", "journal-inspect", session.to_str().unwrap()],
-    ));
-    let receipts = &report["receipt_verification"];
+    let report = parse_success(&cli(&home, &["doctor", "--json"]));
+    let receipts = &report["staged_inspection"]["sessions"][0]["receipt_verification"];
     assert_eq!(receipts["valid"], false);
     assert_eq!(receipts["missing_result_count"], 1);
     assert_eq!(receipts["orphan_result_count"], 1);
@@ -286,8 +172,6 @@ fn receipt_verification_rejects_duplicate_and_mismatched_identities() {
     let home = root.path().join("native");
     let mut journal =
         kepik_core::NativeJournal::create_session(&home, SESSION_ID, Map::new()).unwrap();
-    // Two actions sharing one call identity, and a result whose action link
-    // points at the wrong sequence: neither may count as verified.
     for _ in 0..2 {
         journal
             .append(
@@ -326,13 +210,9 @@ fn receipt_verification_rejects_duplicate_and_mismatched_identities() {
             })),
         )
         .unwrap();
-    let session = home.join("sessions").join(SESSION_ID);
 
-    let report = parse_success(&cli(
-        &home,
-        &["migrate", "journal-inspect", session.to_str().unwrap()],
-    ));
-    let receipts = &report["receipt_verification"];
+    let report = parse_success(&cli(&home, &["doctor", "--json"]));
+    let receipts = &report["staged_inspection"]["sessions"][0]["receipt_verification"];
     assert_eq!(receipts["action_count"], 3);
     assert_eq!(receipts["result_count"], 2);
     assert_eq!(receipts["duplicate_action_count"], 1);
@@ -345,7 +225,6 @@ fn receipt_verification_rejects_duplicate_and_mismatched_identities() {
 fn receipt_verification_accepts_an_unexecuted_policy_denial_without_an_action() {
     let root = tempdir().unwrap();
     let home = root.path().join("native");
-    let session = home.join("sessions").join(SESSION_ID);
     let mut journal =
         kepik_core::NativeJournal::create_session(&home, SESSION_ID, Map::new()).unwrap();
     journal
@@ -361,11 +240,8 @@ fn receipt_verification_accepts_an_unexecuted_policy_denial_without_an_action() 
             })),
         )
         .unwrap();
-    let report = parse_success(&cli(
-        &home,
-        &["migrate", "journal-inspect", session.to_str().unwrap()],
-    ));
-    let receipts = &report["receipt_verification"];
+    let report = parse_success(&cli(&home, &["doctor", "--json"]));
+    let receipts = &report["staged_inspection"]["sessions"][0]["receipt_verification"];
     assert_eq!(receipts["action_count"], 0);
     assert_eq!(receipts["result_count"], 1);
     assert_eq!(receipts["orphan_result_count"], 0);
@@ -444,13 +320,10 @@ fn a_torn_journal_tail_is_reported_and_never_verified() {
     let lock_before = std::fs::read(&lock_path).unwrap();
     let entries_before = std::fs::read_dir(&session).unwrap().count();
 
-    let report = parse_success(&cli(
-        &home,
-        &["migrate", "journal-inspect", session.to_str().unwrap()],
-    ));
-    assert_eq!(report["ok"], false);
-    // The error shape stays the redacted warning list the CLI already emits.
-    let errors = report["error"].as_array().expect("warning list");
+    let report = parse_success(&cli(&home, &["doctor", "--json"]));
+    let session_report = &report["staged_inspection"]["sessions"][0];
+    assert_eq!(session_report["ok"], false);
+    let errors = session_report["error"].as_array().expect("warning list");
     assert_eq!(errors.len(), 1);
     assert!(
         errors[0]
@@ -459,104 +332,9 @@ fn a_torn_journal_tail_is_reported_and_never_verified() {
             .contains("torn final native journal line"),
         "{errors:?}"
     );
-    assert_eq!(report["journal_tail"]["event_count"], 6);
-    assert_eq!(report["receipt_verification"]["valid"], false);
-    // Inspection must not repair the tail, rewrite the journal or create a lock.
+    assert_eq!(session_report["journal_tail"]["event_count"], 6);
+    assert_eq!(session_report["receipt_verification"]["valid"], false);
     assert_eq!(std::fs::read(&journal_path).unwrap(), torn);
     assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
     assert_eq!(std::fs::read_dir(&session).unwrap().count(), entries_before);
-}
-
-#[test]
-fn journal_inspect_defaults_to_twenty_tail_events() {
-    let root = tempdir().unwrap();
-    let home = root.path().join("native");
-    let mut journal =
-        kepik_core::NativeJournal::create_session(&home, SESSION_ID, Map::new()).unwrap();
-    for index in 0..25 {
-        journal.append("note", map(json!({"index":index}))).unwrap();
-    }
-    let session = home.join("sessions").join(SESSION_ID);
-    let report = parse_success(&cli(
-        &home,
-        &["migrate", "journal-inspect", session.to_str().unwrap()],
-    ));
-    let tail = &report["journal_tail"];
-    assert_eq!(tail["tail_limit"], 20);
-    assert_eq!(tail["tail_event_count"], 20);
-    assert_eq!(tail["event_count"], 26);
-    assert_eq!(tail["kind_counts"]["meta"], 1);
-    assert_eq!(tail["kind_counts"]["note"], 25);
-    assert_eq!(tail["tail_kind_counts"]["note"], 20);
-    assert_eq!(tail["events"][0]["seq"], 6);
-    assert_eq!(tail["events"][19]["seq"], 25);
-}
-
-#[test]
-fn verify_commands_add_staged_inspection_without_changing_validity() {
-    let root = tempdir().unwrap();
-    let source = root.path().join("source.jsonl");
-    let session = root.path().join("converted");
-    std::fs::write(
-        &source,
-        b"{\"n\":0,\"ts\":1,\"kind\":\"user\",\"text\":\"hello\"}\n",
-    )
-    .unwrap();
-    let staged = parse_success(&cli(
-        root.path(),
-        &[
-            "migrate",
-            "stage",
-            "--apply",
-            source.to_str().unwrap(),
-            session.to_str().unwrap(),
-        ],
-    ));
-    assert_eq!(staged["verification"]["valid"], true);
-
-    let verified = parse_success(&cli(
-        root.path(),
-        &["migrate", "verify", session.to_str().unwrap()],
-    ));
-    assert_eq!(verified["valid"], true);
-    assert_eq!(
-        verified["staged_inspection"]["schema"],
-        "kepik.cli.staged-session-inspection/1"
-    );
-    assert_eq!(verified["staged_inspection"]["state_mutated"], false);
-}
-
-#[test]
-fn journal_inspect_validates_tail_arguments() {
-    let root = tempdir().unwrap();
-    let home = staged_home(root.path());
-    let session = home.join("sessions").join(SESSION_ID);
-    for arguments in [
-        vec![
-            "migrate",
-            "journal-inspect",
-            "--tail",
-            "0",
-            session.to_str().unwrap(),
-        ],
-        vec![
-            "migrate",
-            "journal-inspect",
-            "--tail",
-            "101",
-            session.to_str().unwrap(),
-        ],
-        vec![
-            "migrate",
-            "journal-inspect",
-            "--tail",
-            "nope",
-            session.to_str().unwrap(),
-        ],
-        vec!["migrate", "journal-inspect", "--tail"],
-    ] {
-        let output = cli(&home, &arguments);
-        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{arguments:?}: {output:?}");
-    }
 }
