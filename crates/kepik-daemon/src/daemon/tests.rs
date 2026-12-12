@@ -1692,6 +1692,7 @@ async fn concurrent_first_access_shares_one_session_actor() {
             .tx
             .send(SessionActorCommand::Hold {
                 duration: Duration::from_secs(60),
+                objective: None,
                 response,
             })
             .await
@@ -7899,4 +7900,414 @@ async fn models_requests_are_bounded_per_connection() {
         "both admitted replies must come from one upstream provider hit"
     );
     server.abort();
+}
+
+/// Block 2 QC: mid-turn `preserve_and_queue` keeps the active objective
+/// verbatim, queues the incoming request durably, and records an explicit
+/// `preserve_and_queue` decision visible in RPC, attach, and live wire frames.
+#[tokio::test]
+async fn mid_turn_preserve_and_queue_keeps_active_objective_verbatim_and_records_decision() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session_id = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": root.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let active_text = "Implement parser refactor without breaking tests";
+    daemon
+        .hold_turn_with_objective_for_test(
+            &session_id,
+            Duration::from_secs(5),
+            Some(active_text.into()),
+        )
+        .await
+        .unwrap();
+
+    let mut live_rx = daemon.event_tx.subscribe();
+
+    let attached_before = rpc(&daemon, "attach", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(attached_before["running"], true);
+    assert_eq!(attached_before["active_objective"]["summary"], active_text);
+    assert_eq!(attached_before["objective_reconciliations"], json!([]));
+
+    let queued_seam = rpc(
+        &daemon,
+        "queue",
+        json!({
+            "session_id": session_id,
+            "text": "Also add error benchmarks",
+            "mode": "seam",
+        }),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(queued_seam["accepted"], true);
+    assert_eq!(queued_seam["delivery"], "queued");
+    assert_eq!(queued_seam["active_objective"]["summary"], active_text);
+    assert_eq!(
+        queued_seam["objective_reconciliation"]["decision"],
+        "preserve_and_queue"
+    );
+    assert_eq!(
+        queued_seam["objective_reconciliation"]["preserved_active_objective"],
+        true
+    );
+    assert_eq!(
+        queued_seam["objective_reconciliation"]["prior_objective"]["summary"],
+        active_text
+    );
+    assert_eq!(
+        queued_seam["objective_reconciliation"]["incoming_objective"],
+        "Also add error benchmarks"
+    );
+    assert!(queued_seam["objective_reconciliation"]
+        .get("superseded_objective")
+        .is_none());
+
+    let queued_message = rpc(
+        &daemon,
+        "queue",
+        json!({
+            "session_id": session_id,
+            "text": "Update docs after this",
+            "mode": "message",
+        }),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(queued_message["accepted"], true);
+    assert_eq!(queued_message["active_objective"]["summary"], active_text);
+    assert_eq!(
+        queued_message["objective_reconciliation"]["decision"],
+        "preserve_and_queue"
+    );
+    assert_eq!(
+        queued_message["objective_reconciliations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Live `queue_added` frame surfaced the active objective and reconciliation decision.
+    let mut saw_live_reconciliation = false;
+    while let Ok(frame) = live_rx.try_recv() {
+        if frame.event == "queue_added"
+            && frame.payload["objective_reconciliation"]["decision"] == "preserve_and_queue"
+            && frame.payload["active_objective"]["summary"] == active_text
+        {
+            saw_live_reconciliation = true;
+            break;
+        }
+    }
+    assert!(
+        saw_live_reconciliation,
+        "live queue_added frame must surface objective_reconciliation"
+    );
+
+    let _ = daemon.shutdown_actor_for_test(&session_id).await;
+}
+
+/// Block 2 QC: mid-turn explicit supersede (`mode: "now"`) records a durable
+/// `supersede_active_objective` decision naming both the prior active objective
+/// and the superseding request, without silent drop.
+#[tokio::test]
+async fn mid_turn_supersede_now_records_both_prior_and_new_objectives_durably() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session_id = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": root.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let prior_text = "Refactor storage engine";
+    let superseding_text = "Hotfix production crash immediately";
+    daemon
+        .hold_cooperative_turn_with_objective_for_test(&session_id, Some(prior_text.into()))
+        .await
+        .unwrap();
+
+    let now = rpc(
+        &daemon,
+        "queue",
+        json!({
+            "session_id": session_id,
+            "text": superseding_text,
+            "mode": "now",
+        }),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(now["accepted"], true);
+    assert_eq!(now["stop"]["mode"], "now");
+    assert_eq!(now["stop"]["armed"], true);
+    assert_eq!(now["stop"]["interrupted"], true);
+    assert_eq!(
+        now["objective_reconciliation"]["decision"],
+        "supersede_active_objective"
+    );
+    assert_eq!(
+        now["objective_reconciliation"]["preserved_active_objective"],
+        false
+    );
+    assert_eq!(
+        now["objective_reconciliation"]["prior_objective"]["summary"],
+        prior_text
+    );
+    assert_eq!(
+        now["objective_reconciliation"]["superseded_objective"],
+        prior_text
+    );
+    assert_eq!(
+        now["objective_reconciliation"]["incoming_objective"],
+        superseding_text
+    );
+
+    // Durable journal row carries the supersede decision.
+    let events = Journal::open_existing(root.path(), &session_id)
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let durable = events
+        .iter()
+        .find(|event| event.kind() == Some("queue_added"))
+        .and_then(|event| event.get("objective_reconciliation"))
+        .expect("queue_added must persist objective_reconciliation durably");
+    assert_eq!(durable["decision"], "supersede_active_objective");
+    assert_eq!(durable["superseded_objective"], prior_text);
+    assert_eq!(durable["incoming_objective"], superseding_text);
+
+    let _ = daemon.shutdown_actor_for_test(&session_id).await;
+}
+
+/// Block 2 QC negative control: an unqueued/refused mid-turn `chat` never
+/// mutates the active objective, never drops the running turn, and never
+/// records a spurious reconciliation decision.
+#[tokio::test]
+async fn mid_turn_refused_chat_negative_control_never_mutates_active_objective() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session_id = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": root.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let active_text = "Keep this active objective intact";
+    daemon
+        .hold_turn_with_objective_for_test(
+            &session_id,
+            Duration::from_secs(5),
+            Some(active_text.into()),
+        )
+        .await
+        .unwrap();
+
+    let refused = rpc(
+        &daemon,
+        "chat",
+        json!({"session_id": session_id, "text": "Attempt silent overwrite"}),
+    )
+    .await;
+    let error = refused
+        .error
+        .expect("mid-turn chat must be refused rather than mutating the active turn");
+    assert!(error.message.contains("queue"), "{error:?}");
+
+    let status = rpc(&daemon, "queue", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(status["turn_running"], true);
+    assert_eq!(status["active_objective"]["summary"], active_text);
+    assert_eq!(status["queue"], json!([]));
+    assert_eq!(status["objective_reconciliations"], json!([]));
+
+    let attached = rpc(&daemon, "attach", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(attached["running"], true);
+    assert_eq!(attached["active_objective"]["summary"], active_text);
+    assert_eq!(attached["objective_reconciliations"], json!([]));
+
+    let _ = daemon.shutdown_actor_for_test(&session_id).await;
+}
+
+/// Block 2 QC durability: reconciliation decisions (`preserve_and_queue`,
+/// `merge_queued_followup`, `supersede_active_objective`) survive actor
+/// shutdown and full daemon restart via journal replay, and contradictory
+/// mode/reconciliation combinations are refused without mutating state.
+#[tokio::test]
+async fn mid_turn_reconciliation_decisions_survive_actor_reload_and_daemon_restart() {
+    let root = tempdir().unwrap();
+    let config = offline_config(root.path());
+    let daemon = Daemon::new(config.clone()).unwrap();
+    let session_id = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": root.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let primary = "Primary objective A";
+    daemon
+        .hold_turn_with_objective_for_test(
+            &session_id,
+            Duration::from_secs(5),
+            Some(primary.into()),
+        )
+        .await
+        .unwrap();
+
+    // Contradictory mode/reconciliation must be refused before any mutation.
+    let bad = rpc(
+        &daemon,
+        "queue",
+        json!({
+            "session_id": session_id,
+            "text": "Contradictory request",
+            "mode": "now",
+            "reconciliation": "preserve_and_queue",
+        }),
+    )
+    .await;
+    assert!(
+        bad.error.is_some(),
+        "contradictory mode/reconciliation must fail"
+    );
+
+    let r1 = rpc(
+        &daemon,
+        "queue",
+        json!({"session_id": session_id, "text": "Follow-up B", "mode": "seam"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        r1["objective_reconciliation"]["decision"],
+        "preserve_and_queue"
+    );
+
+    let r2 = rpc(
+        &daemon,
+        "queue",
+        json!({
+            "session_id": session_id,
+            "text": "Tighten edge case C",
+            "mode": "seam",
+            "reconciliation": "merge_queued_followup",
+        }),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        r2["objective_reconciliation"]["decision"],
+        "merge_queued_followup"
+    );
+    assert_eq!(
+        r2["objective_reconciliation"]["preserved_active_objective"],
+        true
+    );
+
+    let r3 = rpc(
+        &daemon,
+        "queue",
+        json!({"session_id": session_id, "text": "Urgent pivot D", "mode": "now"}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        r3["objective_reconciliation"]["decision"],
+        "supersede_active_objective"
+    );
+    assert_eq!(
+        r3["objective_reconciliation"]["superseded_objective"],
+        primary
+    );
+
+    let _ = daemon.shutdown_actor_for_test(&session_id).await;
+    drop(daemon);
+
+    // Full daemon restart: verify both `attach` (cold journal replay) and
+    // `queue` read (fresh actor load) preserve all 3 decisions in order.
+    let restarted = Daemon::new(config).unwrap();
+    let attached = rpc(&restarted, "attach", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    let attach_decisions: Vec<&str> = attached["objective_reconciliations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["decision"].as_str().unwrap())
+        .collect();
+    assert!(
+        attach_decisions.len() >= 3,
+        "expected at least the 3 enqueue reconciliation decisions: {attach_decisions:?}"
+    );
+    assert_eq!(
+        &attach_decisions[..3],
+        &[
+            "preserve_and_queue",
+            "merge_queued_followup",
+            "supersede_active_objective",
+        ]
+    );
+    assert_eq!(
+        attached["objective_reconciliations"][2]["superseded_objective"],
+        primary
+    );
+    assert_eq!(
+        attached["objective_reconciliations"][2]["incoming_objective"],
+        "Urgent pivot D"
+    );
+
+    let reloaded = rpc(&restarted, "queue", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    let reload_decisions: Vec<&str> = reloaded["objective_reconciliations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["decision"].as_str().unwrap())
+        .collect();
+    assert_eq!(reload_decisions, attach_decisions);
+    let _ = restarted.shutdown_actor_for_test(&session_id).await;
 }

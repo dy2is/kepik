@@ -3,6 +3,9 @@
 
 use crate::config::require_real_model;
 use crate::daemon::Daemon;
+use crate::objective::{
+    resolve_queue_reconciliation_decision, ActiveObjective, ObjectiveReconciliationRecord,
+};
 use crate::wire::{
     deepthink_event_to_wire, invalid, subagent_event_to_wire, unix_seconds, with_composer,
     DeepThinkPhase, DeepThinkWireEvent, DtBudgetPayload, DtNullspacePayload, DtPhasePayload,
@@ -49,6 +52,9 @@ pub(crate) enum SessionActorCommand {
         /// already accepted is an idempotent replay of that acceptance, not a
         /// second queue item. `None` lets the actor mint one.
         cqid: Option<String>,
+        /// Optional explicit reconciliation decision (`preserve_and_queue`,
+        /// `supersede_active_objective`, or `merge_queued_followup`).
+        reconciliation: Option<String>,
         response: oneshot::Sender<io::Result<Value>>,
     },
     QueueEdit {
@@ -188,12 +194,14 @@ pub(crate) enum SessionActorCommand {
     #[cfg(test)]
     Hold {
         duration: std::time::Duration,
+        objective: Option<String>,
         response: oneshot::Sender<io::Result<Value>>,
     },
     /// A cooperative synthetic turn: journals an open turn, waits for
     /// cancellation, then closes it like the engine does.
     #[cfg(test)]
     HoldCooperative {
+        objective: Option<String>,
         response: oneshot::Sender<io::Result<Value>>,
     },
 }
@@ -674,6 +682,7 @@ pub(crate) struct SessionActor {
     pub(crate) snapshot: Arc<Mutex<ActorSnapshot>>,
     pub(crate) running_turn: Option<ActiveTurn>,
     pub(crate) queue: Vec<QueueItem>,
+    pub(crate) objective_reconciliations: Vec<ObjectiveReconciliationRecord>,
     pub(crate) swarm: SubagentSwarmState,
     pub(crate) deepthink: DeepThinkActorState,
     pub(crate) next_run_id: u64,
@@ -686,15 +695,29 @@ pub(crate) struct ActiveTurn {
     pub(crate) cancellation: TurnCancellation,
     pub(crate) cooperative: bool,
     pub(crate) turn_id: Arc<Mutex<Option<String>>>,
+    pub(crate) objective: ActiveObjective,
     pub(crate) terminal_latched: Arc<AtomicBool>,
     pub(crate) stop_preserved: Arc<Mutex<Vec<String>>>,
     pub(crate) stop_discarded: Arc<Mutex<Vec<String>>>,
+}
+
+impl ActiveTurn {
+    pub(crate) fn active_objective(&self) -> ActiveObjective {
+        let mut objective = self.objective.clone();
+        let live_turn_id = self.turn_id.lock().expect("turn id lock poisoned").clone();
+        if live_turn_id.is_some() {
+            objective.turn_id = live_turn_id;
+        }
+        objective
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct ActorSnapshot {
     pub(crate) running: bool,
     pub(crate) queue: Vec<Value>,
+    pub(crate) active_objective: Option<ActiveObjective>,
+    pub(crate) objective_reconciliations: Vec<ObjectiveReconciliationRecord>,
 }
 
 pub(crate) struct ReplayBatch {
@@ -845,6 +868,7 @@ impl SessionActor {
             commands,
             running_turn: None,
             queue: Vec::new(),
+            objective_reconciliations: Vec::new(),
             swarm: SubagentSwarmState::default(),
             deepthink: DeepThinkActorState::default(),
             next_run_id: 0,
@@ -876,9 +900,10 @@ impl SessionActor {
                     text,
                     mode,
                     cqid,
+                    reconciliation,
                     response,
                 } => {
-                    let result = self.queue(text, mode, cqid);
+                    let result = self.queue_with_reconciliation(text, mode, cqid, reconciliation);
                     let _ = response.send(result);
                 }
                 SessionActorCommand::QueueEdit {
@@ -1056,13 +1081,20 @@ impl SessionActor {
                     break;
                 }
                 #[cfg(test)]
-                SessionActorCommand::Hold { duration, response } => {
-                    let result = self.start_hold(duration);
+                SessionActorCommand::Hold {
+                    duration,
+                    objective,
+                    response,
+                } => {
+                    let result = self.start_hold_with_objective(duration, objective);
                     let _ = response.send(result);
                 }
                 #[cfg(test)]
-                SessionActorCommand::HoldCooperative { response } => {
-                    let result = self.start_cooperative_hold();
+                SessionActorCommand::HoldCooperative {
+                    objective,
+                    response,
+                } => {
+                    let result = self.start_cooperative_hold_with_objective(objective);
                     let _ = response.send(result);
                 }
             }
@@ -1086,6 +1118,13 @@ impl SessionActor {
         }
     }
 
+    fn active_objective(&self) -> Option<ActiveObjective> {
+        self.running_turn
+            .as_ref()
+            .filter(|turn| !turn.handle.is_finished())
+            .map(ActiveTurn::active_objective)
+    }
+
     fn snapshot_value(&self) -> ActorSnapshot {
         ActorSnapshot {
             running: self
@@ -1097,6 +1136,8 @@ impl SessionActor {
                 .iter()
                 .filter_map(|item| serde_json::to_value(item).ok())
                 .collect(),
+            active_objective: self.active_objective(),
+            objective_reconciliations: self.objective_reconciliations.clone(),
         }
     }
 
@@ -1560,18 +1601,34 @@ impl SessionActor {
         }))
     }
 
+    #[cfg(test)]
     fn queue(
         &mut self,
         text: Option<String>,
         mode: Option<String>,
         cqid: Option<String>,
     ) -> io::Result<Value> {
+        self.queue_with_reconciliation(text, mode, cqid, None)
+    }
+
+    fn queue_with_reconciliation(
+        &mut self,
+        text: Option<String>,
+        mode: Option<String>,
+        cqid: Option<String>,
+        reconciliation: Option<String>,
+    ) -> io::Result<Value> {
         let Some(text) = text else {
+            if reconciliation.is_some() {
+                return Err(invalid("queue reconciliation requires text"));
+            }
             return Ok(json!({
                 "session_id": self.session_id,
                 "queue": self.queue,
                 "queue_max": QUEUE_MAX,
                 "turn_running": !self.reap_finished_turn(),
+                "active_objective": self.active_objective(),
+                "objective_reconciliations": self.objective_reconciliations,
             }));
         };
         steering_validation::validate_text(&text).map_err(io::Error::other)?;
@@ -1579,6 +1636,7 @@ impl SessionActor {
         if !matches!(mode.as_str(), "seam" | "message" | "now") {
             return Err(invalid("queue mode must be seam, message, or now"));
         }
+        let decision = resolve_queue_reconciliation_decision(&mode, reconciliation.as_deref())?;
         let journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
         let rows = journal.read_all()?;
         // Cancelled items disappear from the restarted actor's snapshot, but
@@ -1607,6 +1665,11 @@ impl SessionActor {
                     "cqid already accepted with different text; submit the new text without that cqid, or edit the queued item explicitly",
                 ));
             }
+            let existing_reconciliation = self
+                .objective_reconciliations
+                .iter()
+                .rfind(|record| record.qid == qid)
+                .cloned();
             return Ok(json!({
                 "accepted": true,
                 "idempotent": true,
@@ -1616,11 +1679,17 @@ impl SessionActor {
                 "queue": self.queue,
                 "delivery": "duplicate",
                 "turn_running": !self.reap_finished_turn(),
+                "active_objective": self.active_objective(),
+                "objective_reconciliation": existing_reconciliation,
+                "objective_reconciliations": self.objective_reconciliations,
             }));
         }
         kepik_core::SteeringLedger::from_journal_events(&rows)
             .validate_enqueue_text(&text)
             .map_err(io::Error::other)?;
+        if self.reap_finished_turn() {
+            self.running_turn = None;
+        }
         let qid = format!("q_{}_{}", self.session_id, uuid::Uuid::new_v4().simple());
         let cqid = cqid.unwrap_or_else(|| qid.clone());
         let item = QueueItem {
@@ -1643,10 +1712,26 @@ impl SessionActor {
             revision: 1,
             claim_id: None,
         };
-        self.persist_queue_event("queue_added", &item)?;
+        let reconciliation_record = self.active_objective().map(|prior| {
+            ObjectiveReconciliationRecord::for_queue(
+                decision, &mode, &qid, &item.cqid, prior, &item.text,
+            )
+        });
+        let extra = match &reconciliation_record {
+            Some(record) => json!({"objective_reconciliation": record}),
+            None => json!({}),
+        };
+        self.persist_queue_event_with("queue_added", &item, extra)?;
         self.queue.push(item.clone());
+        if let Some(record) = reconciliation_record.clone() {
+            self.objective_reconciliations.push(record);
+        }
         self.sync_queue_cache();
-        self.publish_queue("queue_added", Some(&item));
+        self.publish_queue_with_reconciliation(
+            "queue_added",
+            Some(&item),
+            reconciliation_record.as_ref(),
+        );
         let mut stop = json!({
             "mode": mode,
             "stops": false,
@@ -1701,6 +1786,9 @@ impl SessionActor {
             "delivery": delivery,
             "stop": stop,
             "turn_running": !self.reap_finished_turn(),
+            "active_objective": self.active_objective(),
+            "objective_reconciliation": reconciliation_record,
+            "objective_reconciliations": self.objective_reconciliations,
         }))
     }
 
@@ -1844,14 +1932,38 @@ impl SessionActor {
         let mut injected = current.clone();
         injected.state = "injected".into();
         injected.seam = Some(delivery.seam.clone());
-        self.persist_queue_event_with(
-            "queue_injected",
-            &injected,
-            json!({"turn_id": delivery.turn_id, "user_n": delivery.user_n}),
-        )?;
+        let merge_record = self.active_objective().and_then(|prior| {
+            let already_recorded = self.objective_reconciliations.iter().any(|existing| {
+                existing.qid == injected.qid
+                    && existing.decision
+                        == crate::objective::ObjectiveReconciliationDecision::MergeQueuedFollowup
+                    && existing.prior_objective.request_id == prior.request_id
+            });
+            (!already_recorded).then(|| {
+                ObjectiveReconciliationRecord::for_merged_followup(
+                    injected.mode.as_deref().unwrap_or("seam"),
+                    &injected.qid,
+                    &injected.cqid,
+                    prior,
+                    &injected.text,
+                )
+            })
+        });
+        let mut extra = json!({"turn_id": delivery.turn_id, "user_n": delivery.user_n});
+        if let Some(record) = &merge_record {
+            extra["objective_reconciliation"] = json!(record);
+        }
+        self.persist_queue_event_with("queue_injected", &injected, extra)?;
         self.queue[index] = injected.clone();
+        if let Some(record) = merge_record.clone() {
+            self.objective_reconciliations.push(record);
+        }
         self.sync_queue_cache();
-        self.publish_queue("queue_injected", Some(&injected));
+        self.publish_queue_with_reconciliation(
+            "queue_injected",
+            Some(&injected),
+            merge_record.as_ref(),
+        );
         Ok(())
     }
 
@@ -1996,6 +2108,15 @@ impl SessionActor {
     }
 
     fn publish_queue(&self, kind: &str, item: Option<&QueueItem>) {
+        self.publish_queue_with_reconciliation(kind, item, None);
+    }
+
+    fn publish_queue_with_reconciliation(
+        &self,
+        kind: &str,
+        item: Option<&QueueItem>,
+        reconciliation: Option<&ObjectiveReconciliationRecord>,
+    ) {
         let event_n = self.daemon.next_event_n(&self.session_id);
         let turn_running = self
             .running_turn
@@ -2011,11 +2132,16 @@ impl SessionActor {
             "queue": queue,
             "phase": if turn_running { "running" } else { "idle" },
             "turn_running": turn_running,
+            "active_objective": self.active_objective(),
             "ts": unix_seconds(),
         });
         if let Some(item) = item {
             payload["qid"] = Value::String(item.qid.clone());
             payload["item"] = serde_json::to_value(item).unwrap_or(Value::Null);
+        }
+        if let Some(record) = reconciliation {
+            payload["objective_reconciliation"] =
+                serde_json::to_value(record).unwrap_or(Value::Null);
         }
         self.daemon
             .publish_live(WireEvent::live(&self.session_id, event_n, kind, payload));
@@ -2451,6 +2577,12 @@ impl SessionActor {
             )?;
         }
         self.running.store(true, Ordering::Release);
+        let objective = ActiveObjective::new(
+            turn_id.clone(),
+            Some(turn_id.clone()),
+            "primed turn",
+            unix_seconds(),
+        );
         let turn_id_ref = Arc::new(Mutex::new(Some(turn_id)));
         let terminal = Arc::new(AtomicBool::new(terminal_latched));
         let run_id = self.next_run_id;
@@ -2464,6 +2596,7 @@ impl SessionActor {
             cancellation: TurnCancellation::default(),
             cooperative: false,
             turn_id: turn_id_ref,
+            objective,
             terminal_latched: terminal,
             stop_preserved: Arc::new(Mutex::new(Vec::new())),
             stop_discarded: Arc::new(Mutex::new(Vec::new())),
@@ -2473,6 +2606,15 @@ impl SessionActor {
 
     #[cfg(test)]
     fn start_hold(&mut self, duration: std::time::Duration) -> io::Result<Value> {
+        self.start_hold_with_objective(duration, None)
+    }
+
+    #[cfg(test)]
+    fn start_hold_with_objective(
+        &mut self,
+        duration: std::time::Duration,
+        objective: Option<String>,
+    ) -> io::Result<Value> {
         if !self.reap_finished_turn() {
             return Err(invalid("turn already running"));
         }
@@ -2481,6 +2623,12 @@ impl SessionActor {
         let terminal_latched = Arc::new(AtomicBool::new(false));
         let run_id = self.next_run_id;
         self.next_run_id = self.next_run_id.saturating_add(1);
+        let objective = ActiveObjective::new(
+            format!("run_{run_id}"),
+            None,
+            objective.as_deref().unwrap_or("held turn"),
+            unix_seconds(),
+        );
         let command_tx = self.command_tx.clone();
         let task = tokio::spawn(async move {
             let _running_guard = running_guard;
@@ -2495,22 +2643,37 @@ impl SessionActor {
             cancellation: TurnCancellation::default(),
             cooperative: false,
             turn_id,
+            objective: objective.clone(),
             terminal_latched,
             stop_preserved: Arc::new(Mutex::new(Vec::new())),
             stop_discarded: Arc::new(Mutex::new(Vec::new())),
         });
-        Ok(json!({"accepted": true, "delivery": "accepted", "kind": "hold"}))
+        Ok(json!({
+            "accepted": true,
+            "delivery": "accepted",
+            "kind": "hold",
+            "active_objective": objective,
+        }))
     }
 
     #[cfg(test)]
     fn start_cooperative_hold(&mut self) -> io::Result<Value> {
+        self.start_cooperative_hold_with_objective(None)
+    }
+
+    #[cfg(test)]
+    fn start_cooperative_hold_with_objective(
+        &mut self,
+        objective: Option<String>,
+    ) -> io::Result<Value> {
         if !self.reap_finished_turn() {
             return Err(invalid("turn already running"));
         }
         let turn = "cooperative-hold".to_owned();
+        let objective_text = objective.unwrap_or_else(|| "held".into());
         let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
         journal.emit("turn_start", json!({"turn_id": turn}))?;
-        journal.emit("user", json!({"text": "held", "turn_id": turn}))?;
+        journal.emit("user", json!({"text": objective_text, "turn_id": turn}))?;
         let running_guard = RunningFlagGuard::new(self.running.clone());
         let cancellation = TurnCancellation::default();
         let run_id = self.next_run_id;
@@ -2522,6 +2685,12 @@ impl SessionActor {
         let terminal_latched = Arc::new(AtomicBool::new(false));
         let task_terminal = terminal_latched.clone();
         let task_turn = turn.clone();
+        let active_objective = ActiveObjective::new(
+            turn.clone(),
+            Some(turn.clone()),
+            &objective_text,
+            unix_seconds(),
+        );
         let task = tokio::spawn(async move {
             {
                 let _running_guard = running_guard;
@@ -2544,11 +2713,17 @@ impl SessionActor {
             cancellation,
             cooperative: true,
             turn_id: Arc::new(Mutex::new(Some(turn))),
+            objective: active_objective.clone(),
             terminal_latched,
             stop_preserved: Arc::new(Mutex::new(Vec::new())),
             stop_discarded: Arc::new(Mutex::new(Vec::new())),
         });
-        Ok(json!({"accepted": true, "delivery": "accepted", "kind": "cooperative_hold"}))
+        Ok(json!({
+            "accepted": true,
+            "delivery": "accepted",
+            "kind": "cooperative_hold",
+            "active_objective": active_objective,
+        }))
     }
 
     fn reap_finished_turn(&mut self) -> bool {
@@ -2648,6 +2823,7 @@ mod tests {
             text: None,
             mode: None,
             cqid: None,
+            reconciliation: None,
             response,
         });
         tokio::pin!(send);
@@ -2718,6 +2894,7 @@ mod tests {
             text: Some("do not accept during drain".into()),
             mode: None,
             cqid: None,
+            reconciliation: None,
             response,
         })
         .await

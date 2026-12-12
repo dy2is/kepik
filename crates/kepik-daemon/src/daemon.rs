@@ -54,6 +54,9 @@ use crate::connection::{
     CONNECTION_OUTBOX_CAPACITY, CONNECTION_WRITE_TIMEOUT,
 };
 use crate::diagnostics;
+use crate::objective::{
+    objective_reconciliations_from_events, ActiveObjective, ObjectiveReconciliationRecord,
+};
 use crate::wire::{
     attach_result, current_context_projection, durable_live_tail, event_to_wire, invalid,
     journal_replay, parse_subagent_steer_payload, persist_stream_projection, session_id_from,
@@ -1605,6 +1608,13 @@ impl Daemon {
             .unwrap_or(false);
         let recovery_required = !actor_running && journal.turn_is_open();
         let running_now = actor_running;
+        let active_objective = actor_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.active_objective.clone());
+        let objective_reconciliations = actor_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.objective_reconciliations.clone())
+            .unwrap_or_else(|| objective_reconciliations_from_events(&events));
         let queue = actor_snapshot
             .map(|snapshot| snapshot.queue)
             .unwrap_or_else(|| self.queue_snapshot(session_id, &events));
@@ -1678,11 +1688,15 @@ impl Daemon {
             recovery: serde_json::to_value(recovery).ok(),
             context,
         };
-        Ok(attach_result(
+        let mut result = attach_result(
             &snapshot,
             self.composer_metadata(&snapshot.session.model, model_revision)
                 .as_ref(),
-        ))
+        );
+        result["active_objective"] = serde_json::to_value(&active_objective).unwrap_or(Value::Null);
+        result["objective_reconciliations"] =
+            serde_json::to_value(&objective_reconciliations).unwrap_or_else(|_| json!([]));
+        Ok(result)
     }
 
     fn state(&self, params: &Value) -> io::Result<Value> {
@@ -1705,6 +1719,7 @@ impl Daemon {
         let text = string_param("text")?;
         let mode = string_param("mode")?;
         let cqid = string_param("cqid")?;
+        let reconciliation = string_param("reconciliation")?;
         if let Some(cqid) = &cqid {
             if text.is_none()
                 || cqid.trim().is_empty()
@@ -1717,7 +1732,8 @@ impl Daemon {
                 return Err(invalid("queue cqid must be an opaque ID, not a credential"));
             }
         }
-        self.send_actor_queue(session_id, text, mode, cqid).await
+        self.send_actor_queue(session_id, text, mode, cqid, reconciliation)
+            .await
     }
 
     async fn queue_edit(&self, params: &Value) -> io::Result<Value> {
@@ -3080,6 +3096,7 @@ impl Daemon {
         text: Option<String>,
         mode: Option<String>,
         cqid: Option<String>,
+        reconciliation: Option<String>,
     ) -> io::Result<Value> {
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
@@ -3090,6 +3107,7 @@ impl Daemon {
                     text: text.clone(),
                     mode: mode.clone(),
                     cqid: cqid.clone(),
+                    reconciliation: reconciliation.clone(),
                     response: response_tx,
                 })
                 .await
@@ -3248,7 +3266,7 @@ impl Daemon {
 
         // Fail closed: an unreadable journal must never become an empty
         // queue that later writes would silently fork from.
-        let queue = self.load_queue_items(session_id)?;
+        let (queue, objective_reconciliations) = self.load_actor_state(session_id)?;
         let (tx, rx) = mpsc::channel(16);
         let running = Arc::new(AtomicBool::new(false));
         let snapshot = Arc::new(Mutex::new(ActorSnapshot {
@@ -3257,6 +3275,8 @@ impl Daemon {
                 .iter()
                 .filter_map(|item| serde_json::to_value(item).ok())
                 .collect(),
+            active_objective: None,
+            objective_reconciliations: objective_reconciliations.clone(),
         }));
         // Replay stays outside the registry lock. Only the caller that publishes
         // the session's handle may allocate a generation and start its actor.
@@ -3304,6 +3324,7 @@ impl Daemon {
             rx,
         );
         actor.queue = queue;
+        actor.objective_reconciliations = objective_reconciliations;
         tokio::spawn(async move {
             actor.run().await;
         });
@@ -3311,10 +3332,17 @@ impl Daemon {
         Ok(handle)
     }
 
-    fn load_queue_items(&self, session_id: &str) -> io::Result<Vec<QueueItem>> {
+    fn load_actor_state(
+        &self,
+        session_id: &str,
+    ) -> io::Result<(Vec<QueueItem>, Vec<ObjectiveReconciliationRecord>)> {
         let mut journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
         journal.refresh()?;
-        Ok(queue_items_from_events(&journal.read_all()?))
+        let events = journal.read_all()?;
+        Ok((
+            queue_items_from_events(&events),
+            objective_reconciliations_from_events(&events),
+        ))
     }
 
     /// Consume the queue-row failpoint if it targets `kind`.
@@ -3780,6 +3808,14 @@ impl Daemon {
         let cancellation = TurnCancellation::default();
         let cancellation_for_task = cancellation.clone();
         let turn_id_ref = Arc::new(Mutex::new(None));
+        let objective = ActiveObjective::new(
+            promoting_qid
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("run_{run_id}")),
+            None,
+            &prompt,
+            unix_seconds(),
+        );
         let turn_id_for_task = turn_id_ref.clone();
         let terminal_latched = Arc::new(AtomicBool::new(false));
         let terminal_latched_for_task = terminal_latched.clone();
@@ -3882,6 +3918,7 @@ impl Daemon {
             cancellation,
             cooperative: true,
             turn_id: turn_id_ref,
+            objective,
             terminal_latched,
             stop_preserved,
             stop_discarded,
@@ -3895,6 +3932,18 @@ impl Daemon {
         session_id: &str,
         duration: std::time::Duration,
     ) -> io::Result<Value> {
+        self.hold_turn_with_objective_for_test(session_id, duration, None)
+            .await
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    async fn hold_turn_with_objective_for_test(
+        &self,
+        session_id: &str,
+        duration: std::time::Duration,
+        objective: Option<String>,
+    ) -> io::Result<Value> {
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
             let (response_tx, response_rx) = oneshot::channel();
@@ -3902,6 +3951,7 @@ impl Daemon {
                 .tx
                 .send(SessionActorCommand::Hold {
                     duration,
+                    objective: objective.clone(),
                     response: response_tx,
                 })
                 .await
@@ -3922,11 +3972,22 @@ impl Daemon {
 
     #[cfg(test)]
     async fn hold_cooperative_turn_for_test(&self, session_id: &str) -> io::Result<Value> {
+        self.hold_cooperative_turn_with_objective_for_test(session_id, None)
+            .await
+    }
+
+    #[cfg(test)]
+    async fn hold_cooperative_turn_with_objective_for_test(
+        &self,
+        session_id: &str,
+        objective: Option<String>,
+    ) -> io::Result<Value> {
         let actor = self.ensure_session_actor(session_id)?;
         let (response_tx, response_rx) = oneshot::channel();
         actor
             .tx
             .send(SessionActorCommand::HoldCooperative {
+                objective,
                 response: response_tx,
             })
             .await

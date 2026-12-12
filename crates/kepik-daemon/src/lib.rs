@@ -11,6 +11,7 @@ mod config;
 mod connection;
 mod daemon;
 mod diagnostics;
+pub mod objective;
 pub mod provider_routes;
 mod wire;
 
