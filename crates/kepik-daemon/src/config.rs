@@ -1380,6 +1380,11 @@ pub struct DaemonConfig {
     pub repo_version: String,
     pub provider_base_url: String,
     pub provider_api_key: String,
+    /// Optional explicit first-party direct provider route resolved from
+    /// `KEPIK_PROVIDER` and its dedicated credential / base URL override.
+    /// When `None`, legacy proxy / compatible-chat routing and the default
+    /// `gemini-4-neon` fallback remain untouched.
+    pub(crate) first_party_route: Option<crate::provider_routes::FirstPartyRoute>,
     /// Resolved read-only tool posture. DEFAULT `true`: the daemon advertises
     /// and executes `read` only, and `capabilities` reports
     /// `tools_posture=read`. `KEPIK_TOOLS=off` (or its documented synonym
@@ -1482,7 +1487,18 @@ impl DaemonConfig {
             std::env::var_os("KEPIK_EXEC_NET"),
             std::env::var_os("KEPIK_TOOLS"),
         )?;
-        let mut config = Self::loopback(startup.kepik_home);
+        let first_party_route =
+            crate::provider_routes::resolve_first_party_route_os(&|key| std::env::var_os(key))?;
+        let mut config = match first_party_route {
+            Some(route) => {
+                // Direct first-party routes never consult legacy KEPIK_BASE_URL
+                // or KEPIK_API_KEY so there is zero silent proxy fallback.
+                let mut config = Self::loopback_with(startup.kepik_home, false, &|_| None);
+                config.set_first_party_route(route);
+                config
+            }
+            None => Self::loopback(startup.kepik_home),
+        };
         config.bind = startup.bind;
         config.read_only_slice = startup.read_only_slice;
         // The ONE `KEPIK_SUBAGENTS` read. `var_os` keeps "present but not
@@ -1584,6 +1600,7 @@ impl DaemonConfig {
             repo_version: kepik_core::MANIFEST_VERSION.into(),
             provider_base_url: String::new(),
             provider_api_key: String::new(),
+            first_party_route: None,
             read_only_slice: false,
             // Programmatic fixtures default the B4(b1) gate OFF; only the
             // production constructor resolves it from `KEPIK_SUBAGENTS`.
@@ -1635,6 +1652,18 @@ impl DaemonConfig {
     /// Whether MCP stdio mounts are disabled in this build (always true).
     pub fn mcp_disabled(&self) -> bool {
         self.mcp_disabled
+    }
+
+    /// Explicit first-party direct provider route, if configured.
+    pub fn first_party_route(&self) -> Option<&crate::provider_routes::FirstPartyRoute> {
+        self.first_party_route.as_ref()
+    }
+
+    /// Pin this config to a validated direct first-party provider route.
+    pub fn set_first_party_route(&mut self, route: crate::provider_routes::FirstPartyRoute) {
+        self.provider_base_url = route.base_url().to_owned();
+        self.provider_api_key = route.api_key().to_owned();
+        self.first_party_route = Some(route);
     }
 
     /// Select the staged effects posture for a programmatically constructed
@@ -3179,5 +3208,32 @@ mod effects_config_tests {
             err.to_string().contains("git repository"),
             "expected git repo rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn first_party_route_binds_without_altering_builtin_default_model() {
+        assert_eq!(BUILTIN_DEFAULT_MODEL, "gemini-4-neon");
+        let dir = tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(dir.path());
+        assert!(config.first_party_route().is_none());
+
+        let route = crate::provider_routes::resolve_first_party_route(&|name| match name {
+            "KEPIK_PROVIDER" => Some("anthropic".into()),
+            "ANTHROPIC_API_KEY" => Some("sk-ant-config-test".into()),
+            "KEPIK_ANTHROPIC_BASE_URL" => Some("http://127.0.0.1:19090/v1/messages".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+
+        config.set_first_party_route(route);
+        let bound = config.first_party_route().expect("route should be bound");
+        assert_eq!(
+            bound.provider(),
+            crate::provider_routes::NativeProvider::Anthropic
+        );
+        assert_eq!(config.provider_base_url, "http://127.0.0.1:19090");
+        assert_eq!(config.provider_api_key, "sk-ant-config-test");
+        assert_eq!(bound.endpoint_url(), "http://127.0.0.1:19090/v1/messages");
     }
 }

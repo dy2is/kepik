@@ -11,8 +11,7 @@ mod config;
 mod connection;
 mod daemon;
 mod diagnostics;
-#[cfg(test)]
-mod provider_routes;
+pub mod provider_routes;
 mod wire;
 
 pub use config::DaemonConfig;
