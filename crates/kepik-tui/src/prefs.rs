@@ -90,13 +90,24 @@ pub fn prefs_path() -> PathBuf {
         p.push("tui.json");
         return p;
     }
-    let mut home = std::env::var_os("HOME")
+    let mut home = env_home_os()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.push(".config");
     home.push("kern");
     home.push("tui.json");
     home
+}
+
+pub(crate) fn env_home_os() -> Option<std::ffi::OsString> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+    }
 }
 
 /// Load prefs. On missing file or parse error, return defaults and emit a

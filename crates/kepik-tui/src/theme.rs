@@ -162,7 +162,7 @@ pub struct Theme {
 
 impl Theme {
     pub fn load() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::prefs::env_home_os().map(PathBuf::from);
         let matugen_path = std::env::var_os("MATUGEN_COLORS_PATH").map(PathBuf::from);
         // Honor the persisted `/theme dark|light` choice; `Auto` (the default,
         // also returned for missing or corrupt prefs) keeps the historical
@@ -180,7 +180,7 @@ impl Theme {
     /// Load the selected source scheme. Unspecified roles come from the
     /// canonical Kern stock theme for that mode, not a second guessed palette.
     pub fn try_load_mode(mode: ThemeMode) -> io::Result<Self> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::prefs::env_home_os().map(PathBuf::from);
         let matugen_path = std::env::var_os("MATUGEN_COLORS_PATH").map(PathBuf::from);
         Self::try_load_sources_mode(home.as_deref(), matugen_path.as_deref(), mode)
     }

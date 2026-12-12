@@ -1466,13 +1466,24 @@ const fn inherit_provider_environment() -> bool {
     true
 }
 
+pub(crate) fn env_home_os() -> Option<OsString> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+    }
+}
+
 impl DaemonConfig {
     /// Resolve and validate binary startup settings before any daemon effects.
     /// Programmatic fixtures can continue to use [`Self::loopback`].
     pub fn from_environment() -> io::Result<Self> {
         let startup = StartupConfig::from_environment_with_deepthink(
             std::env::var_os("KEPIK_HOME"),
-            std::env::var_os("HOME"),
+            env_home_os(),
             std::env::var_os("KEPIK_DAEMON_BIND"),
             std::env::var_os("KEPIK_READ_ONLY_SLICE"),
             std::env::var_os("KEPIK_EFFECTS"),
@@ -1747,7 +1758,7 @@ impl DaemonConfig {
         scratch_root: Option<PathBuf>,
     ) -> io::Result<()> {
         let parsed_effort = DeepThinkEffort::parse(effort)?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = env_home_os().map(PathBuf::from);
         let legacy_home = home
             .as_deref()
             .filter(|path| path.is_absolute())

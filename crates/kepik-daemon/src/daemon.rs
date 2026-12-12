@@ -3379,7 +3379,7 @@ impl Daemon {
         // Revalidate at turn start as the config is public and a saved path
         // may have changed since daemon startup. The CAS separately checks
         // overlap and uses rooted directory handles for all writes.
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = crate::config::env_home_os().map(std::path::PathBuf::from);
         let resolved = crate::config::resolve_scratch_root(root, home.as_deref(), None)?;
         if resolved != root {
             return Err(invalid(
@@ -3554,7 +3554,7 @@ impl Daemon {
             EffectsPosture::Off | EffectsPosture::On => None,
         };
         if let Some(root) = controller_scratch {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = crate::config::env_home_os().map(PathBuf::from);
             let invalid_scratch =
                 || invalid("DeepThink scratch root is unavailable or not isolated");
             let resolved = crate::config::resolve_scratch_root(root, home.as_deref(), None)
