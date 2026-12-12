@@ -2051,10 +2051,10 @@ impl Engine {
 
     pub async fn chat(&mut self, prompt: &str) -> Result<String, EngineError> {
         let mut response = String::new();
-        self.chat_events(prompt, |event| {
-            if let EngineEvent::AssistantDelta { text } = event {
-                response.push_str(&text);
-            }
+        self.chat_events(prompt, |event| match event {
+            EngineEvent::AssistantDelta { text } => response.push_str(&text),
+            EngineEvent::AssistantCommitted { text } if !text.is_empty() => response = text,
+            _ => {}
         })
         .await?;
         Ok(response)
@@ -2070,8 +2070,10 @@ impl Engine {
             if let EngineEvent::Provider(provider_event) = &event {
                 on_event(provider_event.clone());
             }
-            if let EngineEvent::AssistantDelta { text } = event {
-                response.push_str(&text);
+            match event {
+                EngineEvent::AssistantDelta { text } => response.push_str(&text),
+                EngineEvent::AssistantCommitted { text } if !text.is_empty() => response = text,
+                _ => {}
             }
         })
         .await?;
@@ -3268,6 +3270,58 @@ impl Engine {
                 receipts,
                 &mut emit,
             );
+        }
+
+        // QB: deterministic receipt-bound completion honesty (0 extra model calls).
+        // Runs on the default path when the legacy LLM completion-review seam
+        // (`self.review.enabled`) has not already adjudicated and committed the
+        // assistant turn.
+        if !self.review.enabled {
+            self.journal.refresh()?;
+            let honesty_events: Vec<crate::journal::JournalEvent> = self
+                .journal
+                .read_all()?
+                .iter()
+                .filter_map(|event| {
+                    event
+                        .to_value()
+                        .as_object()
+                        .cloned()
+                        .map(|fields| crate::journal::JournalEvent { fields })
+                })
+                .collect();
+            let evidence_fold = crate::quality::fold_session_evidence(&honesty_events);
+            let honesty_decision =
+                crate::quality::CompletionHonestyGate::evaluate_fold(&evidence_fold, &final_text);
+            if !honesty_decision.is_not_applicable() {
+                if let crate::quality::CompletionHonestyOutcome::Unverified {
+                    downgraded_narrative,
+                    ..
+                } = &honesty_decision.outcome
+                {
+                    final_text = downgraded_narrative.clone();
+                    if !boundary_final {
+                        text.observed = downgraded_narrative.clone();
+                    }
+                }
+                if stop_reason == "done" {
+                    if let Some(reason) = honesty_decision.stop_reason() {
+                        stop_reason = reason;
+                    }
+                }
+                self.journal.emit(
+                    "quality_completion_honesty",
+                    serde_json::json!({
+                        "schema": crate::quality::schema::QUALITY_COMPLETION_HONESTY_SCHEMA,
+                        "turn_id": turn_id,
+                        "outcome": honesty_decision.outcome.as_str(),
+                        "reasons": honesty_decision.reasons(),
+                        "change_set_sha256": honesty_decision.change_set_sha256,
+                        "claims_completion": honesty_decision.claims_completion,
+                        "matched_receipt_count": honesty_decision.matched_receipt_count,
+                    }),
+                )?;
+            }
         }
 
         if !boundary_final {

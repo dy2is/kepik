@@ -16,9 +16,9 @@ runtime. This file records sequencing and evidence only.
 |---|---|---|
 | Q0 (K0) | Q0.1 partial (`kepik-devtools r1-lab` implemented; holdout & power plan open); Q0.2 partial; Q0.3 implemented (mechanism register + CI); Q0.4 implemented as a machine-checked symptom matrix | Offline A/A + negative-control R1 lab (`kepik.r1-lab/1`) is pure measurement only; holdout governance and power plan remain open and no blocking gate precedes calibrated baselines |
 | QA (KA) | QA1–QA5 partial substrate only (no engine gate); QA6 partial; QA7 partial. `ChangeSet` (`change_set.rs`, `uncertain_paths`, `is_protected_oracle_path`) and `CheckReceipt` freshness/verdict fold (`check_receipt.rs`, `CompletionEvidenceVerdict`) landed as deterministic core substrate wired into read-only `kepik quality report`; engine-owned `CheckRunner` is implemented through the existing isolated bounded exec path; the engine blocking gate is NOT wired | The engine can now produce an independent digest-bound `CheckReceipt` on explicit invocation, but completion does not yet invoke it and no blocking engine gate exists; the substrate provides deterministic change-set binding, fail-closed uncertain-mutation blocking, and protected-path detection for the read-only fold and future gate |
-| QB (KB) | Not yet audited in code beyond the existing review seam | Do not present model review as evidence |
-| QC (KC) | QC1/QC3/QC5/QC6/QC8 partial; QC2/QC4/QC7 absent | Context and policy protections exist in pieces, not as one contract |
-| QD (KD) | QD1–QD4 absent | No mutation or structural gate may be claimed |
+| QB (KB) | `CompletionHonestyGate` (`completion_gate.rs`, `quality.completion_honesty_gate`) implemented and wired into `Engine`'s default turn-completion path; success-shaped claims on mutated turns require a fresh digest-bound authoritative `CheckReceipt`, uncertain mutations fail closed as `Blocked`, and read-only turns return `NotApplicable` | Deterministic local gate at 0 extra provider requests; verified by 9 tests in `crates/kepik-core/tests/completion_honesty.rs` including end-to-end engine tests |
+| QC (KC) | `daemon.objective_reconciliation` (`objective.rs`, `actor.rs`, `daemon.rs`) implemented for explicit mid-turn objective preservation and durable reconciliation (`preserve_and_queue`, `merge_followup`, `supersede_now`) across restarts; remaining QC2/QC4/QC7 items open | Mid-turn objective preservation and refused-chat negative controls are durable and tested; remaining coordination items remain open |
+| QD (KD) | `quality.craft_advisory_checks` (`craft.rs`, `craft_checks.rs`) implemented as calibrated, zero-LLM-token, strictly advisory-only (`advisory_only: true`) code and UX craft detectors with 0 false positives on calibrated Kepik production modules; mutation gate remains open | Strictly advisory-only telemetry; no blocking structural or mutation gate is claimed |
 
 The Phase 2 quality candidate mentioned by the research plan exists only in
 external qualification-wave artifacts. It is not an ancestor or commit in
@@ -116,7 +116,10 @@ deterministic local check, so none adds a provider call. One removes them.
 | `quality.nonzero_collection` | 0 | Pure text predicate over an existing receipt. |
 | `quality.authoritative_exit_status` | 0 | Pure command-string predicate; no re-run of the command. |
 | `quality.change_set_and_receipt_freshness` | 0 | Pure deterministic journal fold over existing `write`/`edit` and `quality_check` rows; no model calls, no `exec`, no blocking gate. |
-| `quality.check_runner` | 0 | One explicitly requested, bounded, network-isolated local check through the existing `ProcessSupervisor`; no provider call. No blocking engine gate exists yet. |
+| `quality.check_runner` | 0 | One explicitly requested, bounded, network-isolated local check through the existing `ProcessSupervisor`; no provider call. |
+| `quality.completion_honesty_gate` | 0 | Deterministic local fold over `ChangeSet` + `CheckReceipt` + completion claim predicate at turn end; downgrades unsupported claims to `Unverified` and blocks `uncertain_paths` at 0 extra provider requests. |
+| `quality.craft_advisory_checks` | 0 | Pure deterministic local file scan (`advisory_only: true`) with 0 false positives on calibrated production Kepik modules. |
+| `daemon.objective_reconciliation` | 0 | Durable local daemon state + journal rows for explicit mid-turn objective preservation (`preserve_and_queue`, `merge_followup`, `supersede_now`); 0 extra provider calls. |
 | `sandbox.journal_write_boundary` | 0 | Test-time only; no runtime path. |
 | `quality.symptom_matrix` evidence rule | 0 | Test-time only. |
 | `daemon.request_not_lost_mid_turn` | 0 | Refusal plus a durable queue item; no extra turn. |

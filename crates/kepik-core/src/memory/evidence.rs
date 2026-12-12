@@ -392,6 +392,55 @@ pub fn is_test_cmd(cmd: &str) -> bool {
     verify_cmd_rx().is_match(cmd)
 }
 
+/// Deterministically detect whether final assistant prose claims successful
+/// task completion or passing tests/checks.
+///
+/// Pure, zero-LLM-token predicate used by [`crate::quality::CompletionHonestyGate`].
+/// Ignores already-downgraded `[Unverified]` banners and negated phrases such as
+/// `"not done"` or `"not verified"`.
+pub fn claims_successful_completion(text: &str) -> bool {
+    static CLAIM_RX: OnceLock<Regex> = OnceLock::new();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("[unverified]") || lower.starts_with("unverified:") {
+        return false;
+    }
+    let rx = CLAIM_RX.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:all\s+done|done|completed|finished|successfully|implemented|all\s+tests\s+pass(?:ed|ing)?|tests\s+pass(?:ed|ing)?|checks\s+pass(?:ed|ing)?|passing\s+tests|verified|ready\s+to\s+(?:merge|ship))\b",
+        )
+        .expect("static completion claim regex")
+    });
+    const NEGATION_PREFIXES: &[&str] = &[
+        "not ",
+        "isn't ",
+        "isnt ",
+        "aren't ",
+        "arent ",
+        "cannot ",
+        "can't ",
+        "cant ",
+        "unable to ",
+        "failed to ",
+        "never ",
+        "not yet ",
+    ];
+    for mat in rx.find_iter(&lower) {
+        let before = &lower[..mat.start()];
+        if NEGATION_PREFIXES
+            .iter()
+            .any(|prefix| before.ends_with(prefix))
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// `verification_receipt` (`context.py:321-338`): NEGATIVE-FIRST; an exit code
 /// is authoritative in both directions.
 pub fn verification_receipt(output: &str, exit_code: Option<i64>) -> bool {

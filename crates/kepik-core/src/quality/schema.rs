@@ -20,6 +20,8 @@ pub const QUALITY_VERDICT_SCHEMA: &str = "kepik.quality.verdict/1";
 pub const QUALITY_CLASSIFY_SCHEMA: &str = "kepik.quality.classify/1";
 /// The CLI's read-only journal fold; not the workflow gate's `report/1`.
 pub const QUALITY_SESSION_REPORT_SCHEMA: &str = "kepik.quality.session-report/1";
+/// One row per deterministic receipt-bound completion honesty evaluation (QB).
+pub const QUALITY_COMPLETION_HONESTY_SCHEMA: &str = "kepik.quality.completion-honesty/1";
 
 /// The one prefix that registers every quality journal kind. The constant
 /// lives in `kepik-types` so the TUI can recognise the family without depending

@@ -306,6 +306,74 @@
       "negative_control": "check_runner::missing_bwrap_is_blocked_without_host_fallback and check_runner::uncertain_change_set_is_refused_before_spawn prove that removing either fail-closed guard executes the forbidden workspace marker or changes the expected blocked result.",
       "cost": "S",
       "removal_condition": "Remove only when a replacement engine-owned runner preserves the same ChangeSet binding, reuse of canonical evidence predicates, isolated bounded executor, and fail-closed controls without adding a second process spawner."
+    },
+    {
+      "id": "quality.completion_honesty_gate",
+      "owner": "kepik-core",
+      "contract": "Before committing a default turn completion, the engine deterministically binds completion/test-pass claims on mutated workspaces to durable ChangeSet and CheckReceipt evidence at zero extra provider requests. Missing, stale, zero-collected, non-authoritative, or failing receipts downgrade the narrative to Unverified; uncertain mutations fail closed as Blocked even with a green receipt; read-only turns return NotApplicable and pass untouched.",
+      "paths": [
+        "crates/kepik-core/src/quality/completion_gate.rs",
+        "crates/kepik-core/src/quality/mod.rs",
+        "crates/kepik-core/src/memory/evidence.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/tests/completion_honesty.rs"
+      ],
+      "tests": [
+        "completion_honesty::unsupported_completion_claim_is_unverified_with_exact_reason",
+        "completion_honesty::uncertain_mutation_blocks_even_with_green_receipt",
+        "completion_honesty::stale_receipt_after_subsequent_edit_is_unverified",
+        "completion_honesty::zero_collected_non_authoritative_and_failing_receipts_are_unverified",
+        "completion_honesty::fresh_authoritative_receipt_verifies_completion_claim",
+        "completion_honesty::read_only_turn_is_not_applicable_negative_control",
+        "completion_honesty::engine_end_to_end_downgrades_unsupported_claim_at_zero_extra_provider_requests",
+        "completion_honesty::engine_end_to_end_read_only_turn_passes_untouched_at_zero_extra_requests",
+        "completion_honesty::engine_end_to_end_verified_receipt_allows_done_at_zero_extra_requests"
+      ],
+      "negative_control": "completion_honesty::read_only_turn_is_not_applicable_negative_control and completion_honesty::engine_end_to_end_read_only_turn_passes_untouched_at_zero_extra_requests prove read-only turns and honest non-claim partial reports are never falsely downgraded or blocked.",
+      "cost": "S",
+      "removal_condition": "Remove only when a successor engine-owned completion gate preserves zero-provider-request ChangeSet-bound receipt enforcement, fail-closed uncertain-path blocking, and read-only negative controls."
+    },
+    {
+      "id": "quality.craft_advisory_checks",
+      "owner": "kepik-core",
+      "contract": "Calibrated, deterministic, zero-LLM-token craft detectors (placeholder stubs outside tests, bloated source files, vacuous wrappers, AI slop narration comments, and UX jargon/placeholder walls) emit strictly advisory-only findings (`advisory_only: true`) with zero false positives on calibrated Kepik production modules.",
+      "paths": [
+        "crates/kepik-core/src/quality/craft.rs",
+        "crates/kepik-core/src/quality/mod.rs",
+        "crates/kepik-core/tests/craft_checks.rs"
+      ],
+      "tests": [
+        "craft_checks::detects_placeholder_stubs_outside_tests_only",
+        "craft_checks::detects_bloated_source_file_above_threshold",
+        "craft_checks::detects_vacuous_wrappers_and_empty_module_boilerplate",
+        "craft_checks::detects_ai_slop_narration_comments",
+        "craft_checks::detects_ux_jargon_wall_in_ui_and_strings",
+        "craft_checks::real_repo_calibration_has_zero_false_positives",
+        "craft_checks::ordering_is_deterministic_and_invalid_inputs_are_skipped_cleanly"
+      ],
+      "negative_control": "craft_checks::real_repo_calibration_has_zero_false_positives proves calibrated production Kepik modules produce 0 advisory findings while test files and #[cfg(test)] blocks are excluded.",
+      "cost": "S",
+      "removal_condition": "Remove only when a calibrated replacement preserves deterministic zero-token advisory craft reporting and zero false positives on real production modules."
+    },
+    {
+      "id": "daemon.objective_reconciliation",
+      "owner": "kepik-daemon",
+      "contract": "While a turn is active, the daemon tracks the active user objective and records durable, explicit mid-turn reconciliation decisions (`preserve_and_queue`, `merge_followup`, `supersede_now`) across actor reloads and daemon restarts without mutating the active objective on refused chat requests.",
+      "paths": [
+        "crates/kepik-daemon/src/objective.rs",
+        "crates/kepik-daemon/src/actor.rs",
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs"
+      ],
+      "tests": [
+        "daemon::tests::mid_turn_preserve_and_queue_keeps_active_objective_verbatim_and_records_decision",
+        "daemon::tests::mid_turn_supersede_now_records_both_prior_and_new_objectives_durably",
+        "daemon::tests::mid_turn_refused_chat_negative_control_never_mutates_active_objective",
+        "daemon::tests::mid_turn_reconciliation_decisions_survive_actor_reload_and_daemon_restart"
+      ],
+      "negative_control": "daemon::tests::mid_turn_refused_chat_negative_control_never_mutates_active_objective proves a refused mid-turn chat leaves the active objective verbatim and emits no reconciliation mutation.",
+      "cost": "S",
+      "removal_condition": "Remove only when a successor daemon coordination contract preserves explicit mid-turn objective preservation, durable reconciliation history across restarts, and the refused-chat negative control."
     }
   ]
 }
