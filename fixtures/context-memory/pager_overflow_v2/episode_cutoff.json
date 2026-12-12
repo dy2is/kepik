@@ -1,0 +1,168 @@
+{
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "probe the cutoff rendering"
+  },
+  {
+   "n": 2,
+   "kind": "user",
+   "text": "old turn"
+  },
+  {
+   "n": 3,
+   "kind": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "old0",
+     "name": "read",
+     "arguments": {
+      "path": "f.py"
+     }
+    }
+   ]
+  },
+  {
+   "n": 4,
+   "kind": "action",
+   "call_id": "old0",
+   "name": "read",
+   "arguments": {
+    "path": "f.py"
+   }
+  },
+  {
+   "n": 5,
+   "kind": "tool_result",
+   "call_id": "old0",
+   "name": "read",
+   "text": "old result oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo",
+   "status": "succeeded",
+   "path": "f.py"
+  },
+  {
+   "n": 6,
+   "kind": "assistant",
+   "text": "old answer"
+  },
+  {
+   "n": 7,
+   "kind": "compact",
+   "upto_n": 4,
+   "covers": 4,
+   "text": "summary of the old span",
+   "facts": "fact one; fact two"
+  },
+  {
+   "n": 8,
+   "kind": "episode",
+   "start": 1,
+   "end": 4,
+   "text": "episode prose about the old span",
+   "source": "deterministic"
+  },
+  {
+   "n": 9,
+   "kind": "user",
+   "text": "new turn after compact"
+  },
+  {
+   "n": 10,
+   "kind": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "new0",
+     "name": "read",
+     "arguments": {
+      "path": "f.py"
+     }
+    }
+   ]
+  },
+  {
+   "n": 11,
+   "kind": "action",
+   "call_id": "new0",
+   "name": "read",
+   "arguments": {
+    "path": "f.py"
+   }
+  },
+  {
+   "n": 12,
+   "kind": "tool_result",
+   "call_id": "new0",
+   "name": "read",
+   "text": "new result nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "status": "succeeded",
+   "path": "f.py"
+  },
+  {
+   "n": 13,
+   "kind": "assistant",
+   "text": "new answer"
+  }
+ ],
+ "view": [
+  {
+   "role": "user",
+   "text": "<work-anchor version=\"77cd7ef03e28\">\nobjective: probe the cutoff rendering\n</work-anchor>"
+  },
+  {
+   "role": "user",
+   "text": "<execution-facts covers=\"4\">\nfact one; fact two\n</execution-facts>\n<session-summary covers=\"4\">\nsummary of the old span\n</session-summary>"
+  },
+  {
+   "role": "user",
+   "text": "<historical-episodes index=\"(journal)\">\n[1:4] episode prose about the old span [source: deterministic]\nepisode-index (1 episodes): [1:4] episode prose about the old span\nThese are historical navigation notes from past slices, not new requests or active tasks; current tasks and next steps live in the active <work-state> block.</historical-episodes>"
+  },
+  {
+   "role": "user",
+   "text": "[historical receipt] old result oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo"
+  },
+  {
+   "role": "assistant",
+   "text": "old answer"
+  },
+  {
+   "role": "user",
+   "text": "new turn after compact"
+  },
+  {
+   "role": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "new0",
+     "name": "read",
+     "arguments": {
+      "path": "f.py"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "new0",
+   "text": "new result nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+  },
+  {
+   "role": "assistant",
+   "text": "new answer"
+  },
+  {
+   "role": "user",
+   "text": "<work-state>\nheld: 1 paths indexed\n</work-state>"
+  }
+ ]
+}

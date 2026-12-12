@@ -1,0 +1,950 @@
+{
+ "probe": "probe_slate_legacy_1.py",
+ "probe_sha256": "cd9f14c0483f597cd222f3637bb747c9dd6ea6aa48bf26302c365e6757a37181",
+ "section": "deepthink",
+ "cases": [
+  {
+   "name": "bare_session_no_dt_events",
+   "events": [],
+   "runtime": null,
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [],
+   "output_text": ""
+  },
+  {
+   "name": "bare_session_with_non_dt_events",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta"
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "x"
+    }
+   ],
+   "runtime": null,
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [],
+   "output_text": ""
+  },
+  {
+   "name": "open_run_frame_no_session",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": null,
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=600",
+    "exit: propose candidates",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=600\nexit: propose candidates\n</deep-phases>"
+  },
+  {
+   "name": "open_run_frame_turn_budget_seconds",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: propose candidates",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=250\nexit: propose candidates\n</deep-phases>"
+  },
+  {
+   "name": "open_run_no_seconds_axis_uses_max_seconds",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 0, 'requests': 2, 'requests_max': 30}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=600",
+    "exit: propose candidates",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=600\nexit: propose candidates\n</deep-phases>"
+  },
+  {
+   "name": "open_run_empty_runtime_uses_max_seconds",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=600",
+    "exit: propose candidates",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=600\nexit: propose candidates\n</deep-phases>"
+  },
+  {
+   "name": "env_deepthink_off",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {
+    "KEPIK_DEEPTHINK": "0"
+   },
+   "now": 1800000000.0,
+   "output_lines": [],
+   "output_text": ""
+  },
+  {
+   "name": "env_mode_off",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {
+    "KEPIK_DEEPTHINK_MODE": "off"
+   },
+   "now": 1800000000.0,
+   "output_lines": [],
+   "output_text": ""
+  },
+  {
+   "name": "falsify_k3_two_candidates_one_probed",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "falsify",
+     "task": "prove it",
+     "k": 3,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_candidate",
+     "run": "r1",
+     "cid": "c1",
+     "claim": "a"
+    },
+    {
+     "n": 4,
+     "kind": "dt_candidate",
+     "run": "r1",
+     "cid": "c2",
+     "claim": "b"
+    },
+    {
+     "n": 5,
+     "kind": "dt_probe",
+     "run": "r1",
+     "hypothesis": "c1",
+     "accepted": true
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: falsify · K=3 · candidates=2 · probed=1 · probes_left=0 · seconds_left=250",
+    "exit: 1 candidate(s) without a settled probe",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: falsify · K=3 · candidates=2 · probed=1 · probes_left=0 · seconds_left=250\nexit: 1 candidate(s) without a settled probe\n</deep-phases>"
+  },
+  {
+   "name": "imagine_k3_one_candidate",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "imagine",
+     "task": "prove it",
+     "k": 3,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_candidate",
+     "run": "r1",
+     "cid": "c1",
+     "claim": "a"
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: imagine · K=3 · candidates=1 · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: 2 candidate(s) to reach the quota",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: imagine · K=3 · candidates=1 · probed=0 · probes_left=0 · seconds_left=250\nexit: 2 candidate(s) to reach the quota\n</deep-phases>"
+  },
+  {
+   "name": "verify_phase",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "verify",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_candidate",
+     "run": "r1",
+     "cid": "c1",
+     "claim": "a"
+    },
+    {
+     "n": 4,
+     "kind": "dt_candidate",
+     "run": "r1",
+     "cid": "c2",
+     "claim": "b"
+    },
+    {
+     "n": 5,
+     "kind": "dt_probe",
+     "run": "r1",
+     "hypothesis": "c1",
+     "accepted": true
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: verify · candidates=2 · probed=1 · probes_left=0 · seconds_left=250",
+    "exit: proof obligations per survivor",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: verify · candidates=2 · probed=1 · probes_left=0 · seconds_left=250\nexit: proof obligations per survivor\n</deep-phases>"
+  },
+  {
+   "name": "close_phase_runs_but_unclosed",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "close",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: close · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: closed",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: close · probed=0 · probes_left=0 · seconds_left=250\nexit: closed\n</deep-phases>"
+  },
+  {
+   "name": "facts_probe_budget_exhausted",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 1,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_probe",
+     "run": "r1",
+     "hypothesis": "c1",
+     "accepted": false
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=1 · probes_left=0 · seconds_left=250",
+    "exit: propose candidates",
+    "facts: probe budget 1/1",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=1 · probes_left=0 · seconds_left=250\nexit: propose candidates\nfacts: probe budget 1/1\n</deep-phases>"
+  },
+  {
+   "name": "facts_time_budget_exhausted",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 100,
+     "ts": 1799999899.5
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=0",
+    "exit: propose candidates",
+    "facts: time budget 100s/100s",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=0\nexit: propose candidates\nfacts: time budget 100s/100s\n</deep-phases>"
+  },
+  {
+   "name": "run_seconds_clamp_min",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 100,
+     "ts": 1799999949.5
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=49",
+    "exit: propose candidates",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=49\nexit: propose candidates\n</deep-phases>"
+  },
+  {
+   "name": "closed_run_scored",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 9,
+     "kind": "dt_score",
+     "run": "r1"
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [],
+   "output_text": ""
+  },
+  {
+   "name": "two_runs_last_open_wins",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 9,
+     "kind": "dt_score",
+     "run": "r1"
+    },
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r2",
+     "phase": "falsify",
+     "task": "prove it",
+     "k": 2,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: falsify · K=2 · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: 0 candidate(s) without a settled probe",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: falsify · K=2 · probed=0 · probes_left=0 · seconds_left=250\nexit: 0 candidate(s) without a settled probe\n</deep-phases>"
+  },
+  {
+   "name": "text_domain_diversify",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "diversify",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_route",
+     "run": "r1",
+     "domain": "analysis",
+     "effort": "full",
+     "stakes": "high"
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: diversify · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: domain analysis · effort full · rounds 0",
+    "exit: write the draft, then revise(addresses=[], artifact=…)",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: diversify · probed=0 · probes_left=0 · seconds_left=250\nexit: domain analysis · effort full · rounds 0\nexit: write the draft, then revise(addresses=[], artifact=…)\n</deep-phases>"
+  },
+  {
+   "name": "text_domain_critique_two_rounds",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "critique",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_route",
+     "run": "r1",
+     "domain": "analysis",
+     "effort": "full",
+     "stakes": "high"
+    },
+    {
+     "n": 4,
+     "kind": "dt_critique",
+     "run": "r1",
+     "id": "q1",
+     "round": 1,
+     "text": "weak"
+    },
+    {
+     "n": 5,
+     "kind": "dt_critique",
+     "run": "r1",
+     "id": "q2",
+     "round": 2,
+     "text": "weaker"
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: critique · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: domain analysis · effort full · rounds 2",
+    "exit: 2 critique(s) unaddressed",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: critique · probed=0 · probes_left=0 · seconds_left=250\nexit: domain analysis · effort full · rounds 2\nexit: 2 critique(s) unaddressed\n</deep-phases>"
+  },
+  {
+   "name": "text_domain_quick_effort",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "revise",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_route",
+     "run": "r1",
+     "domain": "writing",
+     "effort": "quick"
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: revise · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: domain writing · effort quick · rounds 0",
+    "exit: critique passes or verify",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: revise · probed=0 · probes_left=0 · seconds_left=250\nexit: domain writing · effort quick · rounds 0\nexit: critique passes or verify\n</deep-phases>"
+  },
+  {
+   "name": "text_domain_escalated",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "diversify",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_route",
+     "run": "r1",
+     "domain": "science",
+     "effort": "quick",
+     "escalated": true
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: diversify · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: domain science · effort full (escalated) · rounds 0",
+    "exit: write the draft, then revise(addresses=[], artifact=…)",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: diversify · probed=0 · probes_left=0 · seconds_left=250\nexit: domain science · effort full (escalated) · rounds 0\nexit: write the draft, then revise(addresses=[], artifact=…)\n</deep-phases>"
+  },
+  {
+   "name": "text_domain_revise_converged",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "revise",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_route",
+     "run": "r1",
+     "domain": "analysis",
+     "effort": "full",
+     "stakes": "high"
+    },
+    {
+     "n": 6,
+     "kind": "dt_revise",
+     "run": "r1",
+     "addresses": [
+      "q1"
+     ],
+     "artifact": "draft",
+     "converged": true
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: revise · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: domain analysis · effort full · rounds 0",
+    "exit: converged: verify and close",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: revise · probed=0 · probes_left=0 · seconds_left=250\nexit: domain analysis · effort full · rounds 0\nexit: converged: verify and close\n</deep-phases>"
+  },
+  {
+   "name": "text_domain_critique_unaddressed",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "critique",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    },
+    {
+     "n": 3,
+     "kind": "dt_route",
+     "run": "r1",
+     "domain": "analysis",
+     "effort": "full",
+     "stakes": "high"
+    },
+    {
+     "n": 4,
+     "kind": "dt_critique",
+     "run": "r1",
+     "id": "q1",
+     "round": 1
+    },
+    {
+     "n": 5,
+     "kind": "dt_critique",
+     "run": "r1",
+     "id": "q2",
+     "status": "no_round"
+    },
+    {
+     "n": 6,
+     "kind": "dt_critique",
+     "run": "r1",
+     "id": "q3",
+     "orphan": true
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: critique · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: domain analysis · effort full · rounds 1",
+    "exit: 2 critique(s) unaddressed",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: critique · probed=0 · probes_left=0 · seconds_left=250\nexit: domain analysis · effort full · rounds 1\nexit: 2 critique(s) unaddressed\n</deep-phases>"
+  },
+  {
+   "name": "cap_body_390_no_truncate",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz · probed=0 · probes_left=0 · seconds_left=250",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz · probed=0 · probes_left=0 · seconds_left=250\n</deep-phases>"
+  },
+  {
+   "name": "cap_body_391_truncates",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz · probed=0 · probes_left=0 · seconds_left=2…",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz · probed=0 · probes_left=0 · seconds_left=2…\n</deep-phases>"
+  },
+  {
+   "name": "cap_truncation_long_phase",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ·…",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ·…\n</deep-phases>"
+  },
+  {
+   "name": "cap_env_80",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {
+    "KEPIK_DEEPTHINK_SLATE_CHARS": "80"
+   },
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds…",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds…\n</deep-phases>"
+  },
+  {
+   "name": "cap_env_80_long_phase",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {
+    "KEPIK_DEEPTHINK_SLATE_CHARS": "80"
+   },
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy…",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy…\n</deep-phases>"
+  },
+  {
+   "name": "cap_multibyte_phase",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…\n</deep-phases>"
+  },
+  {
+   "name": "empty_phase_keeps_default_frame",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: propose candidates",
+    "</deep-phases>"
+   ],
+   "output_text": "<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=250\nexit: propose candidates\n</deep-phases>"
+  },
+  {
+   "name": "deepthink_slate_exception_swallowed",
+   "events": [
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 250, 'requests': 2, 'requests_max': 30, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "env": {},
+   "now": 1800000000.0,
+   "output_lines": [],
+   "output_text": ""
+  }
+ ]
+}

@@ -1,0 +1,553 @@
+//! Journal-boundary event redaction, ported from the Python oracle
+//! (`kern/storage.py::redact_event` + `kern/syscalls.py::redact`).
+//!
+//! Applied to EVERY emitted event in both the flat and native writers, exactly
+//! where Python redacts at `kern/journal.py:222`. This is DISTINCT from the
+//! tool-layer redaction (`tools/redact.rs`): the boundary is the final scrub of
+//! the durable journal, matching the oracle's markers and policy.
+//!
+//! Policy (oracle):
+//! * user-marked `[secret]...[/secret]` spans are ALWAYS removed, in every field;
+//! * tool-result text is always pattern-redacted before model serving and
+//!   durable write; the retained legacy environment variable cannot disable it;
+//! * dict values and list items recurse; dict KEYS are never redacted.
+
+use regex::Regex;
+use serde_json::{Map, Value};
+use std::sync::OnceLock;
+
+/// Exact oracle markers (`kern/syscalls.py`). Parity depends on these strings.
+pub const SECRET_SPAN_MARKER: &str = "[redacted:secret-marked-by-user]";
+pub const PATTERN_MARKER: &str = "[redacted-by-kern]";
+
+/// F.3 honesty-note prefix (`kern/syscalls.py:3034`), byte-exact. Appended by
+/// the tool-SERVING policy (`tools/redact.rs::redact_tool_text`) whenever served
+/// content was modified; the slate/ledger look for it so they stop promising
+/// "byte-identical" for a view that is not the file's bytes.
+pub const TOOL_TEXT_NOTE_PREFIX: &str = "[kern: served content was modified before delivery";
+
+/// Pre-fix Rust tool-layer marker. Retained ONLY so undo/restore guards keep
+/// failing closed on legacy staged journals written before the oracle marker
+/// switch; the serving policy no longer emits it.
+pub const LEGACY_TOOL_MARKER: &str = "[REDACTED]";
+
+/// Fail-closed marker test for undo/restore guards: the three oracle markers
+/// (`syscalls.has_redaction_markers`) PLUS the legacy tool-layer marker. A
+/// redacted old_str/new_str/content can never prove a reversible edit, so any
+/// of these markers must refuse the inverse. Strictly more fail-closed than
+/// the legacy "[REDACTED]"-only check; no fail-open path is added.
+pub fn contains_redaction_marker(text: &str) -> bool {
+    text.contains(SECRET_SPAN_MARKER)
+        || text.contains(PATTERN_MARKER)
+        || text.contains(TOOL_TEXT_NOTE_PREFIX)
+        || text.contains(LEGACY_TOOL_MARKER)
+}
+
+fn secret_span_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // Python: r"\[secret\].*?\[/secret\]" with DOTALL | IGNORECASE.
+    RE.get_or_init(|| Regex::new(r"(?is)\[secret\].*?\[/secret\]").unwrap())
+}
+
+/// The oracle `_REDACT_RULES`. The last rule has two capture groups and keeps
+/// group 1 (the key/separator prefix), replacing only the secret value.
+fn pattern_rules() -> &'static [(Regex, bool)] {
+    static RULES: OnceLock<Vec<(Regex, bool)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        vec![
+            (Regex::new(r"sk-[A-Za-z0-9_-]{16,}").unwrap(), false),
+            (Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(), false),
+            (Regex::new(r"gh[pousr]_[A-Za-z0-9]{16,}").unwrap(), false),
+            (Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(), false),
+            (
+                Regex::new(
+                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                )
+                .unwrap(),
+                false,
+            ),
+            (
+                Regex::new(r"(?i)bearer[\s\x{1C}-\x{1F}]+[A-Za-z0-9._~+/=-]{20,}").unwrap(),
+                false,
+            ),
+            (
+                Regex::new(
+                    r#"(?i)((?:api[_-]?key|api[_-]?secret|access[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization)["']?[\s\x{1C}-\x{1F}]*[:=][\s\x{1C}-\x{1F}]*["']?)([A-Za-z0-9._~+/=-]{16,})"#,
+                )
+                .unwrap(),
+                true,
+            ),
+        ]
+    })
+}
+
+/// `kern/syscalls.py::redact_secret_spans` — the explicit user contract.
+pub fn redact_secret_spans(text: &str) -> String {
+    secret_span_re()
+        .replace_all(text, SECRET_SPAN_MARKER)
+        .into_owned()
+}
+
+fn redact_patterns_with_marker(text: &str, marker: &str) -> String {
+    let mut out = text.to_owned();
+    for (re, keep_prefix) in pattern_rules() {
+        if *keep_prefix {
+            out = re.replace_all(&out, format!("${{1}}{marker}")).into_owned();
+        } else {
+            out = re.replace_all(&out, marker).into_owned();
+        }
+    }
+    out
+}
+
+fn redact_patterns(text: &str) -> String {
+    redact_patterns_with_marker(text, PATTERN_MARKER)
+}
+
+/// Serving-only high-entropy supplement. Kept out of the durable journal
+/// boundary because opaque IDs, commit hashes, and workspace paths are
+/// long-lived identifiers, not credentials. Serving one to the model is still
+/// an unnecessary disclosure, so model-visible text gets the extra pass.
+fn redact_high_entropy_tokens(text: &str) -> String {
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    let token = TOKEN.get_or_init(|| Regex::new(r"[A-Za-z0-9._~+=-]{32,}").unwrap());
+    token
+        .replace_all(text, |captures: &regex::Captures<'_>| {
+            let value = captures.get(0).expect("token capture").as_str();
+            if is_high_entropy_token(value) {
+                PATTERN_MARKER.to_owned()
+            } else {
+                value.to_owned()
+            }
+        })
+        .into_owned()
+}
+
+fn is_high_entropy_token(value: &str) -> bool {
+    if value.len() < 32 {
+        return false;
+    }
+    // UUIDs and hex digests are identifiers. They are single-case; a credential
+    // needs mixed case plus digits to survive this gate.
+    let has_lower = value.bytes().any(|byte| byte.is_ascii_lowercase());
+    let has_upper = value.bytes().any(|byte| byte.is_ascii_uppercase());
+    let has_digit = value.bytes().any(|byte| byte.is_ascii_digit());
+    if !(has_lower && has_upper && has_digit) {
+        return false;
+    }
+    let mut counts = [0usize; 256];
+    for byte in value.bytes() {
+        counts[byte as usize] += 1;
+    }
+    let len = value.len() as f64;
+    let entropy = counts
+        .iter()
+        .filter(|count| **count != 0)
+        .map(|count| {
+            let probability = *count as f64 / len;
+            -probability * probability.log2()
+        })
+        .sum::<f64>();
+    entropy >= 3.5
+}
+
+/// Fail-closed vendor-prefix detector. The structural rules above are precise;
+/// this supplement catches short values the rules deliberately leave alone
+/// (the oracle keeps `sk-short`), so environment scrubbing still refuses them.
+fn has_vendor_prefix(text: &str) -> bool {
+    ["sk-", "AKIA", "ghp_", "xoxb-", "Bearer "]
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// True when any shared rule would redact part of `text`. This is the single
+/// detector used by process environment scrubbing and tool serving.
+pub fn contains_secret_pattern(text: &str) -> bool {
+    redact_patterns(text) != text
+        || redact_high_entropy_tokens(text) != text
+        || has_vendor_prefix(text)
+}
+
+/// Serving view for arbitrary bytes. Invalid UTF-8 is lossily decoded so a
+/// malformed byte sequence cannot bypass the detector; callers must not treat
+/// the result as byte-identical to the source.
+pub fn redact_bytes(bytes: &[u8]) -> Vec<u8> {
+    redact_text_serving(&String::from_utf8_lossy(bytes)).into_bytes()
+}
+
+/// Model-visible text policy: the durable pattern set plus the high-entropy
+/// supplement.
+pub fn redact_text_serving(text: &str) -> String {
+    redact_high_entropy_tokens(&redact_text_full(text))
+}
+
+/// Recursive model-visible value scrub. Keys stay structural; values use the
+/// serving policy. A value under a credential-named key is always replaced,
+/// even when the value itself is too short or too plain to match a pattern.
+pub fn redact_value_serving(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_text_serving(text)),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, val)| {
+                    let scrubbed = if sensitive_key(key) {
+                        redact_sensitive_value(val)
+                    } else {
+                        redact_value_serving(val)
+                    };
+                    (key.clone(), scrubbed)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_value_serving).collect()),
+        other => other.clone(),
+    }
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "api-key",
+        "authorization",
+        "credential",
+        "private_key",
+        "private-key",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
+fn redact_sensitive_value(value: &Value) -> Value {
+    match value {
+        Value::String(_) => Value::String(PATTERN_MARKER.into()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, val)| (key.clone(), redact_sensitive_value(val)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_sensitive_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Provider/error diagnostics scrub. Shares the structural rules and adds the
+/// legacy fail-closed vendor-token scan under the legacy `[REDACTED]` marker.
+/// This is not a serving path: diagnostics are not file-content observations.
+pub fn redact_for_diagnostics(text: &str) -> String {
+    let mut out = redact_patterns_with_marker(&redact_secret_spans(text), LEGACY_TOOL_MARKER);
+    for marker in ["sk-", "ghp_", "xoxb-", "Bearer "] {
+        let mut cursor = 0;
+        while let Some(relative) = out[cursor..].find(marker) {
+            let start = cursor + relative;
+            let token_start = start + marker.len();
+            let end = out[token_start..]
+                .find(|character: char| {
+                    character.is_whitespace() || matches!(character, '"' | '\'' | ',')
+                })
+                .map(|offset| token_start + offset)
+                .unwrap_or(out.len());
+            out.replace_range(start..end, LEGACY_TOOL_MARKER);
+            cursor = start + LEGACY_TOOL_MARKER.len();
+            if cursor >= out.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `kern/syscalls.py::redact` — spans first, then the pattern rules.
+pub fn redact_text_full(text: &str) -> String {
+    redact_patterns(&redact_secret_spans(text))
+}
+
+/// `kern/storage.py::redact_value` — recurse values, never keys.
+pub fn redact_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_text_full(text)),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, val)| (key.clone(), redact_value(val)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Legacy environment parsing helpers retained for migration fixtures only.
+#[cfg(test)]
+fn python_strip(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+}
+
+#[cfg(test)]
+fn env_truthy(raw: &str) -> bool {
+    matches!(
+        python_strip(raw).to_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Safe serving is always on. The legacy environment variable remains
+/// intentionally ignored so a caller cannot accidentally disable redaction.
+pub fn tool_text_redaction_enabled() -> bool {
+    true
+}
+
+/// `kern/storage.py::redact_event` applied to an event's content fields.
+/// `n`/`ts`/`kind` are structural writer metadata (never secret-bearing), so
+/// only the content fields are scrubbed — equivalent to the oracle, which also
+/// passes those through unchanged.
+pub fn redact_event_fields(kind: &str, fields: &mut Map<String, Value>) {
+    let tool_text_exempt = kind == "tool_result" && !tool_text_redaction_enabled();
+    for (key, value) in fields.iter_mut() {
+        if tool_text_exempt && key == "text" {
+            if let Value::String(text) = value {
+                *value = Value::String(redact_secret_spans(text));
+            } else {
+                // Oracle: the spans-only exemption is str-only; any other shape
+                // falls through to full redaction (storage.py:211).
+                *value = redact_value(value);
+            }
+        } else {
+            *value = redact_value(value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pattern_secrets_use_the_exact_oracle_marker() {
+        let out = redact_text_full("key sk-abcdefghijklmnop1234 end");
+        assert_eq!(out, format!("key {PATTERN_MARKER} end"));
+        assert_eq!(redact_text_full("AKIAABCDEFGHIJKLMNOP"), PATTERN_MARKER);
+        assert_eq!(redact_text_full("ghp_abcdefghijklmnop1234"), PATTERN_MARKER);
+        assert_eq!(redact_text_full("xoxb-1234567890abcdef"), PATTERN_MARKER);
+    }
+
+    #[test]
+    fn bearer_and_key_value_patterns_match_oracle() {
+        assert_eq!(
+            redact_text_full("Bearer abcdefghijklmnopqrstuvwx"),
+            PATTERN_MARKER
+        );
+        // Two-group rule keeps the key prefix, scrubs only the value.
+        assert_eq!(
+            redact_text_full("api_key=abcdefghijklmnopqrst"),
+            format!("api_key={PATTERN_MARKER}")
+        );
+        assert_eq!(
+            redact_text_full("password: \"abcdefghijklmnopqrst\""),
+            format!("password: \"{PATTERN_MARKER}\"")
+        );
+    }
+
+    #[test]
+    fn private_key_block_is_redacted_across_lines() {
+        let text = "-----BEGIN RSA PRIVATE KEY-----\nMIIE\nsecret\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(redact_text_full(text), PATTERN_MARKER);
+    }
+
+    #[test]
+    fn secret_spans_are_always_removed_case_insensitive() {
+        assert_eq!(
+            redact_text_full("a [SECRET]hidden[/SECRET] b"),
+            format!("a {SECRET_SPAN_MARKER} b")
+        );
+        assert_eq!(
+            redact_secret_spans("x [secret]y[/secret] z"),
+            format!("x {SECRET_SPAN_MARKER} z")
+        );
+    }
+
+    #[test]
+    fn short_tokens_below_oracle_minimums_are_kept() {
+        // sk- needs >=16 trailing chars; AKIA needs exactly 16 uppercase/digits.
+        assert_eq!(redact_text_full("sk-short"), "sk-short");
+        assert_eq!(redact_text_full("AKIA123"), "AKIA123");
+    }
+
+    #[test]
+    fn redact_value_recurses_values_not_keys() {
+        let value = json!({
+            "sk-abcdefghijklmnop1234": {"nested": ["token sk-abcdefghijklmnop1234"]},
+            "plain": "no secret"
+        });
+        let out = redact_value(&value);
+        // Keys are untouched even when they look like a secret.
+        assert!(out.get("sk-abcdefghijklmnop1234").is_some());
+        assert_eq!(
+            out["sk-abcdefghijklmnop1234"]["nested"][0],
+            format!("token {PATTERN_MARKER}")
+        );
+        assert_eq!(out["plain"], "no secret");
+    }
+
+    #[test]
+    fn tool_result_text_is_fully_redacted_at_the_boundary() {
+        let mut fields = Map::new();
+        fields.insert(
+            "text".into(),
+            json!("file sk-abcdefghijklmnop1234 and [secret]x[/secret]"),
+        );
+        redact_event_fields("tool_result", &mut fields);
+        let text = fields["text"].as_str().unwrap();
+        assert!(!text.contains("sk-abcdefghijklmnop1234"));
+        assert!(text.contains(PATTERN_MARKER));
+        assert!(text.contains(SECRET_SPAN_MARKER));
+        assert!(!text.contains("[secret]"));
+    }
+
+    #[test]
+    fn assistant_text_is_fully_redacted_at_the_boundary() {
+        let mut fields = Map::new();
+        fields.insert("text".into(), json!("leak sk-abcdefghijklmnop1234"));
+        redact_event_fields("assistant", &mut fields);
+        assert_eq!(fields["text"], format!("leak {PATTERN_MARKER}"));
+    }
+
+    #[test]
+    fn non_string_tool_result_text_is_fully_redacted_like_oracle() {
+        // The spans-only exemption is str-only; non-string text is fully
+        // redacted, which is now the only implemented path.
+        let mut fields = Map::new();
+        fields.insert(
+            "text".into(),
+            json!(["leak sk-abcdefghijklmnop1234", {"k": "[secret]x[/secret]"}]),
+        );
+        redact_event_fields("tool_result", &mut fields);
+        assert_eq!(fields["text"][0], format!("leak {PATTERN_MARKER}"));
+        assert_eq!(fields["text"][1]["k"], SECRET_SPAN_MARKER);
+    }
+
+    #[test]
+    fn pattern_whitespace_includes_control_separators_like_oracle() {
+        // Python \s matches U+001C..U+001F; the boundary must too (rules 6/7).
+        assert_eq!(
+            redact_text_full("bearer\u{1c}abcdefghijklmnopqrstuvwx"),
+            PATTERN_MARKER
+        );
+        assert_eq!(
+            redact_text_full("password\u{1c}=\u{1c}abcdefghijklmnopqrst"),
+            format!("password\u{1c}=\u{1c}{PATTERN_MARKER}")
+        );
+    }
+
+    #[test]
+    fn env_toggle_uses_python_strip_semantics() {
+        // Oracle .strip() removes U+001C, so '\x1c1\x1c' enables; Rust .trim()
+        // alone would not. Test the helper directly to avoid env races.
+        assert!(env_truthy("\u{1c}1\u{1c}"));
+        assert!(env_truthy(" TRUE "));
+        assert!(!env_truthy("0"));
+        assert!(!env_truthy(""));
+    }
+
+    #[test]
+    fn contains_redaction_marker_covers_both_marker_families() {
+        // Oracle markers (syscalls.has_redaction_markers) ...
+        assert!(contains_redaction_marker(SECRET_SPAN_MARKER));
+        assert!(contains_redaction_marker(PATTERN_MARKER));
+        assert!(contains_redaction_marker(TOOL_TEXT_NOTE_PREFIX));
+        assert!(contains_redaction_marker(&format!(
+            "{TOOL_TEXT_NOTE_PREFIX} (secret-marked) — it is NOT byte-identical]"
+        )));
+        // ... plus the legacy tool-layer marker (pre-fix staged journals).
+        assert!(contains_redaction_marker(LEGACY_TOOL_MARKER));
+        assert!(contains_redaction_marker("old [REDACTED] new"));
+        // Clean text never trips the guard.
+        assert!(!contains_redaction_marker("plain file bytes"));
+        assert!(!contains_redaction_marker("sk-abcdefghijklmnop1234"));
+        assert!(!contains_redaction_marker(""));
+    }
+
+    #[test]
+    fn serving_redaction_is_on_by_default() {
+        // No environment variable can turn safe serving off.
+        assert!(tool_text_redaction_enabled());
+        assert_eq!(
+            redact_text_serving("token sk-abcdefghijklmnop1234"),
+            format!("token {PATTERN_MARKER}")
+        );
+    }
+
+    #[test]
+    fn serving_keeps_identifiers_but_scrubs_mixed_case_tokens() {
+        // Durable journal values keep opaque identifiers.
+        let id = "clm_local_36c7f176c1a846d1bdc9b2e98d2afd9b";
+        assert_eq!(redact_text_full(id), id);
+        assert_eq!(redact_text_serving(id), id);
+        // A high-entropy mixed-case credential is scrubbed from model view.
+        let token = "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cD1fG";
+        assert_eq!(redact_text_full(token), token);
+        assert_eq!(redact_text_serving(token), PATTERN_MARKER);
+        assert!(contains_secret_pattern(token));
+        // The detector also refuses short vendor-prefixed values.
+        assert!(contains_secret_pattern("sk-short"));
+        assert!(!contains_secret_pattern("ordinary prose"));
+    }
+
+    #[test]
+    fn serving_redaction_covers_known_formats() {
+        let cases = [
+            ("sk-abcdefghijklmnop1234", true),
+            ("AKIAABCDEFGHIJKLMNOP", true),
+            ("ghp_abcdefghijklmnop1234", true),
+            ("xoxb-1234567890abcdef", true),
+            ("Bearer abcdefghijklmnopqrstuvwx", true),
+            ("api_key=abcdefghijklmnopqrst", true),
+            ("password: \"abcdefghijklmnopqrst\"", true),
+            ("plain text", false),
+        ];
+        for (text, redacted) in cases {
+            let served = redact_text_serving(text);
+            assert_eq!(served != text, redacted, "case {text}");
+            if redacted {
+                assert!(served.contains(PATTERN_MARKER), "case {text}");
+            }
+        }
+        let key = "-----BEGIN RSA PRIVATE KEY-----\nMIIE\nsecret\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(redact_text_serving(key), PATTERN_MARKER);
+    }
+
+    #[test]
+    fn serving_value_and_bytes_scrub_nested_shapes() {
+        let value = json!({
+            "headers": {"Authorization": "Bearer abcdefghijklmnopqrstuvwx"},
+            "argv": ["--token=abcdefghijklmnopqrst"],
+            "nested": [{"password": "abcdefghijklmnopqrst"}],
+            "id": "clm_local_36c7f176c1a846d1bdc9b2e98d2afd9b"
+        });
+        let served = redact_value_serving(&value);
+        let text = serde_json::to_string(&served).unwrap();
+        assert!(!text.contains("abcdefghijklmnopqrstuvwx"));
+        assert!(!text.contains("abcdefghijklmnopqrst"));
+        assert!(text.contains("clm_local_36c7f176c1a846d1bdc9b2e98d2afd9b"));
+        let bytes = b"prefix sk-abcdefghijklmnop1234 \xff suffix";
+        let out = redact_bytes(bytes);
+        let out = String::from_utf8_lossy(&out);
+        assert!(!out.contains("sk-abcdefghijklmnop1234"));
+        assert!(out.contains(PATTERN_MARKER));
+        assert!(out.contains("suffix"));
+    }
+
+    #[test]
+    fn diagnostics_marker_is_the_legacy_one() {
+        assert_eq!(redact_for_diagnostics("Bearer abc123"), LEGACY_TOOL_MARKER);
+        assert_eq!(
+            redact_for_diagnostics("credential sk-abcdefghijklmnop1234"),
+            format!("credential {LEGACY_TOOL_MARKER}")
+        );
+    }
+}

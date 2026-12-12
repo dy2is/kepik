@@ -1,0 +1,24 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "Python ContextManager._prefix_stability over the CHECKED-IN pager_stable_prefix_v2 views (view1/view2, produced by pager.materialize from events_view1/events_view2 by the frozen oracle)",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "reports": [
+  {
+   "messages": 0,
+   "total_messages": 10,
+   "prefix_chars": 0,
+   "prefix_ratio": 0.0
+  },
+  {
+   "messages": 9,
+   "total_messages": 12,
+   "prefix_chars": 1158,
+   "prefix_ratio": 0.777
+  }
+ ],
+ "seat_offset": {
+  "messages": 2,
+  "prefix_chars": 13,
+  "note": "The Rust projection prefixes [tools-text \"[]\", system \"test system\"] where Python renders only the anchor: messages +2, prefix_chars +2+11; the stable span is the same anchor+history bytes. h130.total_messages is likewise +2, and the mid-history rewrite truncates at the first differing history message."
+ }
+}

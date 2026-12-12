@@ -1,0 +1,257 @@
+{
+  "schema": "kern.engine-oracle/1",
+  "applicable": true,
+  "case_id": "retry",
+  "engine": "python",
+  "capture": {
+    "provenance": "frozen kern/ engine run via .venv/bin/python -I scripts/engine_diff.py capture-python against the checked-in provider-transcript.json (three billed server-class retries to exhaustion then the honest error terminal); disposable KERN_HOME/TMPDIR/HOME under the evidence runs root; KERN_LOCAL=1 KERN_SANDBOX=0; network denied by construction (scripted provider only)",
+    "determinism": "byte-identical across repeated captures modulo ts (the normalizable class); ts pinning is verbatim; proven by a golden-vs-fresh compare with all sixteen comparison classes byte_identical"
+  },
+  "journal": [
+    {
+      "n": 0,
+      "ts": 1795135292.6692357,
+      "kind": "user",
+      "text": "inspect fixture"
+    },
+    {
+      "n": 1,
+      "ts": 1795135292.6701918,
+      "kind": "objective",
+      "text": "inspect fixture"
+    },
+    {
+      "n": 2,
+      "ts": 1795135302.1153142,
+      "kind": "note",
+      "text": "stream error [fixture-model]: stage=provider leaked-only generation: the model emitted control tokens and nothing usable [server: retry budget exhausted (3/3 billed)]"
+    },
+    {
+      "n": 3,
+      "ts": 1795135302.116415,
+      "kind": "tool_result",
+      "call_id": "",
+      "text": "engine error: stage=provider leaked-only generation: the model emitted control tokens and nothing usable [server: retry budget exhausted (3/3 billed)]"
+    },
+    {
+      "n": 4,
+      "ts": 1795135302.117177,
+      "kind": "wstate",
+      "schema": "kern.workstate/2",
+      "watermark": 4,
+      "conflicts": 0,
+      "tasks_total": 0,
+      "tasks_open": 0,
+      "tasks_done": 0,
+      "tasks_blocked": 0,
+      "tasks_done_unverified": 0,
+      "attempts_total": 0,
+      "dead_ends": 0,
+      "attempts_absorbed": 0,
+      "attempts_goalless": 0,
+      "hypotheses_open": 0,
+      "decisions_active": 0,
+      "notes_active": 0,
+      "notes_stale": 0,
+      "held_files": 0,
+      "held_stale": 0,
+      "goalless_streak": 0,
+      "wseq": 0
+    },
+    {
+      "n": 5,
+      "ts": 1795135302.121445,
+      "kind": "hygiene",
+      "requests": 0,
+      "reads": 0,
+      "reads_absorbed": 0,
+      "slate_hits": 0,
+      "slate_heals": 0,
+      "dedup_hits": 0,
+      "dedup_heals": 0,
+      "nullop_notes": 0,
+      "breaker_fires": 0,
+      "force_plans": 0,
+      "budget_stops": 0,
+      "approvals_auto": 0,
+      "mutations": 0,
+      "drift_notes": 0,
+      "knowledge_hits": 0,
+      "knowledge_intercepts": 0,
+      "knowledge_force_rereads": 0,
+      "knowledge_heals": 0,
+      "knowledge_duplicates_scratch": 0,
+      "outline_first_served": 0,
+      "knowledge_loop_warnings": 0,
+      "attempt_repeats_blocked": 0,
+      "deadend_census_shown": 0,
+      "anchor_cache_hits": 0,
+      "workstate_rehydrated": 0,
+      "prompt_cached_tokens": 0,
+      "dt_runs": 0,
+      "dt_probes": 0,
+      "dt_probes_accepted": 0,
+      "dt_probes_insensitive": 0,
+      "dt_probes_disputed": 0,
+      "dt_probes_gated": 0,
+      "dt_control_skipped": 0,
+      "dt_probes_denied": 0,
+      "dt_lemmas_banked": 0,
+      "dt_lemmas_negative": 0,
+      "dt_lemmas_contested": 0,
+      "dt_lemmas_declarative": 0,
+      "dt_candidates": 0,
+      "dt_candidates_unprobed": 0,
+      "dt_verify_requirements": 0,
+      "dt_verify_evidenced": 0,
+      "dt_verify_gaps": 0,
+      "dt_verify_unresolved": 0,
+      "dt_budget_stops": 0,
+      "err_input": 0,
+      "err_environment": 0,
+      "err_timeout": 0,
+      "err_exit_code": 0,
+      "err_network": 0,
+      "err_uncertain": 0,
+      "err_denied": 0,
+      "err_unknown": 0,
+      "dt_critiques": 0,
+      "dt_critiques_orphan": 0,
+      "dt_critiques_unaddressed": 0,
+      "dt_revisions": 0,
+      "dt_diversify_angles": 0,
+      "dt_hypotheses_unfalsifiable": 0,
+      "dt_escalations": 0,
+      "cu_acts_approved": 0,
+      "cu_acts_denied": 0
+    },
+    {
+      "n": 6,
+      "ts": 1795135302.1228743,
+      "kind": "turn_end",
+      "reason": "error"
+    }
+  ],
+  "requests": [
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "text": "<work-anchor version=\"2bc794ced13d\">\nobjective: inspect fixture\n</work-anchor>"
+        },
+        {
+          "role": "user",
+          "text": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "text": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 1/4 steps, 0 requests used (no cap), 0/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>"
+        }
+      ]
+    },
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "text": "<work-anchor version=\"2bc794ced13d\">\nobjective: inspect fixture\n</work-anchor>"
+        },
+        {
+          "role": "user",
+          "text": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "text": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 1/4 steps, 0 requests used (no cap), 0/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>"
+        }
+      ]
+    },
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "text": "<work-anchor version=\"2bc794ced13d\">\nobjective: inspect fixture\n</work-anchor>"
+        },
+        {
+          "role": "user",
+          "text": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "text": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 1/4 steps, 0 requests used (no cap), 0/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>"
+        }
+      ]
+    },
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "text": "<work-anchor version=\"2bc794ced13d\">\nobjective: inspect fixture\n</work-anchor>"
+        },
+        {
+          "role": "user",
+          "text": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "text": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 1/4 steps, 0 requests used (no cap), 0/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>"
+        }
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "kind": "note",
+      "text": "probing fixture-model capabilities…"
+    },
+    {
+      "kind": "turn_start",
+      "text": ""
+    },
+    {
+      "kind": "note",
+      "text": "⚠ stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "kind": "note",
+      "text": "server error — retrying in 1.4s (billed, attempt 1; budget 1/3) [stage=provider leaked-only generation: the model emitted control tokens and nothing usable]"
+    },
+    {
+      "kind": "note",
+      "text": "⚠ stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "kind": "note",
+      "text": "server error — retrying in 1.5s (billed, attempt 2; budget 2/3) [stage=provider leaked-only generation: the model emitted control tokens and nothing usable]"
+    },
+    {
+      "kind": "note",
+      "text": "⚠ stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "kind": "note",
+      "text": "server error — retrying in 6.4s (billed, attempt 3; budget 3/3) [stage=provider leaked-only generation: the model emitted control tokens and nothing usable]"
+    },
+    {
+      "kind": "note",
+      "text": "⚠ stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    }
+  ],
+  "error": null,
+  "effects": {
+    "tree_unchanged": true,
+    "tree_sha256": {
+      "before": {
+        "a.txt": "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060",
+        "b.txt": "f2c82decdd7181cf98945929a62598db7e6b477e11f6e0eb0ae97020eff151ad"
+      },
+      "after": {
+        "a.txt": "b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060",
+        "b.txt": "f2c82decdd7181cf98945929a62598db7e6b477e11f6e0eb0ae97020eff151ad"
+      }
+    }
+  }
+}

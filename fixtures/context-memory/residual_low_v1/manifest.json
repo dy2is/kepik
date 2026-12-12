@@ -1,0 +1,20 @@
+{
+  "pack": "residual_low_v1",
+  "generator": "/var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/gen_residual_low_fixtures.py",
+  "generator_sha256": "6d7dbbb727e5275445b4d822238761f22862444c6b1e5557a56c61e67b6d7976",
+  "oracle_out": "/var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/oracle-out.json",
+  "oracle_out_sha256": "59d992b351b6001d262236dd303414641530996b565ede19e08747f9bfed32fa",
+  "cases": "/var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/fixtures/residual_low_v1/cases.json",
+  "cases_sha256": "9542223ba0ad512229f6a939b059c951231fd68b9517d0e192662de11f603460",
+  "python_version": "3.14.10",
+  "context_py_sha256": "5e6542a2769200c2ae8ac7a474c76a5b58fa930d28e9d9a5ce2c52a4fb4a6b5d",
+  "recall_py_sha256": "cf98afa6cb508dbbd5aca5a14dc4dcc8c2a61beaa8888dc718ae3573dac5b232",
+  "case_counts": {
+    "D20_memo_semantics": 5,
+    "D21_input_gates": 4,
+    "D23_o1_token_lengths": 6,
+    "D24_non_finite_ts": 3
+  },
+  "deterministic": true,
+  "read_only": true
+}

@@ -1,0 +1,173 @@
+{
+  "schema": "kern.context-memory.ledger-artifacts/1",
+  "provenance": "oracle: kern.recall.extract_ledger (kern/recall.py _ARTIFACT_RE) run with a fresh disposable KERN_HOME under /var/tmp; recorded in evidence fix1/oracle.py + fix1/oracle-out.json (h1_artifacts), extended in pass 3 by fix3/h1_oracle.py + fix3/h1_oracle_out.json with the non-ASCII word-class cases (NFD combining mark, No digits, Pc undertie, ZWJ)",
+  "qualification": "unsigned local development corpus, not release approval",
+  "cases": [
+    {
+      "text": "wrote recall.py",
+      "artifacts": [
+        "recall.py"
+      ]
+    },
+    {
+      "text": "see kern/x.py:",
+      "artifacts": [
+        "kern/x.py"
+      ]
+    },
+    {
+      "text": "touched README.md",
+      "artifacts": [
+        "README.md"
+      ]
+    },
+    {
+      "text": "see (kern/recall.py)",
+      "artifacts": []
+    },
+    {
+      "text": "open /var/tmp/kern/app/main.py now",
+      "artifacts": [
+        "/var/tmp/kern/app/main.py"
+      ]
+    },
+    {
+      "text": "touched a.py, kern/b.md and /abs/c.json",
+      "artifacts": [
+        "a.py",
+        "kern/b.md",
+        "/abs/c.json"
+      ]
+    },
+    {
+      "text": "edited kern/recall.py and recall.py",
+      "artifacts": [
+        "kern/recall.py",
+        "recall.py"
+      ]
+    },
+    {
+      "text": "x\u001crecall.py",
+      "artifacts": [
+        "recall.py"
+      ]
+    },
+    {
+      "text": "wrote report.md.",
+      "artifacts": [
+        "report.md"
+      ]
+    },
+    {
+      "text": "go to ./kern/x.py",
+      "artifacts": [
+        "./kern/x.py"
+      ]
+    },
+    {
+      "text": "the file docs/a b.md is not a path",
+      "artifacts": [
+        "b.md"
+      ]
+    },
+    {
+      "text": "see kern/recall.py and kern/recall.py again",
+      "artifacts": [
+        "kern/recall.py"
+      ]
+    },
+    {
+      "text": "crates/kern-core/src/memory/ledger.rs:12",
+      "artifacts": []
+    },
+    {
+      "text": "see cafe\u0301.py",
+      "artifacts": []
+    },
+    {
+      "text": "see cafe\u0301.py now",
+      "artifacts": []
+    },
+    {
+      "text": "see report.md\u0301 now",
+      "artifacts": [
+        "report.md"
+      ]
+    },
+    {
+      "text": "see \u00bd/\u00b2/\u2460/\u2080.md",
+      "artifacts": [
+        "\u00bd/\u00b2/\u2460/\u2080.md"
+      ]
+    },
+    {
+      "text": "see a\u203fb.md",
+      "artifacts": []
+    },
+    {
+      "text": "see a\u200db.md",
+      "artifacts": []
+    },
+    {
+      "text": "see \u00bd.md",
+      "artifacts": [
+        "\u00bd.md"
+      ]
+    },
+    {
+      "text": "see \u2460.md now",
+      "artifacts": [
+        "\u2460.md"
+      ]
+    },
+    {
+      "text": "see report.md2",
+      "artifacts": []
+    },
+    {
+      "text": "see report.md_",
+      "artifacts": []
+    },
+    {
+      "text": "see report.md\u00e9",
+      "artifacts": []
+    },
+    {
+      "text": "see a.md.mdE",
+      "artifacts": [
+        "a.md"
+      ]
+    },
+    {
+      "text": "see a.md b.md",
+      "artifacts": [
+        "a.md",
+        "b.md"
+      ]
+    },
+    {
+      "text": "see kern/a.md.json",
+      "artifacts": [
+        "kern/a.md.json"
+      ]
+    },
+    {
+      "text": "see x.json.md",
+      "artifacts": [
+        "x.json.md"
+      ]
+    },
+    {
+      "text": "see a.py\u00e9 and b.md",
+      "artifacts": [
+        "b.md"
+      ]
+    },
+    {
+      "text": "see a.md.md",
+      "artifacts": [
+        "a.md.md"
+      ]
+    }
+  ]
+}

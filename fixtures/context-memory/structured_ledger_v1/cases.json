@@ -1,0 +1,91 @@
+{
+  "fixture": "structured_ledger_v1",
+  "generated_by": [
+    "oracle/probe_fold_gate.py",
+    "oracle/probe_fold_gate2.py",
+    "oracle/make_fixtures.py"
+  ],
+  "oracle_sha256": {
+    "fold_gate_oracle.json": "b260e3df8a3dc438dd5f4d1254fc55f0904a5845e3f36cecbb8f5aa72d86c13a",
+    "fold_gate_oracle2.json": "37f0c3915644c107c138587270c80e6e990e43e9477988ae43d20471dcc07b65"
+  },
+  "span_example": {
+    "artifacts": [
+      "pager.py"
+    ],
+    "claims": [
+      "I decided the root cause is the tokenizer.",
+      "We will use a regex."
+    ],
+    "decisions": [
+      "the fix is the null guard in pager.py, therefore tests pass",
+      "Decision: use sqlite for the cache layer."
+    ],
+    "event_span": [
+      0,
+      5
+    ],
+    "goal": "Always run migrations before deploy.",
+    "open_threads": []
+  },
+  "cap_example": {
+    "decisions_len": 40,
+    "duplicate_collapsed": true,
+    "first_three": [
+      "always keep decision 0 active.",
+      "always keep decision 2 active.",
+      "always keep decision 3 active."
+    ],
+    "input_decision_sentences": 45,
+    "last_three": [
+      "always keep decision 38 active.",
+      "always keep decision 39 active.",
+      "always keep decision 40 active."
+    ]
+  },
+  "composition_rule": "flatten extract_ledger(span).decisions in event order, dict.fromkeys exact-dedupe (first wins), cap 40; claims are a SEPARATE list and are never a promotion source",
+  "whitespace_set": {
+    "collapse": {
+      "U+0009": "a b",
+      "U+000A": "a b",
+      "U+000B": "a b",
+      "U+000C": "a b",
+      "U+000D": "a b",
+      "U+001C": "a b",
+      "U+001D": "a b",
+      "U+001E": "a b",
+      "U+001F": "a b",
+      "U+0020": "a b",
+      "U+0085": "a b",
+      "U+00A0": "a b",
+      "U+1680": "a b",
+      "U+2000": "a b",
+      "U+2028": "a b",
+      "U+2029": "a b",
+      "U+202F": "a b",
+      "U+205F": "a b",
+      "U+3000": "a b"
+    },
+    "raw_isspace": {
+      "U+0009": true,
+      "U+000A": true,
+      "U+000B": true,
+      "U+000C": true,
+      "U+000D": true,
+      "U+001C": true,
+      "U+001D": true,
+      "U+001E": true,
+      "U+001F": true,
+      "U+0020": true,
+      "U+0085": true,
+      "U+00A0": true,
+      "U+1680": true,
+      "U+2000": true,
+      "U+2028": true,
+      "U+2029": true,
+      "U+202F": true,
+      "U+205F": true,
+      "U+3000": true
+    }
+  }
+}

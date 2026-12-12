@@ -1,0 +1,9 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "F4c pass 1 + pass 3: kern.recall.extract_ledger (_ARTIFACT_RE) oracle outputs, fresh disposable KERN_HOME under /var/tmp (KERN_LOCAL=1, KERN_SANDBOX=0); pass-1 script/output in evidence fix1/oracle.py and fix1/oracle-out.json (h1_artifacts); pass-3 NFD/No/Pc/ZWJ cases in fix3/h1_oracle_out.json",
+ "normalization": "verbatim event text -> artifacts list in Python order; dedupe preserves first occurrence; no home paths in cases",
+ "cases": {
+  "cases.json": "30 oracle artifact cases: bare relative names, kern/x.py, README.md, parenthesised path (no artifact), absolute path, multi-artifact line, duplicate dedupe, U+001C boundary, trailing-dot, ./kern/x.py, spaced 'a b.md' tail match, extension-less colon suffix, NFD combining-mark, No (1/2/1/0), Pc (U+203F), ZWJ (U+200D), trailing-boundary adjacency (report.md2, report.md_, report.md with combining mark, a.md.mdE, a.md b.md, kern/a.md.json, x.json.md, a.py with combining mark and b.md, a.md.md)"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

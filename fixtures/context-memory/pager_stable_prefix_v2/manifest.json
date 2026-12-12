@@ -1,0 +1,38 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "run1/probe_f4_output.json C_stable_prefix",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "regen_sha256": "1b06cb05f63076ab17fdb57baf65cc8c9ca1676722f0eabcc0dc702d2c878e4a",
+ "normalization": "home-><HOME>, sid-><SID> (exact-string), ts stripped",
+ "common_prefix_messages": 9,
+ "anchor_is_first": true,
+ "last_message_is_work_state": true,
+ "anchor_text": "<work-anchor version=\"5e9080e7c8a5\">\nobjective: Make fold() abort-safe under a silent provider\ndone-when:\n- t1: fold() raises ProviderSilent on empty\n</work-anchor>",
+ "view1_hashes": [
+  "b31ff29dbf0278b9",
+  "4b88d4f271dbc041",
+  "f4a73545d2b93001",
+  "da39a3ee5e6b4b0d",
+  "5925b722835291af",
+  "45522466f198fd8f",
+  "da39a3ee5e6b4b0d",
+  "e26332cc85cc356f",
+  "94edb5cec7f96a30",
+  "05cf9ad06130a770"
+ ],
+ "view2_hashes": [
+  "b31ff29dbf0278b9",
+  "4b88d4f271dbc041",
+  "f4a73545d2b93001",
+  "da39a3ee5e6b4b0d",
+  "5925b722835291af",
+  "45522466f198fd8f",
+  "da39a3ee5e6b4b0d",
+  "e26332cc85cc356f",
+  "94edb5cec7f96a30",
+  "3d141db74648b529",
+  "3823db3af1a76984",
+  "05cf9ad06130a770"
+ ],
+ "note": "All receipts resolved + no episodes => empty evidence block => no path bytes. Anchor/slate rendered by F3 TaskProjection (budgets 600/1200 floors)."
+}

@@ -1,0 +1,34 @@
+{
+ "schema": "kern.fixture.tool_retention/1",
+ "provenance": "Frozen Python oracle probe_f4_output.json (collision-proof run1 copy), sha256 8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4; sections A_retention_grid_24x4000, A_mixed_sizes, A_single_oversized_budget0. Walk-level keep sets only (pager.py:1060-1076); rendered pointer bytes and the STALE_MIN rendered-inline floor are F4b.",
+ "stale_min_chars": 900,
+ "recent_tool_budget_default_chars": 32000,
+ "grid_24x4000": {
+  "body_chars": 4000,
+  "result_count": 24,
+  "event_n_of_newest": 96,
+  "event_n_stride": 4,
+  "default_none_maps_to_chars": 32000,
+  "cases": [
+   {"budget_chars": 0, "inline_full_body_count": 1, "inline_body_event_ns": [96]},
+   {"budget_chars": 8000, "inline_full_body_count": 2, "inline_body_event_ns": [92, 96]},
+   {"budget_chars": 32000, "inline_full_body_count": 8, "inline_body_event_ns": [68, 72, 76, 80, 84, 88, 92, 96]},
+   {"budget_chars": 200000, "inline_full_body_count": 24, "inline_body_event_ns": [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96]}
+  ]
+ },
+ "mixed_sizes": {
+  "sizes_oldest_first": [500, 1200, 6000, 300, 9000, 200, 4500],
+  "budget_chars": 8000,
+  "event_n_of_newest": 28,
+  "event_n_stride": 4,
+  "walk_keep_event_ns": [24, 28],
+  "rendered_inline_event_ns": [4, 16, 24, 28],
+  "note": "F4a pins the WALK keep set. Bodies <= stale_min_chars (500 at n4, 300 at n16) always render inline regardless of budget; that rendered-set floor is F4b. A huge middle result (9000 at n20) blocks every older result: stop-at-first-overflow, NOT skip-and-continue."
+ },
+ "single_oversized_budget0": {
+  "body_chars": 50015,
+  "budget_chars": 0,
+  "event_n_of_newest": 4,
+  "walk_keep_event_ns": [4]
+ }
+}

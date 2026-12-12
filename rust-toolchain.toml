@@ -1,0 +1,9 @@
+# Pinned toolchain for the Rust workspace (M0-A).
+#
+# CI consumes this file through rustup; do not replace it with an unpinned
+# `stable` channel. The MSRV declared in [workspace.package] is
+# PROVISIONAL-PENDING-CI and is not yet qualified by a toolchain matrix.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

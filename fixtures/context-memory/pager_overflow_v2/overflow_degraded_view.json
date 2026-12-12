@@ -1,0 +1,62 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "cognitive-f4-prep golden overflow_degraded_view.txt (Python ContextManager._degrade final view over the overflow_ladder events, available_fit=1000)",
+ "normalization": "pinned note id -> the fixture's fixed id (golden <ID>); <SESSION_DIR>/scratch/degN-<DIGEST>.txt -> <SCRATCH>/degN and the test scratch <HOME>/sessions/<SID>/scratch/degN-<len>.txt -> <SCRATCH>/degN; 'body truncated from N' -> 'body truncated from <FROM>' because N is fixture-materialization-derived (golden 684 vs the fixture view's 730) - the 'to 120' floor and the pointer target are asserted exactly; roles are the F4 pressure-view construction (anchor/pins/evidence user, keystone system per role_mapping_v1), texts are oracle-derived",
+ "entries": [
+  {
+   "origin": "anchor",
+   "role": "user",
+   "text": "<work-anchor version=\"c07285a40dfd\">\nobjective: Port the degradation ladder so an oversized history still fits the window\ndone-when:\n- t1: nothing is lost on disk\n</work-anchor>"
+  },
+  {
+   "origin": "pins",
+   "role": "user",
+   "text": "<pinned-facts>\n- [PIN note:fixture0000000000000000000000000000] the retry budget is 3 attempts per turn\n</pinned-facts>"
+  },
+  {
+   "origin": "banner",
+   "role": "user",
+   "text": "<system-note>[kern context degradation: the 3 least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>"
+  },
+  {
+   "origin": "history",
+   "role": "assistant",
+   "text": "Probing shard 10."
+  },
+  {
+   "origin": "history",
+   "role": "tool",
+   "text": "result block 10 start\nline 10-0000 payload payload payload payload payload payload \nline 10-0001 payload payload payload\n[kern context degradation: body truncated from <FROM> to 120 chars to fit the verified window. Full text: <SCRATCH>/deg6 - read(path) restores it.]\n"
+  },
+  {
+   "origin": "history",
+   "role": "assistant",
+   "text": "Probing shard 11."
+  },
+  {
+   "origin": "history",
+   "role": "tool",
+   "text": "result block 11 start\nline 11-0000 payload payload payload payload payload payload \nline 11-0001 payload payload payload\n[kern context degradation: body truncated from <FROM> to 120 chars to fit the verified window. Full text: <SCRATCH>/deg8 - read(path) restores it.]\n"
+  },
+  {
+   "origin": "history",
+   "role": "assistant",
+   "text": "All shards probed; summarizing the outcome."
+  },
+  {
+   "origin": "history",
+   "role": "user",
+   "text": "good -- now make the view fit the verified window"
+  },
+  {
+   "origin": "keystone",
+   "role": "system",
+   "text": "<work-state>\nnext:\n - t1 [active] shrink bodies with scratch spill · done-when: nothing is lost on disk (ev:3)\ntasks:\n > t1. shrink bodies with scratch spill (ev:3)\ndead-ends (already tried — a bit-identical rerun is blocked unless the targets changed):\n - a1 exec `probe --shard 0` → FAILED (exit=1) ×1 ev:8\n - a10 exec `probe --shard 9` → FAILED (exit=1) ×1 ev:35\n - a4 exec `probe --shard 3` → FAILED (exit=1) ×1 ev:17\n - a7 exec `probe --shard 6` → FAILED (exit=1) ×1 ev:26\nrepeated failure ×4 (different commands, same outcome — you have paid for this already at ev:8,17,26): `FAILED probe 0 primary_share >= 0.005 0.0000`\ndecisions:\n - d1 (user): we must keep the retry budget at 3 · why: provider contract (ev:5)\nnotes (durable findings — do NOT re-derive these):\n - 1 [finding] the journal is never mutated by a projection pass (ev:4)\n</work-state>"
+  }
+ ],
+ "surviving_tool_call_ids": [
+  "k10",
+  "k11"
+ ],
+ "note": "M8: the surviving SET, order, origins and bytes of the salience-evicted view. The from-count difference is a materialization-budget difference already disclosed in overflow_ladder.json's note; do not treat it as a salience divergence."
+}

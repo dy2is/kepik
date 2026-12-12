@@ -1,0 +1,4229 @@
+use crate::budget::TurnBudget;
+pub use crate::cancellation::TurnCancellation;
+use crate::caps::{CapabilityStore, View};
+pub use crate::engine::context_pipeline::{
+    build_context_spine_with, ContextPipeline, ContextSpineConfig, SharedContextPipeline,
+};
+use crate::engine::journal_port::SessionJournal;
+use crate::engine::recovery::RecoveryRecord;
+use crate::engine::resume::{ResumeBlock, ResumeConfig, ResumeOutcome};
+use crate::engine_error::{classify_provider_error, EngineError, SteeringDetail};
+use crate::engine_event::{
+    project_phase, DeepThinkEvent, EngineEvent, PhaseObservation, PhaseProjection,
+    ProviderContextStage, TurnPhase,
+};
+use crate::journal::Journal;
+use crate::native_journal::NativeJournal;
+use crate::provider::{
+    ChatMessage, ChatToolCall, FinishReason, ProviderClient, ProviderEvent, ProviderProtocol,
+    ProviderStream, ReasoningConfig, ReasoningEffort, RequestContextUsage, RequestOptions,
+    ToolCall,
+};
+use crate::resilience::{RetryBillingRisk, RetryBudget, RetryClass};
+use crate::steering::{SeamClaimRequest, SharedSteeringPort, SteeringDelivery, SteeringQueue};
+use crate::tools::registry::{EffectsScope, ToolGates};
+use crate::tools::{FsTool, RejectingToolHost, RuntimeToolHost, ToolHost};
+use futures_util::StreamExt;
+use kepik_types::ContextUsage;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+// Engine-adjacent modules: typed errors, budget/event vocabulary, recovery
+// facts, retry resilience and the scripted test provider. Re-exported at the
+// crate root.
+pub mod budget;
+/// F6a2/F6a3: the provider-boundary role mapper + the context spine
+/// (`KEPIK_CONTEXT_SPINE`). Physically `engine/context_pipeline.rs`; declared
+/// here since F6a3 (re-homed from lib.rs — a `pub use` there keeps the old
+/// paths compiling). Re-exported at the crate root.
+pub mod context_pipeline;
+/// DeepThink vNext: opt-in read-only turn control and pure journal replay.
+pub mod deepthink;
+pub mod engine_error;
+pub mod engine_event;
+pub(crate) mod journal_port;
+/// A-03: detects a continuation that only repeats an effect it already ran, so
+/// the turn ends with an explicit receipt instead of burning its step budget.
+pub(crate) mod no_progress;
+pub mod recovery;
+pub mod resilience;
+pub mod resume;
+/// M8a: the completion-review policy — a pure port of `kern/engine/review.py`.
+/// `pub(crate)` until a later slice wires a live boundary (deepthink
+/// precedent). Default-OFF: no constructor enables it.
+pub mod review;
+/// M8a: the review's bounded billed-call seam (`PolicyCaller`). One request,
+/// no tools, explicit output budget, cancellation scoped to the call.
+pub(crate) mod review_provider;
+pub mod scripted_provider;
+/// B4(b2): the child turn runner. It lives beside `subagents/` rather than
+/// inside it because the integration tests compile `subagents/mod.rs` through
+/// a `#[path]` seam; a child of `engine` keeps the private access the runner
+/// needs without dragging the executor into those pure-module test crates.
+pub(crate) mod subagent_exec;
+/// B4(b2): the subagent supervisor, re-homed under `engine::` so the child
+/// runner can use this module's private construction context. The crate root
+/// keeps a `crate::subagents` alias.
+pub(crate) mod subagents;
+pub(crate) mod verified_effect;
+use std::time::Instant;
+
+const MAX_TOOL_ITERATIONS: usize = 8;
+
+/// Engine advertisement is a pure selection over the canonical builtin
+/// descriptors, filtered by an explicit [`EffectsScope`]. A schema reaches the
+/// provider only when the host enforces a boundary (`host_advertises_read` is
+/// true) and the scope admits the descriptor.
+///
+/// An unavailable descriptor is never advertised (it would claim a capability
+/// the gate withholds), and a descriptor outside the scope is never advertised
+/// even if it reports `available: true` by mistake.
+fn select_advertised_tool_schemas_in_scope(
+    host_advertises_read: bool,
+    scope: EffectsScope,
+    descriptors: Vec<crate::tools::ToolDescriptor>,
+) -> Vec<crate::provider::ToolSchema> {
+    if !host_advertises_read {
+        return Vec::new();
+    }
+    descriptors
+        .into_iter()
+        .filter(|descriptor| descriptor.available && scope.admits(descriptor))
+        .map(|descriptor| descriptor.provider_schema())
+        .collect()
+}
+
+/// The one effects-scope invariant: an engine may never advertise or grant
+/// more than the installed host enforces. A configured scope is a request,
+/// never an authority; a host that reports [`EffectsScope::None`] narrows the
+/// engine to read only. The same intersection drives provider advertisement
+/// and the subagent child grant, so the two cannot disagree.
+fn intersect_effects_scope(configured: EffectsScope, host: EffectsScope) -> EffectsScope {
+    match (configured, host) {
+        (EffectsScope::WriteEdit, EffectsScope::WriteEdit) => EffectsScope::WriteEdit,
+        _ => EffectsScope::None,
+    }
+}
+
+/// Compatibility wrapper over the default read-only scope, retained for the
+/// merged engine advertisement tests.
+#[cfg(test)]
+fn select_advertised_tool_schemas(
+    host_advertises_read: bool,
+    descriptors: Vec<crate::tools::ToolDescriptor>,
+) -> Vec<crate::provider::ToolSchema> {
+    select_advertised_tool_schemas_in_scope(host_advertises_read, EffectsScope::None, descriptors)
+}
+
+/// Advertisement from the canonical registry source for the given scope, not
+/// an engine-local copy. Availability and effect classification are read from
+/// the same descriptors that validation and dispatch consume, so the three
+/// cannot drift.
+#[cfg(test)]
+fn advertised_tool_schemas_in_scope(
+    host_advertises_read: bool,
+    scope: EffectsScope,
+) -> Vec<crate::provider::ToolSchema> {
+    advertised_tool_schemas_with_gates(host_advertises_read, scope, ToolGates::default())
+}
+
+/// Gated advertisement: the descriptor catalog comes from the one registry
+/// source with the boundary-resolved [`ToolGates`]. With every gate OFF this
+/// is byte-identical to the default-scope wrapper above.
+fn advertised_tool_schemas_with_gates(
+    host_advertises_read: bool,
+    scope: EffectsScope,
+    gates: ToolGates,
+) -> Vec<crate::provider::ToolSchema> {
+    select_advertised_tool_schemas_in_scope(
+        host_advertises_read,
+        scope,
+        crate::tools::registry::builtin_descriptors_with(scope, gates),
+    )
+}
+
+/// Compatibility wrapper over the default read-only scope.
+#[cfg(test)]
+fn advertised_tool_schemas(host_advertises_read: bool) -> Vec<crate::provider::ToolSchema> {
+    advertised_tool_schemas_in_scope(host_advertises_read, EffectsScope::None)
+}
+
+/// CAP-10 engine adoption: reasoning effort policy for verified
+/// reasoning-capable models. `None` disables reasoning requests entirely;
+/// `Some(effort)` requests that effort. The default is peak (`High`);
+/// `KEPIK_REASONING_EFFORT=off|none|disabled` disables, `low|medium|high`
+/// selects a level (case-insensitive, trimmed). Unrecognized values fall back
+/// to the peak default, matching the KEPIK_MAX_* budget convention of ignoring
+/// invalid values (see `TurnBudget::from_env`).
+fn parse_reasoning_effort(value: Option<&str>) -> Option<ReasoningEffort> {
+    match value
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" => Some(ReasoningEffort::High),
+        "off" | "none" | "disabled" => None,
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        _ => Some(ReasoningEffort::High),
+    }
+}
+
+fn resolve_request_reasoning(
+    model: &str,
+    protocol: Option<ProviderProtocol>,
+    configured_effort: Option<&str>,
+) -> Option<ReasoningConfig> {
+    let effort = parse_reasoning_effort(configured_effort)?;
+    crate::provider::verified_peak_reasoning(protocol?, model).map(|config| match config {
+        ReasoningConfig::Effort(_) => ReasoningConfig::Effort(effort),
+        budget => budget,
+    })
+}
+
+fn request_reasoning_from_env(
+    model: &str,
+    protocol: Option<ProviderProtocol>,
+) -> Option<ReasoningConfig> {
+    resolve_request_reasoning(
+        model,
+        protocol,
+        std::env::var("KEPIK_REASONING_EFFORT").ok().as_deref(),
+    )
+}
+
+/// Discrete effort the main chat request would plan for `model` under the
+/// process policy. This does not validate request readiness or send anything.
+pub fn planned_main_request_effort(model: &str) -> Option<&'static str> {
+    // The production engine uses ProviderClient::new (no explicit protocol
+    // override). Reuse its protocol lookup without loading an endpoint or key.
+    static ROUTE_LOOKUP: std::sync::LazyLock<ProviderClient> =
+        std::sync::LazyLock::new(|| ProviderClient::new("", ""));
+    match request_reasoning_from_env(model, ROUTE_LOOKUP.resolved_protocol(model).ok())? {
+        ReasoningConfig::Effort(ReasoningEffort::Low) => Some("low"),
+        ReasoningConfig::Effort(ReasoningEffort::Medium) => Some("medium"),
+        ReasoningConfig::Effort(ReasoningEffort::High) => Some("high"),
+        ReasoningConfig::BudgetTokens(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn planned_reasoning_is_exact_and_route_qualified() {
+    use ProviderProtocol::{Anthropic, Gemini, OpenAi, OpenAiResponses};
+
+    assert_eq!(
+        resolve_request_reasoning("gpt-6-astra", Some(OpenAiResponses), Some(" medium ")),
+        Some(ReasoningConfig::Effort(ReasoningEffort::Medium))
+    );
+    assert_eq!(
+        resolve_request_reasoning("claude-opus-4-6", Some(Anthropic), Some("low")),
+        Some(ReasoningConfig::Effort(ReasoningEffort::Low))
+    );
+    for protocol in [Some(OpenAi), Some(Gemini), Some(Anthropic), None] {
+        assert_eq!(
+            resolve_request_reasoning("gpt-6-astra", protocol, Some("medium")),
+            None
+        );
+    }
+    assert_eq!(
+        resolve_request_reasoning("gpt-6-astra", Some(OpenAiResponses), Some("off")),
+        None
+    );
+    for model in ["gemini-4-neon", "gpt-6.2-sol"] {
+        for protocol in [OpenAi, OpenAiResponses, Anthropic, Gemini] {
+            assert_eq!(resolve_request_reasoning(model, Some(protocol), None), None);
+        }
+    }
+}
+
+/// One `KEPIK_MAX_OUTPUT_TOKENS` value, parsed like Python h152:
+/// `0`, empty, negative, non-numeric, and non-integer values mean "no
+/// override" (the provider limit applies); a positive value is clamped to at
+/// least 256. Never returns `Some(0)`: `RequestOptions` refuses a zero cap.
+fn parse_max_output_tokens(raw: &str) -> Option<u64> {
+    let value = raw.trim().parse::<i64>().ok()?;
+    if value <= 0 {
+        return None;
+    }
+    Some((value as u64).max(256))
+}
+
+fn parse_max_output_tokens_value(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .filter(|value| *value > 0)
+            .map(|value| value.max(256)),
+        Value::String(text) => parse_max_output_tokens(text),
+        // Booleans, floats, null, arrays, and objects are not a cap.
+        _ => None,
+    }
+}
+
+/// `settings.json` `KEPIK_MAX_OUTPUT_TOKENS` (settings beat the environment,
+/// the same precedence the daemon catalog uses). A missing or unreadable
+/// settings file is not an error: the environment then decides.
+fn settings_max_output_tokens(kepik_home: &Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(kepik_home.join("settings.json")).ok()?;
+    let json: Value = serde_json::from_str(&raw).ok()?;
+    json.get("KEPIK_MAX_OUTPUT_TOKENS")
+        .and_then(parse_max_output_tokens_value)
+}
+
+/// settings > environment > provider limit (`None`).
+fn resolve_max_output_tokens(settings: Option<u64>, environment: Option<&str>) -> Option<u64> {
+    settings.or_else(|| environment.and_then(parse_max_output_tokens))
+}
+
+fn finish_reason_name(reason: &FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::ToolCalls => "tool_calls",
+        FinishReason::Other(_) => "other",
+    }
+}
+
+/// P4 (note-ownership) — the announcement policy: the engine-emitted notes a
+/// capability-view transition produces. Pure and total. `previous` is the view
+/// observed at the prior iteration boundary (`None` before the first), and
+/// `current` is the view now. All announcements are ENGINE-emitted (never a
+/// model tool call); none of them changes the request shape.
+fn capability_notes(previous: Option<&View>, current: &View, model: &str) -> Vec<String> {
+    match (previous, current) {
+        // Fenced start: the turn begins unmeasured, so the engine announces
+        // the probe (Python oracle loop.py:620). Measured starts are silent.
+        (None, View::Fenced) => vec![format!("probing {model} capabilities…")],
+        // Mid-turn upgrade: a measured profile leaving fenced probing. With
+        // native tools explicitly unavailable it stays fenced (Python parity
+        // core.py:1141-1143); otherwise it upgrades and announces, while
+        // vision stays held — media commands withheld — until vision is
+        // measured true.
+        (Some(View::Fenced), View::Measured(profile)) => {
+            if profile.native_tools == Some(false) {
+                vec![format!("{model} probed native-toolless — staying fenced")]
+            } else {
+                let mut notes = vec![format!(
+                    "{model} capabilities measured — leaving fenced probing"
+                )];
+                if profile.vision != Some(true) {
+                    notes.push(format!(
+                        "{model} vision not measured — media commands withheld"
+                    ));
+                }
+                notes
+            }
+        }
+        // No transition to announce: a measured start, an unchanged view, a
+        // re-fence, or a downgrade.
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    let mut batched_call_ids = HashSet::new();
+    for event in events {
+        match event.kind() {
+            Some("user") => {
+                if let Some(text) = event.get("text").and_then(serde_json::Value::as_str) {
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: text.into(),
+                        tool_call_id: None,
+                        tool_calls: None,
+                        ..Default::default()
+                    });
+                }
+            }
+            Some("assistant") => {
+                let text = event
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let tool_calls = event
+                    .get("tool_calls")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|calls| {
+                        calls
+                            .iter()
+                            .filter_map(|call| {
+                                Some(ChatToolCall {
+                                    id: call.get("id")?.as_str()?.to_owned(),
+                                    name: call.get("name")?.as_str()?.to_owned(),
+                                    arguments: call.get("arguments")?.clone(),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|calls| !calls.is_empty());
+                if let Some(calls) = &tool_calls {
+                    batched_call_ids.extend(calls.iter().map(|call| call.id.clone()));
+                }
+                if !text.is_empty() || tool_calls.is_some() {
+                    messages.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: text.into(),
+                        tool_call_id: None,
+                        tool_calls,
+                        ..Default::default()
+                    });
+                }
+            }
+            Some("action") => {
+                let Some(id) = event.get("call_id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if batched_call_ids.contains(id) {
+                    continue;
+                }
+                let Some(name) = event
+                    .get("tool")
+                    .or_else(|| event.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let arguments = event
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    tool_call_id: None,
+                    tool_calls: Some(vec![ChatToolCall {
+                        id: id.into(),
+                        name: name.into(),
+                        arguments,
+                    }]),
+                    ..Default::default()
+                });
+            }
+            Some("tool_result") => {
+                let call_id = event
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let tool_name = event
+                    .get("tool")
+                    .or_else(|| event.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned);
+                let text = event
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if call_id.is_some() {
+                    messages.push(ChatMessage {
+                        role: "tool".into(),
+                        content: text.into(),
+                        tool_call_id: call_id,
+                        tool_name,
+                        tool_calls: None,
+                        ..Default::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // H3: a dangling action (an `action` row whose call_id has no later
+    // `tool_result`) becomes an uncertain receipt in the MODEL VIEW ONLY. The
+    // synthesis is appended after the assistant that finalized the batch, the
+    // journal keeps the dangling `action` untouched, and no durable
+    // `tool_result` is fabricated (the exact opposite of the Python synthetic
+    // row; the named H5 intentional difference stays honest). Dedup by
+    // call_id: a repeated action for one dangling id is one fact restated.
+    let mut synthesized = HashSet::new();
+    for call_id in crate::engine::resume::dangling_actions(events) {
+        if !synthesized.insert(call_id.clone()) {
+            continue;
+        }
+        // Use the action row's recorded tool name for the pinned text.
+        let name = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event.kind() == Some("action")
+                    && event.get("call_id").and_then(serde_json::Value::as_str) == Some(&call_id)
+            })
+            .and_then(|event| {
+                event
+                    .get("tool")
+                    .or_else(|| event.get("name"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("unknown");
+        messages.push(ChatMessage {
+            role: "tool".into(),
+            content: crate::engine::resume::uncertain_receipt_text(name, &call_id),
+            tool_call_id: Some(call_id),
+            tool_name: Some(name.to_owned()),
+            tool_calls: None,
+            ..Default::default()
+        });
+    }
+    messages
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::journal::Journal;
+    use tempfile::tempdir;
+
+    #[test]
+    fn replay_projection_preserves_batch_order_steering_and_artifacts() {
+        let root = tempdir().unwrap();
+        let mut journal = Journal::new(root.path(), "projection").unwrap();
+        journal
+            .emit("user", serde_json::json!({"text":"inspect"}))
+            .unwrap();
+        journal
+            .emit(
+                "assistant",
+                serde_json::json!({
+                    "text":"thinking answer",
+                    "thinking":"reason",
+                    "thinking_signature":"sig",
+                    "tool_calls":[
+                        {"id":"a","name":"read","arguments":{"path":"a.txt"}},
+                        {"id":"b","name":"read","arguments":{"path":"b.txt"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        journal
+            .emit(
+                "tool_result",
+                serde_json::json!({"call_id":"a","text":"a result","status":"succeeded"}),
+            )
+            .unwrap();
+        journal
+            .emit(
+                "tool_result",
+                serde_json::json!({"call_id":"b","text":"b result","status":"succeeded"}),
+            )
+            .unwrap();
+        journal
+            .emit(
+                "user",
+                serde_json::json!({"text":"steer","steer":true,"steer_qid":"q1"}),
+            )
+            .unwrap();
+        let messages = project_messages(&journal.read_all().unwrap());
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].tool_calls.as_ref().unwrap().len(), 2);
+        assert_eq!(messages[1].tool_calls.as_ref().unwrap()[0].id, "a");
+        assert_eq!(messages[1].tool_calls.as_ref().unwrap()[1].id, "b");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(messages[4].content, "steer");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeamOutcome {
+    /// At least one item was claimed and delivered.
+    Injected,
+    /// Nothing was claimable (empty queue, or an edit/cancel race emptied
+    /// it between the pending hint and the claim).
+    Empty,
+    /// A stop request was observed before a claim; nothing more is claimed.
+    Cancelled,
+}
+
+/// M8a: what the completion-review hook tells the turn loop to do
+/// (`loop.py:1022-1045`).
+enum ReviewFlow {
+    /// `needs_work` without asks_user: respin the same turn (requests and
+    /// budget axes continuous; the review cap prevents an infinite loop).
+    Continue,
+    /// End the turn with this stop reason (`done`/`blocked`/`unverified`).
+    End(&'static str),
+    /// The parent cancellation won the review scope: the CALLER runs the
+    /// standard cancellation terminal (scoped cancel: the policy call aborts,
+    /// it never cancels the parent itself).
+    Cancel,
+}
+
+/// Outcome of the shared provider retry decision (setup, mid-stream, and
+/// provider-event failures all use one bounded budget).
+enum RetryDisposition {
+    /// The retry was claimed, journaled, and its backoff slept; re-issue.
+    Retry,
+    /// The budget or the effect-intent guard refused another attempt.
+    Terminal,
+    /// A stop request won during the backoff; nothing more is requested.
+    Cancelled,
+}
+
+/// Turn-scoped assistant text ownership (contract B1).
+///
+/// `observed` is the whole-turn accumulator: observer-only, it feeds
+/// `AssistantCommitted` (the TUI replaces its live text with it) and is never
+/// journaled by a cancel or fail path. `salvage` holds only the text streamed
+/// since the last durable assistant commit; it is what a cancel/fail terminal
+/// may journal as a partial assistant. `committed` records whether any
+/// text-bearing assistant of this turn is already durable.
+#[derive(Debug, Default)]
+struct TurnText {
+    observed: String,
+    salvage: String,
+    committed: bool,
+}
+
+impl TurnText {
+    fn push(&mut self, text: &str) {
+        self.observed.push_str(text);
+        self.salvage.push_str(text);
+    }
+
+    /// Call immediately after a durable assistant emit that journaled exactly
+    /// the current salvage: that text must never be appended a second time.
+    fn commit(&mut self) {
+        if !self.salvage.is_empty() {
+            self.committed = true;
+        }
+        self.salvage.clear();
+    }
+
+    /// `preserved` vocabulary for an interrupted terminal: the turn keeps an
+    /// assistant message if one is already durable or the salvage is about to
+    /// be journaled.
+    fn preserved(&self) -> Vec<String> {
+        if self.committed || !self.salvage.is_empty() {
+            vec!["assistant_message".into()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Provider facts observed since the last durable assistant commit (contract
+/// B4). Mirrors the `TurnText` commit discipline: the buffer is cleared at every
+/// durable success commit so a later cancel/error terminal never re-journals
+/// facts that are already authoritative. Retries restore the pre-attempt
+/// snapshot, so this buffer also supplies request-local usage to success rows.
+///
+/// Retention policy (M1): artifacts are typed `NotRetained` envelopes — identity,
+/// canonical digest and lifecycle only; raw provider bytes are NEVER journaled
+/// (`raw: None`). `finish_metadata` is carried as a field whenever a terminal is
+/// emitted, but is not itself an emission trigger: a finish-metadata-only terminal
+/// (discarded-batch message-stop, EOF/abnormal-finish error) stays unretained
+/// pending the M7 terminal-FSM slice, pinned by the existing engine regressions.
+#[derive(Debug, Default, Clone)]
+struct TerminalFacts {
+    thinking: String,
+    thinking_signature: Option<String>,
+    usage: Option<crate::provider::Usage>,
+    finish_metadata: Option<Value>,
+    artifacts: Vec<kepik_types::ProviderArtifact>,
+}
+
+impl TerminalFacts {
+    /// A terminal assistant is emitted iff salvage text exists or a retained
+    /// fact (thinking / usage / artifact) is known. Usage-only terminals are
+    /// therefore journaled rather than silently dropped (contract B4).
+    fn has_retained_fact(&self) -> bool {
+        !self.thinking.is_empty() || self.usage.is_some() || !self.artifacts.is_empty()
+    }
+
+    /// Call immediately after a durable success assistant emit: these facts are
+    /// now authoritative and must never be appended a second time by a terminal.
+    fn commit(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// B4(b3) — one attempt's token tally.
+///
+/// Provider usage frames differ by route: OpenAI/Gemini report a cumulative
+/// `total_tokens`, while Anthropic splits input (`message_start`) and output
+/// (`message_delta`) across frames. Taking per-dimension maxima and then the
+/// larger of `total` and `prompt + completion` counts each dimension once and
+/// never double-counts a cumulative frame. A route that reports nothing stays
+/// at zero: usage is never estimated.
+#[derive(Debug, Default)]
+struct TokenTally {
+    prompt: u64,
+    completion: u64,
+    total: u64,
+}
+
+impl TokenTally {
+    fn observe(&mut self, usage: &crate::provider::Usage) -> u64 {
+        self.prompt = self.prompt.max(usage.prompt_tokens.unwrap_or(0));
+        self.completion = self.completion.max(usage.completion_tokens.unwrap_or(0));
+        self.total = self.total.max(usage.total_tokens.unwrap_or(0));
+        self.total.max(self.prompt.saturating_add(self.completion))
+    }
+}
+
+/// Explicit per-request artifact cap (contract B4 / M1 retention policy). Beyond
+/// the cap, accumulation stops and ONE overflow marker envelope records how many
+/// further artifacts were dropped — never a silent drop.
+const MAX_PROVIDER_ARTIFACTS_PER_REQUEST: usize = 4096;
+
+/// Canonical JSON bytes: object keys sorted recursively. The workspace enables
+/// `serde_json/preserve_order`, so `to_vec` alone would hash WIRE key order; the
+/// artifact digest must be stable under key reordering, so canonicalize first.
+fn canonical_json_bytes(value: &Value) -> Vec<u8> {
+    fn sort_keys(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let sorted: std::collections::BTreeMap<String, Value> = map
+                    .iter()
+                    .map(|(key, child)| (key.clone(), sort_keys(child)))
+                    .collect();
+                Value::Object(sorted.into_iter().collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sort_keys).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sort_keys(value)).expect("canonical JSON is serializable")
+}
+
+/// `sha256:{hex}` over the canonical JSON form of the raw artifact value.
+fn canonical_artifact_digest(raw: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{:x}", Sha256::digest(canonical_json_bytes(raw)))
+}
+
+/// Build a typed `NotRetained` provider-artifact envelope. Deterministic identity
+/// (`{request_id}:a{ordinal}`), provider/route from the resolved request protocol,
+/// canonical digest, and `raw: None` — no provider bytes enter the journal.
+/// Binding/usage/terminal envelope mapping is M3 work and stays `None` here.
+fn provider_artifact_envelope(
+    model: &str,
+    raw: &Value,
+    request_id: &str,
+    protocol: ProviderProtocol,
+    ordinal: usize,
+) -> kepik_types::ProviderArtifact {
+    let (provider, route) = match protocol {
+        ProviderProtocol::OpenAi => ("openai", "chat_completions"),
+        ProviderProtocol::OpenAiResponses => ("openai", "responses"),
+        ProviderProtocol::Anthropic => ("anthropic", "messages"),
+        ProviderProtocol::Gemini => ("gemini", "stream_generate_content"),
+    };
+    let mut identity_extra = std::collections::BTreeMap::new();
+    if let Some(item_id) = raw
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        identity_extra.insert("provider_item_id".into(), serde_json::json!(item_id));
+    }
+    kepik_types::ProviderArtifact {
+        schema_version: kepik_types::PROVIDER_ARTIFACT_SCHEMA_VERSION,
+        identity: kepik_types::ProviderArtifactIdentity {
+            artifact_id: format!("{request_id}:a{ordinal}"),
+            provider: provider.into(),
+            route: route.into(),
+            model: model.to_string(),
+            request_id: Some(request_id.to_string()),
+            response_id: None,
+            extra: identity_extra,
+        },
+        lifecycle: kepik_types::ProviderArtifactLifecycle::NotRetained,
+        replay: kepik_types::ProviderArtifactReplayDisposition::Never,
+        digest: canonical_artifact_digest(raw),
+        binding: None,
+        raw: None,
+        usage: None,
+        terminal: None,
+        extra: std::collections::BTreeMap::new(),
+    }
+}
+
+/// Accumulate one observed artifact into the per-commit buffer, enforcing the
+/// explicit overflow cap. The first `MAX_PROVIDER_ARTIFACTS_PER_REQUEST` artifacts
+/// become envelopes; the next appends ONE marker (digest of the first overflowing
+/// value) whose `overflow_count` is updated in place for every further drop.
+fn accumulate_provider_artifact(
+    model: &str,
+    facts: &mut TerminalFacts,
+    raw: &Value,
+    request_id: &str,
+    protocol: ProviderProtocol,
+    ordinal: &mut usize,
+) {
+    if facts.artifacts.len() < MAX_PROVIDER_ARTIFACTS_PER_REQUEST {
+        let envelope = provider_artifact_envelope(model, raw, request_id, protocol, *ordinal);
+        *ordinal += 1;
+        facts.artifacts.push(envelope);
+        return;
+    }
+    if let Some(last) = facts.artifacts.last_mut() {
+        if last.extra.get("overflow_marker").and_then(Value::as_bool) == Some(true) {
+            let count = last
+                .extra
+                .get("overflow_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            last.extra
+                .insert("overflow_count".into(), serde_json::json!(count + 1));
+            return;
+        }
+    }
+    let mut marker = provider_artifact_envelope(
+        model,
+        raw,
+        request_id,
+        protocol,
+        MAX_PROVIDER_ARTIFACTS_PER_REQUEST,
+    );
+    marker
+        .extra
+        .insert("overflow_marker".into(), serde_json::json!(true));
+    marker
+        .extra
+        .insert("overflow_count".into(), serde_json::json!(1));
+    facts.artifacts.push(marker);
+}
+
+/// Fixed-schema terminal assistant (contract B4): cancel and error terminals
+/// carry the SAME nine keys so no metadata fact is silently dropped and the two
+/// paths agree on field vocabulary. `interrupted` distinguishes cancel (true)
+/// from error (false); absent facts are null/empty, never omitted.
+fn terminal_assistant_fields(
+    text: &str,
+    turn_id: &str,
+    interrupted: bool,
+    facts: &TerminalFacts,
+) -> Value {
+    serde_json::json!({
+        "text": text,
+        "turn_id": turn_id,
+        "partial": true,
+        "interrupted": interrupted,
+        "thinking": facts.thinking,
+        "thinking_signature": facts.thinking_signature,
+        "usage": facts.usage,
+        "finish_metadata": facts.finish_metadata,
+        "provider_artifacts": facts.artifacts,
+    })
+}
+
+pub struct Engine {
+    client: ProviderClient,
+    journal: SessionJournal,
+    _fs: FsTool,
+    tool_host: Box<dyn ToolHost>,
+    model: String,
+    messages: Vec<ChatMessage>,
+    /// Local queue returned by [`Engine::steering_queue`]. It is the claim
+    /// port unless [`Engine::with_steering_port`] installed another one.
+    steering: SteeringQueue,
+    /// The only steering claim authority this engine consults.
+    steering_port: SharedSteeringPort,
+    test_budget: Option<TurnBudget>,
+    /// F6a3: the context spine (`KEPIK_CONTEXT_SPINE`). `None` = OFF (the
+    /// legacy route keeps today's bytes); `Some` = the shared assembly
+    /// pipeline used once per iteration, never inside the daemon's
+    /// `spawn_turn_task`.
+    context_spine: Option<SharedContextPipeline>,
+    /// H3 RED-test-4 mirror of the live per-turn [`RetryBudget`] (D1: the
+    /// assertion reshaped to `remaining()`, not `remaining_billed()`). Set at
+    /// `run_turn_loop` entry and updated on every claim, so the test getter
+    /// reads the budget the turn actually uses — never a separate copy.
+    #[cfg(test)]
+    turn_retry_budget: Option<RetryBudget>,
+    /// `KEPIK_HOME` for the flat journal, used to resolve `settings.json`
+    /// request settings (`KEPIK_MAX_OUTPUT_TOKENS`). `None` for native
+    /// journals: the native constructor deliberately selects no KEPIK_HOME,
+    /// so native turns fall back to the process environment.
+    settings_home: Option<std::path::PathBuf>,
+    /// P4 (note-ownership): per-endpoint capability store, ADDITIVE and
+    /// `None` in every production constructor — an engine without a store
+    /// keeps the pre-P4 shape (no note rows, no capability stamp,
+    /// byte-identical journals; P3 handles daemon-side store wiring). With a
+    /// store, note announcement rows/events and the additive `"capability"`
+    /// stamp on `provider_request` rows fire. READ-ONLY consumer: the probe
+    /// layer lands in a later lane and no probe symbol ever appears in an
+    /// engine module.
+    caps: Option<Arc<CapabilityStore>>,
+    /// Test-only probe for the steering seams (contract B5): called with
+    /// `(seam, None)` just before the cancellation check that guards each
+    /// claim, and with `(seam, Some(qid))` after each claimed item is fully
+    /// journaled.
+    #[cfg(test)]
+    seam_hook: Option<SeamHook>,
+    /// M8a completion review. Constructor-injected and DEFAULT OFF in every
+    /// constructor: a turn never bills a review unless a boundary (daemon or
+    /// CLI, not this crate) opts in. Python's review is default-ON; the
+    /// inversion is a recorded intentional difference.
+    review: review::ReviewConfig,
+    /// F6a4 — the provider's context window for THIS turn's model on the route
+    /// this engine dispatches to. The caller (the daemon's catalog) resolves it
+    /// before the turn starts and freezes it for the turn; the engine performs
+    /// no lookup, probe, or fallback of its own and holds no catalog. It only
+    /// stamps the frozen value onto its completion witness. `None` = no
+    /// trustworthy window for this request, which consumers must report as
+    /// unknown rather than estimate.
+    context_window: Option<u64>,
+    /// Explicit effects scope this engine advertises. Defaults to
+    /// [`EffectsScope::None`] (read only) in every production constructor; the
+    /// trusted daemon boundary may opt into [`EffectsScope::WriteEdit`] only
+    /// after constructing a host that enforces exactly that scope.
+    effects_scope: EffectsScope,
+    /// B4(b1): the daemon-resolved `KEPIK_SUBAGENTS` advertisement gate.
+    /// DEFAULT `false` in every constructor; `kepik-core` never reads the
+    /// environment for this decision. With it ON the engine advertises and
+    /// executes `spawn` (B4(b2)).
+    subagents: bool,
+    /// B4(b2): how many levels of delegation this engine already is. A child
+    /// engine is `parent + 1`; `resolve_spawn` refuses at depth 2. The product
+    /// boundary constructs roots at 0 and never reads this from the
+    /// environment.
+    subagent_depth: u8,
+    /// B4(b3): the child turn's step cap from the resolved spawn contract.
+    /// It overrides the steps axis of this turn's budget (the request and
+    /// wall-clock axes keep their configured values). `None` on every root:
+    /// the product boundary never sets it, only the child runner does.
+    turn_step_cap: Option<u32>,
+    /// B4(b3): the child turn's token cap (input+output, summed from the
+    /// provider usage samples the turn actually observed). `None` on roots and
+    /// when the spawn declared none; the runner validates the value.
+    turn_token_cap: Option<u64>,
+    /// Test-only alternate provider endpoint for review calls. Production
+    /// constructors leave this absent; the daemon boundary does not gain a
+    /// second provider in this OFF-until-gates slice.
+    #[cfg(test)]
+    review_client: Option<ProviderClient>,
+    deepthink: Option<DeepThinkOptIn>,
+}
+
+struct DeepThinkOptIn {
+    caller: Arc<dyn deepthink::DeepThinkCaller>,
+    falsifier: Arc<dyn deepthink::ColdRoomFalsifier>,
+    scratch_root: Option<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+type SeamHook = Box<dyn Fn(&str, Option<&str>) + Send + Sync>;
+
+impl Engine {
+    pub fn new(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<Self, EngineError> {
+        let workspace = std::env::current_dir()?;
+        Self::new_with_workspace(kepik_home, session_id, &workspace, base_url, api_key, model)
+    }
+
+    pub fn new_with_workspace(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_workspace_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            base_url,
+            api_key,
+            model,
+            SteeringQueue::default(),
+        )
+    }
+
+    /// Embedding constructor with the DEFAULT spine posture (ON) and no
+    /// environment read. `KEPIK_CONTEXT_SPINE` belongs to the product boundary
+    /// (`DaemonConfig`), which passes its resolved decision through
+    /// [`Self::new_with_workspace_spine`]. This constructor cannot silently
+    /// disagree with the operator because it never looks at the flag; a caller
+    /// that must honor the operator's config uses the `_spine` variant.
+    pub fn new_with_workspace_and_steering(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        steering: SteeringQueue,
+    ) -> Result<Self, EngineError> {
+        Self::build_with_workspace_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            || ProviderClient::new(base_url, api_key),
+            model,
+            steering,
+            true,
+        )
+    }
+
+    /// Daemon-owned spine decision: the product config resolves
+    /// `KEPIK_CONTEXT_SPINE` once and passes the result here, so construction
+    /// never re-reads the environment behind the operator's back.
+    pub fn new_with_workspace_spine(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        use_spine: bool,
+    ) -> Result<Self, EngineError> {
+        Self::build_with_workspace_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            || ProviderClient::new(base_url, api_key),
+            model,
+            SteeringQueue::default(),
+            use_spine,
+        )
+    }
+
+    /// Provider-explicit variant of [`Self::new_with_workspace_spine`].
+    pub fn new_with_workspace_and_provider_spine(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        client: ProviderClient,
+        model: &str,
+        use_spine: bool,
+    ) -> Result<Self, EngineError> {
+        Self::build_with_workspace_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            || client,
+            model,
+            SteeringQueue::default(),
+            use_spine,
+        )
+    }
+
+    /// Differential fixtures that compare storage backends need the exact
+    /// legacy request bytes: the flat constructor with the spine explicitly
+    /// disabled, without touching the process environment.
+    #[cfg(test)]
+    fn new_with_workspace_without_spine(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<Self, EngineError> {
+        Self::build_with_workspace_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            || ProviderClient::new(base_url, api_key),
+            model,
+            SteeringQueue::default(),
+            false,
+        )
+    }
+
+    /// Construct a plain-chat engine using the supplied provider client as-is.
+    /// An explicit protocol on the client takes precedence over environment
+    /// and model-name hints. The default tool host rejects tool calls.
+    ///
+    /// Like [`Self::new_with_workspace_and_steering`] this takes the DEFAULT
+    /// spine posture (ON) and reads no environment; the `_spine` variant is
+    /// the one that honors an operator-resolved decision.
+    pub fn new_with_workspace_and_provider(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        client: ProviderClient,
+        model: &str,
+    ) -> Result<Self, EngineError> {
+        Self::build_with_workspace_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            || client,
+            model,
+            SteeringQueue::default(),
+            true,
+        )
+    }
+
+    fn build_with_workspace_and_steering(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        make_client: impl FnOnce() -> ProviderClient,
+        model: &str,
+        steering: SteeringQueue,
+        use_spine: bool,
+    ) -> Result<Self, EngineError> {
+        let journal = SessionJournal::Flat(Journal::new(&kepik_home, session_id)?);
+        // Keep legacy provider construction after the fallible journal open.
+        let client = make_client();
+        let fs = FsTool::new(&workspace)?;
+        // F6a3: the spine decision was resolved ONCE by the product boundary
+        // (`DaemonConfig`) and arrives as `use_spine`; construction never
+        // re-reads KEPIK_CONTEXT_SPINE, so a mid-process env change cannot
+        // diverge from the operator's config. OFF yields `None` (the legacy
+        // route keeps today's bytes and the engine does no extra IO).
+        let context_spine = build_context_spine_with(
+            use_spine,
+            kepik_home.as_ref(),
+            fs.workspace_root(),
+            session_id,
+        )?;
+
+        // Reload existing messages from journal if any
+        let messages = project_messages(&journal.read_all()?);
+
+        Ok(Self {
+            client,
+            journal,
+            _fs: fs,
+            tool_host: Box::new(RejectingToolHost),
+            model: model.to_string(),
+            messages,
+            steering_port: std::sync::Arc::new(steering.clone()),
+            steering,
+            test_budget: None,
+            settings_home: Some(kepik_home.as_ref().to_path_buf()),
+            context_spine,
+            caps: None,
+            #[cfg(test)]
+            turn_retry_budget: None,
+            #[cfg(test)]
+            seam_hook: None,
+            review: review::ReviewConfig::default(),
+            context_window: None,
+            effects_scope: EffectsScope::None,
+            subagents: false,
+            subagent_depth: 0,
+            turn_step_cap: None,
+            turn_token_cap: None,
+            #[cfg(test)]
+            review_client: None,
+            deepthink: None,
+        })
+    }
+
+    pub fn new_with_tool_host(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        tool_host: RuntimeToolHost,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_tool_host_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            base_url,
+            api_key,
+            model,
+            tool_host,
+            SteeringQueue::default(),
+        )
+    }
+
+    /// Construct an engine with an explicit scoped [`ToolHost`] and
+    /// [`EffectsScope`].
+    ///
+    /// The advertised scope is intersected with `tool_host.advertises_effects()`:
+    /// a host that reports [`EffectsScope::None`] never advertises `write`/`edit`
+    /// even if a caller passes [`EffectsScope::WriteEdit`]. Default daemon
+    /// posture remains [`EffectsScope::None`] via [`Self::new_with_workspace`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_scoped_tool_host(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        tool_host: Box<dyn ToolHost>,
+        effects_scope: EffectsScope,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_scoped_tool_host_and_steering(
+            kepik_home,
+            session_id,
+            workspace,
+            base_url,
+            api_key,
+            model,
+            tool_host,
+            effects_scope,
+            SteeringQueue::default(),
+        )
+    }
+
+    /// Embedding constructor with the DEFAULT spine posture (ON) and no
+    /// environment read; see [`Self::new_with_workspace_and_steering`]. The
+    /// daemon uses [`Self::new_with_scoped_tool_host_and_steering_spine`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_scoped_tool_host_and_steering(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        tool_host: Box<dyn ToolHost>,
+        effects_scope: EffectsScope,
+        steering: SteeringQueue,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_scoped_tool_host_and_steering_spine(
+            kepik_home,
+            session_id,
+            workspace,
+            base_url,
+            api_key,
+            model,
+            tool_host,
+            effects_scope,
+            steering,
+            true,
+        )
+    }
+
+    /// Daemon-owned spine decision for the scoped tool host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_scoped_tool_host_and_steering_spine(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        tool_host: Box<dyn ToolHost>,
+        effects_scope: EffectsScope,
+        steering: SteeringQueue,
+        use_spine: bool,
+    ) -> Result<Self, EngineError> {
+        let effective_scope =
+            intersect_effects_scope(effects_scope, tool_host.advertises_effects());
+        let journal = SessionJournal::Flat(Journal::new(&kepik_home, session_id)?);
+        let client = ProviderClient::new(base_url, api_key);
+        let fs = match tool_host.project_workspace() {
+            Some(files) => files.clone(),
+            None => FsTool::new(&workspace)?,
+        };
+        // F6a3: `use_spine` is the daemon-resolved decision; this constructor
+        // performs no environment read (see `build_context_spine_with`).
+        let context_spine = build_context_spine_with(
+            use_spine,
+            kepik_home.as_ref(),
+            fs.workspace_root(),
+            session_id,
+        )?;
+        let messages = project_messages(&journal.read_all()?);
+        Ok(Self {
+            client,
+            journal,
+            _fs: fs,
+            tool_host,
+            model: model.to_string(),
+            messages,
+            steering_port: std::sync::Arc::new(steering.clone()),
+            steering,
+            test_budget: None,
+            settings_home: Some(kepik_home.as_ref().to_path_buf()),
+            context_spine,
+            caps: None,
+            #[cfg(test)]
+            turn_retry_budget: None,
+            #[cfg(test)]
+            seam_hook: None,
+            review: review::ReviewConfig::default(),
+            context_window: None,
+            effects_scope: effective_scope,
+            subagents: false,
+            subagent_depth: 0,
+            turn_step_cap: None,
+            turn_token_cap: None,
+            #[cfg(test)]
+            review_client: None,
+            deepthink: None,
+        })
+    }
+
+    /// Embedding constructor with the DEFAULT spine posture (ON) and no
+    /// environment read; see [`Self::new_with_workspace_and_steering`]. The
+    /// daemon uses [`Self::new_with_tool_host_spine`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tool_host_and_steering(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        tool_host: RuntimeToolHost,
+        steering: SteeringQueue,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_tool_host_spine(
+            kepik_home, session_id, workspace, base_url, api_key, model, tool_host, steering, true,
+        )
+    }
+
+    /// Daemon-owned spine decision for the read-only runtime tool host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tool_host_spine(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        tool_host: RuntimeToolHost,
+        steering: SteeringQueue,
+        use_spine: bool,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_scoped_tool_host_and_steering_spine(
+            kepik_home,
+            session_id,
+            workspace,
+            base_url,
+            api_key,
+            model,
+            Box::new(tool_host),
+            EffectsScope::None,
+            steering,
+            use_spine,
+        )
+    }
+
+    /// Open an EXISTING native session for the engine (SYN-08, M2 substrate).
+    ///
+    /// The caller owns:
+    /// - creation: `NativeJournal::create_session` (strict, explicit, staged);
+    ///   this constructor never creates a directory, journal, or lock file;
+    /// - the recovery boundary: `recover_native_journal`, `turn_is_open`,
+    ///   `inspect_native_restore_intent` (the responsibilities the daemon
+    ///   holds today for flat sessions);
+    /// - the turn lease: `NativeJournal::try_acquire_turn_lease`.
+    ///
+    /// Effects stay quarantined: engine-owned receipts via `RejectingToolHost`.
+    /// A receipt-owning `RuntimeToolHost` over native state is M6 work and is
+    /// not accepted here. Native state remains staged/import-only; this
+    /// constructor selects no KEPIK_HOME and no daemon authority.
+    pub fn new_native_with_workspace(
+        journal: NativeJournal,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<Self, EngineError> {
+        Self::new_native_with_workspace_and_steering(
+            journal,
+            workspace,
+            base_url,
+            api_key,
+            model,
+            SteeringQueue::default(),
+        )
+    }
+
+    /// [`Self::new_native_with_workspace`] with an explicit local steering
+    /// queue. The durable actor-backed steering port over native sessions is
+    /// daemon native-boundary work (N4/M9), not part of this seam.
+    pub fn new_native_with_workspace_and_steering(
+        journal: NativeJournal,
+        workspace: impl AsRef<Path>,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        steering: SteeringQueue,
+    ) -> Result<Self, EngineError> {
+        let client = ProviderClient::new(base_url, api_key);
+        let fs = FsTool::new(workspace)?;
+        // The native constructor selects no KEPIK_HOME (staged/import-only
+        // authority); the spine stays OFF on the native path until the gated
+        // cutover. The flag is still parsed so an INVALID value fails
+        // construction uniformly instead of silently enabling nothing.
+        let _ = ContextSpineConfig::from_env()
+            .map_err(|text| EngineError::ContextSpine { message: text })?;
+        // Zero-copy projection straight over native events (NativeEvent
+        // already implements RecoveryRecord). Never consults `legacy`.
+        let messages = project_messages(journal.events());
+        Ok(Self {
+            client,
+            journal: SessionJournal::Native(journal),
+            _fs: fs,
+            tool_host: Box::new(RejectingToolHost),
+            model: model.to_string(),
+            messages,
+            steering_port: std::sync::Arc::new(steering.clone()),
+            steering,
+            test_budget: None,
+            settings_home: None,
+            context_spine: None,
+            caps: None,
+            #[cfg(test)]
+            turn_retry_budget: None,
+            #[cfg(test)]
+            seam_hook: None,
+            review: review::ReviewConfig::default(),
+            context_window: None,
+            effects_scope: EffectsScope::None,
+            subagents: false,
+            subagent_depth: 0,
+            turn_step_cap: None,
+            turn_token_cap: None,
+            #[cfg(test)]
+            review_client: None,
+            deepthink: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_parts(
+        journal: Journal,
+        fs: FsTool,
+        client: ProviderClient,
+        tool_host: Box<dyn ToolHost>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self::with_parts_spine(journal, fs, client, tool_host, model, None)
+    }
+
+    /// Explicit-parts constructor: a journal, filesystem capability, provider
+    /// client, tool host and spine decision. The test-only [`Self::with_parts`]
+    /// and the B4(b2) child runner both use it; production roots never do.
+    pub(crate) fn with_parts_spine(
+        journal: Journal,
+        fs: FsTool,
+        client: ProviderClient,
+        tool_host: Box<dyn ToolHost>,
+        model: impl Into<String>,
+        context_spine: Option<SharedContextPipeline>,
+    ) -> Self {
+        let steering = SteeringQueue::default();
+        Self {
+            client,
+            journal: SessionJournal::Flat(journal),
+            _fs: fs,
+            tool_host,
+            model: model.into(),
+            messages: Vec::new(),
+            steering_port: std::sync::Arc::new(steering.clone()),
+            steering,
+            test_budget: None,
+            settings_home: None,
+            context_spine,
+            caps: None,
+            #[cfg(test)]
+            turn_retry_budget: None,
+            #[cfg(test)]
+            seam_hook: None,
+            review: review::ReviewConfig::default(),
+            context_window: None,
+            effects_scope: EffectsScope::None,
+            subagents: false,
+            subagent_depth: 0,
+            turn_step_cap: None,
+            turn_token_cap: None,
+            #[cfg(test)]
+            review_client: None,
+            deepthink: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_parts_and_budget(
+        journal: Journal,
+        fs: FsTool,
+        client: ProviderClient,
+        tool_host: Box<dyn ToolHost>,
+        model: impl Into<String>,
+        budget: TurnBudget,
+    ) -> Self {
+        let steering = SteeringQueue::default();
+        Self {
+            client,
+            journal: SessionJournal::Flat(journal),
+            _fs: fs,
+            tool_host,
+            model: model.into(),
+            messages: Vec::new(),
+            steering_port: std::sync::Arc::new(steering.clone()),
+            steering,
+            test_budget: Some(budget),
+            settings_home: None,
+            context_spine: None,
+            caps: None,
+            turn_retry_budget: None,
+            seam_hook: None,
+            review: review::ReviewConfig::default(),
+            context_window: None,
+            effects_scope: EffectsScope::None,
+            subagents: false,
+            subagent_depth: 0,
+            turn_step_cap: None,
+            turn_token_cap: None,
+            review_client: None,
+            deepthink: None,
+        }
+    }
+
+    /// F6a4 — freeze the context window this turn's requests are measured
+    /// against. The caller resolves a positive limit attributable to the exact
+    /// endpoint, credential scope, model, and route this engine dispatches to
+    /// (the daemon owns that catalog); a zero limit is stored as unknown so no
+    /// meaningless window ever reaches the wire. The value is never
+    /// re-resolved mid-turn, and a missing value stays missing: the engine
+    /// performs no probe and no later substitution from another endpoint.
+    pub fn with_context_window(mut self, window: Option<u64>) -> Self {
+        self.context_window = window.filter(|window| *window > 0);
+        self
+    }
+
+    /// Select the explicit effects scope this engine advertises. Defaults to
+    /// [`EffectsScope::None`] (read only) in every production constructor; the
+    /// trusted daemon boundary opts into [`EffectsScope::WriteEdit`] only after
+    /// constructing a host that enforces exactly that scope. There is no path
+    /// from untrusted input to this setter.
+    pub fn with_effects_scope(mut self, scope: EffectsScope) -> Self {
+        self.effects_scope = scope;
+        self
+    }
+
+    /// B4(b1): install the daemon-resolved subagent advertisement gate.
+    /// DEFAULT `false`. With it OFF the `spawn` descriptor is absent from the
+    /// provider advertisement and from `enabled_tools`; with it ON the engine
+    /// advertises and executes `spawn`. `kepik-core` never reads the environment
+    /// for this decision — only the trusted daemon boundary calls this.
+    pub fn with_subagents(mut self, enabled: bool) -> Self {
+        self.subagents = enabled;
+        self
+    }
+
+    /// B4(b2): the delegation depth of this engine. Roots are 0 (the default);
+    /// a child engine is built at `parent + 1`, and `resolve_spawn` refuses to
+    /// spawn from depth 2. Not environment-derived.
+    pub fn with_subagent_depth(mut self, depth: u8) -> Self {
+        self.subagent_depth = depth;
+        self
+    }
+
+    /// B4(b3): install the child turn's step cap (the resolved spawn
+    /// contract's `steps_cap`). It replaces only the steps axis of the turn
+    /// budget; the request and wall-clock axes keep their configured values,
+    /// and the engine's own `MAX_TOOL_ITERATIONS` bound is never raised.
+    pub(crate) fn with_step_cap(mut self, steps: u32) -> Self {
+        self.turn_step_cap = Some(steps);
+        self
+    }
+
+    /// B4(b3): install the child turn's token cap. Usage is summed from the
+    /// provider's reported samples; the turn stops with a durable `budget`
+    /// row (`axis: "tokens"`) as soon as the observed total exceeds the cap,
+    /// before any further request is billed.
+    pub(crate) fn with_token_cap(mut self, tokens: u64) -> Self {
+        self.turn_token_cap = Some(tokens);
+        self
+    }
+
+    /// Explicitly replace the normal provider/tool loop with the read-only
+    /// DeepThink turn controller. Adapters are trusted and have no access to
+    /// the engine's workspace tool host. A scratch root, if supplied, must be
+    /// pre-existing and disjoint from the workspace and the session directory.
+    pub fn with_deepthink(
+        mut self,
+        caller: Arc<dyn deepthink::DeepThinkCaller>,
+        falsifier: Arc<dyn deepthink::ColdRoomFalsifier>,
+        scratch_root: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.deepthink = Some(DeepThinkOptIn {
+            caller,
+            falsifier,
+            scratch_root,
+        });
+        self
+    }
+
+    /// Product-boundary completion review. The daemon resolves
+    /// `KEPIK_REVIEW`/`KEPIK_REVIEW_MODEL` once and passes the resulting config;
+    /// every public constructor still defaults to OFF. Review calls use the
+    /// session provider unless a dedicated review client is installed.
+    pub fn with_completion_review(mut self, config: review::ReviewConfig) -> Self {
+        self.review = config;
+        self
+    }
+
+    /// M8a: opt this test engine into the completion review and (optionally)
+    /// point review calls at a second provider endpoint. Production
+    /// boundaries construct the engine through the public constructors and
+    /// keep the review OFF; this builder exists only so the policy can be
+    /// exercised without daemon wiring.
+    #[cfg(test)]
+    fn with_review(mut self, config: review::ReviewConfig, client: Option<ProviderClient>) -> Self {
+        self.review = config;
+        self.review_client = client;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_settings_home(mut self, home: impl AsRef<Path>) -> Self {
+        self.settings_home = Some(home.as_ref().to_path_buf());
+        self
+    }
+
+    #[cfg(test)]
+    fn set_seam_hook(&mut self, hook: impl Fn(&str, Option<&str>) + Send + Sync + 'static) {
+        self.seam_hook = Some(Box::new(hook));
+    }
+
+    /// The scope this engine actually enforces right now: the configured
+    /// scope intersected with the scope the installed host reports. The host
+    /// can flip to [`EffectsScope::None`] mid-session (a DeepThink thinking
+    /// lock), so this is recomputed at each decision rather than cached.
+    /// Advertisement and the subagent grant both read it, so they cannot
+    /// disagree.
+    fn effective_effects_scope(&self) -> EffectsScope {
+        intersect_effects_scope(self.effects_scope, self.tool_host.advertises_effects())
+    }
+
+    /// A child can inherit the host's approval-free grant only while the
+    /// effective engine scope permits writes.
+    fn project_files_for_child(&self, scope: EffectsScope) -> Option<&FsTool> {
+        if scope == EffectsScope::WriteEdit {
+            self.tool_host.project_workspace()
+        } else {
+            None
+        }
+    }
+
+    /// CAP-10 engine adoption: request peak reasoning for verified
+    /// reasoning-capable models ([`crate::provider::verified_peak_reasoning`]).
+    /// The effort policy is configurable via `KEPIK_REASONING_EFFORT` (default
+    /// peak; `off` disables; `low`/`medium`/`high` select a level). A disabled
+    /// policy, an unknown model, or a protocol-resolution failure all produce
+    /// default options, preserving the pre-capability request shape; a
+    /// resolution failure still surfaces through the existing provider setup
+    /// error path when the request is attempted. Requesting reasoning for the
+    /// current turn never replays prior reasoning: staged message fields stay
+    /// refused before transport (Phase B remains gated).
+    fn reasoning_request_options(&self) -> RequestOptions {
+        let protocol = self.client.resolved_protocol(&self.model).ok();
+        let effective_scope = self.effective_effects_scope();
+        RequestOptions {
+            tools: advertised_tool_schemas_with_gates(
+                self.tool_host.advertises_read(),
+                effective_scope,
+                ToolGates {
+                    subagents: self.subagents,
+                },
+            ),
+            max_output_tokens: self.max_output_tokens_setting(protocol),
+            reasoning: request_reasoning_from_env(&self.model, protocol),
+        }
+    }
+
+    /// Resolve the output-token cap for this turn: `settings.json` >
+    /// `KEPIK_MAX_OUTPUT_TOKENS` env > the provider's own limit (P2).
+    ///
+    /// Python's `default_max_output_tokens` always sends a cap; Rust leaves
+    /// the field unset when neither override is present, so the adapter keeps
+    /// its provider default (`8192` on Anthropic/Gemini, the gateway default
+    /// on OpenAI Chat). The OpenAI Chat route refuses an explicit cap until a
+    /// dialect selects a compatible wire field (`validate_request_options`),
+    /// so it always stays unset there. The per-model catalog limit is resolved
+    /// by the daemon catalog, not this seam; `None` is the provider limit for
+    /// every route that accepts one.
+    fn max_output_tokens_setting(&self, protocol: Option<ProviderProtocol>) -> Option<u64> {
+        if protocol == Some(ProviderProtocol::OpenAi) {
+            return None;
+        }
+        let settings = self
+            .settings_home
+            .as_deref()
+            .and_then(settings_max_output_tokens);
+        let environment = std::env::var("KEPIK_MAX_OUTPUT_TOKENS").ok();
+        resolve_max_output_tokens(settings, environment.as_deref())
+    }
+
+    pub fn steering_queue(&self) -> SteeringQueue {
+        self.steering.clone()
+    }
+
+    /// H3 RED test 4: the retry budget the current turn is actually using
+    /// (D1). `remaining()` counts attempts still available — NOT billed
+    /// attempts (the brief's `remaining_billed()` name was a misnomer; a used
+    /// retry may have been unbilled). A resumed turn's budget is a fresh
+    /// [`RetryBudget::for_turn`], never seeded from
+    /// [`crate::recovery::RecoverySummary::retry_count`].
+    #[cfg(test)]
+    pub(crate) fn retry_budget(&self) -> RetryBudget {
+        self.turn_retry_budget
+            .expect("retry_budget() is only valid during/after a turn loop")
+    }
+
+    /// Observation-layer projection of the current durable journal
+    /// (construction/reopen, and the shared seam later slices reuse): `Idle`
+    /// when no start-of-turn row exists, otherwise the state the last durable
+    /// boundary entered. Derived, never authoritative: no control-flow
+    /// decision may read a phase object.
+    pub fn phase_projection(&self) -> io::Result<PhaseProjection> {
+        Ok(project_phase(&self.journal.read_all()?))
+    }
+
+    /// H3 shared projection seam: the ONE function live turns and resumed
+    /// turns use (live == resumed). Dangling `action` rows gain a synthesized
+    /// uncertain tool receipt in the MODEL VIEW ONLY (never journaled, never
+    /// re-run). F6a3's projection reuses this seam. (`#[cfg(test)]` because
+    /// the resumed path is the only current production caller.)
+    #[cfg(test)]
+    pub(crate) fn project_messages(&self) -> io::Result<Vec<ChatMessage>> {
+        Ok(project_messages(&self.journal.read_all()?))
+    }
+
+    /// Engine-level open-turn resumption (H3).
+    ///
+    /// Gating predicate over [`RecoverySummary`] + the durable journal, built
+    /// from the production environment ([`ResumeConfig::from_env`]) and the
+    /// production clock ([`ResumeConfig::now`]); on success the resumed turn
+    /// continues through the SAME [`Engine::run_turn_loop`] a live turn uses,
+    /// with NO new user row and a rebuilt projected view.
+    ///
+    /// Refusals NEVER write a `turn_end` (an open turn stays honest; a lie is
+    /// worse than an open turn): blocking facts go to a `note` row for
+    /// operator review, and a racing resume is refused
+    /// ([`ResumeBlock::LeaseHeld`]), never concurrent. An expired journal
+    /// (staleness = liveness: `now - max(ts)` over ALL events) is closed
+    /// honestly with `turn_end { reason: "resume_expired" }` carrying the
+    /// exact Python-formatted detail bytes; NO provider call is made on a
+    /// silent journal.
+    pub async fn resume_open_turn(
+        &mut self,
+        emit: &mut (impl FnMut(EngineEvent) + Send),
+    ) -> Result<ResumeOutcome, EngineError> {
+        self.resume_open_turn_with_config(ResumeConfig::from_env(), ResumeConfig::now(), emit)
+            .await
+    }
+
+    /// [`Self::resume_open_turn`] with an explicit staleness configuration and
+    /// an injected wall clock (D2: the resume module reads no environment; the
+    /// production callsite supplies `ResumeConfig::from_env`/`ResumeConfig::now`).
+    pub async fn resume_open_turn_with_config(
+        &mut self,
+        config: ResumeConfig,
+        now: f64,
+        emit: &mut (impl FnMut(EngineEvent) + Send),
+    ) -> Result<ResumeOutcome, EngineError> {
+        // The SAME lease a fresh turn takes. A racing resume is refused before
+        // any read or write; nothing is journaled on the way out.
+        let _lease = match self.journal.try_acquire_turn_lease() {
+            Ok(lease) => lease,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(ResumeOutcome::Refused {
+                    reasons: vec![ResumeBlock::LeaseHeld],
+                })
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        self.journal.refresh()?;
+        // The gate reads the durable rows (liveness max-ts over ALL events)
+        // and the facts-only recovery summary through the one shared port.
+        let events = self.journal.read_all()?;
+        let summary = self.journal.recover()?;
+        let outcome = crate::engine::resume::gate_open_turn(&summary, &events, config, now);
+        // This seam projects interrupted thinking from the journal but does
+        // not reissue its calls. Never fall into normal dispatch for it.
+        if outcome == ResumeOutcome::Resuming
+            && events
+                .iter()
+                .rev()
+                .find(|event| event.kind() == Some("turn_start"))
+                .and_then(|event| event.get("deepthink"))
+                == Some(&Value::Bool(true))
+        {
+            return Ok(ResumeOutcome::Refused {
+                reasons: vec![ResumeBlock::NotResumable],
+            });
+        }
+        match outcome {
+            ResumeOutcome::Resuming => {
+                // One projection seam: the view a resumed turn reuses is the
+                // same projection a fresh/live turn builds (live == resumed).
+                // Dangling actions surface here as uncertain receipts in the
+                // MODEL VIEW ONLY; the journal keeps the `action` untouched.
+                self.messages = project_messages(&events);
+                let turn_id = summary
+                    .turn_id
+                    .unwrap_or_else(|| format!("turn_{}", uuid::Uuid::new_v4().simple()));
+                // M8a: a resumed turn's `_turn_start_n` is the last `user`
+                // row's `n` (core.py:1838), not the journal length — the open
+                // turn's effects began at its prompt.
+                let turn_start_n = events
+                    .iter()
+                    .rev()
+                    .find(|event| event.kind() == Some("user"))
+                    .and_then(|event| event.get("n").and_then(Value::as_i64))
+                    .unwrap_or(0);
+                self.run_turn_loop(&turn_id, turn_start_n, &TurnCancellation::default(), emit)
+                    .await?;
+                Ok(ResumeOutcome::Resuming)
+            }
+            ResumeOutcome::Expired {
+                ref age_s,
+                ref detail,
+            } => {
+                // Honest close of a silent journal: the caller asked for no
+                // provider call and no re-open; the turn is closed with the
+                // Python-formatted detail. No provider request is issued.
+                let turn_id = summary.turn_id;
+                self.observe_phase(emit, TurnPhase::Closing, 0)?;
+                self.journal.emit(
+                    "turn_end",
+                    serde_json::json!({
+                        "reason": "resume_expired",
+                        "detail": detail,
+                        "turn_id": turn_id,
+                    }),
+                )?;
+                emit(EngineEvent::TurnEnded {
+                    reason: "resume_expired".into(),
+                });
+                self.observe_phase(emit, TurnPhase::Failed, 0)?;
+                Ok(ResumeOutcome::Expired {
+                    age_s: *age_s,
+                    detail: detail.clone(),
+                })
+            }
+            ResumeOutcome::Refused { reasons } => {
+                // A note row names the blocking facts for the operator; never
+                // a turn_end. The held lease is dropped after the note (the
+                // refused turn cannot race another resume mid-review).
+                if !reasons.contains(&ResumeBlock::LeaseHeld) {
+                    let facts = reasons
+                        .iter()
+                        .map(|reason| format!("{reason:?}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    self.journal.emit(
+                        "note",
+                        serde_json::json!({
+                            "kind": "resume",
+                            "text": format!("resume refused: {facts}; operator review required"),
+                        }),
+                    )?;
+                }
+                Ok(ResumeOutcome::Refused { reasons })
+            }
+        }
+    }
+
+    /// Replace the steering claim authority. The daemon installs its durable
+    /// actor-backed port here so the engine holds no second queue truth;
+    /// [`Engine::steering_queue`] then no longer feeds the seams.
+    pub fn with_steering_port(mut self, port: SharedSteeringPort) -> Self {
+        self.steering_port = port;
+        self
+    }
+
+    /// Emit one phase observation over the durable journal (H1, observation
+    /// layer; derived-never-authoritative).
+    ///
+    /// `journal_n` is the dense durable-row count at emission time: a refresh
+    /// first absorbs rows a receipt-owning tool host appended through its own
+    /// journal handle, so `kinds[0..journal_n]` always contains the phase's
+    /// witness. `receipt_count` is the running number of durable `tool_result`
+    /// rows in this turn. No control-flow decision may read this observation
+    /// or any phase derived from it.
+    /// F6a4 — announce this attempt's request-scoped context observation.
+    /// Witness-durable-then-emit: the caller has already written the row named
+    /// by `stage`, and `journal_n` is the durable row count including it, so a
+    /// client can order the frame against replay without the transport
+    /// sequence advancing the transcript cursor.
+    fn observe_provider_context(
+        &mut self,
+        emit: &mut impl FnMut(EngineEvent),
+        stage: ProviderContextStage,
+        request_id: &str,
+        turn_id: &str,
+        context_n: u64,
+        context_usage: Option<ContextUsage>,
+    ) -> Result<(), EngineError> {
+        self.journal.refresh()?;
+        emit(EngineEvent::ProviderContext {
+            stage,
+            request_id: request_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            context_n,
+            model: self.model.clone(),
+            context_window: self.context_window,
+            context_usage,
+        });
+        Ok(())
+    }
+
+    fn observe_phase(
+        &mut self,
+        emit: &mut impl FnMut(EngineEvent),
+        phase: TurnPhase,
+        receipt_count: u64,
+    ) -> Result<(), EngineError> {
+        self.journal.refresh()?;
+        emit(EngineEvent::Phase(PhaseObservation {
+            phase,
+            journal_n: self.journal.event_count() as u64,
+            receipt_count,
+        }));
+        Ok(())
+    }
+
+    /// P4 — journal a kind `"note"` announcement row `{"text": ...}` FIRST,
+    /// then emit its [`EngineEvent::Note`] twin (witness-durable-then-emit,
+    /// mirroring [`Engine::observe_phase`]). Engine-emitted only: the
+    /// anti-ceremony announcement channel, never a model tool call.
+    fn emit_note(
+        &mut self,
+        text: &str,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<(), EngineError> {
+        self.journal
+            .emit("note", serde_json::json!({ "text": text }))?;
+        emit(EngineEvent::Note {
+            text: text.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn run_deepthink_turn(
+        &mut self,
+        turn_id: &str,
+        prompt: &str,
+        cancellation: &TurnCancellation,
+        emit: &mut (impl FnMut(EngineEvent) + Send),
+    ) -> Result<(), EngineError> {
+        use crate::tools::scratch_cas::{ScratchLimits, SessionScratch};
+
+        let opt_in = self.deepthink.as_ref().expect("DeepThink opt-in checked");
+        let scratch = opt_in
+            .scratch_root
+            .as_ref()
+            .map(|root| {
+                SessionScratch::open(
+                    root,
+                    turn_id,
+                    &[
+                        self._fs.workspace_root(),
+                        self.journal
+                            .events_path()
+                            .parent()
+                            .expect("session journal has a parent"),
+                    ],
+                    ScratchLimits::default(),
+                )
+            })
+            .transpose()
+            .map_err(io::Error::other);
+        let scratch = match scratch {
+            Ok(scratch) => scratch,
+            Err(error) => return self.fail_turn(error.into(), turn_id, 0, emit),
+        };
+        let signals = opt_in.caller.depth_signals(prompt);
+        // The controller borrows the journal and the emitter through these
+        // closures; scope them so `self` and `emit` are free again after the
+        // thinking loop for the terminal rows.
+        let outcome = {
+            let mut persist = |kind: &str, payload| {
+                let durable = self.journal.emit(kind, payload)?.to_value();
+                emit(EngineEvent::DeepThink(DeepThinkEvent::from_payload(
+                    durable.clone(),
+                )));
+                Ok(durable)
+            };
+            let mut save = |text: &str| {
+                scratch
+                    .as_ref()
+                    .map(|scratch| {
+                        let blob = scratch
+                            .put_blob(text.as_bytes())
+                            .map_err(io::Error::other)?;
+                        Ok(serde_json::json!({
+                            "path": blob.rel_path, "digest": blob.sha256,
+                            "bytes": blob.size_bytes, "provenance_tag": blob.provenance_tag,
+                        }))
+                    })
+                    .transpose()
+            };
+            let mut controller = deepthink::Controller::new(
+                turn_id.to_owned(),
+                deepthink::route_depth(signals),
+                &mut persist,
+                &mut save,
+            );
+            controller
+                .run(
+                    prompt,
+                    opt_in.caller.as_ref(),
+                    opt_in.falsifier.as_ref(),
+                    signals,
+                    cancellation.now_cancelled(),
+                )
+                .await?
+        };
+        if outcome.reason == "interrupted" {
+            return self.cancel_turn(
+                &TurnText::default(),
+                &TerminalFacts::default(),
+                turn_id,
+                0,
+                emit,
+            );
+        }
+        if let Some(report) = outcome.report {
+            let assistant = self.journal.emit(
+                "assistant",
+                serde_json::json!({
+                    "text": report, "turn_id": turn_id,
+                }),
+            )?;
+            let text = assistant
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            self.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: text.clone(),
+                ..Default::default()
+            });
+            emit(EngineEvent::AssistantDelta { text: text.clone() });
+            emit(EngineEvent::AssistantCommitted { text });
+        }
+        self.observe_phase(emit, TurnPhase::Closing, 0)?;
+        self.journal.emit(
+            "turn_end",
+            serde_json::json!({"reason": outcome.reason, "turn_id": turn_id}),
+        )?;
+        emit(EngineEvent::TurnEnded {
+            reason: outcome.reason.into(),
+        });
+        self.observe_phase(
+            emit,
+            if outcome.reason == "done" {
+                TurnPhase::Complete
+            } else {
+                TurnPhase::Failed
+            },
+            0,
+        )
+    }
+
+    /// P4 — the capability view for this engine's model, or `None` when no
+    /// store is attached (the pre-P4, always-fenced shape: no notes and no
+    /// stamp). READ-ONLY: [`CapabilityStore::view`] is pure/total/fail-open.
+    fn boundary_view(&self) -> Option<View> {
+        self.caps.as_ref().map(|store| store.view(&self.model))
+    }
+
+    /// P4 — attach the per-endpoint capability store (ADDITIVE). It is absent
+    /// in every production constructor; daemon-side wiring matures at P3/M9.
+    /// With a store, capability announcement notes and the additive
+    /// `"capability"` stamp on `provider_request` rows fire.
+    pub fn set_capabilities(&mut self, store: Arc<CapabilityStore>) {
+        self.caps = Some(store);
+    }
+
+    pub async fn chat(&mut self, prompt: &str) -> Result<String, EngineError> {
+        let mut response = String::new();
+        self.chat_events(prompt, |event| {
+            if let EngineEvent::AssistantDelta { text } = event {
+                response.push_str(&text);
+            }
+        })
+        .await?;
+        Ok(response)
+    }
+
+    pub async fn chat_stream(
+        &mut self,
+        prompt: &str,
+        mut on_event: impl FnMut(ProviderEvent) + Send,
+    ) -> Result<String, EngineError> {
+        let mut response = String::new();
+        self.chat_events(prompt, |event| {
+            if let EngineEvent::Provider(provider_event) = &event {
+                on_event(provider_event.clone());
+            }
+            if let EngineEvent::AssistantDelta { text } = event {
+                response.push_str(&text);
+            }
+        })
+        .await?;
+        Ok(response)
+    }
+
+    pub async fn chat_events(
+        &mut self,
+        prompt: &str,
+        emit: impl FnMut(EngineEvent) + Send,
+    ) -> Result<(), EngineError> {
+        self.chat_events_cancellable(prompt, &TurnCancellation::default(), emit)
+            .await
+    }
+
+    pub async fn chat_events_cancellable(
+        &mut self,
+        prompt: &str,
+        cancellation: &TurnCancellation,
+        mut emit: impl FnMut(EngineEvent) + Send,
+    ) -> Result<(), EngineError> {
+        let _deepthink_lease = if self.deepthink.is_some() {
+            let lease = self.journal.try_acquire_turn_lease()?;
+            self.journal.refresh()?;
+            if self.journal.turn_is_open() {
+                return Err(
+                    io::Error::new(io::ErrorKind::WouldBlock, "A turn is already open.").into(),
+                );
+            }
+            Some(lease)
+        } else {
+            None
+        };
+        let turn_id = format!("turn_{}", uuid::Uuid::new_v4().simple());
+        // M8a: Python `_turn_start_n = len(self.session.events)` (core.py:1739)
+        // is read BEFORE the turn's own rows are emitted. Captured here so the
+        // review's effect filter (`r['event'] >= _turn_start_n`) sees exactly
+        // this turn's receipts.
+        let turn_start_n = self.journal.event_count() as i64;
+        let turn_boundary_n = self.journal.event_count() as u64;
+        let mut turn_fields = serde_json::json!({ "model": self.model, "turn_id": turn_id });
+        if self.deepthink.is_some() {
+            turn_fields["deepthink"] = Value::Bool(true);
+        }
+        self.journal.emit("turn_start", turn_fields)?;
+        emit(EngineEvent::TurnStarted {
+            turn_id: turn_id.clone(),
+            context_boundary_n: turn_boundary_n,
+        });
+        let user_event = self.journal.emit(
+            "user",
+            serde_json::json!({ "text": prompt, "turn_id": turn_id }),
+        )?;
+        // H1 observation: Starting is emitted only after its witness rows
+        // (`turn_start` AND the prompt `user`) are durable (journal_n == 2).
+        self.observe_phase(&mut emit, TurnPhase::Starting, 0)?;
+        emit(EngineEvent::UserAccepted {
+            text: prompt.into(),
+            event_n: user_event.n().unwrap_or_default(),
+        });
+        self.messages.push(ChatMessage {
+            role: "user".into(),
+            content: prompt.into(),
+            tool_call_id: None,
+            tool_calls: None,
+            ..Default::default()
+        });
+
+        if self.deepthink.is_some() {
+            return self
+                .run_deepthink_turn(&turn_id, prompt, cancellation, &mut emit)
+                .await;
+        }
+        self.run_turn_loop(&turn_id, turn_start_n, cancellation, &mut emit)
+            .await
+    }
+
+    /// The provider/tool continuation loop shared by LIVE and RESUMED turns
+    /// (H3). The live turn calls this after its prologue (`turn_start` +
+    /// prompt `user` rows); a resumed turn calls it directly with the
+    /// reconstructed view and NO new user row. Each call issues a fresh
+    /// [`RetryBudget::for_turn`] (oracle parity: a resumed execution never
+    /// takes the journal's `retry_count`), and each resets the per-turn
+    /// budget, exactly like Python's `Engine.resume` → `_loop` fresh `_turn_budget`.
+    async fn run_turn_loop(
+        &mut self,
+        turn_id: &str,
+        turn_start_n: i64,
+        cancellation: &TurnCancellation,
+        mut emit: &mut (impl FnMut(EngineEvent) + Send),
+    ) -> Result<(), EngineError> {
+        self.tool_host.set_turn_id(turn_id);
+        let mut text = TurnText::default();
+        let mut facts = TerminalFacts::default();
+        let mut thinking = String::new();
+        let mut thinking_signature: Option<String> = None;
+        let mut finish_metadata: Option<serde_json::Value> = None;
+        let mut completed = false;
+        let mut boundary_final = false;
+        let mut final_text = String::new();
+        let mut seen_call_ids = HashSet::new();
+        // A-03: effect fingerprints across iterations of THIS turn. A batch
+        // that only repeats an effect it already performed is a loop, not
+        // progress; the step cap alone would spend every remaining request.
+        let mut no_progress = no_progress::NoProgress::new();
+        let mut receipts: u64 = 0;
+        // P4 — the capability view observed at the previous iteration
+        // boundary (`None` before the first), driving announcement notes.
+        let mut last_view: Option<View> = None;
+        let mut retry_budget = RetryBudget::for_turn();
+        #[cfg(test)]
+        {
+            // D1 RED-test-4 mirror: the live turn's fresh budget, readable
+            // through [`Engine::retry_budget`]. Never seeded from the journal:
+            // a resumed turn reaches this line and rebuilds `for_turn()`.
+            self.turn_retry_budget = Some(retry_budget);
+        }
+        let mut budget = self.test_budget.unwrap_or_else(TurnBudget::from_env);
+        // B4(b3): a child's spawn contract owns its steps axis. The request
+        // and wall-clock axes keep their configured (env or injected) values.
+        if let Some(steps) = self.turn_step_cap {
+            budget.max_steps = Some(steps);
+        }
+        let started = Instant::now();
+        let mut requests = 0_u32;
+        // B4(b3): the child turn's token accounting. `tokens_used` sums each
+        // attempt's observed maximum (see [`TokenTally`]); `attempt_tokens` is
+        // the delta already folded for the current attempt and resets when a
+        // new request starts. Only provider-reported usage is counted — an
+        // attempt that reports nothing is not estimated.
+        let token_cap = self.turn_token_cap;
+        let mut tokens_used = 0_u64;
+        // Both are assigned at the top of every request attempt, before any
+        // usage sample can be read.
+        let mut attempt_tokens;
+        let mut attempt_tally;
+        // M8a: completion reviews billed this turn (Python `_completion_reviews`,
+        // reset per turn at core.py:1863). The two-review cap reads it.
+        let mut completion_reviews = 0_u32;
+        // M8a: the terminal stop reason. `done` unless the completion review
+        // returned `blocked`/`unverified` (loop.py:1041-1045).
+        let mut stop_reason: &'static str = "done";
+        // CAP-10 engine adoption: peak reasoning for verified models, resolved
+        // once per turn (the env policy is stable for the turn). Unknown models
+        // and a disabled policy keep the default request shape.
+        let request_options = self.reasoning_request_options();
+        for iteration in 0..MAX_TOOL_ITERATIONS {
+            if cancellation.is_cancelled() {
+                return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+            }
+            // A message-stop that arrived during a previous iteration must
+            // prevent any further provider request (contract B2): the turn
+            // ends with its committed work intact and no new request starts.
+            if iteration > 0 && cancellation.message_stop_requested() {
+                return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+            }
+            if let Some(axis) = budget.check(iteration as u32, requests, started) {
+                return self.stop_for_budget(
+                    turn_id,
+                    axis,
+                    Value::Null,
+                    requests,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            // B4(b3): a child token cap is checked between attempts, so a
+            // reported overrun never bills the next request.
+            if let Some(cap) = token_cap.filter(|cap| tokens_used > *cap) {
+                return self.stop_for_token_budget(
+                    turn_id,
+                    tokens_used,
+                    cap,
+                    requests,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            // Seam A (contract B5): under any stop request nothing is claimed,
+            // so queued steering stays pending. A hard cancel, or a message-stop
+            // after a completed iteration, also ends the turn here. At iteration
+            // 0 a message-stop still lets the current message be produced.
+            if self
+                .inject_steering(turn_id, "A", cancellation, &mut emit)
+                .await?
+                == SeamOutcome::Cancelled
+                && (cancellation.is_now() || iteration > 0)
+            {
+                return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+            }
+            // H1 observations (derived, never authoritative): the seam is
+            // evaluated (Boundary) and the pre-request decision for this
+            // iteration is made (Preparing). Both share the current durable
+            // prefix and journal nothing of their own.
+            self.observe_phase(&mut emit, TurnPhase::Boundary, receipts)?;
+            self.observe_phase(&mut emit, TurnPhase::Preparing, receipts)?;
+            // Per-iteration: a review `continue` respins here, so the hook's
+            // boundary flag from the previous exit must not leak.
+            boundary_final = false;
+            // P4 (note-ownership): resolve the capability view ONCE for this
+            // iteration (None without a store: pre-P4 shape, byte-identical
+            // journals), announce any transition, and stamp every request of
+            // this iteration with the SAME resolved view — a mid-turn store
+            // update is observed at the NEXT iteration boundary.
+            let iteration_view = if let Some(current) = self.boundary_view() {
+                let texts = capability_notes(last_view.as_ref(), &current, &self.model);
+                last_view = Some(current.clone());
+                for text in texts {
+                    self.emit_note(&text, &mut emit)?;
+                }
+                Some(current)
+            } else {
+                None
+            };
+            // F6a3 context spine: assembled ONCE PER ITERATION (never inside
+            // the request retry loop below — a retry re-sends the SAME
+            // prepared view). Order pin: steering (Seam A) -> phase
+            // observations -> assembly -> Streaming. The P4 capability
+            // announcement above is journaled before assembly, so the spine
+            // reads the note row in its durable prefix (merge-slot order
+            // decision, 20 November 2026: the announcement is part of the
+            // boundary observation and the assembled view stays a faithful
+            // projection of the durable prefix at request time). The mutex
+            // guard lives inside `assemble` and is dropped before this block's
+            // next `.await`. `None` keeps the exact legacy route and performs
+            // no extra IO. An assembly/projection fault fails the turn with ONE
+            // `context_spine` error row: no fallback, no retry, and no
+            // provider request is ever issued for the failed iteration.
+            let prepared = if let Some(spine) = self.context_spine.clone() {
+                let snapshot = self.journal.read_context_snapshot()?;
+                match spine.assemble(
+                    snapshot,
+                    turn_id,
+                    &[],
+                    "",
+                    request_options.max_output_tokens,
+                    #[cfg(test)]
+                    Some(&self.journal),
+                ) {
+                    Ok(prepared) => {
+                        // W131 rehearsal: the only test writer that can supply
+                        // this proposal has already read back the span bytes.
+                        // Use the journal's append path before provider setup.
+                        #[cfg(test)]
+                        prepared.append_rehearsed_episode(&mut self.journal)?;
+                        Some(prepared)
+                    }
+                    Err(error) => {
+                        return self.fail_turn(
+                            EngineError::ContextSpine {
+                                message: error.to_string(),
+                            },
+                            turn_id,
+                            receipts,
+                            &mut emit,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let mut iteration_text = String::new();
+            let mut tool_calls = Vec::new();
+            let mut finished;
+            let mut finish_reason;
+            let mut artifact_ordinal = 0_usize;
+            // F6a4 — the context observation of the attempt that completes.
+            // Declared outside the request loop (like `finished` above) so it
+            // survives the `break` that ends it, and RESET at every attempt
+            // start below: a retry, a tool continuation, and a later turn each
+            // report only what their own attempt observed.
+            let mut attempt_context;
+            // F6a4 — the durable order of THIS attempt's request row. It
+            // identifies the attempt across its start and completion frames
+            // and is never the transcript replay cursor.
+            let mut attempt_context_n;
+            let request_id = 'request: loop {
+                if cancellation.is_now() {
+                    return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                }
+                // Attempt-start snapshot (D2): a retry re-runs the request, so
+                // the failed attempt's salvage text and observed facts must
+                // never be appended a second time by the next attempt. Roll
+                // back to this state whenever a retry is claimed.
+                let attempt_salvage_len = text.salvage.len();
+                let attempt_facts = facts.clone();
+                attempt_context = RequestContextUsage::default();
+                // A retry is a new attempt: its usage tally starts empty, while
+                // the turn total keeps what earlier attempts already reported.
+                attempt_tally = TokenTally::default();
+                attempt_tokens = 0;
+                if let Some(axis) = budget.check(iteration as u32, requests, started) {
+                    return self.stop_for_budget(
+                        turn_id,
+                        axis,
+                        Value::Null,
+                        requests,
+                        receipts,
+                        &mut emit,
+                    );
+                }
+                if let Some(cap) = token_cap.filter(|cap| tokens_used > *cap) {
+                    return self.stop_for_token_budget(
+                        turn_id,
+                        tokens_used,
+                        cap,
+                        requests,
+                        receipts,
+                        &mut emit,
+                    );
+                }
+                requests = requests.saturating_add(1);
+                let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+                let mut request_fields = serde_json::json!({
+                    "request_id": request_id,
+                    "turn_id": turn_id,
+                    "iteration": iteration,
+                    "retry": retry_budget.retries_used(),
+                    "request_number": requests,
+                    "model": self.model,
+                });
+                // P4 (note-ownership): additive capability stamp, present only
+                // when a store is attached, so store-less rows stay
+                // byte-identical for the dense kind-sequence corpus contract.
+                // `recovery.rs` matches this row by kind (never by field set).
+                if let Some(view) = &iteration_view {
+                    let stamp = match view {
+                        View::Fenced => "fenced",
+                        View::Measured(_) => "measured",
+                    };
+                    request_fields
+                        .as_object_mut()
+                        .expect("provider_request fields are an object")
+                        .insert("capability".into(), Value::String(stamp.into()));
+                }
+                let request_event = self.journal.emit("provider_request", request_fields)?;
+                let context_n = request_event
+                    .n()
+                    .unwrap_or_else(|| self.journal.event_count().saturating_sub(1) as u64);
+                attempt_context_n = context_n;
+                // F6a4: this attempt started, so no earlier attempt's
+                // observation is current any more. Emitted after the request
+                // row is durable; the completion frame below may follow.
+                self.observe_provider_context(
+                    &mut emit,
+                    ProviderContextStage::Request,
+                    &request_id,
+                    turn_id,
+                    context_n,
+                    None,
+                )?;
+                // H1 observation: Streaming is emitted only after its witness
+                // row (`provider_request`) is durable (journal_n == 3 on the
+                // first attempt; one emission per attempt, retries included).
+                self.observe_phase(&mut emit, TurnPhase::Streaming, receipts)?;
+                let setup = tokio::select! {
+                    _ = cancellation.now_cancelled() => {
+                        self.record_provider_cancelled(&request_id, turn_id, "setup")?;
+                        return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                    }
+                    setup = async {
+                        // Resolve inside the setup future so a resolution
+                        // failure keeps the existing setup error path (journal
+                        // + retry classification), exactly as stream_chat did.
+                        let protocol = self.client.resolved_protocol(&self.model)?;
+                        // F6a3 two-arm selection: spine ON sends the
+                        // projected view (mapped once per iteration); OFF
+                        // sends the legacy raw projected messages. Both arms
+                        // clone into the same await — the engine keeps the
+                        // legacy bytes bit-for-bit when the spine is off.
+                        let stream = match &prepared {
+                            Some(view) => {
+                                self.client
+                                    .stream_chat_projected(
+                                        protocol,
+                                        self.model.clone(),
+                                        &view.projection,
+                                        &request_options,
+                                    )
+                                    .await?
+                            }
+                            None => {
+                                self.client
+                                    .stream_chat_with_protocol_options(
+                                        protocol,
+                                        self.model.clone(),
+                                        self.messages.clone(),
+                                        &request_options,
+                                    )
+                                    .await?
+                            }
+                        };
+                        Ok::<(ProviderStream, ProviderProtocol), crate::provider::ProviderError>(
+                            (stream, protocol),
+                        )
+                    } => setup,
+                };
+                let (mut stream, protocol) = match setup {
+                    Ok((stream, protocol)) => (stream, protocol),
+                    Err(error) => {
+                        self.journal.emit(
+                            "provider_error",
+                            serde_json::json!({
+                                "request_id": request_id,
+                                "turn_id": turn_id,
+                                "stage": "setup",
+                                "error": error.to_string(),
+                            }),
+                        )?;
+                        if cancellation.is_now() {
+                            return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                        }
+                        let Some(class) = error.retry_class() else {
+                            return self.fail_turn(
+                                EngineError::ProviderSetup {
+                                    attempt: retry_budget.retries_used() as u32,
+                                    request_id: request_id.clone(),
+                                    source: error.to_string(),
+                                    classification: classify_provider_error(&error),
+                                    message: format!("provider stream could not start: {error}"),
+                                },
+                                turn_id,
+                                receipts,
+                                &mut emit,
+                            );
+                        };
+                        match self
+                            .retry_after_provider_error(
+                                "setup",
+                                &error.to_string(),
+                                class,
+                                error.setup_retry_billing_risk(),
+                                &mut retry_budget,
+                                !seen_call_ids.is_empty(),
+                                cancellation,
+                                turn_id,
+                            )
+                            .await?
+                        {
+                            RetryDisposition::Retry => {
+                                text.salvage.truncate(attempt_salvage_len);
+                                facts = attempt_facts.clone();
+                                continue 'request;
+                            }
+                            RetryDisposition::Cancelled => {
+                                return self
+                                    .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                            }
+                            RetryDisposition::Terminal => {
+                                return self.fail_turn(
+                                    EngineError::ProviderSetup {
+                                        attempt: retry_budget.retries_used() as u32,
+                                        request_id: request_id.clone(),
+                                        source: error.to_string(),
+                                        classification: classify_provider_error(&error),
+                                        message: format!(
+                                            "provider stream could not start after {} retries: {error}",
+                                            retry_budget.retries_used()
+                                        ),
+                                    },
+                                    turn_id,
+                                    receipts,
+                                    &mut emit,
+                                );
+                            }
+                        }
+                    }
+                };
+                // Fresh attempt-local state: a retry must not append the
+                // failed attempt's text or half-assembled tool calls to the
+                // successful answer. Text already streamed stays in the
+                // observer/salvage accumulator (partial output is sacred).
+                iteration_text.clear();
+                tool_calls.clear();
+                finished = false;
+                finish_reason = None;
+                loop {
+                    let event = tokio::select! {
+                        _ = cancellation.now_cancelled() => {
+                            self.record_provider_cancelled(&request_id, turn_id, "stream")?;
+                            return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                        }
+                        event = stream.next() => event,
+                    };
+                    let Some(event) = event else { break };
+                    let provider_event = match event {
+                        Ok(event) => event,
+                        Err(error) => {
+                            if cancellation.is_cancelled() {
+                                self.record_provider_cancelled(&request_id, turn_id, "stream")?;
+                                return self
+                                    .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                            }
+                            self.journal.emit(
+                                "provider_error",
+                                serde_json::json!({
+                                    "request_id": request_id,
+                                    "turn_id": turn_id,
+                                    "stage": "stream",
+                                    "error": error.to_string(),
+                                }),
+                            )?;
+                            let Some(class) = error.retry_class() else {
+                                return self.fail_turn_with_artifacts(
+                                    EngineError::ProviderStream {
+                                        message: format!("provider stream failed: {error}"),
+                                        classification: classify_provider_error(&error),
+                                    },
+                                    turn_id,
+                                    &text.salvage,
+                                    &facts,
+                                    receipts,
+                                    &mut emit,
+                                );
+                            };
+                            match self
+                                .retry_after_provider_error(
+                                    "stream",
+                                    &error.to_string(),
+                                    class,
+                                    error.stream_retry_billing_risk(),
+                                    &mut retry_budget,
+                                    !seen_call_ids.is_empty(),
+                                    cancellation,
+                                    turn_id,
+                                )
+                                .await?
+                            {
+                                RetryDisposition::Retry => {
+                                    text.salvage.truncate(attempt_salvage_len);
+                                    facts = attempt_facts.clone();
+                                    continue 'request;
+                                }
+                                RetryDisposition::Cancelled => {
+                                    return self
+                                        .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                                }
+                                RetryDisposition::Terminal => {
+                                    return self.fail_turn_with_artifacts(
+                                        EngineError::ProviderStream {
+                                            message: format!(
+                                                "provider stream failed after {} retries: {error}",
+                                                retry_budget.retries_used()
+                                            ),
+                                            classification: classify_provider_error(&error),
+                                        },
+                                        turn_id,
+                                        &text.salvage,
+                                        &facts,
+                                        receipts,
+                                        &mut emit,
+                                    );
+                                }
+                            }
+                        }
+                    };
+                    if let ProviderEvent::Text(delta) = &provider_event {
+                        iteration_text.push_str(delta);
+                        text.push(delta);
+                        emit(EngineEvent::AssistantDelta {
+                            text: delta.clone(),
+                        });
+                    }
+                    if let ProviderEvent::Thinking {
+                        text,
+                        signature,
+                        summary,
+                    } = &provider_event
+                    {
+                        thinking.push_str(text);
+                        facts.thinking.push_str(text);
+                        if signature.is_some() {
+                            thinking_signature = signature.clone();
+                            facts.thinking_signature = signature.clone();
+                        }
+                        if *summary && !text.is_empty() {
+                            emit(EngineEvent::ThinkingSummaryDelta {
+                                request_id: request_id.clone(),
+                                text: text.clone(),
+                            });
+                        }
+                    }
+                    if let ProviderEvent::Usage(usage) = &provider_event {
+                        facts.usage = Some(usage.clone());
+                        // F6a4: fold this sample into the attempt's one
+                        // observation. The resolved protocol decides how the
+                        // sample's dimensions compose (see
+                        // [`RequestContextUsage::absorb`]).
+                        attempt_context.absorb(protocol, usage);
+                        // B4(b3): fold only the attempt's growing maximum into
+                        // the turn total, so cumulative or repeated provider
+                        // samples are never double-counted.
+                        let attempt_total = attempt_tally.observe(usage);
+                        if attempt_total > attempt_tokens {
+                            tokens_used =
+                                tokens_used.saturating_add(attempt_total - attempt_tokens);
+                            attempt_tokens = attempt_total;
+                        }
+                    }
+                    if let ProviderEvent::FinishMetadata(metadata) = &provider_event {
+                        finish_metadata = Some(metadata.clone());
+                        facts.finish_metadata = Some(metadata.clone());
+                    }
+                    if let ProviderEvent::Error(message) = &provider_event {
+                        emit(EngineEvent::Provider(provider_event.clone()));
+                        self.journal.emit(
+                            "provider_error",
+                            serde_json::json!({
+                                "request_id": request_id,
+                                "turn_id": turn_id,
+                                "stage": "provider",
+                                "error": message,
+                            }),
+                        )?;
+                        // Python classifies `stage=provider` (a provider-side
+                        // fault such as a leaked-only generation) as a server
+                        // class and retries it through the bounded path.
+                        match self
+                            .retry_after_provider_error(
+                                "provider",
+                                message,
+                                RetryClass::Server,
+                                RetryBillingRisk::Unknown,
+                                &mut retry_budget,
+                                !seen_call_ids.is_empty(),
+                                cancellation,
+                                turn_id,
+                            )
+                            .await?
+                        {
+                            RetryDisposition::Retry => {
+                                text.salvage.truncate(attempt_salvage_len);
+                                facts = attempt_facts.clone();
+                                continue 'request;
+                            }
+                            RetryDisposition::Cancelled => {
+                                return self
+                                    .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                            }
+                            RetryDisposition::Terminal => {
+                                return self.fail_turn_with_artifacts(
+                                    EngineError::ProviderMessage {
+                                        message: message.clone(),
+                                    },
+                                    turn_id,
+                                    &text.salvage,
+                                    &facts,
+                                    receipts,
+                                    &mut emit,
+                                );
+                            }
+                        }
+                    }
+                    if let ProviderEvent::Thinking { .. } = &provider_event {
+                        // Thinking is accumulated above; it is not answer text.
+                    }
+                    if let ProviderEvent::Artifact(raw) = &provider_event {
+                        // M1 retention policy: record a typed NotRetained envelope
+                        // (identity + canonical digest + lifecycle). Raw provider
+                        // bytes are NEVER journaled here — protected storage and
+                        // BoundedRaw/ProtectedRef journaling are later signed gates.
+                        accumulate_provider_artifact(
+                            &self.model,
+                            &mut facts,
+                            raw,
+                            &request_id,
+                            protocol,
+                            &mut artifact_ordinal,
+                        );
+                    }
+                    if let ProviderEvent::ToolCall(call) = &provider_event {
+                        tool_calls.push(call.clone());
+                        emit(EngineEvent::ToolCall {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        });
+                    }
+                    if let ProviderEvent::Finish(reason) = &provider_event {
+                        finished = true;
+                        finish_reason = Some(reason.clone());
+                    }
+                    emit(EngineEvent::Provider(provider_event));
+                }
+                if cancellation.is_now() {
+                    self.record_provider_cancelled(&request_id, turn_id, "stream")?;
+                    return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                }
+                break request_id;
+            };
+            if !finished {
+                self.journal.emit(
+                    "provider_error",
+                    serde_json::json!({
+                        "request_id": request_id,
+                        "turn_id": turn_id,
+                        "stage": "completion",
+                        "error": "provider stream ended without a finish event",
+                    }),
+                )?;
+                return self.fail_turn_with_artifacts(
+                    EngineError::ProviderIncomplete {
+                        message: "provider stream ended without a finish event".into(),
+                    },
+                    turn_id,
+                    &text.salvage,
+                    &facts,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            // F6a4: the completion witness carries the attempt's observation
+            // additively — the request identity it belongs to, the model this
+            // attempt dispatched, the window frozen at dispatch (absent when
+            // none was attributable), and the reported input when the provider
+            // gave one. An absent observation means the provider reported no
+            // input for this attempt; it is never another attempt's counters.
+            let mut done_fields = serde_json::json!({
+                "request_id": request_id,
+                "turn_id": turn_id,
+                "context_n": attempt_context_n,
+                "model": self.model,
+                "finish_reason": finish_reason.as_ref().map(finish_reason_name),
+            });
+            {
+                let fields = done_fields
+                    .as_object_mut()
+                    .expect("provider_done fields are an object");
+                if let Some(window) = self.context_window {
+                    fields.insert("context_window".into(), Value::from(window));
+                }
+                if let Some(usage) = attempt_context.observation() {
+                    fields.insert(
+                        "context_usage".into(),
+                        serde_json::to_value(usage).expect("ContextUsage serializes to JSON"),
+                    );
+                }
+            }
+            self.journal.emit("provider_done", done_fields)?;
+            // F6a4: this attempt's observation is complete and current.
+            self.observe_provider_context(
+                &mut emit,
+                ProviderContextStage::Done,
+                &request_id,
+                turn_id,
+                attempt_context_n,
+                attempt_context.observation(),
+            )?;
+            // H1 observation: stream loop ended, `provider_done` durable.
+            self.observe_phase(&mut emit, TurnPhase::Finalizing, receipts)?;
+            // B4(b3): the attempt's reported usage may already exceed the
+            // child cap. Stop before tool dispatch or a follow-up request is
+            // billed; the budget row names the observed total.
+            if let Some(cap) = token_cap.filter(|cap| tokens_used > *cap) {
+                return self.stop_for_token_budget(
+                    turn_id,
+                    tokens_used,
+                    cap,
+                    requests,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            // P10: `content_filter` (and every other provider-specific finish
+            // reason) completes the turn with its partial text, exactly as the
+            // Python oracle does. Only an explicit truncation (`length`) stays
+            // a failed turn: the answer is known-incomplete and a silent
+            // success would misrepresent it.
+            if !matches!(
+                finish_reason,
+                Some(FinishReason::Stop | FinishReason::ToolCalls | FinishReason::Other(_))
+            ) {
+                return self.fail_turn_with_artifacts(
+                    EngineError::ProviderAbnormalFinish {
+                        finish_reason: format!("{finish_reason:?}"),
+                        message: format!("provider did not complete normally: {finish_reason:?}; pending tools were not executed"),
+                    },
+                    turn_id,
+                    &text.salvage,
+                    &facts,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            if matches!(finish_reason, Some(FinishReason::ToolCalls)) && tool_calls.is_empty() {
+                return self.fail_turn_with_artifacts(
+                    EngineError::ProviderToolContinuation {
+                        message: "provider requested tool continuation without any completed calls"
+                            .into(),
+                    },
+                    turn_id,
+                    &text.salvage,
+                    &facts,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            for call in &tool_calls {
+                if call.id.is_empty() || !seen_call_ids.insert(call.id.clone()) {
+                    return self.fail_turn_with_artifacts(
+                        EngineError::ToolCallIdentity {
+                            message: "missing or repeated tool call id; batch was not executed"
+                                .into(),
+                        },
+                        turn_id,
+                        &text.salvage,
+                        &facts,
+                        receipts,
+                        &mut emit,
+                    );
+                }
+            }
+            if cancellation.message_stop_requested() {
+                let discarded = tool_calls
+                    .iter()
+                    .map(|call| call.id.clone())
+                    .collect::<Vec<_>>();
+                // The batch is discarded before it is journaled, so this
+                // iteration's text is still salvage: `preserved` and the
+                // partial assistant both derive from it (contract B1).
+                return self.cancel_turn_with_facts(
+                    &text, &facts, turn_id, receipts, &mut emit, discarded,
+                );
+            }
+            // A-03 no-progress: an effect requested again with the SAME
+            // canonical arguments cannot change state. The step cap would end
+            // this turn later with a generic budget error, after paying for
+            // every intermediate request; this ends it with the reason.
+            if let Some(repeat) = no_progress.observe(
+                &tool_calls
+                    .iter()
+                    .map(|call| {
+                        let fingerprint = crate::tools::model::canonical_intent_fingerprint(
+                            &call.name,
+                            &call.arguments,
+                        );
+                        (call.name.clone(), fingerprint)
+                    })
+                    .collect::<Vec<_>>(),
+            ) {
+                return self.fail_turn_with_artifacts(
+                    EngineError::ContinuationExhausted {
+                        message: format!(
+                            "no progress: {} was requested again with identical arguments ({} times this turn); no state change is possible",
+                            repeat.tool, repeat.repeats
+                        ),
+                    },
+                    turn_id,
+                    &text.salvage,
+                    &facts,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            if !tool_calls.is_empty() || matches!(finish_reason, Some(FinishReason::ToolCalls)) {
+                if iteration + 1 >= MAX_TOOL_ITERATIONS {
+                    return self.fail_turn_with_artifacts(
+                        EngineError::ContinuationExhausted {
+                            message:
+                                "tool continuation budget exhausted; no assistant success was committed"
+                                    .into(),
+                        },
+                        turn_id,
+                        &text.salvage,
+                        &facts,
+                        receipts,
+                        &mut emit,
+                    );
+                }
+                // Plan §4.3: the provider ID is saved and the internal ID is
+                // replaced BEFORE the assistant event is journaled, so every
+                // downstream receipt (action, tool_result, provider request)
+                // speaks one internal identity. The convention matches the
+                // converted Python journals: `call_{journal_event_count}_{index}`.
+                // The numeric prefix is this runtime's own journal event count
+                // at assistant-emit time, so a converted session continues its
+                // numbering space instead of restarting it.
+                self.journal.refresh()?;
+                let call_base = self.journal.event_count();
+                for (call_index, call) in tool_calls.iter_mut().enumerate() {
+                    let provider_id = call.id.clone();
+                    call.id = format!("call_{call_base}_{call_index}");
+                    call.provider_id = Some(provider_id);
+                }
+                let mut batch_assistant = serde_json::json!({
+                    "text":iteration_text,"turn_id":turn_id,"request_id":request_id,
+                    "thinking":thinking,"thinking_signature":thinking_signature,
+                    "usage":facts.usage,"finish_metadata":finish_metadata,
+                    "tool_calls":tool_calls.iter().map(|call| {
+                        let mut entry=serde_json::Map::new();
+                        entry.insert("id".into(),Value::String(call.id.clone()));
+                        entry.insert("name".into(),Value::String(call.name.clone()));
+                        entry.insert("arguments".into(),call.arguments.clone());
+                        if let Some(provider_id)=&call.provider_id {
+                            entry.insert("provider_id".into(),Value::String(provider_id.clone()));
+                        }
+                        if call.args_repaired {
+                            entry.insert("args_repaired".into(),Value::Bool(true));
+                        }
+                        if let Some(error)=&call.error {
+                            entry.insert("kern_error".into(),Value::String(error.clone()));
+                        }
+                        Value::Object(entry)
+                    }).collect::<Vec<_>>(),
+                });
+                // M1 retention: typed artifact envelopes ride the batch assistant
+                // exactly once (additive — absent when no artifacts were observed).
+                if !facts.artifacts.is_empty() {
+                    batch_assistant["provider_artifacts"] = serde_json::json!(facts.artifacts);
+                }
+                self.journal.emit("assistant", batch_assistant)?;
+                // H1 observation: the batch assistant row is durable.
+                self.observe_phase(&mut emit, TurnPhase::ToolBatch, receipts)?;
+                // The batch assistant journaled exactly this iteration's text:
+                // from here on no cancel/fail path may append it again. The same
+                // commit discipline clears the fact buffer (contract B4): these
+                // artifacts/thinking/usage/finish are now durable, never re-journaled.
+                text.commit();
+                facts.commit();
+                self.tool_host.prewarm_read_batch(&tool_calls);
+                self.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: iteration_text,
+                    tool_call_id: None,
+                    tool_calls: Some(
+                        tool_calls
+                            .iter()
+                            .map(|call| crate::provider::ChatToolCall {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                });
+                for call_index in 0..tool_calls.len() {
+                    let call = &tool_calls[call_index];
+                    // Message-stop between sibling dispatches (contract B2):
+                    // no unstarted call may execute — not even reads — and
+                    // each gets exactly one truthful not-executed receipt.
+                    if cancellation.is_cancelled() || cancellation.message_stop_requested() {
+                        let discarded = tool_calls[call_index..]
+                            .iter()
+                            .map(|pending| pending.id.clone())
+                            .collect::<Vec<_>>();
+                        self.record_unexecuted_calls(
+                            &tool_calls[call_index..],
+                            cancellation,
+                            turn_id,
+                            &mut emit,
+                            &mut receipts,
+                        )
+                        .await?;
+                        return self.cancel_turn_with_facts(
+                            &text, &facts, turn_id, receipts, &mut emit, discarded,
+                        );
+                    }
+                    // B4(b2): a gated spawn is served by the engine itself (a
+                    // nested child turn), not by the tool host, so the engine
+                    // owns its `action`/`tool_result` rows. With the gate OFF
+                    // the host keeps only its named refusal for the call.
+                    let engine_spawn = call.name == "spawn" && self.subagents;
+                    if !self.tool_host.owns_receipts()
+                        && self.tool_host.may_execute()
+                        && !engine_spawn
+                    {
+                        self.journal.emit(
+                            "action",
+                            serde_json::json!({
+                                "call_id": call.id,
+                                "name": call.name,
+                                "arguments": call.arguments,
+                                "turn_id": turn_id,
+                            }),
+                        )?;
+                    }
+                    let mut result = if engine_spawn {
+                        self.execute_spawn_call(call, turn_id, cancellation, &mut emit)
+                            .await?
+                    } else {
+                        self.tool_host.execute_cancellable(call, cancellation).await
+                    };
+                    // A message-stop observed after a dispatch completes still
+                    // ends the turn at this boundary (contract B2): the running
+                    // call's receipt is truthful (it ran), and remaining
+                    // siblings are discarded with not-executed receipts on the
+                    // next loop iteration's pre-dispatch check.
+                    let cancelled_after_execution =
+                        cancellation.is_cancelled() || cancellation.message_stop_requested();
+                    if !self.tool_host.owns_receipts() && !engine_spawn {
+                        // R2 (F.3): non-owning hosts do not run the serving
+                        // boundary, so apply the same policy here BEFORE the
+                        // journal emit and the model push. The seam's storage
+                        // writers then redact identically on both backends, so
+                        // the live model view equals the journal/resumed view
+                        // (spans out of model context, announced). Owning hosts
+                        // already served the result; do not re-apply.
+                        crate::tools::redact::serve_tool_result(&mut result);
+                        self.journal.emit(
+                            "tool_result",
+                            serde_json::json!({
+                                "call_id": result.call_id,
+                                "name": result.name,
+                                "status": result.status,
+                                "executed": result.executed,
+                                "error_kind": result.error_kind,
+                                "text": result.text,
+                                "meta": result.meta,
+                                "turn_id": turn_id,
+                            }),
+                        )?;
+                    }
+                    self.messages.push(ChatMessage {
+                        role: "tool".into(),
+                        content: result.text.clone(),
+                        tool_call_id: Some(result.call_id.clone()),
+                        tool_name: Some(result.name.clone()),
+                        tool_calls: None,
+                        ..Default::default()
+                    });
+                    // H1 observation: the batch entered Execute at the first
+                    // settled dispatch; each receipt advances the sibling
+                    // receipt observation on the same Execute variant (the
+                    // action/receipt rows are already durable when control
+                    // returns from a receipt-owning host).
+                    receipts = receipts.saturating_add(1);
+                    self.observe_phase(&mut emit, TurnPhase::Execute, receipts)?;
+                    let abort_siblings = result.executed
+                        && result.status == crate::tools::ToolStatus::Failed
+                        && !matches!(
+                            result.error_kind,
+                            Some(
+                                crate::tools::ToolErrorKind::Arguments
+                                    | crate::tools::ToolErrorKind::Permission
+                                    | crate::tools::ToolErrorKind::Approval
+                                    | crate::tools::ToolErrorKind::Constraint
+                            )
+                        );
+                    emit(EngineEvent::ToolResult(result));
+                    if cancelled_after_execution {
+                        if call_index + 1 < tool_calls.len() {
+                            let discarded = tool_calls[call_index + 1..]
+                                .iter()
+                                .map(|pending| pending.id.clone())
+                                .collect::<Vec<_>>();
+                            self.record_unexecuted_calls(
+                                &tool_calls[call_index + 1..],
+                                cancellation,
+                                turn_id,
+                                &mut emit,
+                                &mut receipts,
+                            )
+                            .await?;
+                            return self.cancel_turn_with_facts(
+                                &text, &facts, turn_id, receipts, &mut emit, discarded,
+                            );
+                        }
+                        return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                    }
+                    if abort_siblings {
+                        self.record_unexecuted_calls(
+                            &tool_calls[call_index + 1..],
+                            cancellation,
+                            turn_id,
+                            &mut emit,
+                            &mut receipts,
+                        )
+                        .await?;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if cancellation.message_stop_requested() {
+                return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+            }
+            // Leave steering queued if no follow-up request can read it.
+            if iteration + 1 < MAX_TOOL_ITERATIONS
+                && budget
+                    .check((iteration + 1) as u32, requests, started)
+                    .is_none()
+                && self.steering_port.has_pending().await?
+            {
+                let mut boundary_assistant = serde_json::json!({
+                    "text": iteration_text,
+                    "turn_id": turn_id,
+                    "steer_boundary": true,
+                    "thinking": thinking,
+                    "thinking_signature": thinking_signature,
+                    "usage": facts.usage,
+                    "finish_metadata": finish_metadata,
+                });
+                if !facts.artifacts.is_empty() {
+                    boundary_assistant["provider_artifacts"] = serde_json::json!(facts.artifacts);
+                }
+                self.journal.emit("assistant", boundary_assistant)?;
+                self.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: iteration_text.clone(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    ..Default::default()
+                });
+                text.commit();
+                facts.commit();
+                // Seam C (contract B5): cancellation linearizes before the
+                // claim. If it won, the turn ends with the steer-boundary
+                // assistant durable, empty salvage, and the queue untouched.
+                match self
+                    .inject_steering(turn_id, "C", cancellation, &mut emit)
+                    .await?
+                {
+                    SeamOutcome::Cancelled => {
+                        return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                    }
+                    SeamOutcome::Injected => continue,
+                    // The pending item was edited away or cancelled between
+                    // the hint and the claim. The steer-boundary assistant is
+                    // already the durable final answer: end the turn without
+                    // an empty follow-up request or a second assistant row.
+                    // The Empty arm falls through to the review hook below —
+                    // Python falls through an empty message_end into review.
+                    SeamOutcome::Empty => {
+                        boundary_final = true;
+                    }
+                }
+            }
+            // M8a: the completion review runs AFTER Seam-C and BEFORE the
+            // terminal, covering BOTH no-calls exits (the Empty arm above and
+            // the normal exit below). When review is enabled the reviewed
+            // answer is journaled first (`loop.py:904` journals the assistant
+            // BEFORE `_review_completion` at `:1022`), the review rows follow,
+            // then the continuation/wait notes — review rows always before any
+            // continuation note. A `needs_work` verdict respins the SAME turn
+            // with continuous requests/budget axes; blocked/unverified end it.
+            if self.review.enabled {
+                if !boundary_final {
+                    let mut review_assistant = serde_json::json!({
+                        "text": iteration_text,
+                        "turn_id": turn_id,
+                        "thinking": thinking,
+                        "thinking_signature": thinking_signature,
+                        "usage": facts.usage,
+                        "finish_metadata": finish_metadata,
+                    });
+                    if !facts.artifacts.is_empty() {
+                        review_assistant["provider_artifacts"] = serde_json::json!(facts.artifacts);
+                    }
+                    self.journal.emit("assistant", review_assistant)?;
+                    self.messages.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: iteration_text.clone(),
+                        tool_call_id: None,
+                        tool_calls: None,
+                        ..Default::default()
+                    });
+                    text.commit();
+                    facts.commit();
+                    boundary_final = true;
+                }
+                final_text = iteration_text;
+                match self
+                    .completion_review(
+                        turn_id,
+                        &final_text,
+                        turn_start_n,
+                        cancellation,
+                        &mut completion_reviews,
+                        &mut requests,
+                    )
+                    .await?
+                {
+                    ReviewFlow::Cancel => {
+                        return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                    }
+                    ReviewFlow::Continue => continue,
+                    ReviewFlow::End(reason) => stop_reason = reason,
+                }
+            } else {
+                final_text = iteration_text;
+            }
+            completed = true;
+            break;
+        }
+        if !completed {
+            return self.fail_turn_with_artifacts(
+                EngineError::TurnFailed {
+                    reason: "engine continuation did not complete".into(),
+                },
+                turn_id,
+                &text.salvage,
+                &facts,
+                receipts,
+                &mut emit,
+            );
+        }
+
+        if !boundary_final {
+            let mut final_assistant = serde_json::json!({
+                "text": final_text,
+                "turn_id": turn_id,
+                "thinking": thinking,
+                "thinking_signature": thinking_signature,
+                "usage": facts.usage,
+                "finish_metadata": finish_metadata,
+            });
+            if !facts.artifacts.is_empty() {
+                final_assistant["provider_artifacts"] = serde_json::json!(facts.artifacts);
+            }
+            self.journal.emit("assistant", final_assistant)?;
+            self.messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: final_text,
+                tool_call_id: None,
+                tool_calls: None,
+                ..Default::default()
+            });
+        }
+        emit(EngineEvent::AssistantCommitted {
+            text: text.observed,
+        });
+        // H1 observation: the terminal is decided; Closing is emitted
+        // immediately before its witness `turn_end` row (journal_n 5 on the
+        // clean turn).
+        self.observe_phase(&mut emit, TurnPhase::Closing, receipts)?;
+        self.journal.emit(
+            "turn_end",
+            serde_json::json!({ "reason": stop_reason, "turn_id": turn_id }),
+        )?;
+        emit(EngineEvent::TurnEnded {
+            reason: stop_reason.into(),
+        });
+        // M8a: the completion review can end the turn with `blocked` /
+        // `unverified` through this same terminal. The live observation must
+        // stay consistent with the durable projection (`engine_event.rs`
+        // maps any non-`done` turn_end reason to Failed; the review tests
+        // pin the projection). A `done` stop stays Complete byte-identically.
+        if stop_reason == "done" {
+            self.observe_phase(&mut emit, TurnPhase::Complete, receipts)?;
+        } else {
+            self.observe_phase(&mut emit, TurnPhase::Failed, receipts)?;
+        }
+        Ok(())
+    }
+
+    /// M8a: run the completion review over a no-calls exit and journal its
+    /// rows (`review.py:225-429` + `loop.py:1022-1045`).
+    ///
+    /// Contract pins:
+    /// - the review row (`review` kind) is journaled ONLY on the billed path
+    ///   (Python's static gates early-return before `emit('review')` at
+    ///   `:428`; the context-gate path DOES emit at `:354`);
+    /// - every billed attempt and the fresh pass charge the loop-local
+    ///   `requests` counter exactly like a main-loop request (Python
+    ///   `client.requests += 1`);
+    /// - review-call cancellation is scoped: a parent cancel observed here
+    ///   returns [`ReviewFlow::Cancel`] and the CALLER runs the standard
+    ///   cancellation terminal — the policy never cancels anything itself;
+    /// - journal order is assistant (by the caller) → review → notes, so
+    ///   review rows always precede any continuation note.
+    ///
+    /// The per-attempt "Reviewing completion…" announcement is stream-only in
+    /// Python (`stream_cb`) and has NO Rust surface without `EngineEvent::Note`
+    /// (P4-owned); the decision is journal note rows only.
+    #[allow(clippy::too_many_arguments)]
+    async fn completion_review(
+        &mut self,
+        turn_id: &str,
+        final_text: &str,
+        turn_start_n: i64,
+        cancellation: &TurnCancellation,
+        completion_reviews: &mut u32,
+        requests: &mut u32,
+    ) -> Result<ReviewFlow, EngineError> {
+        self.journal.refresh()?;
+        let events: Vec<Value> = self
+            .journal
+            .read_all()?
+            .iter()
+            .map(crate::engine::journal_port::SessionEvent::to_value)
+            .collect();
+        let decision = review::decide(
+            &self.review,
+            &events,
+            final_text,
+            turn_start_n,
+            *completion_reviews,
+        );
+        match decision {
+            review::Decision::Skip(_) => Ok(ReviewFlow::End("done")),
+            review::Decision::Static {
+                review,
+                spends_budget,
+            } => {
+                if spends_budget {
+                    // The gate spends review budget too (review.py:277).
+                    *completion_reviews += 1;
+                }
+                // Static verdicts journal NO review row (Python returns
+                // before the emit); only the loop-level note/stop follows.
+                self.apply_review_disposition(turn_id, final_text, review, false)
+                    .await
+            }
+            review::Decision::Bill { request, fallback } => {
+                *completion_reviews += 1;
+                // Context gate (review.py:353-355): the fallback WITH the
+                // gate error is journaled as the review row and returned —
+                // no request is made, and this is never a silent skip.
+                if request.estimate > self.review.available_input() {
+                    let mut gated = fallback;
+                    gated.review_error = Some(review::CONTEXT_GATE_ERROR.to_string());
+                    return self
+                        .apply_review_disposition(turn_id, final_text, gated, true)
+                        .await;
+                }
+                let model = if request.model.is_empty() {
+                    self.model.clone()
+                } else {
+                    request.model.clone()
+                };
+                #[cfg(test)]
+                let plan = review::plan_attempts(self.review.backoff_scale);
+                #[cfg(not(test))]
+                let plan = review::plan_attempts(1.0);
+                let mut errors: Vec<String> = Vec::new();
+                let mut outcome: Option<review::ReviewOutcome> = None;
+                for attempt in plan {
+                    if !attempt.backoff.is_zero() {
+                        tokio::select! {
+                            _ = cancellation.now_cancelled() => {
+                                return Ok(ReviewFlow::Cancel);
+                            }
+                            _ = tokio::time::sleep(attempt.backoff) => {}
+                        }
+                    }
+                    // Billed: charged identically to a main-loop request
+                    // (review.py:384 → client.py:490).
+                    *requests = requests.saturating_add(1);
+                    let answer = {
+                        #[cfg(test)]
+                        let client = self.review_client.as_ref().unwrap_or(&self.client);
+                        #[cfg(not(test))]
+                        let client = &self.client;
+                        let caller = review_provider::PolicyCaller::new(client);
+                        caller
+                            .policy_call(
+                                &model,
+                                request.system,
+                                &request.payload,
+                                attempt.max_tokens,
+                                cancellation,
+                            )
+                            .await
+                    };
+                    match answer {
+                        Ok(policy_answer) => {
+                            // Python folds review usage into the session
+                            // counters; Rust has no session usage accumulator
+                            // yet (recorded in-slice) — the fact is dropped,
+                            // never mis-credited to an assistant row.
+                            let _ = policy_answer.usage;
+                            match review::accept_attempt(&policy_answer.text) {
+                                Ok(accepted) => {
+                                    outcome = Some(accepted);
+                                    break;
+                                }
+                                Err(error) => errors.push(error),
+                            }
+                        }
+                        Err(error) => {
+                            if error.cancelled {
+                                return Ok(ReviewFlow::Cancel);
+                            }
+                            errors.push(error.message);
+                        }
+                    }
+                }
+                let mut outcome =
+                    outcome.unwrap_or_else(|| review::fallback_with_error(fallback, &errors));
+                // h119 fresh-context pass: one extra billed call, fail-open.
+                if let Some(fresh_request) =
+                    review::fresh_request(&self.review, &events, final_text, turn_start_n)
+                {
+                    *requests = requests.saturating_add(1);
+                    let fresh_model = if fresh_request.model.is_empty() {
+                        self.model.clone()
+                    } else {
+                        fresh_request.model.clone()
+                    };
+                    let answer = {
+                        #[cfg(test)]
+                        let client = self.review_client.as_ref().unwrap_or(&self.client);
+                        #[cfg(not(test))]
+                        let client = &self.client;
+                        let caller = review_provider::PolicyCaller::new(client);
+                        caller
+                            .policy_call(
+                                &fresh_model,
+                                fresh_request.system,
+                                &fresh_request.payload,
+                                review::FRESH_MAX_TOKENS,
+                                cancellation,
+                            )
+                            .await
+                    };
+                    match answer {
+                        Ok(policy_answer) => {
+                            if let Some(fresh) = review::accept_fresh(&policy_answer.text) {
+                                outcome = review::merge_fresh_signal(&outcome, &fresh);
+                            }
+                        }
+                        Err(error) if error.cancelled => return Ok(ReviewFlow::Cancel),
+                        // Fail-open: an unreadable fresh answer adds nothing
+                        // and costs nothing further (review.py:184-185).
+                        Err(_) => {}
+                    }
+                }
+                self.apply_review_disposition(turn_id, final_text, outcome, true)
+                    .await
+            }
+        }
+    }
+
+    /// Journal the review row (billed path only) and the disposition note,
+    /// then map the verdict to the loop flow (`loop.py:1022-1045`). Order is
+    /// pinned: the `review` row lands BEFORE any `note` row.
+    async fn apply_review_disposition(
+        &mut self,
+        turn_id: &str,
+        final_text: &str,
+        review: review::ReviewOutcome,
+        journal_review_row: bool,
+    ) -> Result<ReviewFlow, EngineError> {
+        let disposition = review::disposition(review, final_text);
+        match disposition {
+            review::ReviewDisposition::WaitForUser { review, note } => {
+                if journal_review_row {
+                    self.journal.emit("review", review.to_fields())?;
+                }
+                self.journal.emit(
+                    "note",
+                    serde_json::json!({ "text": note, "turn_id": turn_id }),
+                )?;
+                // h101: the turn ENDS and waits for the user's answer; the
+                // stop reason stays `done` (Python leaves stop_reason unset).
+                Ok(ReviewFlow::End("done"))
+            }
+            review::ReviewDisposition::Continue { review, note } => {
+                if journal_review_row {
+                    self.journal.emit("review", review.to_fields())?;
+                }
+                self.journal.emit(
+                    "note",
+                    serde_json::json!({ "text": note, "turn_id": turn_id }),
+                )?;
+                Ok(ReviewFlow::Continue)
+            }
+            review::ReviewDisposition::Stop {
+                review,
+                reason,
+                note,
+            } => {
+                if journal_review_row {
+                    self.journal.emit("review", review.to_fields())?;
+                }
+                if let Some(note) = note {
+                    self.journal.emit(
+                        "note",
+                        serde_json::json!({ "text": note, "turn_id": turn_id }),
+                    )?;
+                }
+                Ok(ReviewFlow::End(reason))
+            }
+        }
+    }
+
+    /// Claim and journal queued steering at a seam (contract B5, Slice B).
+    ///
+    /// Items are claimed one at a time through the steering claim port, in
+    /// FIFO order. The stop check (hard cancel or message-stop) sits
+    /// immediately before every claim, so a stop observed here claims nothing
+    /// more and leaves the rest pending. For each grant:
+    ///
+    /// 1. the port has already committed the claim (the daemon journals
+    ///    `queue_claimed` before granting);
+    /// 2. the model-visible steering `user` row is appended with the grant's
+    ///    `steer_claim_id`/`steer_revision`. On failure the port is told
+    ///    (`claim_failed`) and the error propagates: nothing enters the
+    ///    transcript and no provider request follows;
+    /// 3. the text enters the transcript (the `user` row is the delivery
+    ///    fact), then the `steer` audit row is appended and the port is
+    ///    acknowledged (`delivered`). Either failing halts the turn before any
+    ///    provider request; replay derives delivery from the `user` row.
+    async fn inject_steering(
+        &mut self,
+        turn_id: &str,
+        seam: &str,
+        cancellation: &TurnCancellation,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<SeamOutcome, EngineError> {
+        let mut outcome = SeamOutcome::Empty;
+        loop {
+            #[cfg(test)]
+            if let Some(hook) = &self.seam_hook {
+                hook(seam, None);
+            }
+            if cancellation.is_now() || cancellation.message_stop_requested() {
+                return Ok(SeamOutcome::Cancelled);
+            }
+            let Some(grant) = self
+                .steering_port
+                .claim_next(SeamClaimRequest {
+                    turn_id: turn_id.into(),
+                    seam: seam.into(),
+                })
+                .await?
+            else {
+                // A stop can win while the claim is in flight. With no grant
+                // to honor, take the cancellation path, not the empty seam.
+                return Ok(if cancellation.message_stop_requested() {
+                    SeamOutcome::Cancelled
+                } else {
+                    outcome
+                });
+            };
+            let user = match self.journal.emit(
+                "user",
+                serde_json::json!({
+                    "text": grant.text,
+                    "turn_id": turn_id,
+                    "steer": true,
+                    "steer_qid": grant.qid,
+                    "steer_claim_id": grant.claim_id,
+                    "steer_revision": grant.revision,
+                    "cqid": grant.cqid,
+                    "queued_by": grant.queued_by,
+                    "origin_client": grant.origin_client,
+                    "origin_session": grant.origin_session,
+                    "has_media": grant.has_media,
+                }),
+            ) {
+                Ok(user) => user,
+                Err(error) => {
+                    // The append error is what matters; a durable port keeps
+                    // its claim recorded as explicit uncertainty.
+                    let qid = grant.qid.clone();
+                    let _ = self.steering_port.claim_failed(grant).await;
+                    return Err(EngineError::Steering {
+                        qid,
+                        detail: SteeringDetail::JournalFailure,
+                        source: error.to_string(),
+                    });
+                }
+            };
+            // The `user` row is the delivery fact. Mirror it into the
+            // transcript before the audit row so a failure below cannot leave
+            // a durable user row the in-memory view never saw.
+            self.messages.push(ChatMessage {
+                role: "user".into(),
+                content: grant.text.clone(),
+                tool_call_id: None,
+                tool_calls: None,
+                ..Default::default()
+            });
+            let delivery = SteeringDelivery {
+                qid: grant.qid.clone(),
+                claim_id: grant.claim_id.clone(),
+                revision: grant.revision,
+                turn_id: turn_id.into(),
+                seam: seam.into(),
+                user_n: user.n(),
+            };
+            if let Err(error) = self.journal.emit(
+                "steer",
+                serde_json::json!({
+                    "op": "inject",
+                    "qid": grant.qid.clone(),
+                    "cqid": grant.cqid,
+                    "claim_id": grant.claim_id,
+                    "revision": grant.revision,
+                    "turn_id": turn_id,
+                    "seam": seam,
+                }),
+            ) {
+                // Delivered regardless (the `user` row is durable); still
+                // halt before any provider request.
+                let _ = self.steering_port.delivered(delivery).await;
+                return Err(EngineError::Steering {
+                    qid: grant.qid,
+                    detail: SteeringDetail::JournalFailure,
+                    source: error.to_string(),
+                });
+            }
+            self.steering_port.delivered(delivery).await?;
+            #[cfg(test)]
+            if let Some(hook) = &self.seam_hook {
+                hook(seam, Some(&grant.qid));
+            }
+            emit(EngineEvent::SteeringInjected {
+                qid: grant.qid,
+                text: grant.text,
+                seam: seam.into(),
+            });
+            outcome = SeamOutcome::Injected;
+        }
+    }
+
+    /// One bounded retry decision shared by every provider failure stage
+    /// (setup, mid-stream transport/stall, provider-reported error). The
+    /// budget is per turn and the effect-intent guard refuses a retry once a
+    /// tool has executed (re-running it would double effects).
+    ///
+    /// Journals the same `retry` row the setup path always wrote, with the
+    /// actual stage and the conservative billing evidence. The caller owns
+    /// the terminal message: this helper never fails the turn itself.
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_after_provider_error(
+        &mut self,
+        stage: &str,
+        reason: &str,
+        class: RetryClass,
+        billing_risk: RetryBillingRisk,
+        retry_budget: &mut RetryBudget,
+        effect_intent: bool,
+        cancellation: &TurnCancellation,
+        turn_id: &str,
+    ) -> Result<RetryDisposition, EngineError> {
+        if !retry_budget.can_retry(effect_intent) {
+            return Ok(RetryDisposition::Terminal);
+        }
+        let retry_number = retry_budget.claim().expect("retry budget checked");
+        #[cfg(test)]
+        {
+            // Keep the D1 test mirror of the live budget in sync with every
+            // claim so `retry_budget()` reads the budget the turn actually used.
+            self.turn_retry_budget = Some(*retry_budget);
+        }
+        let delay = class.delay(retry_number);
+        self.journal.emit(
+            "retry",
+            serde_json::json!({
+                "turn_id": turn_id,
+                "class": class.as_str(),
+                "retry": retry_number + 1,
+                "delay_ms": delay.as_millis(),
+                "billed": billing_risk.counts_as_billed(),
+                "billing_risk": billing_risk.as_str(),
+                "stage": stage,
+                "reason": reason,
+            }),
+        )?;
+        tokio::select! {
+            _ = cancellation.now_cancelled() => Ok(RetryDisposition::Cancelled),
+            _ = tokio::time::sleep(delay) => Ok(RetryDisposition::Retry),
+        }
+    }
+
+    async fn record_unexecuted_calls(
+        &mut self,
+        calls: &[ToolCall],
+        cancellation: &TurnCancellation,
+        turn_id: &str,
+        emit: &mut impl FnMut(EngineEvent),
+        receipts: &mut u64,
+    ) -> Result<(), EngineError> {
+        for call in calls {
+            let reason = if cancellation.is_cancelled() {
+                "turn cancelled before this call"
+            } else if cancellation.message_stop_requested() {
+                "message stop requested before this call"
+            } else {
+                "sibling call failed; remaining calls aborted"
+            };
+            let mut result = self.tool_host.record_not_executed(call, reason)?;
+            if !self.tool_host.owns_receipts() {
+                // R2 (F.3): same serving policy as the dispatch branch, so a
+                // skipped sibling's live view equals its journal/resumed view.
+                crate::tools::redact::serve_tool_result(&mut result);
+                self.journal.emit(
+                    "tool_result",
+                    serde_json::json!({
+                        "call_id": result.call_id,
+                        "name": result.name,
+                        "status": result.status,
+                        "executed": false,
+                        "text": result.text,
+                        "error_kind": result.error_kind,
+                        "meta": result.meta,
+                        "turn_id": turn_id,
+                        "not_executed": true,
+                        "replan": true,
+                    }),
+                )?;
+            }
+            self.messages.push(ChatMessage {
+                role: "tool".into(),
+                content: result.text.clone(),
+                tool_call_id: Some(result.call_id.clone()),
+                tool_name: Some(result.name.clone()),
+                tool_calls: None,
+                ..Default::default()
+            });
+            // H1 observation: the not-executed receipt is durable; advance the
+            // sibling receipt observation on the Execute variant.
+            *receipts = receipts.saturating_add(1);
+            self.observe_phase(emit, TurnPhase::Execute, *receipts)?;
+            emit(EngineEvent::ToolResult(result));
+        }
+        Ok(())
+    }
+
+    fn record_provider_cancelled(
+        &mut self,
+        request_id: &str,
+        turn_id: &str,
+        stage: &str,
+    ) -> Result<(), EngineError> {
+        // Local cancellation of an open request. The remote outcome (and
+        // billing) is unknown, which the record says; it is not a response.
+        self.journal.emit(
+            "provider_cancelled",
+            serde_json::json!({
+                "request_id": request_id,
+                "turn_id": turn_id,
+                "stage": stage,
+                "outcome": "cancelled_locally_remote_outcome_unknown",
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn cancel_turn(
+        &mut self,
+        text: &TurnText,
+        facts: &TerminalFacts,
+        turn_id: &str,
+        receipts: u64,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<(), EngineError> {
+        self.cancel_turn_with_facts(text, facts, turn_id, receipts, emit, Vec::new())
+    }
+
+    fn stop_for_budget(
+        &mut self,
+        turn_id: &str,
+        axis: &str,
+        extra: Value,
+        requests: u32,
+        receipts: u64,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<(), EngineError> {
+        // Budget checks occur between requests, after the preceding assistant
+        // message has been committed. Do not append that text a second time.
+        let mut payload = serde_json::json!({"axis": axis, "turn_id": turn_id, "requests": requests, "stopped_before_billing": true});
+        if let (Some(fields), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        self.journal.emit("budget", payload)?;
+        // H1 observation: the terminal is decided; Closing precedes turn_end.
+        self.observe_phase(emit, TurnPhase::Closing, receipts)?;
+        self.journal.emit(
+            "turn_end",
+            serde_json::json!({"reason": "budget", "axis": axis, "turn_id": turn_id}),
+        )?;
+        emit(EngineEvent::TurnEnded {
+            reason: "budget".into(),
+        });
+        self.observe_phase(emit, TurnPhase::Failed, receipts)?;
+        Ok(())
+    }
+
+    /// B4(b3): the token-cap terminal. Same durable shape as every budget
+    /// stop, with the observed total and the cap named on the row so a reader
+    /// never has to guess which sample tripped it.
+    fn stop_for_token_budget(
+        &mut self,
+        turn_id: &str,
+        used: u64,
+        cap: u64,
+        requests: u32,
+        receipts: u64,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<(), EngineError> {
+        self.stop_for_budget(
+            turn_id,
+            "tokens",
+            serde_json::json!({"tokens_used": used, "max_tokens": cap}),
+            requests,
+            receipts,
+            emit,
+        )
+    }
+
+    /// Interrupted terminal (contracts B1/B4): the journal and `self.messages`
+    /// receive only the uncommitted salvage, while `AssistantCommitted` keeps
+    /// the whole-turn observer text because clients replace their live text
+    /// with it. The terminal assistant uses the shared fixed-schema builder so
+    /// cancel and error terminals carry the same fields; it is emitted when
+    /// salvage text exists OR a retained fact (thinking/usage/artifact) is known,
+    /// so a usage-only cancel is never silently dropped. Facts-only rows are
+    /// journal-only (no empty-content model message). `partial` stays text-based;
+    /// `preserved` names `assistant_message` whenever a terminal row is durable.
+    fn cancel_turn_with_facts(
+        &mut self,
+        text: &TurnText,
+        facts: &TerminalFacts,
+        turn_id: &str,
+        receipts: u64,
+        emit: &mut impl FnMut(EngineEvent),
+        discarded: Vec<String>,
+    ) -> Result<(), EngineError> {
+        let mut preserved = text.preserved();
+        let salvage = text.salvage.as_str();
+        if !salvage.is_empty() || facts.has_retained_fact() {
+            // Contract B2: engine and recovery must agree that this assistant
+            // marks an interrupted boundary; recovery treats `interrupted: true`
+            // as durable non-dispatch evidence for skipped calls (recovery.rs).
+            self.journal.emit(
+                "assistant",
+                terminal_assistant_fields(salvage, turn_id, true, facts),
+            )?;
+            if preserved.is_empty() {
+                preserved.push("assistant_message".into());
+            }
+            if !salvage.is_empty() {
+                self.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: salvage.into(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    ..Default::default()
+                });
+            }
+        }
+        if !text.observed.is_empty() {
+            emit(EngineEvent::AssistantCommitted {
+                text: text.observed.clone(),
+            });
+        }
+        let mut terminal = serde_json::json!({
+            "reason": "interrupted",
+            "status": "cancelled",
+            "turn_id": turn_id,
+            "partial": !salvage.is_empty(),
+        });
+        if let Some(object) = terminal.as_object_mut() {
+            object.insert("preserved".into(), serde_json::json!(preserved));
+            object.insert("discarded".into(), serde_json::json!(discarded));
+        }
+        // H1 observation: the terminal is decided; Closing precedes turn_end.
+        self.observe_phase(emit, TurnPhase::Closing, receipts)?;
+        self.journal.emit("turn_end", terminal)?;
+        emit(EngineEvent::TurnEnded {
+            reason: "interrupted".into(),
+        });
+        self.observe_phase(emit, TurnPhase::Failed, receipts)?;
+        Ok(())
+    }
+
+    fn fail_turn(
+        &mut self,
+        error: EngineError,
+        turn_id: &str,
+        receipts: u64,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<(), EngineError> {
+        // Pre-stream setup failures: nothing was streamed, so no facts exist.
+        self.fail_turn_with_artifacts(
+            error,
+            turn_id,
+            "",
+            &TerminalFacts::default(),
+            receipts,
+            emit,
+        )
+    }
+
+    /// Error terminal (contract B4): shares the fixed-schema assistant builder
+    /// with the cancel path (`interrupted: false`) so both terminals carry the
+    /// same nine fields. Emitted when salvage text exists OR a retained fact
+    /// (thinking/usage/artifact) is known — a usage-only error is not silently
+    /// dropped. Finish-metadata-only errors stay unretained pending the M7
+    /// terminal-FSM slice (pinned by the existing EOF/abnormal-finish regressions).
+    ///
+    /// The `error` terminal row carries the truthful typed `stage` and the
+    /// closed `classification` as an additive pair; the `text` field stays the
+    /// byte-stable terminal message and `turn_id` is unchanged. The typed error
+    /// itself is returned as `Err` (C1 — no synthetic success).
+    fn fail_turn_with_artifacts(
+        &mut self,
+        error: EngineError,
+        turn_id: &str,
+        partial_response: &str,
+        facts: &TerminalFacts,
+        receipts: u64,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<(), EngineError> {
+        if !partial_response.is_empty() || facts.has_retained_fact() {
+            self.journal.emit(
+                "assistant",
+                terminal_assistant_fields(partial_response, turn_id, false, facts),
+            )?;
+            if !partial_response.is_empty() {
+                self.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: partial_response.into(),
+                    tool_call_id: None,
+                    tool_calls: None,
+                    ..Default::default()
+                });
+            }
+        }
+        let message = error.terminal_text();
+        self.journal.emit(
+            "error",
+            serde_json::json!({
+                "stage": error.stage().as_str(),
+                "classification": error.classification().as_str(),
+                "text": message,
+                "turn_id": turn_id,
+            }),
+        )?;
+        // H1 observation: the terminal is decided; Closing precedes turn_end.
+        self.observe_phase(emit, TurnPhase::Closing, receipts)?;
+        self.journal.emit(
+            "turn_end",
+            serde_json::json!({ "reason": "error", "turn_id": turn_id }),
+        )?;
+        emit(EngineEvent::Error {
+            message: message.to_owned(),
+        });
+        emit(EngineEvent::TurnEnded {
+            reason: "error".into(),
+        });
+        self.observe_phase(emit, TurnPhase::Failed, receipts)?;
+        Err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_b4;
+#[cfg(test)]
+mod tests_cap10;
+#[cfg(test)]
+mod tests_context_usage;
+#[cfg(test)]
+mod tests_deepthink;
+#[cfg(test)]
+mod tests_errors;
+#[cfg(test)]
+mod tests_f6a3;
+#[cfg(test)]
+mod tests_m6_engine;
+#[cfg(test)]
+mod tests_m8a;
+#[cfg(test)]
+mod tests_native_seam;
+#[cfg(test)]
+mod tests_notes;
+#[cfg(test)]
+mod tests_phase;
+#[cfg(test)]
+mod tests_resume;
+#[cfg(test)]
+mod tests_subagent_exec;
+#[cfg(test)]
+mod tests_verified_effect;
+#[cfg(all(test, target_os = "linux"))]
+mod tests_w157_folder_recall;
+
+#[cfg(test)]
+mod effects_scope_advertisement_tests {
+    use super::{advertised_tool_schemas_in_scope, select_advertised_tool_schemas_in_scope};
+    use crate::tools::registry::{builtin_descriptors, EffectsScope};
+    use crate::tools::ToolEffect;
+
+    /// The advertisement is exactly the set of descriptors that are both
+    /// available and admitted by the scope — proven for every scope — and
+    /// nothing is advertised when the host enforces no boundary.
+    #[test]
+    fn advertisement_equals_available_descriptors_for_every_scope() {
+        for scope in [EffectsScope::None, EffectsScope::WriteEdit] {
+            let expected: Vec<_> = builtin_descriptors(scope)
+                .into_iter()
+                .filter(|descriptor| descriptor.available)
+                .map(|descriptor| descriptor.provider_schema())
+                .collect();
+            assert_eq!(
+                advertised_tool_schemas_in_scope(true, scope),
+                expected,
+                "scope {:?}",
+                scope
+            );
+            assert!(advertised_tool_schemas_in_scope(false, scope).is_empty());
+        }
+    }
+
+    /// No scope ever advertises a descriptor outside its closed contract, and
+    /// the default scope advertises only `read`.
+    #[test]
+    fn no_scope_advertises_outside_its_contract() {
+        let none = advertised_tool_schemas_in_scope(true, EffectsScope::None);
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].name, "read");
+
+        let write_edit = advertised_tool_schemas_in_scope(true, EffectsScope::WriteEdit);
+        let mut names: Vec<&str> = write_edit
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["edit", "read", "write"]);
+    }
+
+    /// Synthetic proof that a descriptor outside the scope is never advertised
+    /// even when it reports `available: true`.
+    #[test]
+    fn out_of_scope_available_descriptor_is_never_advertised() {
+        let mut descriptors = builtin_descriptors(EffectsScope::WriteEdit);
+        let exec = descriptors
+            .iter_mut()
+            .find(|descriptor| descriptor.name == "exec")
+            .expect("exec descriptor");
+        exec.available = true;
+        exec.reason = None;
+        assert_eq!(exec.effect, ToolEffect::Process);
+        let advertised =
+            select_advertised_tool_schemas_in_scope(true, EffectsScope::WriteEdit, descriptors);
+        assert!(advertised.iter().all(|schema| schema.name != "exec"));
+    }
+
+    /// Defensive negative control (scope mismatch): a configured `WriteEdit`
+    /// scope over a host that enforces only `None` must not lend write
+    /// authority. The stub host refuses every call; no provider request, file
+    /// effect, or network service is involved. Advertisement and the subagent
+    /// grant read the same host-intersected scope.
+    #[test]
+    fn configured_write_scope_over_a_read_only_host_lends_no_write_authority() {
+        use super::Engine;
+        use crate::journal::Journal;
+        use crate::provider::{ProviderClient, ProviderProtocol, ToolCall};
+        use crate::tools::{FsTool, RejectingToolHost, ToolHost, ToolResult};
+        use std::pin::Pin;
+
+        struct ReadOnlyStubHost;
+        impl ToolHost for ReadOnlyStubHost {
+            fn advertises_read(&self) -> bool {
+                true
+            }
+            // `advertises_effects()` keeps the trait default: EffectsScope::None.
+            fn execute<'a>(
+                &'a self,
+                call: &'a ToolCall,
+            ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+                RejectingToolHost.execute(call)
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = Engine::with_parts_spine(
+            Journal::new(home.path(), "s-mismatch").unwrap(),
+            FsTool::new(workspace.path()).unwrap(),
+            ProviderClient::with_protocol("http://127.0.0.1:9", "", ProviderProtocol::OpenAi),
+            Box::new(ReadOnlyStubHost),
+            "fixture-model",
+            None,
+        )
+        .with_effects_scope(EffectsScope::WriteEdit);
+
+        // The configured field still says WriteEdit; the host enforces None.
+        assert_eq!(engine.effects_scope, EffectsScope::WriteEdit);
+        assert_eq!(engine.effective_effects_scope(), EffectsScope::None);
+        assert!(engine
+            .project_files_for_child(engine.effective_effects_scope())
+            .is_none());
+        let names: Vec<String> = engine
+            .reasoning_request_options()
+            .tools
+            .into_iter()
+            .map(|schema| schema.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["read"],
+            "advertisement must follow the host-intersected scope"
+        );
+    }
+
+    #[test]
+    fn scoped_constructor_intersects_requested_scope_with_host_capability() {
+        use super::Engine;
+        use crate::provider::ToolCall;
+        use crate::tools::{RejectingToolHost, ToolHost, ToolResult};
+        use std::pin::Pin;
+
+        struct WriteEditHost;
+        impl ToolHost for WriteEditHost {
+            fn advertises_read(&self) -> bool {
+                true
+            }
+            fn advertises_effects(&self) -> EffectsScope {
+                EffectsScope::WriteEdit
+            }
+            fn execute<'a>(
+                &'a self,
+                call: &'a ToolCall,
+            ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+                RejectingToolHost.execute(call)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+
+        // A host that does not advertise WriteEdit cannot be widened by passing WriteEdit.
+        let narrowed = Engine::new_with_scoped_tool_host(
+            dir.path(),
+            "s-narrow",
+            workspace.path(),
+            "http://127.0.0.1:9",
+            "k",
+            "fixture-model",
+            Box::new(RejectingToolHost),
+            EffectsScope::WriteEdit,
+        )
+        .unwrap();
+        assert_eq!(narrowed.effects_scope, EffectsScope::None);
+        assert!(narrowed.reasoning_request_options().tools.is_empty());
+
+        // A WriteEdit host with EffectsScope::WriteEdit advertises exactly {read, edit, write}.
+        let scoped = Engine::new_with_scoped_tool_host(
+            dir.path(),
+            "s-scoped",
+            workspace.path(),
+            "http://127.0.0.1:9",
+            "k",
+            "fixture-model",
+            Box::new(WriteEditHost),
+            EffectsScope::WriteEdit,
+        )
+        .unwrap();
+        assert_eq!(scoped.effects_scope, EffectsScope::WriteEdit);
+        let mut names: Vec<String> = scoped
+            .reasoning_request_options()
+            .tools
+            .into_iter()
+            .map(|schema| schema.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["edit", "read", "write"]);
+    }
+}

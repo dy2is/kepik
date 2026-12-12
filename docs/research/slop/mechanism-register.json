@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "description": "Mechanisms that enforce Kepik invariants. Every entry has an owner, contract, tests, cost, and removal condition.",
+  "entries": [
+    {
+      "id": "runtime.read_only_default",
+      "owner": "kepik-daemon",
+      "contract": "The default daemon exposes the read tool and no effect-capable tool; effects remain off unless explicitly staged.",
+      "paths": [
+        "crates/kepik-daemon/src/config.rs",
+        "crates/kepik-daemon/src/daemon.rs"
+      ],
+      "tests": [
+        "config::tools_config_tests::default_tools_posture_is_read_only",
+        "daemon::tests::capabilities_report_read_only_tools_and_no_effect_families"
+      ],
+      "negative_control": "config::tools_config_tests::staged_effects_are_refused_when_tools_are_off",
+      "cost": "S",
+      "removal_condition": "Remove only when an equivalent fail-closed capability policy is engine-owned, tested, and the read-only default is no longer a product safety boundary."
+    },
+    {
+      "id": "context.spine_default",
+      "owner": "kepik-core",
+      "contract": "The context and memory spine is enabled by default and remains bounded against the flat-history baseline.",
+      "paths": [
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/engine/tests_f6a3.rs"
+      ],
+      "tests": [
+        "engine::tests_f6a3::context_spine_default_is_on_and_opens_on_a_fresh_home",
+        "engine::tests_f6a3::spine_default_on_bounds_prompt_growth_and_request_count"
+      ],
+      "negative_control": "engine::tests_f6a3::context_spine_explicit_off_performs_no_extra_io",
+      "cost": "M",
+      "removal_condition": "Remove only if a simpler journal-derived assembly preserves the same context invariants with equal or better measured token and request cost."
+    },
+    {
+      "id": "completion.review",
+      "owner": "kepik-core",
+      "contract": "Completion review is optional, bounded, and cannot be represented as provider evidence when the engine has no qualifying effects or receipts.",
+      "paths": [
+        "crates/kepik-core/src/engine/review.rs",
+        "crates/kepik-daemon/src/config.rs"
+      ],
+      "tests": [
+        "engine::tests_m8a::fresh_review_sees_no_conversation_and_needs_work_from_fresh_wins",
+        "daemon::tests::completion_review_is_plumbed_and_off_by_default"
+      ],
+      "negative_control": "daemon::tests::completion_review_is_plumbed_and_off_by_default",
+      "cost": "M",
+      "removal_condition": "Remove only when the deterministic completion contract supplies equivalent or stronger evidence, including an honest blocked and unverified outcome."
+    },
+    {
+      "id": "quality.mechanism_register",
+      "owner": "repository tooling",
+      "contract": "Every enforcement mechanism declares an owner, invariant, tests, negative control, cost, and removal condition; the Rust test suite rejects incomplete entries.",
+      "paths": [
+        "docs/research/slop/mechanism-register.json",
+        "crates/kepik-core/tests/anti_slop_register.rs"
+      ],
+      "tests": [
+        "anti_slop_register::mechanism_register_is_complete_and_every_path_exists"
+      ],
+      "negative_control": "anti_slop_register::mechanism_register_rejects_incomplete_entries (missing owner, bad cost, empty tests, blank contract, missing path, duplicate id)",
+      "cost": "S",
+      "removal_condition": "Remove when KD4 formalizes a registry with equal enforcement, or when no mechanism is added without an owner and removal condition."
+    },
+    {
+      "id": "quality.symptom_matrix",
+      "owner": "repository tooling",
+      "contract": "Every symptom in the verified taxonomy has exactly one disposition row. Addressed and partial rows name plan ids AND cite evidence naming a test; deferred rows name a trigger; out-of-scope rows name an owner. A plan id alone is never evidence that a mechanism exists. Checked by the Rust suite.",
+      "paths": [
+        "docs/research/slop/symptom-matrix.json",
+        "crates/kepik-core/tests/anti_slop_register.rs",
+        "docs/research/slop/SLOP-SYMPTOMS.md"
+      ],
+      "tests": [
+        "anti_slop_register::every_taxonomy_symptom_has_a_disposition"
+      ],
+      "negative_control": "anti_slop_register::symptom_matrix_rejects_gaps_and_unowned_rows (missing row, addressed without plan id, addressed without evidence, partial with blank evidence, unknown symptom, deferred without trigger, out-of-scope without owner, duplicate coverage)",
+      "cost": "S",
+      "removal_condition": "Remove when the taxonomy is frozen and every row is either permanently addressed or owned by another tracked workstream."
+    },
+    {
+      "id": "quality.nonzero_collection",
+      "owner": "kepik-core",
+      "contract": "A green test run verifies a turn only when it collected at least one test: a filter that matches nothing exits 0 and prints a green line, so zero-collected output is never verification evidence.",
+      "paths": [
+        "crates/kepik-core/src/memory/evidence.rs",
+        "crates/kepik-core/src/engine/review.rs",
+        "crates/kepik-core/src/engine/verified_effect.rs"
+      ],
+      "tests": [
+        "memory::evidence::tests::a_zero_collected_run_is_not_evidence"
+      ],
+      "negative_control": "memory::evidence::tests::a_zero_collected_run_is_not_evidence: `running 0 tests` / `test result: ok. 0 passed` must not count",
+      "cost": "S",
+      "removal_condition": "Remove when every test obligation carries an engine CheckReceipt with a parsed collected count, making output-text inference unnecessary."
+    },
+    {
+      "id": "quality.authoritative_exit_status",
+      "owner": "kepik-core",
+      "contract": "A test receipt verifies a turn only when the command directly invokes a test runner and the recorded exit status belongs to that program: a mere mention inside a string, a pipeline, or a boolean-or is never verification evidence. All three completion decision paths share ONE implementation of the marker predicates; a second copy is a defect, not a convenience.",
+      "paths": [
+        "crates/kepik-core/src/memory/evidence.rs",
+        "crates/kepik-core/src/engine/review.rs",
+        "crates/kepik-core/src/engine/verified_effect.rs",
+        "crates/kepik-core/src/memory/workstate_projection.rs"
+      ],
+      "tests": [
+        "memory::evidence::tests::only_direct_test_invocations_count",
+        "memory::evidence::tests::piped_test_commands_have_no_authoritative_exit_status",
+        "engine::tests_m8a::printed_test_claim_does_not_skip_review",
+        "engine::tests_m8a::piped_test_command_does_not_skip_review",
+        "memory::workstate_projection::tests::workstate_verify_refuses_spoofed_and_masked_commands",
+        "memory::workstate_projection::tests::a_c0_separator_does_not_turn_a_zero_test_marker_into_a_failure"
+      ],
+      "negative_control": "memory::workstate_projection::tests::workstate_verify_refuses_spoofed_and_masked_commands: the task-verified projection is a third completion decision path and must refuse the same spoofs",
+      "cost": "S",
+      "removal_condition": "Remove when every test obligation is satisfied by an engine CheckReceipt with a parsed collected count, making text-and-exit-code inference unnecessary."
+    },
+    {
+      "id": "quality.phase1_core",
+      "owner": "kepik-core",
+      "contract": "Pure quality policy: schema registration, deterministic tier table, classifier, and verdict/row contracts. Quality journal kinds are recognized by prefix and never enter the model context digest.",
+      "paths": [
+        "crates/kepik-core/src/quality/mod.rs",
+        "crates/kepik-core/src/quality/schema.rs",
+        "crates/kepik-core/src/quality/tier.rs",
+        "crates/kepik-core/src/quality/verdict.rs",
+        "crates/kepik-core/src/quality/row.rs",
+        "crates/kepik-core/src/quality/classify.rs",
+        "crates/kepik-types/src/lib.rs",
+        "crates/kepik-core/src/memory/context_assembly.rs"
+      ],
+      "tests": [
+        "memory::context_assembly::tests::quality_rows_never_enter_the_episode_digest",
+        "quality::tests::quality_mode_spellings_round_trip"
+      ],
+      "negative_control": "memory::context_assembly::tests::quality_rows_never_enter_the_episode_digest: a quality row carrying a reason must not appear in the digest",
+      "cost": "S",
+      "removal_condition": "Remove the temporary module-level dead-code allowance when the engine quality gate consumes the done-guard API; remove the module only if an equivalent engine-owned contract replaces both the CLI fold and the gate."
+    },
+    {
+      "id": "cli.quality_report",
+      "owner": "kepik-cli",
+      "contract": "Read-only fold of quality journal rows: a session with no quality rows is legacy_no_policy or off_no_policy, never Pass; classify is a proposal, never the gate's authority.",
+      "paths": [
+        "crates/kepik-cli/src/quality.rs",
+        "crates/kepik-cli/src/output.rs",
+        "crates/kepik-cli/src/main.rs"
+      ],
+      "tests": [
+        "quality::tests::legacy_session_is_no_policy",
+        "quality::tests::plan_without_verdict_is_not_pass",
+        "quality::tests::session_report_is_not_gate_report"
+      ],
+      "negative_control": "quality::tests::legacy_session_is_no_policy: no rows must never fold to pass",
+      "cost": "S",
+      "removal_condition": "Remove if the report is folded into a first-class engine report with the same no-false-Pass guarantees and no model-authored verdict."
+    },
+    {
+      "id": "engine.no_progress_detector",
+      "owner": "kepik-core",
+      "contract": "A continuation that requests the same effect with identical canonical arguments cannot change state: after one tolerated exact repeat, the turn ends with a no-progress reason instead of spending its remaining step budget. Inspection tools and changed arguments are never treated as a loop.",
+      "paths": [
+        "crates/kepik-core/src/engine/no_progress.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/tools/model.rs"
+      ],
+      "tests": [
+        "engine::no_progress::tests::one_exact_repeat_is_tolerated_and_the_second_trips",
+        "engine::no_progress::tests::inspection_repeats_are_not_a_loop",
+        "engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress"
+      ],
+      "negative_control": "engine::tests_errors::changing_arguments_is_progress_not_a_loop: distinct arguments must reach the step cap, not report a loop",
+      "cost": "S",
+      "removal_condition": "Remove if a state-hash-based progress check subsumes fingerprint comparison with equal or better precision on measured runs."
+    },
+    {
+      "id": "daemon.request_not_lost_mid_turn",
+      "owner": "kepik-daemon",
+      "contract": "A request that arrives while a turn is running never starts a concurrent turn, is never silently dropped, and never silently replaces the active objective: the refusal names the queue path, and that path accepts the text as a durable queue item.",
+      "paths": [
+        "crates/kepik-daemon/src/actor.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs"
+      ],
+      "tests": [
+        "daemon::tests::chat_during_a_running_turn_is_refused_with_a_queue_path_that_accepts_it"
+      ],
+      "negative_control": "daemon::tests::chat_during_a_running_turn_is_refused_with_a_queue_path_that_accepts_it: the queued text must appear as a durable item, not merely be acknowledged",
+      "cost": "S",
+      "removal_condition": "Remove when the daemon reconciles mid-turn requests itself (queue or explicit supersede recorded as a decision row) with the same no-loss guarantee."
+    },
+    {
+      "id": "daemon.controlled_shutdown",
+      "owner": "kepik-daemon",
+      "contract": "A shutdown request answers its caller, drains actors, and closes connections through the same path as an external shutdown signal; restart and update remain refused without recovery gates.",
+      "paths": [
+        "crates/kepik-daemon/src/daemon.rs"
+      ],
+      "tests": [
+        "daemon::tests::shutdown_rpc_stops_the_serve_loop_and_restart_and_update_stay_unavailable"
+      ],
+      "negative_control": "daemon::tests::shutdown_rpc_stops_the_serve_loop_and_restart_and_update_stay_unavailable",
+      "cost": "S",
+      "removal_condition": "Remove only when a replacement lifecycle controller preserves drain ordering, response durability, and explicit refusal of ungated recovery operations."
+    },
+    {
+      "id": "sandbox.journal_write_boundary",
+      "owner": "kepik-core",
+      "contract": "A model-run shell cannot append, rewrite, truncate, unlink or create sibling rows in the daemon state tree, and the engine's journal bytes survive bit-for-bit. The boundary is proven by attempted mutations against a real bubblewrap sandbox, not by asserting that the state path is invisible.",
+      "paths": [
+        "crates/kepik-core/src/tools/sandbox.rs",
+        "crates/kepik-core/tests/m6_sandbox.rs"
+      ],
+      "tests": [
+        "m6_sandbox::real_bwrap_refuses_journal_mutation_and_the_engine_bytes_survive"
+      ],
+      "negative_control": "m6_sandbox::real_bwrap_refuses_journal_mutation_and_the_engine_bytes_survive: binding the state tree writable kills the test at the visibility probe (exit 30) and, with that probe removed, at the fabricated-append probe (exit 31). The in-sandbox positive control must still write into the workspace, so a sandbox that broke every command cannot pass.",
+      "cost": "S",
+      "removal_condition": "Remove only when a replacement containment test attempts the same five mutation classes against the real sandbox and additionally proves the journal-integrity audit detects an out-of-band row, closing the same-uid residual risk this test records."
+    }
+  ]
+}

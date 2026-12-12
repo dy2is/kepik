@@ -1,0 +1,11 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "S5: _structured_ledger composition oracle (context.py:1917-1958) — oracle/probe_fold_gate.py + probe_fold_gate2.py + make_fixtures.py, fresh disposable KERN_HOME under /var/tmp",
+ "src_sha256": "a3e2841c594307e2fe02b5aafc6d03a62835496241651450ccc59a5c7c4934af",
+ "copied_sha256": "a3e2841c594307e2fe02b5aafc6d03a62835496241651450ccc59a5c7c4934af",
+ "normalization": "verbatim copy (no home paths, no private ids)",
+ "cases": {
+  "cases.json": "span_example decisions/claims separation; cap_example 45 inputs with one exact duplicate -> 40 (first/last three); composition_rule; 19-char Python whitespace table"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

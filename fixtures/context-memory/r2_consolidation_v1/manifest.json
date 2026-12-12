@@ -1,0 +1,11 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "S6: R2 consolidation oracle (workstate.py:3236-3363) — oracle/probe_fold_gate.py + probe_fold_gate2.py + make_fixtures.py, fresh disposable KERN_HOME under /var/tmp (KERN_LOCAL=1, KERN_SANDBOX=0)",
+ "src_sha256": "a53dba5693b8aa006d849de056035fe0d7350b953b0ef0a7f3a3a17fc014afbe",
+ "copied_sha256": "a53dba5693b8aa006d849de056035fe0d7350b953b0ef0a7f3a3a17fc014afbe",
+ "normalization": "verbatim copy (no home paths, no private ids; the session id is normalized to <SID> by the oracle)",
+ "cases": {
+  "cases.json": "R2 consolidation expectations: receipt_facts (verified + receipt fact + session digest, strict no-op on the second run, assistant claim and ls -la absent), recipes (failure -> success pairing, exact text/key), max_promotions_cap (8 verified commands capped at the shared 6-slot budget), throttle/disabled boundary reports, constants (caps, windows, key and text templates, kinds)"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

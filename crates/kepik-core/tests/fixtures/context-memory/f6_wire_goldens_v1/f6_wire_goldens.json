@@ -1,0 +1,420 @@
+{
+  "schema": "kern.compat.f6-wire-goldens/1",
+  "fixture": "f6_wire_goldens_v1",
+  "scenario": "role_mapping_v1 pins+history+tail+evidence, 2 cache seats",
+  "note": "Pinned F6a2 goldens. Scenario built by context_pipeline::fixture; wire bodies captured through the loopback fixture server. assets are acceptance evidence, not release approval.",
+  "mapper": {
+    "system": "You are kern",
+    "messages": [
+      {
+        "role": "system",
+        "content": "[]"
+      },
+      {
+        "role": "user",
+        "content": "<work-anchor version=\"7f1e\">first question</work-anchor>"
+      },
+      {
+        "role": "user",
+        "content": "<pinned-facts>\n- [PIN note: p1] keep the anchor stable\n</pinned-facts>"
+      },
+      {
+        "role": "user",
+        "content": "first question"
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_9",
+            "name": "read",
+            "arguments": {
+              "path": "a.rs"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": "1:10 fn main() {}",
+        "tool_call_id": "call_9"
+      },
+      {
+        "role": "assistant",
+        "content": "done"
+      },
+      {
+        "role": "user",
+        "content": "second question"
+      },
+      {
+        "role": "user",
+        "content": "<execution-evidence>\n- read a.rs: ok\n</execution-evidence>"
+      },
+      {
+        "role": "system",
+        "content": "known:\n- tests pass"
+      },
+      {
+        "role": "user",
+        "content": "<work-state>turn 42</work-state>"
+      }
+    ],
+    "cache_breakpoints": [
+      1,
+      7
+    ]
+  },
+  "legacy_off": {
+    "openai_chat_off": {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "system",
+          "content": "[]"
+        },
+        {
+          "role": "system",
+          "content": "You are kern"
+        },
+        {
+          "role": "system",
+          "content": "<work-anchor version=\"7f1e\">first question</work-anchor>"
+        },
+        {
+          "role": "user",
+          "content": "<pinned-facts>\n- [PIN note: p1] keep the anchor stable\n</pinned-facts>"
+        },
+        {
+          "role": "user",
+          "content": "first question"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_9",
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": "{\"path\":\"a.rs\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "1:10 fn main() {}",
+          "tool_call_id": "call_9"
+        },
+        {
+          "role": "assistant",
+          "content": "done"
+        },
+        {
+          "role": "user",
+          "content": "second question"
+        },
+        {
+          "role": "user",
+          "content": "<execution-evidence>\n- read a.rs: ok\n</execution-evidence>"
+        },
+        {
+          "role": "system",
+          "content": "known:\n- tests pass"
+        },
+        {
+          "role": "user",
+          "content": "<work-state>turn 42</work-state>"
+        }
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "responses_off": {
+      "model": "fixture-model",
+      "input": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "[]"
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "You are kern"
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<work-anchor version=\"7f1e\">first question</work-anchor>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<pinned-facts>\n- [PIN note: p1] keep the anchor stable\n</pinned-facts>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "first question"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_9",
+              "name": "read",
+              "arguments": {
+                "path": "a.rs"
+              }
+            }
+          ]
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "call_9",
+          "output": "1:10 fn main() {}"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "done"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "second question"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<execution-evidence>\n- read a.rs: ok\n</execution-evidence>"
+            }
+          ]
+        },
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "known:\n- tests pass"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<work-state>turn 42</work-state>"
+            }
+          ]
+        }
+      ],
+      "stream": true
+    },
+    "anthropic_off": {
+      "model": "fixture-model",
+      "max_tokens": 8192,
+      "stream": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<pinned-facts>\n- [PIN note: p1] keep the anchor stable\n</pinned-facts>"
+            },
+            {
+              "type": "text",
+              "text": "first question"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "call_9",
+              "name": "read",
+              "input": {
+                "path": "a.rs"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "call_9",
+              "content": "1:10 fn main() {}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "done"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "second question"
+            },
+            {
+              "type": "text",
+              "text": "<execution-evidence>\n- read a.rs: ok\n</execution-evidence>"
+            },
+            {
+              "type": "text",
+              "text": "<work-state>turn 42</work-state>"
+            }
+          ]
+        }
+      ],
+      "system": "[]\n\nYou are kern\n\n<work-anchor version=\"7f1e\">first question</work-anchor>\n\nknown:\n- tests pass"
+    },
+    "gemini_off": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "<pinned-facts>\n- [PIN note: p1] keep the anchor stable\n</pinned-facts>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "first question"
+            }
+          ]
+        },
+        {
+          "role": "model",
+          "parts": [
+            {
+              "functionCall": {
+                "name": "read",
+                "args": {
+                  "path": "a.rs"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "call_9",
+                "response": {
+                  "content": "1:10 fn main() {}"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "model",
+          "parts": [
+            {
+              "text": "done"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "second question"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "<execution-evidence>\n- read a.rs: ok\n</execution-evidence>"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "<work-state>turn 42</work-state>"
+            }
+          ]
+        }
+      ],
+      "generationConfig": {
+        "maxOutputTokens": 8192
+      },
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "[]"
+          },
+          {
+            "text": "You are kern"
+          },
+          {
+            "text": "<work-anchor version=\"7f1e\">first question</work-anchor>"
+          },
+          {
+            "text": "known:\n- tests pass"
+          }
+        ]
+      }
+    }
+  }
+}

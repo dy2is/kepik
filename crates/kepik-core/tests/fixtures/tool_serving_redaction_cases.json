@@ -1,0 +1,211 @@
+{
+  "schema": "kepik.compat.tool-serving/1",
+  "cases": [
+    {
+      "id": "plain/off",
+      "input": "plain file bytes",
+      "patterns_enabled": false,
+      "text": "plain file bytes",
+      "meta": {}
+    },
+    {
+      "id": "plain/on",
+      "input": "plain file bytes",
+      "patterns_enabled": true,
+      "text": "plain file bytes",
+      "meta": {}
+    },
+    {
+      "id": "pattern_only/off",
+      "input": "token sk-<SK>",
+      "patterns_enabled": false,
+      "text": "token sk-<SK>",
+      "meta": {}
+    },
+    {
+      "id": "pattern_only/on",
+      "input": "token sk-<SK>",
+      "patterns_enabled": true,
+      "text": "token [redacted-by-kern]\n[kern: served content was modified before delivery (secret-patterns) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-patterns"
+      }
+    },
+    {
+      "id": "span_only/off",
+      "input": "before [secret]hidden[/secret] after",
+      "patterns_enabled": false,
+      "text": "before [redacted:secret-marked-by-user] after\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-marked"
+      }
+    },
+    {
+      "id": "span_only/on",
+      "input": "before [secret]hidden[/secret] after",
+      "patterns_enabled": true,
+      "text": "before [redacted:secret-marked-by-user] after\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-marked"
+      }
+    },
+    {
+      "id": "span_and_pattern/off",
+      "input": "[secret]x[/secret] sk-<SK>",
+      "patterns_enabled": false,
+      "text": "[redacted:secret-marked-by-user] sk-<SK>\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-marked"
+      }
+    },
+    {
+      "id": "span_and_pattern/on",
+      "input": "[secret]x[/secret] sk-<SK>",
+      "patterns_enabled": true,
+      "text": "[redacted:secret-marked-by-user] [redacted-by-kern]\n[kern: served content was modified before delivery (secret-marked+secret-patterns) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-marked+secret-patterns"
+      }
+    },
+    {
+      "id": "secret_file/off",
+      "input": "password = \"hunter2xxxxxxxxxx\"\ntoken = \"sk-<SKUP>\"\nplain = 1\n",
+      "patterns_enabled": false,
+      "text": "password = \"hunter2xxxxxxxxxx\"\ntoken = \"sk-<SKUP>\"\nplain = 1\n",
+      "meta": {}
+    },
+    {
+      "id": "secret_file/on",
+      "input": "password = \"hunter2xxxxxxxxxx\"\ntoken = \"sk-<SKUP>\"\nplain = 1\n",
+      "patterns_enabled": true,
+      "text": "password = \"[redacted-by-kern]\"\ntoken = \"[redacted-by-kern]\"\nplain = 1\n\n[kern: served content was modified before delivery (secret-patterns) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-patterns"
+      }
+    },
+    {
+      "id": "bearer/off",
+      "input": "Bearer <BEARER>",
+      "patterns_enabled": false,
+      "text": "Bearer <BEARER>",
+      "meta": {}
+    },
+    {
+      "id": "bearer/on",
+      "input": "Bearer <BEARER>",
+      "patterns_enabled": true,
+      "text": "[redacted-by-kern]\n[kern: served content was modified before delivery (secret-patterns) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-patterns"
+      }
+    },
+    {
+      "id": "key_value/off",
+      "input": "api_key=abcdefghijklmnopqrst",
+      "patterns_enabled": false,
+      "text": "api_key=abcdefghijklmnopqrst",
+      "meta": {}
+    },
+    {
+      "id": "key_value/on",
+      "input": "api_key=abcdefghijklmnopqrst",
+      "patterns_enabled": true,
+      "text": "api_key=[redacted-by-kern]\n[kern: served content was modified before delivery (secret-patterns) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-patterns"
+      }
+    },
+    {
+      "id": "short_token/off",
+      "input": "sk-short",
+      "patterns_enabled": false,
+      "text": "sk-short",
+      "meta": {}
+    },
+    {
+      "id": "short_token/on",
+      "input": "sk-short",
+      "patterns_enabled": true,
+      "text": "sk-short",
+      "meta": {}
+    },
+    {
+      "id": "control_separator/off",
+      "input": "bearer\u001c<BEARER>",
+      "patterns_enabled": false,
+      "text": "bearer\u001c<BEARER>",
+      "meta": {}
+    },
+    {
+      "id": "control_separator/on",
+      "input": "bearer\u001c<BEARER>",
+      "patterns_enabled": true,
+      "text": "[redacted-by-kern]\n[kern: served content was modified before delivery (secret-patterns) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-patterns"
+      }
+    },
+    {
+      "id": "non_ascii/off",
+      "input": "lambda [secret]x[/secret] umlaut",
+      "patterns_enabled": false,
+      "text": "lambda [redacted:secret-marked-by-user] umlaut\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-marked"
+      }
+    },
+    {
+      "id": "non_ascii/on",
+      "input": "lambda [secret]x[/secret] umlaut",
+      "patterns_enabled": true,
+      "text": "lambda [redacted:secret-marked-by-user] umlaut\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-marked"
+      }
+    },
+    {
+      "id": "private_key/off",
+      "input": "-----BEGIN <KEYTYPE> PRIVATE KEY-----\nMIIE\nsecret\n-----END RSA PRIVATE KEY-----",
+      "patterns_enabled": false,
+      "text": "-----BEGIN <KEYTYPE> PRIVATE KEY-----\nMIIE\nsecret\n-----END RSA PRIVATE KEY-----",
+      "meta": {}
+    },
+    {
+      "id": "private_key/on",
+      "input": "-----BEGIN <KEYTYPE> PRIVATE KEY-----\nMIIE\nsecret\n-----END RSA PRIVATE KEY-----",
+      "patterns_enabled": true,
+      "text": "[redacted-by-kern]\n[kern: served content was modified before delivery (secret-patterns) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {
+        "redacted": "secret-patterns"
+      }
+    },
+    {
+      "id": "already_served/off",
+      "input": "a [redacted:secret-marked-by-user] b\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "patterns_enabled": false,
+      "text": "a [redacted:secret-marked-by-user] b\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {}
+    },
+    {
+      "id": "already_served/on",
+      "input": "a [redacted:secret-marked-by-user] b\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "patterns_enabled": true,
+      "text": "a [redacted:secret-marked-by-user] b\n[kern: served content was modified before delivery (secret-marked) — it is NOT byte-identical to the file on disk; its slate/ledger coverage is marked redacted.]",
+      "meta": {}
+    },
+    {
+      "id": "empty/off",
+      "input": "",
+      "patterns_enabled": false,
+      "text": "",
+      "meta": {}
+    },
+    {
+      "id": "empty/on",
+      "input": "",
+      "patterns_enabled": true,
+      "text": "",
+      "meta": {}
+    }
+  ]
+}

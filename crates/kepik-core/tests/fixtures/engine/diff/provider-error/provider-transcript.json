@@ -1,0 +1,11 @@
+[
+  {
+    "index": 0,
+    "events": [
+      {
+        "kind": "error",
+        "error": "fixture provider failure"
+      }
+    ]
+  }
+]

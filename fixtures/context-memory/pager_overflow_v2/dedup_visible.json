@@ -1,0 +1,84 @@
+{
+ "tool_texts": [
+  "DUPLICATE-BODY wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+  "[identical to tool result #4 above — 315 bytes, not re-sent]"
+ ],
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "user",
+   "text": "q"
+  },
+  {
+   "n": 2,
+   "kind": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "d1",
+     "name": "read",
+     "arguments": {
+      "path": "f.py"
+     }
+    }
+   ]
+  },
+  {
+   "n": 3,
+   "kind": "action",
+   "call_id": "d1",
+   "name": "read",
+   "arguments": {
+    "path": "f.py"
+   }
+  },
+  {
+   "n": 4,
+   "kind": "tool_result",
+   "call_id": "d1",
+   "name": "read",
+   "text": "DUPLICATE-BODY wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+   "status": "succeeded",
+   "path": "f.py"
+  },
+  {
+   "n": 5,
+   "kind": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "d2",
+     "name": "read",
+     "arguments": {
+      "path": "f.py"
+     }
+    }
+   ]
+  },
+  {
+   "n": 6,
+   "kind": "action",
+   "call_id": "d2",
+   "name": "read",
+   "arguments": {
+    "path": "f.py"
+   }
+  },
+  {
+   "n": 7,
+   "kind": "tool_result",
+   "call_id": "d2",
+   "name": "read",
+   "text": "DUPLICATE-BODY wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+   "status": "succeeded",
+   "path": "f.py"
+  }
+ ]
+}

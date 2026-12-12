@@ -1,0 +1,570 @@
+{
+ "schema": "kern.verdict-fixture/1",
+ "source": "goldens/verdict_micro_compact.txt + verdict_view_cleared.txt + seed/canonical_events_verdict.json; run1 §B_micro_compact for the exact placeholder bytes; gate_cases: Python-oracle micro_compact boundaries (ratio 0.6/0.75-exact/0.9, min_chars equality, action-n age key, chars-vs-bytes, Unicode verdict suppression)",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": ".",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "Clear old tool bodies without losing their verdict"
+  },
+  {
+   "n": 2,
+   "kind": "user",
+   "text": "please micro-compact the old receipts"
+  },
+  {
+   "n": 3,
+   "kind": "assistant",
+   "text": "Running exc_pytest.",
+   "tool_calls": [
+    {
+     "id": "v00",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run exc_pytest"
+     }
+    }
+   ]
+  },
+  {
+   "n": 4,
+   "kind": "action",
+   "call_id": "v00",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run exc_pytest"
+   }
+  },
+  {
+   "n": 5,
+   "kind": "tool_result",
+   "call_id": "v00",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nE           AttributeError: 'ToolCard' object has no attribute 'render_strips'\n",
+   "exit_code": 0
+  },
+  {
+   "n": 6,
+   "kind": "assistant",
+   "text": "Running exc_deep.",
+   "tool_calls": [
+    {
+     "id": "v01",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run exc_deep"
+     }
+    }
+   ]
+  },
+  {
+   "n": 7,
+   "kind": "action",
+   "call_id": "v01",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run exc_deep"
+   }
+  },
+  {
+   "n": 8,
+   "kind": "tool_result",
+   "call_id": "v01",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\npkg.mod.ValueError: bad hex color #zzz\n",
+   "exit_code": 0
+  },
+  {
+   "n": 9,
+   "kind": "assistant",
+   "text": "Running fail_line.",
+   "tool_calls": [
+    {
+     "id": "v02",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run fail_line"
+     }
+    }
+   ]
+  },
+  {
+   "n": 10,
+   "kind": "action",
+   "call_id": "v02",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run fail_line"
+   }
+  },
+  {
+   "n": 11,
+   "kind": "tool_result",
+   "call_id": "v02",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nFAILED tests/test_x.py::test_y - primary_share >= 0.005\n",
+   "exit_code": 0
+  },
+  {
+   "n": 12,
+   "kind": "assistant",
+   "text": "Running summary.",
+   "tool_calls": [
+    {
+     "id": "v03",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run summary"
+     }
+    }
+   ]
+  },
+  {
+   "n": 13,
+   "kind": "action",
+   "call_id": "v03",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run summary"
+   }
+  },
+  {
+   "n": 14,
+   "kind": "tool_result",
+   "call_id": "v03",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\n3 passed in 0.42s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 15,
+   "kind": "assistant",
+   "text": "Running transition.",
+   "tool_calls": [
+    {
+     "id": "v04",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run transition"
+     }
+    }
+   ]
+  },
+  {
+   "n": 16,
+   "kind": "action",
+   "call_id": "v04",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run transition"
+   }
+  },
+  {
+   "n": 17,
+   "kind": "tool_result",
+   "call_id": "v04",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "PROBE sensitivity PASS->FAIL\n",
+   "exit_code": 0
+  },
+  {
+   "n": 18,
+   "kind": "assistant",
+   "text": "Running source_echo.",
+   "tool_calls": [
+    {
+     "id": "v05",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run source_echo"
+     }
+    }
+   ]
+  },
+  {
+   "n": 19,
+   "kind": "action",
+   "call_id": "v05",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run source_echo"
+   }
+  },
+  {
+   "n": 20,
+   "kind": "tool_result",
+   "call_id": "v05",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "except Exception:\n    pass\n",
+   "exit_code": 0
+  },
+  {
+   "n": 21,
+   "kind": "assistant",
+   "text": "Running metavar.",
+   "tool_calls": [
+    {
+     "id": "v06",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run metavar"
+     }
+    }
+   ]
+  },
+  {
+   "n": 22,
+   "kind": "action",
+   "call_id": "v06",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run metavar"
+   }
+  },
+  {
+   "n": 23,
+   "kind": "tool_result",
+   "call_id": "v06",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "prints PROBE <id> <PASS|FAIL|SKIP>\n",
+   "exit_code": 0
+  },
+  {
+   "n": 24,
+   "kind": "assistant",
+   "text": "Running many.",
+   "tool_calls": [
+    {
+     "id": "v07",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run many"
+     }
+    }
+   ]
+  },
+  {
+   "n": 25,
+   "kind": "action",
+   "call_id": "v07",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run many"
+   }
+  },
+  {
+   "n": 26,
+   "kind": "tool_result",
+   "call_id": "v07",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nValueError: alpha failure mode one\nValueError: beta failure mode two is longer\nValueError: gamma failure mode three is the longest of all\nValueError: delta failure mode four\n",
+   "exit_code": 0
+  },
+  {
+   "n": 27,
+   "kind": "assistant",
+   "text": "Running modest.",
+   "tool_calls": [
+    {
+     "id": "v08",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run modest"
+     }
+    }
+   ]
+  },
+  {
+   "n": 28,
+   "kind": "action",
+   "call_id": "v08",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run modest"
+   }
+  },
+  {
+   "n": 29,
+   "kind": "tool_result",
+   "call_id": "v08",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "probe receipt\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nALL_OK\n",
+   "exit_code": 0
+  },
+  {
+   "n": 30,
+   "kind": "assistant",
+   "text": "Running wide.",
+   "tool_calls": [
+    {
+     "id": "v09",
+     "name": "exec",
+     "arguments": {
+      "cmd": "run wide"
+     }
+    }
+   ]
+  },
+  {
+   "n": 31,
+   "kind": "action",
+   "call_id": "v09",
+   "name": "exec",
+   "arguments": {
+    "cmd": "run wide"
+   }
+  },
+  {
+   "n": 32,
+   "kind": "tool_result",
+   "call_id": "v09",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nRuntimeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+   "exit_code": 0
+  },
+  {
+   "n": 33,
+   "kind": "assistant",
+   "text": "Receipts collected."
+  },
+  {
+   "n": 34,
+   "kind": "user",
+   "text": "now clear the old ones but keep the newest verdict"
+  }
+ ],
+ "protect_n": 31,
+ "newest_n": 32,
+ "expected": {
+  "clear_min_ratio": 0.75,
+  "cleared_count": 5,
+  "cleared_first_pass": 5,
+  "cleared_second_pass": 0,
+  "cleared_with_verdict": 5,
+  "idempotent": true,
+  "mark_cleared": "Old tool result content cleared",
+  "modest_body_kept_inline": true,
+  "newest_n": 32,
+  "newest_verdict_kept": true,
+  "protect_n": 31,
+  "spill_pointers_resolve": "5/5",
+  "min_chars": 240
+ },
+ "expected_tool_texts": [
+  "[Old tool result content cleared (path/cmd preserved, ev:4) — tool `exec` target `run exc_pytest` — 1,179 bytes -> <SESSION_DIR>/scratch/t4-e2a2917159e079c495fe5b4a.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  · VERDICT: AttributeError: 'ToolCard' object has no attribute 'render_strips' read(path='<SESSION_DIR>/scratch/t4-e2a2917159e079c495fe5b4a.txt', offset=1, limit=400) brings any part back.]",
+  "[Old tool result content cleared (path/cmd preserved, ev:7) — tool `exec` target `run exc_deep` — 1,139 bytes -> <SESSION_DIR>/scratch/t7-7bea4662e1687a7ffe991baa.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  · VERDICT: pkg.mod.ValueError: bad hex color #zzz read(path='<SESSION_DIR>/scratch/t7-7bea4662e1687a7ffe991baa.txt', offset=1, limit=400) brings any part back.]",
+  "[Old tool result content cleared (path/cmd preserved, ev:10) — tool `exec` target `run fail_line` — 1,156 bytes -> <SESSION_DIR>/scratch/t10-5d1e89099cf84d94045bc965.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  · VERDICT: FAILED tests/test_x.py::test_y - primary_share >= 0.005 read(path='<SESSION_DIR>/scratch/t10-5d1e89099cf84d94045bc965.txt', offset=1, limit=400) brings any part back.]",
+  "[Old tool result content cleared (path/cmd preserved, ev:13) — tool `exec` target `run summary` — 1,118 bytes -> <SESSION_DIR>/scratch/t13-224a49f9fddae3c1871303a4.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  · VERDICT: 3 passed in 0.42s read(path='<SESSION_DIR>/scratch/t13-224a49f9fddae3c1871303a4.txt', offset=1, limit=400) brings any part back.]",
+  "PROBE sensitivity PASS->FAIL\n",
+  "except Exception:\n    pass\n",
+  "prints PROBE <id> <PASS|FAIL|SKIP>\n",
+  "[Old tool result content cleared (path/cmd preserved, ev:25) — tool `exec` target `run many` — 1,274 bytes -> <SESSION_DIR>/scratch/t25-927d5a39f6e57a55e824d6ba.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  · VERDICT: ValueError: gamma failure mode three is the longest of all · ValueError: beta failure mode two is longer · ValueError: delta failure mode four read(path='<SESSION_DIR>/scratch/t25-927d5a39f6e57a55e824d6ba.txt', offset=1, limit=400) brings any part back.]",
+  "probe receipt\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nALL_OK\n",
+  "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nRuntimeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+ ],
+ "run1_b_micro_compact": {
+  "protect_n": 19,
+  "cleared_first_pass": 1,
+  "cleared_second_pass_idempotent": 0,
+  "tool_texts_after": [
+   "[Old tool result content cleared (path/cmd preserved, ev:3) — tool `exec` target `probe.py` — 1,874 bytes -> <HOME>/sessions/<SID>/scratch/t3-9dd32640cf1b931e91528cea.txt. Head: 'exit=0 line of output line of output line of output line of output line of output line of output line of output line of'.  · VERDICT: AttributeError: property 'name' of 'ToolCard' object has no setter read(path='<HOME>/sessions/<SID>/scratch/t3-9dd32640cf1b931e91528cea.txt', offset=1, limit=400) brings any part back.]",
+   "exit=1\nTraceback (most recent call last):\n  File \"x.py\", line 1, in <module>\nModuleNotFoundError: No module named 'cairosvg'\n",
+   "small body under the ratio bar ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+   "exit=0\nALL_OK 12 passed\n",
+   "newest result nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+  ],
+  "journal_bytes_unchanged": true,
+  "note": "parity floor: exact placeholder bytes incl. the two spaces before \"· VERDICT\" and the two before read("
+ },
+ "mark_cleared": "Old tool result content cleared",
+ "clear_min_ratio": 0.75,
+ "min_chars": 240,
+ "gate_cases": [
+  {
+   "name": "ratio_exact_equality_clears",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 552,
+   "body_bytes": 552,
+   "cleared": 1,
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 552 bytes -> <HOME>/sessions/<SID>/scratch/t5-69dff878b5e9a2042def4433.txt. Head: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'.  read(path='<HOME>/sessions/<SID>/scratch/t5-69dff878b5e9a2042def4433.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 414
+  },
+  {
+   "name": "ratio_one_char_under_refuses",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 551,
+   "body_bytes": 551,
+   "cleared": 0,
+   "placeholder": null,
+   "placeholder_chars": null
+  },
+  {
+   "name": "ratio_060_clears",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 690,
+   "body_bytes": 690,
+   "cleared": 1,
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 690 bytes -> <HOME>/sessions/<SID>/scratch/t5-7bf6d302a6017735c53688e4.txt. Head: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'.  read(path='<HOME>/sessions/<SID>/scratch/t5-7bf6d302a6017735c53688e4.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 414
+  },
+  {
+   "name": "ratio_090_refuses",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 460,
+   "body_bytes": 460,
+   "cleared": 0,
+   "placeholder": null,
+   "placeholder_chars": null
+  },
+  {
+   "name": "min_chars_1200_equal_kept",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 1200,
+   "target": "xxx",
+   "body_chars": 1200,
+   "body_bytes": 1200,
+   "cleared": 0,
+   "placeholder": null,
+   "placeholder_chars": null
+  },
+  {
+   "name": "min_chars_1200_plus_one_clears",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 1200,
+   "target": "xxx",
+   "body_chars": 1201,
+   "body_bytes": 1201,
+   "cleared": 1,
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 1,201 bytes -> <HOME>/sessions/<SID>/scratch/t5-76fa544c2080e847cd46c0ab.txt. Head: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'.  read(path='<HOME>/sessions/<SID>/scratch/t5-76fa544c2080e847cd46c0ab.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 416
+  },
+  {
+   "name": "age_key_action_n_between_clears",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": 6,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 1200,
+   "body_bytes": 1200,
+   "cleared": 1,
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 1,200 bytes -> <HOME>/sessions/<SID>/scratch/t5-802df553d545f05a32ffd875.txt. Head: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'.  read(path='<HOME>/sessions/<SID>/scratch/t5-802df553d545f05a32ffd875.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 416
+  },
+  {
+   "name": "protect_n_equal_action_n_kept",
+   "body": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 5,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 1200,
+   "body_bytes": 1200,
+   "cleared": 0,
+   "placeholder": null,
+   "placeholder_chars": null
+  },
+  {
+   "name": "non_ascii_chars_gate_refuses",
+   "body": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 300,
+   "body_bytes": 600,
+   "cleared": 0,
+   "placeholder": null,
+   "placeholder_chars": null
+  },
+  {
+   "name": "non_ascii_clears_reports_chars",
+   "body": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 600,
+   "body_bytes": 1200,
+   "cleared": 1,
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 600 bytes -> <HOME>/sessions/<SID>/scratch/t5-17b9cc826ac8cbc9eb90dc2d.txt. Head: 'éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé'.  read(path='<HOME>/sessions/<SID>/scratch/t5-17b9cc826ac8cbc9eb90dc2d.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 414
+  },
+  {
+   "name": "unicode_word_class_no_verdict",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nValuéError: bad hex color\n",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 1017,
+   "body_bytes": 1018,
+   "cleared": 1,
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 1,017 bytes -> <HOME>/sessions/<SID>/scratch/t5-c6aedbc31c88df5fc330973a.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  read(path='<HOME>/sessions/<SID>/scratch/t5-c6aedbc31c88df5fc330973a.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 416
+  },
+  {
+   "name": "unicode_control_real_verdict",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nValueError: bad hex color\n",
+   "action_n": 5,
+   "result_n": null,
+   "protect_n": 6,
+   "min_chars": 240,
+   "target": "xxx",
+   "body_chars": 1016,
+   "body_bytes": 1016,
+   "cleared": 1,
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 1,016 bytes -> <HOME>/sessions/<SID>/scratch/t5-95fdcc3f8310421c8d313829.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  · VERDICT: ValueError: bad hex color read(path='<HOME>/sessions/<SID>/scratch/t5-95fdcc3f8310421c8d313829.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 453
+  }
+ ]
+}

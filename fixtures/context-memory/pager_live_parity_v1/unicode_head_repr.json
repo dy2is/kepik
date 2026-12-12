@@ -1,0 +1,47 @@
+{
+ "head_body": "Alpha​BetaGamma\u001cDelta\u001fEpsilon xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+ "head_collapsed": "Alpha​Beta Gamma Delta Epsilon xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+ "head_repr": "'Alpha\\u200bBeta Gamma Delta Epsilon xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'",
+ "cases": [
+  {
+   "input": "a​b",
+   "repr": "'a\\u200bb'",
+   "collapsed": "a​b"
+  },
+  {
+   "input": "nel",
+   "repr": "'\\x85nel'",
+   "collapsed": "nel"
+  },
+  {
+   "input": "a\u001cb\u001fc",
+   "repr": "'a\\x1cb\\x1fc'",
+   "collapsed": "a b c"
+  },
+  {
+   "input": "mix​\u001c",
+   "repr": "'mix\\u200b\\x85\\x1c'",
+   "collapsed": "mix​"
+  },
+  {
+   "input": "quote's\"both",
+   "repr": "'quote\\'s\"both'",
+   "collapsed": "quote's\"both"
+  },
+  {
+   "input": "tab\tand\nnewline",
+   "repr": "'tab\\tand\\nnewline'",
+   "collapsed": "tab and newline"
+  },
+  {
+   "input": "nbsp and line para",
+   "repr": "'nbsp\\xa0and\\u2028line\\u2029para'",
+   "collapsed": "nbsp and line para"
+  },
+  {
+   "input": "plain ascii head",
+   "repr": "'plain ascii head'",
+   "collapsed": "plain ascii head"
+  }
+ ]
+}

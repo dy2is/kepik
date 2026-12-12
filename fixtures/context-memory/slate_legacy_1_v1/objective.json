@@ -1,0 +1,243 @@
+{
+ "probe": "probe_slate_legacy_1.py",
+ "probe_sha256": "cd9f14c0483f597cd222f3637bb747c9dd6ea6aa48bf26302c365e6757a37181",
+ "section": "objective",
+ "cases": [
+  {
+   "name": "empty_string",
+   "input": "",
+   "output_lines": []
+  },
+  {
+   "name": "none",
+   "input": null,
+   "output_lines": []
+  },
+  {
+   "name": "single_space",
+   "input": " ",
+   "output_lines": [
+    "objective:  "
+   ]
+  },
+  {
+   "name": "short",
+   "input": "ship the thing",
+   "output_lines": [
+    "objective: ship the thing"
+   ]
+  },
+  {
+   "name": "exact_400",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "output_lines": [
+    "objective: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ]
+  },
+  {
+   "name": "len_401_plain",
+   "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "output_lines": [
+    "objective: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa… (full text: latest user turn / journal)"
+   ]
+  },
+  {
+   "name": "len_401_trailing_spaces",
+   "input": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb    ",
+   "output_lines": [
+    "objective: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb… (full text: latest user turn / journal)"
+   ]
+  },
+  {
+   "name": "len_500_inner_spaces",
+   "input": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+   "output_lines": [
+    "objective: word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word… (full text: latest user turn / journal)"
+   ]
+  },
+  {
+   "name": "unicode_multibyte",
+   "input": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+   "output_lines": [
+    "objective: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé… (full text: latest user turn / journal)"
+   ]
+  },
+  {
+   "name": "newlines_short",
+   "input": "line one\nline two",
+   "output_lines": [
+    "objective: line one\nline two"
+   ]
+  },
+  {
+   "name": "newlines_long",
+   "input": "row\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\n",
+   "output_lines": [
+    "objective: row\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow\nrow… (full text: latest user turn / journal)"
+   ]
+  },
+  {
+   "name": "scan_objective_empty_falls_back_to_user",
+   "events": [
+    {
+     "n": 0,
+     "kind": "objective",
+     "text": ""
+    },
+    {
+     "n": 1,
+     "kind": "user",
+     "text": "  hello  "
+    }
+   ],
+   "scan_objective": "hello",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": [
+    "objective: hello"
+   ]
+  },
+  {
+   "name": "scan_objective_whitespace_kept_verbatim",
+   "events": [
+    {
+     "n": 0,
+     "kind": "objective",
+     "text": "   "
+    },
+    {
+     "n": 1,
+     "kind": "user",
+     "text": "hello"
+    }
+   ],
+   "scan_objective": "   ",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": [
+    "objective:    "
+   ]
+  },
+  {
+   "name": "scan_no_objective_user_stripped",
+   "events": [
+    {
+     "n": 0,
+     "kind": "user",
+     "text": "  hello  "
+    }
+   ],
+   "scan_objective": "hello",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": [
+    "objective: hello"
+   ]
+  },
+  {
+   "name": "scan_no_objective_last_user_wins",
+   "events": [
+    {
+     "n": 0,
+     "kind": "user",
+     "text": "first"
+    },
+    {
+     "n": 1,
+     "kind": "user",
+     "text": "second"
+    }
+   ],
+   "scan_objective": "second",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": [
+    "objective: second"
+   ]
+  },
+  {
+   "name": "scan_no_objective_empty_user_skipped",
+   "events": [
+    {
+     "n": 0,
+     "kind": "user",
+     "text": ""
+    },
+    {
+     "n": 1,
+     "kind": "user",
+     "text": "second"
+    }
+   ],
+   "scan_objective": "second",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": [
+    "objective: second"
+   ]
+  },
+  {
+   "name": "scan_no_objective_no_user",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta"
+    }
+   ],
+   "scan_objective": "",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": []
+  },
+  {
+   "name": "scan_null_objective_text_falls_back",
+   "events": [
+    {
+     "n": 0,
+     "kind": "objective",
+     "text": null
+    },
+    {
+     "n": 1,
+     "kind": "user",
+     "text": "u"
+    }
+   ],
+   "scan_objective": "u",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": [
+    "objective: u"
+   ]
+  },
+  {
+   "name": "scan_last_objective_wins",
+   "events": [
+    {
+     "n": 0,
+     "kind": "objective",
+     "text": "one"
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "two"
+    }
+   ],
+   "scan_objective": "two",
+   "scan_todo": null,
+   "scan_subagents": [],
+   "scan_notes": [],
+   "output_lines": [
+    "objective: two"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,298 @@
+{
+ "probe": "probe_slate_legacy_1.py",
+ "probe_sha256": "cd9f14c0483f597cd222f3637bb747c9dd6ea6aa48bf26302c365e6757a37181",
+ "section": "plan",
+ "cases": [
+  {
+   "name": "none_empty",
+   "todo": null,
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [],
+   "output_lines": [
+    "(no plan yet — multi-step? set one with todo())"
+   ]
+  },
+  {
+   "name": "empty_list_empty",
+   "todo": [],
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [],
+   "output_lines": [
+    "(no plan yet — multi-step? set one with todo())"
+   ]
+  },
+  {
+   "name": "empty_todo_subagents_present",
+   "todo": [],
+   "subagents": [
+    "s1"
+   ],
+   "subagents_present": true,
+   "notes": [],
+   "output_lines": []
+  },
+  {
+   "name": "subagents_only",
+   "todo": null,
+   "subagents": [
+    "s1"
+   ],
+   "subagents_present": true,
+   "notes": [],
+   "output_lines": []
+  },
+  {
+   "name": "statuses_and_marks",
+   "todo": [
+    {
+     "status": "done",
+     "text": "a"
+    },
+    {
+     "status": "active",
+     "text": "b"
+    },
+    {
+     "status": "pending",
+     "text": "c"
+    },
+    {
+     "text": "d"
+    },
+    {
+     "status": null,
+     "text": "e"
+    },
+    {
+     "status": "weird",
+     "text": "f"
+    },
+    {
+     "status": 1,
+     "text": "g"
+    }
+   ],
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [],
+   "output_lines": [
+    "todo:",
+    " x 1. a",
+    " > 2. b",
+    "   3. c",
+    "   4. d",
+    "   5. e",
+    "   6. f",
+    "   7. g"
+   ]
+  },
+  {
+   "name": "text_variants",
+   "todo": [
+    {
+     "status": "pending"
+    },
+    {
+     "status": "pending",
+     "text": null
+    },
+    {
+     "status": "pending",
+     "text": 0
+    },
+    {
+     "status": "pending",
+     "text": false
+    },
+    {
+     "status": "pending",
+     "text": 7
+    },
+    {
+     "status": "pending",
+     "text": ""
+    },
+    {
+     "status": "pending",
+     "text": true
+    },
+    {
+     "status": "pending",
+     "text": 1.5
+    }
+   ],
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [],
+   "output_lines": [
+    "todo:",
+    "   1. ",
+    "   2. None",
+    "   3. 0",
+    "   4. False",
+    "   5. 7",
+    "   6. ",
+    "   7. True",
+    "   8. 1.5"
+   ]
+  },
+  {
+   "name": "notes_only",
+   "todo": null,
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [
+    {
+     "id": "rt1",
+     "text": "found X"
+    }
+   ],
+   "output_lines": [
+    "(no plan yet — multi-step? set one with todo())",
+    "notes (durable findings — do NOT re-derive these):",
+    " rt1. found X"
+   ]
+  },
+  {
+   "name": "todo_and_notes",
+   "todo": [
+    {
+     "status": "pending",
+     "text": "do"
+    }
+   ],
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [
+    {
+     "id": "n1",
+     "text": "one"
+    },
+    {
+     "id": "n2",
+     "text": "two"
+    }
+   ],
+   "output_lines": [
+    "todo:",
+    "   1. do",
+    "notes (durable findings — do NOT re-derive these):",
+    " n1. one",
+    " n2. two"
+   ]
+  },
+  {
+   "name": "notes_id_variants",
+   "todo": [],
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [
+    {
+     "id": null,
+     "text": "a"
+    },
+    {
+     "id": 7,
+     "text": "b"
+    },
+    {
+     "text": "c"
+    },
+    {
+     "id": "rt9"
+    },
+    {
+     "id": "rt10",
+     "text": 5
+    }
+   ],
+   "output_lines": [
+    "(no plan yet — multi-step? set one with todo())",
+    "notes (durable findings — do NOT re-derive these):",
+    " None. a",
+    " 7. b",
+    " None. c",
+    " rt9. ",
+    " rt10. 5"
+   ]
+  },
+  {
+   "name": "subagents_and_notes_no_fallback",
+   "todo": null,
+   "subagents": [
+    "s1"
+   ],
+   "subagents_present": true,
+   "notes": [
+    {
+     "id": "rt1",
+     "text": "x"
+    }
+   ],
+   "output_lines": [
+    "notes (durable findings — do NOT re-derive these):",
+    " rt1. x"
+   ]
+  },
+  {
+   "name": "multiline_text",
+   "todo": [
+    {
+     "status": "active",
+     "text": "line1\nline2"
+    }
+   ],
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [
+    {
+     "id": "n1",
+     "text": "n\nm"
+    }
+   ],
+   "output_lines": [
+    "todo:",
+    " > 1. line1\nline2",
+    "notes (durable findings — do NOT re-derive these):",
+    " n1. n\nm"
+   ]
+  },
+  {
+   "name": "malformed_todo_dict",
+   "todo": {
+    "1": {
+     "text": "x"
+    }
+   },
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [],
+   "output_lines": [],
+   "raises": "AttributeError: 'str' object has no attribute 'get'"
+  },
+  {
+   "name": "malformed_todo_items_strings",
+   "todo": [
+    "just a string"
+   ],
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [],
+   "output_lines": [],
+   "raises": "AttributeError: 'str' object has no attribute 'get'"
+  },
+  {
+   "name": "malformed_notes_items_strings",
+   "todo": null,
+   "subagents": [],
+   "subagents_present": false,
+   "notes": [
+    "just a string"
+   ],
+   "output_lines": [],
+   "raises": "AttributeError: 'str' object has no attribute 'get'"
+  }
+ ]
+}

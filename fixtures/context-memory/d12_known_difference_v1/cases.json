@@ -1,0 +1,45 @@
+{
+ "difference": "D12 — Python renders <file-state>/<knowledge-state> INSIDE <work-state>; Rust renders the same state_block text in a separate `known:` volatile-tail slot (system role), line-filtered through O1.",
+ "model_visible_consequence": [
+  "the model sees the held-file/knowledge facts under one `known:` header, not inside <work-state>; a model that searches for the <file-state> or <knowledge-state> tags will not find them",
+  "bytes are capped at 400 chars total (Python: file block up to 900 + knowledge block up to 1200 + wrappers, appended uncapped); a long file slate truncates mid-line and may lose the trailing knowledge lines entirely",
+  "a known line whose exact normalized key already appears in the anchor, the dialogue, or the keystone is DROPPED (anti-circularity C6); Python never filters these blocks",
+  "at a full keystone (4800) the Known slot is the FIRST shed slot, so file/knowledge state can disappear where Python would still render it",
+  "the active-context block (ContextEngine proactive hydration) has NO Rust analogue in the Known slot: it is a deferred gap, not silently dropped"
+ ],
+ "python_side": {
+  "caps": "none (Python appends the stores after render_state's budget)",
+  "placement": "inside the FINAL <work-state> message, after recall+subagents, before </work-state>",
+  "role": "user (the whole work-state message)",
+  "stores_lines": [
+   "<file-state>",
+   "held in slate (do NOT re-read these ranges — ask for other slices or edit directly):\nbeta.py: held 1-10 of 10 (10 lines) ✓fresh\nalpha.py: held 1-3 of 3 (3 lines) ✓fresh",
+   "</file-state>",
+   "<active-context>\nThe following relevant files were proactively loaded into memory.\nYou ALREADY hold these lines: edit directly or act without calling read().\n\nalpha.py (3 lines)\n    1\talpha one\n\n</active-context>",
+   "<knowledge-state entries=\"2\" bytes=\"0k\" stale=\"0\">\nalpha.py: lines 1-3 held (full)\nbeta.py: outline held\nDO NOT re-read held unchanged content. Ask for missing ranges only.\n</knowledge-state>"
+  ],
+  "wrapped_bytes": {
+   "active_context": "raw block (self-wrapped <active-context>...</active-context>)",
+   "file_state": "<file-state>\\n{block}\\n</file-state>",
+   "knowledge_state": "raw block (self-wrapped <knowledge-state ...>...</knowledge-state>)"
+  }
+ },
+ "rust_side_spec_on_the_same_inputs": {
+  "echo_case": {
+   "context_corpus": "unrelated context line\nalpha.py: held 1-3 of 3 (3 lines) ✓fresh",
+   "dropped_line": "alpha.py: held 1-3 of 3 (3 lines) ✓fresh",
+   "expected_known_chars": 326,
+   "expected_known_text": "known:\nheld in slate (do NOT re-read these ranges — ask for other slices or edit directly):\nbeta.py: held 1-10 of 10 (10 lines) ✓fresh\n<knowledge-state entries=\"2\" bytes=\"0k\" stale=\"0\">\nalpha.py: lines 1-3 held (full)\nbeta.py: outline held\nDO NOT re-read held unchanged content. Ask for missing ranges only.\n</knowledge-state>",
+   "rule": "O1 exact normalized-key match against the context corpus (recall.rs filter_against_context_with_threshold, threshold 0.6)"
+  },
+  "mechanism": "ContextAssembler Step 5a: KnownState.slate.state_block() + KnownState.knowledge.state_block(12,1200) -> filter_known_lines(anchor + history + keystone corpus) -> \"known:\\n\" + kept.join(\"\\n\") -> TailSlot::Known via set() (KNOWN_SLOT_CHARS = 400 chars)",
+  "no_echo_case": {
+   "context_corpus": "unrelated context line (no overlap with held-file state)",
+   "expected_known_chars": 367,
+   "expected_known_text": "known:\nheld in slate (do NOT re-read these ranges — ask for other slices or edit directly):\nbeta.py: held 1-10 of 10 (10 lines) ✓fresh\nalpha.py: held 1-3 of 3 (3 lines) ✓fresh\n<knowledge-state entries=\"2\" bytes=\"0k\" stale=\"0\">\nalpha.py: lines 1-3 held (full)\nbeta.py: outline held\nDO NOT re-read held unchanged content. Ask for missing ranges only.\n</knowledge-state>"
+  },
+  "note": "expected_known_text is SPEC-DERIVED from the shipped rules above (not a Rust capture: this prep is read-only and runs no cargo). The builder freezes the real bytes on the first GREEN run and any drift from this fixture is a finding.",
+  "role": "system",
+  "seat": "Known slot: the FIRST volatile-tail slot, above Recall and Keystone; shed FIRST by the TAIL_TOTAL_CHARS (4800) cap"
+ }
+}

@@ -1,0 +1,10 @@
+{
+ "fixtures": {
+  "d12_known_difference_v1/cases.json": "bb2a6ac992f65fcdbc11d35062f7e4ad7a4eca148c43b98bfe3e3999e83c93b5",
+  "slate_full_v1/components.json": "da20de93e3a01b1924d968df635c46a7e84771950e8441d0390dee640ad134db",
+  "slate_full_v1/work_state.txt": "2e8fc8a26cdaa34939186760aad0fff3f28b8aa928df6d925b64328255e58dcf",
+  "slate_recall_v1/cases.json": "532cbf05a48218ca0e15cf42fd82e58b2f0753f54347c7bf3cc028915b00ea64",
+  "slate_stores_v1/cases.json": "5b712e404de6fcccd5da90701f272fa60ffc4553b7e46f4686eb026c13b71d56",
+  "slate_subagents_v1/cases.json": "78243ff13105d6e14a917fdbebb27df78419122fcbefe0b6c29a05ab20630964"
+ }
+}

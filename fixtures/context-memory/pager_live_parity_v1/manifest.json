@@ -1,0 +1,22 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "F4b parity follow-up: live-journal shapes (read-only oracle probe, fresh disposable KERN_HOME under /var/tmp)",
+ "oracle_raw_sha256": "bd8897ad60dffe50f637d3cbd0c0620608acc15cbed1adf7480e37c6c4e70470",
+ "normalization": "home-><HOME>, sid-><SID> (exact-string, F4b clean-regen approach), ts stripped; scratch paths content-addressed sha256[:24]",
+ "cases": {
+  "live_null_fields.json": "P1 truthiness gating: assistant tool_calls=[], tool_result media=null/coverage=null/coverage='', real coverage/media, empty thinking; views at default budget, budget 0 (cleared + small-body branches), budget 0 with failing spill",
+  "episode_partial_summary.json": "P2 episode_field str(value or ''): missing keys, explicit nulls, nested unwrap whose inner doc lacks intent; renders only present keys",
+  "no_objective_ranking.json": "P3 anchor_objective fallback = FIRST meaningful user text (live WorkState fold), not last; ranking query == rendered anchor objective; oracle inlines [1:2]. NOTE: fold_objective is R3 re-baselined (see r3_rebaseline), not verbatim from the F4b raw.",
+  "budget_coercion.json": "P4 tool_budget max(0,int(...)): negative clamps to 0, float truncates; pinned floor budgets unchanged",
+  "unicode_head_repr.json": "P5 python repr escapes non-printables (U+200B, U+0085), re \\s matches \\x1c-\\x1f; oracle Head bytes"
+ },
+ "r3_rebaseline": {
+  "fixture_field": "no_objective_ranking.json fold_objective",
+  "checked_in_value": "harden the fold retry budget",
+  "f4b_raw_value": null,
+  "reason": "The F4b raw (oracle_raw_sha256 above, P3_no_objective_ranking) predates the live WorkState fold and records fold_objective: null. The checked-in fixture carries the LIVE fold objective (FIRST meaningful user text) re-baselined in F4c; the value is oracle-correct, the raw provenance is not.",
+  "oracle_evidence": "gen_f4c_fixtures.py check r3_fold_objective_first_user == 'harden the fold retry budget' (detail repr), recorded in cognitive-f4c/fixtures-raw2/oracle-report.json r3_fold_objective",
+  "regen_recipe": "split_fixtures.py re-applies the live value after writing the raw payload, so a clean regeneration emits the checked-in bytes. A raw-verbatim write would set fold_objective: null and the pager test FAILS LOUDLY (crates/kern-core/src/memory/pager.rs no_objective_ranking asserts a non-null pin) - the regression is never silent."
+ },
+ "note": "Unsigned local development evidence, not release approval. The pinned pager_stable_prefix_v2/ + pager_overflow_v2/ floor is untouched."
+}

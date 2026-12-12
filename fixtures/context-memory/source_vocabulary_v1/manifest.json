@@ -1,0 +1,11 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "S5/D08: source-vocabulary + authority oracle (memory.py:355-434, recall.py:407) — oracle/probe_fold_gate.py + make_fixtures.py, fresh disposable KERN_HOME under /var/tmp",
+ "src_sha256": "59b3ab10c7d756f8aba8ecdf13fc3f5cc6e5fb7bcf2af094155bfae842303f07",
+ "copied_sha256": "0ba7e1c5ff695661335d66d670d4abff8a59b4ee95db51ca44250c5286328a81",
+ "normalization": "verbatim copy (no home paths; sid/event ordinals are oracle fixtures); copied_sha256 tracks the CURRENT repo bytes after the cross-review extensions",
+ "cases": {
+  "cases.json": "python_live_vocabulary vs rust_current_vocabulary; per_source_authority (rank/kind/importance); per_source_cap_examples (2/6/4/2/6); rendered labels; reconcile examples/order; OBS-2 production empty-sid evidence; OBS-1 dead wiring; raw-vs-collapsed key. Cross-review fixes: verified_word_boundary extended with caféverified/verifiedé/verified日 arms (C4, read by project_writer::tests::source_rank_uses_python_word_boundary); top-level rust_current_vocabulary.tool_result corrected to bare `receipt` (D09) with the historical `receipt:ev:{n}` form kept under rust_historical_vocabulary; copied_sha256 is the CURRENT repo bytes."
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

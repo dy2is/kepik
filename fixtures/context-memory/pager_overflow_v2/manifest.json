@@ -1,0 +1,25 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "run1/probe_f4_output.json sections A",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "regen_sha256": "1b06cb05f63076ab17fdb57baf65cc8c9ca1676722f0eabcc0dc702d2c878e4a",
+ "normalization": "home-><HOME>, sid-><SID> (exact-string; run1 sid-regex corrupted some hex digests, regenerated clean), ts stripped; scratch paths content-addressed sha256[:24]",
+ "grid_inline_counts": {
+  "budget_0": 1,
+  "budget_8000": 2,
+  "budget_32000": 8,
+  "budget_200000": 24,
+  "budget_default_none": 8
+ },
+ "mixed_rendered_inline_ns": [
+  4,
+  16,
+  24,
+  28
+ ],
+ "mixed_walk_keep_ns": [
+  24,
+  28
+ ],
+ "note": "STALE_MIN(900) rendered-inline floor: mixed walk keep={24,28} but rendered={4,16,24,28} (500/300<=900). Window-scaled budget is D4 intentional difference; these goldens pin the fixed-budget parity floor."
+}

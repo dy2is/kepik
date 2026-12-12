@@ -1,0 +1,21 @@
+next:
+ - t1 [pending] harden fold() against empty responses · done-when: fold() raises ProviderSilent on empty (ev:3)
+ - t4 [pending] audit the retry budget · done-when: retry budget documented (ev:3)
+tasks:
+   t1. harden fold() against empty responses (ev:3)
+   t4. audit the retry budget (ev:3)
+ x t2. add the silent-provider regression test ✓ a:a2 (ev:14)
+blocked:
+ - t3. update the changelog · blocked_by release review (ev:3)
+dead-ends (already tried — a bit-identical rerun is blocked unless the targets changed):
+ - a1 exec `pytest -k stall` → FAILED (exit=1) ×1 ev:9 · why: the stall test still red before the fix
+⚠ competing claims: d1 "we must keep the retry budget at 3" ↔ d2 "we must not keep the retry budget at 3" (flagged, never auto-resolved)
+hypotheses:
+ > h1 testing "the stall is a missing done-event check in fold()" · predicts: adding the check makes the stall test pass · attempts: a1(faile
+decisions:
+ - d1 (user): we must keep the retry budget at 3 · why: matches the provider contract (ev:5)
+ - d2 (user): we must not keep the retry budget at 3 · why: stall evidence suggests fewer retries (ev:6)
+notes (durable findings — do NOT re-derive these):
+ - 1 [root-cause] fold() loops forever when the provider stream ends without a done event (ev:4)
+ - 2 [finding] the retry budget is 3 attempts per turn (ev:4)
+held: 3 paths indexed

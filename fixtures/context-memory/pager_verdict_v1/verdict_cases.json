@@ -1,0 +1,2739 @@
+{
+ "schema": "kern.verdict-fixture/1",
+ "source": "run1/probe_f4_output.json §B_verdict_digest_cases (25 real cases) + goldens/verdict_digest_contract.txt (10 canonical bodies reconstructed from seed_pager.py) + 27 Python-oracle Unicode word-class/boundary cases (Mn/Mc/Pc/ZWJ/No/Nl, source-echo, bucket precedence, ERROR:-colon boundary, E-gutter) + 1 stable-sort tie case + 400-case seeded Unicode fuzz corpus",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "constants": {
+  "verdict_cap": 3,
+  "verdict_chars": 240
+ },
+ "cases": [
+  {
+   "n": 15,
+   "name": "exec",
+   "text": "exit=0\n3.13.14 (main, Jun 23 2026, 15:18:27) [Clang 22.1.3 ]\nTraceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    import textual, rich; print('textual', textual.__version__, 'rich', rich.__version__)\n                                                                        ^^^^^^^^^^^^^^^^\nAttributeError: module 'rich' has no attribute '__version__'\nDISPLAY= WAYLAND= XDG_SESSION_TYPE=\nwhich: no scrot in (/home/user/.npm-global/bin:/home/user/.local/bin:/home/user/.spicetify:/opt/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/home/user/.local/share/flatpak/exports/bin:/var/lib/flatpak/exports/bin:/usr/lib/jvm/default/bin:/usr/bin/site_perl:/usr/bin/vendor_perl:/usr/bin/core_perl)\nwhich: no gnome-terminal in (/home/user/.npm-global/bin:/home/user/.local/bin:/home/user/.spicetify:/opt/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/home/user/.local/share/flatpak/exports/bin:/var/lib/flatpak/exports/bin:/usr/lib/jvm/default/bin:/usr/bin/site_perl:/usr/bin/vendor_perl:/usr/bin/core_perl)\nwhich: no xterm in (/home/user/.npm-global/bin:/home/user/.local/bin:/home/user/.spicetify:/opt/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:/home/user/.local/share/flatpak/exports/bin:/var/lib/flatpak/exports/bin:/usr/lib/jvm/default/bin:/usr/bin/site_perl:/usr/bin/vendor_perl:/usr/bin/core_perl)\n/usr/bin/tmux\n/usr/bin/import\n/usr/bin/wl-copy\n/usr/bin/grim\n M kern/engine/pipeline.py\n M kern/knowledge.py\n M kern/syscalls.py\n?? find_vsllm.py\n?? inspect_latest.py\n?? inspect_session_detailed.py\n?? parse_sess.py\n?? parse_sess2.py\n?? search_sessions.py\nf42944d h194-z — KERN_SETUP_FORCE could never override KERN_SETUP_SKIP\n905f4e0 h194-y — the command is not a receipt, and the run summary is not prose\n8884b41 h194-x — count card body rows, do not count newlines\n\n[full output: /home/user/.kern/processes/h47399c3db50d.log]",
+   "digest": [
+    "AttributeError: module 'rich' has no attribute '__version__'"
+   ]
+  },
+  {
+   "n": 48,
+   "name": "exec",
+   "text": "exit=0\n/usr/bin/rsvg-convert\n/usr/bin/magick\n/usr/bin/convert\n/usr/local/bin/chromium\n/home/user/.local/bin/google-chrome\n---\npillow 12.3.0\nModuleNotFoundError: No module named 'cairosvg'\n---\nUID=1000 USER=user\n1000\nat-spi\nat-spi2-42FVW3\nat-spi2-8P7QW3\nat-spi2-927ZW3\nat-spi2-CN1TW3\nat-spi2-TH8TW3\nat-spi2-TVZ3W3\nbus\ndconf\ndoc\ngnupg\ngvfs\ngvfsd\nhypr\nkeyring\np11-kit\npipewire-0\npipewire-0.lock\npipewire-0-manager\npipewire-0-manager.lock\n---\nfoot\nfootclient\n---\nfoot 1.28.0-2.1\nimagemagick 7.1.2.33-1.1\nlibrsvg 2:2.63.2-1.1\nttf-bitstream-vera 1.10-16\nttf-cascadia-code-nerd 3.5.1-2\nttf-dejavu 2.37+18+g9b5d1b2f-8\nttf-fantasque-nerd 3.5.1-2\nttf-jetbrains-mono-nerd 3.5.1-2\nttf-liberation 2.1.5-2\nttf-material-symbols-variable 2.874-1\nttf-meslo-nerd 3.5.1-2\nttf-opensans 3.003-1\nttf-rubik-vf 2.3.0-3\n---\n\n[full output: /home/user/.kern/processes/h89cf88f9f50b.log]",
+   "digest": [
+    "ModuleNotFoundError: No module named 'cairosvg'"
+   ]
+  },
+  {
+   "n": 70,
+   "name": "deepthink",
+   "text": "[deepthink probe h1]\nexec: cat > /tmp/probe_h1.py <<'PYEOF'\nimport os, re, asyncio\nvariant = os.environ.get(\"KERN_DT_VARIANT\") == \"1\"\nfrom textual.app import App, ComposeResult\nfrom textu\nexit=0 · 0.6s · ev:64 · full output: /home/user/.kern/processes/hf78de69bdca5.log\nh1 PASS · sensitive=True · accepted=True · checked=UNCHECKED · metrics=svg_bytes=20625,fills=10,tint_hex_found=1,errors=0\n[control re-run] h1 sensitive (PASS→FAIL)\n[pre-registered criterion] h1 UNCHECKED: no machine-readable threshold was pre-registered for it\nledger: attempt - → hypothesis h1 confirmed\nrun dt6dfe0d · falsify · probes 1/6 · seconds left 824",
+   "digest": [
+    "[control re-run] h1 sensitive (PASS→FAIL)"
+   ]
+  },
+  {
+   "n": 76,
+   "name": "deepthink",
+   "text": "[deepthink probe h2]\nexec: cat > /tmp/probe_h2.py <<'PYEOF'\nimport os, math\nvariant = os.environ.get(\"KERN_DT_VARIANT\") == \"1\"\n\nM = [[0.4124564,0.3575761,0.1804375],[0.2126729,0.7151522,0\nexit=0 · 0.0s · ev:73 · full output: /home/user/.kern/processes/h1cd717ba5cbc.log\nh2 DISPUTED · sensitive=True · accepted=False · checked=DISPUTED · metrics=passed=12/12,worst_contrast=6.41\n[control re-run] h2 sensitive (PASS→FAIL)\n[pre-registered criterion] probe h2 declared PASS but the pre-registered criterion was [For 3 seed colors x 2 schemes = 6 schemes, ALL 6 pass contrast(on_surface, surface) >= 7.0 AND contrast(on_primary, primary) >= 4.5 (12/12 checks green), comput] and it measured worst_contrast=6.41. The criterion was fixed before the measurement; either the claim dies or the goalpost move is stated explicitly, with its reason.\nledger: attempt - → hypothesis h2 unsettled (the probe did not discriminate)\nrun dt6dfe0d · falsify · probes 2/6 · seconds left 824",
+   "digest": [
+    "[control re-run] h2 sensitive (PASS→FAIL)"
+   ]
+  },
+  {
+   "n": 85,
+   "name": "deepthink",
+   "text": "[deepthink probe h3]\nexec: cat > /tmp/probe_h3.py <<'PYEOF'\nimport os, math, time\nvariant = os.environ.get(\"KERN_DT_VARIANT\") == \"1\"\nREF = {\n    \"standard\": (0.2, 0.0, 0.0, 1.0),\n    \"emp\nexit=0 · 0.2s · ev:79 · full output: /home/user/.kern/processes/h97f651aae997.log\nh3 PASS · sensitive=True · accepted=True · checked=UNCHECKED · metrics=bezier_max_err=0.0,overshoot=1.205,frames_ms=22\n[control re-run] h3 sensitive (PASS→FAIL)\n[pre-registered criterion] h3 UNCHECKED: no machine-readable threshold was pre-registered for it\nledger: attempt - → hypothesis h3 confirmed\nrun dt6dfe0d · falsify · probes 3/6 · seconds left 824",
+   "digest": [
+    "[control re-run] h3 sensitive (PASS→FAIL)"
+   ]
+  },
+  {
+   "n": 94,
+   "name": "deepthink",
+   "text": "[deepthink probe h4]\nexec: cat > /tmp/probe_h4.py <<'PYEOF'\nimport os, asyncio\nvariant = os.environ.get(\"KERN_DT_VARIANT\") == \"1\"\nfrom textual.app import App\nfrom textual.widgets import S\nexit=0 · 0.3s · ev:88 · full output: /home/user/.kern/processes/hdab84547caf1.log\nh4 PASS · sensitive=True · accepted=True · checked=UNCHECKED · metrics=errors=0,rendered=4/4\n[control re-run] h4 sensitive (PASS→FAIL)\n[pre-registered criterion] h4 UNCHECKED: no machine-readable threshold was pre-registered for it\nledger: attempt - → hypothesis h4 confirmed\nrun dt6dfe0d · falsify · probes 4/6 · seconds left 823",
+   "digest": [
+    "[control re-run] h4 sensitive (PASS→FAIL)"
+   ]
+  },
+  {
+   "n": 103,
+   "name": "deepthink",
+   "text": "[deepthink probe h5]\nexec: cat > /tmp/probe_h5.py <<'PYEOF'\nimport os, asyncio, subprocess\nvariant = os.environ.get(\"KERN_DT_VARIANT\") == \"1\"\nfrom textual.app import App\nfrom textual.widg\nexit=0 · 0.8s · ev:97 · full output: /home/user/.kern/processes/h8916a336af71.log\nh5 PASS · sensitive=True · accepted=True · checked=OK · metrics=png_kb=325.2,expected_share=0.645\n[control re-run] h5 sensitive (PASS→FAIL)\nledger: attempt - → hypothesis h5 confirmed\nrun dt6dfe0d · falsify · probes 5/6 · seconds left 821",
+   "digest": [
+    "[control re-run] h5 sensitive (PASS→FAIL)"
+   ]
+  },
+  {
+   "n": 117,
+   "name": "deepthink",
+   "text": "[deepthink probe h2]\nexec: cat > /tmp/probe_h2b.py <<'PYEOF'\nimport os, math\nvariant = os.environ.get(\"KERN_DT_VARIANT\") == \"1\"\n\nM = [[0.4124564,0.3575761,0.1804375],[0.2126729,0.7151522,\nexit=0 · 0.0s · ev:110 · full output: /home/user/.kern/processes/he69afe928e53.log\nh2 PASS · sensitive=True · accepted=True · checked=OK · metrics=passed=12/12,min_contrast_on_surface_vs_surface=14.32,min_contrast_on_primary_vs_primary=6.41\n[control re-run] h2 sensitive (PASS→FAIL)\nledger: attempt - → hypothesis h2 confirmed\nrun dt6dfe0d · falsify · probes 6/6 · seconds left 616 · budget: probe budget 6/6",
+   "digest": [
+    "[control re-run] h2 sensitive (PASS→FAIL)"
+   ]
+  },
+  {
+   "n": 170,
+   "name": "exec",
+   "text": "exit=0\ncontrast 12 / 12 min_on_surface 14.33 min_on_primary 6.43\nbezier_max_err 3.3e-05\novershoot 0.205 settle 0.85 s, frames 53\nelev1 #1f1a27 hover #322e39\nsurface #16111c primary_container #4d3d75 outline_variant #494551\ntype label_medium -> 'R U N N I N G'\nALL_OK\n\n[full output: /home/user/.kern/processes/h681fc5843d6c.log]",
+   "digest": [
+    "ALL_OK"
+   ]
+  },
+  {
+   "n": 184,
+   "name": "exec",
+   "text": "exit=0\n     17 \"tool_result\"\n     14 \"note\"\n      7 \"action\"\n      6 \"dt_route\"\n      5 \"dt_probe\"\n      4 \"turn_end\"\n      4 \"subagent_finish\"\n      4 \"mount\"\n      3 \"user\"\n      3 \"steer\"\n      3 'note'\n      3 \"hypothesis\"\n      3 \"dt_candidate\"\n      3 \"cu_approval\"\n      3 \"assistant\"\n      2 \"title\"\n      2 'review'\n      2 \"queue\"\n      2 \"objective\"\n      2 \"meta\"\n      2 'episode'\n      2 \"dt_phase\"\n      2 \"dt_lemma\"\n      2 \"dt_critique\"\n      2 'context_metrics'\n      2 \"attempt\"\n      1 \"wstate\"\n      1 'tool_result'\n      1 \"todo\"\n      1 'sync'\n      1 \"subagent_spawn\"\n      1 \"subagent_retry\"\n      1 \"promote\"\n      1 \"nudge\"\n      1 'mount'\n      1 \"inject\"\n      1 \"hygiene\"\n      1 \"held\"\n      1 'fold_abort'\n      1 \"expire\"\n      1 \"edit\"\n      1 \"dt_verify\"\n      1 \"dt_score\"\n      1 \"dt_revise\"\n      1 \"dt_diversify\"\n      1 \"decision\"\n      1 'context_degraded'\n      1 \"compact\"\n      1 \"checkpoint\"\n      1 \"cancel\"\n      1 \"approve_decision\"\n---STREAM---\n     25 \"note\"\n     12 \"result\"\n      6 'summary'\n      6 'note'\n      3 \"dt\"\n      2 \"turn_start\"\n      1 \"tool\"\n      1 \"todo\"\n      1 \"thinking\"\n      1 \"text\"\n      1 'result'\n      1 \"handle\"\n      1 \"diff\"\n---CONSUME---\n1495:   spine's `margin-bottom`, which is what separates events vertically. */\n1577:   \"`> 3 reads` stands in for nine events, and a rail would claim it was\n3647:        # are different events, and a diff card whose header does not say\n4295:    # space = check (QCM); key events bubble from the focused ListView, which\n5482:        # …and events that are counted rather than narrated. A transport\n5698:        self.set_interval(0.12, self._on_tick)\n5699:        self.set_interval(1, self._refresh_inspector)\n5702:        self.set_interval(1, self._steer_tick)\n5784:        # dozens of events and _refresh_chrome shells out to git.\n5880:            events = self.session.events\n5881:            # P6.4/F17: signature cache — this panel is O(events) per tick;\n5883:            # since the last render. Remote mode re-syncs events above, so\n5885:            _sig = (len(events), id(events[-1]) if events else None, self.model)\n5896:            objective = next((e.get('text', '') for e in reversed(events)\n5906:            items = next((e['items'] for e in reversed(events)\n5921:            for ev in events:\n5933:            rows = receipts(events)[-3:]\n5935:            _hyg = next((ev for ev in reversed(events)\n6673:        stream live events. Closing this terminal DETACHES only.\"\"\"\n6716:        self._chat_note(f\"◈ attached to {sid} — {len(self.session.events)} events \"\n6749:                # 2. Live stream events\n7093:        curr_len = len(self.session.events)\n7097:        b = budget(self.session.events, self.session)\n7185:            return fixed + len(_pager_slate(self.session.events, self.session)) // 4\n7197:        fold = sum(len(e.get(\"text\", \"\")) for e in self.session.events\n---THEMEFIELDS---\n['name', 'primary', 'secondary', 'warning', 'error', 'success', 'accent', 'foreground', 'background', 'surface', 'panel', 'boost', 'dark', 'luminosity_spread', 'text_alpha', 'variables', 'ansi']\n---PYTEST---\n=========================== short test summary info ============================\nFAILED tests/test_m3_color.py::test_tone_solver_lands_on_requested_tone - Ass...\n1 failed, 10 passed in 0.17s\n\n[full output: /home/user/.kern/processes/he88ce1c25076.log]",
+   "digest": [
+    "FAILED tests/test_m3_color.py::test_tone_solver_lands_on_requested_tone - Ass..."
+   ]
+  },
+  {
+   "n": 219,
+   "name": "deepthink",
+   "text": "[deepthink probe h6]\nexec: cat > /tmp/probe_b1.py <<'PYEOF'\nimport os, subprocess, sys\nvariant = os.environ.get(\"KERN_DT_VARIANT\") == \"1\"\nsys.path.insert(0, \"/home/user/core-app/kern\")\nf\nexit=0 · 0.5s · ev:213 · full output: /home/user/.kern/processes/h2dd5d49489df.log\nh6 PASS · sensitive=True · accepted=True · checked=OK · metrics=passed=12/12,pytest_rc=0,min_on_surface_vs_surface=14.33,min_on_primary_vs_primary=6.44\n[control re-run] h6 sensitive (PASS→FAIL)\nledger: attempt - → hypothesis h6 confirmed\nrun dt592672 · falsify · probes 1/6 · seconds left 528",
+   "digest": [
+    "[control re-run] h6 sensitive (PASS→FAIL)"
+   ]
+  },
+  {
+   "n": 332,
+   "name": "exec",
+   "text": "exit=1\nTraceback (most recent call last):\n  File \"<stdin>\", line 23, in <module>\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py\", line 196, in run\n    return runner.run(main)\n           ~~~~~~~~~~^^^^^^\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py\", line 119, in run\n    return self._loop.run_until_complete(task)\n           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/asyncio/base_events.py\", line 725, in run_until_complete\n    return future.result()\n           ~~~~~~~~~~~~~^^\n  File \"<stdin>\", line 14, in main\nTypeError: Theme.__init__() got an unexpected keyword argument 'luminosity'\n\n[full output: /home/user/.kern/processes/h05c8fc437e87.log]",
+   "digest": [
+    "TypeError: Theme.__init__() got an unexpected keyword argument 'luminosity'"
+   ]
+  },
+  {
+   "n": 475,
+   "name": "exec",
+   "text": "exit=0\nsyntax OK\n    )\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/parse.py\", line 171, in parse_rule_set\n    token = next(tokens)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/parse.py\", line 389, in substitute_references\n    token = next(iter_tokens, None)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/tokenize.py\", line 257, in __call__\n    token = get_token(expect)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/tokenizer.py\", line 298, in get_token\n    raise TokenError(\n        self.read_from, self.code, (line_no + 1, col_no + 1), error_message\n    )\ntextual.css.tokenizer.TokenError: Expected selector or { (found '--option {\\n').; Did you forget a semicolon at the end of a line?\n\n[full output: /home/user/.kern/processes/hba5efbc338d8.log]",
+   "digest": [
+    "textual.css.tokenizer.TokenError: Expected selector or { (found '--option {\\n').; Did you forget a semicolon at the end of a line?"
+   ]
+  },
+  {
+   "n": 478,
+   "name": "exec",
+   "text": "exit=0\nTraceback (most recent call last):\n  File \"<stdin>\", line 3, in <module>\n  File \"/home/user/core-app/kern/kern/m3/theme.py\", line 65, in build\n    s = scheme_from_seed(seed, dark=dark, expressive=expressive)\n  File \"/home/user/core-app/kern/kern/m3/color.py\", line 310, in scheme_from_seed\n    rgb = Rgb.parse(seed)\n  File \"/home/user/core-app/kern/kern/m3/color.py\", line 61, in parse\n    return cls.from_hex(str(s))\n           ~~~~~~~~~~~~^^^^^^^^\n  File \"/home/user/core-app/kern/kern/m3/color.py\", line 52, in from_hex\n    raise ValueError(f\"bad hex color: {s!r}\")\nValueError: bad hex color: 'amethyst'\n\n[full output: /home/user/.kern/processes/hb678f6e335f4.log]",
+   "digest": [
+    "ValueError: bad hex color: 'amethyst'"
+   ]
+  },
+  {
+   "n": 494,
+   "name": "exec",
+   "text": "exit=0\n    result = callback(*params[:parameter_count])\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/app.py\", line 3805, in refresh_css\n    stylesheet.reparse()\n    ~~~~~~~~~~~~~~~~~~^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/stylesheet.py\", line 427, in reparse\n    stylesheet.parse()\n    ~~~~~~~~~~~~~~~~^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/stylesheet.py\", line 403, in parse\n    raise StylesheetParseError(error_renderable)\ntextual.css.stylesheet.StylesheetParseError: <textual.css.stylesheet.StylesheetErrors object at 0x7fe6364e6660>\n\n[full output: /home/user/.kern/processes/hd50cc5059c0c.log]",
+   "digest": [
+    "textual.css.stylesheet.StylesheetParseError: <textual.css.stylesheet.StylesheetErrors object at 0x7fe6364e6660>"
+   ]
+  },
+  {
+   "n": 498,
+   "name": "exec",
+   "text": "exit=0\n48:    # -- lookup ------------------------------------------------------------\n140:# ---------------------------------------------------------------------------\n142:# ---------------------------------------------------------------------------\n189:# ---------------------------------------------------------------------------\n191:# ---------------------------------------------------------------------------\n199:/* ---- generated by kern.m3.theme — seed {kt.seed.hex} {'dark' if kt.dark else 'light'} ---- */\n===FULLTRACE===\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/stylesheet.py\", line 427, in reparse\n    stylesheet.parse()\n    ~~~~~~~~~~~~~~~~^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/stylesheet.py\", line 403, in parse\n    raise StylesheetParseError(error_renderable)\ntextual.css.stylesheet.StylesheetParseError: <textual.css.stylesheet.StylesheetErrors object at 0x7f1e7a6ea660>\n===ISOLATE===\nBAD DEFAULT_CSS TodoCard parse() missing 2 required positional arguments: 'css' and 'read_from'\n'\\n    TodoCard { height: auto; padding: 0 1; }\\n    TodoCard > Label { height: 1; }\\n    '\nBAD DEFAULT_CSS ThinkingBlock parse() missing 2 required positional arguments: 'css' and 'read_from'\n'\\n    Static {\\n        height: auto;\\n    }\\n    '\nBAD DEFAULT_CSS ConfirmScreen parse() missing 2 required positional arguments: 'css' and 'read_from'\n'\\n    DialogBase { align: center middle; }\\n    DialogBase .dialog-hint { height: 1; margin-top: 1; text-align: center; }\\n    '\nBAD DEFAULT_CSS AskScreen parse() missing 2 required positional arguments: 'css' and 'read_from'\n'\\n    DialogBase { align: center middle; }\\n    DialogBase .dialog-hint { height: 1; margin-top: 1; text-align: center; }\\n    '\nBAD DEFAULT_CSS PickerScreen parse() missing 2 required positional arguments: 'css' and 'read_from'\n'\\n    DialogBase { align: center middle; }\\n    DialogBase .dialog-hint { height: 1; margin-top: 1; text-align: center; }\\n    '\nBAD DEFAULT_CSS DialogBase parse() missing 2 required positional arguments: 'css' and 'read_from'\n'\\n    DialogBase { align: center middle; }\\n    DialogBase .dialog-hint { height: 1; margin-top: 1; text-align: center; }\\n    '\nwidgets DEFAULT_CSS OK\nOptionList DEFAULT_CSS FAIL: parse() missing 2 required positional arguments: 'css' and 'read_from'\nLINE:             & > .option-list--option {\nLINE:         & > .option-list--option-highlighted {\nLINE:             & > .option-list--option-highlighted {\nLINE:         & > .option-list--option-highlighted {\nLINE:         & > .option-list--option-disabled {\nLINE:         & > .option-list--option-hover {\n\n[full output: /home/user/.kern/processes/h94179faceb50.log]",
+   "digest": [
+    "textual.css.stylesheet.StylesheetParseError: <textual.css.stylesheet.StylesheetErrors object at 0x7f1e7a6ea660>"
+   ]
+  },
+  {
+   "n": 507,
+   "name": "exec",
+   "text": "exit=0\n\n╭─ Error at /home/user/core-app/kern/kern/m3/app.py in KernM3App.CSS:140:5 ───╮\n│   138 │   background: rgb(44,40,51);                                         │\n│   139 │   color: rgb(230,224,239);                                           │\n│ ❱ 140 │   selection-background: rgb(122,109,148);                            │\n│   141 │   height: auto;                                                      │\n│   142 │   max-height: 12;                                                    │\n╰──────────────────────────────────────────────────────────────────────────────╯\n   Invalid CSS property 'selection-background'. Did you mean 'link-background'? \n                                                                                \n\n CSS parsing failed: 1 error found in stylesheet\n\nNOTE: 1 of 2 errors shown. Run with textual run --dev to see all errors.\ncounts {'tool_cards': 0, 'thinking': 1, 'todo': 1, 'notes': 2, 'assistant': 1, 'topbar': 1, 'dock': 1, 'status': 1, 'stream_children': 5}\nsvg_bytes 17369\nTraceback (most recent call last):\n  File \"/tmp/m3_scene.py\", line 48, in <module>\n    asyncio.run(main())\n    ~~~~~~~~~~~^^^^^^^^\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py\", line 196, in run\n    return runner.run(main)\n           ~~~~~~~~~~^^^^^^\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/asyncio/runners.py\", line 119, in run\n    return self._loop.run_until_complete(task)\n           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/asyncio/base_events.py\", line 725, in run_until_complete\n    return future.result()\n           ~~~~~~~~~~~~~^^\n  File \"/tmp/m3_scene.py\", line 9, in main\n    async with app.run_test(size=(100, 34)) as pilot:\n               ~~~~~~~~~~~~^^^^^^^^^^^^^^^^\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/contextlib.py\", line 221, in __aexit__\n    await anext(self.gen)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/app.py\", line 2218, in run_test\n    raise self._exception\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/message_pump.py\", line 702, in _flush_next_callbacks\n    await invoke(callback.callback)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/_callback.py\", line 96, in invoke\n    return await _invoke(callback, *params)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/_callback.py\", line 56, in _invoke\n    result = callback(*params[:parameter_count])\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/app.py\", line 3805, in refresh_css\n    stylesheet.reparse()\n    ~~~~~~~~~~~~~~~~~~^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/stylesheet.py\", line 427, in reparse\n    stylesheet.parse()\n    ~~~~~~~~~~~~~~~~^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/css/stylesheet.py\", line 403, in parse\n    raise StylesheetParseError(error_renderable)\ntextual.css.stylesheet.StylesheetParseError: <textual.css.stylesheet.StylesheetErrors object at 0x7f1e7a6ea660>\n\n[full output: /home/user/.kern/processes/h7f3117c6a73c.log]",
+   "digest": [
+    "textual.css.stylesheet.StylesheetParseError: <textual.css.stylesheet.StylesheetErrors object at 0x7f1e7a6ea660>"
+   ]
+  },
+  {
+   "n": 531,
+   "name": "exec",
+   "text": "exit=0\n    self._render_content()\n    ~~~~~~~~~~~~~~~~~~~~^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/widget.py\", line 4246, in _render_content\n    strips = Visual.to_strips(self, visual, width, height, self.visual_style)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/visual.py\", line 227, in to_strips\n    strips = visual.render_strips(\n             ^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'NoneType' object has no attribute 'render_strips'\n\n[full output: /home/user/.kern/processes/hb490bdb62ebb.log]",
+   "digest": [
+    "AttributeError: 'NoneType' object has no attribute 'render_strips'"
+   ]
+  },
+  {
+   "n": 534,
+   "name": "exec",
+   "text": "exit=0\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/app.py\", line 4065, in on_event\n    await super().on_event(event)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/message_pump.py\", line 808, in on_event\n    await self._on_message(event)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/message_pump.py\", line 829, in _on_message\n    await invoke(method, message)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/_callback.py\", line 96, in invoke\n    return await _invoke(callback, *params)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/_callback.py\", line 58, in _invoke\n    result = await result\n             ^^^^^^^^^^^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/app.py\", line 3548, in _on_compose\n    widgets = [*self.screen._nodes, *compose(self)]\n                                     ~~~~~~~^^^^^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/compose.py\", line 54, in compose\n    child = next(iter_compose)\n  File \"/tmp/dbg_card.py\", line 13, in compose\n    yield VerticalScroll(ToolCard(\"exec\", {\"cmd\": \"ls\"}, kt), id=\"stream\")\n                         ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/user/core-app/kern/kern/m3/widgets.py\", line 201, in __init__\n    self.name = name\n    ^^^^^^^^^\nAttributeError: property 'name' of 'ToolCard' object has no setter\nassistant flush OK\n\n[full output: /home/user/.kern/processes/h8f72522b7463.log]",
+   "digest": [
+    "AttributeError: property 'name' of 'ToolCard' object has no setter"
+   ]
+  },
+  {
+   "n": 541,
+   "name": "exec",
+   "text": "exit=0\n    self._render_content()\n    ~~~~~~~~~~~~~~~~~~~~^^\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/widget.py\", line 4246, in _render_content\n    strips = Visual.to_strips(self, visual, width, height, self.visual_style)\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/visual.py\", line 227, in to_strips\n    strips = visual.render_strips(\n             ^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'NoneType' object has no attribute 'render_strips'\n...\n201:        self.name = name\n323:        head = f\"{glyph} {self.name}\"\n697:            self.scroll_end(animate=False)\n702:            self.scroll_end(translate=False)\n\n[full output: /home/user/.kern/processes/h18ab1b6e5155.log]",
+   "digest": [
+    "AttributeError: 'NoneType' object has no attribute 'render_strips'"
+   ]
+  },
+  {
+   "n": 547,
+   "name": "exec",
+   "text": "exit=0\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/visual.py\", line 227, in to_strips\n    strips = visual.render_strips(\n             ^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'NoneType' object has no attribute 'render_strips'\n\n[full output: /home/user/.kern/processes/hef38d4360d4e.log]",
+   "digest": [
+    "AttributeError: 'NoneType' object has no attribute 'render_strips'"
+   ]
+  },
+  {
+   "n": 551,
+   "name": "exec",
+   "text": "exit=0\n  File \"/home/user/core-app/kern/.venv/lib/python3.13/site-packages/textual/visual.py\", line 227, in to_strips\n    strips = visual.render_strips(\n             ^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'NoneType' object has no attribute 'render_strips'\n\n[full output: /home/user/.kern/processes/he21ef77112a1.log]",
+   "digest": [
+    "AttributeError: 'NoneType' object has no attribute 'render_strips'"
+   ]
+  },
+  {
+   "n": 559,
+   "name": "exec",
+   "text": "exit=0\n│ │ apply_selection = True                                │                    │\n│ │          height = 2                                   │                    │\n│ │             pad = False                               │                    │\n│ │      post_style = None                                │                    │\n│ │       selection = None                                │                    │\n│ │ selection_style = None                                │                    │\n│ │           style = Style(                              │                    │\n│ │                   │   background=Color(31, 26, 39),   │                    │\n│ │                   │   foreground=Color(               │                    │\n│ │                   │   │   224,                        │                    │\n│ │                   │   │   224,                        │                    │\n│ │                   │   │   224                         │                    │\n│ │                   │   )                               │                    │\n│ │                   )                                   │                    │\n│ │          visual = None                                │                    │\n│ │          widget = TodoCard(classes='todo-card')       │                    │\n│ │           width = 53                                  │                    │\n│ ╰───────────────────────────────────────────────────────╯                    │\n╰──────────────────────────────────────────────────────────────────────────────╯\nAttributeError: 'NoneType' object has no attribute 'render_strips'\nTraceback (most recent call last):\n  File \"/tmp/dbg2.py\", line 35, in m2\n    async with app.run_test(size=(60, 10)) as pilot:\n               ~~~~~~~~~~~~^^^^^^^^^^^^^^^\n  File \"/home/user/.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/contextlib.py\", line 221, in __aexit__\n    await anext(self.gen)\nAttributeError: 'NoneType' object has no attribute 'render_strips'\nEMPTY LABEL OK\nTODOCARD CRASH: AttributeError 'NoneType' object has no attribute 'render_strips'\ntool_cards after loud: 1\n\n[full output: /home/user/.kern/processes/hc9263d48a6ea.log]",
+   "digest": [
+    "AttributeError: 'NoneType' object has no attribute 'render_strips'"
+   ]
+  },
+  {
+   "n": 577,
+   "name": "exec",
+   "text": "exit=0\n../../.local/share/uv/python/cpython-3.13.14-linux-x86_64-gnu/lib/python3.13/asyncio/base_events.py:725: in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\n    async def run():\n        app = KernM3App()\n        async with app.run_test(size=(100, 30)) as pilot:\n            await pilot.pause(0.2)\n            dock = app.query_one(W.PromptDock)\n            dock.area.text = \"hello kern\"\n            dock.area.post_message(W.PromptArea.Submitted(\"hello kern\"))\n            await pilot.pause(0.3)\n>           return [str(u.renderable) for u in app.query(W.UserMsg)]\n                        ^^^^^^^^^^^^\nE           AttributeError: 'UserMsg' object has no attribute 'renderable'. Did you mean: 'render_line'?\n\ntests/test_m3_app.py:228: AttributeError\n=========================== short test summary info ============================\nFAILED tests/test_m3_app.py::test_spring_arrival_visible_overshoot - assert <...\nFAILED tests/test_m3_app.py::test_prompt_submit_echoes_and_busy_state - Attri...\n2 failed, 18 passed in 10.23s\n\n[full output: /home/user/.kern/processes/h12b6b5f9fb61.log]",
+   "digest": [
+    "AttributeError: 'UserMsg' object has no attribute 'renderable'. Did you mean: 'render_line'?"
+   ]
+  },
+  {
+   "n": 611,
+   "name": "exec",
+   "text": "exit=0\nseed=#6750a4 dark=True png=/tmp/kern-m3e-dark.png 2640x1742\n  PASS  png_size_kb >= 30                      118.3 KB\n  PASS  surface_share >= 0.15                  0.303\n  PASS  card_share >= 0.02                     0.501\n  FAIL  primary_container_share >= 0.005       0.0008\n  FAIL  secondary_container_share >= 0.005     0.0009\n  PASS  dock_share >= 0.01                     0.064\n  PASS  topbar_share >= 0.01                   0.032\ncolors: surface=#16111c card=#1f1a27 primary_container=#4d3d75 secondary_container=#4b435b dock=#2c2833\n\n[full output: /home/user/.kern/processes/h829b1a85bdc9.log]",
+   "digest": [
+    "FAIL  primary_container_share >= 0.005       0.0008",
+    "FAIL  secondary_container_share >= 0.005     0.0009"
+   ]
+  },
+  {
+   "n": 9000,
+   "name": "mn_fake_exception",
+   "text": "ValuéError: x",
+   "digest": []
+  },
+  {
+   "n": 9001,
+   "name": "mn_failed_tail",
+   "text": "FAILED́x",
+   "digest": [
+    "FAILED́x"
+   ]
+  },
+  {
+   "n": 9002,
+   "name": "mn_summary_tail",
+   "text": "3 passed́",
+   "digest": [
+    "3 passed́"
+   ]
+  },
+  {
+   "n": 9003,
+   "name": "pc_fake_exception",
+   "text": "Value‿Error: x",
+   "digest": []
+  },
+  {
+   "n": 9004,
+   "name": "pc_failed_tail",
+   "text": "FAILED‿x",
+   "digest": [
+    "FAILED‿x"
+   ]
+  },
+  {
+   "n": 9005,
+   "name": "pc_summary_tail",
+   "text": "3 passed‿",
+   "digest": [
+    "3 passed‿"
+   ]
+  },
+  {
+   "n": 9006,
+   "name": "zwj_fake_exception",
+   "text": "Value‍Error: x",
+   "digest": []
+  },
+  {
+   "n": 9007,
+   "name": "zwj_failed_tail",
+   "text": "FAILED‍x",
+   "digest": [
+    "FAILED‍x"
+   ]
+  },
+  {
+   "n": 9008,
+   "name": "zwj_summary_tail",
+   "text": "3 passed‍",
+   "digest": [
+    "3 passed‍"
+   ]
+  },
+  {
+   "n": 9009,
+   "name": "no_fake_exception",
+   "text": "Value½Error: x",
+   "digest": [
+    "Value½Error: x"
+   ]
+  },
+  {
+   "n": 9010,
+   "name": "no_failed_tail",
+   "text": "FAILED½x",
+   "digest": []
+  },
+  {
+   "n": 9011,
+   "name": "no_summary_tail",
+   "text": "3 passed½",
+   "digest": []
+  },
+  {
+   "n": 9012,
+   "name": "no_sup2_fake_exception",
+   "text": "Value²Error: x",
+   "digest": [
+    "Value²Error: x"
+   ]
+  },
+  {
+   "n": 9013,
+   "name": "no_sup2_failed_tail",
+   "text": "FAILED²x",
+   "digest": []
+  },
+  {
+   "n": 9014,
+   "name": "no_sup2_summary_tail",
+   "text": "3 passed²",
+   "digest": []
+  },
+  {
+   "n": 9015,
+   "name": "mn_source_echo_raise",
+   "text": "raisé FAILED x",
+   "digest": []
+  },
+  {
+   "n": 9016,
+   "name": "mn_precedence_real_failure_wins",
+   "text": "ValuéError: x\nFAILED y",
+   "digest": [
+    "FAILED y"
+   ]
+  },
+  {
+   "n": 9017,
+   "name": "mc_fake_exception",
+   "text": "ValueःError: x",
+   "digest": []
+  },
+  {
+   "n": 9018,
+   "name": "mc_failed_tail",
+   "text": "FAILEDःx",
+   "digest": [
+    "FAILEDःx"
+   ]
+  },
+  {
+   "n": 9019,
+   "name": "mc_summary_tail",
+   "text": "3 passedः",
+   "digest": [
+    "3 passedः"
+   ]
+  },
+  {
+   "n": 9020,
+   "name": "nl_fake_exception",
+   "text": "ValueⅫError: x",
+   "digest": [
+    "ValueⅫError: x"
+   ]
+  },
+  {
+   "n": 9021,
+   "name": "nl_failed_tail",
+   "text": "FAILEDⅫx",
+   "digest": []
+  },
+  {
+   "n": 9022,
+   "name": "nl_summary_tail",
+   "text": "3 passedⅫ",
+   "digest": []
+  },
+  {
+   "n": 9023,
+   "name": "mn_source_echo_except",
+   "text": "except́ Exception: x",
+   "digest": []
+  },
+  {
+   "n": 9024,
+   "name": "mn_error_colon_no_boundary",
+   "text": "ERROR:́x",
+   "digest": []
+  },
+  {
+   "n": 9025,
+   "name": "mn_e_gutter_exception",
+   "text": "E  ValuéError: x",
+   "digest": []
+  },
+  {
+   "n": 9026,
+   "name": "plain_unicode_exception_still_kept",
+   "text": "ValueError: bad hex color",
+   "digest": [
+    "ValueError: bad hex color"
+   ]
+  },
+  {
+   "n": 9027,
+   "name": "stable_sort_tie_four_equal",
+   "text": "FAILED test_d - x\nFAILED test_c - x\nFAILED test_b - x\nFAILED test_a - x",
+   "digest": [
+    "FAILED test_d - x",
+    "FAILED test_c - x",
+    "FAILED test_b - x"
+   ]
+  },
+  {
+   "n": 9027,
+   "name": "stable_sort_tie_33_lines",
+   "text": "FAILED 00000000000000\nFAILED A\nFAILED 000000\nFAILED 000000000000000000000000000\nFAILED 00000000000001\nFAILED 000000000000000000000000001\nFAILED 00000000000002\nFAILED 000001\nFAILED 00000000000003\nFAILED 000002\nFAILED B\nFAILED 000003\nFAILED 00000000000004\nFAILED 000004\nFAILED C\nFAILED D\nFAILED E\nFAILED 000000000000000000000000002\nFAILED F\nFAILED 000000000000000000000000003\nFAILED 00000000000005\nFAILED 000000000000000000000000004\nFAILED 00000000000006\nFAILED G\nFAILED 00000000000007\nFAILED 000000000000000000000000005\nFAILED 00000000000008\nFAILED 00000000000009\nFAILED 000000000000000000000000006\nFAILED H\nFAILED 00000000000010\nFAILED I\nFAILED 000000000000000000000000007",
+   "digest": [
+    "FAILED 000000000000000000000000000",
+    "FAILED 000000000000000000000000001",
+    "FAILED 000000000000000000000000002"
+   ]
+  }
+ ],
+ "contract": [
+  {
+   "label": "exc_pytest",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nE           AttributeError: 'ToolCard' object has no attribute 'render_strips'\n",
+   "verdict": [
+    "AttributeError: 'ToolCard' object has no attribute 'render_strips'"
+   ]
+  },
+  {
+   "label": "exc_deep",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\npkg.mod.ValueError: bad hex color #zzz\n",
+   "verdict": [
+    "pkg.mod.ValueError: bad hex color #zzz"
+   ]
+  },
+  {
+   "label": "fail_line",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nFAILED tests/test_x.py::test_y - primary_share >= 0.005\n",
+   "verdict": [
+    "FAILED tests/test_x.py::test_y - primary_share >= 0.005"
+   ]
+  },
+  {
+   "label": "summary",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\n3 passed in 0.42s\n",
+   "verdict": [
+    "3 passed in 0.42s"
+   ]
+  },
+  {
+   "label": "transition",
+   "body": "PROBE sensitivity PASS->FAIL\n",
+   "verdict": [
+    "PROBE sensitivity PASS->FAIL"
+   ]
+  },
+  {
+   "label": "source_echo",
+   "body": "except Exception:\n    pass\n",
+   "verdict": []
+  },
+  {
+   "label": "metavar",
+   "body": "prints PROBE <id> <PASS|FAIL|SKIP>\n",
+   "verdict": []
+  },
+  {
+   "label": "many",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nValueError: alpha failure mode one\nValueError: beta failure mode two is longer\nValueError: gamma failure mode three is the longest of all\nValueError: delta failure mode four\n",
+   "verdict": [
+    "ValueError: gamma failure mode three is the longest of all",
+    "ValueError: beta failure mode two is longer",
+    "ValueError: delta failure mode four"
+   ]
+  },
+  {
+   "label": "modest",
+   "body": "probe receipt\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nok detail line\nALL_OK\n",
+   "verdict": [
+    "ALL_OK"
+   ]
+  },
+  {
+   "label": "wide",
+   "body": "noise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nnoise line\nRuntimeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+   "verdict": [
+    "RuntimeError: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   ]
+  }
+ ],
+ "unicode_fuzz": {
+  "generator": "kern.pager.verdict_digest oracle; seed=20261114; templates mix FAIL/FAILED/ERROR:/passed/ALL_OK/PROBE/print/assert/except/raise over word-class (L,Nd,Nl,No,_) and non-word (Mn,Mc,Pc,join-control,space,punctuation) characters",
+  "seed": 20261114,
+  "cases": [
+   {
+    "i": 0,
+    "text": "9\n ERROR:bad",
+    "digest": [
+     "ERROR:bad"
+    ]
+   },
+   {
+    "i": 1,
+    "text": "‌try:>AttributeError import\tclass  ALL_OK",
+    "digest": [
+     "‌try:>AttributeError import\tclass  ALL_OK"
+    ]
+   },
+   {
+    "i": 2,
+    "text": "-(‌ import >‌raise FAILED",
+    "digest": [
+     "-(‌ import >‌raise FAILED"
+    ]
+   },
+   {
+    "i": 3,
+    "text": "́٣\n‌except",
+    "digest": []
+   },
+   {
+    "i": 4,
+    "text": "class|²except )½  ",
+    "digest": []
+   },
+   {
+    "i": 5,
+    "text": ">| -FAIL  ३  ALL_OK",
+    "digest": [
+     ">| -FAIL  ३  ALL_OK"
+    ]
+   },
+   {
+    "i": 6,
+    "text": "x Value\u001f\u001f\n<́ failed \u001fFailure  <id>",
+    "digest": []
+   },
+   {
+    "i": 7,
+    "text": " ‿except print́_  ALL_OK",
+    "digest": [
+     "‿except print́_  ALL_OK"
+    ]
+   },
+   {
+    "i": 8,
+    "text": "३ print ½ FAIL\u001f3",
+    "digest": [
+     "३ print ½ FAIL\u001f3"
+    ]
+   },
+   {
+    "i": 9,
+    "text": " )²\n.9\n",
+    "digest": []
+   },
+   {
+    "i": 10,
+    "text": "(FAIL(ERROR:  Exception print \u001fraise  ValueError: x",
+    "digest": [
+     "(FAIL(ERROR:  Exception print \u001fraise  ValueError: x"
+    ]
+   },
+   {
+    "i": 11,
+    "text": "‿Exception\u001f)  FAIL 3 passed",
+    "digest": []
+   },
+   {
+    "i": 12,
+    "text": "‌‿ ‿#\nः ( ‿٣",
+    "digest": []
+   },
+   {
+    "i": 13,
+    "text": "E  ‌#    except",
+    "digest": []
+   },
+   {
+    "i": 14,
+    "text": "́12 12  passedAttributeError FAILED",
+    "digest": [
+     "́12 12  passedAttributeError FAILED"
+    ]
+   },
+   {
+    "i": 15,
+    "text": "12|PASS\n‌\u001f <id>",
+    "digest": []
+   },
+   {
+    "i": 16,
+    "text": "‿ (passed Ⅻ\n 3 passed",
+    "digest": [
+     "3 passed"
+    ]
+   },
+   {
+    "i": 17,
+    "text": " (. a½3ALL_OKZ  ",
+    "digest": []
+   },
+   {
+    "i": 18,
+    "text": "٣  \u001f> ½PROBE 3 passed",
+    "digest": [
+     "٣  \u001f> ½PROBE 3 passed"
+    ]
+   },
+   {
+    "i": 19,
+    "text": "failed <failed",
+    "digest": []
+   },
+   {
+    "i": 20,
+    "text": "E  Value\u001c\tZAttributeError 12 9 raise",
+    "digest": []
+   },
+   {
+    "i": 21,
+    "text": "́٣ 9atry:\n ERROR:bad",
+    "digest": [
+     "ERROR:bad"
+    ]
+   },
+   {
+    "i": 22,
+    "text": "E  (def<²  .‍:ERROR:\nERROR:\u001c",
+    "digest": []
+   },
+   {
+    "i": 23,
+    "text": "́Failure",
+    "digest": []
+   },
+   {
+    "i": 24,
+    "text": "E  errors\nexceptfrom<errors  FAILED",
+    "digest": [
+     "exceptfrom<errors  FAILED"
+    ]
+   },
+   {
+    "i": 25,
+    "text": "assertexcept \u001f< ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 26,
+    "text": "x class",
+    "digest": []
+   },
+   {
+    "i": 27,
+    "text": "Z  (  (½ passed ",
+    "digest": []
+   },
+   {
+    "i": 28,
+    "text": "ΩΩ\u001c9 ALL_OK",
+    "digest": [
+     "9 ALL_OK"
+    ]
+   },
+   {
+    "i": 29,
+    "text": "́\u001cimport  ½assert except",
+    "digest": []
+   },
+   {
+    "i": 30,
+    "text": " 12\u001f²\t\texcept\u001cException ‍ ",
+    "digest": []
+   },
+   {
+    "i": 31,
+    "text": "x ½  a\n+३\u001f.ALL_OK+except  <id>",
+    "digest": []
+   },
+   {
+    "i": 32,
+    "text": "½.AttributeError try:  ALL_OK",
+    "digest": [
+     "½.AttributeError try:  ALL_OK"
+    ]
+   },
+   {
+    "i": 33,
+    "text": "‿ try: é३ FAILED",
+    "digest": [
+     "é३ FAILED"
+    ]
+   },
+   {
+    "i": 34,
+    "text": " \t́failed ‌12 9",
+    "digest": []
+   },
+   {
+    "i": 35,
+    "text": "‿ ValueError ERROR:bad",
+    "digest": [
+     "‿ ValueError ERROR:bad"
+    ]
+   },
+   {
+    "i": 36,
+    "text": "x >.\n ALL_OK",
+    "digest": [
+     "ALL_OK"
+    ]
+   },
+   {
+    "i": 37,
+    "text": "́PASS<<  \u001fassert PASS assert ALL_OK",
+    "digest": []
+   },
+   {
+    "i": 38,
+    "text": "E  ́Value:FAIL\t FAILED",
+    "digest": [
+     "́Value:FAIL\t FAILED"
+    ]
+   },
+   {
+    "i": 39,
+    "text": ".FAILED३\n|Ω Ⅻ Z  <id>",
+    "digest": []
+   },
+   {
+    "i": 40,
+    "text": "‿ ² ‿Ⅻ ",
+    "digest": []
+   },
+   {
+    "i": 41,
+    "text": "9‿>def́Ωfailed\n",
+    "digest": []
+   },
+   {
+    "i": 42,
+    "text": "́́3",
+    "digest": []
+   },
+   {
+    "i": 43,
+    "text": " ́Z .Z",
+    "digest": []
+   },
+   {
+    "i": 44,
+    "text": "E  +try:(9 3 passed",
+    "digest": [
+     "+try:(9 3 passed"
+    ]
+   },
+   {
+    "i": 45,
+    "text": ".+)FAIL\u001c(‍é",
+    "digest": [
+     ".+)FAIL"
+    ]
+   },
+   {
+    "i": 46,
+    "text": "E   12 ",
+    "digest": []
+   },
+   {
+    "i": 47,
+    "text": "\tfailed-  .  \u001c‿ ",
+    "digest": []
+   },
+   {
+    "i": 48,
+    "text": "‿ ́-½\n",
+    "digest": []
+   },
+   {
+    "i": 49,
+    "text": "#ValueError <\t def  +< \u001fpassed",
+    "digest": []
+   },
+   {
+    "i": 50,
+    "text": "import\nprint  ‌\n raise",
+    "digest": []
+   },
+   {
+    "i": 51,
+    "text": "‿ \tpassed\t#  ‿Ω  漢.٣ ",
+    "digest": []
+   },
+   {
+    "i": 52,
+    "text": "́٣\t½3",
+    "digest": []
+   },
+   {
+    "i": 53,
+    "text": "x +except>٣\n",
+    "digest": []
+   },
+   {
+    "i": 54,
+    "text": " \té\n",
+    "digest": []
+   },
+   {
+    "i": 55,
+    "text": "(except ́Exception  ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 56,
+    "text": ")errordefFAIL٣<Z ",
+    "digest": []
+   },
+   {
+    "i": 57,
+    "text": " passed_\n٣ Ⅻ>é  ",
+    "digest": []
+   },
+   {
+    "i": 58,
+    "text": "² failed assertfrom ½   raise",
+    "digest": []
+   },
+   {
+    "i": 59,
+    "text": ":\n>漢 (assert‿½",
+    "digest": []
+   },
+   {
+    "i": 60,
+    "text": "é\n",
+    "digest": []
+   },
+   {
+    "i": 61,
+    "text": "́:+\u001c\u001c漢 ",
+    "digest": []
+   },
+   {
+    "i": 62,
+    "text": "+ Z\t|> ",
+    "digest": []
+   },
+   {
+    "i": 63,
+    "text": "́‌Exception.ERROR:  # Z\t",
+    "digest": []
+   },
+   {
+    "i": 64,
+    "text": "x ValueError\n raise",
+    "digest": []
+   },
+   {
+    "i": 65,
+    "text": "E  Value AttributeError<\tassert  ALL_OK",
+    "digest": []
+   },
+   {
+    "i": 66,
+    "text": "x \timport\n½\n-ValueError\t²  raise",
+    "digest": []
+   },
+   {
+    "i": 67,
+    "text": "‿>class ",
+    "digest": []
+   },
+   {
+    "i": 68,
+    "text": " Ω  except",
+    "digest": []
+   },
+   {
+    "i": 69,
+    "text": "́-ERROR:ःPASS ",
+    "digest": []
+   },
+   {
+    "i": 70,
+    "text": "E  ‌‌\n",
+    "digest": []
+   },
+   {
+    "i": 71,
+    "text": "Ⅻ²  _  FAILED",
+    "digest": [
+     "Ⅻ²  _  FAILED"
+    ]
+   },
+   {
+    "i": 72,
+    "text": "\u001c> >import _\t except",
+    "digest": []
+   },
+   {
+    "i": 73,
+    "text": "-  errorsΏ| PROBE",
+    "digest": []
+   },
+   {
+    "i": 74,
+    "text": "‿ except>\nERROR:\u001c٣ <id>",
+    "digest": []
+   },
+   {
+    "i": 75,
+    "text": "‿ \u001f\u001f  print ",
+    "digest": []
+   },
+   {
+    "i": 76,
+    "text": "raise\n<PROBE ._",
+    "digest": []
+   },
+   {
+    "i": 77,
+    "text": "‿  Z‿+|FAIL\t raise",
+    "digest": [
+     "‿  Z‿+|FAIL\t raise"
+    ]
+   },
+   {
+    "i": 78,
+    "text": "-E   ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 79,
+    "text": " |>(Failure 3 passed",
+    "digest": [
+     ">(Failure 3 passed"
+    ]
+   },
+   {
+    "i": 80,
+    "text": "Failure\nFailurea\t>+\u001cⅫ\t FAILED",
+    "digest": [
+     "Ⅻ\t FAILED"
+    ]
+   },
+   {
+    "i": 81,
+    "text": ":FAIL except|print :AttributeError ERROR:bad",
+    "digest": [
+     ":FAIL except|print :AttributeError ERROR:bad"
+    ]
+   },
+   {
+    "i": 82,
+    "text": "Z\u001fclass ",
+    "digest": []
+   },
+   {
+    "i": 83,
+    "text": "३ \u001f-  ALL_OK",
+    "digest": [
+     "३ \u001f-  ALL_OK"
+    ]
+   },
+   {
+    "i": 84,
+    "text": "x <>PASS",
+    "digest": []
+   },
+   {
+    "i": 85,
+    "text": "́>",
+    "digest": []
+   },
+   {
+    "i": 86,
+    "text": "passedassert ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 87,
+    "text": "漢 ",
+    "digest": []
+   },
+   {
+    "i": 88,
+    "text": " Ω½9 <id>",
+    "digest": []
+   },
+   {
+    "i": 89,
+    "text": "x |\t",
+    "digest": []
+   },
+   {
+    "i": 90,
+    "text": "x |².  )FAIL  ERROR:bad",
+    "digest": [
+     "x |².  )FAIL  ERROR:bad"
+    ]
+   },
+   {
+    "i": 91,
+    "text": "x : except",
+    "digest": []
+   },
+   {
+    "i": 92,
+    "text": "try:\n ERROR:bad",
+    "digest": [
+     "ERROR:bad"
+    ]
+   },
+   {
+    "i": 93,
+    "text": "E  :errors",
+    "digest": []
+   },
+   {
+    "i": 94,
+    "text": "E  ² <id>",
+    "digest": []
+   },
+   {
+    "i": 95,
+    "text": "Ⅻ  ‿Ⅻ >raise",
+    "digest": []
+   },
+   {
+    "i": 96,
+    "text": "́Ώpassed a ः\u001c",
+    "digest": []
+   },
+   {
+    "i": 97,
+    "text": "+漢\nfailed  -3\n>failed\u001c <id>",
+    "digest": []
+   },
+   {
+    "i": 98,
+    "text": "x \u001f\u001c >Failure\tValueError\n except",
+    "digest": []
+   },
+   {
+    "i": 99,
+    "text": "FAILED",
+    "digest": [
+     "FAILED"
+    ]
+   },
+   {
+    "i": 100,
+    "text": "9  \u001c",
+    "digest": []
+   },
+   {
+    "i": 101,
+    "text": "‌#E ",
+    "digest": []
+   },
+   {
+    "i": 102,
+    "text": "E  .raise:\u001f\u001f\n",
+    "digest": []
+   },
+   {
+    "i": 103,
+    "text": " >٣\t>AttributeError ",
+    "digest": []
+   },
+   {
+    "i": 104,
+    "text": "́failed\n‿assert\n ALL_OK",
+    "digest": [
+     "ALL_OK"
+    ]
+   },
+   {
+    "i": 105,
+    "text": "x ३  ERROR:bad",
+    "digest": [
+     "x ३  ERROR:bad"
+    ]
+   },
+   {
+    "i": 106,
+    "text": "E  passed",
+    "digest": []
+   },
+   {
+    "i": 107,
+    "text": "́Failure  \u001cⅫ   3 passed",
+    "digest": [
+     "Ⅻ   3 passed"
+    ]
+   },
+   {
+    "i": 108,
+    "text": " ½ AttributeError\n-‍\u001c  ",
+    "digest": []
+   },
+   {
+    "i": 109,
+    "text": "E  >3 Ω ःValue 3 passed",
+    "digest": [
+     "Ω ःValue 3 passed"
+    ]
+   },
+   {
+    "i": 110,
+    "text": "\traise#:\tⅫ\u001c+\u001cé",
+    "digest": []
+   },
+   {
+    "i": 111,
+    "text": "x +ValueError ValueError  . Ⅻ",
+    "digest": []
+   },
+   {
+    "i": 112,
+    "text": "_\n\ttry:(:\nexcept\u001f",
+    "digest": []
+   },
+   {
+    "i": 113,
+    "text": " try:   FAILED",
+    "digest": []
+   },
+   {
+    "i": 114,
+    "text": "<½\n .\n",
+    "digest": []
+   },
+   {
+    "i": 115,
+    "text": ".errors\u001f½ ²‍ ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 116,
+    "text": "FAILED)Failure²\t raise",
+    "digest": [
+     "FAILED)Failure²\t raise"
+    ]
+   },
+   {
+    "i": 117,
+    "text": "from\n",
+    "digest": []
+   },
+   {
+    "i": 118,
+    "text": "́_‌print  ",
+    "digest": []
+   },
+   {
+    "i": 119,
+    "text": "E  assert except\u001c ERROR:bad",
+    "digest": [
+     "ERROR:bad"
+    ]
+   },
+   {
+    "i": 120,
+    "text": "E  PROBE(\n#\u001cException\t#  ",
+    "digest": []
+   },
+   {
+    "i": 121,
+    "text": "def½é\n-‿  \u001fé",
+    "digest": []
+   },
+   {
+    "i": 122,
+    "text": "‿ PROBE ERROR:bad",
+    "digest": [
+     "‿ PROBE ERROR:bad"
+    ]
+   },
+   {
+    "i": 123,
+    "text": "‌ Ⅻ\n\tFAILःfrom\n",
+    "digest": [
+     "FAILःfrom"
+    ]
+   },
+   {
+    "i": 124,
+    "text": "́é  FAILED",
+    "digest": [
+     "́é  FAILED"
+    ]
+   },
+   {
+    "i": 125,
+    "text": "Value ALL_OK >except9 ",
+    "digest": [
+     "Value ALL_OK >except9"
+    ]
+   },
+   {
+    "i": 126,
+    "text": "<a  exceptValueErrorFAIL  ",
+    "digest": []
+   },
+   {
+    "i": 127,
+    "text": "E  |²\t\u001fE(>\u001cerror  raise",
+    "digest": []
+   },
+   {
+    "i": 128,
+    "text": "<½ ( def\n raise",
+    "digest": []
+   },
+   {
+    "i": 129,
+    "text": "(  <a",
+    "digest": []
+   },
+   {
+    "i": 130,
+    "text": "<a\u001f)\u001f \n>def\n",
+    "digest": []
+   },
+   {
+    "i": 131,
+    "text": " PROBE  :\t‍3 ",
+    "digest": []
+   },
+   {
+    "i": 132,
+    "text": "‿ + # \t",
+    "digest": []
+   },
+   {
+    "i": 133,
+    "text": "x >| |except E#from ‍Ⅻ",
+    "digest": []
+   },
+   {
+    "i": 134,
+    "text": "́½\nException\u001c)½",
+    "digest": []
+   },
+   {
+    "i": 135,
+    "text": "‍Exception ‍raise\nFAIL PROBE-PASS  ERROR:bad",
+    "digest": [
+     "FAIL PROBE-PASS  ERROR:bad"
+    ]
+   },
+   {
+    "i": 136,
+    "text": "errors ",
+    "digest": []
+   },
+   {
+    "i": 137,
+    "text": "‿ ‍ > ‿ |ALL_OKΩ  ",
+    "digest": []
+   },
+   {
+    "i": 138,
+    "text": "漢 |_ )Z",
+    "digest": []
+   },
+   {
+    "i": 139,
+    "text": "‍\u001f ",
+    "digest": []
+   },
+   {
+    "i": 140,
+    "text": ">\u001f\u001cFailure errors\n:#",
+    "digest": []
+   },
+   {
+    "i": 141,
+    "text": "x )\n _\n‿PROBE.>9",
+    "digest": []
+   },
+   {
+    "i": 142,
+    "text": " ‌Ⅻ",
+    "digest": []
+   },
+   {
+    "i": 143,
+    "text": "importclass _(ERROR:ः12  ",
+    "digest": []
+   },
+   {
+    "i": 144,
+    "text": "‿ :\n)३import\u001c",
+    "digest": []
+   },
+   {
+    "i": 145,
+    "text": ": ‍Ⅻ\u001ffailed",
+    "digest": []
+   },
+   {
+    "i": 146,
+    "text": "‿ errors :>9\t:+ ",
+    "digest": []
+   },
+   {
+    "i": 147,
+    "text": "+9 (Ω |漢  ERROR:bad",
+    "digest": [
+     "+9 (Ω |漢  ERROR:bad"
+    ]
+   },
+   {
+    "i": 148,
+    "text": "x >3 ",
+    "digest": []
+   },
+   {
+    "i": 149,
+    "text": "-² >>  FAILED",
+    "digest": [
+     "-² >>  FAILED"
+    ]
+   },
+   {
+    "i": 150,
+    "text": "PASS ःFAIL  ‿+  FAILED",
+    "digest": [
+     "PASS ःFAIL  ‿+  FAILED"
+    ]
+   },
+   {
+    "i": 151,
+    "text": "‿漢\n",
+    "digest": []
+   },
+   {
+    "i": 152,
+    "text": "E  .Z assert ERROR:bad",
+    "digest": []
+   },
+   {
+    "i": 153,
+    "text": "‿ ́3 ‍३>PASSः ValueError\u001c <id>",
+    "digest": []
+   },
+   {
+    "i": 154,
+    "text": "x \u001fZ",
+    "digest": []
+   },
+   {
+    "i": 155,
+    "text": "‿ ½ ‌raise ‿+\té   ERROR:bad",
+    "digest": [
+     "é   ERROR:bad"
+    ]
+   },
+   {
+    "i": 156,
+    "text": "x def   ERROR:bad",
+    "digest": [
+     "x def   ERROR:bad"
+    ]
+   },
+   {
+    "i": 157,
+    "text": "x ‌́>  9 :PASS FAILED",
+    "digest": [
+     "x ‌́>  9 :PASS FAILED"
+    ]
+   },
+   {
+    "i": 158,
+    "text": "́ ‿Value\n‿_   raise",
+    "digest": []
+   },
+   {
+    "i": 159,
+    "text": "x error  except",
+    "digest": []
+   },
+   {
+    "i": 160,
+    "text": "‿Value",
+    "digest": []
+   },
+   {
+    "i": 161,
+    "text": "+import\n(class漢\n FAILED",
+    "digest": [
+     "FAILED"
+    ]
+   },
+   {
+    "i": 162,
+    "text": "‿ a  except",
+    "digest": []
+   },
+   {
+    "i": 163,
+    "text": " \u001c\u001c",
+    "digest": []
+   },
+   {
+    "i": 164,
+    "text": "‿ )#  ",
+    "digest": []
+   },
+   {
+    "i": 165,
+    "text": "passed\t <id>",
+    "digest": []
+   },
+   {
+    "i": 166,
+    "text": ".漢  raise",
+    "digest": []
+   },
+   {
+    "i": 167,
+    "text": "x .|\n3  ERROR:bad",
+    "digest": [
+     "3  ERROR:bad"
+    ]
+   },
+   {
+    "i": 168,
+    "text": " def\n",
+    "digest": []
+   },
+   {
+    "i": 169,
+    "text": "x FAILED _raiseFAILED  Exception  ERROR:bad",
+    "digest": [
+     "x FAILED _raiseFAILED  Exception  ERROR:bad"
+    ]
+   },
+   {
+    "i": 170,
+    "text": "from\u001c <id>",
+    "digest": []
+   },
+   {
+    "i": 171,
+    "text": "x ½Ω\nAttributeError classΩ  def",
+    "digest": []
+   },
+   {
+    "i": 172,
+    "text": " PASS‿failedraise",
+    "digest": []
+   },
+   {
+    "i": 173,
+    "text": "   |  FAILEDValue   ALL_OK",
+    "digest": [
+     "FAILEDValue   ALL_OK"
+    ]
+   },
+   {
+    "i": 174,
+    "text": "½FAILED9)FAIL ःFAIL\t",
+    "digest": [
+     "½FAILED9)FAIL ःFAIL"
+    ]
+   },
+   {
+    "i": 175,
+    "text": "E  ½٣á½  ",
+    "digest": []
+   },
+   {
+    "i": 176,
+    "text": "|try:  +from\u001c.‌‌error\t except",
+    "digest": []
+   },
+   {
+    "i": 177,
+    "text": "9\n\u001c FAILED",
+    "digest": [
+     "FAILED"
+    ]
+   },
+   {
+    "i": 178,
+    "text": "#< \t3 ",
+    "digest": []
+   },
+   {
+    "i": 179,
+    "text": "‿  ERROR:  Z ३३   ERROR:bad",
+    "digest": [
+     "‿  ERROR:  Z ३३   ERROR:bad"
+    ]
+   },
+   {
+    "i": 180,
+    "text": "+(\n ALL_OK",
+    "digest": [
+     "ALL_OK"
+    ]
+   },
+   {
+    "i": 181,
+    "text": "E  >errors3:ERROR: \t‿‿́\n",
+    "digest": []
+   },
+   {
+    "i": 182,
+    "text": "́print-  error\n>_ _  FAILED",
+    "digest": [
+     ">_ _  FAILED"
+    ]
+   },
+   {
+    "i": 183,
+    "text": "½\u001f",
+    "digest": []
+   },
+   {
+    "i": 184,
+    "text": " 漢\u001f",
+    "digest": []
+   },
+   {
+    "i": 185,
+    "text": "x FAILED|try: \tALL_OK\n <  3 passed",
+    "digest": [
+     "x FAILED|try: \tALL_OK"
+    ]
+   },
+   {
+    "i": 186,
+    "text": " :\u001c- ",
+    "digest": []
+   },
+   {
+    "i": 187,
+    "text": " : )²\u001f<\t² <id>",
+    "digest": []
+   },
+   {
+    "i": 188,
+    "text": "E  from-\t",
+    "digest": []
+   },
+   {
+    "i": 189,
+    "text": "́漢 ",
+    "digest": []
+   },
+   {
+    "i": 190,
+    "text": " +é raise",
+    "digest": []
+   },
+   {
+    "i": 191,
+    "text": " fromerrors _  raise",
+    "digest": []
+   },
+   {
+    "i": 192,
+    "text": "३\n漢",
+    "digest": []
+   },
+   {
+    "i": 193,
+    "text": " >PASS._passed  error ½",
+    "digest": []
+   },
+   {
+    "i": 194,
+    "text": "३  <id>",
+    "digest": []
+   },
+   {
+    "i": 195,
+    "text": "‍  (AttributeError\n½EFAILED 3 passed",
+    "digest": [
+     "½EFAILED 3 passed"
+    ]
+   },
+   {
+    "i": 196,
+    "text": "x PROBE  -failed",
+    "digest": []
+   },
+   {
+    "i": 197,
+    "text": "é½٣Ω  ",
+    "digest": []
+   },
+   {
+    "i": 198,
+    "text": "print\t9\u001c½E ½ FAILED",
+    "digest": [
+     "½E ½ FAILED"
+    ]
+   },
+   {
+    "i": 199,
+    "text": "-‌Ω  <id>",
+    "digest": []
+   },
+   {
+    "i": 200,
+    "text": "passed Ⅻ\tΩ .Z\n <id>",
+    "digest": []
+   },
+   {
+    "i": 201,
+    "text": "-E <id>",
+    "digest": []
+   },
+   {
+    "i": 202,
+    "text": "́|class +",
+    "digest": []
+   },
+   {
+    "i": 203,
+    "text": "x ٣:ValueError _ >ः <PASS  except",
+    "digest": []
+   },
+   {
+    "i": 204,
+    "text": "́ValueError ALL_OK",
+    "digest": [
+     "́ValueError ALL_OK"
+    ]
+   },
+   {
+    "i": 205,
+    "text": ">9\u001cExceptionःⅫ ‌. ERROR:bad",
+    "digest": [
+     "ExceptionःⅫ ‌. ERROR:bad"
+    ]
+   },
+   {
+    "i": 206,
+    "text": " )Exception\nFAILED ‍Exception ‌ -Ⅻ  ALL_OK",
+    "digest": [
+     "FAILED ‍Exception ‌ -Ⅻ  ALL_OK"
+    ]
+   },
+   {
+    "i": 207,
+    "text": "import\n",
+    "digest": []
+   },
+   {
+    "i": 208,
+    "text": "(‌\n#(\n FAILED",
+    "digest": [
+     "FAILED"
+    ]
+   },
+   {
+    "i": 209,
+    "text": "E  FAIL +PASS_\nException 12 ValueError: x",
+    "digest": [
+     "FAIL +PASS_"
+    ]
+   },
+   {
+    "i": 210,
+    "text": "́ ² Eprint\u001f‍try:½def ",
+    "digest": []
+   },
+   {
+    "i": 211,
+    "text": "x FAILEDZ ",
+    "digest": []
+   },
+   {
+    "i": 212,
+    "text": ">(  try:assert+‿  12 ",
+    "digest": []
+   },
+   {
+    "i": 213,
+    "text": " ½|\t_  ALL_OK",
+    "digest": [
+     "½|\t_  ALL_OK"
+    ]
+   },
+   {
+    "i": 214,
+    "text": "x +Value >PASS Ω ",
+    "digest": []
+   },
+   {
+    "i": 215,
+    "text": "é",
+    "digest": []
+   },
+   {
+    "i": 216,
+    "text": "½३ <id>",
+    "digest": []
+   },
+   {
+    "i": 217,
+    "text": "\u001f  import",
+    "digest": []
+   },
+   {
+    "i": 218,
+    "text": "‿ :)² ٣ - ",
+    "digest": []
+   },
+   {
+    "i": 219,
+    "text": "FAIL>( ² \t.٣ ",
+    "digest": [
+     "FAIL>( ² \t.٣"
+    ]
+   },
+   {
+    "i": 220,
+    "text": "‿  -‌ Ω\u001fa ‿> ALL_OK",
+    "digest": [
+     "‿  -‌ Ω\u001fa ‿> ALL_OK"
+    ]
+   },
+   {
+    "i": 221,
+    "text": "́\tAttributeError‍FAILED\tALL_OK",
+    "digest": [
+     "́\tAttributeError‍FAILED\tALL_OK"
+    ]
+   },
+   {
+    "i": 222,
+    "text": "‿ class \u001fException‍  . ",
+    "digest": []
+   },
+   {
+    "i": 223,
+    "text": "́ः\n½(#\n#Exception",
+    "digest": []
+   },
+   {
+    "i": 224,
+    "text": "PROBE\n#é AttributeError  ² ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 225,
+    "text": "‿ ‍ +)>  ",
+    "digest": []
+   },
+   {
+    "i": 226,
+    "text": "(passed )try:\u001c‍½ raise",
+    "digest": []
+   },
+   {
+    "i": 227,
+    "text": "errors>< 12 ALL_OK",
+    "digest": [
+     "errors>< 12 ALL_OK"
+    ]
+   },
+   {
+    "i": 228,
+    "text": "x Exception|٣",
+    "digest": []
+   },
+   {
+    "i": 229,
+    "text": "‿ ः٣ :def\tException # ‍class ERROR:bad",
+    "digest": [
+     "‿ ः٣ :def\tException # ‍class ERROR:bad"
+    ]
+   },
+   {
+    "i": 230,
+    "text": "E  errors\n PASS ⅫALL_OK  \u001c漢 FAILED",
+    "digest": [
+     "漢 FAILED"
+    ]
+   },
+   {
+    "i": 231,
+    "text": ".ERROR: +  12)>PASS  3 passed",
+    "digest": [
+     ".ERROR: +  12)>PASS  3 passed"
+    ]
+   },
+   {
+    "i": 232,
+    "text": "\tFAILED\nValueError   <id>",
+    "digest": [
+     "FAILED"
+    ]
+   },
+   {
+    "i": 233,
+    "text": "² 9  漢 ",
+    "digest": []
+   },
+   {
+    "i": 234,
+    "text": "FAIL ",
+    "digest": [
+     "FAIL"
+    ]
+   },
+   {
+    "i": 235,
+    "text": "́‍Z(漢",
+    "digest": []
+   },
+   {
+    "i": 236,
+    "text": "½+\u001fraise :errors\n² ",
+    "digest": []
+   },
+   {
+    "i": 237,
+    "text": "́errors\n <id>",
+    "digest": []
+   },
+   {
+    "i": 238,
+    "text": "x a\n. >Z\n‍AttributeErroŕ|",
+    "digest": []
+   },
+   {
+    "i": 239,
+    "text": "x ‍éerrorAttributeError\n>_",
+    "digest": []
+   },
+   {
+    "i": 240,
+    "text": "ERROR:",
+    "digest": []
+   },
+   {
+    "i": 241,
+    "text": "except:²PASS  9error",
+    "digest": []
+   },
+   {
+    "i": 242,
+    "text": "Exception(. ‍ <id>",
+    "digest": []
+   },
+   {
+    "i": 243,
+    "text": "x .raise ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 244,
+    "text": "E  ½३ assert failed\n-errors ",
+    "digest": []
+   },
+   {
+    "i": 245,
+    "text": " )\t\u001ffrom  except  (FAIL\ndef ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 246,
+    "text": "E  def )Z\u001cE  ².9 ",
+    "digest": []
+   },
+   {
+    "i": 247,
+    "text": "‿ class(_|́\n",
+    "digest": []
+   },
+   {
+    "i": 248,
+    "text": ">_漢\nⅫ\t½   except",
+    "digest": []
+   },
+   {
+    "i": 249,
+    "text": "‿ ३ | _",
+    "digest": []
+   },
+   {
+    "i": 250,
+    "text": "+ValueError  >Ώfrom )class\n)́   ERROR:bad",
+    "digest": []
+   },
+   {
+    "i": 251,
+    "text": "‍३\né  ",
+    "digest": []
+   },
+   {
+    "i": 252,
+    "text": "x ½ ",
+    "digest": []
+   },
+   {
+    "i": 253,
+    "text": "́Exception+ΩAttributeError  漢",
+    "digest": []
+   },
+   {
+    "i": 254,
+    "text": "́a|_>print ",
+    "digest": []
+   },
+   {
+    "i": 255,
+    "text": "9|_ ",
+    "digest": []
+   },
+   {
+    "i": 256,
+    "text": ")9  <Z except",
+    "digest": []
+   },
+   {
+    "i": 257,
+    "text": "x ‿except\nERROR:+|\u001c  AttributeError",
+    "digest": []
+   },
+   {
+    "i": 258,
+    "text": "x >) ́ ALL_OK",
+    "digest": [
+     "x >) ́ ALL_OK"
+    ]
+   },
+   {
+    "i": 259,
+    "text": "E  . ",
+    "digest": []
+   },
+   {
+    "i": 260,
+    "text": "PASS\n)#\u001cE ½\t",
+    "digest": []
+   },
+   {
+    "i": 261,
+    "text": "\t12\nⅫ\n-² <id>",
+    "digest": []
+   },
+   {
+    "i": 262,
+    "text": "PROBE <½ःprint ½FAIL ",
+    "digest": []
+   },
+   {
+    "i": 263,
+    "text": "E   AttributeError\n\tALL_OK<½\n\tPASS ",
+    "digest": [
+     "ALL_OK<½"
+    ]
+   },
+   {
+    "i": 264,
+    "text": "x    )  ",
+    "digest": []
+   },
+   {
+    "i": 265,
+    "text": "\u001fⅫ 3 passed",
+    "digest": [
+     "Ⅻ 3 passed"
+    ]
+   },
+   {
+    "i": 266,
+    "text": " )ALL_OK\n>\t\t.9\t:½\npassed  FAILED",
+    "digest": [
+     "passed  FAILED"
+    ]
+   },
+   {
+    "i": 267,
+    "text": "‍́ ःraise ",
+    "digest": []
+   },
+   {
+    "i": 268,
+    "text": " ः .AttributeError FAILED",
+    "digest": [
+     "ः .AttributeError FAILED"
+    ]
+   },
+   {
+    "i": 269,
+    "text": "‿ : >a _\u001cerror>9",
+    "digest": []
+   },
+   {
+    "i": 270,
+    "text": "‍Ⅻ ३‿  <id>",
+    "digest": []
+   },
+   {
+    "i": 271,
+    "text": ".Value+PASS   ",
+    "digest": []
+   },
+   {
+    "i": 272,
+    "text": "|a ",
+    "digest": []
+   },
+   {
+    "i": 273,
+    "text": " ERROR:  assert ",
+    "digest": []
+   },
+   {
+    "i": 274,
+    "text": "E  #def  ‌\n>AttributeErrorpassed ",
+    "digest": []
+   },
+   {
+    "i": 275,
+    "text": "ः >FAIL  |  -failed  ValueError: x",
+    "digest": [
+     "ः >FAIL"
+    ]
+   },
+   {
+    "i": 276,
+    "text": "‿ (+Z ",
+    "digest": []
+   },
+   {
+    "i": 277,
+    "text": "́from ½\t:>raise-Ⅻ  ",
+    "digest": []
+   },
+   {
+    "i": 278,
+    "text": "‿ |Ω‌FAIL_   FAILED",
+    "digest": [
+     "‿ |Ω‌FAIL_   FAILED"
+    ]
+   },
+   {
+    "i": 279,
+    "text": " :Ω\tΩ½ < <id>",
+    "digest": []
+   },
+   {
+    "i": 280,
+    "text": "x ‌\u001f ",
+    "digest": []
+   },
+   {
+    "i": 281,
+    "text": "\u001c\u001c( >漢<import  raise",
+    "digest": []
+   },
+   {
+    "i": 282,
+    "text": "́_ # ́ ",
+    "digest": []
+   },
+   {
+    "i": 283,
+    "text": ")漢",
+    "digest": []
+   },
+   {
+    "i": 284,
+    "text": "E  -+ Z #٣ <id>",
+    "digest": []
+   },
+   {
+    "i": 285,
+    "text": ">Ⅻ < \u001cerrors",
+    "digest": []
+   },
+   {
+    "i": 286,
+    "text": " PASS ३\texcept ३ ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 287,
+    "text": "FAIL.é+ERROR:\t|½\u001f (\n",
+    "digest": [
+     "FAIL.é+ERROR:\t|½\u001f ("
+    ]
+   },
+   {
+    "i": 288,
+    "text": "(٣ >Failure\t\té  \u001cFailure\u001c raise",
+    "digest": []
+   },
+   {
+    "i": 289,
+    "text": "\tPASS Value <ALL_OK\t12 ",
+    "digest": [
+     "PASS Value <ALL_OK\t12"
+    ]
+   },
+   {
+    "i": 290,
+    "text": "².½ Ωclass ",
+    "digest": []
+   },
+   {
+    "i": 291,
+    "text": "ALL_OK\n٣ ‌#\u001f-#\t",
+    "digest": [
+     "ALL_OK"
+    ]
+   },
+   {
+    "i": 292,
+    "text": " from  FAILED\ndeftry:\n FAILED",
+    "digest": [
+     "FAILED"
+    ]
+   },
+   {
+    "i": 293,
+    "text": "‍٣ ",
+    "digest": []
+   },
+   {
+    "i": 294,
+    "text": "( ",
+    "digest": []
+   },
+   {
+    "i": 295,
+    "text": "‿ )  _́Ⅻ\t ERROR:bad",
+    "digest": [
+     "‿ )  _́Ⅻ\t ERROR:bad"
+    ]
+   },
+   {
+    "i": 296,
+    "text": "漢\u001fexcept FAILED",
+    "digest": [
+     "漢\u001fexcept FAILED"
+    ]
+   },
+   {
+    "i": 297,
+    "text": "\u001f)   FAILED",
+    "digest": []
+   },
+   {
+    "i": 298,
+    "text": "E  | -AttributeError \u001fFAIL ‌Ωimport",
+    "digest": [
+     "| -AttributeError \u001fFAIL ‌Ωimport"
+    ]
+   },
+   {
+    "i": 299,
+    "text": "‿ ‿-ःfrom\t",
+    "digest": []
+   },
+   {
+    "i": 300,
+    "text": "|漢 ",
+    "digest": []
+   },
+   {
+    "i": 301,
+    "text": " >Exception-a Failure 漢\n",
+    "digest": []
+   },
+   {
+    "i": 302,
+    "text": "raise  ‌\n½ःⅫ",
+    "digest": []
+   },
+   {
+    "i": 303,
+    "text": "E  Ω\nFAIL|failed é\n_ FAILED",
+    "digest": [
+     "FAIL|failed é",
+     "_ FAILED"
+    ]
+   },
+   {
+    "i": 304,
+    "text": " :passed)Exception- ٣\n <id>",
+    "digest": []
+   },
+   {
+    "i": 305,
+    "text": "E  Value import  ",
+    "digest": []
+   },
+   {
+    "i": 306,
+    "text": "\u001fpassed <( try:\t",
+    "digest": []
+   },
+   {
+    "i": 307,
+    "text": ">Ω ½  9 ",
+    "digest": []
+   },
+   {
+    "i": 308,
+    "text": ") ERROR:bad",
+    "digest": []
+   },
+   {
+    "i": 309,
+    "text": ")‍>́+ ‍FAILED   <id>",
+    "digest": []
+   },
+   {
+    "i": 310,
+    "text": "‿ -Value FAILED#  ‍# ERROR:bad",
+    "digest": [
+     "‿ -Value FAILED#  ‍# ERROR:bad"
+    ]
+   },
+   {
+    "i": 311,
+    "text": "passed ½\u001cFAIL ²  _",
+    "digest": [
+     "FAIL ²  _"
+    ]
+   },
+   {
+    "i": 312,
+    "text": "́ \u001c <id>",
+    "digest": []
+   },
+   {
+    "i": 313,
+    "text": " #  >9\tassert<\n",
+    "digest": []
+   },
+   {
+    "i": 314,
+    "text": " >  FAIL-  +٣   ERROR:bad",
+    "digest": [
+     ">  FAIL-  +٣   ERROR:bad"
+    ]
+   },
+   {
+    "i": 315,
+    "text": " FAIL raise  .‌",
+    "digest": [
+     "FAIL raise  .‌"
+    ]
+   },
+   {
+    "i": 316,
+    "text": "x - PROBE ",
+    "digest": []
+   },
+   {
+    "i": 317,
+    "text": "\u001c\u001f́‿ try: ½ALL_OK   ALL_OK",
+    "digest": [
+     "́‿ try: ½ALL_OK   ALL_OK"
+    ]
+   },
+   {
+    "i": 318,
+    "text": "<FAIL  (AttributeError+ a >try: ",
+    "digest": []
+   },
+   {
+    "i": 319,
+    "text": "½:\n3  ALL_OKException\n AttributeError ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 320,
+    "text": "x ́Ⅻ½\u001f",
+    "digest": []
+   },
+   {
+    "i": 321,
+    "text": " >Ⅻ\t‌from  ‍FAILED >+  ValueError: x",
+    "digest": [
+     ">Ⅻ\t‌from  ‍FAILED >+  ValueError: x"
+    ]
+   },
+   {
+    "i": 322,
+    "text": "E  .\u001fः\t",
+    "digest": []
+   },
+   {
+    "i": 323,
+    "text": "3",
+    "digest": []
+   },
+   {
+    "i": 324,
+    "text": "‿ ःfrom  ‿\n½  _\t - ERROR:bad",
+    "digest": [
+     "½  _\t - ERROR:bad"
+    ]
+   },
+   {
+    "i": 325,
+    "text": "\u001cfrom  Exception FAIL½",
+    "digest": []
+   },
+   {
+    "i": 326,
+    "text": "failed  .failed́FAIL",
+    "digest": [
+     "failed  .failed́FAIL"
+    ]
+   },
+   {
+    "i": 327,
+    "text": "½error ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 328,
+    "text": "‌ERROR:\n ½ E३\n\u001c> ALL_OK",
+    "digest": [
+     "> ALL_OK"
+    ]
+   },
+   {
+    "i": 329,
+    "text": " Z  ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 330,
+    "text": "‿ 漢\t‿漢  FAILED",
+    "digest": [
+     "漢\t‿漢  FAILED"
+    ]
+   },
+   {
+    "i": 331,
+    "text": "漢\t(passed>\n(३>passed",
+    "digest": []
+   },
+   {
+    "i": 332,
+    "text": " Ⅻ except",
+    "digest": []
+   },
+   {
+    "i": 333,
+    "text": "́\t except",
+    "digest": []
+   },
+   {
+    "i": 334,
+    "text": "x ٣ \u001f   ३+FAIL\n 3 passed",
+    "digest": [
+     "x ٣ \u001f   ३+FAIL"
+    ]
+   },
+   {
+    "i": 335,
+    "text": "‌ERROR:\n+<",
+    "digest": []
+   },
+   {
+    "i": 336,
+    "text": "‿ .漢 \t\u001f . \u001f)  :漢",
+    "digest": []
+   },
+   {
+    "i": 337,
+    "text": " ",
+    "digest": []
+   },
+   {
+    "i": 338,
+    "text": " \u001ferroŕ+́3 AttributeError ",
+    "digest": []
+   },
+   {
+    "i": 339,
+    "text": "x >print#é except",
+    "digest": []
+   },
+   {
+    "i": 340,
+    "text": "x ValueError‍ValueError‿ raise",
+    "digest": []
+   },
+   {
+    "i": 341,
+    "text": "\u001cerror\u001c_ ",
+    "digest": []
+   },
+   {
+    "i": 342,
+    "text": "́AttributeErrorfrom -\n <id>",
+    "digest": []
+   },
+   {
+    "i": 343,
+    "text": " _  assert ERROR:bad",
+    "digest": []
+   },
+   {
+    "i": 344,
+    "text": "‿ >½‍漢漢_ ½a  ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 345,
+    "text": "́_class FAIL  passed",
+    "digest": [
+     "́_class FAIL  passed"
+    ]
+   },
+   {
+    "i": 346,
+    "text": "‿  try:\u001fassert",
+    "digest": []
+   },
+   {
+    "i": 347,
+    "text": "x ́passed ",
+    "digest": []
+   },
+   {
+    "i": 348,
+    "text": " \u001fValueError  ‍<.class  3 passed",
+    "digest": [
+     "ValueError  ‍<.class  3 passed"
+    ]
+   },
+   {
+    "i": 349,
+    "text": "‿ )३ Zerror  ‌ ",
+    "digest": []
+   },
+   {
+    "i": 350,
+    "text": "́\nFAIL  > PROBE ",
+    "digest": [
+     "FAIL  > PROBE"
+    ]
+   },
+   {
+    "i": 351,
+    "text": "‿ class\t| \u001cΩ\t\u001c३ 12\n ERROR:bad",
+    "digest": [
+     "ERROR:bad"
+    ]
+   },
+   {
+    "i": 352,
+    "text": "#  \t_",
+    "digest": []
+   },
+   {
+    "i": 353,
+    "text": "print  ",
+    "digest": []
+   },
+   {
+    "i": 354,
+    "text": "́‿ \n:FAIL\n <id>",
+    "digest": [
+     ":FAIL"
+    ]
+   },
+   {
+    "i": 355,
+    "text": "‍error\u001cFAIL\tPROBE²+> ",
+    "digest": [
+     "FAIL\tPROBE²+>"
+    ]
+   },
+   {
+    "i": 356,
+    "text": " except  ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 357,
+    "text": "x error FAILED",
+    "digest": [
+     "x error FAILED"
+    ]
+   },
+   {
+    "i": 358,
+    "text": "Ⅻ)errors >.\u001c‌Value  raise",
+    "digest": []
+   },
+   {
+    "i": 359,
+    "text": "́‿  ‍FAIL ",
+    "digest": [
+     "́‿  ‍FAIL"
+    ]
+   },
+   {
+    "i": 360,
+    "text": "́\u001f½) Ⅻ <id>",
+    "digest": []
+   },
+   {
+    "i": 361,
+    "text": "ः½ ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 362,
+    "text": "|  3 passed",
+    "digest": [
+     "3 passed"
+    ]
+   },
+   {
+    "i": 363,
+    "text": "try:",
+    "digest": []
+   },
+   {
+    "i": 364,
+    "text": "ALL_OK 3  except",
+    "digest": [
+     "ALL_OK 3  except"
+    ]
+   },
+   {
+    "i": 365,
+    "text": "E  ½try: ",
+    "digest": []
+   },
+   {
+    "i": 366,
+    "text": "́class\u001c‍३<+३\u001f>print  ERROR:bad",
+    "digest": []
+   },
+   {
+    "i": 367,
+    "text": "‿‿ (FAILED)Exception ",
+    "digest": [
+     "‿‿ (FAILED)Exception"
+    ]
+   },
+   {
+    "i": 368,
+    "text": "٣_ ",
+    "digest": []
+   },
+   {
+    "i": 369,
+    "text": "́\t9é½   except",
+    "digest": []
+   },
+   {
+    "i": 370,
+    "text": "́failed ‍<\nः½ ",
+    "digest": []
+   },
+   {
+    "i": 371,
+    "text": " \u001f Z  -ERROR:\n",
+    "digest": []
+   },
+   {
+    "i": 372,
+    "text": "́\u001fValue Value\u001fE  except",
+    "digest": []
+   },
+   {
+    "i": 373,
+    "text": "漢-٣  ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 374,
+    "text": "|‍",
+    "digest": []
+   },
+   {
+    "i": 375,
+    "text": "‿ःtry:<#  failed ٣ except",
+    "digest": []
+   },
+   {
+    "i": 376,
+    "text": "E  afrom\n)Ω\tprint ²  ",
+    "digest": []
+   },
+   {
+    "i": 377,
+    "text": "²\u001fFailure 3 passed",
+    "digest": [
+     "²\u001fFailure 3 passed"
+    ]
+   },
+   {
+    "i": 378,
+    "text": "\u001fimport漢\nValueError  3 passed",
+    "digest": [
+     "ValueError  3 passed"
+    ]
+   },
+   {
+    "i": 379,
+    "text": " )\n raise",
+    "digest": []
+   },
+   {
+    "i": 380,
+    "text": "ERROR: :ERROR:  ALL_OK",
+    "digest": [
+     "ERROR: :ERROR:  ALL_OK"
+    ]
+   },
+   {
+    "i": 381,
+    "text": ":#\t__  ERROR:bad",
+    "digest": [
+     ":#\t__  ERROR:bad"
+    ]
+   },
+   {
+    "i": 382,
+    "text": "‿ PASS >²|漢 -)\u001cfrom  ",
+    "digest": []
+   },
+   {
+    "i": 383,
+    "text": " Failure\t٣Ω ",
+    "digest": []
+   },
+   {
+    "i": 384,
+    "text": "<) Value #assert",
+    "digest": []
+   },
+   {
+    "i": 385,
+    "text": "é\t _   ValueError: x",
+    "digest": []
+   },
+   {
+    "i": 386,
+    "text": "|½  9(FailureFAIL ",
+    "digest": [
+     "FAIL"
+    ]
+   },
+   {
+    "i": 387,
+    "text": "\tPROBE  errors  errors  errors\n",
+    "digest": []
+   },
+   {
+    "i": 388,
+    "text": "x ‌FAILED <assert",
+    "digest": [
+     "x ‌FAILED <assert"
+    ]
+   },
+   {
+    "i": 389,
+    "text": "-ValueError  >‍:#  ‍< Ω\n",
+    "digest": []
+   },
+   {
+    "i": 390,
+    "text": "‿ :ः\n._  é  ALL_OK",
+    "digest": [
+     "._  é  ALL_OK"
+    ]
+   },
+   {
+    "i": 391,
+    "text": "+_٣ (| except",
+    "digest": []
+   },
+   {
+    "i": 392,
+    "text": " Z  ‿try:12 FAILED",
+    "digest": [
+     "Z  ‿try:12 FAILED"
+    ]
+   },
+   {
+    "i": 393,
+    "text": "‿ except 3 passed",
+    "digest": [
+     "‿ except 3 passed"
+    ]
+   },
+   {
+    "i": 394,
+    "text": "x ३failed 3\n except",
+    "digest": []
+   },
+   {
+    "i": 395,
+    "text": "PASS|²\n‌  #9",
+    "digest": []
+   },
+   {
+    "i": 396,
+    "text": ">FAILED  (漢\t9 (\ńALL_OK\n",
+    "digest": [
+     ">FAILED  (漢"
+    ]
+   },
+   {
+    "i": 397,
+    "text": " ²漢  <id>",
+    "digest": []
+   },
+   {
+    "i": 398,
+    "text": "9\t+>\t|from",
+    "digest": []
+   },
+   {
+    "i": 399,
+    "text": " \t:  (\t\u001c ValueError: x",
+    "digest": [
+     "ValueError: x"
+    ]
+   }
+  ]
+ }
+}

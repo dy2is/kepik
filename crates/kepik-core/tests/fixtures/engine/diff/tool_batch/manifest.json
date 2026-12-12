@@ -1,0 +1,27 @@
+{
+  "schema": "kern.compat.engine/2",
+  "id": "tool_batch",
+  "source": "13-contract family tool_batch: trace contract crates/kern-core/tests/fixtures/engine/differential_cases.json (rust_self_pinned, untouched); oracle capture deferred (cargo phase H1/H2)",
+  "schema_versions": {
+    "kern.compat.engine/2": 1
+  },
+  "runtime_flags": {},
+  "kernel_knobs": {},
+  "oracle_digest": null,
+  "platform": [
+    "linux"
+  ],
+  "provenance_class": "synthetic",
+  "expected_side_effects": {
+    "tree_unchanged": true,
+    "receipts": [],
+    "expected_nondeterminism": []
+  },
+  "secret_scan": {
+    "scanner_schema": "kern.fixture-scan/2",
+    "findings": 0,
+    "coverage": true
+  },
+  "qualification": "unsigned local development evidence, not release approval",
+  "sha256sums_sha256": "23c7cfbce0262db27709e5d0669f9c0df70f72d7ec24161c8b53d3be0ecd1e8b"
+}

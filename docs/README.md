@@ -1,0 +1,33 @@
+# Kepik Documentation Index
+
+**Authority:** [`CLAUDE.md`](../CLAUDE.md) at the repository root is the single constitution. Everything under `docs/` is supporting reference; when documents conflict, `CLAUDE.md` wins.
+
+## Start Here
+
+| Document | Purpose |
+|---|---|
+| [`ROADMAP.md`](ROADMAP.md) | Active 3-block plan from current baseline to daily-usable anti-slop harness. |
+| [`STATUS.md`](STATUS.md) | Verified current snapshot: working capabilities, test counts, and open gaps. |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Accurate map of all 6 `kepik-*` crates, binaries, env vars, and protocol. |
+
+## Architectural Decisions (`decisions/`)
+
+| Document | Decision |
+|---|---|
+| [`decisions/001-project-effects.md`](decisions/001-project-effects.md) | Standing 2026-12-10 authorization: approval-free `read`/`write`/`edit` inside the launch directory with sub-agent parity and full journaling. |
+| [`decisions/002-in-doubt-settlement.md`](decisions/002-in-doubt-settlement.md) | Fail-closed settlement for in-doubt writes via `/recover call=decision`. |
+| [`decisions/003-subagent-wiring.md`](decisions/003-subagent-wiring.md) | Engine-owned subagent turn runner, caps, wire projection, and child isolation. |
+
+## Topical Directories
+
+| Directory | Contents |
+|---|---|
+| [`research/slop/`](research/slop/README.md) | Anti-slop research corpus, CI-checked `mechanism-register.json` & `symptom-matrix.json`, and [`IMPLEMENTATION-STATUS.md`](research/slop/IMPLEMENTATION-STATUS.md). |
+| [`tui/`](tui/TUI-DESIGN-SPEC.md) | Material 3 Expressive TUI design specification (`TUI-DESIGN-SPEC.md`). |
+| [`contracts/`](contracts/) | Core engine cancellation and native-storage contracts. |
+| [`providers/`](providers/) | Native provider engineering contracts (OpenAI Responses, Gemini, Anthropic, entitlements, route admission); dated market snapshots live in `providers/research/`. |
+| [`qualification/`](qualification/) | Launch guide (`KEPIK-LAUNCH.md`), PTY latency observations, French chat checks, and offline rehearsal records. |
+| [`tui-review/`](tui-review/) | Frozen terminal visual review HTML. |
+| [`assets/`](assets/) | Banners and icons for `README.md`. |
+
+*(Historical Python-era audits, handovers, and merged lane logs were archived under Git tag `archive/pre-kepik-cleanup`.)*

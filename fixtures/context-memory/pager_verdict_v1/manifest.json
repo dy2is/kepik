@@ -1,0 +1,10 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "run1/probe_f4_output.json §B_verdict_digest_cases (25 real cases) + goldens/verdict_digest_contract.txt (10 canonical bodies reconstructed from seed_pager.py) + 27 Python-oracle Unicode word-class/boundary cases (Mn/Mc/Pc/ZWJ/No/Nl, source-echo, bucket precedence, ERROR:-colon boundary, E-gutter) + 2 stable-sort tie cases (4-line and 33-line mixed-length corpus; the latter's emitted top-3 changes under an unstable sort) + 400-case seeded Unicode fuzz corpus",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "normalization": "home-><HOME>, sid-><SID>, note ids -> note:fixture...; no timestamps; gate-case scratch paths use the <HOME>/sessions/<SID>/scratch shape",
+ "cases": 54,
+ "contract_bodies": 10,
+ "micro_compact": "protect_n from the newest ACTION n; cleared 5 first pass, 0 on the second; modest body ratio-gated inline; gate_cases pin ratio 0.6/0.75/0.9, min_chars equality, the action-n age key and chars-vs-bytes semantics",
+ "unicode_fuzz_cases": 400
+}

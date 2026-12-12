@@ -1,0 +1,437 @@
+{
+ "cases": {
+  "empty": {
+   "output": []
+  },
+  "ended_mixed": {
+   "output": [
+    "subagents:",
+    "  ✗ sub_2: failed [run the corpus]",
+    "  ✓ sub_1: finished [read the design doc] (report: /tmp/reports/sub_1.md)"
+   ],
+   "subagents": {
+    "sub_1": {
+     "ended_n": 30,
+     "report": "/tmp/reports/sub_1.md",
+     "spawn_n": 2,
+     "status": "finished",
+     "task": "read the design doc"
+    },
+    "sub_2": {
+     "ended_n": 40,
+     "report": null,
+     "spawn_n": 3,
+     "status": "failed",
+     "task": "run the corpus"
+    }
+   }
+  },
+  "ended_sorted_desc": {
+   "output": [
+    "subagents:",
+    "  ✓ b: finished [B] (report: rb)",
+    "  ✓ c: finished [C] (report: rc)",
+    "  ✓ a: finished [A] (report: ra)"
+   ],
+   "subagents": {
+    "a": {
+     "ended_n": 10,
+     "report": "ra",
+     "status": "finished",
+     "task": "A"
+    },
+    "b": {
+     "ended_n": 30,
+     "report": "rb",
+     "status": "finished",
+     "task": "B"
+    },
+    "c": {
+     "ended_n": 20,
+     "report": "rc",
+     "status": "finished",
+     "task": "C"
+    }
+   }
+  },
+  "finished_no_report": {
+   "output": [
+    "subagents:",
+    "  ✓ sub_1: finished [no report child] (report: None)"
+   ],
+   "subagents": {
+    "sub_1": {
+     "ended_n": 5,
+     "report": null,
+     "status": "finished",
+     "task": "no report child"
+    }
+   }
+  },
+  "max6_counter_3failed_hidden": {
+   "output": [
+    "subagents:",
+    "  ✓ sub_8: finished [job 8] (report: None)",
+    "  ✗ sub_7: failed [job 7]",
+    "  ✓ sub_6: finished [job 6] (report: None)",
+    "  ✗ sub_5: failed [job 5]",
+    "  ✓ sub_4: finished [job 4] (report: None)",
+    "  ✓ sub_3: finished [job 3] (report: r3)",
+    "  · 2 earlier ended not shown (1 failed) — subagent(action=\"status\", handle=\"sub_N\") if one matters"
+   ],
+   "subagents": {
+    "sub_1": {
+     "ended_n": 101,
+     "report": "r1",
+     "spawn_n": 1,
+     "status": "finished",
+     "task": "job 1"
+    },
+    "sub_2": {
+     "ended_n": 102,
+     "report": null,
+     "spawn_n": 2,
+     "status": "failed",
+     "task": "job 2"
+    },
+    "sub_3": {
+     "ended_n": 103,
+     "report": "r3",
+     "spawn_n": 3,
+     "status": "finished",
+     "task": "job 3"
+    },
+    "sub_4": {
+     "ended_n": 104,
+     "report": null,
+     "spawn_n": 4,
+     "status": "finished",
+     "task": "job 4"
+    },
+    "sub_5": {
+     "ended_n": 105,
+     "report": "r5",
+     "spawn_n": 5,
+     "status": "failed",
+     "task": "job 5"
+    },
+    "sub_6": {
+     "ended_n": 106,
+     "report": null,
+     "spawn_n": 6,
+     "status": "finished",
+     "task": "job 6"
+    },
+    "sub_7": {
+     "ended_n": 107,
+     "report": "r7",
+     "spawn_n": 7,
+     "status": "failed",
+     "task": "job 7"
+    },
+    "sub_8": {
+     "ended_n": 108,
+     "report": null,
+     "spawn_n": 8,
+     "status": "finished",
+     "task": "job 8"
+    }
+   }
+  },
+  "running_only": {
+   "output": [
+    "subagents:",
+    "  … sub_10: running (sweep the fixtures)",
+    "  … sub_2: running (audit the parser)"
+   ],
+   "subagents": {
+    "sub_10": {
+     "spawn_n": 9,
+     "status": "running",
+     "task": "sweep the fixtures"
+    },
+    "sub_2": {
+     "spawn_n": 4,
+     "status": "running",
+     "task": "audit the parser"
+    }
+   }
+  },
+  "runtime_only_no_ended_n_stays_visible": {
+   "output": [
+    "subagents:",
+    "  ✓ live: finished [runtime-completed child] (report: rp)"
+   ],
+   "since": 500,
+   "subagents": {
+    "live": {
+     "report": "rp",
+     "spawn_n": 7,
+     "status": "finished",
+     "task": "runtime-completed child"
+    }
+   }
+  },
+  "scan_edge_shapes": {
+   "events": [
+    {
+     "kind": "subagent_spawn",
+     "n": 1,
+     "task": "no handle here"
+    },
+    {
+     "handle": "sub_null",
+     "kind": "subagent_spawn",
+     "n": 2,
+     "task": null
+    },
+    {
+     "error": null,
+     "handle": "sub_ghost",
+     "kind": "subagent_finish",
+     "n": 3,
+     "report_path": "/r"
+    }
+   ],
+   "render": [
+    "subagents:",
+    "  … sub_null: running (None)"
+   ],
+   "runtime_overlay": {
+    "subagents": {
+     "sub_ghost": {
+      "completed": true,
+      "error": null,
+      "report_path": "/r"
+     }
+    }
+   },
+   "scan_subagents": [
+    "",
+    null,
+    {
+     "sub_null": {
+      "spawn_n": 2,
+      "status": "running",
+      "task": "None"
+     }
+    },
+    []
+   ]
+  },
+  "scan_events_only": {
+   "events": [
+    {
+     "cwd": "<HOME>/proj",
+     "kind": "meta",
+     "n": 1
+    },
+    {
+     "kind": "user",
+     "n": 2,
+     "text": "do the thing"
+    },
+    {
+     "handle": "sub_1",
+     "kind": "subagent_spawn",
+     "n": 3,
+     "task": "first child"
+    },
+    {
+     "handle": "sub_2",
+     "kind": "subagent_spawn",
+     "n": 4,
+     "task": "second child"
+    },
+    {
+     "error": null,
+     "handle": "sub_1",
+     "kind": "subagent_finish",
+     "n": 5,
+     "report_path": "/reports/sub_1.md"
+    },
+    {
+     "error": "child crashed",
+     "handle": "sub_2",
+     "kind": "subagent_finish",
+     "n": 6,
+     "report_path": null
+    },
+    {
+     "handle": "sub_3",
+     "kind": "subagent_spawn",
+     "n": 7,
+     "task": "still running"
+    }
+   ],
+   "scan_subagents": {
+    "sub_1": {
+     "ended_n": 5,
+     "report": "/reports/sub_1.md",
+     "spawn_n": 3,
+     "status": "finished",
+     "task": "first child"
+    },
+    "sub_2": {
+     "ended_n": 6,
+     "report": null,
+     "spawn_n": 4,
+     "status": "failed",
+     "task": "second child"
+    },
+    "sub_3": {
+     "spawn_n": 7,
+     "status": "running",
+     "task": "still running"
+    }
+   }
+  },
+  "scan_runtime_overlay": {
+   "events": [
+    {
+     "cwd": "<HOME>/proj",
+     "kind": "meta",
+     "n": 1
+    },
+    {
+     "kind": "user",
+     "n": 2,
+     "text": "do the thing"
+    },
+    {
+     "handle": "sub_1",
+     "kind": "subagent_spawn",
+     "n": 3,
+     "task": "first child"
+    },
+    {
+     "handle": "sub_2",
+     "kind": "subagent_spawn",
+     "n": 4,
+     "task": "second child"
+    },
+    {
+     "error": null,
+     "handle": "sub_1",
+     "kind": "subagent_finish",
+     "n": 5,
+     "report_path": "/reports/sub_1.md"
+    },
+    {
+     "error": "child crashed",
+     "handle": "sub_2",
+     "kind": "subagent_finish",
+     "n": 6,
+     "report_path": null
+    },
+    {
+     "handle": "sub_3",
+     "kind": "subagent_spawn",
+     "n": 7,
+     "task": "still running"
+    }
+   ],
+   "runtime_overlay": {
+    "subagents": {
+     "sub_1": {
+      "completed": true,
+      "error": null,
+      "report_path": "/reports/sub_1b.md"
+     },
+     "sub_3": {
+      "completed": true,
+      "error": "late failure",
+      "report_path": null
+     }
+    }
+   },
+   "scan_subagents": {
+    "sub_1": {
+     "ended_n": 5,
+     "report": "/reports/sub_1b.md",
+     "spawn_n": 3,
+     "status": "finished",
+     "task": "first child"
+    },
+    "sub_2": {
+     "ended_n": 6,
+     "report": null,
+     "spawn_n": 4,
+     "status": "failed",
+     "task": "second child"
+    },
+    "sub_3": {
+     "report": null,
+     "spawn_n": 7,
+     "status": "failed",
+     "task": "still running"
+    }
+   }
+  },
+  "since_default_cap_1500": {
+   "objective_n": 55,
+   "since_fallback": 0,
+   "since_fallback_cap10": 55,
+   "total_events": 200
+  },
+  "since_live_workstate": {
+   "objective_ev": 122,
+   "since_fallback_cap10": 122,
+   "since_live": 0,
+   "since_wrapper": 0,
+   "since_wrapper_cap10": 122,
+   "watermark": 153
+  },
+  "since_window": {
+   "output": [
+    "subagents:",
+    "  ✗ new: failed [new job]",
+    "  ✓ mid: finished [mid job] (report: rm)",
+    "  · 1 earlier ended not shown (1 failed) — subagent(action=\"status\", handle=\"sub_N\") if one matters"
+   ],
+   "since": 100,
+   "subagents": {
+    "mid": {
+     "ended_n": 120,
+     "report": "rm",
+     "status": "finished",
+     "task": "mid job"
+    },
+    "new": {
+     "ended_n": 140,
+     "report": null,
+     "status": "failed",
+     "task": "new job"
+    },
+    "old": {
+     "ended_n": 50,
+     "report": null,
+     "status": "failed",
+     "task": "old job"
+    }
+   }
+  },
+  "task_truncated_70": {
+   "output": [
+    "subagents:",
+    "  … sub_1: running (tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt)"
+   ],
+   "task": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"
+  },
+  "unknown_status_is_running": {
+   "output": [
+    "subagents:",
+    "  … sub_3: running (queued child)"
+   ],
+   "subagents": {
+    "sub_3": {
+     "spawn_n": 3,
+     "status": "pending",
+     "task": "queued child"
+    }
+   }
+  }
+ },
+ "generated_by": "oracle/probe_slate_subagents.py",
+ "section": "_slate_subagents (kern/pager.py:838-889)"
+}

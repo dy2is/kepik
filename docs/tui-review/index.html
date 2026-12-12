@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kepik 🦔 — Revue Visuelle TUI (Avant / Après &amp; Propositions)</title>
+<style>
+  :root {
+    --bg: #111318;
+    --surf: #191c22;
+    --surf2: #22262f;
+    --ink: #e2e7f1;
+    --muted: #9aa2b2;
+    --primary: #a8c7fa;
+    --accent: #b7d8b0;
+    --warn: #e8c37a;
+    --border: #2e3440;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 24px 80px;
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.55 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    max-width: 1380px; margin-inline: auto;
+  }
+  header { border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 28px; }
+  h1 { margin: 0 0 8px; font-size: 28px; font-weight: 650; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); margin: 0; }
+  h2 { margin: 36px 0 14px; font-size: 20px; color: var(--primary); }
+  .checklist {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 10px;
+    margin: 16px 0 28px;
+  }
+  .chk {
+    background: var(--surf); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 14px; font-size: 14px;
+  }
+  .chk strong { color: var(--accent); }
+  .compare {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 24px;
+  }
+  @media (max-width: 1050px) { .compare { grid-template-columns: 1fr; } }
+  .frame-box {
+    background: var(--surf); border: 1px solid var(--border); border-radius: 14px; padding: 14px;
+    overflow-x: auto;
+  }
+  .frame-label {
+    font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+    margin-bottom: 10px; display: flex; justify-content: space-between;
+  }
+  .frame-label .tag-after { color: var(--accent); font-weight: 600; }
+  .term {
+    background: #0c0e12; border-radius: 8px; padding: 10px 12px;
+    font: 12.5px/1.32 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre; overflow-x: auto; border: 1px solid #20242c;
+  }
+  .term .row { min-height: 1.32em; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 18px; }
+  .btn {
+    background: var(--surf2); color: var(--ink); border: 1px solid var(--border);
+    padding: 6px 14px; border-radius: 999px; cursor: pointer; font-size: 13px;
+  }
+  .btn.active { background: var(--primary); color: #0c1626; border-color: var(--primary); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--surf); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .pill {
+    font-size: 11.5px; padding: 2px 10px; border-radius: 999px;
+    background: var(--surf2); color: var(--primary); border: 1px solid var(--border);
+  }
+  .cost { font-size: 11.5px; padding: 2px 8px; border-radius: 6px; font-weight: 600; }
+  .cost-S { background: #1d3222; color: #b7d8b0; }
+  .cost-M { background: #332a17; color: #e8c37a; }
+  .cost-L { background: #381e22; color: #ffb4ab; }
+  .card h3 { margin: 2px 0 0; font-size: 16px; }
+  .benefit { margin: 0; color: var(--muted); font-size: 13.5px; }
+  .mockup {
+    margin: 4px 0 0; padding: 10px 12px; background: #0c0e12; border: 1px solid #20242c;
+    border-radius: 8px; font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow-x: auto; color: #d5dce8;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kepik 🦔 — Revue Visuelle TUI</h1>
+  <p class="sub">Captures réelles du terminal (avant / après tes corrections de cette nuit) + 18 propositions d’innovation prêtes à choisir au réveil. Rien d’inventé n’a été activé sans ton accord.</p>
+</header>
+
+<h2>1. Tes 8 corrections demandées — déjà livrées &amp; testées (46/46 PTY verts)</h2>
+<div class="checklist">
+  <div class="chk"><strong>✓</strong> Coins <code>└</code> et <code>┘</code> supprimés de la barre du bas</div>
+  <div class="chk"><strong>✓</strong> Barre <code>idle · ctx · /path</code> sans fond (texte seul)</div>
+  <div class="chk"><strong>✓</strong> <code>F1 help</code> / <code>Ctrl-H help</code> tout à droite de la barre du bas</div>
+  <div class="chk"><strong>✓</strong> Flèche <code>›</code> et texte <code>Message Kern</code> supprimés</div>
+  <div class="chk"><strong>✓</strong> Rail coloré 1 cellule collé à gauche</div>
+  <div class="chk"><strong>✓</strong> Rail de transcript aligné colonne 0 partout (<code>!</code> / <code>&gt;</code> ne décalent plus)</div>
+  <div class="chk"><strong>✓</strong> Rôle <code>model_ink</code> validé WCAG ≥ 4.5:1 tous modes</div>
+  <div class="chk"><strong>✓</strong> Texte <code>kern</code> supprimé en haut de l’écran</div>
+</div>
+
+<h2>2. Vraie capture du TUI (80×24) — Avant vs Après</h2>
+<div class="compare">
+  <div class="frame-box">
+    <div class="frame-label"><span>AVANT (hier soir)</span><span>80×24</span></div>
+    <div class="term" role="img" aria-label="frames/before-80x24.ansi">
+<div class="row"><span style="color:rgb(122,162,247);font-weight:700">kern</span></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row">&nbsp;<span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(242,244,249);background:rgb(45,48,55);font-weight:700">F1</span><span style="color:rgb(164,169,178);background:rgb(45,48,55)">&nbsp;help</span></div>
+<div class="row">&nbsp;<span style="color:rgb(0,0,0);background:rgb(122,162,247)">›</span><span style="color:rgb(164,169,178);background:rgb(45,48,55)">Message&nbsp;Kern</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row">&nbsp;<span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="color:rgb(149,150,153);background:rgb(17,20,26)">└</span><span style="color:rgb(226,231,241);background:rgb(17,20,26)">idle</span><span style="color:rgb(164,169,178);background:rgb(17,20,26)">&nbsp;·&nbsp;ctx&nbsp;</span><span style="color:rgb(226,231,241);background:rgb(17,20,26)">–</span><span style="color:rgb(164,169,178);background:rgb(17,20,26)">&nbsp;·&nbsp;…ome/marty/core-app/kern/.claude/worktrees/kepik</span><span style="color:rgb(226,231,241);background:rgb(17,20,26)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(149,150,153);background:rgb(17,20,26)">┘</span></div>
+</div>
+
+  </div>
+  <div class="frame-box">
+    <div class="frame-label"><span class="tag-after">APRÈS (ce matin)</span><span>80×24</span></div>
+    <div class="term" role="img" aria-label="/tmp/opencode/kepik-night/frames/after-80x24.ansi">
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"><span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="color:rgb(226,231,241)">idle</span><span style="color:rgb(164,169,178)">&nbsp;·&nbsp;ctx&nbsp;</span><span style="color:rgb(226,231,241)">–</span><span style="color:rgb(164,169,178)">&nbsp;·&nbsp;…ome/marty/core-app/kern/.claude/worktrees/kepik</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(242,244,249);font-weight:700">F1</span><span style="color:rgb(164,169,178)">&nbsp;help</span></div>
+</div>
+
+  </div>
+</div>
+
+<h2>3. Vraie capture du TUI (120×34) — Avant vs Après</h2>
+<div class="compare">
+  <div class="frame-box">
+    <div class="frame-label"><span>AVANT (hier soir)</span><span>120×34</span></div>
+    <div class="term" role="img" aria-label="/tmp/opencode/kepik-night/frames/before-120x34.ansi">
+<div class="row"><span style="color:rgb(122,162,247);font-weight:700">kern</span></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">╭──────────────────────────────────────────────────────────────────────────────────╮</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(122,162,247);background:rgb(54,57,64);font-weight:700">SESSIONS</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">1/1</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">FILTER</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">/&nbsp;to&nbsp;filter</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│──────────────────────────────────────────────────────────────────────────────────│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(226,231,241);background:rgb(71,68,87);font-weight:700">▸&nbsp;s_442ac88b02c24c3880e382d09e220248&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;gemini-4-neon</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">Enter&nbsp;attach&nbsp;·&nbsp;n&nbsp;new&nbsp;·&nbsp;/&nbsp;filter&nbsp;·&nbsp;Esc&nbsp;quit</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">╰──────────────────────────────────────────────────────────────────────────────────╯</span></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(242,244,249);background:rgb(45,48,55);font-weight:700">F1</span><span style="color:rgb(164,169,178);background:rgb(45,48,55)">&nbsp;help</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(0,0,0);background:rgb(122,162,247)">›</span><span style="color:rgb(164,169,178);background:rgb(45,48,55)">Message&nbsp;Kern</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="color:rgb(149,150,153);background:rgb(17,20,26)">└</span><span style="color:rgb(226,231,241);background:rgb(17,20,26)">idle</span><span style="color:rgb(164,169,178);background:rgb(17,20,26)">&nbsp;·&nbsp;ctx&nbsp;</span><span style="color:rgb(226,231,241);background:rgb(17,20,26)">–&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(149,150,153);background:rgb(17,20,26)">┘</span></div>
+</div>
+
+  </div>
+  <div class="frame-box">
+    <div class="frame-label"><span class="tag-after">APRÈS (ce matin)</span><span>120×34</span></div>
+    <div class="term" role="img" aria-label="/tmp/opencode/kepik-night/frames/after-120x34.ansi">
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">╭──────────────────────────────────────────────────────────────────────────────────╮</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(122,162,247);background:rgb(54,57,64);font-weight:700">SESSIONS</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">1/1</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">FILTER</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">/&nbsp;to&nbsp;filter</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│──────────────────────────────────────────────────────────────────────────────────│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(226,231,241);background:rgb(71,68,87);font-weight:700">▸&nbsp;s_6d3141b8812a462785565f2eb5c2583c&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;gemini-4-neon</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span><span style="color:rgb(164,169,178);background:rgb(54,57,64)">Enter&nbsp;attach&nbsp;·&nbsp;n&nbsp;new&nbsp;·&nbsp;/&nbsp;filter&nbsp;·&nbsp;Esc&nbsp;quit</span><span style="color:rgb(226,231,241);background:rgb(54,57,64)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><span style="color:rgb(149,150,153);background:rgb(54,57,64)">│</span></div>
+<div class="row">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(149,150,153);background:rgb(54,57,64)">╰──────────────────────────────────────────────────────────────────────────────────╯</span></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"></div>
+<div class="row"><span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="background:rgb(122,162,247)">&nbsp;</span><span style="background:rgb(45,48,55)">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span></div>
+<div class="row"><span style="color:rgb(226,231,241)">idle</span><span style="color:rgb(164,169,178)">&nbsp;·&nbsp;ctx&nbsp;</span><span style="color:rgb(226,231,241)">–</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="color:rgb(242,244,249);font-weight:700">F1</span><span style="color:rgb(164,169,178)">&nbsp;help</span></div>
+</div>
+
+  </div>
+</div>
+
+<h2>4. Propositions d’innovation (18 idées — tu choisis lesquelles lancer)</h2>
+<div class="filters">
+  <button class="btn active" onclick="filter('ALL', this)">Toutes (18)</button>
+  <button class="btn" onclick="filter('Transcript', this)">Transcript</button>
+  <button class="btn" onclick="filter('Chrome & Composeur', this)">Chrome &amp; Composeur</button>
+  <button class="btn" onclick="filter('Motion & Retour', this)">Motion &amp; Retour</button>
+</div>
+<div class="grid" id="cards">
+  
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #1</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>1. Empty-screen start card (help discoverability)</h3>
+      <p class="benefit">Benefit.** A first-run or empty transcript is currently a wall of blank with a one-word status lane at the bottom; the only clue that commands and keys exist is the `F1 help` hint riding the dock&#x27;s top edge. Three muted lines in the *field* (not a new surface) tell the user the t</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+...row 20: ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒ F1 help
+...row 21: ▒› Message Kern
+...row 22: ▒
+...row 23: idle · ctx 42% · kepik-demo                      └              ┘</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #2</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>2. Palette empty state: near-miss + grammar (palette empty states)</h3>
+      <p class="benefit">Benefit.** `paint_palette` shows `No matching command` (or `No matches` when narrow) and nothing else. That leaves the user stuck at a dead end with no hint of what was close or how to get back to the list. A near-miss line (`/theme darks` → &quot;did you mean /theme dark?&quot;) plus a fi</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
++--------------------------------------+
+| /theme darks                          |
+| No matches                            |
++--------------------------------------+
+| Esc close                             |</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #3</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>3. Selection rail: `▸` → the shared 1-cell spine (menus / calm)</h3>
+      <p class="benefit">Benefit.** The user removed the composer `›` arrow; the palette, model picker, and inspector still paint a `▸` rail on the selected row, and the gate/help use `▸`/`┃` inconsistently. This is leftover glyph noise. Replacing the arrow with the *same* 1-cell left spine the transcrip</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+  ▸ /theme dark          select local dark scheme
+    /theme light         select local light scheme</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #4</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>4. Composer affordance ladder (composer affordances)</h3>
+      <p class="benefit">Benefit.** With the placeholder gone, an empty composer is three blank rows and the only affordance is `F1 help` on the dock&#x27;s top edge. This proposal makes **one** right-aligned, state-driven affordance on the dock&#x27;s top edge replace the static hint, so the bar always names the </p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+                                                                    F1 help</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #5</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>5. Dock bottom-row context chip (one slot) (composer / density)</h3>
+      <p class="benefit">Benefit.** The dock&#x27;s bottom row currently paints the model name as a muted chip *and only when the draft is one line* (`render.rs:938-947`). It is the only place the model appears in the chrome, it silently disappears the moment the draft wraps, and it competes with nothing whil</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+row 21: this is a long draft that wraps onto the second
+row 22: line and hides the model name</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #6</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>6. Wrapped-draft scroll indicator (long-value overflow)</h3>
+      <p class="benefit">Benefit.** A draft longer than the two visible dock rows scrolls silently (`render.rs:902` viewport follows the cursor). The user has no idea how much draft exists above the caret. A right-aligned `L1-2/7` (visible lines / total) on the draft row — in the same muted ink as the co</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+row 21: line one
+row 22: line two</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #7</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>7. Gate modal decision-first reading order (gate readability)</h3>
+      <p class="benefit">Benefit.** `paint_gate_presented` spends its first rows on `APPROVAL` + `decision required`, then a `family … session …` meta line, and only *then* the action description (`gate_modal.rs:1387-1461`). The one thing the operator must read first — **what will happen** — is buried un</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+┃ APPROVAL                                  decision required
+  family write file · session s-1a2b
+  create /var/tmp/kepik-demo/notes.md</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #8</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>8. Status-lane fact-priority ladder + quiet-at-rest (status-bar fact priority)</h3>
+      <p class="benefit">Benefit.** `slim_status_runs` (`chrome.rs:267`) already has a priority order (turn word → ctx → NEW → cwd) and drops the cwd first when narrow, but at full width it still paints the cwd tail even when nothing is happening (the NEW chip paints only when `pending_new_content &gt; 0`).</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+ idle · ctx 42% · kepik-demo</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #9</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>9. One overflow vocabulary (three primitives) (long-value overflow)</h3>
+      <p class="benefit">Benefit.** The chrome has five different truncation idioms: `ellipsize` (head clip, `chrome.rs:408`), `ellipsize_tail` (tail clip, `chrome.rs:453`), the `…+N` dropped-fact chip (`chrome.rs:338`), `cap 400` / `N of M` (`gate_modal.rs`, `inspector.rs`), and `[N chars omitted]`. Two</p>
+      <pre class="mockup">12345678901234567890123456789012345678901234567890123456789012345678901234567890
+ configuration error: builder error: relative URL without a base
+ ... relative URL without a base            (tail clip — cause kept)</pre>
+    </article>
+    <article class="card" data-cat="Chrome &amp; Composeur">
+      <div class="card-head">
+        <span class="pill">Chrome &amp; Composeur · #10</span>
+        <span class="cost cost-?">Coût ?</span>
+      </div>
+      <h3>10. Quiet-chrome predicate + golden idle frame (determinism / calm, cross-cutting)</h3>
+      <p class="benefit">Benefit.** Calm is currently a *consequence* of many local branches, not a *guarantee*. This proposal names the invariant — a resting, connected, empty-transcript, idle screen paints exactly N chrome cells and no more — and pins it with a golden frame so a future change can&#x27;t qui</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #1</span>
+        <span class="cost cost-S">Coût S</span>
+      </div>
+      <h3>11. Stall escalation cue (wait / thinking feedback)</h3>
+      <p class="benefit">(plain language).** Today, when the daemon goes quiet, nothing changes</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #2</span>
+        <span class="cost cost-M">Coût M</span>
+      </div>
+      <h3>12. Running-tool liveness settle + honest elapsed (no fake %)</h3>
+      <p class="benefit">Benefit.** A long-running tool currently reads &quot;running tool&quot; with a static</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #3</span>
+        <span class="cost cost-S">Coût S</span>
+      </div>
+      <h3>13. Calm (no-overshoot) gate arrival</h3>
+      <p class="benefit">Benefit.** A gate is a *decision the human must make* — the most</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #4</span>
+        <span class="cost cost-S">Coût S</span>
+      </div>
+      <h3>14. Interrupt-in-flight honesty</h3>
+      <p class="benefit">Benefit.** Pressing Ctrl-C today shows &quot;interrupt requested; daemon will</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #5</span>
+        <span class="cost cost-M">Coût M</span>
+      </div>
+      <h3>15. Error/attention settle (never a celebration)</h3>
+      <p class="benefit">Benefit.** Failures and hard errors currently surface as a static STOP badge</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #6</span>
+        <span class="cost cost-M">Coût M</span>
+      </div>
+      <h3>16. Context-change reveal on session switch</h3>
+      <p class="benefit">Benefit.** Switching sessions tears down and replays the transcript in one</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #7</span>
+        <span class="cost cost-L">Coût L</span>
+      </div>
+      <h3>17. Unified non-decision surface settle</h3>
+      <p class="benefit">Benefit.** The gate has an entry gesture, but the other overlays (palette,</p>
+      
+    </article>
+    <article class="card" data-cat="Motion &amp; Retour">
+      <div class="card-head">
+        <span class="pill">Motion &amp; Retour · #8</span>
+        <span class="cost cost-S">Coût S</span>
+      </div>
+      <h3>18. Gate exit: leave faster than you arrive</h3>
+      <p class="benefit">Benefit.** On resolution the gate&#x27;s scrim already retargets to 0, but it uses</p>
+      
+    </article>
+</div>
+
+<script>
+function filter(cat, btn) {
+  document.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('.card').forEach(c => {
+    c.style.display = (cat === 'ALL' || c.dataset.cat === cat) ? '' : 'none';
+  });
+}
+</script>
+</body>
+</html>

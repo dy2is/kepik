@@ -1,0 +1,18 @@
+{
+  "schema": "kepik.compat.engine/1",
+  "cases": [
+    {"id":"clean_completion","required_kinds":["turn_start","user","provider_request","provider_done","assistant","turn_end"],"terminal":"done","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","turn_end"]},
+    {"id":"tool_batch","required_kinds":["action","tool_result","assistant","turn_end"],"terminal":"done","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","action","effect_started","tool_result","action","effect_started","tool_result","provider_request","provider_done","assistant","turn_end"]},
+    {"id":"provider_failure","required_kinds":["provider_request","provider_error","error","turn_end"],"terminal":"error","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","action","effect_started","tool_result","provider_request","provider_error","error","turn_end"]},
+    {"id":"retry","required_kinds":["retry","provider_request","provider_error","error","turn_end"],"terminal":"error","journal_kinds":["turn_start","user","provider_request","provider_error","retry","provider_request","provider_error","retry","provider_request","provider_error","retry","provider_request","provider_error","error","turn_end"]},
+    {"id":"budget","required_kinds":["budget","turn_end"],"terminal":"budget","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","action","effect_started","tool_result","budget","turn_end"]},
+    {"id":"interruption","required_kinds":["assistant","turn_end"],"terminal":"interrupted","journal_kinds":["turn_start","user","provider_request","provider_cancelled","assistant","turn_end"]},
+    {"id":"message_stop","required_kinds":["tool_result","tool_result","tool_result","turn_end"],"terminal":"interrupted","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","action","effect_started","tool_result","action","tool_result","action","tool_result","turn_end"]},
+    {"id":"cancel_after_batch","required_kinds":["assistant","tool_result","turn_end"],"terminal":"interrupted","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","action","tool_result","turn_end"]},
+    {"id":"seam_c_cancel","required_kinds":["assistant","turn_end"],"terminal":"interrupted","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","turn_end"]},
+    {"id":"approval_denied","required_kinds":["approve_request","approve_response","tool_result","assistant","turn_end"],"terminal":"done","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","approve_request","approve_response","action","tool_result","provider_request","provider_done","assistant","turn_end"]},
+    {"id":"steering","required_kinds":["user","steer","assistant","turn_end"],"terminal":"done","journal_kinds":["turn_start","user","user","steer","provider_request","provider_done","assistant","turn_end"]},
+    {"id":"sibling_abort","required_kinds":["action","tool_result","tool_result","tool_result","assistant","turn_end"],"terminal":"done","journal_kinds":["turn_start","user","provider_request","provider_done","assistant","action","effect_started","tool_result","action","tool_result","action","tool_result","provider_request","provider_done","assistant","turn_end"]},
+    {"id":"resume_facts","required_kinds":["provider_request"],"terminal":"uncertain","journal_kinds":["turn_start","provider_request"]}
+  ]
+}

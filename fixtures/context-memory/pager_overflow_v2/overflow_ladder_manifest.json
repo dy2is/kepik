@@ -1,0 +1,9 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "cognitive-f4-prep goldens overflow_ladder/overflow_static_floor/overflow_degraded_view + run1 §D",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "normalization": "home-><HOME>, sid-><SID>, session dir -> <SESSION_DIR>, episode/deg digests -> <DIGEST>, pinned note id -> fixed fixture id",
+ "ladder_rungs_oracle": true,
+ "banner_oracle": true,
+ "static_floor_error_oracle": true
+}

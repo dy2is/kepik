@@ -1,0 +1,5 @@
+next: 2 open tasks (current line) — todo() to list them
+tasks: 2 open, 1 done (current line) (0 unverified)
+blocked:
+ - t3. update the changelog · blocked_by release review (ev:3)
+wstate: tasks 2 open/1 done (all-time) · attempts 3 (1 dead-ends) · hypotheses 1 open · decisions 2 · notes 2 · held 3 files · current ≥ ev:0 · watermark 20

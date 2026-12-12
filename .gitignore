@@ -1,0 +1,22 @@
+# Rust build artifacts
+target/
+
+# Local agent / editor / runtime state
+.kepik/
+.kern/
+.claude/
+.opencode/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS clutter
+.DS_Store
+Thumbs.db

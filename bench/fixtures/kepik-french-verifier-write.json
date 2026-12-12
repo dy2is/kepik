@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "workspace_before": [],
+  "events": [
+    {
+      "kind": "tool_call",
+      "turn_id": "fixture-turn",
+      "call_id": "fixture-call",
+      "target": "fixture-note.txt",
+      "tool": "write",
+      "content": "verified fixture\n"
+    },
+    {
+      "kind": "approve_request",
+      "turn_id": "fixture-turn",
+      "call_id": "fixture-call",
+      "target": "fixture-note.txt",
+      "approval_id": "fixture-approval",
+      "fingerprint": "f3dcd1a79aeadbcd76bf639731a2b75fd171ca7825e8abb7325bc40e87158a28"
+    },
+    {
+      "kind": "approve_response",
+      "turn_id": "fixture-turn",
+      "call_id": "fixture-call",
+      "target": "fixture-note.txt",
+      "approval_id": "fixture-approval",
+      "fingerprint": "f3dcd1a79aeadbcd76bf639731a2b75fd171ca7825e8abb7325bc40e87158a28",
+      "decision": "allow",
+      "scope": "once"
+    },
+    {
+      "kind": "action",
+      "turn_id": "fixture-turn",
+      "call_id": "fixture-call",
+      "target": "fixture-note.txt",
+      "action_id": "fixture-action",
+      "effect_id": "fixture-effect",
+      "attempt": 1,
+      "approval_id": "fixture-approval",
+      "fingerprint": "f3dcd1a79aeadbcd76bf639731a2b75fd171ca7825e8abb7325bc40e87158a28",
+      "policy": "allow_after_approval",
+      "executed": false
+    },
+    {
+      "kind": "effect_started",
+      "turn_id": "fixture-turn",
+      "call_id": "fixture-call",
+      "target": "fixture-note.txt",
+      "action_id": "fixture-action",
+      "effect_id": "fixture-effect",
+      "attempt": 1
+    },
+    {
+      "kind": "tool_result",
+      "turn_id": "fixture-turn",
+      "call_id": "fixture-call",
+      "target": "fixture-note.txt",
+      "action_id": "fixture-action",
+      "effect_id": "fixture-effect",
+      "attempt": 1,
+      "receipt_id": "fixture-receipt",
+      "executed": true,
+      "status": "succeeded"
+    },
+    {
+      "kind": "turn_end",
+      "turn_id": "fixture-turn",
+      "reason": "done"
+    }
+  ]
+}

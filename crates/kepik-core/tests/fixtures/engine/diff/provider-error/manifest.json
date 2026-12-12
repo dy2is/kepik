@@ -1,0 +1,41 @@
+{
+  "schema": "kern.compat.engine/2",
+  "id": "provider-error",
+  "source": "scripts/engine_compat.py provider-error scenario replayed against the frozen kern/ engine (kern/engine/loop.py:817 synthetic tool_result path); captured by scripts/engine_diff.py --capture-python",
+  "schema_versions": {
+    "kern.compat.engine/2": 1,
+    "kern.engine-oracle/1": 1
+  },
+  "runtime_flags": {
+    "KERN_LOCAL": "1",
+    "KERN_SANDBOX": "0",
+    "KERN_SKIP_REVIEW": "1",
+    "KERN_DEEPTHINK_MODE": "manual",
+    "KERN_SYNC_PUSH": "off",
+    "KERN_AUTO_UPDATE": "0",
+    "KERN_LOCAL_RELOAD": "0",
+    "KERN_RETRY_BUDGET": "not consulted (scripted provider bypasses the resilience client)"
+  },
+  "kernel_knobs": {
+    "readonly": true,
+    "approve": "deny-all",
+    "max_steps": 4
+  },
+  "oracle_digest": "5f0d746d4d9278c35784f5a4251e562c503b4aeeea50f34edb697962e7c12ff7",
+  "platform": [
+    "linux"
+  ],
+  "provenance_class": "python_captured",
+  "expected_side_effects": {
+    "tree_unchanged": true,
+    "receipts": [],
+    "expected_nondeterminism": []
+  },
+  "secret_scan": {
+    "scanner_schema": "kern.fixture-scan/2",
+    "findings": 0,
+    "coverage": true
+  },
+  "qualification": "unsigned local development evidence, not release approval",
+  "sha256sums_sha256": "b470a3d837c0c30ccc826c09f8b456a2d9c245de9b53aa818cff09c3132c0fff"
+}

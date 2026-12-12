@@ -1,0 +1,80 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "S2 slate-legacy-1a oracle: cognitive-gaps-prep/oracle/probe_slate_legacy_1.py (read-only, fresh disposable KERN_HOME under /var/tmp; python 3.14.10; KERN_LOCAL=1 KERN_SANDBOX=0; no network/daemon/live home)",
+ "source_path": "/var/tmp/kern-n1-20261111-bZ4Old/cognitive-gaps-prep/fixtures/slate_legacy_1_manifest.json",
+ "src_sha256": "5461b7e19449ad5947716972b02f4c8eb98cc727b2ff80bd8eb2af10745c2a42",
+ "normalization": "repo-><WORKTREE>; home-><HOME>; oracle/section paths->repo-relative names. objective.json/plan.json/keystone.json are byte copies of the oracle files (their cases carry no paths): src_sha256 == copied_sha256 for each.",
+ "probe": "probe_slate_legacy_1.py",
+ "probe_sha256": "cd9f14c0483f597cd222f3637bb747c9dd6ea6aa48bf26302c365e6757a37181",
+ "python": "3.14.10",
+ "kern_version": "0.5.0+39f145984a",
+ "repo_head_at_capture": "2874ddecbb96789a0547b3784f3a1d3c2976ff85",
+ "kern_hashes": {
+  "pager.py": "7424cc1d8d8c6f14759e43b737ed8594b14a4869f30f7e9ec7783990abe92ec6",
+  "deepthink.py": "e6c43be93bae67d0348cea0ee58fde4a3374df0a384b36fcfe0e478a387e92e0",
+  "dt_algos.py": "2460a1c7c15fec308334119cb5e06ff1ded0d5869e774aa6634f802c968dcedf",
+  "workstate.py": "6cc8c3bd90cdcd9a296b96feaea143ef7e988df8d5e3eb349827c13c09393d12"
+ },
+ "home": "<HOME>",
+ "now_patched": 1800000000.0,
+ "env_guard": {
+  "KERN_WORKSTATE": null,
+  "KERN_WORKSTATE_POSITION": null,
+  "KERN_DEEPTHINK": null,
+  "KERN_DEEPTHINK_MODE": null,
+  "KERN_DEEPTHINK_MAX_SECONDS": null,
+  "KERN_DEEPTHINK_SLATE_CHARS": null,
+  "KERN_DEBUG": null,
+  "KERN_STRICT_MEMORY": null,
+  "KERN_LOCAL": "1",
+  "KERN_SANDBOX": "0"
+ },
+ "sections": {
+  "objective": {
+   "path": "fixtures/context-memory/slate_legacy_1_v1/objective.json",
+   "src_sha256": "d4480e613112cde7f09db39007a989bc23bec5080be11abae278919b9515ac3c",
+   "cases": 19,
+   "copied_sha256": "d4480e613112cde7f09db39007a989bc23bec5080be11abae278919b9515ac3c"
+  },
+  "runtime": {
+   "path": "fixtures/context-memory/slate_legacy_1_v1/runtime.json",
+   "src_sha256": "8f62389febb1e16576455ea9247d8e52a8a04aca3ddb5517c9e16accd5c754c5",
+   "cases": 62,
+   "copied_sha256": "8f62389febb1e16576455ea9247d8e52a8a04aca3ddb5517c9e16accd5c754c5"
+  },
+  "deepthink": {
+   "path": "fixtures/context-memory/slate_legacy_1_v1/deepthink.json",
+   "src_sha256": "705dc0af36d4ace3de38cfb772afd3d341291602ca4f7c169bb9f4de6a95728b",
+   "cases": 31,
+   "copied_sha256": "705dc0af36d4ace3de38cfb772afd3d341291602ca4f7c169bb9f4de6a95728b"
+  },
+  "plan": {
+   "path": "fixtures/context-memory/slate_legacy_1_v1/plan.json",
+   "src_sha256": "0a851cc9029f5d2cf0006a011a1c0bf7fc36c8d4a6941555de55d77ff32b3c8d",
+   "cases": 14,
+   "copied_sha256": "0a851cc9029f5d2cf0006a011a1c0bf7fc36c8d4a6941555de55d77ff32b3c8d"
+  },
+  "keystone": {
+   "path": "fixtures/context-memory/slate_legacy_1_v1/keystone.json",
+   "src_sha256": "116a8d826149bd7e93b57ea6f9a1d37309fa181f97c9f8a9ccc03b643fb235ec",
+   "cases": 34,
+   "copied_sha256": "116a8d826149bd7e93b57ea6f9a1d37309fa181f97c9f8a9ccc03b643fb235ec"
+  }
+ },
+ "raw_output": {
+  "path": "oracle/output_slate_legacy_1.json",
+  "src_sha256": "6dbbf97e2218bc63001bdf3564d9cc5a331d6d0addfc3f22f620880721dcad78"
+ },
+ "s2_owned_sections": {
+  "objective": "19 cases (11 direct + 8 scan_*)",
+  "plan": "14 cases (11 GREEN + 3 malformed/raises narrowing)",
+  "keystone": "34 cases; 24 Part-1a-GREEN, the runtime/deepthink cases close in S3"
+ },
+ "note": "Unsigned local development evidence, not release approval; release remains NO-GO.",
+ "s3_owned_sections": {
+  "runtime": "62 cases: 57 exact oracle-byte cases; 3 Python TypeError shapes (null_step/null_requests/null_no_effect) and null_seconds_left are unrepresentable in the typed u64 view; degraded_banner_none_values maps present-null to '?' (Option) and is documented, not byte-parity.",
+  "deepthink": "31 cases: 30 exact oracle-byte cases; deepthink_slate_exception_swallowed is a shape assertion (the Rust wrapper returns [] on an internal error / non-finite clock; no Python exception analogue).",
+  "keystone": "10 remainder cases close in S3: work_runtime_* / work_pressure_* / work_degradation_banner / work_deepthink_open / work_typed_nonempty_*_after_typed; legacy_objective_runtime_plan_order pinned at the helper seam (legacy branch never wired)."
+ },
+ "s3_note": "S3 extends this manifest with the runtime/deepthink sections; the S2 objective/plan/keystone entries and hashes stay valid. Manifest re-baselined in the S3 final.sha."
+}

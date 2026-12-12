@@ -1,0 +1,11 @@
+[
+  {
+    "index": 0,
+    "events": [
+      {
+        "kind": "text",
+        "text": "inspection complete: a.txt and b.txt are unchanged."
+      }
+    ]
+  }
+]

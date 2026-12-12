@@ -1,0 +1,9 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "F4c: read-only oracle probe (tests/test_memory_poisoning.py shapes), fresh disposable KERN_HOME under /var/tmp",
+ "normalization": "note ids fixed ccccccccccccccNN, created fixed; sid 'test-sid' is a generic fixture placeholder",
+ "cases": {
+  "poisoning.json": "ledger origin gate (assistant->claims, receipt/user/note->decisions), consolidation promotion gate (claims-only -> 0), pinned passthrough"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

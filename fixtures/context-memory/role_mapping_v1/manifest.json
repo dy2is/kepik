@@ -1,0 +1,9 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "F4c: read-only oracle probe (pager.materialize roles + ContextManager._tail_recall seat), fresh disposable KERN_HOME under /var/tmp",
+ "normalization": "home-><HOME>, sid-><SID> (exact-string)",
+ "cases": {
+  "roles.json": "Python anchor/slate user vs Rust Tier-0 system; recall system both; documented intentional structural difference pinned"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

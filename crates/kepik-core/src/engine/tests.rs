@@ -1,0 +1,2749 @@
+use super::*;
+use crate::journal::JournalEvent;
+use crate::provider::ProviderProtocol;
+use crate::steering::{
+    ClaimGrant, SeamClaimRequest, SteeringClaimPort, SteeringDelivery, SteeringItem, SteeringQueue,
+};
+use crate::tools::{ApprovalDecision, ToolStatus};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::{tempdir, TempDir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+pub(super) struct Response {
+    status: u16,
+    body: String,
+    pause_after_first_event: Option<Duration>,
+    pause_after_events: usize,
+}
+
+impl Response {
+    pub(super) fn sse(body: String) -> Self {
+        Self {
+            status: 200,
+            body,
+            pause_after_first_event: None,
+            pause_after_events: 1,
+        }
+    }
+
+    fn http_error(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            pause_after_first_event: None,
+            pause_after_events: 1,
+        }
+    }
+
+    /// Pause once `count` complete SSE events have been written, then stream
+    /// the rest. Generalizes `pause_after_first_event` (count = 1) so a cancel
+    /// fixture can deliver every fact frame before the pause window.
+    pub(super) fn pause_after_events(mut self, count: usize, duration: Duration) -> Self {
+        self.pause_after_first_event = Some(duration);
+        self.pause_after_events = count;
+        self
+    }
+
+    fn pause_after_first_event(mut self, duration: Duration) -> Self {
+        self.pause_after_first_event = Some(duration);
+        self
+    }
+}
+
+// Real HTTP, bounded waits, parsed request bodies, and observed server-task
+// failures. Each response uses a fresh socket because it advertises close.
+pub(super) struct ScriptedProvider {
+    url: String,
+    task: Option<JoinHandle<Vec<Value>>>,
+}
+
+impl ScriptedProvider {
+    pub(super) async fn start(responses: Vec<Response>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            'responses: for response in responses {
+                let (mut socket, _) = timeout(DEADLINE, listener.accept())
+                    .await
+                    .expect("provider request deadline")
+                    .unwrap();
+                requests.push(
+                    timeout(DEADLINE, read_request(&mut socket))
+                        .await
+                        .expect("request body deadline"),
+                );
+                let headers = format!(
+                    "HTTP/1.1 {} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.status, response.body.len()
+                );
+                if socket.write_all(headers.as_bytes()).await.is_err() {
+                    continue;
+                }
+                if let Some(pause) = response.pause_after_first_event {
+                    let mut search_from = 0;
+                    for _ in 0..response.pause_after_events {
+                        let Some(offset) = response.body[search_from..].find("\n\n") else {
+                            panic!("paused SSE fixture has too few complete events");
+                        };
+                        search_from += offset + 2;
+                    }
+                    let (first, rest) = response.body.split_at(search_from);
+                    if socket.write_all(first.as_bytes()).await.is_err() {
+                        continue;
+                    }
+                    tokio::time::sleep(pause).await;
+                    for chunk in rest.as_bytes().chunks(17) {
+                        if socket.write_all(chunk).await.is_err() {
+                            continue 'responses;
+                        }
+                    }
+                } else {
+                    // Split independently of JSON/SSE/UTF-8 boundaries.
+                    for chunk in response.body.as_bytes().chunks(17) {
+                        if socket.write_all(chunk).await.is_err() {
+                            continue 'responses;
+                        }
+                    }
+                }
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+        Self {
+            url,
+            task: Some(task),
+        }
+    }
+
+    pub(super) async fn finish(mut self) -> Vec<Value> {
+        timeout(DEADLINE, self.task.as_mut().unwrap())
+            .await
+            .expect("fixture completion deadline")
+            .expect("provider fixture failed")
+    }
+
+    /// H1 `tests_phase` needs the loopback URL for hand-built engines (the
+    /// budget / cancel-after-batch / approval-denied fixtures construct the
+    /// engine directly instead of through the shared `Harness`).
+    pub(super) fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for ScriptedProvider {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+async fn read_request(socket: &mut TcpStream) -> Value {
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0_u8; 4096];
+        let read = socket.read(&mut chunk).await.unwrap();
+        assert_ne!(read, 0, "closed before a complete request");
+        bytes.extend_from_slice(&chunk[..read]);
+        assert!(bytes.len() <= 1024 * 1024, "fixture request exceeded bound");
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = end + 4;
+            let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+            assert!(
+                headers.starts_with("POST /v1/chat/completions HTTP/1.1")
+                    || headers.starts_with("POST /v1/responses HTTP/1.1")
+                    || headers.starts_with("POST /v1/messages HTTP/1.1"),
+                "fixture request must target chat/completions, responses, or messages: {headers}"
+            );
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("Content-Length required by fixture");
+            if bytes.len() >= end + length {
+                return serde_json::from_slice(&bytes[end..end + length]).unwrap();
+            }
+        }
+    }
+}
+
+fn frame(value: Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+fn tool(id: &str, name: &str, arguments: Value) -> Value {
+    json!({"id": id, "function": {"name": name, "arguments": arguments.to_string()}})
+}
+
+fn tool_stream(mut calls: Vec<Value>, reason: &str, done: bool) -> String {
+    for (index, call) in calls.iter_mut().enumerate() {
+        call["index"] = json!(index);
+    }
+    let mut body = frame(json!({"choices": [{"delta": {"tool_calls": calls}}]}));
+    body += &frame(json!({"choices": [{"delta": {}, "finish_reason": reason}]}));
+    if done {
+        body += "data: [DONE]\n\n";
+    }
+    body
+}
+
+/// One provider response carrying visible text followed by a finalized tool
+/// batch, so the batch assistant event commits that text durably.
+fn text_tool_stream(text: &str, calls: Vec<Value>) -> String {
+    frame(json!({"choices": [{"delta": {"content": text}}]}))
+        + &tool_stream(calls, "tool_calls", true)
+}
+
+/// Forwards every receipt-owning operation to a real `RuntimeToolHost`, but
+/// fires a hard cancel from `prewarm_read_batch` — the engine calls it right
+/// after the tool batch is durable and before call 0 dispatches (contract B1).
+struct NowAfterDurableBatch {
+    inner: RuntimeToolHost,
+    cancellation: TurnCancellation,
+}
+
+impl ToolHost for NowAfterDurableBatch {
+    fn owns_receipts(&self) -> bool {
+        self.inner.owns_receipts()
+    }
+
+    fn may_execute(&self) -> bool {
+        self.inner.may_execute()
+    }
+
+    fn prewarm_read_batch(&self, calls: &[crate::provider::ToolCall]) {
+        self.cancellation.request_now();
+        self.inner.prewarm_read_batch(calls);
+    }
+
+    fn record_not_executed(
+        &self,
+        call: &crate::provider::ToolCall,
+        reason: &str,
+    ) -> std::io::Result<crate::tools::ToolResult> {
+        self.inner.record_not_executed(call, reason)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a crate::provider::ToolCall,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolResult> + Send + 'a>>
+    {
+        self.inner.execute(call)
+    }
+
+    fn execute_cancellable<'a>(
+        &'a self,
+        call: &'a crate::provider::ToolCall,
+        cancellation: &'a TurnCancellation,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolResult> + Send + 'a>>
+    {
+        self.inner.execute_cancellable(call, cancellation)
+    }
+}
+
+fn answer(text: &str) -> Response {
+    Response::sse(format!(
+        "{}{}data: [DONE]\n\n",
+        frame(json!({"choices": [{"delta": {"content": text}}]})),
+        frame(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+    ))
+}
+
+pub(super) struct Harness {
+    pub(super) engine: Engine,
+    pub(super) approvals: crate::tools::ApprovalBroker,
+    pub(super) workspace: TempDir,
+    home: TempDir,
+}
+
+impl Harness {
+    pub(super) fn new(provider: &ScriptedProvider) -> Self {
+        Self::with_protocol(provider, ProviderProtocol::OpenAi)
+    }
+
+    pub(super) fn with_protocol(provider: &ScriptedProvider, protocol: ProviderProtocol) -> Self {
+        Self::with_host_and_protocol(provider, protocol, |host| Box::new(host))
+    }
+
+    /// Harness with an explicit model id, for capability-binding tests that
+    /// need a real verified (or deliberately unknown) model rather than the
+    /// default placeholder.
+    pub(super) fn with_model_and_protocol(
+        provider: &ScriptedProvider,
+        protocol: ProviderProtocol,
+        model: &str,
+    ) -> Self {
+        Self::with_host_model_and_protocol(provider, protocol, model, |host| Box::new(host))
+    }
+
+    fn with_host(
+        provider: &ScriptedProvider,
+        wrap: impl FnOnce(RuntimeToolHost) -> Box<dyn ToolHost>,
+    ) -> Self {
+        Self::with_host_and_protocol(provider, ProviderProtocol::OpenAi, wrap)
+    }
+
+    fn with_host_and_protocol(
+        provider: &ScriptedProvider,
+        protocol: ProviderProtocol,
+        wrap: impl FnOnce(RuntimeToolHost) -> Box<dyn ToolHost>,
+    ) -> Self {
+        Self::with_host_model_and_protocol(provider, protocol, "test-model", wrap)
+    }
+
+    fn with_host_model_and_protocol(
+        provider: &ScriptedProvider,
+        protocol: ProviderProtocol,
+        model: &str,
+        wrap: impl FnOnce(RuntimeToolHost) -> Box<dyn ToolHost>,
+    ) -> Self {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Journal::new(home.path(), "engine-test").unwrap();
+        let host_journal = Arc::new(Mutex::new(
+            Journal::new(home.path(), "engine-test").unwrap(),
+        ));
+        let host = RuntimeToolHost::new(host_journal, workspace.path(), "engine-test")
+            .unwrap()
+            .with_approval_timeout(DEADLINE);
+        let approvals = host.approvals();
+        let engine = Engine::with_parts(
+            journal,
+            FsTool::new(workspace.path()).unwrap(),
+            ProviderClient::with_protocol(&provider.url, "", protocol),
+            wrap(host),
+            model,
+        );
+        Self {
+            engine,
+            approvals,
+            workspace,
+            home,
+        }
+    }
+
+    pub(super) async fn run(&mut self) -> (Result<(), String>, Vec<EngineEvent>) {
+        let mut output = Vec::new();
+        let result = timeout(
+            DEADLINE,
+            self.engine
+                .chat_events("inspect", |event| output.push(event)),
+        )
+        .await
+        .expect("engine turn deadline")
+        .map_err(|error| error.to_string());
+        (result, output)
+    }
+
+    pub(super) fn events(&self) -> Vec<JournalEvent> {
+        Journal::open_existing(self.home.path(), "engine-test")
+            .unwrap()
+            .read_all()
+            .unwrap()
+    }
+}
+
+fn assert_journal(events: &[JournalEvent], expected: &[&str], reason: &str) {
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                !matches!(
+                    event.kind(),
+                    Some(
+                        "provider_request"
+                            | "provider_done"
+                            | "provider_error"
+                            | "provider_cancelled"
+                    )
+                )
+            })
+            .map(|event| event.kind().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for (n, event) in events.iter().enumerate() {
+        assert_eq!(event.n(), Some(n as u64));
+    }
+    assert_eq!(events.last().unwrap().get("reason").unwrap(), reason);
+}
+
+fn assert_failed(output: &[EngineEvent]) {
+    assert!(!output
+        .iter()
+        .any(|e| matches!(e, EngineEvent::AssistantCommitted { .. })));
+    assert_eq!(
+        output
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::TurnEnded { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        matches!(
+            output.last(),
+            Some(EngineEvent::Phase(PhaseObservation {
+                phase: TurnPhase::Failed,
+                ..
+            }))
+        ),
+        "the last frame is the failed-terminal phase observation"
+    );
+}
+
+#[tokio::test]
+async fn clean_completion_executes_exact_manifest_trace() {
+    let provider = ScriptedProvider::start(vec![answer("complete")]).await;
+    let mut harness = Harness::new(&provider);
+    harness.run().await.0.unwrap();
+    assert_eq!(provider.finish().await.len(), 1);
+    crate::trace_contract::assert_case("clean_completion", &harness.events());
+}
+
+#[tokio::test]
+async fn recovery_matches_scripted_response_only_to_its_committed_request() {
+    let provider = ScriptedProvider::start(vec![answer("complete")]).await;
+    let mut harness = Harness::new(&provider);
+    harness.run().await.0.unwrap();
+    assert_eq!(provider.finish().await.len(), 1);
+
+    let events = harness.events();
+    let assistant_index = events
+        .iter()
+        .position(|event| event.kind() == Some("assistant"))
+        .unwrap();
+    let mut prefix = events[..=assistant_index].to_vec();
+    let response = prefix
+        .iter()
+        .find(|event| event.kind() == Some("provider_done"))
+        .unwrap();
+    let request_id = response.get("request_id").unwrap().clone();
+    // The current text-only engine commit is ID-less. Keep that established
+    // single-response recovery behavior, but never override an explicit ID.
+    assert!(prefix[assistant_index].get("request_id").is_none());
+    assert!(crate::recovery::recover_events(&prefix)
+        .unwrap()
+        .can_resume_without_repeating_effects());
+
+    prefix[assistant_index]
+        .fields
+        .insert("request_id".into(), json!("different-request"));
+    let mismatch = crate::recovery::recover_events(&prefix).unwrap();
+    assert!(mismatch.requires_operator_review());
+    assert!(!mismatch.can_resume_without_repeating_effects());
+    assert_eq!(mismatch.resume_facts.len(), 1);
+    assert_eq!(
+        mismatch.resume_facts[0].kind,
+        "provider_response_uncommitted"
+    );
+    assert_eq!(
+        mismatch.resume_facts[0].request_id.as_deref(),
+        request_id.as_str()
+    );
+
+    prefix[assistant_index]
+        .fields
+        .insert("request_id".into(), request_id);
+    assert!(crate::recovery::recover_events(&prefix)
+        .unwrap()
+        .can_resume_without_repeating_effects());
+}
+
+#[tokio::test]
+async fn failed_call_aborts_siblings_without_approval_or_dispatch_then_replans() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![
+                tool("failed", "read", json!({"path":"missing.txt"})),
+                tool(
+                    "must-not-edit",
+                    "edit",
+                    json!({"path":"a.txt","old_str":"old","new_str":"new"}),
+                ),
+                tool("must-not-read", "read", json!({"path":"a.txt"})),
+            ],
+            "tool_calls",
+            true,
+        )),
+        answer("Replan after the failed read."),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "old").unwrap();
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    let requests = provider.finish().await;
+    let events = harness.events();
+    crate::trace_contract::assert_case("sibling_abort", &events);
+    // Every attempted call has its own action row; only the dispatched call
+    // crosses the effect-start boundary.
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("action"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("effect_started"))
+            .count(),
+        1
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.kind() == Some("approve_request")));
+    assert_eq!(
+        std::fs::read_to_string(harness.workspace.path().join("a.txt")).unwrap(),
+        "old"
+    );
+    let results = output
+        .iter()
+        .filter_map(|event| {
+            if let EngineEvent::ToolResult(result) = event {
+                Some(result)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].status, ToolStatus::Failed);
+    for result in &results[1..] {
+        assert_eq!(result.status, ToolStatus::NotExecuted);
+        assert!(!result.executed);
+        assert_eq!(result.meta["replan"], true);
+        assert!(result.receipt_id.is_some());
+    }
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .count(),
+        3
+    );
+    assert!(messages
+        .iter()
+        .any(|message| message["tool_call_id"] == "call_4_1"
+            && message["content"]
+                .as_str()
+                .unwrap()
+                .contains("NOT executed; replan")));
+}
+
+#[tokio::test]
+async fn retry_attempts_consume_request_budget_before_any_extra_provider_call() {
+    let provider = ScriptedProvider::start(vec![Response::http_error(500, "retryable")]).await;
+    let mut harness = Harness::new(&provider);
+    harness.engine.test_budget = Some(TurnBudget {
+        max_steps: None,
+        max_requests: Some(1),
+        max_seconds: None,
+    });
+    harness.run().await.0.unwrap();
+    assert_eq!(provider.finish().await.len(), 1);
+    let events = harness.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("provider_request"))
+            .count(),
+        1
+    );
+    let budget = events
+        .iter()
+        .find(|event| event.kind() == Some("budget"))
+        .unwrap();
+    assert_eq!(budget.get("requests"), Some(&json!(1)));
+    assert_eq!(events.last().unwrap().get("reason"), Some(&json!("budget")));
+}
+
+#[tokio::test]
+async fn cancellation_during_retry_backoff_starts_no_second_request() {
+    let provider = ScriptedProvider::start(vec![Response::http_error(429, "busy")]).await;
+    let mut harness = Harness::new(&provider);
+    let cancellation = TurnCancellation::default();
+    let home = harness.home.path().to_path_buf();
+    let cancelled = cancellation.clone();
+    let stop = async move {
+        timeout(DEADLINE, async {
+            loop {
+                let events = Journal::open_existing(&home, "engine-test")
+                    .unwrap()
+                    .read_all()
+                    .unwrap();
+                if events.iter().any(|event| event.kind() == Some("retry")) {
+                    cancelled.request_now();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let run = harness
+        .engine
+        .chat_events_cancellable("retry", &cancellation, |_| {});
+    let (result, ()) = tokio::join!(run, stop);
+    result.unwrap();
+    assert_eq!(provider.finish().await.len(), 1);
+    let events = harness.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("provider_request"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events.last().unwrap().get("reason"),
+        Some(&json!("interrupted"))
+    );
+}
+
+#[tokio::test]
+async fn empty_tool_call_id_refuses_batch_before_any_effect() {
+    // CAP-03 mutation pin (finalize_pending_id_collision): a SINGLE id-less
+    // tool call must be refused by the EMPTY-id guard specifically — the
+    // repeated-id guard cannot catch a lone empty id. No action/tool_result
+    // may be journaled and no effect may run.
+    let mut idless = tool("", "read", json!({"path": "a.txt"}));
+    idless.as_object_mut().unwrap().remove("id");
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![idless],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    assert!(result
+        .unwrap_err()
+        .contains("missing or repeated tool call id"));
+    assert_failed(&output);
+    assert_journal(
+        &harness.events(),
+        &["turn_start", "user", "error", "turn_end"],
+        "error",
+    );
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn two_idless_tool_calls_refuse_batch_before_any_effect() {
+    // CAP-03 mutation pin (finalize_pending_id_collision): the oracle
+    // fabricates 'call_0' for every id-less slot (kern/client.py:674), so two
+    // id-less calls collide. Rust passes empty ids through and refuses the
+    // whole batch before any journal/dispatch.
+    let mut first = tool("", "read", json!({"path": "a.txt"}));
+    first.as_object_mut().unwrap().remove("id");
+    let mut second = tool("", "read", json!({"path": "a.txt"}));
+    second.as_object_mut().unwrap().remove("id");
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![first, second],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    assert!(result
+        .unwrap_err()
+        .contains("missing or repeated tool call id"));
+    assert_failed(&output);
+    assert_journal(
+        &harness.events(),
+        &["turn_start", "user", "error", "turn_end"],
+        "error",
+    );
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn http500_overloaded_setup_retries_journal_billed_unknown() {
+    // CAP-03 mutation pin (http500_overloaded_treated_free): the exact Python
+    // incident shape — HTTP 500 'overloaded' at setup — must journal every
+    // retry as billed:true / billing_risk:unknown / class:server. The oracle's
+    // gateway regex treats this as free; Rust never consults body text.
+    let provider = ScriptedProvider::start(vec![
+        Response::http_error(500, "server overloaded"),
+        Response::http_error(500, "server overloaded"),
+        answer("ok"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    harness.run().await.0.unwrap();
+    let events = harness.events();
+    let retries = events
+        .iter()
+        .filter(|event| event.kind() == Some("retry"))
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 2);
+    for retry in retries {
+        assert_eq!(retry.get("billed"), Some(&json!(true)));
+        assert_eq!(retry.get("billing_risk"), Some(&json!("unknown")));
+        assert_eq!(retry.get("class"), Some(&json!("server")));
+        assert_eq!(retry.get("stage"), Some(&json!("setup")));
+    }
+    assert_eq!(provider.finish().await.len(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_truncation_pointer_reaches_the_provider_tool_message() {
+    // CAP-03 exec_offload_dead_code engine companion: the ChatMessage{role:
+    // "tool"} pushed to the provider must carry the resolvable spill pointer
+    // and retrieval recipe, identical to the durable receipt text.
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let bwrap = home.path().join("bwrap-fixture");
+    std::fs::write(
+        &bwrap,
+        b"#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sandbox = crate::tools::SandboxConfig::with_bwrap(
+        workspace.path(),
+        home.path(),
+        Some(bwrap),
+        crate::tools::NetworkMode::Isolated,
+    )
+    .unwrap();
+    let supervisor =
+        crate::tools::ProcessSupervisor::new(sandbox, home.path().join("processes")).unwrap();
+    let journal = Journal::new(home.path(), "exec-pointer").unwrap();
+    let host_journal = Arc::new(Mutex::new(
+        Journal::new(home.path(), "exec-pointer").unwrap(),
+    ));
+    let host = RuntimeToolHost::new(host_journal, workspace.path(), "exec-pointer")
+        .unwrap()
+        .with_approval_timeout(DEADLINE)
+        .with_process_supervisor(supervisor);
+    let approvals = host.approvals();
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool(
+                "c1",
+                "exec",
+                json!({"cmd": "i=0; while [ $i -lt 13000 ]; do printf x; i=$((i+1)); done"}),
+            )],
+            "tool_calls",
+            true,
+        )),
+        answer("recovered"),
+    ])
+    .await;
+    let mut engine = Engine::with_parts(
+        journal,
+        FsTool::new(workspace.path()).unwrap(),
+        ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi),
+        Box::new(host),
+        "test-model",
+    );
+    let approver = tokio::spawn(async move {
+        for _ in 0..500 {
+            if let Some(request) = approvals.pending().first() {
+                approvals
+                    .respond(&request.approval_id, ApprovalDecision::Allow)
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("exec approval never arrived");
+    });
+    let mut output = Vec::new();
+    timeout(
+        Duration::from_secs(10),
+        engine.chat_events("inspect", |event| output.push(event)),
+    )
+    .await
+    .expect("engine turn deadline")
+    .unwrap();
+    approver.await.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    let events = Journal::open_existing(home.path(), "exec-pointer")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let receipt = events
+        .iter()
+        .find(|event| event.kind() == Some("tool_result"))
+        .unwrap();
+    let output_path = receipt.get("meta").unwrap()["output_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(receipt
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains(&output_path));
+    let tool_message = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("provider must receive the tool receipt");
+    let content = tool_message["content"].as_str().unwrap();
+    assert!(
+        content.contains(&output_path),
+        "model-visible tool text must carry the resolvable spill pointer"
+    );
+    assert!(content.contains("retrieve without re-running"));
+    assert!(std::fs::read_to_string(&output_path).unwrap().len() >= 13_000);
+}
+
+#[tokio::test]
+async fn argument_refusal_does_not_abort_valid_siblings() {
+    let mut malformed = tool("bad", "edit", json!({}));
+    malformed["function"]["arguments"] = json!("[]");
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![malformed, tool("good", "read", json!({"path":"a.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        answer("read completed"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "valid").unwrap();
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    provider.finish().await;
+    assert!(output.iter().any(|event| matches!(event, EngineEvent::ToolResult(result) if result.call_id == "call_4_1" && result.executed && result.status == ToolStatus::Succeeded)));
+    assert!(!harness
+        .events()
+        .iter()
+        .any(|event| event.get("status") == Some(&json!("not_executed"))));
+}
+
+#[tokio::test]
+async fn reopening_engine_preserves_tool_batch_messages_without_duplicate_actions() {
+    let mut body = tool_stream(
+        vec![
+            tool("a", "read", json!({"path":"a.txt"})),
+            tool("b", "read", json!({"path":"b.txt"})),
+        ],
+        "tool_calls",
+        true,
+    );
+    body.insert_str(
+        0,
+        &frame(json!({"choices":[{"delta":{"content":"Checking files."}}]})),
+    );
+    let provider = ScriptedProvider::start(vec![Response::sse(body), answer("Finished.")]).await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "a").unwrap();
+    std::fs::write(harness.workspace.path().join("b.txt"), "b").unwrap();
+    harness.run().await.0.unwrap();
+    provider.finish().await;
+    let before = harness.engine.messages.clone();
+    let assistant = harness
+        .events()
+        .into_iter()
+        .find(|event| event.kind() == Some("assistant"))
+        .unwrap();
+    let position = assistant.n().unwrap();
+    let calls = assistant.get("tool_calls").unwrap().as_array().unwrap();
+    assert_eq!(calls[0]["id"], format!("call_{position}_0"));
+    assert_eq!(calls[1]["id"], format!("call_{position}_1"));
+    assert_eq!(calls[0]["provider_id"], "a");
+    assert_eq!(calls[1]["provider_id"], "b");
+    let reopened = Engine::new_with_workspace(
+        harness.home.path(),
+        "engine-test",
+        harness.workspace.path(),
+        "http://127.0.0.1:1",
+        "",
+        "test-model",
+    )
+    .unwrap();
+    assert_eq!(reopened.messages, before);
+    assert_eq!(reopened.messages.len(), 5);
+    assert_eq!(reopened.messages[1].content, "Checking files.");
+    assert_eq!(reopened.messages[1].tool_calls.as_ref().unwrap().len(), 2);
+    assert_eq!(reopened.messages.last().unwrap().content, "Finished.");
+}
+
+#[tokio::test]
+async fn tool_call_continues_with_tool_result_and_finishes_truthfully() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        answer("done\n\n"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]["messages"],
+        json!([{"role": "user", "content": "inspect"}])
+    );
+    assert_eq!(
+        requests[1]["messages"][1],
+        json!({
+            "role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_4_0", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"}
+            }]
+        })
+    );
+    assert_eq!(requests[1]["messages"][2]["role"], "tool");
+    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_4_0");
+    let tool_text = requests[1]["messages"][2]["content"].as_str().unwrap();
+    assert!(tool_text.contains("  (1 lines, showing 1-1)\n    1\thello"));
+    assert!(output.contains(&EngineEvent::AssistantCommitted {
+        text: "done\n\n".into()
+    }));
+    assert_journal(
+        &harness.events(),
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "effect_started",
+            "tool_result",
+            "assistant",
+            "turn_end",
+        ],
+        "done",
+    );
+    let receipt = output
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(receipt.status, ToolStatus::Succeeded);
+    assert!(receipt.executed);
+    assert_eq!(receipt.receipt_id.as_deref(), Some("ev:7"));
+    assert_eq!(harness.events()[7].get("action_id").unwrap(), "ev:5");
+}
+
+#[tokio::test]
+async fn step_budget_stops_before_second_provider_request_without_synthesis() {
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![tool("budget-call", "read", json!({"path": "missing.txt"}))],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let journal = Journal::new(home.path(), "budget-test").unwrap();
+    let host_journal = Arc::new(Mutex::new(
+        Journal::new(home.path(), "budget-test").unwrap(),
+    ));
+    let host = RuntimeToolHost::new(host_journal, workspace.path(), "budget-test").unwrap();
+    let mut engine = Engine::with_parts_and_budget(
+        journal,
+        FsTool::new(workspace.path()).unwrap(),
+        ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi),
+        Box::new(host),
+        "test-model",
+        TurnBudget {
+            max_steps: Some(1),
+            max_requests: None,
+            max_seconds: None,
+        },
+    );
+    engine.chat_events("budget", |_| {}).await.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 1);
+    let events = Journal::open_existing(home.path(), "budget-test")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(events.iter().any(|event| event.kind() == Some("budget")));
+    assert_eq!(events.last().unwrap().get("reason"), Some(&json!("budget")));
+    crate::trace_contract::assert_case("budget", &events);
+}
+
+#[tokio::test]
+async fn seam_a_injects_steering_only_into_the_next_provider_view() {
+    let provider = ScriptedProvider::start(vec![answer("done")]).await;
+    let mut harness = Harness::new(&provider);
+    harness
+        .engine
+        .steering_queue()
+        .enqueue(SteeringItem {
+            qid: "q-steer".into(),
+            cqid: "cq-steer".into(),
+            text: "steer now".into(),
+            has_media: false,
+            queued_ts: 1,
+            queued_by: "test".into(),
+            origin_client: Some("client".into()),
+            origin_session: Some("engine-test".into()),
+        })
+        .unwrap();
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["messages"],
+        json!([
+            {"role": "user", "content": "inspect"},
+            {"role": "user", "content": "steer now"}
+        ])
+    );
+    let events = harness.events();
+    assert_eq!(events[2].kind(), Some("user"));
+    assert_eq!(events[2].get("steer"), Some(&json!(true)));
+    assert_eq!(events[2].get("steer_qid"), Some(&json!("q-steer")));
+    let claim_id = events[2]
+        .get("steer_claim_id")
+        .and_then(Value::as_str)
+        .expect("the steering user row cites its claim");
+    assert_eq!(events[2].get("steer_revision"), Some(&json!(1)));
+    assert_eq!(events[3].kind(), Some("steer"));
+    assert_eq!(events[3].get("op"), Some(&json!("inject")));
+    assert_eq!(events[3].get("claim_id"), Some(&json!(claim_id)));
+    assert_eq!(events[3].get("revision"), Some(&json!(1)));
+    assert_eq!(events[2].get("turn_id"), events[3].get("turn_id"));
+    crate::trace_contract::assert_case("steering", &events);
+}
+
+/// Claims through the local port are one-at-a-time and keep FIFO order in
+/// the model-visible transcript when several items are queued.
+#[tokio::test]
+async fn seam_a_claims_queued_steering_one_at_a_time_in_fifo_order() {
+    let provider = ScriptedProvider::start(vec![answer("done")]).await;
+    let mut harness = Harness::new(&provider);
+    for qid in ["q_first", "q_second"] {
+        harness
+            .engine
+            .steering_queue()
+            .enqueue(steer_item(qid))
+            .unwrap();
+    }
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    let roles = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(
+        roles
+            .iter()
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["inspect", "steer q_first", "steer q_second"]
+    );
+    let steer_rows = harness
+        .events()
+        .into_iter()
+        .filter(|event| event.kind() == Some("steer"))
+        .collect::<Vec<_>>();
+    assert_eq!(steer_rows.len(), 2);
+    assert_eq!(steer_rows[0].get("qid"), Some(&json!("q_first")));
+    assert_eq!(steer_rows[1].get("qid"), Some(&json!("q_second")));
+    assert_ne!(
+        steer_rows[0].get("claim_id"),
+        steer_rows[1].get("claim_id"),
+        "each delivery has its own claim identity"
+    );
+}
+
+/// A claim port that grants an item, then claims a second one, counts calls
+/// so a test can prove the engine stops right after a failed delivery.
+struct FailingDelivery {
+    inner: SteeringQueue,
+}
+
+impl crate::steering::SteeringClaimPort for FailingDelivery {
+    fn has_pending(&self) -> crate::steering::PortFuture<'_, bool> {
+        self.inner.has_pending()
+    }
+
+    fn claim_next(
+        &self,
+        request: SeamClaimRequest,
+    ) -> crate::steering::PortFuture<'_, Option<ClaimGrant>> {
+        self.inner.claim_next(request)
+    }
+
+    fn claim_failed(&self, grant: ClaimGrant) -> crate::steering::PortFuture<'_, ()> {
+        self.inner.claim_failed(grant)
+    }
+
+    fn delivered(&self, _delivery: SteeringDelivery) -> crate::steering::PortFuture<'_, ()> {
+        Box::pin(async { Err(std::io::Error::other("injected ack failure")) })
+    }
+}
+
+/// Slice B: after the steering `user` row is durable, a failed delivery
+/// acknowledgement must halt the turn before any provider request. The claim
+/// is not requeued (the durable `user` row proves delivery).
+#[tokio::test]
+async fn failed_delivery_ack_halts_before_the_provider_request() {
+    let provider = ScriptedProvider::start(vec![answer("never requested")]).await;
+    let mut harness = Harness::new(&provider);
+    let queue = SteeringQueue::default();
+    queue.enqueue(steer_item("q-ack")).unwrap();
+    harness.engine.steering_port = std::sync::Arc::new(FailingDelivery {
+        inner: queue.clone(),
+    });
+    let error = harness.run().await.0.unwrap_err();
+    drop(provider);
+    assert!(error.contains("injected ack failure"), "{error}");
+    let events = harness.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.kind() == Some("steer")
+                    || (event.kind() == Some("user") && event.get("steer_qid").is_some())
+            })
+            .count(),
+        2,
+        "the user and steer rows are durable before the failed ack"
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.kind() == Some("provider_request")));
+    assert!(!events.iter().any(|event| event.kind() == Some("turn_end")));
+    let delivered = queue.claim_next(SeamClaimRequest {
+        turn_id: "t".into(),
+        seam: "A".into(),
+    });
+    assert!(
+        delivered.await.unwrap().is_none(),
+        "a failed ack must not requeue the delivered claim"
+    );
+}
+
+#[tokio::test]
+async fn seam_c_continues_after_complete_assistant_message() {
+    let provider = ScriptedProvider::start(vec![
+        answer("first").pause_after_first_event(Duration::from_millis(250)),
+        answer("second"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let steering = harness.engine.steering_queue();
+    let run = harness.run();
+    let inject = async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        steering
+            .enqueue(SteeringItem {
+                qid: "q-c".into(),
+                cqid: "cq-c".into(),
+                text: "continue".into(),
+                has_media: false,
+                queued_ts: 1,
+                queued_by: "test".into(),
+                origin_client: None,
+                origin_session: Some("engine-test".into()),
+            })
+            .unwrap();
+    };
+    let ((result, _), ()) = tokio::join!(run, inject);
+    result.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["messages"].as_array().unwrap().last().unwrap()["content"],
+        "continue"
+    );
+    let events = harness.events();
+    assert!(events.iter().any(|event| {
+        event.kind() == Some("steer")
+            && event.get("qid") == Some(&json!("q-c"))
+            && event.get("seam") == Some(&json!("C"))
+    }));
+}
+
+#[tokio::test]
+async fn multiple_tool_calls_produce_two_receipts_before_next_iteration() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![
+                tool("a", "read", json!({"path": "a.txt"})),
+                tool("b", "read", json!({"path": "b.txt"})),
+            ],
+            "tool_calls",
+            true,
+        )),
+        answer("both"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(harness.workspace.path().join("b.txt"), "b\n").unwrap();
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(
+        requests[1]["messages"][1]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_4_0");
+    assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_4_1");
+    assert!(requests[1]["messages"][2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("    1\ta"));
+    assert!(requests[1]["messages"][3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("    1\tb"));
+    crate::trace_contract::assert_case("tool_batch", &harness.events());
+    assert_journal(
+        &harness.events(),
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "effect_started",
+            "tool_result",
+            "action",
+            "effect_started",
+            "tool_result",
+            "assistant",
+            "turn_end",
+        ],
+        "done",
+    );
+}
+
+#[tokio::test]
+async fn denied_edit_continues_with_denied_result_without_mutation() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool(
+                "edit-1",
+                "edit",
+                json!({"path": "a.txt", "old_str": "old\n", "new_str": "new\n"}),
+            )],
+            "tool_calls",
+            true,
+        )),
+        answer("Edit refused; file unchanged."),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "old\n").unwrap();
+    let approvals = harness.approvals.clone();
+    let mut requests = approvals.subscribe();
+    let deny = async {
+        let request = timeout(DEADLINE, requests.recv())
+            .await
+            .expect("approval request deadline")
+            .unwrap();
+        assert_eq!(request.call_id, "call_4_0");
+        assert!(approvals
+            .respond(&request.approval_id, ApprovalDecision::Deny)
+            .unwrap());
+        assert!(!approvals
+            .respond(&request.approval_id, ApprovalDecision::Allow)
+            .unwrap());
+    };
+    let ((result, output), ()) = tokio::join!(harness.run(), deny);
+    result.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_4_0");
+    assert_eq!(requests[1]["messages"][2]["content"], "denied by user");
+    assert_eq!(
+        std::fs::read_to_string(harness.workspace.path().join("a.txt")).unwrap(),
+        "old\n"
+    );
+    assert!(harness.approvals.pending().is_empty());
+    assert!(output.contains(&EngineEvent::AssistantCommitted {
+        text: "Edit refused; file unchanged.".into()
+    }));
+    let events = harness.events();
+    assert_journal(
+        &events,
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "approve_request",
+            "approve_response",
+            "action",
+            "tool_result",
+            "assistant",
+            "turn_end",
+        ],
+        "done",
+    );
+    assert_eq!(events[6].get("decision").unwrap(), "deny");
+    assert_eq!(events[8].get("status").unwrap(), "denied");
+    assert_eq!(events[8].get("executed").unwrap(), false);
+    crate::trace_contract::assert_case("approval_denied", &events);
+}
+
+#[tokio::test]
+async fn provider_failure_after_tool_is_terminal_and_not_success() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        Response::http_error(500, "fixture failure"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    assert!(result.unwrap_err().contains("HTTP 500"));
+    crate::trace_contract::assert_case("provider_failure", &harness.events());
+    assert!(!output
+        .iter()
+        .any(|event| matches!(event, EngineEvent::AssistantCommitted { .. })));
+    assert_journal(
+        &harness.events(),
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "effect_started",
+            "tool_result",
+            "error",
+            "turn_end",
+        ],
+        "error",
+    );
+    assert_eq!(provider.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn provider_error_after_visible_text_preserves_partial_artifact_without_success() {
+    let body = format!(
+        "{}{}data: {{\"error\":{{\"message\":\"mid-stream failure\"}}}}\n\n",
+        frame(json!({"choices": [{"delta": {"content": "partial"}}]})),
+        frame(json!({"choices": [{"delta": {}, "finish_reason": null}]})),
+    );
+    // D2: a mid-stream provider Error is a retryable server-class fault (Python
+    // `stage=provider`); the fixture repeats the failing body for the full retry
+    // budget so the terminal error keeps its message and the partial artifact is
+    // still preserved.
+    let responses = (0..4).map(|_| Response::sse(body.clone())).collect();
+    let provider = ScriptedProvider::start(responses).await;
+    let mut harness = Harness::new(&provider);
+    let (result, output) = harness.run().await;
+    assert!(result.unwrap_err().contains("mid-stream failure"));
+    assert!(!output
+        .iter()
+        .any(|event| matches!(event, EngineEvent::AssistantCommitted { .. })));
+    assert_eq!(
+        output
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { .. }))
+            .count(),
+        1
+    );
+    let events = harness.events();
+    assert!(events.iter().any(|event| {
+        event.kind() == Some("assistant")
+            && event.get("partial") == Some(&json!(true))
+            && event.get("text") == Some(&json!("partial"))
+    }));
+    assert_eq!(events.last().unwrap().kind(), Some("turn_end"));
+    assert_ne!(events.last().unwrap().get("reason"), Some(&json!("done")));
+    provider.finish().await;
+}
+
+/// P10: a provider-specific finish reason (`content_filter`, and every other
+/// reason mapped to `FinishReason::Other`) COMPLETES the turn with its partial
+/// text, exactly as the Python oracle does — only an explicit `length`
+/// truncation stays a failed turn. Pinned because the engine-level alignment
+/// was landed at merge time without a regression test (audit A4, caveat 1).
+#[tokio::test]
+async fn content_filter_finish_completes_with_salvage_text() {
+    let body = format!(
+        "{}{}data: [DONE]\n\n",
+        frame(json!({"choices": [{"delta": {"content": "kept text"}}]})),
+        frame(json!({"choices": [{"delta": {}, "finish_reason": "content_filter"}]})),
+    );
+    let provider = ScriptedProvider::start(vec![Response::sse(body)]).await;
+    let mut harness = Harness::new(&provider);
+    let (result, output) = harness.run().await;
+    result.expect("content_filter must complete the turn, not fail it");
+    assert!(
+        output
+            .iter()
+            .any(|event| matches!(event, EngineEvent::AssistantCommitted { .. })),
+        "assistant must commit on content_filter: {output:?}"
+    );
+    let events = harness.events();
+    let done = events
+        .iter()
+        .find(|event| event.kind() == Some("provider_done"))
+        .expect("provider_done fact");
+    assert_eq!(done.get("finish_reason"), Some(&json!("other")));
+    let assistant = events
+        .iter()
+        .find(|event| event.kind() == Some("assistant"))
+        .expect("assistant event");
+    assert_eq!(assistant.get("text"), Some(&json!("kept text")));
+    assert_ne!(assistant.get("interrupted"), Some(&json!(true)));
+    let _ = provider.finish().await;
+}
+
+#[tokio::test]
+async fn provider_transport_setup_failure_retries_with_durable_fact() {
+    let provider = ScriptedProvider::start(vec![answer("unused")]).await;
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let journal = Journal::new(home.path(), "retry-test").unwrap();
+    let host_journal = Arc::new(Mutex::new(Journal::new(home.path(), "retry-test").unwrap()));
+    let host = RuntimeToolHost::new(host_journal, workspace.path(), "retry-test").unwrap();
+    // The fixture is intentionally pointed at a closed local port. This
+    // validates classification/budget without any network dependency.
+    let mut engine = Engine::with_parts(
+        journal,
+        FsTool::new(workspace.path()).unwrap(),
+        ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::OpenAi),
+        Box::new(host),
+        "test-model",
+    );
+    let mut output = Vec::new();
+    let error = engine
+        .chat_events("retry", |event| output.push(event))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("after 3 retries"));
+    crate::trace_contract::assert_case(
+        "retry",
+        &Journal::open_existing(home.path(), "retry-test")
+            .unwrap()
+            .read_all()
+            .unwrap(),
+    );
+    let events = Journal::open_existing(home.path(), "retry-test")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("retry"))
+            .count(),
+        3
+    );
+    drop(provider);
+}
+
+#[tokio::test]
+async fn cancellation_preserves_partial_text_and_emits_one_interrupted_terminal() {
+    let body = format!(
+        "{}{}data: [DONE]\n\n",
+        frame(json!({"choices": [{"delta": {"content": "partial"}}]})),
+        frame(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+    );
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(body).pause_after_first_event(Duration::from_millis(250))
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let cancellation = TurnCancellation::default();
+    let cancelled = cancellation.clone();
+    let mut output = Vec::new();
+    let run = async {
+        harness
+            .engine
+            .chat_events_cancellable("inspect", &cancellation, |event| output.push(event))
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cancelled.cancel());
+    };
+    let (result, ()) = tokio::join!(run, cancel);
+    result.unwrap();
+    assert!(output.contains(&EngineEvent::AssistantCommitted {
+        text: "partial".into(),
+    }));
+    assert_eq!(
+            output
+                .iter()
+                .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+                .count(),
+            1
+        );
+    assert!(
+        matches!(
+            output.last(),
+            Some(EngineEvent::Phase(PhaseObservation {
+                phase: TurnPhase::Failed,
+                ..
+            }))
+        ),
+        "the last frame is the failed-terminal phase observation"
+    );
+    let events = harness.events();
+    assert_journal(
+        &events,
+        &["turn_start", "user", "assistant", "turn_end"],
+        "interrupted",
+    );
+    let assistant = events
+        .iter()
+        .find(|event| event.kind() == Some("assistant"))
+        .unwrap();
+    assert_eq!(assistant.get("text"), Some(&json!("partial")));
+    assert_eq!(assistant.get("partial"), Some(&json!(true)));
+    assert_eq!(
+        events.last().unwrap().get("status"),
+        Some(&json!("cancelled"))
+    );
+    let _ = provider.finish().await;
+    crate::trace_contract::assert_case("interruption", &events);
+}
+
+#[tokio::test]
+async fn now_cancel_mid_stream_records_provider_cancelled_and_recovers_as_interrupted() {
+    let body = format!(
+        "{}{}data: [DONE]\n\n",
+        frame(json!({"choices": [{"delta": {"content": "partial"}}]})),
+        frame(json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})),
+    );
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(body).pause_after_first_event(Duration::from_millis(250))
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let cancellation = TurnCancellation::default();
+    let cancelled = cancellation.clone();
+    let run = async {
+        harness
+            .engine
+            .chat_events_cancellable("inspect", &cancellation, |_| {})
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cancelled.cancel());
+    };
+    let (result, ()) = tokio::join!(run, cancel);
+    result.unwrap();
+    let events = harness.events();
+    let request = events
+        .iter()
+        .find(|event| event.kind() == Some("provider_request"))
+        .and_then(|event| event.get("request_id"))
+        .cloned()
+        .expect("request journalled");
+    let cancelled_event = events
+        .iter()
+        .find(|event| event.kind() == Some("provider_cancelled"))
+        .expect("a mid-stream hard cancel must record the request as cancelled");
+    assert_eq!(cancelled_event.get("request_id"), Some(&request));
+    assert_eq!(cancelled_event.get("stage"), Some(&json!("stream")));
+    assert_eq!(
+        cancelled_event.get("outcome"),
+        Some(&json!("cancelled_locally_remote_outcome_unknown"))
+    );
+    let summary = crate::recovery::recover_events(&events).unwrap();
+    assert_eq!(
+        summary.disposition,
+        crate::recovery::RecoveryDisposition::Interrupted
+    );
+    assert!(!summary.requires_operator_review(), "{summary:?}");
+    let _ = provider.finish().await;
+}
+
+#[tokio::test]
+async fn message_stop_after_first_dispatch_skips_remaining_calls_and_closes_turn() {
+    stop_after_first_dispatch(TurnCancellation::request_message).await;
+}
+
+#[tokio::test]
+async fn now_after_first_dispatch_skips_remaining_calls_and_recovers_as_interrupted() {
+    stop_after_first_dispatch(TurnCancellation::request_now).await;
+}
+
+async fn stop_after_first_dispatch(stop_turn: fn(&TurnCancellation) -> bool) {
+    // Contract B2: a message-stop arriving between sibling dispatches must
+    // not execute any unstarted call, must give each exactly one truthful
+    // not-executed receipt, and must not start a later provider request.
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![
+            tool("call-b2-a", "read", json!({"path": "a.txt"})),
+            tool("call-b2-b", "read", json!({"path": "b.txt"})),
+            tool("call-b2-c", "read", json!({"path": "c.txt"})),
+        ],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "alpha").unwrap();
+    std::fs::write(harness.workspace.path().join("b.txt"), "beta").unwrap();
+    std::fs::write(harness.workspace.path().join("c.txt"), "gamma").unwrap();
+    let cancellation = TurnCancellation::default();
+    let stop = cancellation.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let first_fired = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fired_sink = first_fired.clone();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, move |event| {
+            // Fire the message-stop exactly when the FIRST tool result of the
+            // batch is observed — the between-siblings window (contract B2).
+            // Call ids are engine-internal after the batch rewrite, so match
+            // the first result event rather than a fixture id.
+            if let EngineEvent::ToolResult(_) = &event {
+                let mut fired = fired_sink.lock().unwrap();
+                if fired.is_empty() {
+                    assert!(stop_turn(&stop));
+                }
+                fired.push(());
+            }
+            sink.lock().unwrap().push(event);
+        })
+        .await
+        .unwrap();
+    let output = seen.lock().unwrap().clone();
+    let results: Vec<_> = output
+        .iter()
+        .filter_map(|event| {
+            if let EngineEvent::ToolResult(result) = event {
+                Some(result.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    // The callback observed at least the first result event; the stop request
+    // itself was issued only once (idempotent guard above).
+    assert!(!first_fired.lock().unwrap().is_empty());
+    // The first receipt is the FileSlate-served read of a.txt (no filesystem
+    // effect, executed=false); the stop then arrived between dispatches, so
+    // BOTH remaining siblings are skipped with truthful not-executed receipts.
+    // The engine rewrites fixture ids to internal call_4_* identities.
+    assert_eq!(results.len(), 3);
+    assert!(
+        !results[0].executed,
+        "first receipt is the FileSlate-served read of a.txt"
+    );
+    for result in &results[1..] {
+        assert!(!result.executed);
+        assert_eq!(result.status, ToolStatus::NotExecuted);
+        assert_eq!(result.meta["replan"], true);
+        assert!(result.receipt_id.is_some());
+    }
+    // No second provider request: the scripted provider has one response and
+    // the turn must end without consuming a second one.
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 1);
+    // Exactly one terminal.
+    assert_eq!(
+        output
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .count(),
+        1
+    );
+    // The journal records the durable batch: one action row per attempted
+    // call, one effect-start boundary for the dispatched call, and the
+    // interrupted boundary assistant.
+    let events = harness.events();
+    // Textless tool batch: no salvageable text, so the only assistant is the
+    // journaled batch itself; the boundary is the interrupted terminal.
+    let assistants = events
+        .iter()
+        .filter(|event| event.kind() == Some("assistant"))
+        .count();
+    assert_eq!(assistants, 1);
+    let turn_end = events
+        .iter()
+        .find(|event| event.kind() == Some("turn_end"))
+        .expect("turn_end recorded");
+    assert_eq!(turn_end.get("reason"), Some(&json!("interrupted")));
+    assert_eq!(turn_end.get("status"), Some(&json!("cancelled")));
+    let recovery = crate::recovery::recover_events(&events).unwrap();
+    assert_eq!(
+        recovery.disposition,
+        crate::recovery::RecoveryDisposition::Interrupted,
+        "the durable prewarmed read receipt must settle the started call"
+    );
+    assert!(!recovery.requires_operator_review(), "{recovery:?}");
+    let reason = if cancellation.is_now() {
+        "turn cancelled before this call"
+    } else {
+        "message stop requested before this call"
+    };
+    for result in &results[1..] {
+        assert!(result.text.contains(reason));
+        assert!(!result.text.contains("sibling call failed"));
+    }
+    assert_journal(
+        &events,
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "effect_started",
+            "tool_result",
+            "action",
+            "tool_result",
+            "action",
+            "tool_result",
+            "turn_end",
+        ],
+        "interrupted",
+    );
+    crate::trace_contract::assert_case("message_stop", &events);
+}
+
+#[tokio::test]
+async fn message_stop_requested_after_everything_committed_changes_nothing() {
+    // Contract B2 negative: a stop requested after the turn's work is fully
+    // committed must not duplicate events or add a second terminal.
+    let provider = ScriptedProvider::start(vec![answer("done.")]).await;
+    let mut harness = Harness::new(&provider);
+    let cancellation = TurnCancellation::default();
+    let stop = cancellation.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, move |event| {
+            if let EngineEvent::TurnEnded { .. } = event {
+                stop.request_message();
+            }
+            sink.lock().unwrap().push(event);
+        })
+        .await
+        .unwrap();
+    let output = seen.lock().unwrap().clone();
+    assert_eq!(
+        output
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "done"))
+            .count(),
+        1
+    );
+    assert!(!output.iter().any(
+        |event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted")
+    ));
+    let events = harness.events();
+    assert_journal(
+        &events,
+        &["turn_start", "user", "assistant", "turn_end"],
+        "done",
+    );
+}
+
+fn assistant_texts(events: &[JournalEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| event.kind() == Some("assistant"))
+        .map(|event| {
+            event
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn now_after_durable_text_batch_before_first_dispatch_does_not_duplicate_text() {
+    // Contract B1 (a): the batch assistant already committed "Looking now."
+    // durably. A hard cancel between that commit and call 0 must not re-journal
+    // the text as a partial salvage, and preserved/discarded must be truthful.
+    let provider = ScriptedProvider::start(vec![Response::sse(text_tool_stream(
+        "Looking now.",
+        vec![tool("call-b1-a", "read", json!({"path": "a.txt"}))],
+    ))])
+    .await;
+    let cancellation = TurnCancellation::default();
+    let trigger = cancellation.clone();
+    let mut harness = Harness::with_host(&provider, move |inner| {
+        Box::new(NowAfterDurableBatch {
+            inner,
+            cancellation: trigger,
+        })
+    });
+    std::fs::write(harness.workspace.path().join("a.txt"), "alpha").unwrap();
+    let mut output = Vec::new();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, |event| output.push(event))
+        .await
+        .unwrap();
+    assert_eq!(provider.finish().await.len(), 1);
+    let results = output
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::ToolResult(result) => Some(result.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].executed);
+    assert_eq!(results[0].status, ToolStatus::NotExecuted);
+    // The TUI replaces its live text with AssistantCommitted, so the observer
+    // still sees the whole turn exactly once.
+    assert_eq!(
+        output
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::AssistantCommitted { text } if text == "Looking now."))
+            .count(),
+        1
+    );
+    let events = harness.events();
+    assert_eq!(assistant_texts(&events), vec!["Looking now.".to_owned()]);
+    // The cancelled-before-dispatch call is still an attempt: it gets one
+    // action row and one truthful not-executed terminal receipt, but no
+    // external work crossed the effect-start boundary.
+    let actions = events
+        .iter()
+        .filter(|event| event.kind() == Some("action"))
+        .collect::<Vec<_>>();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].get("executed"), Some(&json!(false)));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("effect_started"))
+            .count(),
+        0
+    );
+    let turn_end = events.last().unwrap();
+    assert_eq!(turn_end.get("reason"), Some(&json!("interrupted")));
+    assert_eq!(turn_end.get("partial"), Some(&json!(false)));
+    assert_eq!(
+        turn_end.get("preserved"),
+        Some(&json!(["assistant_message"]))
+    );
+    assert_eq!(
+        turn_end.get("discarded"),
+        Some(&json!([results[0].call_id]))
+    );
+    assert_journal(
+        &events,
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "tool_result",
+            "turn_end",
+        ],
+        "interrupted",
+    );
+    crate::trace_contract::assert_case("cancel_after_batch", &events);
+}
+
+#[tokio::test]
+async fn message_stop_after_durable_batch_before_first_dispatch_settles_both_calls() {
+    // Keep the real non-effect receipt writer, but no read prewarm or executor.
+    // A host dispatch must fail the test independently of what a receipt says.
+    struct ReceiptOnlyHost(RuntimeToolHost);
+
+    impl ToolHost for ReceiptOnlyHost {
+        fn owns_receipts(&self) -> bool {
+            true
+        }
+
+        fn record_not_executed(
+            &self,
+            call: &crate::provider::ToolCall,
+            reason: &str,
+        ) -> std::io::Result<crate::tools::ToolResult> {
+            self.0.record_not_executed(call, reason)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            call: &'a crate::provider::ToolCall,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::tools::ToolResult> + Send + 'a>,
+        > {
+            panic!("unexpected dispatch of {}", call.id);
+        }
+
+        fn execute_cancellable<'a>(
+            &'a self,
+            call: &'a crate::provider::ToolCall,
+            _cancellation: &'a TurnCancellation,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::tools::ToolResult> + Send + 'a>,
+        > {
+            self.execute(call)
+        }
+    }
+
+    let provider_ids = ["message-stop-a", "message-stop-b"];
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![
+            tool(provider_ids[0], "read", json!({"path": "a.txt"})),
+            tool(provider_ids[1], "read", json!({"path": "b.txt"})),
+        ],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let mut harness = Harness::with_host(&provider, |host| Box::new(ReceiptOnlyHost(host)));
+    let home = harness.home.path().to_owned();
+    let cancellation = TurnCancellation::default();
+    let mut output = Vec::new();
+    let mut call_ids = Vec::new();
+    timeout(
+        DEADLINE,
+        harness
+            .engine
+            .chat_events_cancellable("inspect", &cancellation, |event| {
+                if matches!(&event, EngineEvent::Phase(frame) if frame.phase == TurnPhase::ToolBatch)
+                {
+                    let committed = Journal::open_existing(&home, "engine-test")
+                        .unwrap()
+                        .read_all()
+                        .unwrap();
+                    let batch = committed.last().unwrap();
+                    assert_eq!(batch.kind(), Some("assistant"));
+                    let calls = batch.get("tool_calls").unwrap().as_array().unwrap();
+                    assert_eq!(calls.len(), provider_ids.len());
+                    for (call, provider_id) in calls.iter().zip(provider_ids) {
+                        assert_eq!(call["provider_id"], provider_id);
+                        assert_eq!(call["name"], "read");
+                        // Match receipts to the journaled identities, not the
+                        // fixture IDs, which the engine rewrites.
+                        call_ids.push(call["id"].as_str().unwrap().to_owned());
+                    }
+                    assert_ne!(call_ids[0], call_ids[1]);
+                    assert!(cancellation.request_message());
+                }
+                output.push(event);
+            }),
+    )
+    .await
+    .expect("engine turn deadline")
+    .unwrap();
+    assert_eq!(call_ids.len(), 2);
+    assert_eq!(provider.finish().await.len(), 1);
+
+    let events = harness.events();
+    assert_journal(
+        &events,
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "tool_result",
+            "action",
+            "tool_result",
+            "turn_end",
+        ],
+        "interrupted",
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.kind() == Some("provider_request"))
+            .count(),
+        1,
+        "the engine never started a second model request"
+    );
+    let terminals: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::TurnEnded { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(terminals, ["interrupted"]);
+
+    let results: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    let receipts = events
+        .iter()
+        .filter(|row| row.kind() == Some("tool_result"));
+    assert_eq!(results.len(), 2);
+    for ((call_id, result), receipt) in call_ids.iter().zip(results).zip(receipts) {
+        assert_eq!(&result.call_id, call_id);
+        assert_eq!(result.status, ToolStatus::NotExecuted);
+        assert!(!result.executed);
+        assert!(result
+            .text
+            .contains("message stop requested before this call"));
+        assert_eq!(receipt.get("call_id"), Some(&json!(call_id)));
+        assert_eq!(receipt.get("tool"), Some(&json!("read")));
+        assert_eq!(receipt.get("status"), Some(&json!("not_executed")));
+        assert_eq!(receipt.get("executed"), Some(&json!(false)));
+        assert_eq!(result.receipt_id, receipt.n().map(|n| format!("ev:{n}")));
+    }
+
+    // Despite the action rows, recovery sees settled non-effects, not work
+    // to resume. The exact journal shape above also excludes effect_started.
+    let recovery = crate::recovery::recover_events(&events).unwrap();
+    assert_eq!(
+        recovery.disposition,
+        crate::recovery::RecoveryDisposition::Interrupted
+    );
+    assert_eq!(recovery.completed_call_ids, call_ids);
+    assert!(recovery.pending_call_ids.is_empty());
+    assert_eq!(recovery.in_flight_effects.len(), 2);
+    assert!(recovery
+        .in_flight_effects
+        .iter()
+        .all(|effect| effect.receipt_status.as_deref() == Some("not_executed")));
+    assert!(!recovery.requires_operator_review(), "{recovery:?}");
+}
+
+#[tokio::test]
+async fn second_iteration_stream_failure_salvages_only_its_own_text() {
+    // Contract B1 (b): iteration 1 commits "first" with its tool batch;
+    // iteration 2 streams "second" and then fails. Only "second" is partial.
+    let failing = format!(
+        "{}data: {{\"error\":{{\"message\":\"mid-stream failure\"}}}}\n\n",
+        frame(json!({"choices": [{"delta": {"content": "second"}}]})),
+    );
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(text_tool_stream(
+            "first",
+            vec![tool("call-b1-b", "read", json!({"path": "a.txt"}))],
+        )),
+        Response::sse(failing),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "alpha").unwrap();
+    let (result, output) = harness.run().await;
+    assert!(result.unwrap_err().contains("mid-stream failure"));
+    assert_failed(&output);
+    assert_eq!(provider.finish().await.len(), 2);
+    let events = harness.events();
+    assert_eq!(
+        assistant_texts(&events),
+        vec!["first".to_owned(), "second".to_owned()]
+    );
+    let partial = events
+        .iter()
+        .rfind(|event| event.kind() == Some("assistant"))
+        .unwrap();
+    assert_eq!(partial.get("partial"), Some(&json!(true)));
+    assert_eq!(partial.get("text"), Some(&json!("second")));
+    // The in-memory transcript must agree with the journal projection.
+    assert_eq!(
+        harness
+            .engine
+            .messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>(),
+        vec!["first".to_owned(), "second".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn message_stop_at_loop_top_after_text_iteration_does_not_duplicate_text() {
+    // Contract B1 (c): the stop lands after the last receipt's boundary check,
+    // so the B2 loop-top guard ends the turn. The committed text is not salvaged
+    // again and no second provider request starts.
+    let provider = ScriptedProvider::start(vec![Response::sse(text_tool_stream(
+        "Reading it.",
+        vec![tool("call-b1-c", "read", json!({"path": "a.txt"}))],
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "alpha").unwrap();
+    let cancellation = TurnCancellation::default();
+    let stop = cancellation.clone();
+    let mut output = Vec::new();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, |event| {
+            if matches!(event, EngineEvent::ToolResult(_)) {
+                stop.request_message();
+            }
+            output.push(event);
+        })
+        .await
+        .unwrap();
+    assert_eq!(provider.finish().await.len(), 1);
+    let events = harness.events();
+    assert_eq!(assistant_texts(&events), vec!["Reading it.".to_owned()]);
+    let turn_end = events.last().unwrap();
+    assert_eq!(turn_end.get("partial"), Some(&json!(false)));
+    assert_eq!(
+        turn_end.get("preserved"),
+        Some(&json!(["assistant_message"]))
+    );
+    assert_eq!(turn_end.get("discarded"), Some(&json!([])));
+    let recovery = crate::recovery::recover_events(&events).unwrap();
+    assert_eq!(
+        recovery.disposition,
+        crate::recovery::RecoveryDisposition::Interrupted,
+        "a cancelled turn after a durable read receipt is settled"
+    );
+    assert!(!recovery.requires_operator_review(), "{recovery:?}");
+    assert_journal(
+        &events,
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "effect_started",
+            "tool_result",
+            "turn_end",
+        ],
+        "interrupted",
+    );
+    assert_eq!(
+        harness
+            .engine
+            .messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn now_during_continuation_preserves_receipt_and_salvages_only_new_text() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(text_tool_stream(
+            "Reading it.",
+            vec![tool("continuation-read", "read", json!({"path": "a.txt"}))],
+        )),
+        answer("Partial continuation."),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "alpha").unwrap();
+    let cancellation = TurnCancellation::default();
+    let stop = cancellation.clone();
+    let mut output = Vec::new();
+    timeout(
+        DEADLINE,
+        harness.engine.chat_events_cancellable("inspect", &cancellation, |event| {
+            if matches!(&event, EngineEvent::AssistantDelta { text } if text == "Partial continuation.") {
+                stop.request_now();
+            }
+            output.push(event);
+        }),
+    )
+    .await
+    .expect("continuation cancellation deadline")
+    .unwrap();
+    assert!(cancellation.is_now());
+    assert_eq!(provider.finish().await.len(), 2);
+    let events = harness.events();
+    assert_eq!(
+        assistant_texts(&events),
+        vec!["Reading it.", "Partial continuation."]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("action"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("tool_result"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind() == Some("turn_end"))
+            .count(),
+        1
+    );
+    let recovery = crate::recovery::recover_events(&events).unwrap();
+    assert_eq!(
+        recovery.disposition,
+        crate::recovery::RecoveryDisposition::Interrupted
+    );
+    assert!(!recovery.requires_operator_review(), "{recovery:?}");
+    assert_eq!(recovery.completed_call_ids.len(), 1);
+    assert_eq!(recovery.provider_attempts.len(), 2);
+    assert_eq!(
+        recovery
+            .provider_attempts
+            .iter()
+            .filter(|attempt| attempt.terminal_kind.as_deref() == Some("provider_cancelled"))
+            .count(),
+        1
+    );
+    assert_eq!(output.iter().filter(|event| matches!(event, EngineEvent::AssistantCommitted { text } if text == "Reading it.Partial continuation.")).count(), 1);
+}
+
+#[tokio::test]
+async fn now_after_write_effect_is_uncertain_and_dispatches_no_sibling() {
+    // Contract B3 at the engine boundary: the first write lands, `now` fires
+    // before its receipt is durable, and the sibling write never runs.
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![
+            tool(
+                "call-b3-a",
+                "write",
+                json!({"path": "a.txt", "content": "landed\n"}),
+            ),
+            tool(
+                "call-b3-b",
+                "write",
+                json!({"path": "b.txt", "content": "never\n"}),
+            ),
+        ],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let gate = Arc::new(crate::tools::runtime::PostEffectGate::default());
+    let host_gate = gate.clone();
+    let mut harness = Harness::with_host(&provider, move |host| {
+        Box::new(host.with_post_effect_gate(host_gate))
+    });
+    let approvals = harness.approvals.clone();
+    let mut requests = approvals.subscribe();
+    let cancellation = TurnCancellation::default();
+    let trigger = cancellation.clone();
+    let mut output = Vec::new();
+    let run = harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, |event| output.push(event));
+    let drive = async {
+        let request = timeout(DEADLINE, requests.recv()).await.unwrap().unwrap();
+        approvals
+            .respond(&request.approval_id, ApprovalDecision::Allow)
+            .unwrap();
+        timeout(DEADLINE, gate.reached.notified()).await.unwrap();
+        assert!(trigger.request_now());
+        gate.release.notify_one();
+    };
+    let (result, ()) = tokio::join!(run, drive);
+    result.unwrap();
+    assert_eq!(provider.finish().await.len(), 1);
+    let workspace = harness.workspace.path();
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "landed\n"
+    );
+    assert!(!workspace.join("b.txt").exists());
+    let events = harness.events();
+    assert_journal(
+        &events,
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "approve_request",
+            "approve_response",
+            "action",
+            "effect_started",
+            "tool_result",
+            "action",
+            "tool_result",
+            "turn_end",
+        ],
+        "interrupted",
+    );
+    let receipts = events
+        .iter()
+        .filter(|event| event.kind() == Some("tool_result"))
+        .collect::<Vec<_>>();
+    assert_eq!(receipts[0].get("status"), Some(&json!("uncertain")));
+    assert_eq!(receipts[0].get("executed"), Some(&json!(true)));
+    assert_eq!(receipts[1].get("status"), Some(&json!("not_executed")));
+    assert_eq!(receipts[1].get("executed"), Some(&json!(false)));
+    let recovery = crate::recovery::recover_events(&events).unwrap();
+    assert_eq!(
+        recovery.disposition,
+        crate::recovery::RecoveryDisposition::Uncertain,
+        "a cancel after a started effect requires operator review"
+    );
+    assert!(recovery.requires_operator_review(), "{recovery:?}");
+    // Both attempts now have an action row: the landed write is uncertain,
+    // and the not-executed sibling is a settled non-effect.
+    assert_eq!(recovery.in_flight_effects.len(), 2);
+    assert_eq!(
+        recovery.in_flight_effects[0].disposition,
+        crate::recovery::RecoveryDisposition::Uncertain
+    );
+    assert_eq!(
+        recovery.in_flight_effects[1].receipt_status.as_deref(),
+        Some("not_executed")
+    );
+    assert_eq!(
+        recovery
+            .in_flight_effects
+            .iter()
+            .filter(|effect| effect.disposition == crate::recovery::RecoveryDisposition::Uncertain)
+            .count(),
+        1,
+        "only the landed write is uncertain"
+    );
+}
+
+fn steer_item(qid: &str) -> SteeringItem {
+    SteeringItem {
+        qid: qid.into(),
+        cqid: format!("c{qid}"),
+        text: format!("steer {qid}"),
+        has_media: false,
+        queued_ts: 1,
+        queued_by: "test".into(),
+        origin_client: None,
+        origin_session: Some("engine-test".into()),
+    }
+}
+
+/// Runs a no-tool first answer while a steering item is queued mid-stream, so
+/// the engine reaches seam C; `stop` fires from the seam hook at seam C.
+async fn run_seam_c_with_stop(stop: fn(&TurnCancellation) -> bool) -> (Harness, Vec<EngineEvent>) {
+    let provider = ScriptedProvider::start(vec![
+        answer("first").pause_after_first_event(Duration::from_millis(250)),
+        answer("never requested"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let steering = harness.engine.steering_queue();
+    let cancellation = TurnCancellation::default();
+    let trigger = cancellation.clone();
+    harness.engine.set_seam_hook(move |seam, claimed| {
+        if seam == "C" && claimed.is_none() {
+            stop(&trigger);
+        }
+    });
+    let mut output = Vec::new();
+    let run = harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, |event| output.push(event));
+    let enqueue = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        steering.enqueue(steer_item("q-c")).unwrap();
+    };
+    let (result, ()) = tokio::join!(run, enqueue);
+    result.unwrap();
+    // Only the first response was requested; the second stays unserved.
+    drop(provider);
+    (harness, output)
+}
+
+fn assert_seam_c_cancelled(harness: &Harness, output: &[EngineEvent]) {
+    assert_eq!(
+        harness.engine.steering_queue().len(),
+        1,
+        "queue entry stays pending"
+    );
+    assert!(!output
+        .iter()
+        .any(|event| matches!(event, EngineEvent::SteeringInjected { .. })));
+    let events = harness.events();
+    assert!(!events
+        .iter()
+        .any(|event| event.kind() == Some("steer") || event.get("steer") == Some(&json!(true))));
+    assert_journal(
+        &events,
+        &["turn_start", "user", "assistant", "turn_end"],
+        "interrupted",
+    );
+    let boundary = &events[4];
+    assert_eq!(boundary.get("steer_boundary"), Some(&json!(true)));
+    assert_eq!(boundary.get("text"), Some(&json!("first")));
+    let turn_end = events.last().unwrap();
+    assert_eq!(turn_end.get("partial"), Some(&json!(false)));
+    assert_eq!(
+        turn_end.get("preserved"),
+        Some(&json!(["assistant_message"]))
+    );
+    assert_eq!(turn_end.get("discarded"), Some(&json!([])));
+    assert_eq!(
+        output
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .count(),
+        1
+    );
+    crate::trace_contract::assert_case("seam_c_cancel", &events);
+}
+
+#[tokio::test]
+async fn now_at_seam_c_leaves_steering_pending_and_ends_turn() {
+    // Contract B5: hard cancel linearizes before the seam-C claim.
+    let (harness, output) = run_seam_c_with_stop(TurnCancellation::request_now).await;
+    assert_seam_c_cancelled(&harness, &output);
+}
+
+#[tokio::test]
+async fn message_stop_at_seam_c_leaves_steering_pending_and_ends_turn() {
+    // Contract B5: message-stop also linearizes before the seam-C claim.
+    let (harness, output) = run_seam_c_with_stop(TurnCancellation::request_message).await;
+    assert_seam_c_cancelled(&harness, &output);
+}
+
+#[tokio::test]
+async fn now_at_seam_a_claims_nothing_and_starts_no_request() {
+    // Contract B5: seam A has the same claim-after-cancel shape.
+    let provider = ScriptedProvider::start(vec![answer("never requested")]).await;
+    let mut harness = Harness::new(&provider);
+    harness
+        .engine
+        .steering_queue()
+        .enqueue(steer_item("q-a"))
+        .unwrap();
+    let cancellation = TurnCancellation::default();
+    let trigger = cancellation.clone();
+    harness.engine.set_seam_hook(move |seam, claimed| {
+        if seam == "A" && claimed.is_none() {
+            trigger.request_now();
+        }
+    });
+    let mut output = Vec::new();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, |event| output.push(event))
+        .await
+        .unwrap();
+    drop(provider);
+    assert_eq!(harness.engine.steering_queue().len(), 1);
+    assert_journal(
+        &harness.events(),
+        &["turn_start", "user", "turn_end"],
+        "interrupted",
+    );
+    assert!(!harness
+        .events()
+        .iter()
+        .any(|event| event.kind() == Some("provider_request")));
+}
+
+#[tokio::test]
+async fn journal_failure_mid_claim_restores_unjournaled_steering() {
+    // Contract B5: if journaling fails after the first claimed item is durable,
+    // the remaining claimed items return to the front of the queue in order.
+    // The failure is injected with a pending restore intent, which makes every
+    // later journal append refuse (no production fault hook needed).
+    let provider = ScriptedProvider::start(vec![answer("never requested")]).await;
+    let mut harness = Harness::new(&provider);
+    let steering = harness.engine.steering_queue();
+    for qid in ["q1", "q2", "q3"] {
+        steering.enqueue(steer_item(qid)).unwrap();
+    }
+    let intent = harness
+        .engine
+        .journal
+        .session_dir()
+        .join(".restore-intent.json");
+    harness.engine.set_seam_hook(move |seam, claimed| {
+        if seam == "A" && claimed == Some("q1") {
+            std::fs::write(&intent, "{}").unwrap();
+        }
+    });
+    let error = harness
+        .engine
+        .chat_events("inspect", |_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    drop(provider);
+    assert!(error.contains("restore intent"), "{error}");
+    let remaining = steering.claim_all();
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|item| item.qid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q2", "q3"]
+    );
+    let events = harness.events();
+    let kinds = events
+        .iter()
+        .map(|event| event.kind().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, vec!["turn_start", "user", "user", "steer"]);
+    assert_eq!(events[2].get("steer_qid"), Some(&json!("q1")));
+}
+
+#[tokio::test]
+async fn message_stop_finishes_text_but_skips_pending_tool_lot() {
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![tool("call-message-stop", "read", json!({"path": "a.txt"}))],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let cancellation = TurnCancellation::default();
+    assert!(cancellation.request_message());
+    let mut output = Vec::new();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, |event| output.push(event))
+        .await
+        .unwrap();
+    assert!(!output
+        .iter()
+        .any(|event| matches!(event, EngineEvent::ToolResult(_))));
+    assert_eq!(
+        output
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .count(),
+        1
+    );
+    assert_journal(
+        &harness.events(),
+        &["turn_start", "user", "turn_end"],
+        "interrupted",
+    );
+    assert_eq!(provider.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn cancellation_before_provider_start_closes_interrupted_without_provider_error() {
+    let provider = ScriptedProvider::start(vec![Response::http_error(500, "unreachable")]).await;
+    let mut harness = Harness::new(&provider);
+    let cancellation = TurnCancellation::default();
+    assert!(cancellation.request_now());
+    let mut output = Vec::new();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancellation, |event| output.push(event))
+        .await
+        .unwrap();
+    assert!(!output
+        .iter()
+        .any(|event| matches!(event, EngineEvent::Error { .. })));
+    assert_eq!(
+        output
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .count(),
+        1
+    );
+    assert_journal(
+        &harness.events(),
+        &["turn_start", "user", "turn_end"],
+        "interrupted",
+    );
+    let recovery = crate::recovery::recover_events(&harness.events()).unwrap();
+    assert_eq!(
+        recovery.disposition,
+        crate::recovery::RecoveryDisposition::Interrupted
+    );
+    assert!(!recovery.requires_operator_review(), "{recovery:?}");
+    assert!(recovery.provider_attempts.is_empty());
+    drop(provider);
+}
+
+#[tokio::test]
+async fn finish_without_done_cannot_execute_a_pending_tool() {
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+        "tool_calls",
+        false,
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let (result, output) = harness.run().await;
+    assert!(result.unwrap_err().contains("incomplete"));
+    assert_failed(&output);
+    assert!(!output
+        .iter()
+        .any(|e| matches!(e, EngineEvent::ToolResult(_))));
+    assert_journal(
+        &harness.events(),
+        &["turn_start", "user", "error", "turn_end"],
+        "error",
+    );
+    assert_eq!(provider.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn error_after_finish_cannot_execute_a_pending_tool() {
+    let mut body = tool_stream(
+        vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+        "tool_calls",
+        false,
+    );
+    body += &frame(json!({"error": {"message": "fixture stream failure"}}));
+    // D2: the Error frame is retried (bounded budget) before the terminal; the
+    // fixture repeats the same failing body so the pending tool stays
+    // un-executable and the terminal message is unchanged.
+    let responses = (0..4).map(|_| Response::sse(body.clone())).collect();
+    let provider = ScriptedProvider::start(responses).await;
+    let mut harness = Harness::new(&provider);
+    let (result, output) = harness.run().await;
+    assert!(result.unwrap_err().contains("fixture stream failure"));
+    assert_failed(&output);
+    assert_journal(
+        &harness.events(),
+        &[
+            "turn_start",
+            "user",
+            "retry",
+            "retry",
+            "retry",
+            "error",
+            "turn_end",
+        ],
+        "error",
+    );
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn malformed_tool_arguments_are_rejected_before_approval_or_execution() {
+    let mut call = tool("bad-edit", "edit", json!({}));
+    call["function"]["arguments"] = json!("[]");
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(vec![call], "tool_calls", true)),
+        answer("Invalid edit not executed."),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    harness.run().await.0.unwrap();
+    let events = harness.events();
+    assert_journal(
+        &events,
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "tool_result",
+            "assistant",
+            "turn_end",
+        ],
+        "done",
+    );
+    assert_eq!(events[6].get("status").unwrap(), "rejected");
+    assert_eq!(events[6].get("executed").unwrap(), false);
+    assert_eq!(events[6].get("error_kind").unwrap(), "arguments");
+    assert!(harness.approvals.pending().is_empty());
+    assert_eq!(provider.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn truncated_generation_does_not_execute_tools_or_commit_success() {
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+        "length",
+        true,
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let (result, output) = harness.run().await;
+    assert!(result.unwrap_err().contains("did not complete normally"));
+    assert_failed(&output);
+    assert_journal(
+        &harness.events(),
+        &["turn_start", "user", "error", "turn_end"],
+        "error",
+    );
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn repeated_call_id_does_not_execute_twice() {
+    let body = tool_stream(
+        vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+        "tool_calls",
+        true,
+    );
+    let provider =
+        ScriptedProvider::start(vec![Response::sse(body.clone()), Response::sse(body)]).await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    assert!(result.unwrap_err().contains("repeated tool call id"));
+    assert_failed(&output);
+    assert_journal(
+        &harness.events(),
+        &[
+            "turn_start",
+            "user",
+            "assistant",
+            "action",
+            "effect_started",
+            "tool_result",
+            "error",
+            "turn_end",
+        ],
+        "error",
+    );
+    assert_eq!(provider.finish().await.len(), 2);
+}
+
+/// P2 (engine half, added by the merge agent because the cut-off provider lane
+/// left `with_settings_home` unwired): `KEPIK_MAX_OUTPUT_TOKENS` from
+/// `settings.json` reaches `RequestOptions` for routes that accept a cap, and
+/// the OpenAI Chat route deliberately stays unset because its dialect refuses
+/// an explicit budget. Settings beat the environment, so this test is
+/// deterministic under a developer shell that exports the variable.
+#[tokio::test]
+async fn settings_max_output_tokens_reaches_request_options_for_capable_routes() {
+    let provider = ScriptedProvider::start(vec![answer("complete")]).await;
+    let harness = Harness::with_protocol(&provider, ProviderProtocol::Anthropic);
+    std::fs::write(
+        harness.home.path().join("settings.json"),
+        json!({"KEPIK_MAX_OUTPUT_TOKENS": 4096}).to_string(),
+    )
+    .unwrap();
+    let engine = harness.engine.with_settings_home(harness.home.path());
+    assert_eq!(
+        engine.reasoning_request_options().max_output_tokens,
+        Some(4096)
+    );
+
+    let provider = ScriptedProvider::start(vec![answer("complete")]).await;
+    let harness = Harness::with_protocol(&provider, ProviderProtocol::OpenAi);
+    std::fs::write(
+        harness.home.path().join("settings.json"),
+        json!({"KEPIK_MAX_OUTPUT_TOKENS": 4096}).to_string(),
+    )
+    .unwrap();
+    let engine = harness.engine.with_settings_home(harness.home.path());
+    assert_eq!(engine.reasoning_request_options().max_output_tokens, None);
+}

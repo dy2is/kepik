@@ -1,0 +1,9 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "F4c: read-only oracle probe of pager._slate with an objective-only session (typed render_state empty), fresh disposable KERN_HOME under /var/tmp",
+ "normalization": "home-><HOME>, sid-><SID> (exact-string)",
+ "cases": {
+  "empty_typed_state.json": "R4 empty-typed-state fallback: <work-state>\\n(no plan yet — multi-step? set one with todo())\\n</work-state>"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

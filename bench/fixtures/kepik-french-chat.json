@@ -1,0 +1,48 @@
+{
+  "revise-constraint": [
+    {
+      "session": "A",
+      "prompt": "Tu peux me préparer un petit message pour réserver la salle commune mercredi à 18 h, pour six personnes ?"
+    },
+    {
+      "session": "A",
+      "prompt": "Finalement, ce sera jeudi. Tu peux mettre le message à jour ?"
+    },
+    {
+      "session": "A",
+      "prompt": "Avant que je l’envoie, rappelle-moi le jour, l’heure et le nombre de personnes."
+    }
+  ],
+  "session-isolation": [
+    {
+      "session": "A",
+      "prompt": "À l’atelier, mon casier porte le numéro 26. Je te le redemanderai tout à l’heure."
+    },
+    {
+      "session": "B",
+      "prompt": "À l’atelier, mon casier porte le numéro 83. Je te le redemanderai tout à l’heure."
+    },
+    {
+      "session": "A",
+      "prompt": "C’est quoi, déjà, le numéro de mon casier ?"
+    },
+    {
+      "session": "B",
+      "prompt": "C’est quoi, déjà, le numéro de mon casier ?"
+    }
+  ],
+  "unicode-label": [
+    {
+      "session": "A",
+      "prompt": "Je veux coller cette ligne sur une étiquette. Recopie-la telle quelle, sans rien ajouter :\nClé n° 2 — boîte « côté cour »",
+      "exact_reply": "Clé n° 2 — boîte « côté cour »"
+    }
+  ],
+  "mark-unknown": [
+    {
+      "session": "A",
+      "prompt": "Pour ma fiche, note le jour et l’heure du passage du réparateur. Il m’a dit qu’il passerait vendredi. S’il manque une info, écris « non précisé » à la place, sans deviner.",
+      "required_literal": "non précisé"
+    }
+  ]
+}

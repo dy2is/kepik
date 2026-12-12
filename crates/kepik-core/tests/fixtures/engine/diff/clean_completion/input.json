@@ -1,0 +1,16 @@
+{
+  "schema": "kern.engine-diff.input/1",
+  "meta": {
+    "platform": "linux"
+  },
+  "cwd": "workspace",
+  "model": "fixture-model",
+  "prompt": "inspect fixture",
+  "env_knobs": {},
+  "tool_host_policy": {
+    "readonly": true,
+    "approve_all": false
+  },
+  "approval_script": [],
+  "steer_seed_ops": []
+}

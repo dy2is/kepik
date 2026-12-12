@@ -1,0 +1,2 @@
+{"n":1,"ts":2,"kind":"assistant","text":"foreign complete append"}
+{"n":2,"ts":3,"kind":"future_event","null_value":null,"array":[1,"x",false],"nested":{"kept":true}}

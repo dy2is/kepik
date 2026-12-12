@@ -1,0 +1,10 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "F4c: read-only oracle probe (Python repr of private-use Co glyphs; _episode_field regex salvage with U+001C/U+001F), fresh disposable KERN_HOME",
+ "normalization": "home-><HOME>, sid-><SID> (exact-string); scratch paths content-addressed",
+ "cases": {
+  "repr_private_use.json": "R1: cleared Head escapes \\ue000 like Python repr",
+  "nested_intent_separators.json": "R2: salvage regex \\s matches U+001C..U+001F"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

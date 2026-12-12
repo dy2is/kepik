@@ -1,0 +1,41 @@
+{
+  "schema": "kern.compat.engine/2",
+  "id": "clean_completion",
+  "source": "python golden captured via .venv/bin/python -I scripts/engine_diff.py capture-python against the checked-in provider-transcript.json (single text event; tool-free clean completion); captured by the H5-A lane; deterministic modulo ts over repeated captures",
+  "schema_versions": {
+    "kern.compat.engine/2": 1,
+    "kern.engine-oracle/1": 1
+  },
+  "runtime_flags": {
+    "KERN_LOCAL": "1",
+    "KERN_SANDBOX": "0",
+    "KERN_SKIP_REVIEW": "1",
+    "KERN_DEEPTHINK_MODE": "manual",
+    "KERN_SYNC_PUSH": "off",
+    "KERN_AUTO_UPDATE": "0",
+    "KERN_LOCAL_RELOAD": "0",
+    "KERN_RETRY_BUDGET": "not consulted (scripted provider emits no error; no retry path is exercised)"
+  },
+  "kernel_knobs": {
+    "readonly": true,
+    "approve": "deny-all",
+    "max_steps": 4
+  },
+  "oracle_digest": "1994e2200108d512cfec219ba609bec7e25fa97ff2fb8958a3eb237353f6e831",
+  "platform": [
+    "linux"
+  ],
+  "provenance_class": "python_captured",
+  "expected_side_effects": {
+    "tree_unchanged": true,
+    "receipts": [],
+    "expected_nondeterminism": []
+  },
+  "secret_scan": {
+    "scanner_schema": "kern.fixture-scan/2",
+    "findings": 0,
+    "coverage": true
+  },
+  "qualification": "unsigned local development evidence, not release approval",
+  "sha256sums_sha256": "84ae274cd87e9adecd1e73745cec459598aa53ebb2bd863861bae930362f5574"
+}

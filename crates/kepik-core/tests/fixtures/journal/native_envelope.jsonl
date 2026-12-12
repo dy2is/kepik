@@ -1,0 +1,1 @@
+{"schema":"kern.rust.session/1","seq":0,"event_id":"fixture-event","payload":{"kind":"user","text":"not canonical"}}

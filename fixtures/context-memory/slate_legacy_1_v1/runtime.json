@@ -1,0 +1,423 @@
+{
+ "probe": "probe_slate_legacy_1.py",
+ "probe_sha256": "cd9f14c0483f597cd222f3637bb747c9dd6ea6aa48bf26302c365e6757a37181",
+ "section": "runtime",
+ "cases": [
+  {
+   "name": "session_without_runtime_attr",
+   "runtime": "'<attr-raises>'",
+   "output_lines": []
+  },
+  {
+   "name": "runtime_none",
+   "runtime": "None",
+   "output_lines": []
+  },
+  {
+   "name": "runtime_empty_dict",
+   "runtime": "{}",
+   "output_lines": []
+  },
+  {
+   "name": "turn_budget_empty_dict",
+   "runtime": "{'turn_budget': {}}",
+   "output_lines": []
+  },
+  {
+   "name": "turn_budget_not_dict",
+   "runtime": "{'turn_budget': [1, 2, 3]}",
+   "output_lines": []
+  },
+  {
+   "name": "turn_budget_unknown_keys_only",
+   "runtime": "{'turn_budget': {'future_axis': 1}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "turn_budget_all_defaults",
+   "runtime": "{'turn_budget': {'step': 0, 'steps': 0, 'seconds': 0, 'seconds_left': 0, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "runtime_property_raises",
+   "runtime": "<raises>",
+   "output_lines": []
+  },
+  {
+   "name": "mid_turn_all_axes",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 2, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "no_caps_h15_honesty",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 4, 'seconds': 0, 'requests': 7, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 4 steps so far (no hard cap this turn), 7 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "only_step_key",
+   "runtime": "{'turn_budget': {'step': 2}}",
+   "output_lines": [
+    "budget: 2 steps so far (no hard cap this turn), 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "seconds_cap_only",
+   "runtime": "{'turn_budget': {'steps': 10, 'step': 1, 'seconds': 300}}",
+   "output_lines": [
+    "budget: 1/10 steps, 0s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "requests_cap_without_requests_key",
+   "runtime": "{'turn_budget': {'steps': 10, 'step': 1, 'requests_max': 30}}",
+   "output_lines": [
+    "budget: 1/10 steps, 0/30 requests (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "no_effect_cap_without_no_effect_key",
+   "runtime": "{'turn_budget': {'steps': 10, 'step': 1, 'no_effect_max': 40}}",
+   "output_lines": [
+    "budget: 1/10 steps, 0 requests used (no cap), 0/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "no_effect_without_cap_key_band_defaults_40",
+   "runtime": "{'turn_budget': {'steps': 10, 'step': 1, 'no_effect': 30}}",
+   "output_lines": [
+    "budget: 1/10 steps, 0 requests used (no cap) | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "no_effect_without_cap_key_high_band",
+   "runtime": "{'turn_budget': {'steps': 10, 'step': 1, 'no_effect': 25}}",
+   "output_lines": [
+    "budget: 1/10 steps, 0 requests used (no cap) | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "no_effect_without_cap_key_below_band",
+   "runtime": "{'turn_budget': {'steps': 10, 'step': 1, 'no_effect': 19}}",
+   "output_lines": [
+    "budget: 1/10 steps, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "steps_missing_step_key_defaults_zero",
+   "runtime": "{'turn_budget': {'steps': 10}}",
+   "output_lines": [
+    "budget: 0/10 steps, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "null_step_renders_none",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': None, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 2, 'plan_stale_max': 0}}",
+   "output_lines": [],
+   "raises": "TypeError: unsupported operand type(s) for -: 'int' and 'NoneType'"
+  },
+  {
+   "name": "null_seconds_left",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': None, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 2, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 3/20 steps, Nones left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "null_requests",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': None, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 2, 'plan_stale_max': 0}}",
+   "output_lines": [],
+   "raises": "TypeError: unsupported operand type(s) for -: 'int' and 'NoneType'"
+  },
+  {
+   "name": "null_no_effect",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': None, 'no_effect_max': 40, 'steps_since_todo': 2, 'plan_stale_max': 0}}",
+   "output_lines": [],
+   "raises": "TypeError: '>=' not supported between instances of 'NoneType' and 'float'"
+  },
+  {
+   "name": "staleness_4_0",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 4, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_5_0",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 5, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 5 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_6_0",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 6, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 6 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_5_30",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 5, 'plan_stale_max': 30}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 5 steps since the last todo() update (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_19_30",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 19, 'plan_stale_max': 30}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 19 steps since the last todo() update (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_20_30",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 20, 'plan_stale_max': 30}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 20 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_5_7",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 5, 'plan_stale_max': 7}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 5 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_5_8",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 5, 'plan_stale_max': 8}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 5 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_10_15",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 10, 'plan_stale_max': 15}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 10 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_10_16",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 10, 'plan_stale_max': 16}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 10 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "staleness_5_6",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 5, 'plan_stale_max': 6}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 5 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_steps_17_20",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 17, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 17/20 steps, 240s left, 0 requests used (no cap) | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_steps_16_20",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 16, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 16/20 steps, 240s left, 0 requests used (no cap) | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_steps_15_20",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 15, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 15/20 steps, 240s left, 0 requests used (no cap) | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_steps_14_20",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 14, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 14/20 steps, 240s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_steps_20_20",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 20, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 20/20 steps, 240s left, 0 requests used (no cap) | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_steps_0_20",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0/20 steps, 240s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_steps_19_20",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 19, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 19/20 steps, 240s left, 0 requests used (no cap) | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_requests_9_10",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 9, 'requests_max': 10, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 9/10 requests | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_requests_8_10",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 8, 'requests_max': 10, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 8/10 requests | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_requests_7_10",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 7, 'requests_max': 10, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 7/10 requests (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_requests_10_10",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 10, 'requests_max': 10, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 10/10 requests | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_requests_0_10",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 10, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0/10 requests (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_19_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 19, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 19/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_20_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 20, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 20/40 steps without a verified effect | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_27_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 27, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 27/40 steps without a verified effect | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_28_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 28, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 28/40 steps without a verified effect | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_29_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 29, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 29/40 steps without a verified effect | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_40_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 40, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 40/40 steps without a verified effect | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_30_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 30, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 30/40 steps without a verified effect | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_0_40",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 0, 'no_effect_max': 40, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap), 0/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_no_effect_5_0",
+   "runtime": "{'turn_budget': {'steps': 0, 'step': 0, 'seconds': 300, 'seconds_left': 240, 'requests': 0, 'requests_max': 0, 'no_effect': 5, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 0 steps so far (no hard cap this turn), 240s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "pressure_min_across_axes",
+   "runtime": "{'turn_budget': {'steps': 100, 'step': 1, 'seconds': 300, 'seconds_left': 240, 'requests': 9, 'requests_max': 10, 'no_effect': 0, 'no_effect_max': 0, 'steps_since_todo': 0, 'plan_stale_max': 0}}",
+   "output_lines": [
+    "budget: 1/100 steps, 240s left, 9/10 requests | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)"
+   ]
+  },
+  {
+   "name": "degraded_banner_rungs_capped_4",
+   "runtime": "{'context_degraded': {'before': 50000, 'after': 30000, 'available': 32768, 'rungs': ['deterministic-episode:0-33', 'shrink-bodies:2000', 'drop-evidence', 'dropped-messages:3', 'salience-evict']}}",
+   "output_lines": [
+    "context: DEGRADED to fit the window (50000 -> 30000 tokens, allowance 32768); rungs: deterministic-episode:0-33, shrink-bodies:2000, drop-evidence, dropped-messages:3. Older bodies are in scratch, the full journal is on disk — verify state instead of assuming an old step is visible."
+   ]
+  },
+  {
+   "name": "degraded_banner_empty_rungs",
+   "runtime": "{'context_degraded': {'rungs': []}}",
+   "output_lines": [
+    "context: DEGRADED to fit the window (? -> ? tokens, allowance ?); rungs: . Older bodies are in scratch, the full journal is on disk — verify state instead of assuming an old step is visible."
+   ]
+  },
+  {
+   "name": "degraded_banner_none_values",
+   "runtime": "{'context_degraded': {'before': None, 'after': None, 'available': None, 'rungs': None}}",
+   "output_lines": [
+    "context: DEGRADED to fit the window (None -> None tokens, allowance None); rungs: . Older bodies are in scratch, the full journal is on disk — verify state instead of assuming an old step is visible."
+   ]
+  },
+  {
+   "name": "degraded_not_dict",
+   "runtime": "{'context_degraded': 'yes'}",
+   "output_lines": []
+  },
+  {
+   "name": "degraded_empty_dict",
+   "runtime": "{'context_degraded': {}}",
+   "output_lines": []
+  },
+  {
+   "name": "budget_then_degraded",
+   "runtime": "{'turn_budget': {'steps': 20, 'step': 3, 'seconds': 300, 'seconds_left': 240, 'requests': 2, 'requests_max': 30, 'no_effect': 1, 'no_effect_max': 40, 'steps_since_todo': 2, 'plan_stale_max': 0}, 'context_degraded': {'before': 50000, 'after': 30000, 'available': 32768, 'rungs': ['deterministic-episode:0-33', 'shrink-bodies:2000', 'drop-evidence', 'dropped-messages:3', 'salience-evict']}}",
+   "output_lines": [
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "context: DEGRADED to fit the window (50000 -> 30000 tokens, allowance 32768); rungs: deterministic-episode:0-33, shrink-bodies:2000, drop-evidence, dropped-messages:3. Older bodies are in scratch, the full journal is on disk — verify state instead of assuming an old step is visible."
+   ]
+  },
+  {
+   "name": "degraded_one_rung",
+   "runtime": "{'context_degraded': {'before': 1, 'after': 2, 'available': 3, 'rungs': ['shrink-bodies:120']}}",
+   "output_lines": [
+    "context: DEGRADED to fit the window (1 -> 2 tokens, allowance 3); rungs: shrink-bodies:120. Older bodies are in scratch, the full journal is on disk — verify state instead of assuming an old step is visible."
+   ]
+  }
+ ]
+}

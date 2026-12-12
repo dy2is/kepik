@@ -1,0 +1,760 @@
+{
+  "fixture": "fold_promotion_v1",
+  "generated_by": [
+    "oracle/probe_fold_gate.py",
+    "oracle/probe_fold_gate2.py",
+    "oracle/make_fixtures.py"
+  ],
+  "oracle_sha256": {
+    "fold_gate_oracle.json": "b260e3df8a3dc438dd5f4d1254fc55f0904a5845e3f36cecbb8f5aa72d86c13a",
+    "fold_gate_oracle2.json": "37f0c3915644c107c138587270c80e6e990e43e9477988ae43d20471dcc07b65"
+  },
+  "constants": {
+    "topic": "decisions",
+    "max_promotions_per_fold": 8,
+    "min_chars": 12,
+    "max_chars": 400,
+    "constraint_marks": [
+      "always",
+      "never",
+      "must",
+      "do not",
+      "don't",
+      "prefer",
+      "limit",
+      "at most",
+      "at least",
+      "maximum",
+      "minimum",
+      "no more",
+      "budget",
+      "only ",
+      "instead of",
+      "stop ",
+      "use ",
+      "from now on",
+      "going forward",
+      "i want",
+      "keep "
+    ],
+    "source_template": "session:{sid}:fold:{start}-{end}",
+    "key_rule": "sha1(utf8(str(decision).lower()))[:16] on the RAW decision, before collapse",
+    "dedupe_rule": "collapsed text lowercased; first occurrence wins",
+    "collapse_rule": "Python ' '.join(str(text).split()) over str.isspace() (includes U+001C..U+001F; use pager::py_split_normalize)"
+  },
+  "cases": [
+    {
+      "name": "exact_keys",
+      "decisions": [
+        "Always keep responses under 500 tokens and never edit .env.",
+        "we decided to use sqlite for the cache layer",
+        "no marker here just a plain sentence about lunch",
+        "Reuse the cache for reads",
+        "mustard is a condiment",
+        "Always use SQLite.",
+        "always use sqlite.",
+        "  Always   use SQLite.  ",
+        "use abcdefg",
+        "use abcdefgh",
+        "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "  always bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  ",
+        "do\tnot edit .env during tests",
+        "  always\u001cuse\u001ctabs\tand never   break   this  ",
+        "Only rarely should we bypass the queue",
+        "Going forward, keep the API stable"
+      ],
+      "expected_candidates": [
+        {
+          "text": "Always keep responses under 500 tokens and never edit .env.",
+          "topic": "decisions",
+          "key": "abecd2dacdc0fa4d",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "we decided to use sqlite for the cache layer",
+          "topic": "decisions",
+          "key": "dfaabdf3bfbb0cfb",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "Reuse the cache for reads",
+          "topic": "decisions",
+          "key": "eabee7fa8d690b98",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "mustard is a condiment",
+          "topic": "decisions",
+          "key": "6f714e3d02c27c71",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "Always use SQLite.",
+          "topic": "decisions",
+          "key": "ff430acf838bd8cd",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "use abcdefgh",
+          "topic": "decisions",
+          "key": "b3197e28e46981d8",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topic": "decisions",
+          "key": "cb6111f71304b096",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "always bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topic": "decisions",
+          "key": "d4de60c74861d109",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "always use tabs and never break this",
+          "topic": "decisions",
+          "key": "c05de0700d17eba9",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "Only rarely should we bypass the queue",
+          "topic": "decisions",
+          "key": "93d1da92474e6204",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        },
+        {
+          "text": "Going forward, keep the API stable",
+          "topic": "decisions",
+          "key": "7537f32988ac5f8c",
+          "source": "session:s1:fold:7-42",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "s1",
+      "start": 7,
+      "end": 42,
+      "expected_count": 8,
+      "expected_stored_rows": [
+        {
+          "key": "abecd2dacdc0fa4d",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "Always keep responses under 500 tokens and never edit .env.",
+          "topic": "decisions",
+          "status": "active"
+        },
+        {
+          "key": "dfaabdf3bfbb0cfb",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "we decided to use sqlite for the cache layer",
+          "topic": "decisions",
+          "status": "active"
+        },
+        {
+          "key": "eabee7fa8d690b98",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "Reuse the cache for reads",
+          "topic": "decisions",
+          "status": "active"
+        },
+        {
+          "key": "6f714e3d02c27c71",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "mustard is a condiment",
+          "topic": "decisions",
+          "status": "active"
+        },
+        {
+          "key": "ff430acf838bd8cd",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "Always use SQLite.",
+          "topic": "decisions",
+          "status": "active"
+        },
+        {
+          "key": "b3197e28e46981d8",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "use abcdefgh",
+          "topic": "decisions",
+          "status": "active"
+        },
+        {
+          "key": "cb6111f71304b096",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topic": "decisions",
+          "status": "active"
+        },
+        {
+          "key": "d4de60c74861d109",
+          "kind": "semantic",
+          "source": "session:s1:fold:7-42",
+          "text": "always bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topic": "decisions",
+          "status": "active"
+        }
+      ],
+      "note": "gate output is 11 candidates; only the first 8 are WRITTEN (cap); input order is the write order"
+    },
+    {
+      "name": "claims_only_span",
+      "decisions": [],
+      "expected_candidates": [],
+      "claims": [
+        "I fixed the race condition in the scheduler.",
+        "I decided to use postgres forever."
+      ],
+      "sid": "",
+      "start": 100,
+      "end": 200,
+      "expected_count": 0,
+      "expected_stored_rows": []
+    },
+    {
+      "name": "cap_more_than_8",
+      "decisions": [
+        "always keep constraint number 0 active in the budget",
+        "always keep constraint number 1 active in the budget",
+        "always keep constraint number 2 active in the budget",
+        "always keep constraint number 3 active in the budget",
+        "always keep constraint number 4 active in the budget",
+        "always keep constraint number 5 active in the budget",
+        "always keep constraint number 6 active in the budget",
+        "always keep constraint number 7 active in the budget",
+        "always keep constraint number 8 active in the budget",
+        "always keep constraint number 9 active in the budget",
+        "always keep constraint number 10 active in the budget",
+        "always keep constraint number 11 active in the budget"
+      ],
+      "expected_candidates": [
+        {
+          "text": "always keep constraint number 0 active in the budget",
+          "topic": "decisions",
+          "key": "34ccd4b5cd8ff900",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 1 active in the budget",
+          "topic": "decisions",
+          "key": "cf1aea50183efef0",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 2 active in the budget",
+          "topic": "decisions",
+          "key": "ea6265c3c6aa8a5d",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 3 active in the budget",
+          "topic": "decisions",
+          "key": "8eedaff27ad67f5a",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 4 active in the budget",
+          "topic": "decisions",
+          "key": "e6c1800e932882b1",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 5 active in the budget",
+          "topic": "decisions",
+          "key": "da5051a3ebbf06e6",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 6 active in the budget",
+          "topic": "decisions",
+          "key": "e210790e9c6ebfd8",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 7 active in the budget",
+          "topic": "decisions",
+          "key": "45b5a58ec2019df0",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 8 active in the budget",
+          "topic": "decisions",
+          "key": "9498c666e7a5fc79",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 9 active in the budget",
+          "topic": "decisions",
+          "key": "24bc2a4a82f63a06",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 10 active in the budget",
+          "topic": "decisions",
+          "key": "b0a042c15cab199f",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep constraint number 11 active in the budget",
+          "topic": "decisions",
+          "key": "6d718506b33e6afb",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 100,
+      "end": 200,
+      "expected_count": 8,
+      "expected_candidate_texts": [
+        "always keep constraint number 0 active in the budget",
+        "always keep constraint number 1 active in the budget",
+        "always keep constraint number 2 active in the budget",
+        "always keep constraint number 3 active in the budget",
+        "always keep constraint number 4 active in the budget",
+        "always keep constraint number 5 active in the budget",
+        "always keep constraint number 6 active in the budget",
+        "always keep constraint number 7 active in the budget"
+      ],
+      "note": "candidate list is NOT truncated; the apply loop stops after 8 WRITTEN"
+    },
+    {
+      "name": "constraints_marked_span",
+      "decisions": [
+        "Always keep responses under 500 tokens and never edit .env.",
+        "we decided to use sqlite for the cache layer",
+        "no marker here just a plain sentence about lunch",
+        "Reuse the cache for reads",
+        "mustard is a condiment"
+      ],
+      "expected_candidates": [
+        {
+          "text": "Always keep responses under 500 tokens and never edit .env.",
+          "topic": "decisions",
+          "key": "abecd2dacdc0fa4d",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "we decided to use sqlite for the cache layer",
+          "topic": "decisions",
+          "key": "dfaabdf3bfbb0cfb",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "Reuse the cache for reads",
+          "topic": "decisions",
+          "key": "eabee7fa8d690b98",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "mustard is a condiment",
+          "topic": "decisions",
+          "key": "6f714e3d02c27c71",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 100,
+      "end": 200,
+      "expected_count": 4,
+      "expected_stored_rows": [
+        {
+          "text": "mustard is a condiment",
+          "key": "6f714e3d02c27c71",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        },
+        {
+          "text": "Reuse the cache for reads",
+          "key": "eabee7fa8d690b98",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        },
+        {
+          "text": "we decided to use sqlite for the cache layer",
+          "key": "dfaabdf3bfbb0cfb",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        },
+        {
+          "text": "Always keep responses under 500 tokens and never edit .env.",
+          "key": "abecd2dacdc0fa4d",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 3,
+          "status": "active"
+        }
+      ],
+      "note": "the oracle's plain constraints span: 5 decisions in, 4 promoted (no-marker sentence skipped)"
+    },
+    {
+      "name": "duplicate_lowercased",
+      "decisions": [
+        "Always use SQLite.",
+        "always use sqlite.",
+        "  Always   use SQLite.  ",
+        "Always use SQLite. "
+      ],
+      "expected_candidates": [
+        {
+          "text": "Always use SQLite.",
+          "topic": "decisions",
+          "key": "ff430acf838bd8cd",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 100,
+      "end": 200,
+      "expected_count": 1,
+      "expected_stored_rows": [
+        {
+          "text": "Always use SQLite.",
+          "key": "ff430acf838bd8cd",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 3,
+          "status": "active"
+        }
+      ]
+    },
+    {
+      "name": "length_boundaries",
+      "decisions": [
+        "use abcdefg",
+        "use abcdefgh",
+        "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "  always bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  "
+      ],
+      "expected_candidates": [
+        {
+          "text": "use abcdefgh",
+          "topic": "decisions",
+          "key": "b3197e28e46981d8",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "topic": "decisions",
+          "key": "cb6111f71304b096",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        },
+        {
+          "text": "always bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "topic": "decisions",
+          "key": "d4de60c74861d109",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 100,
+      "end": 200,
+      "expected_count": 3,
+      "expected_stored_rows": [
+        {
+          "text": "always bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "key": "d4de60c74861d109",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        },
+        {
+          "text": "always aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "key": "cb6111f71304b096",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        },
+        {
+          "text": "use abcdefgh",
+          "key": "b3197e28e46981d8",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        }
+      ],
+      "note": "12/400 boundaries are on the COLLAPSED text; 401 raw can collapse to 400"
+    },
+    {
+      "name": "whitespace_and_unicode_space",
+      "decisions": [
+        "  always\u001cuse\u001ctabs\tand never   break   this  "
+      ],
+      "expected_candidates": [
+        {
+          "text": "always use tabs and never break this",
+          "topic": "decisions",
+          "key": "c05de0700d17eba9",
+          "source": "session::fold:100-200",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 100,
+      "end": 200,
+      "expected_count": 1,
+      "expected_stored_rows": [
+        {
+          "text": "always use tabs and never break this",
+          "key": "c05de0700d17eba9",
+          "source": "session::fold:100-200",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        }
+      ]
+    },
+    {
+      "name": "constraint_mark_substring_quirks",
+      "decisions": [
+        "Reuse the cache for reads",
+        "mustard is a condiment",
+        "do\tnot edit .env during tests",
+        "no marker here at all",
+        "Only rarely should we bypass the queue",
+        "Going forward, keep the API stable"
+      ],
+      "expected_candidates": [
+        {
+          "text": "Reuse the cache for reads",
+          "topic": "decisions",
+          "key": "eabee7fa8d690b98",
+          "source": "session::fold:1-2",
+          "kind": "semantic"
+        },
+        {
+          "text": "mustard is a condiment",
+          "topic": "decisions",
+          "key": "6f714e3d02c27c71",
+          "source": "session::fold:1-2",
+          "kind": "semantic"
+        },
+        {
+          "text": "Only rarely should we bypass the queue",
+          "topic": "decisions",
+          "key": "93d1da92474e6204",
+          "source": "session::fold:1-2",
+          "kind": "semantic"
+        },
+        {
+          "text": "Going forward, keep the API stable",
+          "topic": "decisions",
+          "key": "7537f32988ac5f8c",
+          "source": "session::fold:1-2",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 1,
+      "end": 2,
+      "expected_count": 4,
+      "note": "raw-lower substring match BEFORE collapse: reuse->'use ', mustard->'must', tab breaks 'do not'"
+    },
+    {
+      "name": "counter_semantics_stub_writer",
+      "decisions": [],
+      "expected_candidates": [],
+      "stub_scenarios": {
+        "already_remembered_counts": {
+          "attempted_texts": [
+            "always keep item 0 in the budget",
+            "always keep item 1 in the budget",
+            "always keep item 2 in the budget",
+            "always keep item 3 in the budget",
+            "always keep item 4 in the budget",
+            "always keep item 5 in the budget",
+            "always keep item 6 in the budget",
+            "always keep item 7 in the budget"
+          ],
+          "n": 8
+        },
+        "first_raises_then_success": {
+          "attempted_texts": [
+            "always keep item 0 in the budget",
+            "always keep item 1 in the budget",
+            "always keep item 2 in the budget",
+            "always keep item 3 in the budget",
+            "always keep item 4 in the budget",
+            "always keep item 5 in the budget",
+            "always keep item 6 in the budget",
+            "always keep item 7 in the budget",
+            "always keep item 8 in the budget"
+          ],
+          "n": 8
+        },
+        "seen_add_before_failed_write": {
+          "attempted_texts": [
+            "always keep alpha in the budget",
+            "always keep beta in the budget"
+          ],
+          "n": 1
+        },
+        "success_counts": {
+          "attempted_texts": [
+            "always keep item 0 in the budget",
+            "always keep item 1 in the budget",
+            "always keep item 2 in the budget",
+            "always keep item 3 in the budget",
+            "always keep item 4 in the budget",
+            "always keep item 5 in the budget",
+            "always keep item 6 in the budget",
+            "always keep item 7 in the budget"
+          ],
+          "n": 8
+        },
+        "unrecognized_message_does_not_count": {
+          "attempted_texts": [
+            "always keep item 0 in the budget",
+            "always keep item 1 in the budget",
+            "always keep item 2 in the budget",
+            "always keep item 3 in the budget",
+            "always keep item 4 in the budget",
+            "always keep item 5 in the budget",
+            "always keep item 6 in the budget",
+            "always keep item 7 in the budget",
+            "always keep item 8 in the budget",
+            "always keep item 9 in the budget"
+          ],
+          "n": 0
+        }
+      },
+      "note": "drives apply_promotions: AlreadyRemembered counts toward the cap, Error/Refused does not, seen is added before the write"
+    },
+    {
+      "name": "unicode_length_gate_counts_characters_not_bytes",
+      "decisions": [
+        "always 测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测"
+      ],
+      "expected_candidates": [
+        {
+          "text": "always 测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测",
+          "topic": "decisions",
+          "key": "9b5389c9ab4534d9",
+          "source": "session::fold:5-6",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 5,
+      "end": 6,
+      "expected_count": 1,
+      "expected_stored_rows": [
+        {
+          "text": "always 测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测测",
+          "key": "9b5389c9ab4534d9",
+          "source": "session::fold:5-6",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        }
+      ],
+      "note": "157 chars / 457 UTF-8 bytes: Python len() keeps; a byte gate would drop"
+    },
+    {
+      "name": "unicode_lower_dedupe_kelvin_sign",
+      "decisions": [
+        "always keep K",
+        "always keep k",
+        "always keep İstanbul"
+      ],
+      "expected_candidates": [
+        {
+          "text": "always keep K",
+          "topic": "decisions",
+          "key": "d3c74b0c5bc440a3",
+          "source": "session::fold:5-6",
+          "kind": "semantic"
+        },
+        {
+          "text": "always keep İstanbul",
+          "topic": "decisions",
+          "key": "d3afe1a7178ea110",
+          "source": "session::fold:5-6",
+          "kind": "semantic"
+        }
+      ],
+      "sid": "",
+      "start": 5,
+      "end": 6,
+      "expected_count": 2,
+      "expected_stored_rows": [
+        {
+          "text": "always keep İstanbul",
+          "key": "d3afe1a7178ea110",
+          "source": "session::fold:5-6",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        },
+        {
+          "text": "always keep K",
+          "key": "d3c74b0c5bc440a3",
+          "source": "session::fold:5-6",
+          "topic": "decisions",
+          "kind": "semantic",
+          "importance": 2,
+          "status": "active"
+        }
+      ],
+      "note": "Python str.lower maps U+212A KELVIN SIGN -> 'k', so it dedupes against the ASCII 'k'; an ASCII-only lowercase would emit 3 candidates"
+    }
+  ]
+}

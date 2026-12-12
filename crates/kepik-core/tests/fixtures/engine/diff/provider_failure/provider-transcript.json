@@ -1,0 +1,4 @@
+{
+  "applicable": false,
+  "reason": "capture deferred to the cargo phase: no Rust probe run in the Python/scripts lane (H1/H2 land first); provenance flips to python_captured at capture time"
+}

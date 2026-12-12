@@ -1,0 +1,193 @@
+{
+  "blocks": {
+    "billing": {
+      "override": "billing artifact release",
+      "query": "billing artifact release",
+      "rendered": [
+        {
+          "role": "user",
+          "text": "billing artifact release"
+        },
+        {
+          "role": "system",
+          "text": "<recalled memory (deterministic)>\n- [event:3] [episodic] decided the billing artifact is build/kern-9.9.9.py | build/kern-9.9.9.py\n</recalled>"
+        }
+      ]
+    },
+    "cooking": {
+      "override": "cooking pasta release",
+      "query": "cooking pasta release",
+      "rendered": [
+        {
+          "role": "user",
+          "text": "cooking pasta release"
+        },
+        {
+          "role": "system",
+          "text": "<recalled memory (deterministic)>\n- [event:5] [episodic] decided the pasta recipe is build/pasta-2.0.py | build/pasta-2.0.py\n</recalled>"
+        }
+      ]
+    },
+    "journal_default": {
+      "override": null,
+      "query": "gamma question about cooking",
+      "rendered": [
+        {
+          "role": "user",
+          "text": "gamma question about cooking"
+        }
+      ]
+    },
+    "whitespace_no_objective": {
+      "override": "   ",
+      "query": "",
+      "rendered": [
+        {
+          "role": "user",
+          "text": ""
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "label": "absent_falls_back_to_journal",
+      "override": null,
+      "present": false,
+      "query": "gamma question about cooking\nship billing rollout"
+    },
+    {
+      "label": "empty_string_falls_back",
+      "override": "",
+      "present": true,
+      "query": "gamma question about cooking\nship billing rollout"
+    },
+    {
+      "label": "none_falls_back",
+      "override": null,
+      "present": true,
+      "query": "gamma question about cooking\nship billing rollout"
+    },
+    {
+      "label": "zero_falsy_falls_back",
+      "override": 0,
+      "present": true,
+      "query": "gamma question about cooking\nship billing rollout"
+    },
+    {
+      "label": "whitespace_is_truthy",
+      "override": "   ",
+      "present": true,
+      "query": "ship billing rollout"
+    },
+    {
+      "label": "plain_override",
+      "override": "beta release question",
+      "present": true,
+      "query": "beta release question\nship billing rollout"
+    },
+    {
+      "label": "override_equals_objective",
+      "override": "ship billing rollout",
+      "present": true,
+      "query": "ship billing rollout"
+    },
+    {
+      "label": "override_with_trailing_space",
+      "override": "beta question   ",
+      "present": true,
+      "query": "beta question   \nship billing rollout"
+    },
+    {
+      "label": "override_with_newline",
+      "override": "beta\nquestion",
+      "present": true,
+      "query": "beta\nquestion\nship billing rollout"
+    },
+    {
+      "journal": "no_objective",
+      "label": "no_objective_absent",
+      "override": null,
+      "present": false,
+      "query": "gamma question about cooking"
+    },
+    {
+      "journal": "no_objective",
+      "label": "no_objective_override",
+      "override": "beta question",
+      "present": true,
+      "query": "beta question"
+    },
+    {
+      "journal": "no_objective",
+      "label": "no_objective_whitespace",
+      "override": "   ",
+      "present": true,
+      "query": ""
+    }
+  ],
+  "freeze": {
+    "expression": "last = getattr(self, '_last_user', '') or self._last_user_text(e)",
+    "join": "join non-empty parts with \\n then str.strip()",
+    "objective": "reverse scan for kind=='objective' and truthy text; append only when obj != last; break at the first (last) such objective",
+    "production": "no production assignment to _last_user (context.py:1925 F-58); tests set it"
+  },
+  "journal": [
+    {
+      "kind": "user",
+      "n": 1,
+      "text": "alpha question about billing"
+    },
+    {
+      "kind": "objective",
+      "n": 2,
+      "text": "ship billing rollout"
+    },
+    {
+      "kind": "tool_result",
+      "n": 3,
+      "name": "exec",
+      "status": "ok",
+      "text": "decided the billing artifact is build/kern-9.9.9.py"
+    },
+    {
+      "kind": "user",
+      "n": 4,
+      "text": "gamma question about cooking"
+    },
+    {
+      "kind": "tool_result",
+      "n": 5,
+      "name": "exec",
+      "status": "ok",
+      "text": "decided the pasta recipe is build/pasta-2.0.py"
+    }
+  ],
+  "journal_no_objective": [
+    {
+      "kind": "user",
+      "n": 1,
+      "text": "alpha question about billing"
+    },
+    {
+      "kind": "tool_result",
+      "n": 3,
+      "name": "exec",
+      "status": "ok",
+      "text": "decided the billing artifact is build/kern-9.9.9.py"
+    },
+    {
+      "kind": "user",
+      "n": 4,
+      "text": "gamma question about cooking"
+    },
+    {
+      "kind": "tool_result",
+      "n": 5,
+      "name": "exec",
+      "status": "ok",
+      "text": "decided the pasta recipe is build/pasta-2.0.py"
+    }
+  ],
+  "oracle": "kern.context.ContextManager._recall_query (context.py:881-896) and _with_recall"
+}

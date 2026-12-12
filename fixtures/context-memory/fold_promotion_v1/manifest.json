@@ -1,0 +1,11 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "S5: fold promotion gate oracle (context.py:2878-2918) — oracle/probe_fold_gate.py + probe_fold_gate2.py + make_fixtures.py, fresh disposable KERN_HOME under /var/tmp (KERN_LOCAL=1, KERN_SANDBOX=0)",
+ "src_sha256": "607e1558e89498bf688167b8b6dfcb730b6baf58124a9d45a47c4ff14d1a45fb",
+ "copied_sha256": "607e1558e89498bf688167b8b6dfcb730b6baf58124a9d45a47c4ff14d1a45fb",
+ "normalization": "verbatim copy (no home paths, no private ids; sid/ordinals are oracle fixtures)",
+ "cases": {
+  "cases.json": "11 gate cases: exact keys, claims-only, cap>8, constraint marks, duplicate collapse, 12/400 boundaries, Python space set, substring quirks, stub-writer counter semantics, Unicode char-length, Kelvin/İ lowercase"
+ },
+ "note": "Unsigned local development evidence, not release approval."
+}

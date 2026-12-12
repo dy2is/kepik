@@ -1,0 +1,264 @@
+//! Deterministic provider retry classification and per-turn retry budget.
+
+use crate::provider::ProviderError;
+
+/// Evidence about whether a failed request could have reached the provider.
+/// This is not a statement about the provider's invoice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryBillingRisk {
+    RequestNotSent,
+    Unknown,
+}
+
+impl RetryBillingRisk {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RequestNotSent => "request_not_sent",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Preserve the retry journal's `billed` field as conservative accounting:
+    /// unknown remote outcomes count, without claiming they were invoiced.
+    pub fn counts_as_billed(self) -> bool {
+        self == Self::Unknown
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryClass {
+    Transport,
+    RateLimit,
+    Server,
+    Stall,
+}
+
+impl RetryClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::RateLimit => "rate_limit",
+            Self::Server => "server",
+            Self::Stall => "stall",
+        }
+    }
+
+    pub fn delay(self, retry_number: u8) -> std::time::Duration {
+        let base_ms = match self {
+            Self::Transport => 50,
+            Self::RateLimit => 250,
+            Self::Server => 100,
+            Self::Stall => 100,
+        };
+        let multiplier = 1_u64 << retry_number.min(5);
+        std::time::Duration::from_millis((base_ms * multiplier).min(1_000))
+    }
+}
+
+impl ProviderError {
+    /// Classify only failures while starting a provider stream. A typed connect
+    /// failure proves this setup attempt did not send its provider request;
+    /// HTTP responses and all other failures leave remote billing unknown.
+    pub fn setup_retry_billing_risk(&self) -> RetryBillingRisk {
+        match self {
+            Self::Transport(error) if error.is_connect() => RetryBillingRisk::RequestNotSent,
+            Self::Configuration(_) => RetryBillingRisk::RequestNotSent,
+            _ => RetryBillingRisk::Unknown,
+        }
+    }
+
+    /// Billing evidence for a failure observed AFTER response headers. The
+    /// provider accepted the request, so the remote outcome is unknown even
+    /// for a connect-shaped transport error: never claim the request was not
+    /// sent. Python's `decide_retry` uses the same conservative accounting.
+    pub fn stream_retry_billing_risk(&self) -> RetryBillingRisk {
+        RetryBillingRisk::Unknown
+    }
+
+    pub fn retry_class(&self) -> Option<RetryClass> {
+        match self.http_status() {
+            Some(429) => return Some(RetryClass::RateLimit),
+            Some(500..=599) => return Some(RetryClass::Server),
+            _ => {}
+        }
+        match self {
+            // A reqwest builder error is a local configuration fault
+            // (malformed endpoint URL, invalid header value, bad proxy).
+            // Retrying the identical request can never succeed, so do not
+            // spend the retry budget or hide the cause behind "after N
+            // retries" — fail fast and surface the configuration error.
+            Self::Transport(error) if error.is_builder() => None,
+            // A validated endpoint rejection (unset/malformed URL, embedded
+            // credentials, control bytes in the key) is the same story with
+            // a better message: deterministic, operator-fixable, never
+            // retried.
+            Self::Configuration(_) => None,
+            Self::Transport(_) => Some(RetryClass::Transport),
+            Self::Stall { .. } => Some(RetryClass::Stall),
+            Self::Protocol(_) | Self::Incomplete(_) | Self::Http { .. } | Self::Responses(_) => {
+                None
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryBudget {
+    max_retries: u8,
+    retries_used: u8,
+}
+
+impl RetryBudget {
+    pub const DEFAULT_MAX_RETRIES: u8 = 3;
+
+    pub fn new(max_retries: u8) -> Self {
+        Self {
+            max_retries,
+            retries_used: 0,
+        }
+    }
+
+    pub fn for_turn() -> Self {
+        Self::new(Self::DEFAULT_MAX_RETRIES)
+    }
+
+    pub fn can_retry(self, effect_intent: bool) -> bool {
+        !effect_intent && self.retries_used < self.max_retries
+    }
+
+    pub fn claim(&mut self) -> Option<u8> {
+        if self.retries_used >= self.max_retries {
+            return None;
+        }
+        let retry_number = self.retries_used;
+        self.retries_used += 1;
+        Some(retry_number)
+    }
+
+    pub fn retries_used(self) -> u8 {
+        self.retries_used
+    }
+
+    /// Attempts still available on this budget. Named `remaining`, NOT
+    /// `remaining_billed`: a used retry may have been unbilled (the effect
+    /// guard in `can_retry` refuses effect-intent retries entirely), so the
+    /// remaining count is never a billing claim. H3 RED test 4 changed the
+    /// brief's `remaining_billed()` assertion to this accessor (recorded name
+    /// deviation in the H3 ledger + table.json).
+    pub fn remaining(self) -> u8 {
+        self.max_retries.saturating_sub(self.retries_used)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_billing_risk_is_unknown_for_every_http_response() {
+        for status in [400, 429, 500, 502, 503, 504, 599] {
+            let risk = ProviderError::Http {
+                status,
+                body: "not billed; free retry".into(),
+            }
+            .setup_retry_billing_risk();
+            assert_eq!(risk, RetryBillingRisk::Unknown);
+            assert!(risk.counts_as_billed());
+        }
+        assert_eq!(
+            ProviderError::Stall {
+                phase: "first content",
+                seconds: 60,
+            }
+            .setup_retry_billing_risk(),
+            RetryBillingRisk::Unknown
+        );
+        assert!(!RetryBillingRisk::RequestNotSent.counts_as_billed());
+    }
+
+    #[test]
+    fn http500_overloaded_body_is_billed_unknown_server_retry() {
+        // CAP-03 mutation pin (http500_overloaded_treated_free): the exact
+        // incident shape — HTTP 500 with an 'overloaded' body — must stay
+        // billed/unknown and typed Server. The Python oracle's _GATEWAY_RE
+        // makes any matching 5xx free (kern/resilience.py:37-38,159-161);
+        // Rust classification must never consult body text.
+        let error = ProviderError::Http {
+            status: 500,
+            body: "stage=api http status=500: server overloaded".into(),
+        };
+        assert_eq!(error.setup_retry_billing_risk(), RetryBillingRisk::Unknown);
+        assert!(error.setup_retry_billing_risk().counts_as_billed());
+        assert_eq!(error.retry_class(), Some(RetryClass::Server));
+    }
+
+    #[test]
+    fn rejection_body_substrings_never_become_transport_or_free() {
+        // CAP-03 mutation pin (conn_substring_transport_misclass): the oracle's
+        // bare 'conn' keyword matches 'disconnected' and misclassifies an API
+        // rejection as free transport (kern/resilience.py:71-75,161). Rust
+        // classification is typed: body text can never produce Transport or
+        // RequestNotSent; only the numeric status selects a retry class.
+        for (status, body) in [
+            (400_u16, "provider rejected request: upstream disconnected"),
+            (400, "connection reset by peer"),
+            (500, "conn closed mid-request"),
+            (502, "disconnected"),
+            (429, "conn busy"),
+        ] {
+            let error = ProviderError::Http {
+                status,
+                body: body.into(),
+            };
+            assert_eq!(error.setup_retry_billing_risk(), RetryBillingRisk::Unknown);
+            assert!(error.setup_retry_billing_risk().counts_as_billed());
+            let expected = match status {
+                429 => Some(RetryClass::RateLimit),
+                500..=599 => Some(RetryClass::Server),
+                _ => None,
+            };
+            assert_eq!(error.retry_class(), expected);
+            assert_ne!(error.retry_class(), Some(RetryClass::Transport));
+        }
+    }
+
+    #[test]
+    fn mid_stream_failures_never_claim_the_request_was_not_sent() {
+        // Headers already arrived, so even a connect-shaped transport error
+        // cannot prove the provider saw no request. D2 retries these through
+        // the bounded path; the journal must stay conservative about billing.
+        let error = ProviderError::Stall {
+            phase: "next content",
+            seconds: 45,
+        };
+        assert_eq!(error.stream_retry_billing_risk(), RetryBillingRisk::Unknown);
+        assert!(error.stream_retry_billing_risk().counts_as_billed());
+        assert_eq!(error.retry_class(), Some(RetryClass::Stall));
+    }
+
+    #[test]
+    fn retry_classification_is_fail_closed_and_budget_is_bounded() {
+        assert_eq!(
+            ProviderError::Http {
+                status: 429,
+                body: "busy".into()
+            }
+            .retry_class(),
+            Some(RetryClass::RateLimit)
+        );
+        assert_eq!(
+            ProviderError::Http {
+                status: 400,
+                body: "bad".into()
+            }
+            .retry_class(),
+            None
+        );
+        let mut budget = RetryBudget::new(2);
+        assert!(budget.can_retry(false));
+        assert_eq!(budget.claim(), Some(0));
+        assert_eq!(budget.claim(), Some(1));
+        assert_eq!(budget.claim(), None);
+        assert!(!budget.can_retry(true));
+    }
+}

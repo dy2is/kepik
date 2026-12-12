@@ -1,0 +1,15 @@
+{
+  "schema": "kern.compat.fixture-manifest/1",
+  "provenance": "synthetic repository fixtures; no live session data",
+  "qualification": "unsigned local development corpus, not release approval",
+  "normalization": ["temporary root replaced with <ROOT>", "ts ignored only for newly emitted events", "checkpoint inactive defaults to false", "restore operation_id and checkpoint checked separately as additive provenance"],
+  "files": {
+    "completed.jsonl": "94730ec366ae08b7a0210eab4d63abc94c2355e1e5bc4199a74c708a405a6ee9",
+    "corrupt_middle.jsonl": "f9ba0d52de72c61a131a33669e254ea88dc774be9fe6460e597c7554e3cd7f24",
+    "foreign_append.jsonl": "10d741d90ed8e79eedf1fb64d093c9fe061ed53f27b7fd9eb75dff708ac8d8f7",
+    "mixed_open.jsonl": "09f201e7a6b40ef60ff351271e546ccc3649a60bd4217273697700b87a6eba87",
+    "mixed_open_projection.json": "bacedbdf654c758acf31d6a7dd1243347dee3ba3c2617b41fbacdfaf19a14d96",
+    "native_envelope.jsonl": "3514fa81e595127dbe0aa705bf8fc4bebba30178d30feb96fdd9b11f70cb9c8e",
+    "torn_suffix.txt": "79aadc8e28c9b8ed2755126afe395b1fd39a4e6a5b0337268cc264d58ba1f8bb"
+  }
+}

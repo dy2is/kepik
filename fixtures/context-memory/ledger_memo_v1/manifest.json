@@ -1,0 +1,72 @@
+{
+  "determinism": {
+    "method": "each generator was run a second time into oracle/regen/<name>_regen.json; sha256 equal to the canonical fixture",
+    "oracle/regen/d15_ledger_memo_regen.json": "1e7d908e831d805c246e4d0ea88c5e64c6e4c5c4f44f1dbc47459d055a4084fd",
+    "oracle/regen/d17_recall_tuning_regen.json": "da3350f5407566b7035a9ea9d87f9a6aeaed65701297acbf283bee2d9576732d",
+    "oracle/regen/d19_last_user_regen.json": "32e8caaba3a725b14443887735aae34510dbc48f84f72787a792f33d8c07d976"
+  },
+  "fixtures": {
+    "fixtures/d15_ledger_memo_v1.json": {
+      "bytes": 31886,
+      "oracle": "kern.context.ContextManager._ledger_entries (context.py:1242-1269) + kern.recall.extract_ledger (recall.py:135-181)",
+      "repo_destination": "fixtures/context-memory/ledger_memo_v1/cases.json",
+      "sha256": "1e7d908e831d805c246e4d0ea88c5e64c6e4c5c4f44f1dbc47459d055a4084fd"
+    },
+    "fixtures/d17_recall_tuning_v1.json": {
+      "bytes": 18778,
+      "oracle": "kern.memory.kind_decay_map (memory.py:28-56), kern.recall.BM25Index.search (recall.py:244-328), kern.recall.filter_against_context (recall.py:329-422)",
+      "repo_destination": "fixtures/context-memory/recall_tuning_v1/cases.json",
+      "sha256": "da3350f5407566b7035a9ea9d87f9a6aeaed65701297acbf283bee2d9576732d"
+    },
+    "fixtures/d19_last_user_v1.json": {
+      "bytes": 4994,
+      "oracle": "kern.context.ContextManager._recall_query (context.py:881-896) and _with_recall (context.py:1277-1389)",
+      "repo_destination": "fixtures/context-memory/last_user_override_v1/cases.json",
+      "sha256": "32e8caaba3a725b14443887735aae34510dbc48f84f72787a792f33d8c07d976"
+    }
+  },
+  "generators": {
+    "oracle/d15_ledger_memo_oracle.py": "c1ef978fe4224c9cdfd71463310d4ead45a85198fa574b1251b9c8f44bbe3291",
+    "oracle/d17_recall_tuning_oracle.py": "23034b22f9ce08c592a536f3e59751ff529abd6770ea7e371ad86560e3db63a3",
+    "oracle/d19_last_user_oracle.py": "e522cef919ccdbfca4f3b57426226c145bcb8347942e7a5925fb5f2fe1669ee1"
+  },
+  "head": "0cd33812da71de95b7ba1189a66b53473d0140d9",
+  "notes": [
+    "Homes are fresh disposable directories under the evidence root (never the live kern state home); no network, no daemon, no provider call.",
+    "Fixtures contain no absolute paths, no home directory names, and no wall-clock values (D17 passes an explicit fixed now).",
+    "The sibling residual-low scope (D20/D21/D23/D24) owns fixtures/residual_low_v1/ and oracle/gen_residual_low_fixtures.py; this manifest does not touch them."
+  ],
+  "python_oracle": {
+    "file_sha256": {
+      "kern/context.py": "5e6542a2769200c2ae8ac7a474c76a5b58fa930d28e9d9a5ce2c52a4fb4a6b5d",
+      "kern/memory.py": "0c00b529faf326ae74a61b8c6cfbb031897b0a4ef886561e2cca66c9411ac01b",
+      "kern/recall.py": "cf98afa6cb508dbbd5aca5a14dc4dcc8c2a61beaa8888dc718ae3573dac5b232",
+      "kern/settings.py": "0d44ea681399ee02f3dfd4e9cb42afbc2b43459931f269faa37a8deab682f62a"
+    },
+    "frozen_check": "git diff -- kern/ empty before and after generation",
+    "interpreter": ".venv/bin/python -I (Python 3.14.10)"
+  },
+  "regeneration": [
+    "mkdir -p /var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/kern-home-d15",
+    "KERN_HOME=/var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/kern-home-d15 KERN_LOCAL=1 KERN_SANDBOX=0 .venv/bin/python -I /var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/d15_ledger_memo_oracle.py --out /var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/fixtures/d15_ledger_memo_v1.json",
+    "KERN_HOME=/var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/kern-home-d17 KERN_LOCAL=1 KERN_SANDBOX=0 .venv/bin/python -I /var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/d17_recall_tuning_oracle.py --out /var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/fixtures/d17_recall_tuning_v1.json",
+    "KERN_HOME=/var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/kern-home-d19 KERN_LOCAL=1 KERN_SANDBOX=0 .venv/bin/python -I /var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/oracle/d19_last_user_oracle.py --out /var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/fixtures/d19_last_user_v1.json"
+  ],
+  "sanitized_copy": {
+    "source": "/var/tmp/kern-n1-20261111-bZ4Old/cognitive-wave2/fixtures/residual_low_1_manifest.json",
+    "source_sha256": "56aceae2de4e85235c7e801f872f82a3b0375612a0372dc89de3032775ed309e",
+    "source_bytes": 4469,
+    "changes": [
+      "notes[0]: the literal live-state-home token replaced with prose (fixture_scan kern_state_path rule)",
+      "worktree: absolute checkout path replaced with <WORKTREE> (fixture_scan home_path rule)"
+    ],
+    "reason": "PLAN2 section 6.4.4 normalizes home paths; a verbatim copy fails scripts/fixture_scan.py on the checked-in fixture tree",
+    "cases_verbatim_sha256": "1e7d908e831d805c246e4d0ea88c5e64c6e4c5c4f44f1dbc47459d055a4084fd",
+    "copied_sha256": "694e14b14146b88581b81889785280c18a6e66a9241d2a3d5eef917533198882",
+    "copied_sha256_scope": "the repo manifest bytes immediately before the S7-review fix pass added this field (a file cannot contain its own post-edit hash); cases_verbatim_sha256 is the copied cases.json bytes"
+  },
+  "slice": "S7 residual-low-1 (F4c D15/D17/D19)",
+  "status": "design-prep evidence only; NOT release evidence; release stays NO-GO",
+  "worktree": "<WORKTREE>",
+  "worktree_dirty": "superset provenance manifest copied by S7 with the two normalizations above; S7's own slice record lives in docs/RUST-PORT-STATUS.md"
+}

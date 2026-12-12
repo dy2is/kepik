@@ -1,0 +1,19 @@
+{
+  "event_count": 9,
+  "kinds": ["meta", "user", "assistant", "action", "tool_result", "action", "tool_result", "steer", "user"],
+  "open_turn": true,
+  "meta": {
+    "cwd": "/fixture/project",
+    "parent": null,
+    "model": "offline-fixture",
+    "future_meta": {"retained": true}
+  },
+  "last_user": {
+    "n": 8,
+    "ts": 9,
+    "kind": "user",
+    "text": "Check the edge case.",
+    "steer": true,
+    "steer_qid": "fixture-qid"
+  }
+}

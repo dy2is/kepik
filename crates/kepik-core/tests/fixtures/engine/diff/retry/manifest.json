@@ -1,0 +1,41 @@
+{
+  "schema": "kern.compat.engine/2",
+  "id": "retry",
+  "source": "python golden captured via .venv/bin/python -I scripts/engine_diff.py capture-python against the checked-in provider-transcript.json (four leaked-only server errors; the in-engine RetryBudget bills 3 retries then the honest error terminal); captured by the H5-A lane; deterministic modulo ts over repeated captures",
+  "schema_versions": {
+    "kern.compat.engine/2": 1,
+    "kern.engine-oracle/1": 1
+  },
+  "runtime_flags": {
+    "KERN_LOCAL": "1",
+    "KERN_SANDBOX": "0",
+    "KERN_SKIP_REVIEW": "1",
+    "KERN_DEEPTHINK_MODE": "manual",
+    "KERN_SYNC_PUSH": "off",
+    "KERN_AUTO_UPDATE": "0",
+    "KERN_LOCAL_RELOAD": "0",
+    "KERN_RETRY_BUDGET": "default 3 (not set at capture); in-engine RetryBudget consulted - 3 billed server retries then exhaustion"
+  },
+  "kernel_knobs": {
+    "readonly": true,
+    "approve": "deny-all",
+    "max_steps": 4
+  },
+  "oracle_digest": "b7f965136cee3760ccb3b29933163f365f2da4937fc0e0f198709db2606fd267",
+  "platform": [
+    "linux"
+  ],
+  "provenance_class": "python_captured",
+  "expected_side_effects": {
+    "tree_unchanged": true,
+    "receipts": [],
+    "expected_nondeterminism": []
+  },
+  "secret_scan": {
+    "scanner_schema": "kern.fixture-scan/2",
+    "findings": 0,
+    "coverage": true
+  },
+  "qualification": "unsigned local development evidence, not release approval",
+  "sha256sums_sha256": "f9c8106d18d0e0d8917787263c49fcb4db523128f23153450b6d35bfdde4f290"
+}

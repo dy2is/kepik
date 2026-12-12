@@ -1,0 +1,73 @@
+{
+ "calibrated_ratio": null,
+ "chars_per_token_C": 3.0,
+ "formulas": {
+  "anchor_budget_chars": "clamp(600, A//24*C, 2000)  [workstate.py:3382-3388]",
+  "recall_budget_tokens": "clamp(150, A//64, 450)  [context.py:917-929]",
+  "render_anchor_cap": "max(1200, budget_chars)  [workstate.py:2189]",
+  "render_state_floor": "max(240, budget_chars)  [workstate.py:2296]",
+  "state_budget_chars": "clamp(1200, A//12*C, 4800)  [workstate.py:3391-3397]"
+ },
+ "table": [
+  {
+   "anchor_budget_chars": 600,
+   "available": 0,
+   "recall_budget_tokens": 150,
+   "state_budget_chars": 1200
+  },
+  {
+   "anchor_budget_chars": 600,
+   "available": 1024,
+   "recall_budget_tokens": 150,
+   "state_budget_chars": 1200
+  },
+  {
+   "anchor_budget_chars": 600,
+   "available": 2048,
+   "recall_budget_tokens": 150,
+   "state_budget_chars": 1200
+  },
+  {
+   "anchor_budget_chars": 600,
+   "available": 4096,
+   "recall_budget_tokens": 150,
+   "state_budget_chars": 1200
+  },
+  {
+   "anchor_budget_chars": 1023,
+   "available": 8192,
+   "recall_budget_tokens": 150,
+   "state_budget_chars": 2046
+  },
+  {
+   "anchor_budget_chars": 2000,
+   "available": 16384,
+   "recall_budget_tokens": 256,
+   "state_budget_chars": 4095
+  },
+  {
+   "anchor_budget_chars": 2000,
+   "available": 32768,
+   "recall_budget_tokens": 450,
+   "state_budget_chars": 4800
+  },
+  {
+   "anchor_budget_chars": 2000,
+   "available": 65536,
+   "recall_budget_tokens": 450,
+   "state_budget_chars": 4800
+  },
+  {
+   "anchor_budget_chars": 2000,
+   "available": 131072,
+   "recall_budget_tokens": 450,
+   "state_budget_chars": 4800
+  },
+  {
+   "anchor_budget_chars": 2000,
+   "available": 1000000,
+   "recall_budget_tokens": 450,
+   "state_budget_chars": 4800
+  }
+ ]
+}

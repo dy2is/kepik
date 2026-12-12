@@ -1,0 +1,120 @@
+{
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "repr private use probe"
+  },
+  {
+   "n": 2,
+   "kind": "action",
+   "name": "exec",
+   "call_id": "c1",
+   "cmd": "probe"
+  },
+  {
+   "n": 3,
+   "kind": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "c1",
+     "name": "exec",
+     "args": {
+      "cmd": "probe"
+     }
+    }
+   ]
+  },
+  {
+   "n": 4,
+   "kind": "tool_result",
+   "call_id": "c1",
+   "name": "exec",
+   "text": "HEAD  GLYPH xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "n": 5,
+   "kind": "action",
+   "name": "exec",
+   "call_id": "c2",
+   "cmd": "probe2"
+  },
+  {
+   "n": 6,
+   "kind": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "c2",
+     "name": "exec",
+     "args": {
+      "cmd": "probe2"
+     }
+    }
+   ]
+  },
+  {
+   "n": 7,
+   "kind": "tool_result",
+   "call_id": "c2",
+   "name": "exec",
+   "text": "fresh newest result"
+  }
+ ],
+ "tool_budget": 0,
+ "view": [
+  {
+   "role": "user",
+   "text": "<work-anchor version=\"711cde52e55d\">\nobjective: repr private use probe\n</work-anchor>"
+  },
+  {
+   "role": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "c1",
+     "name": "exec",
+     "args": {
+      "cmd": "probe"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c1",
+   "text": "[old tool result cleared: exec — 1,213 bytes -> <HOME>/sessions/<SID>/scratch/t4-9a9b1a224149e27906faa37a.txt. Head: 'HEAD \\ue000 GLYPH xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'. Nothing is lost: read(path='<HOME>/sessions/<SID>/scratch/t4-9a9b1a224149e27906faa37a.txt') brings any part of it back.]"
+  },
+  {
+   "role": "assistant",
+   "text": "",
+   "tool_calls": [
+    {
+     "id": "c2",
+     "name": "exec",
+     "args": {
+      "cmd": "probe2"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c2",
+   "text": "fresh newest result"
+  },
+  {
+   "role": "user",
+   "text": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>"
+  }
+ ],
+ "python_repr_co": "'HEAD \\ue000 GLYPH'"
+}

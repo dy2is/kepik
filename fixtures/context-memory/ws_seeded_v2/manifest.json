@@ -1,0 +1,139 @@
+{
+ "fixture": "ws_seeded_v2",
+ "generated_by": "seed_goldens.py (Python oracle, read-only probe)",
+ "regenerate": "<worktree>/.venv/bin/python -I <prep>/seed_goldens.py --out <out>  (prep scripts live in the evidence root cognitive-f3-prep/; each run creates its own fresh mkdtemp KERN_HOME under /var/tmp)",
+ "oracle": {
+  "repo": "<worktree> (recovery-ack-fix @ 505219c)",
+  "commit": "505219c69cc9e177760b457c00cc2ed22936875f",
+  "python": "3.14.9",
+  "venv": "<worktree>/.venv/bin/python",
+  "env": {
+   "KERN_HOME": "<fresh mkdtemp under /var/tmp>",
+   "KERN_LOCAL": "1",
+   "KERN_SANDBOX": "0",
+   "KERN_COMPASS": "unset (default OFF)",
+   "KERN_WORKSTATE": "unset (default ON)"
+  },
+  "chars_per_token_C": 3.0
+ },
+ "seed": {
+  "sid": "f3goldenseed0001",
+  "events": 20,
+  "events_after_append": 22,
+  "canonical_events": "events.json",
+  "canonical_events_with_append": "events_appended.json",
+  "canonical_events_sha256": "63d00a8b5fec6a6bb2acafdb29fd2e342f2cf0b8b6cbc0a984777e89bc09498f",
+  "journal_shape": "Session.emit 0-based n; ts stripped for the fixture",
+  "covers": [
+   "objective",
+   "pending/active/blocked tasks",
+   "done_when",
+   "verified-done via receipt+F-13 link",
+   "dead-end failed exec",
+   "user-origin decisions incl. competing claims",
+   "open hypothesis",
+   "notes (root-cause/finding)",
+   "held ranges (receipt + snapshot)"
+  ]
+ },
+ "goldens": {
+  "anchor_600": {
+   "file": "anchor_600.txt",
+   "sha256": "4f20474c5d99a1478355eb96e48ef8c17f71520a94a980368476721826992362",
+   "bytes": 265,
+   "chars": 265,
+   "producer": "WorkState.rehydrate(seed).render_anchor(budget_chars=600)[0]",
+   "scope": "f3-fold-parity"
+  },
+  "state_1200": {
+   "file": "state_1200.txt",
+   "sha256": "8d0c7426d26e31a86c92ec4011eb92bedd57281ac8c900ee7b5aa57bb75af372",
+   "bytes": 1048,
+   "chars": 1029,
+   "producer": "render_state(budget_chars=1200)",
+   "scope": "f3-fold-parity"
+  },
+  "state_full_4800": {
+   "file": "state_full_4800.txt",
+   "sha256": "bf6b32af7514145e992f5b1102aee0c99d0a80d0fae01eba8c726dae7845e207",
+   "bytes": 1374,
+   "chars": 1353,
+   "producer": "render_state(budget_chars=4800)",
+   "scope": "f3-fold-parity"
+  },
+  "state_overflow_240": {
+   "file": "state_overflow_240.txt",
+   "sha256": "651ada76715144c7c903f3137801ce10c63bb2039f118faedd76e6f68983a45e",
+   "bytes": 348,
+   "chars": 336,
+   "producer": "render_state(budget_chars=1)  # floor max(240,..) workstate.py:2296",
+   "scope": "f3-fold-parity"
+  },
+  "anchor_prior_session": {
+   "file": "anchor_prior_session.txt",
+   "sha256": "0b3b296ae554288b1ec35d3ec8cb4e68a1aaffca2dfcc93476720ba5559bc89c",
+   "bytes": 866,
+   "chars": 866,
+   "producer": "render_anchor(budget_chars=600, prior_session=<700-char fixed string>)",
+   "scope": "f3-fold-parity"
+  },
+  "budgets": {
+   "file": "budgets.txt",
+   "sha256": "71ad7772054cedf3cf84a4fe7f9b7a7b76fc43f8f2222bdf1e27f92d11a94479",
+   "bytes": 1717,
+   "chars": 1717,
+   "producer": "anchor_budget_chars/state_budget_chars(A) + ContextManager.recall_budget_tokens(A)",
+   "scope": "f3-fold-parity"
+  },
+  "anchor_appended_dialogue": {
+   "file": "anchor_appended_dialogue.txt",
+   "sha256": "4f20474c5d99a1478355eb96e48ef8c17f71520a94a980368476721826992362",
+   "bytes": 265,
+   "chars": 265,
+   "producer": "after appending user+assistant dialogue (n20,n21): render_anchor(budget_chars=600)[0]",
+   "scope": "f3-fold-parity"
+  },
+  "state_appended_dialogue": {
+   "file": "state_appended_dialogue.txt",
+   "sha256": "8d0c7426d26e31a86c92ec4011eb92bedd57281ac8c900ee7b5aa57bb75af372",
+   "bytes": 1048,
+   "chars": 1029,
+   "producer": "after appending dialogue: render_state(budget_chars=1200)  # watermark moves",
+   "scope": "f3-fold-parity"
+  },
+  "anchor_tidy_constraints": {
+   "file": "anchor_tidy_constraints.txt",
+   "sha256": "595302805e7d4e158d2ec940923a621913d030697ebcf9613d33e7b495d2166a",
+   "bytes": 363,
+   "chars": 363,
+   "producer": "copy journal -> rehydrate -> tidy() -> render_anchor(budget_chars=600)[0]",
+   "scope": "supplementary-mw07-tidy (NOT F3 fold parity)"
+  }
+ },
+ "checks": {
+  "anchor_version_is_sha1_body_12": true,
+  "anchor_byte_identity_after_appended_dialogue": true,
+  "force_replay_identity": true,
+  "cache_delete_rebuild_identity": true,
+  "budget_monotonicity": true,
+  "budget_A16384_is_2000_4095_256": true,
+  "no_home_path_or_sid_in_goldens": true
+ },
+ "oracle_behavior_pinned_not_defects": [
+  "render_anchor cap clamps UP: max(1200, budget) (workstate.py:2189; context_engine.rs:390-403)",
+  "render_state floor max(240, budget) (workstate.py:2296)",
+  "_section all-or-nothing census stub + one-line floor guarantee (workstate.py:2162-2178)",
+  "overflow truncation drops the partial line and appends render_census (workstate.py:2516-2518)",
+  "note text one_line cap 220 at fold (workstate.py:559)"
+ ],
+ "gaps_and_divergence_boundary": [
+  "constraints: tidy() PROMOTE product only (workstate.py:1888-1893); MW-07 deferred (workstate_projection.rs:51). Canonical anchor has NO constraints section; anchor_tidy_constraints.txt is supplementary.",
+  "repeat_failures line (workstate.py:2397-2405 -> pager.py:203-236): no Rust port found in crates/kern-core/src/memory; seed has ONE failed receipt so min_count=2 never fires. Builder must port it with render_state or document the divergence.",
+  "MW-04 (workstate_projection.rs:44-48): held snapshot rel/sig/outline/content_hash/turn/attempts/wseq + wseq merge guard deferred; census renders counts only (workstate.py:2509-2515); snapshot uses distinct paths so no merge is exercised.",
+  "MW-08 (workstate_projection.rs:52-57): Rust creation-time touched stays empty; seed exec cmds have no salient targets in Python either (fingerprint.py:160-166), so targets_unchanged=(False,[]) both sides (workstate.py:2058-2059) and no tail renders. fp values coincide for these simple cmds (fingerprint.py:257-263 vs workstate_projection.rs:2688-2703) but fp is never rendered.",
+  "episode events excluded: MW-07 episode fold does not bump wseq (workstate_projection.rs:38-41).",
+  "compass default OFF (workstate.py:3424-3432); not captured (opt-in).",
+  "sigs_src tail-live quirk (workstate_projection.rs:88-95) is not render-visible; replay identity asserted."
+ ],
+ "disposable_kern_home": "<fresh mkdtemp under /var/tmp, removed after run>"
+}

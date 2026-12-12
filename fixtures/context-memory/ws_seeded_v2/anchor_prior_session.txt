@@ -1,0 +1,9 @@
+<work-anchor version="5452d585313e">
+objective: Make fold() abort-safe under a silent provider and prove it with tests
+done-when:
+- t1: fold() raises ProviderSilent on empty
+- t3: changelog entry merged
+- t4: retry budget documented
+verified done: t2
+prior session 20260101-000000: fold() work started; the stall reproduces with a silent provider. prior session 20260101-000000: fold() work started; the stall reproduces with a silent provider. prior session 20260101-000000: fold() work started; the stall reproduces with a silent provider. prior session 20260101-000000: fold() work started; the stall reproduces with a silent provider. prior session 20260101-000000: fold() work started; the stall reproduces with a silent provider. prior session 20260101-000000: fold() work started; the stall reproduces with a silent provider. prior session 2026
+</work-anchor>

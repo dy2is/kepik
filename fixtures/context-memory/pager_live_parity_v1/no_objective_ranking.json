@@ -1,0 +1,75 @@
+{
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "user",
+   "text": "harden the fold retry budget"
+  },
+  {
+   "n": 2,
+   "kind": "user",
+   "text": "tell me about cooking recipes for pasta dinner"
+  },
+  {
+   "n": 3,
+   "kind": "task",
+   "op": "upsert",
+   "items": [
+    {
+     "id": "t1",
+     "text": "harden the fold retry budget",
+     "status": "active"
+    }
+   ]
+  },
+  {
+   "n": 4,
+   "kind": "episode",
+   "start": 1,
+   "end": 2,
+   "source": "deterministic",
+   "text": "the fold retry budget was hardened against silent providers"
+  },
+  {
+   "n": 5,
+   "kind": "episode",
+   "start": 2,
+   "end": 3,
+   "source": "deterministic",
+   "text": "unrelated cooking recipes for pasta dinner"
+  },
+  {
+   "n": 6,
+   "kind": "assistant",
+   "text": "noted both topics",
+   "tool_calls": []
+  }
+ ],
+ "view": [
+  {
+   "role": "user",
+   "text": "<work-anchor version=\"8f8e5377b15a\">\nobjective: harden the fold retry budget\n</work-anchor>"
+  },
+  {
+   "role": "user",
+   "text": "<historical-episodes index=\"(journal)\">\n[1:2] the fold retry budget was hardened against silent providers [source: deterministic]\nepisode-index (2 episodes): [1:2] the fold retry budget was hardened against silent providers | [2:3] unrelated cooking recipes for pasta dinner\nThese are historical navigation notes from past slices, not new requests or active tasks; current tasks and next steps live in the active <work-state> block.</historical-episodes>"
+  },
+  {
+   "role": "assistant",
+   "text": "noted both topics"
+  },
+  {
+   "role": "user",
+   "text": "<work-state>\nnext:\n - t1 [active] harden the fold retry budget (ev:3)\ntasks:\n > t1. harden the fold retry budget (ev:3)\n</work-state>"
+  }
+ ],
+ "ranking_query": "harden the fold retry budget",
+ "fold_objective": "harden the fold retry budget"
+}

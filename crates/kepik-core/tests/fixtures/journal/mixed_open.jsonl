@@ -1,0 +1,9 @@
+{"n":0,"ts":1,"kind":"meta","cwd":"/fixture/project","parent":null,"model":"offline-fixture","future_meta":{"retained":true}}
+{"n":1,"ts":2,"kind":"user","text":"Inspect λ and keep the unknown fields.","media":null}
+{"n":2,"ts":3,"kind":"assistant","text":"Reading both files.","thinking":"fixture reasoning","thinking_signature":"fixture-signature","usage":{"input_tokens":12,"output_tokens":4},"finish_metadata":{"reason":"tool_calls"},"artifacts":[{"type":"opaque","value":"keep-me"}],"tool_calls":[{"id":"call-a","name":"read","arguments":{"path":"a.txt"}},{"id":"call-b","name":"read","arguments":{"path":"b.txt"}}]}
+{"n":3,"ts":4,"kind":"action","call_id":"call-a","tool":"read","arguments":{"path":"a.txt"}}
+{"n":4,"ts":5,"kind":"tool_result","call_id":"call-a","status":"succeeded","text":"A","future_receipt":{"v":1}}
+{"n":5,"ts":6,"kind":"action","call_id":"call-b","tool":"read","arguments":{"path":"b.txt"}}
+{"n":6,"ts":7,"kind":"tool_result","call_id":"call-b","status":"succeeded","text":"B"}
+{"n":7,"ts":8,"kind":"steer","op":"queue","qid":"fixture-qid","text":"Check the edge case."}
+{"n":8,"ts":9,"kind":"user","text":"Check the edge case.","steer":true,"steer_qid":"fixture-qid"}

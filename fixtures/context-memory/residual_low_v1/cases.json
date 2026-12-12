@@ -1,0 +1,295 @@
+{
+  "D20_memo_semantics": {
+    "what_this_pins": "A memo hit re-injects the SAME rendered block and performs NO second access bump; a new turn recomputes and bumps again. Python exposes no item_count/bumped counters (there is nothing to port); the semantics are the oracle for Rust's telemetry contract.",
+    "calls": [
+      {
+        "turn": 1,
+        "view_len": 2,
+        "recall_present": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:a] [semantic] provider billing retry budget is three\n- [manual:b] [semantic] billing provider backoff window is sixty\n</recalled>",
+        "block_lines": 4,
+        "bump_call_count_so_far": 1
+      },
+      {
+        "turn": 1,
+        "view_len": 2,
+        "recall_present": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:a] [semantic] provider billing retry budget is three\n- [manual:b] [semantic] billing provider backoff window is sixty\n</recalled>",
+        "block_lines": 4,
+        "bump_call_count_so_far": 1
+      },
+      {
+        "turn": 2,
+        "view_len": 2,
+        "recall_present": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:a] [semantic] provider billing retry budget is three\n- [manual:b] [semantic] billing provider backoff window is sixty\n</recalled>",
+        "block_lines": 4,
+        "bump_call_count_so_far": 2
+      }
+    ],
+    "bump_calls": [
+      [
+        "n1",
+        "n2"
+      ],
+      [
+        "n1",
+        "n2"
+      ]
+    ],
+    "manager_has_item_count_attr": false,
+    "manager_has_bumped_attr": false,
+    "turn_zero": {
+      "recall_present": true,
+      "block_lines": 4,
+      "bump_call_count": 1
+    }
+  },
+  "D21_input_gates": {
+    "what_this_pins": "Python's prepare/input_allowance hard-errors below 2048, but the recall injector alone fails open (150-token budget) and still renders. Python has no empty-turn-id concept (turn 0 is valid), no anchor-version verification (a tampered version still counts as the protected anchor), and no non-finite render-clock gate.",
+    "input_allowance_window_2047_2048": {
+      "2047": {
+        "ok": false,
+        "exception_type": "ValueError",
+        "exception": "KERN_CONTEXT_WINDOW must be at least 2048 for the tool harness"
+      },
+      "2048": {
+        "ok": true,
+        "value": [
+          2048,
+          1024
+        ]
+      }
+    },
+    "recall_injector_fail_open_below_2048": {
+      "recall_present": true,
+      "captured": {
+        "token_budget": 150,
+        "max_items": 6
+      },
+      "bump_call_count": 1
+    },
+    "tampered_anchor": {
+      "is_anchor": true,
+      "protected_indexes": [
+        0
+      ]
+    },
+    "render_clock_non_finite": {
+      "nan": {
+        "ok": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:t] [semantic] fact clock\n</recalled>"
+      },
+      "inf": {
+        "ok": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:t] [semantic] fact clock [as of 1970-01-01]\n</recalled>"
+      }
+    }
+  },
+  "D23_o1_token_lengths": {
+    "what_this_pins": "Python's `distinctive` filter is len(token) in CHARACTERS. Rust compares token.len() in BYTES, so a 3-char/9-byte token (日本語) becomes distinctive in Rust only. The wired tokenizers emit ASCII tokens on both sides, so the divergence is reachable only through the public pre-tokenized-Doc API.",
+    "token_length_table": [
+      {
+        "token": "artifact-42",
+        "chars": 11,
+        "utf8_bytes": 11,
+        "python_distinctive": true,
+        "rust_byte_distinctive": true
+      },
+      {
+        "token": "日本語",
+        "chars": 3,
+        "utf8_bytes": 9,
+        "python_distinctive": false,
+        "rust_byte_distinctive": true
+      },
+      {
+        "token": "alpha",
+        "chars": 5,
+        "utf8_bytes": 5,
+        "python_distinctive": false,
+        "rust_byte_distinctive": false
+      },
+      {
+        "token": "candidate",
+        "chars": 9,
+        "utf8_bytes": 9,
+        "python_distinctive": true,
+        "rust_byte_distinctive": true
+      }
+    ],
+    "case_unicode_superset_rust_keeps_python_drops": {
+      "context": "artifact-42 alpha",
+      "doc": {
+        "id": "d23-superset",
+        "text": "candidate one",
+        "tokens": [
+          "artifact-42",
+          "日本語",
+          "alpha"
+        ],
+        "source": "manual:t"
+      },
+      "chosen_ids": [],
+      "kept": false
+    },
+    "case_unicode_only_invisible_both_keep": {
+      "context": "gamma delta",
+      "doc": {
+        "id": "d23-invisible",
+        "text": "candidate two",
+        "tokens": [
+          "日本語",
+          "alpha",
+          "beta",
+          "gamma",
+          "delta"
+        ],
+        "source": "manual:t"
+      },
+      "chosen_ids": [
+        "d23-invisible"
+      ],
+      "kept": true
+    },
+    "case_unicode_idf_weight_must_stay_in_token_set": {
+      "context": "gamma delta",
+      "doc": {
+        "id": "d23-idf",
+        "text": "candidate four",
+        "tokens": [
+          "日本語",
+          "gamma",
+          "delta"
+        ],
+        "source": "manual:t"
+      },
+      "chosen_ids": [
+        "d23-idf"
+      ],
+      "kept": true,
+      "note": "Both sides KEEP (IDF ratio present/total = 1.386/2.485 = 0.558 < 0.6 BECAUSE the 3-char/9-byte token contributes idf(日本語)=ln3). Dropping non-ASCII tokens from the O1 token set (a tempting shortcut) would raise the ratio to 1.0 and wrongly DROP the item."
+    },
+    "case_ascii_control_both_drop": {
+      "context": "artifact-42 alpha",
+      "doc": {
+        "id": "d23-ascii",
+        "text": "candidate three",
+        "tokens": [
+          "artifact-42",
+          "alpha",
+          "other"
+        ],
+        "source": "manual:t"
+      },
+      "chosen_ids": [],
+      "kept": false
+    },
+    "case_key_in_context_blob_drops": {
+      "doc_text": "candidate one",
+      "norm_key": "4b455f5a37dad299ca6f34a3de892643d7e234e7",
+      "norm_key_chars": 40,
+      "context": "seed 4b455f5a37dad299ca6f34a3de892643d7e234e7 tail",
+      "doc": {
+        "id": "d23-key",
+        "text": "candidate one",
+        "tokens": [],
+        "source": "manual:t"
+      },
+      "chosen_ids": [],
+      "kept": false,
+      "note": "The `len(key) >= 12 and key in context_blob` branch is LIVE when the context literally carries the 40-char sha1 hex token; the key is ASCII in both languages, so chars == bytes and this branch cannot distinguish the D23 defect (it is a parity control, not a kill)."
+    }
+  },
+  "D24_non_finite_ts": {
+    "what_this_pins": "Python renders NaN/+Inf items WITHOUT an age label and keeps the whole block; -Inf raises inside render_block and the injector fails open to an unchanged view (no block, no bump). Rust currently rejects EVERY non-finite ts and drops the whole block.",
+    "render_block_direct": [
+      {
+        "case": "nan_only",
+        "ok": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:t] [semantic] fact nan\n</recalled>"
+      },
+      {
+        "case": "posinf_only",
+        "ok": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:t] [semantic] fact posinf\n</recalled>"
+      },
+      {
+        "case": "neginf_only",
+        "ok": false,
+        "exception_type": "OverflowError",
+        "exception": "timestamp out of range for platform time_t"
+      },
+      {
+        "case": "nan_then_finite",
+        "ok": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:t] [semantic] fact nan\n- [manual:t] [semantic] fact finite [as of 1970-01-01]\n</recalled>"
+      },
+      {
+        "case": "finite_then_posinf",
+        "ok": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:t] [semantic] fact finite [as of 1970-01-01]\n- [manual:t] [semantic] fact posinf\n</recalled>"
+      },
+      {
+        "case": "neginf_then_finite",
+        "ok": false,
+        "exception_type": "OverflowError",
+        "exception": "timestamp out of range for platform time_t"
+      }
+    ],
+    "with_recall_end_to_end": [
+      {
+        "ts": "nan",
+        "recall_present": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:a] [semantic] provider billing retry budget is three\n</recalled>",
+        "bump_call_count": 1,
+        "render_exception": {}
+      },
+      {
+        "ts": "posinf",
+        "recall_present": true,
+        "block": "<recalled memory (deterministic)>\n- [manual:a] [semantic] provider billing retry budget is three\n</recalled>",
+        "bump_call_count": 1,
+        "render_exception": {}
+      },
+      {
+        "ts": "neginf",
+        "recall_present": false,
+        "block": "",
+        "bump_call_count": 0,
+        "render_exception": {
+          "exception_type": "OverflowError",
+          "exception": "timestamp out of range for platform time_t"
+        }
+      }
+    ],
+    "sqlite_storage": {
+      "what_this_pins": "SQLite stores +Inf/-Inf REAL values unchanged and converts NaN to NULL. Rust's ProjectMemoryReader::decode_row refuses any non-finite REAL (project_reader.rs:1052-1059), so a +Inf staged row fails the ATOM READ (D02 fail-open) before the D24 render is reached. D24's render divergence is therefore reachable through the public pure recall API, not through the wired SQLite path as currently decoded.",
+      "rows_inserted": [
+        "inf",
+        "nan",
+        "-inf",
+        1.5
+      ],
+      "rows_read_back": [
+        {
+          "raw": "inf",
+          "python_type": "float"
+        },
+        {
+          "raw": null,
+          "python_type": "NoneType"
+        },
+        {
+          "raw": "-inf",
+          "python_type": "float"
+        },
+        {
+          "raw": 1.5,
+          "python_type": "float"
+        }
+      ]
+    },
+    "scope_note": "Ordering among several NaN-keyed items is comparison-inconsistent in CPython (all `<` comparisons are false) and is NOT a stable cross-implementation contract; the fixture pins only the single-non-finite and non-finite-adjacent-to-finite shapes above."
+  }
+}

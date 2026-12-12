@@ -1,0 +1,41 @@
+{
+ "cases": [
+  {
+   "input": -1,
+   "expected": 0
+  },
+  {
+   "input": 8000.9,
+   "expected": 8000
+  },
+  {
+   "input": -0.5,
+   "expected": 0
+  },
+  {
+   "input": 0,
+   "expected": 0
+  },
+  {
+   "input": 8000,
+   "expected": 8000
+  },
+  {
+   "input": 32000,
+   "expected": 32000
+  },
+  {
+   "input": 200000,
+   "expected": 200000
+  },
+  {
+   "input": 1000000000.0,
+   "expected": 1000000000
+  },
+  {
+   "input": 9007199254740993,
+   "expected": 9007199254740993
+  }
+ ],
+ "default_when_none": 32000
+}

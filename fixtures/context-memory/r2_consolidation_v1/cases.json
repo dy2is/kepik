@@ -1,0 +1,188 @@
+{
+  "fixture": "r2_consolidation_v1",
+  "generated_by": [
+    "oracle/probe_fold_gate.py",
+    "oracle/probe_fold_gate2.py",
+    "oracle/make_fixtures.py"
+  ],
+  "oracle_sha256": {
+    "fold_gate_oracle.json": "b260e3df8a3dc438dd5f4d1254fc55f0904a5845e3f36cecbb8f5aa72d86c13a",
+    "fold_gate_oracle2.json": "37f0c3915644c107c138587270c80e6e990e43e9477988ae43d20471dcc07b65"
+  },
+  "receipt_facts": {
+    "report_first": {
+      "clustered": 0,
+      "insights": 1,
+      "promoted": 2,
+      "recipes": 0,
+      "skipped": ""
+    },
+    "report_second": {
+      "clustered": 0,
+      "insights": 0,
+      "promoted": 0,
+      "recipes": 0,
+      "skipped": ""
+    },
+    "strict_noop_second_run": true,
+    "rows": [
+      {
+        "text": "session <SID> digest: 1 verified command(s), 1 receipt fact(s), 0 dead-end(s) consolidated; refs ev:8 ev:5",
+        "key": "insight:<SID>:0",
+        "source": "consolidation",
+        "topic": "insights",
+        "kind": "episodic",
+        "importance": 3,
+        "status": "active"
+      },
+      {
+        "text": "the fix is the null guard in pager.py, therefore tests pass (ev:8)",
+        "key": "rl:0241fc01a148",
+        "source": "receipt",
+        "topic": "facts",
+        "kind": "semantic",
+        "importance": 4,
+        "status": "active"
+      },
+      {
+        "text": "verified: `pytest tests/test_recall.py -q` -> 42 passed in 1.3s (ev:5)",
+        "key": "rc:53d64571c1cc",
+        "source": "receipt",
+        "topic": "verified",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      }
+    ],
+    "assistant_claim_in_rows": false,
+    "ls_command_in_rows": false
+  },
+  "recipes": {
+    "report": {
+      "clustered": 0,
+      "insights": 0,
+      "promoted": 0,
+      "recipes": 1,
+      "skipped": ""
+    },
+    "rows": [
+      {
+        "text": "recipe: when ModuleNotFoundError: No module named 'missing_mod'; instead of `python -c 'import missing_mod'`, run `pip install missing_mod`; validation: Successfully installed missing_mod-1.0",
+        "key": "recipe:f419c14e0e95",
+        "source": "receipt",
+        "topic": "recipes",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      }
+    ]
+  },
+  "max_promotions_cap": {
+    "report": {
+      "clustered": 0,
+      "insights": 1,
+      "promoted": 6,
+      "recipes": 0,
+      "skipped": ""
+    },
+    "verified_rows": [
+      {
+        "text": "verified: `pytest tests/test_mod5.py -q` -> 6 passed in 0.5s (ev:13)",
+        "key": "rc:b41d1772bce0",
+        "source": "receipt",
+        "topic": "verified",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      },
+      {
+        "text": "verified: `pytest tests/test_mod4.py -q` -> 5 passed in 0.4s (ev:11)",
+        "key": "rc:094220b2672d",
+        "source": "receipt",
+        "topic": "verified",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      },
+      {
+        "text": "verified: `pytest tests/test_mod3.py -q` -> 4 passed in 0.3s (ev:9)",
+        "key": "rc:8367c311e89f",
+        "source": "receipt",
+        "topic": "verified",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      },
+      {
+        "text": "verified: `pytest tests/test_mod2.py -q` -> 3 passed in 0.2s (ev:7)",
+        "key": "rc:49c461ec02f1",
+        "source": "receipt",
+        "topic": "verified",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      },
+      {
+        "text": "verified: `pytest tests/test_mod1.py -q` -> 2 passed in 0.1s (ev:5)",
+        "key": "rc:6055fbf1575c",
+        "source": "receipt",
+        "topic": "verified",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      },
+      {
+        "text": "verified: `pytest tests/test_mod0.py -q` -> 1 passed in 0.0s (ev:3)",
+        "key": "rc:3eb8e69e6cf8",
+        "source": "receipt",
+        "topic": "verified",
+        "kind": "procedural",
+        "importance": 4,
+        "status": "active"
+      }
+    ]
+  },
+  "throttle": {
+    "report": {
+      "clustered": 0,
+      "insights": 0,
+      "promoted": 0,
+      "recipes": 0,
+      "skipped": "throttled"
+    }
+  },
+  "disabled": {
+    "report": {
+      "clustered": 0,
+      "insights": 0,
+      "promoted": 0,
+      "recipes": 0,
+      "skipped": "disabled"
+    }
+  },
+  "constants": {
+    "max_events": 400,
+    "max_promotions": 6,
+    "max_recipes": 4,
+    "max_insights": 1,
+    "recipe_window_events": 10,
+    "default_min_new": 25,
+    "verified_key": "rc:sha1(workstate._norm_text(cmd))[:12]",
+    "facts_key": "rl:sha1(workstate._norm_text(sentence))[:12]",
+    "recipe_key": "recipe:sha1(workstate._norm_text(trigger + command))[:12]",
+    "insight_key": "insight:{sid}:0",
+    "verified_text": "verified: `{cmd}` -> {first_receipt_line} (ev:{n})",
+    "facts_text": "{sentence} (ev:{n})",
+    "recipe_text": "recipe: when {trigger}; instead of `{error_recovery}`, run `{command}`; validation: {validation}",
+    "importance": {
+      "receipt": "base 3 + distinctive",
+      "consolidation": "base 2 + distinctive"
+    },
+    "kind": {
+      "verified": "procedural",
+      "facts": "semantic",
+      "recipes": "procedural",
+      "insights": "episodic"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "F4c: read-only oracle probe (tests/test_memory_r123.py TestR3Links shapes + O1/per-source/ledger/miss cases), fresh disposable KERN_HOME under /var/tmp",
+ "normalization": "note ids fixed (aaaaaaaaaaaaaaNN/bbbbbbbbbbbbbbNN), created fixed 1700000000+idx, last_access NULL, now=1700000100; no home paths in cases",
+ "case_count": 9,
+ "cases": {
+  "one_hop_links.json": "atoms+links+9 recall cases: labelled 1-hop, tight budget, O1 visible expansion, O1 context echo, without-expand (no expansion callback), tombstone, per-source cap, ledger-only, memory miss"
+ },
+ "case_inventory": [
+  "one_hop_labelled",
+  "tight_budget_no_expansion",
+  "o1_drops_visible_expansion",
+  "without_expand",
+  "o1_drops_context_echo",
+  "tombstone_removes_expansion",
+  "per_source_cap",
+  "ledger_only_recall",
+  "memory_miss"
+ ],
+ "note": "Unsigned local development evidence, not release approval."
+}

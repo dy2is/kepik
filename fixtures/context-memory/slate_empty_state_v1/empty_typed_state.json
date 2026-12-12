@@ -1,0 +1,19 @@
+{
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "make fold() abort-safe under a silent provider"
+  }
+ ],
+ "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+ "typed_render_state": "",
+ "note": "objective-only session; typed render_state empty -> _slate_plan fallback; legacy runtime/deepthink/recall/subagents/stores sections render nothing on a bare session and stay DEFERRED in the Rust assembler (announced gap)"
+}

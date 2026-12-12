@@ -1,0 +1,744 @@
+{
+  "decay": {
+    "cases": {
+      "beta_only_no_power": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_DECAY_BETA": "0.25"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "epi_recent",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "sem_200d",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08089936030297622,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "default": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {},
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "epi_recent",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "sem_200d",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08089936030297622,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "episodic_3600": {
+        "decay_map": {
+          "episodic": 3600.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_HALF_LIFE_EPISODIC": "3600"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "epi_recent",
+          "sem_45d",
+          "fresh_sem",
+          "sem_200d",
+          "explicit_100",
+          "epi_72h",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08024893040781853,
+          "epi_recent": 0.08732971838497898,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08089936030297622,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "episodic_zero": {
+        "decay_map": {
+          "episodic": null,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_HALF_LIFE_EPISODIC": "0"
+        },
+        "order": [
+          "epi_recent",
+          "epi_72h",
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "sem_45d",
+          "fresh_sem",
+          "sem_200d",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.09441050636213943,
+          "epi_recent": 0.09441050636213943,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08089936030297622,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "power_off_word": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_DECAY_POWER": "off"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "epi_recent",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "sem_200d",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08089936030297622,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "power_on": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_DECAY_POWER": "1"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "epi_recent",
+          "sem_200d",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08974880435853494,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "power_on_beta_negative": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_DECAY_BETA": "-5",
+          "KEPIK_DECAY_POWER": "1"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "sem_200d",
+          "epi_recent",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.0942978753702667,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "power_on_beta_zero": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_DECAY_BETA": "0",
+          "KEPIK_DECAY_POWER": "1"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "sem_200d",
+          "epi_recent",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.0942978753702667,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "power_on_invalid_beta": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_DECAY_BETA": "abc",
+          "KEPIK_DECAY_POWER": "1"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "epi_recent",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "sem_200d",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08089936030297622,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "power_on_true": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": 3888000.0
+        },
+        "env": {
+          "KEPIK_DECAY_POWER": "TRUE"
+        },
+        "order": [
+          "proc_old",
+          "ident_old",
+          "sem_recent",
+          "epi_recent",
+          "sem_200d",
+          "epi_72h",
+          "sem_45d",
+          "fresh_sem",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.08974880435853494,
+          "sem_45d": 0.08732971838497898,
+          "sem_recent": 0.09440142033701737,
+          "unknown_old": 0.08024893040781853
+        }
+      },
+      "semantic_zero": {
+        "decay_map": {
+          "episodic": 259200.0,
+          "identity": null,
+          "procedural": null,
+          "semantic": null
+        },
+        "env": {
+          "KEPIK_HALF_LIFE_SEMANTIC": "0"
+        },
+        "order": [
+          "sem_recent",
+          "sem_45d",
+          "sem_200d",
+          "proc_old",
+          "ident_old",
+          "epi_recent",
+          "epi_72h",
+          "fresh_sem",
+          "explicit_100",
+          "unknown_old"
+        ],
+        "scores": {
+          "epi_72h": 0.08732971838497898,
+          "epi_recent": 0.09427482639128375,
+          "explicit_100": 0.08026276007183641,
+          "fresh_sem": 0.08228932865516006,
+          "ident_old": 0.09441050636213943,
+          "proc_old": 0.09441050636213943,
+          "sem_200d": 0.09441050636213943,
+          "sem_45d": 0.09441050636213943,
+          "sem_recent": 0.09441050636213943,
+          "unknown_old": 0.08024893040781853
+        }
+      }
+    },
+    "docs": [
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "epi_recent",
+        "importance": 1,
+        "kind": "episodic",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry epi1",
+        "ts": 1699996400.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "epi_72h",
+        "importance": 1,
+        "kind": "episodic",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry epi2",
+        "ts": 1699740800.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "sem_recent",
+        "importance": 1,
+        "kind": "semantic",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry sem1",
+        "ts": 1699996400.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "sem_45d",
+        "importance": 1,
+        "kind": "semantic",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry sem2",
+        "ts": 1696112000.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "sem_200d",
+        "importance": 1,
+        "kind": "semantic",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry sem3",
+        "ts": 1682720000.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "proc_old",
+        "importance": 1,
+        "kind": "procedural",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry proc",
+        "ts": 1682720000.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "ident_old",
+        "importance": 1,
+        "kind": "identity",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry iden",
+        "ts": 1682720000.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "unknown_old",
+        "importance": 1,
+        "kind": "",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry unkn",
+        "ts": 1682720000.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": 100.0,
+        "id": "explicit_100",
+        "importance": 1,
+        "kind": "semantic",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry expl",
+        "ts": 1699999000.0
+      },
+      {
+        "access_count": 0,
+        "half_life_s": null,
+        "id": "fresh_sem",
+        "importance": 1,
+        "kind": "semantic",
+        "pinned": false,
+        "source": "s",
+        "text": "deployment retry fres",
+        "ts": 0.0
+      }
+    ]
+  },
+  "expansion": {
+    "cases": {
+      "default": {
+        "env": {},
+        "items": [
+          {
+            "id": "d1",
+            "via": ""
+          }
+        ]
+      },
+      "lenient_099": {
+        "env": {
+          "KEPIK_O1_THRESHOLD": "0.99"
+        },
+        "items": [
+          {
+            "id": "d1",
+            "via": ""
+          },
+          {
+            "id": "l1",
+            "via": "d1"
+          }
+        ]
+      },
+      "strict_010": {
+        "env": {
+          "KEPIK_O1_THRESHOLD": "0.1"
+        },
+        "items": [
+          {
+            "id": "d1",
+            "via": ""
+          }
+        ]
+      }
+    },
+    "context": "alpha beta gamma delta epsilon",
+    "direct": {
+      "id": "d1",
+      "text": "billing rollout procedure"
+    },
+    "linked": {
+      "id": "l1",
+      "text": "alpha beta gamma delta zeta"
+    }
+  },
+  "freeze": {
+    "half_life": "settings.json > env > default; v > 0 else None; non-numeric -> default",
+    "o1": "float(env or '0.6'); ValueError -> 0.6; no clamp; nan comparisons are False (lenient), inf is strict",
+    "power": "str(env).strip().lower() in ('1','true','yes','on'); invalid beta resets power to False and beta to 0.5"
+  },
+  "kind_maps": {
+    "default": {
+      "env": {},
+      "map": {
+        "episodic": 259200.0,
+        "identity": null,
+        "procedural": null,
+        "semantic": 3888000.0
+      }
+    },
+    "episodic_3600": {
+      "env": {
+        "KEPIK_HALF_LIFE_EPISODIC": "3600"
+      },
+      "map": {
+        "episodic": 3600.0,
+        "identity": null,
+        "procedural": null,
+        "semantic": 3888000.0
+      }
+    },
+    "episodic_empty": {
+      "env": {
+        "KEPIK_HALF_LIFE_EPISODIC": ""
+      },
+      "map": {
+        "episodic": 259200.0,
+        "identity": null,
+        "procedural": null,
+        "semantic": 3888000.0
+      }
+    },
+    "episodic_garbage": {
+      "env": {
+        "KEPIK_HALF_LIFE_EPISODIC": "abc"
+      },
+      "map": {
+        "episodic": 259200.0,
+        "identity": null,
+        "procedural": null,
+        "semantic": 3888000.0
+      }
+    },
+    "episodic_negative": {
+      "env": {
+        "KEPIK_HALF_LIFE_EPISODIC": "-10"
+      },
+      "map": {
+        "episodic": null,
+        "identity": null,
+        "procedural": null,
+        "semantic": 3888000.0
+      }
+    },
+    "episodic_zero": {
+      "env": {
+        "KEPIK_HALF_LIFE_EPISODIC": "0"
+      },
+      "map": {
+        "episodic": null,
+        "identity": null,
+        "procedural": null,
+        "semantic": 3888000.0
+      }
+    },
+    "semantic_1e6": {
+      "env": {
+        "KEPIK_HALF_LIFE_SEMANTIC": "1000000"
+      },
+      "map": {
+        "episodic": 259200.0,
+        "identity": null,
+        "procedural": null,
+        "semantic": 1000000.0
+      }
+    },
+    "semantic_float": {
+      "env": {
+        "KEPIK_HALF_LIFE_SEMANTIC": "3600.5"
+      },
+      "map": {
+        "episodic": 259200.0,
+        "identity": null,
+        "procedural": null,
+        "semantic": 3600.5
+      }
+    },
+    "semantic_zero": {
+      "env": {
+        "KEPIK_HALF_LIFE_SEMANTIC": "0"
+      },
+      "map": {
+        "episodic": 259200.0,
+        "identity": null,
+        "procedural": null,
+        "semantic": null
+      }
+    }
+  },
+  "now": 1700000000.0,
+  "o1": {
+    "candidate_text": "alpha beta gamma delta zeta",
+    "cases": {
+      "default_060": {
+        "chosen": [],
+        "env": {
+          "KEPIK_O1_THRESHOLD": "0.6"
+        }
+      },
+      "empty": {
+        "chosen": [],
+        "env": {
+          "KEPIK_O1_THRESHOLD": ""
+        }
+      },
+      "garbage": {
+        "chosen": [],
+        "env": {
+          "KEPIK_O1_THRESHOLD": "abc"
+        }
+      },
+      "inf": {
+        "chosen": [
+          "cand"
+        ],
+        "env": {
+          "KEPIK_O1_THRESHOLD": "inf"
+        }
+      },
+      "keep_080": {
+        "chosen": [
+          "cand"
+        ],
+        "env": {
+          "KEPIK_O1_THRESHOLD": "0.8"
+        }
+      },
+      "lenient_099": {
+        "chosen": [
+          "cand"
+        ],
+        "env": {
+          "KEPIK_O1_THRESHOLD": "0.99"
+        }
+      },
+      "nan": {
+        "chosen": [
+          "cand"
+        ],
+        "env": {
+          "KEPIK_O1_THRESHOLD": "nan"
+        }
+      },
+      "strict_010": {
+        "chosen": [],
+        "env": {
+          "KEPIK_O1_THRESHOLD": "0.1"
+        }
+      },
+      "unset": {
+        "chosen": [],
+        "env": {}
+      }
+    },
+    "context": "alpha beta gamma delta epsilon",
+    "distinctive_rule": {
+      "candidate_text": "decided to delete build/deploy.py",
+      "cases": {
+        "default": {
+          "new_fact": [
+            "new_fact"
+          ],
+          "pure_echo": []
+        },
+        "never_idf": {
+          "new_fact": [
+            "new_fact"
+          ],
+          "pure_echo": []
+        }
+      },
+      "context": "the build output is at build/deploy.py and it works",
+      "pure_echo_text": "build/deploy.py works"
+    },
+    "weight_ratio": 0.7162089270041655
+  },
+  "oracle": "kern.memory.kind_half_life/kind_decay_map, kern.recall.BM25Index.search, kern.recall.filter_against_context"
+}

@@ -1,0 +1,61 @@
+# Kepik Architecture & Codebase Map
+
+Verified against commit `18dd802` (2026-12-11). Always verify line-level details against the source before editing.
+
+## Workspace Crates & Binaries
+
+| Crate | Binaries | Role |
+|---|---|---|
+| `crates/kepik-types` | *(lib)* | Portable wire frames, RPC/event/subagent schemas, build-time contract constants from `release/versions.conf` (`kepik.ws.v1`). Checked on Linux, Windows, and macOS in CI. |
+| `crates/kepik-core` | *(lib + 2 probe examples)* | Turn engine (`engine.rs`, `engine/`), provider transports (`provider.rs`, `provider_routes.rs`), tools & sandbox (`tools/`), flat & native journals (`storage/`), memory/context spine (`memory/`), steering ledger, pure quality policy (`quality/`), subagent executor (`engine/subagent_exec.rs`), paused DeepThink (`engine/deepthink/`). |
+| `crates/kepik-daemon` | `kepik-daemon` | Local WebSocket server (`127.0.0.1:8791`), per-session actor (`actor.rs`), startup config & effects posture enforcement (`config.rs`), wire event mapping (`wire.rs`), provider catalog (`catalog.rs`). |
+| `crates/kepik-tui` | `kepik-tui` | **Daemon-only** Material 3 Expressive terminal client (`app.rs`, `reducer.rs`, `render.rs`, `state.rs`, `theme.rs`, `inspector.rs`, `gate_modal.rs`, `daemon_client.rs`, `recovery_input.rs`). Enforced by `tests/architecture.rs`: zero `kepik-core` dependency, zero direct journal/provider access. |
+| `crates/kepik-cli` | `kepik` | Product CLI: `launch` (spawns daemon + TUI, defaults to `--project`), `status`, `doctor`, `version`, `quality classify|report`, and staged storage inspection commands. |
+| `crates/kepik-devtools` | `kepik-devtools`, `no-false-success` | Non-product development/evidence tooling: `fixture-scan`, `model-evidence`, `pty-bench`, `chat-check`, and `no-false-success`. Never shipped as a product surface or gate authority. |
+
+## Runtime Data Flow
+
+```text
+kepik launch
+  ├─ spawns kepik-daemon (ws://127.0.0.1:8791, KEPIK_HOME=~/.kepik)
+  │    └─ SessionActor -> Engine (kepik-core)
+  │         ├─ Provider transport (Responses / Gemini / Anthropic / Chat)
+  │         ├─ ScopedEffectsToolHost (read / write / edit, dir-fd confined)
+  │         ├─ Subagent executor (nested Engine + own child journal)
+  │         ├─ Context/memory spine (default ON)
+  │         └─ Flat JSONL journal (action -> effect_started -> tool_result)
+  └─ spawns kepik-tui (WS client only -> ProjectionReducer -> M3E Render)
+```
+
+## Key Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `KEPIK_HOME` | `~/.kepik` | Daemon state root (legacy `~/.kern` is explicitly refused). |
+| `KEPIK_EFFECTS` | `off` (daemon) / `project` (`kepik launch`) | Effects posture: `off`, `staged`, `project` (`on` is refused). |
+| `KEPIK_EFFECTS_WORKSPACE` | *(none)* | Disposable workspace required for `staged`; refused under `project`. |
+| `KEPIK_TOOLS` | `read` | Tool availability (`read`, `off`). |
+| `KEPIK_SUBAGENTS` | `off` | Enables model-facing `spawn` tool and child turn execution. |
+| `KEPIK_CONTEXT_SPINE` | `on` | Context & memory spine (enabled by default). |
+| `KEPIK_REVIEW` | `off` | Optional post-turn completion review. |
+| `KEPIK_DAEMON_BIND` / `KEPIK_DAEMON_ENDPOINT` | `127.0.0.1:8791` / `ws://127.0.0.1:8791` | Local daemon loopback bind and client WebSocket endpoint. |
+| `KEPIK_BASE_URL` / `KEPIK_API_KEY` / `KEPIK_MODEL` / `KEPIK_PROTOCOL` | pilot default `gemini-4-neon` | Provider endpoint, auth token, model ID, and wire protocol. |
+| `KEPIK_TUI_PREFS` | `~/.config/kepik/tui.json` | TUI preferences file path. |
+
+## Build & Contract Files
+
+- `release/versions.conf` — single source of protocol (`kepik.ws.v1`), schema version (`1`), and storage contract (`kepik_flat_events_jsonl`), embedded at build time by `kepik-types/build.rs` and `kepik-core/build.rs` (`kepik.version.json`).
+- `docs/research/slop/mechanism-register.json` & `symptom-matrix.json` — verified on every `cargo test` run by `crates/kepik-core/tests/anti_slop_register.rs`.
+
+## Modularization Backlog (Known Monoliths)
+
+The following files exceed 4,000 LOC (production code + large inline test modules) and should be split incrementally when touched during Blocks 1–3:
+- `crates/kepik-core/src/memory/context_assembly.rs` (~17.5k LOC)
+- `crates/kepik-tui/src/reducer.rs` (~9.6k LOC)
+- `crates/kepik-core/src/provider.rs` (~7.2k LOC)
+- `crates/kepik-core/src/memory/workstate_projection.rs` (~6.2k LOC)
+- `crates/kepik-tui/src/render.rs` (~5.9k LOC)
+- `crates/kepik-core/src/storage/native_journal.rs` (~5.9k LOC)
+- `crates/kepik-daemon/src/daemon.rs` (~5.0k LOC) & `daemon/tests.rs` (~7.9k LOC)
+- `crates/kepik-tui/src/app.rs` (~4.9k LOC) & `tests/pty.rs` (~6.0k LOC)
+- `crates/kepik-core/src/engine.rs` (~4.2k LOC)

@@ -1,0 +1,164 @@
+{
+ "ledger_origin_gate": {
+  "assistant_claims": {
+   "span": [
+    {
+     "n": 1,
+     "kind": "assistant",
+     "text": "I decided to rewrite the parser and I fixed the tokenizer."
+    }
+   ],
+   "ledger": [
+    {
+     "n": 1,
+     "kind": "assistant",
+     "decisions": [],
+     "claims": [
+      "I decided to rewrite the parser and I fixed the tokenizer."
+     ],
+     "artifacts": [],
+     "open_threads": [],
+     "errors": 0,
+     "requests": 0,
+     "text": "I decided to rewrite the parser and I fixed the tokenizer."
+    }
+   ]
+  },
+  "tool_result_receipt": {
+   "span": [
+    {
+     "n": 1,
+     "kind": "tool_result",
+     "text": "decided to write the artifact to build/kern-9.9.9.py and it succeeded"
+    }
+   ],
+   "ledger": [
+    {
+     "n": 1,
+     "kind": "tool_result",
+     "decisions": [
+      "decided to write the artifact to build/kern-9.9.9.py and it succeeded"
+     ],
+     "claims": [],
+     "artifacts": [
+      "build/kern-9.9.9.py"
+     ],
+     "open_threads": [],
+     "errors": 0,
+     "requests": 0,
+     "text": "decided to write the artifact to build/kern-9.9.9.py and it succeeded"
+    }
+   ]
+  },
+  "user_and_note": {
+   "span": [
+    {
+     "n": 1,
+     "kind": "user",
+     "text": "Always keep responses under 500 tokens and never edit .env."
+    },
+    {
+     "n": 2,
+     "kind": "note",
+     "text": "Decision: use sqlite for the cache layer."
+    }
+   ],
+   "ledger": [
+    {
+     "n": 1,
+     "kind": "user",
+     "decisions": [
+      "Always keep responses under 500 tokens and never edit .env."
+     ],
+     "claims": [],
+     "artifacts": [],
+     "open_threads": [],
+     "errors": 0,
+     "requests": 0,
+     "text": "Always keep responses under 500 tokens and never edit .env."
+    },
+    {
+     "n": 2,
+     "kind": "note",
+     "decisions": [
+      "Decision: use sqlite for the cache layer."
+     ],
+     "claims": [],
+     "artifacts": [],
+     "open_threads": [],
+     "errors": 0,
+     "requests": 0,
+     "text": "Decision: use sqlite for the cache layer."
+    }
+   ]
+  },
+  "claims_only_serialized": {
+   "span": [
+    {
+     "n": 1,
+     "kind": "assistant",
+     "text": "I chose to defer the migration to next sprint."
+    }
+   ],
+   "ledger": [
+    {
+     "n": 1,
+     "kind": "assistant",
+     "decisions": [],
+     "claims": [
+      "I chose to defer the migration to next sprint."
+     ],
+     "artifacts": [],
+     "open_threads": [],
+     "errors": 0,
+     "requests": 0,
+     "text": "I chose to defer the migration to next sprint."
+    }
+   ]
+  }
+ },
+ "promotion_gate": {
+  "mixed": {
+   "structured": {
+    "decisions": [
+     "Always run migrations before deploy."
+    ],
+    "claims": [
+     "I fixed the race condition in the scheduler."
+    ]
+   },
+   "promoted": 1,
+   "rows": [
+    {
+     "text": "Always run migrations before deploy.",
+     "topic": "decisions",
+     "source": "session:test-sid:fold:0-9"
+    }
+   ]
+  },
+  "claims_only": {
+   "structured": {
+    "decisions": [],
+    "claims": [
+     "I fixed everything."
+    ]
+   },
+   "promoted": 0,
+   "rows": []
+  }
+ },
+ "pinned_passthrough": {
+  "atoms": [
+   {
+    "id": "cccccccccccccc01",
+    "text": "plain fact from an old session",
+    "pinned": false,
+    "ts": 1700000001.0,
+    "source": "manual:unverified",
+    "importance": 1,
+    "access_count": 0,
+    "kind": "semantic"
+   }
+  ]
+ }
+}

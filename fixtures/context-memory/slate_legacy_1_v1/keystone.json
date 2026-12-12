@@ -1,0 +1,1544 @@
+{
+ "probe": "probe_slate_legacy_1.py",
+ "probe_sha256": "cd9f14c0483f597cd222f3637bb747c9dd6ea6aa48bf26302c365e6757a37181",
+ "section": "keystone",
+ "cases": [
+  {
+   "name": "work_objective_only_fallback",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_notes_only_fallback_plus_notes",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "note",
+     "items": [
+      {
+       "id": "n1",
+       "text": "found X"
+      }
+     ]
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": [
+     {
+      "id": "n1",
+      "text": "found X"
+     }
+    ]
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nnotes (durable findings — do NOT re-derive these):\n n1. found X\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "notes (durable findings — do NOT re-derive these):",
+    " n1. found X",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_task_then_todo_empty_typed_plan",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "task",
+     "id": "t1",
+     "status": "pending",
+     "text": "typed task"
+    },
+    {
+     "n": 3,
+     "kind": "todo",
+     "items": [
+      {
+       "status": "pending",
+       "text": "legacy todo"
+      }
+     ]
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": [
+     {
+      "status": "pending",
+      "text": "legacy todo"
+     }
+    ],
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\ntodo:\n   1. legacy todo\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "todo:",
+    "   1. legacy todo",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_todo_typed_nonempty",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "todo",
+     "items": [
+      {
+       "status": "done",
+       "text": "a"
+      },
+      {
+       "status": "active",
+       "text": "b"
+      },
+      {
+       "text": "c"
+      }
+     ]
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": [
+     {
+      "status": "done",
+      "text": "a"
+     },
+     {
+      "status": "active",
+      "text": "b"
+     },
+     {
+      "text": "c"
+     }
+    ],
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nnext:\n - t2 [active] b (ev:2)\n - t3 [pending] c (ev:2)\ntasks:\n > t2. b (ev:2)\n   t3. c (ev:2)\n x t1. a (unverified) (ev:2)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "next:",
+    " - t2 [active] b (ev:2)",
+    " - t3 [pending] c (ev:2)",
+    "tasks:",
+    " > t2. b (ev:2)",
+    "   t3. c (ev:2)",
+    " x t1. a (unverified) (ev:2)",
+    "</work-state>"
+   ],
+   "typed": "next:\n - t2 [active] b (ev:2)\n - t3 [pending] c (ev:2)\ntasks:\n > t2. b (ev:2)\n   t3. c (ev:2)\n x t1. a (unverified) (ev:2)"
+  },
+  {
+   "name": "work_todo_note_typed_nonempty",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "todo",
+     "items": [
+      {
+       "status": "pending",
+       "text": "do"
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "kind": "note",
+     "items": [
+      {
+       "id": "rt1",
+       "text": "found X"
+      }
+     ]
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": [
+     {
+      "status": "pending",
+      "text": "do"
+     }
+    ],
+    "subagents": [],
+    "notes": [
+     {
+      "id": "rt1",
+      "text": "found X"
+     }
+    ]
+   },
+   "note": "",
+   "slate": "<work-state>\nnext:\n - t1 [pending] do (ev:2)\ntasks:\n   t1. do (ev:2)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "next:",
+    " - t1 [pending] do (ev:2)",
+    "tasks:",
+    "   t1. do (ev:2)",
+    "</work-state>"
+   ],
+   "typed": "next:\n - t1 [pending] do (ev:2)\ntasks:\n   t1. do (ev:2)"
+  },
+  {
+   "name": "work_typed_whitespace_space",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "Python truthiness: whitespace body renders verbatim (splitlines may rewrite/exotic boundaries or drop a trailing boundary)",
+   "slate": "<work-state>\n \n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    " ",
+    "</work-state>"
+   ],
+   "typed": " "
+  },
+  {
+   "name": "work_typed_whitespace_two_newlines",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "Python truthiness: whitespace body renders verbatim (splitlines may rewrite/exotic boundaries or drop a trailing boundary)",
+   "slate": "<work-state>\n\n\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "",
+    "",
+    "</work-state>"
+   ],
+   "typed": "\n\n"
+  },
+  {
+   "name": "work_typed_whitespace_vtab_body",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "Python truthiness: whitespace body renders verbatim (splitlines may rewrite/exotic boundaries or drop a trailing boundary)",
+   "slate": "<work-state>\na\nb\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "a",
+    "b",
+    "</work-state>"
+   ],
+   "typed": "a\u000bb"
+  },
+  {
+   "name": "work_typed_whitespace_trailing_newline",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "Python truthiness: whitespace body renders verbatim (splitlines may rewrite/exotic boundaries or drop a trailing boundary)",
+   "slate": "<work-state>\na\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "a",
+    "</work-state>"
+   ],
+   "typed": "a\n"
+  },
+  {
+   "name": "work_typed_whitespace_only_newline_truthy",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "Python truthiness: whitespace body renders verbatim (splitlines may rewrite/exotic boundaries or drop a trailing boundary)",
+   "slate": "<work-state>\n\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "",
+    "</work-state>"
+   ],
+   "typed": "\n"
+  },
+  {
+   "name": "work_typed_whitespace_crlf_trailing",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "Python truthiness: whitespace body renders verbatim (splitlines may rewrite/exotic boundaries or drop a trailing boundary)",
+   "slate": "<work-state>\na\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "a",
+    "</work-state>"
+   ],
+   "typed": "a\r\n"
+  },
+  {
+   "name": "work_typed_whitespace_trailing_cr",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "Python truthiness: whitespace body renders verbatim (splitlines may rewrite/exotic boundaries or drop a trailing boundary)",
+   "slate": "<work-state>\na\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "a",
+    "</work-state>"
+   ],
+   "typed": "a\r"
+  },
+  {
+   "name": "work_render_state_raises_fallback",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_sync_raises_legacy_branch",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nobjective: make fold() abort-safe under a silent provider\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "objective: make fold() abort-safe under a silent provider",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ]
+  },
+  {
+   "name": "legacy_no_work_objective_then_plan",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {},
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nobjective: make fold() abort-safe under a silent provider\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "objective: make fold() abort-safe under a silent provider",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ]
+  },
+  {
+   "name": "legacy_env_workstate_off",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nobjective: make fold() abort-safe under a silent provider\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "objective: make fold() abort-safe under a silent provider",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "legacy_objective_runtime_plan_order",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 3,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 2,
+     "requests_max": 30,
+     "no_effect": 1,
+     "no_effect_max": 40,
+     "steps_since_todo": 2,
+     "plan_stale_max": 0
+    }
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nobjective: make fold() abort-safe under a silent provider\nbudget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "objective: make fold() abort-safe under a silent provider",
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ]
+  },
+  {
+   "name": "work_runtime_midturn_budget_after_plan",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 3,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 2,
+     "requests_max": 30,
+     "no_effect": 1,
+     "no_effect_max": 40,
+     "steps_since_todo": 2,
+     "plan_stale_max": 0
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_runtime_staleness_no_warn",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 3,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 2,
+     "requests_max": 30,
+     "no_effect": 1,
+     "no_effect_max": 40,
+     "steps_since_todo": 10,
+     "plan_stale_max": 30
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 10 steps since the last todo() update (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 10 steps since the last todo() update (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_runtime_staleness_warn",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 3,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 2,
+     "requests_max": 30,
+     "no_effect": 1,
+     "no_effect_max": 40,
+     "steps_since_todo": 20,
+     "plan_stale_max": 30
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 20 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect, plan: 20 steps since the last todo() update ⚠ (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_pressure_critical",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 17,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 0,
+     "requests_max": 0,
+     "no_effect": 0,
+     "no_effect_max": 0,
+     "steps_since_todo": 0,
+     "plan_stale_max": 0
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 17/20 steps, 240s left, 0 requests used (no cap) | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 17/20 steps, 240s left, 0 requests used (no cap) | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_pressure_high",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 15,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 0,
+     "requests_max": 0,
+     "no_effect": 0,
+     "no_effect_max": 0,
+     "steps_since_todo": 0,
+     "plan_stale_max": 0
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 15/20 steps, 240s left, 0 requests used (no cap) | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 15/20 steps, 240s left, 0 requests used (no cap) | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_pressure_none",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 10,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 0,
+     "requests_max": 0,
+     "no_effect": 0,
+     "no_effect_max": 0,
+     "steps_since_todo": 0,
+     "plan_stale_max": 0
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 10/20 steps, 240s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 10/20 steps, 240s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_degradation_banner",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 3,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 2,
+     "requests_max": 30,
+     "no_effect": 1,
+     "no_effect_max": 40,
+     "steps_since_todo": 2,
+     "plan_stale_max": 0
+    },
+    "context_degraded": {
+     "before": 50000,
+     "after": 30000,
+     "available": 32768,
+     "rungs": [
+      "deterministic-episode:0-33",
+      "shrink-bodies:2000",
+      "drop-evidence",
+      "dropped-messages:3"
+     ]
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\ncontext: DEGRADED to fit the window (50000 -> 30000 tokens, allowance 32768); rungs: deterministic-episode:0-33, shrink-bodies:2000, drop-evidence, dropped-messages:3. Older bodies are in scratch, the full journal is on disk — verify state instead of assuming an old step is visible.\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "context: DEGRADED to fit the window (50000 -> 30000 tokens, allowance 32768); rungs: deterministic-episode:0-33, shrink-bodies:2000, drop-evidence, dropped-messages:3. Older bodies are in scratch, the full journal is on disk — verify state instead of assuming an old step is visible.",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "work_deepthink_open",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "seconds": 300,
+     "seconds_left": 250
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\nbudget: 0 steps so far (no hard cap this turn), 250s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)\n<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=250\nexit: propose candidates\n</deep-phases>\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "budget: 0 steps so far (no hard cap this turn), 250s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: propose candidates",
+    "</deep-phases>",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "bare_session_work_empty_events_fallback",
+   "events": [],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "bare_session_no_work_empty_events",
+   "events": [],
+   "raises": null,
+   "runtime": {},
+   "scan": {
+    "objective": "",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ]
+  },
+  {
+   "name": "legacy_objective_only",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": {},
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nobjective: make fold() abort-safe under a silent provider\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "objective: make fold() abort-safe under a silent provider",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ]
+  },
+  {
+   "name": "work_subagents_present_no_fallback",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "subagent_spawn",
+     "handle": "sub_1",
+     "task": "read the doc"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [
+     "sub_1"
+    ],
+    "notes": []
+   },
+   "note": "Part-2 section: the subagents block renders after plan; the fallback is suppressed by `elif not subagents`",
+   "slate": "<work-state>\nsubagents:\n  … sub_1: running (read the doc)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "subagents:",
+    "  … sub_1: running (read the doc)",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "scan_last_todo_and_note_win",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "todo",
+     "items": [
+      {
+       "status": "pending",
+       "text": "first"
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "kind": "todo",
+     "items": [
+      {
+       "status": "pending",
+       "text": "second"
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "kind": "note",
+     "items": [
+      {
+       "id": "a",
+       "text": "A"
+      }
+     ]
+    },
+    {
+     "n": 5,
+     "kind": "note",
+     "items": [
+      {
+       "id": "b",
+       "text": "B"
+      }
+     ]
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": [
+     {
+      "status": "pending",
+      "text": "second"
+     }
+    ],
+    "subagents": [],
+    "notes": [
+     {
+      "id": "b",
+      "text": "B"
+     }
+    ]
+   },
+   "note": "",
+   "slate": "<work-state>\ntodo:\n   1. second\nnotes (durable findings — do NOT re-derive these):\n b. B\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "todo:",
+    "   1. second",
+    "notes (durable findings — do NOT re-derive these):",
+    " b. B",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "scan_note_text_without_items_no_notes",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "note",
+     "text": "tool completion text"
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "work": "FakeWork"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ],
+   "typed": ""
+  },
+  {
+   "name": "session_none_objective_plan",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    }
+   ],
+   "raises": null,
+   "runtime": null,
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": null,
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nobjective: make fold() abort-safe under a silent provider\n(no plan yet — multi-step? set one with todo())\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "objective: make fold() abort-safe under a silent provider",
+    "(no plan yet — multi-step? set one with todo())",
+    "</work-state>"
+   ]
+  },
+  {
+   "name": "work_typed_nonempty_runtime_after_typed",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "todo",
+     "items": [
+      {
+       "status": "active",
+       "text": "work"
+      }
+     ]
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "steps": 20,
+     "step": 3,
+     "seconds": 300,
+     "seconds_left": 240,
+     "requests": 2,
+     "requests_max": 30,
+     "no_effect": 1,
+     "no_effect_max": 40,
+     "steps_since_todo": 2,
+     "plan_stale_max": 0
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": [
+     {
+      "status": "active",
+      "text": "work"
+     }
+    ],
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nnext:\n - t1 [active] work (ev:2)\ntasks:\n > t1. work (ev:2)\nbudget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "next:",
+    " - t1 [active] work (ev:2)",
+    "tasks:",
+    " > t1. work (ev:2)",
+    "budget: 3/20 steps, 240s left, 2/30 requests, 1/40 steps without a verified effect (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "</work-state>"
+   ],
+   "typed": "next:\n - t1 [active] work (ev:2)\ntasks:\n > t1. work (ev:2)"
+  },
+  {
+   "name": "work_typed_nonempty_deepthink_after_typed",
+   "events": [
+    {
+     "n": 0,
+     "kind": "meta",
+     "cwd": null,
+     "parent": null,
+     "model": null
+    },
+    {
+     "n": 1,
+     "kind": "objective",
+     "text": "make fold() abort-safe under a silent provider"
+    },
+    {
+     "n": 2,
+     "kind": "todo",
+     "items": [
+      {
+       "status": "active",
+       "text": "work"
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "kind": "dt_phase",
+     "run": "r1",
+     "phase": "frame",
+     "task": "prove it",
+     "k": 0,
+     "probes_allowed": 0,
+     "seconds_allowed": 0,
+     "ts": 1799999990.0
+    }
+   ],
+   "raises": null,
+   "runtime": {
+    "turn_budget": {
+     "seconds": 300,
+     "seconds_left": 250
+    },
+    "work": "<WorkState>"
+   },
+   "scan": {
+    "objective": "make fold() abort-safe under a silent provider",
+    "todo": [
+     {
+      "status": "active",
+      "text": "work"
+     }
+    ],
+    "subagents": [],
+    "notes": []
+   },
+   "note": "",
+   "slate": "<work-state>\nnext:\n - t1 [active] work (ev:2)\ntasks:\n > t1. work (ev:2)\nbudget: 0 steps so far (no hard cap this turn), 250s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)\n<deep-phases>\nphase: frame · probed=0 · probes_left=0 · seconds_left=250\nexit: propose candidates\n</deep-phases>\n</work-state>",
+   "slate_lines": [
+    "<work-state>",
+    "next:",
+    " - t1 [active] work (ev:2)",
+    "tasks:",
+    " > t1. work (ev:2)",
+    "budget: 0 steps so far (no hard cap this turn), 250s left, 0 requests used (no cap) (verified effect = a write/edit or a passing test; todo/note do not count)",
+    "<deep-phases>",
+    "phase: frame · probed=0 · probes_left=0 · seconds_left=250",
+    "exit: propose candidates",
+    "</deep-phases>",
+    "</work-state>"
+   ],
+   "typed": "next:\n - t1 [active] work (ev:2)\ntasks:\n > t1. work (ev:2)"
+  }
+ ]
+}

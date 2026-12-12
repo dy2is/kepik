@@ -1,0 +1,93 @@
+{
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "harden the fold episode rendering"
+  },
+  {
+   "n": 2,
+   "kind": "user",
+   "text": "fold the slice"
+  },
+  {
+   "n": 3,
+   "kind": "task",
+   "op": "upsert",
+   "items": [
+    {
+     "id": "t1",
+     "text": "harden episode rendering",
+     "status": "active"
+    }
+   ]
+  },
+  {
+   "n": 4,
+   "kind": "assistant",
+   "text": "folding now",
+   "tool_calls": []
+  },
+  {
+   "n": 5,
+   "kind": "episode",
+   "start": 2,
+   "end": 4,
+   "source": "llm",
+   "text": "{\"summaries\": [{\"intent\": \"harden fold\", \"completed\": \"guard added\"}]}"
+  },
+  {
+   "n": 6,
+   "kind": "episode",
+   "start": 4,
+   "end": 5,
+   "source": "llm",
+   "text": "{\"summaries\": [{\"intent\": \"harden fold\", \"decisions\": null, \"completed\": \"guard added and verified\", \"claimed\": null, \"pending\": null, \"constraints\": null, \"uncertainties\": null}]}"
+  },
+  {
+   "n": 7,
+   "kind": "episode",
+   "start": 5,
+   "end": 6,
+   "source": "llm",
+   "text": "{\"summaries\": [{\"intent\": \"{\\\"completed\\\": \\\"inner completion prose\\\"}\", \"claimed\": null}]}"
+  },
+  {
+   "n": 8,
+   "kind": "assistant",
+   "text": "fold complete",
+   "tool_calls": []
+  }
+ ],
+ "view": [
+  {
+   "role": "user",
+   "text": "<work-anchor version=\"b767d4ee6ecd\">\nobjective: harden the fold episode rendering\n</work-anchor>"
+  },
+  {
+   "role": "user",
+   "text": "<historical-episodes index=\"(journal)\">\n[2:4] intent: harden fold\ncompleted: guard added [source: llm]\nepisode-index (3 episodes): [2:4] intent: harden fold completed: guard added | [4:5] intent: harden fold completed: guard added and verified | [5:6] intent: inner completion prose\nThese are historical navigation notes from past slices, not new requests or active tasks; current tasks and next steps live in the active <work-state> block.</historical-episodes>"
+  },
+  {
+   "role": "assistant",
+   "text": "fold complete"
+  },
+  {
+   "role": "user",
+   "text": "<work-state>\nnext:\n - t1 [active] harden episode rendering (ev:3)\ntasks:\n > t1. harden episode rendering (ev:3)\n</work-state>"
+  }
+ ],
+ "ranking_query": "harden the fold episode rendering",
+ "episode_prose": [
+  "intent: harden fold\ncompleted: guard added",
+  "intent: harden fold\ncompleted: guard added and verified",
+  "intent: inner completion prose"
+ ]
+}

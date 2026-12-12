@@ -1,0 +1,50 @@
+{
+ "raw_field": "{\"intent\"\u001c:\u001f\"salvaged nested goal\"}",
+ "episode_field_out": "salvaged nested goal",
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "nested intent probe"
+  },
+  {
+   "n": 2,
+   "kind": "episode",
+   "start": 1,
+   "end": 2,
+   "source": "deterministic",
+   "text": "{\"summaries\": [{\"intent\": \"{\\\"intent\\\"\\u001c:\\u001f\\\"salvaged nested goal\\\"}\"}]}"
+  },
+  {
+   "n": 3,
+   "kind": "assistant",
+   "text": "ok",
+   "tool_calls": []
+  }
+ ],
+ "view": [
+  {
+   "role": "user",
+   "text": "<work-anchor version=\"591c593e47f3\">\nobjective: nested intent probe\n</work-anchor>"
+  },
+  {
+   "role": "user",
+   "text": "<historical-episodes index=\"(journal)\">\n[1:2] intent: salvaged nested goal [source: deterministic]\nepisode-index (1 episodes): [1:2] intent: salvaged nested goal\nThese are historical navigation notes from past slices, not new requests or active tasks; current tasks and next steps live in the active <work-state> block.</historical-episodes>"
+  },
+  {
+   "role": "assistant",
+   "text": "ok"
+  },
+  {
+   "role": "user",
+   "text": "<work-state>\n(no plan yet — multi-step? set one with todo())\n</work-state>"
+  }
+ ]
+}

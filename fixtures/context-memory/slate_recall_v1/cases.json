@@ -1,0 +1,240 @@
+{
+ "cases": {
+  "deadend_absorbed": {
+   "deadend_keys": [
+    "pytest tests test_flaky py q"
+   ],
+   "deadend_keys_norm": [
+    "pytest tests test_flaky py q"
+   ],
+   "objective": "fix pytest tests/test_flaky.py before the prod-eu release",
+   "objective_norm": "fix pytest tests/test_flaky.py before the prod-eu release",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [deploy] the release target is prod-eu [source:session:<SID>:model-note]"
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [deploy] the release target is prod-eu [source:session:<SID>:model-note]"
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [deploy] the release target is prod-eu [source:session:<SID>:model-note]\nnote:<NOTE_ID> [dead-end] dead-end: pytest tests/test_flaky.py -q → FAILED (boom) [source:receipt]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [deploy] the release target is prod-eu [source:session:<SID>:model-note]\nnote:<NOTE_ID> [dead-end] dead-end: pytest tests/test_flaky.py -q → FAILED (boom) [source:receipt]"
+  },
+  "deadend_exempt_tool": {
+   "deadend_keys": [],
+   "deadend_keys_norm": [],
+   "ledger_exempt": [
+    "deepthink",
+    "memory",
+    "note",
+    "todo"
+   ],
+   "ledger_exempt_norm": [
+    "deepthink",
+    "memory",
+    "note",
+    "todo"
+   ],
+   "objective": "todo status done flaky suite",
+   "objective_norm": "todo status done flaky suite",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames."
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames."
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [dead-end] dead-end: todo {\"id\": \"t1\", \"status\": \"done\"} → FAILED [source:receipt]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [dead-end] dead-end: todo {\"id\": \"t1\", \"status\": \"done\"} → FAILED [source:receipt]"
+  },
+  "deadend_tag_without_colon_passes": {
+   "deadend_keys": [],
+   "deadend_keys_norm": [],
+   "objective": "pytest suite failed twice",
+   "objective_norm": "pytest suite failed twice",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [dead-end] pytest suite failed twice on the same test [source:session:<SID>:model-note]"
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [dead-end] pytest suite failed twice on the same test [source:session:<SID>:model-note]"
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [dead-end] pytest suite failed twice on the same test [source:session:<SID>:model-note]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [dead-end] pytest suite failed twice on the same test [source:session:<SID>:model-note]"
+  },
+  "empty_objective": {
+   "output": [],
+   "output_norm": [],
+   "search_raw": "(no matching memory)",
+   "search_raw_norm": "(no matching memory)"
+  },
+  "legacy_md_candidates": {
+   "memory_root": "<HOME>/memory/<MEM_NS>",
+   "memory_root_norm": "<HOME>/memory/<MEM_NS>",
+   "objective": "legacy markdown token zeta-unique-token",
+   "objective_norm": "legacy markdown token zeta-unique-token",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " legacy:notes.md:2: zeta-unique-token marks the legacy atom"
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " legacy:notes.md:2: zeta-unique-token marks the legacy atom"
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nlegacy:notes.md:2: zeta-unique-token marks the legacy atom",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nlegacy:notes.md:2: zeta-unique-token marks the legacy atom"
+  },
+  "memory_miss": {
+   "output": [],
+   "output_norm": [],
+   "search_raw": "(no matching memory)",
+   "search_raw_norm": "(no matching memory)"
+  },
+  "no_cwd": {
+   "events": [
+    {
+     "kind": "objective",
+     "text": "fileslate ledger"
+    }
+   ],
+   "output": [],
+   "output_norm": [],
+   "search_raw": "(no matching memory)",
+   "search_raw_norm": "(no matching memory)"
+  },
+  "no_session": {
+   "output": [],
+   "output_norm": []
+  },
+  "o1_channel": {
+   "absent_injected": true,
+   "memory_line": "note:<NOTE_ID> [deploy] decided the release target is prod-eu-42 [source:user]",
+   "memory_line_norm": "note:<NOTE_ID> [deploy] decided the release target is prod-eu-42 [source:user]",
+   "out_absent_injected": [
+    "<recalled memory (deterministic)>\n- [user] [semantic] decided the release target is prod-eu-42\n</recalled>"
+   ],
+   "out_absent_injected_norm": [
+    "<recalled memory (deterministic)>\n- [user] [semantic] decided the release target is prod-eu-42\n</recalled>"
+   ],
+   "out_present_injected": [],
+   "out_present_injected_norm": [],
+   "present_injected": false,
+   "slate_present": "<work-state>\nnext:\n- decide the release target\nmemory-recall (auto-surfaced, BM25, capped at 3):\n note:<NOTE_ID> [deploy] decided the release target is prod-eu-42 [source:user]\n</work-state>",
+   "slate_present_norm": "<work-state>\nnext:\n- decide the release target\nmemory-recall (auto-surfaced, BM25, capped at 3):\n note:<NOTE_ID> [deploy] decided the release target is prod-eu-42 [source:user]\n</work-state>"
+  },
+  "scan_notes_last_event": {
+   "notes": [
+    {
+     "id": "9",
+     "text": "last note only"
+    }
+   ],
+   "objective": "between",
+   "objective_norm": "between",
+   "output": [],
+   "output_norm": []
+  },
+  "seven_hits_max_results6": {
+   "objective": "regression suite owner pytest gate",
+   "objective_norm": "regression suite owner pytest gate",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [owners] regression suite owner 6 owns the pytest gate [source:session:<SID>:model-note]",
+    " note:<NOTE_ID> [owners] regression suite owner 5 owns the pytest gate [source:session:<SID>:model-note]"
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [owners] regression suite owner 6 owns the pytest gate [source:session:<SID>:model-note]",
+    " note:<NOTE_ID> [owners] regression suite owner 5 owns the pytest gate [source:session:<SID>:model-note]"
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [owners] regression suite owner 6 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 5 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 4 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 3 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 2 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 1 owns the pytest gate [source:session:<SID>:model-note]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [owners] regression suite owner 6 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 5 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 4 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 3 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 2 owns the pytest gate [source:session:<SID>:model-note]\nnote:<NOTE_ID> [owners] regression suite owner 1 owns the pytest gate [source:session:<SID>:model-note]"
+  },
+  "single_hit": {
+   "objective": "investigate the fileslate ledger",
+   "objective_norm": "investigate the fileslate ledger",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [fileslate] fileslate is the session file-knowledge ledger: it remembers which range of which file the model has read [source:session:<SID>:model-note]"
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [fileslate] fileslate is the session file-knowledge ledger: it remembers which range of which file the model has read [source:session:<SID>:model-note]"
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [fileslate] fileslate is the session file-knowledge ledger: it remembers which range of which file the model has read [source:session:<SID>:model-note]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [fileslate] fileslate is the session file-knowledge ledger: it remembers which range of which file the model has read [source:session:<SID>:model-note]"
+  },
+  "six_hits_cap3": {
+   "fresh_line_count": 3,
+   "objective": "deploy target for the release",
+   "objective_norm": "deploy target for the release",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [deploy] deploy target number 5 is cluster-5 for the release train [source:session:<SID>:model-note]",
+    " note:<NOTE_ID> [deploy] deploy target number 4 is cluster-4 for the release train [source:session:<SID>:model-note]"
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [deploy] deploy target number 5 is cluster-5 for the release train [source:session:<SID>:model-note]",
+    " note:<NOTE_ID> [deploy] deploy target number 4 is cluster-4 for the release train [source:session:<SID>:model-note]"
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [deploy] deploy target number 5 is cluster-5 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 4 is cluster-4 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 3 is cluster-3 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 2 is cluster-2 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 1 is cluster-1 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 0 is cluster-0 for the release train [source:session:<SID>:model-note]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [deploy] deploy target number 5 is cluster-5 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 4 is cluster-4 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 3 is cluster-3 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 2 is cluster-2 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 1 is cluster-1 for the release train [source:session:<SID>:model-note]\nnote:<NOTE_ID> [deploy] deploy target number 0 is cluster-0 for the release train [source:session:<SID>:model-note]"
+  },
+  "visible_note_natural_text_no_dedup": {
+   "note_text": "the release artifact lives in build/kern-9.9.9.py",
+   "note_text_norm": "the release artifact lives in build/kern-9.9.9.py",
+   "objective": "release artifact build directory",
+   "objective_norm": "release artifact build directory",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [artifact] the release artifact lives in build/kern-9.9.9.py [source:session:<SID>:model-note]"
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.",
+    " note:<NOTE_ID> [artifact] the release artifact lives in build/kern-9.9.9.py [source:session:<SID>:model-note]"
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [artifact] the release artifact lives in build/kern-9.9.9.py [source:session:<SID>:model-note]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [artifact] the release artifact lives in build/kern-9.9.9.py [source:session:<SID>:model-note]"
+  },
+  "visible_note_prefix_match": {
+   "note_text": "note:<NOTE_ID> [artifact] the release artifact lives in b",
+   "note_text_norm": "note:<NOTE_ID> [artifact] the release artifact lives in b",
+   "objective": "release artifact build directory",
+   "objective_norm": "release artifact build directory",
+   "output": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames."
+   ],
+   "output_norm": [
+    "memory-recall (auto-surfaced, BM25, capped at 3):",
+    " SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames."
+   ],
+   "search_raw": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [artifact] the release artifact lives in build/kern-9.9.9.py [source:session:<SID>:model-note]",
+   "search_raw_norm": "SQLite notes: read the full record with memory(action=\"read\", path=\"note:<id>\"). These identifiers are not Markdown filenames.\nnote:<NOTE_ID> [artifact] the release artifact lives in build/kern-9.9.9.py [source:session:<SID>:model-note]"
+  }
+ },
+ "env": {
+  "KERN_LOCAL": "1",
+  "KERN_SANDBOX": "0",
+  "python": "3.14.10"
+ },
+ "generated_by": "oracle/probe_slate_recall.py",
+ "section": "_slate_recall (kern/pager.py:758-805)"
+}

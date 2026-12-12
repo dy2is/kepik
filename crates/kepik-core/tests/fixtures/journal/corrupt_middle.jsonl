@@ -1,0 +1,3 @@
+{"n":0,"ts":1,"kind":"user","text":"valid prefix"}
+not-json
+{"n":2,"ts":3,"kind":"assistant","text":"valid suffix"}

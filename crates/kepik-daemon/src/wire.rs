@@ -1,0 +1,1945 @@
+//! Wire projection: translating engine events into client-facing frames and
+//! deriving per-session summaries from the journal.
+
+use kepik_core::engine_event::PhaseObservation;
+use kepik_core::journal::{Journal, JournalEvent};
+use kepik_core::provider::ProviderEvent;
+use kepik_core::{EngineEvent, TurnPhase};
+use kepik_types::{
+    SessionSnapshot, SessionSummary, SubagentProgressEvent, SubagentReportEnvelope,
+    SubagentSpawnEvent, SubagentSteerEvent, TerritoryLease, WireEvent, EVENT_SUBAGENT_PROGRESS,
+    EVENT_SUBAGENT_REPORT, EVENT_SUBAGENT_SPAWN, EVENT_SUBAGENT_STEER,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) fn next_event_n(sequence: &Mutex<BTreeMap<String, u64>>, session_id: &str) -> u64 {
+    let mut sequences = sequence.lock().expect("event sequence lock poisoned");
+    let next = sequences.entry(session_id.to_owned()).or_insert(0);
+    *next = next.saturating_add(1);
+    *next
+}
+
+pub(crate) fn summary_from_journal(
+    session_id: &str,
+    journal: &Journal,
+    meta: &Map<String, Value>,
+) -> SessionSummary {
+    let last_event_n = journal
+        .read_all()
+        .ok()
+        .and_then(|events| events.last().and_then(|event| event.n()))
+        .unwrap_or_default();
+    SessionSummary {
+        session_id: session_id.into(),
+        cwd: meta.get("cwd").and_then(Value::as_str).unwrap_or("").into(),
+        title: meta
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .into(),
+        model: meta
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
+        owner: None,
+        view_only: false,
+        running: journal.turn_is_open(),
+        last_event_n,
+    }
+}
+
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+pub(crate) fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+pub(crate) fn session_id_from<'a>(params: &'a Value, method: &str) -> io::Result<&'a str> {
+    params
+        .get("session_id")
+        .or_else(|| params.get("session"))
+        .or_else(|| params.get("sid"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(format!("{method} requires session")))
+}
+
+pub(crate) fn event_to_wire(
+    session_id: &str,
+    event: EngineEvent,
+    sequence: &Mutex<BTreeMap<String, u64>>,
+    turn_id: Option<&str>,
+) -> Option<WireEvent> {
+    let (kind, mut payload) = match event {
+        EngineEvent::TurnStarted {
+            turn_id,
+            context_boundary_n,
+        } => (
+            "turn_start",
+            json!({"turn_id": turn_id, "context_boundary_n": context_boundary_n}),
+        ),
+        EngineEvent::Phase(PhaseObservation {
+            phase: TurnPhase::Complete | TurnPhase::Failed,
+            ..
+        }) => return None,
+        // H1 (engine observation layer): the phase match grows exhaustively,
+        // but the wire vocabulary stays frozen at the three legacy names the
+        // shipped client understands. Journal_n/receipt_count and the richer
+        // observation names are an engine-level contract (kepik-core) and are
+        // not projected to the wire yet, so a frozen client never receives an
+        // unknown phase string; adopting them in the UI is later M8 work.
+        EngineEvent::Phase(observation) => (
+            "phase",
+            json!({"phase": match observation.phase {
+                TurnPhase::Starting => "starting",
+                TurnPhase::Streaming => "streaming",
+                TurnPhase::Finalizing => "finalizing",
+                TurnPhase::Idle
+                | TurnPhase::Boundary
+                | TurnPhase::Preparing
+                | TurnPhase::ToolBatch
+                | TurnPhase::Execute
+                | TurnPhase::ReviewDeepThink
+                | TurnPhase::Closing => return None,
+                TurnPhase::Complete | TurnPhase::Failed => unreachable!(),
+            }}),
+        ),
+        EngineEvent::UserAccepted { text, event_n } => {
+            ("user", json!({"text": text, "accepted_event_n": event_n}))
+        }
+        EngineEvent::AssistantDelta { text } => ("text", json!({"text": text})),
+        EngineEvent::AssistantCommitted { text } => ("assistant_committed", json!({"text": text})),
+        // P4 (note-ownership): an engine-emitted announcement. The wire kind
+        // is `"note"` with the bare `{"text": ...}` payload; the shipped TUI
+        // has no render arm yet (unknown kinds are dropped), so rendering
+        // rides M10 as a recorded deferral. `stream_spool_kind` stays
+        // thinking/text/tool/result, so note frames never enter the spool.
+        EngineEvent::Note { text } => ("note", json!({"text": text})),
+        EngineEvent::ToolCall {
+            call_id,
+            name,
+            arguments,
+        } => (
+            "tool",
+            json!({"call_id": call_id, "tool": name, "arguments": arguments}),
+        ),
+        EngineEvent::ToolResult(result) => (
+            "result",
+            json!({
+                "call_id": result.call_id,
+                "tool": result.name,
+                "status": result.status,
+                "executed": result.executed,
+                "text": result.text,
+                "receipt_id": result.receipt_id,
+                "error_kind": result.error_kind,
+                "meta": result.meta,
+            }),
+        ),
+        // B4(b4): the engine owns live children. Its durable `subagent_spawn` /
+        // `subagent_finish` rows are projected onto the live wire under the
+        // journal's own kind names, so a client can correlate the frame with
+        // replay. The frame carries the ENGINE's facts (child session, mode,
+        // resolved caps); the daemon's vNext RPC registry is not consulted.
+        EngineEvent::SubagentSpawn {
+            handle,
+            child_session_id,
+            task,
+            objective,
+            deliverable,
+            model,
+            mode,
+            max_steps,
+            timeout_s,
+            max_tokens,
+        } => (
+            "subagent_spawn",
+            json!({
+                "session_id": child_session_id,
+                "handle": handle,
+                "task": task,
+                "objective": objective,
+                "deliverable": deliverable,
+                "model": model,
+                "mode": mode,
+                "max_steps": max_steps,
+                "timeout_s": timeout_s,
+                "max_tokens": max_tokens,
+                "source": "engine",
+            }),
+        ),
+        EngineEvent::SubagentProgress {
+            handle,
+            child_session_id,
+            step_n,
+            tokens_used,
+            status,
+            active_tool,
+        } => (
+            "subagent_progress",
+            json!({
+                "session_id": child_session_id,
+                "handle": handle,
+                "step_n": step_n,
+                "tokens_used": tokens_used,
+                "status": status,
+                "active_tool": active_tool,
+                "source": "engine",
+            }),
+        ),
+        EngineEvent::SubagentFinish {
+            handle,
+            child_session_id,
+            status,
+            report_ok,
+            error,
+        } => (
+            "subagent_finish",
+            json!({
+                "session_id": child_session_id,
+                "handle": handle,
+                "status": status,
+                "report_ok": report_ok,
+                "error": error,
+                "source": "engine",
+            }),
+        ),
+        EngineEvent::SteeringInjected { .. } => return None,
+        // F6a4 — the request-scoped context observation of the current attempt.
+        // The frame keeps the journal's own kind name for its stage
+        // (`provider_request` when the attempt starts, `provider_done` when its
+        // observation is complete), so a client correlates the live copy with
+        // the durable row that made it true. It travels as a LIVE frame with no
+        // `journal_n`: the durable row is replayed on its own, and letting a
+        // context frame move the client's replay cursor could skip transcript
+        // rows the client has not seen.
+        EngineEvent::ProviderContext {
+            stage,
+            request_id,
+            turn_id,
+            context_n,
+            model,
+            context_window,
+            context_usage,
+        } => {
+            let mut payload = json!({
+                "request_id": request_id,
+                "turn_id": turn_id,
+                "context_n": context_n,
+                "model": model,
+            });
+            let fields = payload
+                .as_object_mut()
+                .expect("context frame payload is an object");
+            if let Some(window) = context_window {
+                fields.insert("context_window".into(), Value::from(window));
+            }
+            if let Some(usage) = context_usage {
+                fields.insert(
+                    "context_usage".into(),
+                    serde_json::to_value(usage).expect("ContextUsage serializes to JSON"),
+                );
+            }
+            (stage.as_str(), payload)
+        }
+        EngineEvent::Error { message } => ("error", json!({"message": message, "terminal": true})),
+        EngineEvent::TurnEnded { reason } => {
+            let status = match reason.as_str() {
+                "done" => "done",
+                "interrupted" => "cancelled",
+                "budget" => "budget",
+                _ => "error",
+            };
+            ("turn_end", json!({"reason": reason, "status": status}))
+        }
+        EngineEvent::ThinkingSummaryDelta { request_id, text } => (
+            "thinking",
+            json!({"text": text, "summary": true, "response_id": request_id}),
+        ),
+        EngineEvent::Provider(ProviderEvent::Artifact(value)) => {
+            ("artifact", json!({"value": value}))
+        }
+        EngineEvent::Provider(ProviderEvent::FinishMetadata(value)) => {
+            ("finish_metadata", json!({"value": value}))
+        }
+        EngineEvent::Provider(ProviderEvent::Usage(usage)) => (
+            "usage",
+            json!({
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                "raw": usage.raw,
+            }),
+        ),
+        EngineEvent::Provider(ProviderEvent::Error(message)) => {
+            ("error", json!({"message": message, "terminal": false}))
+        }
+        EngineEvent::Provider(_) => return None,
+        EngineEvent::DeepThink(dt) => {
+            let mut payload = if dt.payload.is_object() {
+                dt.payload.clone()
+            } else {
+                json!({ "value": dt.payload })
+            };
+            if let Some(object) = payload.as_object_mut() {
+                object
+                    .entry("phase")
+                    .or_insert_with(|| Value::String(dt.phase.clone()));
+                object
+                    .entry("run")
+                    .or_insert_with(|| Value::String(dt.run.clone()));
+                object
+                    .entry("schema")
+                    .or_insert_with(|| Value::String(dt.schema.to_owned()));
+            }
+            if let Some(turn_id) = turn_id {
+                if let Some(object) = payload.as_object_mut() {
+                    object
+                        .entry("turn_id")
+                        .or_insert_with(|| Value::String(turn_id.into()));
+                }
+            }
+            let n = next_event_n(sequence, session_id);
+            return Some(WireEvent::live(session_id, n, dt.kind.as_str(), payload));
+        }
+    };
+    if let Some(turn_id) = turn_id {
+        if let Some(object) = payload.as_object_mut() {
+            object
+                .entry("turn_id")
+                .or_insert_with(|| Value::String(turn_id.into()));
+        }
+    }
+    let n = next_event_n(sequence, session_id);
+    if kind == "user" {
+        // The accepted prompt's durable identity is its journal row, not this
+        // socket's transport sequence. The replay path maps the same row with
+        // `e_journal_{session}_{n}`; giving the live copy the same identity
+        // lets a reconnect replay dedupe against the live bubble instead of
+        // painting one accepted prompt twice (dossier r8).
+        if let Some(accepted) = payload.get("accepted_event_n").and_then(Value::as_u64) {
+            let mut wire = WireEvent::live(session_id, n, kind, payload);
+            wire.journal_n = Some(accepted);
+            wire.server_event_id = Some(format!("e_journal_{session_id}_{accepted}"));
+            return Some(wire);
+        }
+    }
+    Some(WireEvent::live(session_id, n, kind, payload))
+}
+
+/// F6a4 — the provider attempt that is CURRENT at attach time, projected from
+/// the same durable prefix the replay is built from.
+///
+/// The newest `provider_request` row names the attempt (its request, turn, and
+/// model). A `provider_done` row that follows it and carries the SAME request
+/// id is that attempt's completion; only then are its reported input and the
+/// window frozen at dispatch projected. A completion that reports no input, a
+/// request still in flight, or a completion whose limits were not attributable
+/// leaves those fields absent, so a reconnecting client shows "no reported
+/// input" instead of borrowing another attempt's numbers. A replay suffix that
+/// starts below the request row still receives this identity, which is the
+/// whole point of carrying it beside the replay.
+pub(crate) fn current_context_projection(
+    events: &[kepik_core::journal::JournalEvent],
+) -> Option<Value> {
+    let (position, request) = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, event)| event.kind() == Some("provider_request"))?;
+    let request_id = request
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let request_model = request.get("model").and_then(Value::as_str);
+    let request_turn = request.get("turn_id").and_then(Value::as_str);
+    let context_n = request.n()?;
+
+    // A request is no longer current once a newer turn or model boundary was
+    // durably entered without a replacement request. This prevents a
+    // completed A request from being resurrected after A -> B, A -> A, or a
+    // cancelled turn that never reached provider dispatch. The boundary scan
+    // is deliberately over the full journal, not the replay suffix.
+    if events[position + 1..]
+        .iter()
+        .any(|event| match event.kind() {
+            Some("turn_start") => true,
+            Some("meta") if event.get("model").is_some() => true,
+            _ => false,
+        })
+    {
+        return None;
+    }
+
+    let mut context = json!({
+        "request_id": request_id,
+        "turn_id": request.get("turn_id").and_then(Value::as_str),
+        "context_n": context_n,
+        "model": request_model,
+    });
+    let completion = events[position + 1..].iter().find(|event| {
+        event.kind() == Some("provider_done")
+            && event.get("request_id").and_then(Value::as_str) == Some(request_id)
+            && event.get("turn_id").and_then(Value::as_str) == request_turn
+            && event.get("model").and_then(Value::as_str) == request_model
+            && event.get("context_n").and_then(Value::as_u64) == Some(context_n)
+    });
+    if let Some(completion) = completion {
+        let fields = context
+            .as_object_mut()
+            .expect("context projection is an object");
+        if let Some(usage) = completion.get("context_usage") {
+            fields.insert("context_usage".into(), usage.clone());
+        }
+        if let Some(window) = completion.get("context_window") {
+            fields.insert("context_window".into(), window.clone());
+        }
+    }
+    Some(context)
+}
+
+pub(crate) fn stream_spool_kind(event: &str) -> Option<&'static str> {
+    match event {
+        "thinking" => Some("stream_thinking"),
+        "text" => Some("stream_text"),
+        "tool" => Some("stream_tool"),
+        "result" => Some("stream_result"),
+        _ => None,
+    }
+}
+
+pub(crate) fn persist_stream_projection(
+    kepik_home: &Path,
+    session_id: &str,
+    event: &WireEvent,
+) -> io::Result<()> {
+    let Some(kind) = stream_spool_kind(&event.event) else {
+        return Ok(());
+    };
+    let mut journal = Journal::open_existing(kepik_home, session_id)?;
+    journal.emit(
+        kind,
+        json!({
+            "event": event.event,
+            "event_n": event.event_n,
+            "turn_id": event.turn_id,
+            "payload": event.payload,
+        }),
+    )?;
+    Ok(())
+}
+
+fn set_unverified_outcome(payload: &mut Map<String, Value>) {
+    payload.insert("status".into(), json!("uncertain"));
+    payload.insert("error_kind".into(), json!("uncertain"));
+    // Neither execution nor non-execution is established. Do not keep a
+    // claimed diff or success text where the operator could read it as fact.
+    for key in ["executed", "meta", "diff", "output_omitted_chars"] {
+        payload.remove(key);
+    }
+    payload.insert(
+        "text".into(),
+        json!("Mutation outcome unverified: the recorded receipts do not establish what happened. Inspect the target before retrying."),
+    );
+}
+
+fn project_spooled_outcome(payload: &mut Value, unverified: &BTreeSet<u64>) {
+    let Some(payload) = payload.as_object_mut() else {
+        return;
+    };
+    let receipt_n = payload
+        .get("receipt_id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.strip_prefix("ev:"))
+        .and_then(|n| n.parse::<u64>().ok());
+    if receipt_n.is_some_and(|n| unverified.contains(&n)) {
+        set_unverified_outcome(payload);
+    }
+}
+
+/// Produce transcript frames without altering the raw journal or history RPC.
+/// `unverified` was computed against the entire prefix before applying `since`.
+pub(crate) fn journal_replay(
+    session_id: &str,
+    events: &[JournalEvent],
+    since: Option<u64>,
+    unverified: &BTreeSet<u64>,
+    replayed: bool,
+) -> Vec<WireEvent> {
+    events
+        .iter()
+        .filter_map(|event| {
+            let n = event.n()?;
+            if since.is_some_and(|since| n <= since) {
+                return None;
+            }
+            let kind = event.kind()?;
+            // Text spools are a transport cache, not another assistant row.
+            // Open turns recover them through durable_live_tail; closed turns
+            // replay only their committed assistant text, including partials.
+            // Preserve the separate thinking/tool-result projections here.
+            if kind == "stream_text" || stream_spool_kind(kind).is_some() {
+                return None;
+            }
+            let mut payload: Map<_, _> = event
+                .fields
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "n" | "ts" | "kind"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            if kind == "tool_result" && unverified.contains(&n) {
+                set_unverified_outcome(&mut payload);
+            } else if kind == "stream_result" {
+                if let Some(nested) = payload.get_mut("payload") {
+                    project_spooled_outcome(nested, unverified);
+                }
+            }
+            if replayed {
+                payload.insert("replayed".into(), Value::Bool(true));
+            }
+            Some(WireEvent::new(session_id, n, kind, Value::Object(payload)))
+        })
+        .collect()
+}
+
+pub(crate) fn durable_live_tail(
+    session_id: &str,
+    events: &[JournalEvent],
+    unverified: &BTreeSet<u64>,
+) -> Vec<WireEvent> {
+    let last_turn_start = events
+        .iter()
+        .rposition(|event| event.kind() == Some("turn_start"));
+    let Some(last_turn_start) = last_turn_start else {
+        return Vec::new();
+    };
+    if events[last_turn_start + 1..]
+        .iter()
+        .any(|event| event.kind() == Some("turn_end"))
+    {
+        return Vec::new();
+    }
+    events[last_turn_start + 1..]
+        .iter()
+        .filter_map(|event| {
+            let kind = event.kind()?;
+            let event_name = match kind {
+                "stream_thinking" | "stream_text" | "stream_tool" | "stream_result" => {
+                    event.get("event").and_then(Value::as_str)?
+                }
+                _ => return None,
+            };
+            let n = event.n()?;
+            let mut payload = event.get("payload")?.clone();
+            if kind == "stream_result" {
+                project_spooled_outcome(&mut payload, unverified);
+            }
+            let event_n = event.get("event_n").and_then(Value::as_u64);
+            let mut wire = WireEvent::new(session_id, n, event_name, payload);
+            wire.event_n = event_n;
+            wire.server_event_id = event_n.map(|event_n| format!("e_{session_id}_{event_n}"));
+            wire.turn_id = event
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some(wire)
+        })
+        .collect()
+}
+
+/// Passive composer facts scoped to one durable model selection. Posture
+/// describes daemon policy, not this session's permission to mutate.
+#[derive(Serialize)]
+pub(crate) struct ComposerMetadata<'a> {
+    pub model: &'a str,
+    pub model_revision: u64,
+    pub effects_posture: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned_effort: Option<&'static str>,
+}
+
+pub(crate) fn with_composer(mut payload: Value, composer: Option<&ComposerMetadata<'_>>) -> Value {
+    if let Some(composer) = composer {
+        payload["composer"] = json!(composer);
+    }
+    payload
+}
+
+pub(crate) fn attach_result(
+    snapshot: &SessionSnapshot,
+    composer: Option<&ComposerMetadata<'_>>,
+) -> Value {
+    with_composer(
+        json!({
+            "attached": true,
+            "running": snapshot.session.running,
+            "recovery_required": snapshot.recovery_required,
+            "recovery": snapshot.recovery,
+            "model": snapshot.session.model,
+            "view_only": snapshot.session.view_only,
+            "owner": snapshot.session.owner,
+            "session": snapshot.session,
+            "replay": snapshot.replay,
+            "live_tail": snapshot.live_tail,
+            "queue": snapshot.queue,
+            "pending_gates": snapshot.pending_gates,
+            "attached_clients": snapshot.attached_clients,
+            "attach_revision": snapshot.attach_revision,
+            "context": snapshot.context,
+        }),
+        composer,
+    )
+}
+
+/// Canonical wire event name emitted when a sub-agent territory lease is
+/// released or revoked.
+pub(crate) const EVENT_SUBAGENT_LEASE_RELEASED: &str = "subagent_lease_released";
+
+/// Canonical wire event name emitted when a sub-agent terminates (completed,
+/// cancelled, shutdown, or failed) so clients observe a truthful terminal
+/// state and lease cleanup.
+pub(crate) const EVENT_SUBAGENT_TERMINAL: &str = "subagent_terminal";
+
+/// Typed wire projection of all Sub-Agents vNext telemetry envelopes.
+///
+/// Decoding is strictly additive and unknown-field tolerant: unknown JSON
+/// fields survive inside each envelope's `extra` map.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SubagentWireEvent {
+    Spawn(SubagentSpawnEvent),
+    Progress(SubagentProgressEvent),
+    Steer(SubagentSteerEvent),
+    Report(SubagentReportEnvelope),
+    LeaseReleased {
+        session_id: String,
+        handle: String,
+        lease: TerritoryLease,
+        reason: String,
+    },
+    Terminal {
+        session_id: String,
+        handle: String,
+        status: String,
+        reason: Option<String>,
+        leases_released: usize,
+    },
+}
+
+impl SubagentWireEvent {
+    pub(crate) fn session_id(&self) -> &str {
+        match self {
+            Self::Spawn(event) => &event.session_id,
+            Self::Progress(event) => &event.session_id,
+            Self::Steer(event) => &event.session_id,
+            Self::Report(event) => &event.session_id,
+            Self::LeaseReleased { session_id, .. } | Self::Terminal { session_id, .. } => {
+                session_id
+            }
+        }
+    }
+
+    pub(crate) fn handle(&self) -> &str {
+        match self {
+            Self::Spawn(event) => &event.handle,
+            Self::Progress(event) => &event.handle,
+            Self::Steer(event) => &event.handle,
+            Self::Report(event) => &event.handle,
+            Self::LeaseReleased { handle, .. } | Self::Terminal { handle, .. } => handle,
+        }
+    }
+
+    pub(crate) fn event_name(&self) -> &'static str {
+        match self {
+            Self::Spawn(_) => EVENT_SUBAGENT_SPAWN,
+            Self::Progress(_) => EVENT_SUBAGENT_PROGRESS,
+            Self::Steer(_) => EVENT_SUBAGENT_STEER,
+            Self::Report(_) => EVENT_SUBAGENT_REPORT,
+            Self::LeaseReleased { .. } => EVENT_SUBAGENT_LEASE_RELEASED,
+            Self::Terminal { .. } => EVENT_SUBAGENT_TERMINAL,
+        }
+    }
+}
+
+/// Encode a Sub-Agents vNext domain event into an ordered live [`WireEvent`].
+///
+/// The resulting frame carries the child `handle`, optional `turn_id`, and
+/// monotonic per-session sequence `event_n`.
+pub(crate) fn subagent_event_to_wire(
+    event: &SubagentWireEvent,
+    sequence: &Mutex<BTreeMap<String, u64>>,
+    turn_id: Option<&str>,
+) -> io::Result<WireEvent> {
+    let session_id = event.session_id();
+    let handle = event.handle();
+    let kind = event.event_name();
+    let mut payload = match event {
+        SubagentWireEvent::Spawn(spawn) => {
+            serde_json::to_value(spawn).map_err(|error| io::Error::other(error.to_string()))?
+        }
+        SubagentWireEvent::Progress(progress) => {
+            serde_json::to_value(progress).map_err(|error| io::Error::other(error.to_string()))?
+        }
+        SubagentWireEvent::Steer(steer) => {
+            serde_json::to_value(steer).map_err(|error| io::Error::other(error.to_string()))?
+        }
+        SubagentWireEvent::Report(report) => {
+            serde_json::to_value(report).map_err(|error| io::Error::other(error.to_string()))?
+        }
+        SubagentWireEvent::LeaseReleased {
+            session_id,
+            handle,
+            lease,
+            reason,
+        } => json!({
+            "session_id": session_id,
+            "handle": handle,
+            "lease": lease,
+            "reason": reason,
+        }),
+        SubagentWireEvent::Terminal {
+            session_id,
+            handle,
+            status,
+            reason,
+            leases_released,
+        } => json!({
+            "session_id": session_id,
+            "handle": handle,
+            "status": status,
+            "reason": reason,
+            "leases_released": leases_released,
+        }),
+    };
+    if let Some(turn_id) = turn_id {
+        if let Some(object) = payload.as_object_mut() {
+            object
+                .entry("turn_id")
+                .or_insert_with(|| Value::String(turn_id.into()));
+        }
+    }
+    let n = next_event_n(sequence, session_id);
+    let mut wire = WireEvent::live(session_id, n, kind, payload);
+    wire.handle = Some(handle.to_owned());
+    wire.turn_id = turn_id.map(str::to_owned);
+    Ok(wire)
+}
+
+/// Re-hydrate flat [`WireEvent`] envelope fields (`session_id`, `handle`) that
+/// `WireEvent::deserialize` hoists out of flat JSON frames so the typed
+/// Sub-Agents vNext payload structs decode losslessly after a full WebSocket
+/// `ServerFrame` round-trip.
+#[allow(dead_code)]
+fn hydrated_subagent_payload(wire: &WireEvent) -> Value {
+    let mut payload = wire.payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        object
+            .entry("session_id")
+            .or_insert_with(|| Value::String(wire.session_id.clone()));
+        if let Some(handle) = &wire.handle {
+            object
+                .entry("handle")
+                .or_insert_with(|| Value::String(handle.clone()));
+        }
+    }
+    payload
+}
+
+/// Decode a Sub-Agents vNext [`WireEvent`] back into its typed envelope.
+///
+/// Unknown event kinds return `Ok(None)` so unrelated frames pass through
+/// untouched. Unknown payload fields are preserved inside each envelope's
+/// `extra` map.
+#[allow(dead_code)]
+pub(crate) fn wire_to_subagent_event(wire: &WireEvent) -> io::Result<Option<SubagentWireEvent>> {
+    let hydrated = hydrated_subagent_payload(wire);
+    match wire.event.as_str() {
+        EVENT_SUBAGENT_SPAWN => {
+            let spawn: SubagentSpawnEvent = serde_json::from_value(hydrated).map_err(|error| {
+                invalid(format!("invalid {EVENT_SUBAGENT_SPAWN} payload: {error}"))
+            })?;
+            spawn.validate().map_err(|error| {
+                invalid(format!("invalid {EVENT_SUBAGENT_SPAWN} budget: {error}"))
+            })?;
+            Ok(Some(SubagentWireEvent::Spawn(spawn)))
+        }
+        EVENT_SUBAGENT_PROGRESS => {
+            let progress: SubagentProgressEvent =
+                serde_json::from_value(hydrated).map_err(|error| {
+                    invalid(format!(
+                        "invalid {EVENT_SUBAGENT_PROGRESS} payload: {error}"
+                    ))
+                })?;
+            Ok(Some(SubagentWireEvent::Progress(progress)))
+        }
+        EVENT_SUBAGENT_STEER => {
+            let steer: SubagentSteerEvent = serde_json::from_value(hydrated).map_err(|error| {
+                invalid(format!("invalid {EVENT_SUBAGENT_STEER} payload: {error}"))
+            })?;
+            Ok(Some(SubagentWireEvent::Steer(steer)))
+        }
+        EVENT_SUBAGENT_REPORT => {
+            let report: SubagentReportEnvelope =
+                serde_json::from_value(hydrated).map_err(|error| {
+                    invalid(format!("invalid {EVENT_SUBAGENT_REPORT} payload: {error}"))
+                })?;
+            Ok(Some(SubagentWireEvent::Report(report)))
+        }
+        EVENT_SUBAGENT_LEASE_RELEASED => {
+            let session_id = wire
+                .payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&wire.session_id)
+                .to_owned();
+            let handle = wire
+                .payload
+                .get("handle")
+                .and_then(Value::as_str)
+                .or(wire.handle.as_deref())
+                .ok_or_else(|| invalid(format!("{EVENT_SUBAGENT_LEASE_RELEASED} requires handle")))?
+                .to_owned();
+            let lease: TerritoryLease =
+                serde_json::from_value(wire.payload.get("lease").cloned().ok_or_else(|| {
+                    invalid(format!("{EVENT_SUBAGENT_LEASE_RELEASED} requires lease"))
+                })?)
+                .map_err(|error| {
+                    invalid(format!(
+                        "invalid {EVENT_SUBAGENT_LEASE_RELEASED} lease: {error}"
+                    ))
+                })?;
+            let reason = wire
+                .payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("released")
+                .to_owned();
+            Ok(Some(SubagentWireEvent::LeaseReleased {
+                session_id,
+                handle,
+                lease,
+                reason,
+            }))
+        }
+        EVENT_SUBAGENT_TERMINAL => {
+            let session_id = wire
+                .payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&wire.session_id)
+                .to_owned();
+            let handle = wire
+                .payload
+                .get("handle")
+                .and_then(Value::as_str)
+                .or(wire.handle.as_deref())
+                .ok_or_else(|| invalid(format!("{EVENT_SUBAGENT_TERMINAL} requires handle")))?
+                .to_owned();
+            let status = wire
+                .payload
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid(format!("{EVENT_SUBAGENT_TERMINAL} requires status")))?
+                .to_owned();
+            let reason = wire
+                .payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let leases_released = wire
+                .payload
+                .get("leases_released")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            Ok(Some(SubagentWireEvent::Terminal {
+                session_id,
+                handle,
+                status,
+                reason,
+                leases_released,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Parse an incoming `subagent_steer` wire/RPC payload into a validated
+/// [`SubagentSteerEvent`], tolerating unknown fields in `extra`.
+#[allow(dead_code)]
+pub(crate) fn parse_subagent_steer_payload(payload: &Value) -> io::Result<SubagentSteerEvent> {
+    let steer: SubagentSteerEvent = serde_json::from_value(payload.clone())
+        .map_err(|error| invalid(format!("invalid {EVENT_SUBAGENT_STEER} payload: {error}")))?;
+    if steer.handle.trim().is_empty() {
+        return Err(invalid("subagent_steer requires a non-empty handle"));
+    }
+    if steer.steering_id.trim().is_empty() {
+        return Err(invalid("subagent_steer requires a non-empty steering_id"));
+    }
+    Ok(steer)
+}
+
+// ===========================================================================
+// DeepThink vNext wire telemetry projection (Lane 3)
+//
+// Additive, unknown-field-tolerant envelopes for the DeepThink vNext
+// telemetry event kinds consumed by `kepik-tui` Lane 4 (`dt_route`, `dt_phase`,
+// `dt_candidate`, `dt_probe`, `dt_critique`, `dt_score`, `dt_scratch`,
+// `dt_nullspace`, `dt_budget`) plus the CRAF audit result (`dt_falsifier`,
+// w30-dt-craf-loop) and the banked-lemma ledger fact (`dt_lemma`), which are
+// explicitly typed here instead of riding the generic pass-through.
+// ===========================================================================
+
+pub(crate) const EVENT_DT_ROUTE: &str = "dt_route";
+pub(crate) const EVENT_DT_PHASE: &str = "dt_phase";
+pub(crate) const EVENT_DT_CANDIDATE: &str = "dt_candidate";
+pub(crate) const EVENT_DT_PROBE: &str = "dt_probe";
+pub(crate) const EVENT_DT_CRITIQUE: &str = "dt_critique";
+pub(crate) const EVENT_DT_SCORE: &str = "dt_score";
+pub(crate) const EVENT_DT_SCRATCH: &str = "dt_scratch";
+pub(crate) const EVENT_DT_NULLSPACE: &str = "dt_nullspace";
+pub(crate) const EVENT_DT_BUDGET: &str = "dt_budget";
+pub(crate) const EVENT_DT_FALSIFIER: &str = "dt_falsifier";
+pub(crate) const EVENT_DT_LEMMA: &str = "dt_lemma";
+
+/// All DeepThink vNext wire event kinds typed by this projection.
+///
+/// `dt_falsifier` carries the CRAF/MPIPP audit verdict for a claim and is
+/// client-facing epistemic telemetry. `dt_lemma` is the banked/recalled
+/// knowledge-claim ledger fact; the shipped TUI reducer already parses it as
+/// an auxiliary frame, so it is forwarded (typed) rather than ignored. Any
+/// other `dt_*` kind the engine may add keeps riding the generic
+/// `event_to_wire` pass-through, which never advances a transcript cursor.
+#[allow(dead_code)]
+pub(crate) const DEEPTHINK_WIRE_KINDS: [&str; 11] = [
+    EVENT_DT_ROUTE,
+    EVENT_DT_PHASE,
+    EVENT_DT_CANDIDATE,
+    EVENT_DT_PROBE,
+    EVENT_DT_CRITIQUE,
+    EVENT_DT_SCORE,
+    EVENT_DT_SCRATCH,
+    EVENT_DT_NULLSPACE,
+    EVENT_DT_BUDGET,
+    EVENT_DT_FALSIFIER,
+    EVENT_DT_LEMMA,
+];
+
+/// DeepThink vNext 5-phase deterministic pipeline phase.
+///
+/// Exploration phases (`Frame`, `Research`, `Imagine`, `Falsify`) strictly
+/// enforce `EffectsScope::None` (read-only + `SessionScratch` only). Only
+/// `Synthesize` is post-exploration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeepThinkPhase {
+    Frame,
+    Research,
+    Imagine,
+    Falsify,
+    Synthesize,
+}
+
+#[allow(dead_code)]
+impl DeepThinkPhase {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frame => "frame",
+            Self::Research => "research",
+            Self::Imagine => "imagine",
+            Self::Falsify => "falsify",
+            Self::Synthesize => "synthesize",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "frame" | "open" | "triage" | "route" => Some(Self::Frame),
+            "research" | "verify" | "gather" | "explore" => Some(Self::Research),
+            "imagine" | "diverge" | "deep_divergence" | "hypothesize" | "diversify" => {
+                Some(Self::Imagine)
+            }
+            "falsify" | "adjudicate" | "probe" | "critique" | "craf" => Some(Self::Falsify),
+            "synthesize" | "revise" | "score" | "close" => Some(Self::Synthesize),
+            _ => None,
+        }
+    }
+
+    /// True for all four DeepThink thinking / exploration phases where
+    /// workspace mutations (`write`/`edit`/`exec`) are strictly forbidden
+    /// (`EffectsScope::None`).
+    pub(crate) const fn is_thinking_phase(self) -> bool {
+        matches!(
+            self,
+            Self::Frame | Self::Research | Self::Imagine | Self::Falsify
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtRoutePayload {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stakes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_allowed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_allowed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DtPhasePayload {
+    pub run: String,
+    pub phase: DeepThinkPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_allowed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_allowed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects_scope: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtCandidatePayload {
+    pub run: String,
+    pub cid: String,
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falsifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtProbePayload {
+    pub run: String,
+    pub probe_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_sources: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_sources: Option<u32>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtCritiquePayload {
+    pub run: String,
+    pub critique_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kills_branch: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtScorePayload {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survivors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killed_by_probe: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtScratchPayload {
+    pub run: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtNullspacePayload {
+    pub run: String,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub reason: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtBudgetPayload {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_allowed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_elapsed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_allowed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_cap: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent_sources: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_sources: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_note: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `dt_falsifier` — Cold-Room Amnesiac Falsifier (CRAF) audit result over a
+/// claim/node (w30-dt-craf-loop). Mirrors the durable row the engine persists
+/// before emitting [`kepik_core::EngineEvent::DeepThink`]: the verdict class,
+/// whether the cited verbatim quote matched its evidence digest, and the
+/// digests the audit was bound to. `origin` (`craf`/`mpipp`) and any future
+/// field round-trip inside `extra`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtFalsifierPayload {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falsifier_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_digests: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `dt_lemma` — a banked/recalled/propose/reverify knowledge-claim ledger fact
+/// (`deepthink.py` `_absorb`). Forwarded, not ignored: the shipped TUI reducer
+/// already parses `dt_lemma` as an auxiliary frame, and the durable row stays
+/// the single source of truth either way.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct DtLemmaPayload {
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Absent on the controller's `reverify` lemma row, which only names the
+    /// node it promotes.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Typed wire projection of all DeepThink vNext telemetry envelopes.
+///
+/// Encoding and decoding are strictly additive and unknown-field tolerant:
+/// unrecognized fields round-trip inside each payload's `extra` map.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum DeepThinkWireEvent {
+    Route(DtRoutePayload),
+    Phase(DtPhasePayload),
+    Candidate(DtCandidatePayload),
+    Probe(DtProbePayload),
+    Critique(DtCritiquePayload),
+    Score(DtScorePayload),
+    Scratch(DtScratchPayload),
+    Nullspace(DtNullspacePayload),
+    Budget(DtBudgetPayload),
+    Falsifier(DtFalsifierPayload),
+    Lemma(DtLemmaPayload),
+}
+
+#[allow(dead_code)]
+impl DeepThinkWireEvent {
+    pub(crate) const fn event_name(&self) -> &'static str {
+        match self {
+            Self::Route(_) => EVENT_DT_ROUTE,
+            Self::Phase(_) => EVENT_DT_PHASE,
+            Self::Candidate(_) => EVENT_DT_CANDIDATE,
+            Self::Probe(_) => EVENT_DT_PROBE,
+            Self::Critique(_) => EVENT_DT_CRITIQUE,
+            Self::Score(_) => EVENT_DT_SCORE,
+            Self::Scratch(_) => EVENT_DT_SCRATCH,
+            Self::Nullspace(_) => EVENT_DT_NULLSPACE,
+            Self::Budget(_) => EVENT_DT_BUDGET,
+            Self::Falsifier(_) => EVENT_DT_FALSIFIER,
+            Self::Lemma(_) => EVENT_DT_LEMMA,
+        }
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        match self {
+            Self::Route(p) => &p.run,
+            Self::Phase(p) => &p.run,
+            Self::Candidate(p) => &p.run,
+            Self::Probe(p) => &p.run,
+            Self::Critique(p) => &p.run,
+            Self::Score(p) => &p.run,
+            Self::Scratch(p) => &p.run,
+            Self::Nullspace(p) => &p.run,
+            Self::Budget(p) => &p.run,
+            Self::Falsifier(p) => &p.run,
+            Self::Lemma(p) => &p.run,
+        }
+    }
+}
+
+/// Encode a DeepThink vNext telemetry event into an ordered live [`WireEvent`].
+///
+/// Validates minimal required identifiers (non-empty `run`, non-empty `path` on
+/// `dt_scratch`, non-empty `reason` on `dt_nullspace`) so malformed frames
+/// never reach the TUI projection reducer.
+#[allow(dead_code)]
+pub(crate) fn deepthink_event_to_wire(
+    session_id: &str,
+    event: &DeepThinkWireEvent,
+    sequence: &Mutex<BTreeMap<String, u64>>,
+    turn_id: Option<&str>,
+) -> io::Result<WireEvent> {
+    if event.run_id().trim().is_empty() {
+        return Err(invalid(format!(
+            "{} requires a non-empty run id",
+            event.event_name()
+        )));
+    }
+    match event {
+        DeepThinkWireEvent::Scratch(p) if p.path.trim().is_empty() => {
+            return Err(invalid("dt_scratch requires a non-empty path"));
+        }
+        DeepThinkWireEvent::Nullspace(p) if p.reason.trim().is_empty() => {
+            return Err(invalid("dt_nullspace requires a non-empty reason"));
+        }
+        DeepThinkWireEvent::Candidate(p) if p.cid.trim().is_empty() => {
+            return Err(invalid("dt_candidate requires a non-empty cid"));
+        }
+        DeepThinkWireEvent::Probe(p) if p.probe_id.trim().is_empty() => {
+            return Err(invalid("dt_probe requires a non-empty probe_id"));
+        }
+        DeepThinkWireEvent::Critique(p) if p.critique_id.trim().is_empty() => {
+            return Err(invalid("dt_critique requires a non-empty critique_id"));
+        }
+        DeepThinkWireEvent::Falsifier(p)
+            if p.falsifier_id
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty() =>
+        {
+            return Err(invalid("dt_falsifier requires a non-empty falsifier_id"));
+        }
+        _ => {}
+    }
+
+    let kind = event.event_name();
+    let mut payload = match event {
+        DeepThinkWireEvent::Route(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Phase(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Candidate(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Probe(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Critique(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Score(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Scratch(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Nullspace(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Budget(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Falsifier(p) => serde_json::to_value(p),
+        DeepThinkWireEvent::Lemma(p) => serde_json::to_value(p),
+    }
+    .map_err(|error| io::Error::other(error.to_string()))?;
+
+    if let Some(turn_id) = turn_id {
+        if let Some(object) = payload.as_object_mut() {
+            object
+                .entry("turn_id")
+                .or_insert_with(|| Value::String(turn_id.into()));
+        }
+    }
+
+    let n = next_event_n(sequence, session_id);
+    let mut wire = WireEvent::live(session_id, n, kind, payload);
+    wire.turn_id = turn_id.map(str::to_owned);
+    Ok(wire)
+}
+
+/// Decode a DeepThink vNext [`WireEvent`] back into its typed envelope.
+///
+/// Unrelated event kinds return `Ok(None)` so non-DeepThink frames pass
+/// through untouched. Unknown payload fields are preserved inside each
+/// envelope's `extra` map.
+#[allow(dead_code)]
+pub(crate) fn wire_to_deepthink_event(wire: &WireEvent) -> io::Result<Option<DeepThinkWireEvent>> {
+    let payload = wire.payload.clone();
+    match wire.event.as_str() {
+        EVENT_DT_ROUTE => {
+            let parsed: DtRoutePayload = serde_json::from_value(payload)
+                .map_err(|error| invalid(format!("invalid {EVENT_DT_ROUTE} payload: {error}")))?;
+            Ok(Some(DeepThinkWireEvent::Route(parsed)))
+        }
+        EVENT_DT_PHASE => {
+            let parsed: DtPhasePayload = serde_json::from_value(payload)
+                .map_err(|error| invalid(format!("invalid {EVENT_DT_PHASE} payload: {error}")))?;
+            Ok(Some(DeepThinkWireEvent::Phase(parsed)))
+        }
+        EVENT_DT_CANDIDATE => {
+            let parsed: DtCandidatePayload = serde_json::from_value(payload).map_err(|error| {
+                invalid(format!("invalid {EVENT_DT_CANDIDATE} payload: {error}"))
+            })?;
+            Ok(Some(DeepThinkWireEvent::Candidate(parsed)))
+        }
+        EVENT_DT_PROBE => {
+            let parsed: DtProbePayload = serde_json::from_value(payload)
+                .map_err(|error| invalid(format!("invalid {EVENT_DT_PROBE} payload: {error}")))?;
+            Ok(Some(DeepThinkWireEvent::Probe(parsed)))
+        }
+        EVENT_DT_CRITIQUE => {
+            let parsed: DtCritiquePayload = serde_json::from_value(payload).map_err(|error| {
+                invalid(format!("invalid {EVENT_DT_CRITIQUE} payload: {error}"))
+            })?;
+            Ok(Some(DeepThinkWireEvent::Critique(parsed)))
+        }
+        EVENT_DT_SCORE => {
+            let parsed: DtScorePayload = serde_json::from_value(payload)
+                .map_err(|error| invalid(format!("invalid {EVENT_DT_SCORE} payload: {error}")))?;
+            Ok(Some(DeepThinkWireEvent::Score(parsed)))
+        }
+        EVENT_DT_SCRATCH => {
+            let parsed: DtScratchPayload = serde_json::from_value(payload)
+                .map_err(|error| invalid(format!("invalid {EVENT_DT_SCRATCH} payload: {error}")))?;
+            if parsed.path.trim().is_empty() {
+                return Err(invalid("dt_scratch requires a non-empty path"));
+            }
+            Ok(Some(DeepThinkWireEvent::Scratch(parsed)))
+        }
+        EVENT_DT_NULLSPACE => {
+            let parsed: DtNullspacePayload = serde_json::from_value(payload).map_err(|error| {
+                invalid(format!("invalid {EVENT_DT_NULLSPACE} payload: {error}"))
+            })?;
+            if parsed.reason.trim().is_empty() {
+                return Err(invalid("dt_nullspace requires a non-empty reason"));
+            }
+            Ok(Some(DeepThinkWireEvent::Nullspace(parsed)))
+        }
+        EVENT_DT_BUDGET => {
+            let parsed: DtBudgetPayload = serde_json::from_value(payload)
+                .map_err(|error| invalid(format!("invalid {EVENT_DT_BUDGET} payload: {error}")))?;
+            Ok(Some(DeepThinkWireEvent::Budget(parsed)))
+        }
+        EVENT_DT_FALSIFIER => {
+            let parsed: DtFalsifierPayload = serde_json::from_value(payload).map_err(|error| {
+                invalid(format!("invalid {EVENT_DT_FALSIFIER} payload: {error}"))
+            })?;
+            if parsed
+                .falsifier_id
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                return Err(invalid("dt_falsifier requires a non-empty falsifier_id"));
+            }
+            Ok(Some(DeepThinkWireEvent::Falsifier(parsed)))
+        }
+        EVENT_DT_LEMMA => {
+            let parsed: DtLemmaPayload = serde_json::from_value(payload)
+                .map_err(|error| invalid(format!("invalid {EVENT_DT_LEMMA} payload: {error}")))?;
+            Ok(Some(DeepThinkWireEvent::Lemma(parsed)))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H1 (engine observation layer): `event_to_wire` grows the `TurnPhase`
+    /// match exhaustively, and every variant either maps or drops explicitly.
+    /// The wire vocabulary stays frozen at the three legacy names the shipped
+    /// client understands (`starting`/`streaming`/`finalizing`); the richer H1
+    /// observation vocabulary (`journal_n`, `receipt_count`, the new phases)
+    /// is an engine-level contract and is not projected to the wire yet, so
+    /// the frozen client never sees a phase string it rejects. `Complete` and
+    /// `Failed` stay dropped exactly as before.
+    #[test]
+    fn wire_maps_every_phase_variant_or_drops_it_explicitly() {
+        let sequence = Mutex::new(BTreeMap::new());
+        let observation = |phase: TurnPhase| {
+            EngineEvent::Phase(PhaseObservation {
+                phase,
+                journal_n: 7,
+                receipt_count: 1,
+            })
+        };
+        for (phase, expected) in [
+            (TurnPhase::Starting, "starting"),
+            (TurnPhase::Streaming, "streaming"),
+            (TurnPhase::Finalizing, "finalizing"),
+        ] {
+            let wire = event_to_wire("s", observation(phase), &sequence, None)
+                .expect("legacy phases select a frame");
+            assert_eq!(wire.event, "phase");
+            assert_eq!(wire.payload["phase"], expected);
+        }
+        for phase in [
+            TurnPhase::Idle,
+            TurnPhase::Boundary,
+            TurnPhase::Preparing,
+            TurnPhase::ToolBatch,
+            TurnPhase::Execute,
+            TurnPhase::ReviewDeepThink,
+            TurnPhase::Closing,
+            TurnPhase::Complete,
+            TurnPhase::Failed,
+        ] {
+            assert!(
+                event_to_wire("s", observation(phase), &sequence, None).is_none(),
+                "{phase:?} selects no wire frame"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_wire_projects_only_request_bound_summaries() {
+        let sequence = Mutex::new(BTreeMap::new());
+        let raw = EngineEvent::Provider(ProviderEvent::Thinking {
+            text: "Unmarked provider reasoning".into(),
+            signature: Some("opaque".into()),
+            summary: false,
+        });
+        assert!(event_to_wire("s", raw, &sequence, Some("t1")).is_none());
+        let summary = EngineEvent::ThinkingSummaryDelta {
+            request_id: "r2".into(),
+            text: "Provider summary".into(),
+        };
+        let wire = event_to_wire("s", summary, &sequence, Some("t1")).unwrap();
+        assert_eq!(wire.event, "thinking");
+        assert_eq!(
+            wire.payload,
+            json!({"text":"Provider summary","summary":true,"response_id":"r2","turn_id":"t1"})
+        );
+        assert_eq!(stream_spool_kind(&wire.event), Some("stream_thinking"));
+    }
+
+    /// P4 (note-ownership) wire half of the A-A pin
+    /// `fenced_note_emits_and_maps_to_wire` (kepik-core tests_notes): the
+    /// engine-emitted announcement maps to wire kind `"note"` with the bare
+    /// `{"text": text}` payload (plus the usual turn_id injection), and note
+    /// frames never enter the stream spool (`stream_spool_kind` stays
+    /// thinking/text/tool/result). TUI rendering of note frames is an M10
+    /// deferral — unknown kinds are dropped until then.
+    #[test]
+    fn current_context_projection_uses_matching_request_turn_model_and_order() {
+        use kepik_core::journal::JournalEvent;
+        use serde_json::Map;
+
+        fn row(kind: &str, n: u64, fields: Value) -> JournalEvent {
+            let mut object = match fields {
+                Value::Object(fields) => fields,
+                _ => Map::new(),
+            };
+            object.insert("kind".into(), Value::String(kind.into()));
+            object.insert("n".into(), Value::from(n));
+            JournalEvent { fields: object }
+        }
+
+        let events = vec![
+            row("turn_start", 1, json!({"turn_id":"t1","model":"m"})),
+            row(
+                "provider_request",
+                3,
+                json!({
+                    "request_id":"r1","turn_id":"t1","model":"m"
+                }),
+            ),
+            row(
+                "provider_done",
+                6,
+                json!({
+                    "request_id":"r1","turn_id":"wrong","model":"m","context_n":3,
+                    "context_window":200,"context_usage":{"input_tokens":100}
+                }),
+            ),
+        ];
+        let projection = current_context_projection(&events).unwrap();
+        assert_eq!(projection["request_id"], "r1");
+        assert!(projection.get("context_usage").is_none());
+
+        let valid = vec![
+            row("turn_start", 1, json!({"turn_id":"t1","model":"m"})),
+            row(
+                "provider_request",
+                3,
+                json!({
+                    "request_id":"r1","turn_id":"t1","model":"m"
+                }),
+            ),
+            row(
+                "provider_done",
+                6,
+                json!({
+                    "request_id":"r1","turn_id":"t1","model":"m","context_n":3,
+                    "context_window":200,"context_usage":{"input_tokens":100}
+                }),
+            ),
+        ];
+        let projection = current_context_projection(&valid).unwrap();
+        assert_eq!(projection["context_usage"]["input_tokens"], 100);
+    }
+
+    #[test]
+    fn wire_note_kind_maps_text_payload() {
+        let sequence = Mutex::new(BTreeMap::new());
+        let wire = event_to_wire(
+            "s",
+            EngineEvent::Note {
+                text: "probing m capabilities…".into(),
+            },
+            &sequence,
+            Some("turn-7"),
+        )
+        .expect("note frames select a wire event");
+        assert_eq!(wire.event, "note");
+        assert_eq!(wire.payload["text"], "probing m capabilities…");
+        assert_eq!(wire.payload["turn_id"], "turn-7");
+        assert_eq!(
+            wire.payload.as_object().map(serde_json::Map::len),
+            Some(2),
+            "the note payload is exactly text + turn_id"
+        );
+        assert_eq!(stream_spool_kind("note"), None, "notes never spool");
+    }
+
+    #[test]
+    fn subagent_vnext_wire_events_round_trip_and_preserve_unknown_fields() {
+        use kepik_types::{
+            EvidenceKind, EvidenceRef, LineRange, ReportConfidence, SteeringSeam,
+            SubagentReportSections, SubagentSteerAction, SwarmBudget, TerritoryAccessMode,
+            SUBAGENT_VNEXT_SCHEMA_VERSION,
+        };
+
+        let sequence = Mutex::new(BTreeMap::new());
+        let mut lease = TerritoryLease::new(
+            "sub_1",
+            "crates/kepik-daemon/src",
+            TerritoryAccessMode::ReadWrite,
+            10,
+        );
+        lease.extra.insert("lease_hint".into(), json!("vnext"));
+
+        let mut spawn_extra = BTreeMap::new();
+        spawn_extra.insert("future_spawn_field".into(), json!({"priority": 1}));
+        let spawn = SubagentSpawnEvent {
+            schema_version: SUBAGENT_VNEXT_SCHEMA_VERSION,
+            session_id: "sess_1".into(),
+            handle: "sub_1".into(),
+            parent_handle: None,
+            task: "Wire Sub-Agents vNext".into(),
+            objective: Some("Wire telemetry".into()),
+            deliverable: Some("wire.rs".into()),
+            model: "gpt-6.2-sol".into(),
+            depth: 1,
+            lease: lease.clone(),
+            budget: SwarmBudget::new(2, 4, 80_000, 40).unwrap(),
+            started_at: Some(100.5),
+            extra: spawn_extra,
+        };
+        let wire_spawn = subagent_event_to_wire(
+            &SubagentWireEvent::Spawn(spawn.clone()),
+            &sequence,
+            Some("t1"),
+        )
+        .unwrap();
+        assert_eq!(wire_spawn.event, EVENT_SUBAGENT_SPAWN);
+        assert_eq!(wire_spawn.handle.as_deref(), Some("sub_1"));
+        assert_eq!(wire_spawn.turn_id.as_deref(), Some("t1"));
+        assert_eq!(wire_spawn.event_n, Some(1));
+        assert_eq!(
+            wire_spawn.payload["future_spawn_field"],
+            json!({"priority": 1})
+        );
+        let decoded = wire_to_subagent_event(&wire_spawn).unwrap().unwrap();
+        let SubagentWireEvent::Spawn(decoded_spawn) = decoded else {
+            panic!("expected spawn");
+        };
+        assert_eq!(decoded_spawn.handle, spawn.handle);
+        assert_eq!(decoded_spawn.lease, spawn.lease);
+        assert_eq!(
+            decoded_spawn.extra.get("future_spawn_field"),
+            Some(&json!({"priority": 1}))
+        );
+
+        let mut progress = SubagentProgressEvent {
+            schema_version: SUBAGENT_VNEXT_SCHEMA_VERSION,
+            session_id: "sess_1".into(),
+            handle: "sub_1".into(),
+            step_n: 3,
+            tokens_used: 4200,
+            status: "running".into(),
+            message: Some("Checking leases".into()),
+            active_tool: Some("read".into()),
+            blackboard_hits: Some(5),
+            extra: BTreeMap::new(),
+        };
+        progress.extra.insert("future_metric".into(), json!("ok"));
+        let wire_progress = subagent_event_to_wire(
+            &SubagentWireEvent::Progress(progress.clone()),
+            &sequence,
+            None,
+        )
+        .unwrap();
+        assert_eq!(wire_progress.event, EVENT_SUBAGENT_PROGRESS);
+        assert_eq!(wire_progress.event_n, Some(2));
+        assert_eq!(
+            wire_to_subagent_event(&wire_progress).unwrap(),
+            Some(SubagentWireEvent::Progress(progress))
+        );
+
+        let mut steer = SubagentSteerEvent {
+            schema_version: SUBAGENT_VNEXT_SCHEMA_VERSION,
+            session_id: "sess_1".into(),
+            handle: "sub_1".into(),
+            steering_id: "st_1".into(),
+            action: SubagentSteerAction::Queue,
+            seam: Some(SteeringSeam::SeamC),
+            instruction: Some("Focus on lease release".into()),
+            journal_seq: Some(12),
+            extra: BTreeMap::new(),
+        };
+        steer.extra.insert("origin".into(), json!("operator"));
+        let wire_steer =
+            subagent_event_to_wire(&SubagentWireEvent::Steer(steer.clone()), &sequence, None)
+                .unwrap();
+        assert_eq!(wire_steer.event, EVENT_SUBAGENT_STEER);
+        assert_eq!(wire_steer.event_n, Some(3));
+        assert_eq!(
+            wire_to_subagent_event(&wire_steer).unwrap(),
+            Some(SubagentWireEvent::Steer(steer.clone()))
+        );
+        let parsed_steer = parse_subagent_steer_payload(&wire_steer.payload).unwrap();
+        assert_eq!(parsed_steer, steer);
+
+        let report = SubagentReportEnvelope {
+            schema_version: SUBAGENT_VNEXT_SCHEMA_VERSION,
+            session_id: "sess_1".into(),
+            handle: "sub_1".into(),
+            sections: SubagentReportSections {
+                answer: "Done".into(),
+                evidence_summary: Some("Verified".into()),
+                artifacts: vec!["crates/kepik-daemon/src/wire.rs".into()],
+                confidence: ReportConfidence::High,
+                confidence_note: None,
+                open_questions: vec![],
+                extra: BTreeMap::new(),
+            },
+            evidence_refs: vec![EvidenceRef {
+                kind: EvidenceKind::File,
+                path_or_uri: "crates/kepik-daemon/src/wire.rs".into(),
+                line_range: Some(LineRange::new(1, 20).unwrap()),
+                sha256: "sha256:abcd1234".into(),
+                journal_event_ref: Some("e_15".into()),
+                verified: true,
+                extra: BTreeMap::new(),
+            }],
+            report_path: Some("reports/sub_1.md".into()),
+            verified_count: 1,
+            unverified_count: 0,
+            report_ok: true,
+            error: None,
+            extra: BTreeMap::new(),
+        };
+        let wire_report =
+            subagent_event_to_wire(&SubagentWireEvent::Report(report.clone()), &sequence, None)
+                .unwrap();
+        assert_eq!(wire_report.event, EVENT_SUBAGENT_REPORT);
+        assert_eq!(wire_report.event_n, Some(4));
+        assert_eq!(
+            wire_to_subagent_event(&wire_report).unwrap(),
+            Some(SubagentWireEvent::Report(report))
+        );
+
+        let mut revoked = lease;
+        revoked.revoked = true;
+        let lease_released = SubagentWireEvent::LeaseReleased {
+            session_id: "sess_1".into(),
+            handle: "sub_1".into(),
+            lease: revoked,
+            reason: "completed".into(),
+        };
+        let wire_release = subagent_event_to_wire(&lease_released, &sequence, None).unwrap();
+        assert_eq!(wire_release.event, EVENT_SUBAGENT_LEASE_RELEASED);
+        assert_eq!(wire_release.event_n, Some(5));
+        assert_eq!(
+            wire_to_subagent_event(&wire_release).unwrap(),
+            Some(lease_released)
+        );
+
+        let terminal = SubagentWireEvent::Terminal {
+            session_id: "sess_1".into(),
+            handle: "sub_1".into(),
+            status: "completed".into(),
+            reason: None,
+            leases_released: 1,
+        };
+        let wire_terminal = subagent_event_to_wire(&terminal, &sequence, None).unwrap();
+        assert_eq!(wire_terminal.event, EVENT_SUBAGENT_TERMINAL);
+        assert_eq!(wire_terminal.event_n, Some(6));
+        assert_eq!(
+            wire_to_subagent_event(&wire_terminal).unwrap(),
+            Some(terminal)
+        );
+
+        // Unrelated wire events return Ok(None) cleanly.
+        let unrelated = WireEvent::live("sess_1", 99, "text", json!({"text": "hi"}));
+        assert!(wire_to_subagent_event(&unrelated).unwrap().is_none());
+    }
+
+    /// w33 — every typed DeepThink envelope (the nine original kinds plus the
+    /// CRAF audit result `dt_falsifier` and the ledger fact `dt_lemma`)
+    /// round-trips through the typed helpers with unknown fields preserved.
+    #[test]
+    fn deepthink_typed_envelopes_round_trip_and_preserve_unknown_fields() {
+        let sequence = Mutex::new(BTreeMap::new());
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                EVENT_DT_ROUTE,
+                json!({
+                    "run": "dt_1", "depth": "D2", "domain": "analysis", "effort": "D2",
+                    "stakes": "0", "probes_allowed": 4, "seconds_allowed": 120,
+                    "reason": "bounded", "criteria": ["a", "b"],
+                }),
+            ),
+            (
+                EVENT_DT_PHASE,
+                json!({
+                    "run": "dt_1", "phase": "research", "depth": "D2",
+                    "probes_allowed": 4, "seconds_allowed": 120,
+                    "quota_note": "bounded", "effects_scope": "none",
+                }),
+            ),
+            (
+                EVENT_DT_CANDIDATE,
+                json!({
+                    "run": "dt_1", "cid": "c1", "claim": "the count is two",
+                    "status": "proposed", "falsifier": "other count", "dead": false,
+                    "why": "evidence",
+                }),
+            ),
+            (
+                EVENT_DT_PROBE,
+                json!({
+                    "run": "dt_1", "probe_id": "craf-1", "cid": "c1", "verdict": "supported",
+                    "summary": "matched", "code_digest": "abc", "independent_sources": 2,
+                    "total_sources": 3,
+                }),
+            ),
+            (
+                EVENT_DT_CRITIQUE,
+                json!({
+                    "run": "dt_1", "critique_id": "craf-1", "cid": "c1", "severity": "low",
+                    "note": "the quote matched", "kills_branch": false,
+                }),
+            ),
+            (
+                EVENT_DT_SCORE,
+                json!({
+                    "run": "dt_1", "converged": true, "survivors": 1, "killed_by_probe": 0,
+                    "summary": "one survivor",
+                }),
+            ),
+            (
+                EVENT_DT_SCRATCH,
+                json!({
+                    "run": "dt_1", "path": "cas/ab", "digest": "ab", "bytes": 12, "note": "kept",
+                }),
+            ),
+            (
+                EVENT_DT_NULLSPACE,
+                json!({
+                    "run": "dt_1", "tag": "<nullspace>", "branch": "c2",
+                    "reason": "no evidence",
+                }),
+            ),
+            (
+                EVENT_DT_BUDGET,
+                json!({
+                    "run": "dt_1", "probes_used": 1, "probes_allowed": 4,
+                    "seconds_elapsed": 3, "seconds_allowed": 120, "tokens_used": 10,
+                    "token_cap": 100, "independent_sources": 2, "total_sources": 3,
+                    "quota_note": "bounded",
+                }),
+            ),
+            (
+                EVENT_DT_FALSIFIER,
+                json!({
+                    "run": "dt_1", "falsifier_id": "craf-1", "target_node": "c1", "cid": "c1",
+                    "verdict": "supported", "quote_matched": true,
+                    "evidence_digests": ["ab"], "reason": "the quote matched",
+                }),
+            ),
+            (
+                EVENT_DT_LEMMA,
+                json!({
+                    "run": "dt_1", "id": "c1", "action": "propose", "statement": "the count is two",
+                    "node_type": "hypothesis", "status": "assumed", "depends_on": [],
+                }),
+            ),
+        ];
+        assert_eq!(cases.len(), DEEPTHINK_WIRE_KINDS.len());
+
+        for (kind, payload) in cases {
+            let wire = WireEvent::live("sess_1", 0, kind, payload.clone());
+            let typed = wire_to_deepthink_event(&wire)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{kind} decodes into a typed envelope"));
+            assert_eq!(typed.event_name(), kind);
+            assert_eq!(typed.run_id(), "dt_1");
+
+            // An unknown field survives the typed round trip untouched.
+            let mut with_future = payload.clone();
+            with_future["future_field"] = json!({"priority": 7});
+            let wire = WireEvent::live("sess_1", 0, kind, with_future.clone());
+            let typed = wire_to_deepthink_event(&wire).unwrap().unwrap();
+            let encoded = deepthink_event_to_wire("sess_1", &typed, &sequence, None).unwrap();
+            assert_eq!(encoded.event, kind);
+            assert_eq!(encoded.payload["future_field"], json!({"priority": 7}));
+            for (field, value) in with_future.as_object().unwrap() {
+                assert_eq!(
+                    &encoded.payload[field], value,
+                    "{kind} preserves its {field} field"
+                );
+            }
+        }
+    }
+
+    /// w33 — a `dt_falsifier` audit result is identified by its falsifier id.
+    /// A blank one is refused on both the encode and the decode side rather
+    /// than reaching a client as an unidentified verdict.
+    #[test]
+    fn deepthink_falsifier_requires_a_non_empty_falsifier_id() {
+        let sequence = Mutex::new(BTreeMap::new());
+        let payload = json!({
+            "run": "dt_1", "falsifier_id": "", "target_node": "c1", "verdict": "supported",
+        });
+        let wire = WireEvent::live("sess_1", 0, EVENT_DT_FALSIFIER, payload);
+        let error = wire_to_deepthink_event(&wire).unwrap_err();
+        assert!(
+            error.to_string().contains("non-empty falsifier_id"),
+            "{error}"
+        );
+        let typed = DeepThinkWireEvent::Falsifier(DtFalsifierPayload {
+            run: "dt_1".into(),
+            falsifier_id: None,
+            target_node: Some("c1".into()),
+            cid: None,
+            verdict: Some("supported".into()),
+            quote_matched: None,
+            evidence_digests: None,
+            reason: None,
+            extra: BTreeMap::new(),
+        });
+        let error = deepthink_event_to_wire("sess_1", &typed, &sequence, None).unwrap_err();
+        assert!(
+            error.to_string().contains("non-empty falsifier_id"),
+            "{error}"
+        );
+    }
+
+    /// w33 — engine-originated DeepThink telemetry travels as an ordered LIVE
+    /// frame. It never carries a transcript cursor, so a client cannot skip
+    /// the transcript rows it has not replayed yet, and it is never persisted
+    /// twice: the engine already wrote the durable `dt_*` row before emitting
+    /// the event.
+    #[test]
+    fn deepthink_engine_event_maps_to_a_live_frame_without_a_transcript_cursor() {
+        let sequence = Mutex::new(BTreeMap::new());
+        let payload = json!({
+            "kind": EVENT_DT_FALSIFIER, "run": "dt_1", "phase": "falsify",
+            "falsifier_id": "craf-1", "verdict": "supported",
+        });
+        let wire = event_to_wire(
+            "sess_1",
+            EngineEvent::DeepThink(kepik_core::engine_event::DeepThinkEvent::from_payload(
+                payload,
+            )),
+            &sequence,
+            Some("turn-1"),
+        )
+        .expect("DeepThink telemetry selects a wire frame");
+        assert_eq!(wire.event, EVENT_DT_FALSIFIER);
+        assert_eq!(wire.event_n, Some(1));
+        assert!(
+            wire.journal_n.is_none(),
+            "DeepThink telemetry is not a transcript cursor"
+        );
+        assert_eq!(wire.payload["run"], "dt_1");
+        assert_eq!(wire.payload["phase"], "falsify");
+        assert_eq!(wire.payload["schema"], "kepik.deepthink.v1");
+        assert_eq!(wire.payload["turn_id"], "turn-1");
+        assert_eq!(wire.payload["falsifier_id"], "craf-1");
+        assert_eq!(stream_spool_kind(&wire.event), None);
+    }
+}

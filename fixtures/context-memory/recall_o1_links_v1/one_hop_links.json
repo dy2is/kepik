@@ -1,0 +1,258 @@
+{
+ "now": 1700000100.0,
+ "created_base": 1700000000.0,
+ "atoms": [
+  {
+   "id": "aaaaaaaaaaaaaa03",
+   "text": "unrelated note about the cafeteria menu",
+   "pinned": false,
+   "ts": 1700000003.0,
+   "source": "manual:note",
+   "importance": 1,
+   "access_count": 0,
+   "kind": "semantic"
+  },
+  {
+   "id": "aaaaaaaaaaaaaa02",
+   "text": "compose file path: infra/docker-compose.yml",
+   "pinned": false,
+   "ts": 1700000002.0,
+   "source": "manual:note",
+   "importance": 2,
+   "access_count": 0,
+   "kind": "semantic"
+  },
+  {
+   "id": "aaaaaaaaaaaaaa01",
+   "text": "rollout of the billing service uses docker compose up",
+   "pinned": false,
+   "ts": 1700000001.0,
+   "source": "receipt:exec",
+   "importance": 3,
+   "access_count": 0,
+   "kind": "semantic"
+  }
+ ],
+ "links": [
+  {
+   "src": "aaaaaaaaaaaaaa02",
+   "dst": "aaaaaaaaaaaaaa01",
+   "score": 0.28768207245178085
+  }
+ ],
+ "cases": {
+  "one_hop_labelled": {
+   "query": "billing service rollout procedure",
+   "context_text": "",
+   "token_budget": 256,
+   "items": [
+    {
+     "id": "aaaaaaaaaaaaaa01",
+     "text": "rollout of the billing service uses docker compose up",
+     "source": "receipt:exec",
+     "pinned": false,
+     "kind": "semantic",
+     "ts": 1700000001.0,
+     "triggered": false
+    },
+    {
+     "id": "aaaaaaaaaaaaaa02",
+     "text": "compose file path: infra/docker-compose.yml",
+     "source": "manual:note",
+     "pinned": false,
+     "via": "aaaaaaaaaaaaaa01"
+    }
+   ],
+   "block": "<recalled memory (deterministic)>\n- [receipt:exec] [semantic] rollout of the billing service uses docker compose up\n- [manual:note via link aaaaaaaaaaaaaa01] compose file path: infra/docker-compose.yml\n</recalled>"
+  },
+  "tight_budget_no_expansion": {
+   "query": "billing service rollout procedure",
+   "token_budget": 50,
+   "direct_only_ids": [
+    "aaaaaaaaaaaaaa01"
+   ],
+   "items": [
+    {
+     "id": "aaaaaaaaaaaaaa01",
+     "text": "rollout of the billing service uses docker compose up",
+     "source": "receipt:exec",
+     "pinned": false,
+     "kind": "semantic",
+     "ts": 1700000001.0,
+     "triggered": false
+    }
+   ]
+  },
+  "o1_drops_visible_expansion": {
+   "query": "billing service rollout procedure",
+   "context_text": "compose file path: infra/docker-compose.yml",
+   "token_budget": 256,
+   "items": [
+    {
+     "id": "aaaaaaaaaaaaaa01",
+     "text": "rollout of the billing service uses docker compose up",
+     "source": "receipt:exec",
+     "pinned": false,
+     "kind": "semantic",
+     "ts": 1700000001.0,
+     "triggered": false
+    }
+   ]
+  },
+  "without_expand": {
+   "query": "billing service rollout procedure",
+   "token_budget": 256,
+   "items": [
+    {
+     "id": "aaaaaaaaaaaaaa01",
+     "text": "rollout of the billing service uses docker compose up",
+     "source": "receipt:exec",
+     "pinned": false,
+     "kind": "semantic",
+     "ts": 1700000001.0,
+     "triggered": false
+    }
+   ]
+  },
+  "o1_drops_context_echo": {
+   "query": "billing service rollout procedure",
+   "context_text": "rollout of the billing service uses docker compose up",
+   "token_budget": 256,
+   "items": [],
+   "block": ""
+  },
+  "tombstone_removes_expansion": {
+   "query": "billing service rollout procedure",
+   "token_budget": 256,
+   "items": [
+    {
+     "id": "aaaaaaaaaaaaaa01",
+     "text": "rollout of the billing service uses docker compose up",
+     "source": "receipt:exec",
+     "pinned": false,
+     "kind": "semantic",
+     "ts": 1700000001.0,
+     "triggered": false
+    }
+   ],
+   "link_rows": 1,
+   "atoms_after_forget": [
+    {
+     "id": "aaaaaaaaaaaaaa03",
+     "text": "unrelated note about the cafeteria menu",
+     "pinned": false,
+     "ts": 1700000003.0,
+     "source": "manual:note",
+     "importance": 1,
+     "access_count": 0,
+     "kind": "semantic"
+    },
+    {
+     "id": "aaaaaaaaaaaaaa01",
+     "text": "rollout of the billing service uses docker compose up",
+     "pinned": false,
+     "ts": 1700000001.0,
+     "source": "receipt:exec",
+     "importance": 3,
+     "access_count": 0,
+     "kind": "semantic"
+    }
+   ]
+  },
+  "per_source_cap": {
+   "query": "zebra quartz fixture",
+   "token_budget": 800,
+   "atoms": [
+    {
+     "id": "bbbbbbbbbbbbbb03",
+     "text": "zebra quartz fixture gamma calibration record",
+     "pinned": false,
+     "ts": 1700000003.0,
+     "source": "manual:note",
+     "importance": 1,
+     "access_count": 0,
+     "kind": "semantic"
+    },
+    {
+     "id": "bbbbbbbbbbbbbb02",
+     "text": "zebra quartz fixture beta calibration record",
+     "pinned": false,
+     "ts": 1700000002.0,
+     "source": "manual:note",
+     "importance": 1,
+     "access_count": 0,
+     "kind": "semantic"
+    },
+    {
+     "id": "bbbbbbbbbbbbbb01",
+     "text": "zebra quartz fixture alpha calibration record",
+     "pinned": false,
+     "ts": 1700000001.0,
+     "source": "manual:note",
+     "importance": 1,
+     "access_count": 0,
+     "kind": "semantic"
+    }
+   ],
+   "items": [
+    {
+     "id": "bbbbbbbbbbbbbb03",
+     "text": "zebra quartz fixture gamma calibration record",
+     "source": "manual:note",
+     "pinned": false,
+     "kind": "semantic",
+     "ts": 1700000003.0,
+     "triggered": false
+    },
+    {
+     "id": "bbbbbbbbbbbbbb02",
+     "text": "zebra quartz fixture beta calibration record",
+     "source": "manual:note",
+     "pinned": false,
+     "kind": "semantic",
+     "ts": 1700000002.0,
+     "triggered": false
+    }
+   ],
+   "block": "<recalled memory (deterministic)>\n- [manual:note] [semantic] zebra quartz fixture beta calibration record\n- [manual:note] [semantic] zebra quartz fixture gamma calibration record\n</recalled>"
+  },
+  "ledger_only_recall": {
+   "query": "kern artifact write",
+   "token_budget": 256,
+   "span": [
+    {
+     "n": 1,
+     "kind": "user",
+     "text": "Always keep responses under 500 tokens and never edit .env."
+    },
+    {
+     "n": 2,
+     "kind": "assistant",
+     "text": "I decided to rewrite the parser and I fixed the tokenizer."
+    },
+    {
+     "n": 3,
+     "kind": "tool_result",
+     "text": "decided to write the artifact to build/kern-9.9.9.py and it succeeded"
+    }
+   ],
+   "items": [
+    {
+     "id": "ledger:3",
+     "text": "decided to write the artifact to build/kern-9.9.9.py and it succeeded | build/kern-9.9.9.py",
+     "source": "event:3",
+     "pinned": false,
+     "kind": "episodic",
+     "ts": 0.0,
+     "triggered": false
+    }
+   ],
+   "block": "<recalled memory (deterministic)>\n- [event:3] [episodic] decided to write the artifact to build/kern-9.9.9.py and it succeeded | build/kern-9.9.9.py\n</recalled>"
+  },
+  "memory_miss": {
+   "query": "anything at all",
+   "items": [],
+   "block": ""
+  }
+ }
+}

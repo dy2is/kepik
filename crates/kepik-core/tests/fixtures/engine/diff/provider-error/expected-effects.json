@@ -1,0 +1,7 @@
+{
+  "schema": "kern.engine-diff.effects/1",
+  "applicable": true,
+  "tree_unchanged": true,
+  "receipts": [],
+  "expected_nondeterminism": []
+}

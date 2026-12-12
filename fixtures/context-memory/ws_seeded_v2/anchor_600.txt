@@ -1,0 +1,8 @@
+<work-anchor version="183b3456ef02">
+objective: Make fold() abort-safe under a silent provider and prove it with tests
+done-when:
+- t1: fold() raises ProviderSilent on empty
+- t3: changelog entry merged
+- t4: retry budget documented
+verified done: t2
+</work-anchor>

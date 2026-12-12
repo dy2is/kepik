@@ -1,0 +1,514 @@
+{
+ "schema": "kern.overflow-ladder-fixture/1",
+ "source": "goldens/overflow_ladder.txt + overflow_static_floor.txt + overflow_degraded_view.txt + overview of run1 §D_overflow_ladder; events from seed/canonical_events_overflow.json",
+ "run1_sha256": "8790d6badd7727a9ece129e2ab9169f687cc9ff00f19754a1761392dac504ed4",
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": ".",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "Port the degradation ladder so an oversized history still fits the window"
+  },
+  {
+   "n": 2,
+   "kind": "user",
+   "text": "please make the context fit when history overflows"
+  },
+  {
+   "n": 3,
+   "kind": "task",
+   "op": "upsert",
+   "items": [
+    {
+     "id": "t1",
+     "text": "shrink bodies with scratch spill",
+     "status": "active",
+     "done_when": "nothing is lost on disk"
+    }
+   ]
+  },
+  {
+   "n": 4,
+   "kind": "note",
+   "items": [
+    {
+     "id": 1,
+     "kind": "finding",
+     "text": "the journal is never mutated by a projection pass"
+    }
+   ]
+  },
+  {
+   "n": 5,
+   "kind": "decision",
+   "id": "d1",
+   "origin": "user",
+   "text": "we must keep the retry budget at 3",
+   "why": "provider contract"
+  },
+  {
+   "n": 6,
+   "kind": "assistant",
+   "text": "Probing shard 0.",
+   "tool_calls": [
+    {
+     "id": "k00",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 0"
+     }
+    }
+   ]
+  },
+  {
+   "n": 7,
+   "kind": "action",
+   "call_id": "k00",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 0"
+   }
+  },
+  {
+   "n": 8,
+   "kind": "tool_result",
+   "call_id": "k00",
+   "name": "exec",
+   "status": "failed",
+   "text": "result block 00 start\nline 00-0000 payload payload payload payload payload payload \nline 00-0001 payload payload payload payload payload payload \nline 00-0002 payload payload payload payload payload payload \nline 00-0003 payload payload payload payload payload payload \nline 00-0004 payload payload payload payload payload payload \nline 00-0005 payload payload payload payload payload payload \nline 00-0006 payload payload payload payload payload payload \nline 00-0007 payload payload payload payload payload payload \nline 00-0008 payload payload payload payload payload payload \nline 00-0009 payload payload payload payload payload payload \nline 00-0010 payload payload payload payload payload payload \nline 00-0011 payload payload payload payload payload payload \nline 00-0012 payload payload payload payload payload payload \nline 00-0013 payload payload payload payload payload payload \nline 00-0014 payload payload payload payload payload payload \nline 00-0015 payload payload payload payload payload payload \nline 00-0016 payload payload payload payload payload payload \nline 00-0017 payload payload payload payload payload payload \nline 00-0018 payload payload payload payload payload payload \nline 00-0019 payload payload payload payload payload payload \nline 00-0020 payload payload payload payload payload payload \nline 00-0021 payload payload payload payload payload payload \nline 00-0022 payload payload payload payload payload payload \nline 00-0023 payload payload payload payload payload payload \nline 00-0024 payload payload payload payload payload payload \nline 00-0025 payload payload payload payload payload payload \nline 00-0026 payload payload payload payload payload payload \nline 00-0027 payload payload payload payload payload payload \nline 00-0028 payload payload payload payload payload payload \nline 00-0029 payload payload payload payload payload payload \nline 00-0030 payload payload payload payload payload payload \nline 00-0031 payload payload payload payload payload payload \nline 00-0032 payload payload payload payload payload payload \nline 00-0033 payload payload payload payload payload payload \nline 00-0034 payload payload payload payload payload payload \nline 00-0035 payload payload payload payload payload payload \nline 00-0036 payload payload payload payload payload payload \nline 00-0037 payload payload payload payload payload payload \nline 00-0038 payload payload payload payload payload payload \nline 00-0039 payload payload payload payload payload payload \nline 00-0040 payload payload payload payload payload payload \nline 00-0041 payload payload payload payload payload payload \nline 00-0042 payload payload payload payload payload payload \nline 00-0043 payload payload payload payload payload payload \nline 00-0044 payload payload payload payload payload payload \nline 00-0045 payload payload payload payload payload payload \nline 00-0046 payload payload payload payload payload payload \nline 00-0047 payload payload payload payload payload payload \nline 00-0048 payload payload payload payload payload payload \nline 00-0049 payload payload payload payload payload payload \nline 00-0050 payload payload payload payload payload payload \nline 00-0051 payload payload payload payload payload payload \nline 00-0052 payload payload payload payload payload payload \nline 00-0053 payload payload payload payload payload payload \nline 00-0054 payload payload payload payload payload payload \nline 00-0055 payload payload payload payload payload payload \nline 00-0056 payload payload payload payload payload payload \nline 00-0057 payload payload payload payload payload payload \nline 00-0058 payload payload payload payload payload payload \nline 00-0059 payload payload payload payload payload payload \nline 00-0060 payload payload payload payload payload payload \nline 00-0061 payload payload payload payload payload payload \nline 00-0062 payload payload payload payload payload payload \nline 00-0063 payload payload payload payload payload payload \nline 00-0064 payload payload payload payload payload payload \nline 00-0065 payload payload payload payload payload payload \nline 00-0066 payload payload payload payload payload payload \nline 00-0067 payload payload payload payload payload payload \nline 00-0068 payload payload payload payload payload payload \nline 00-0069 payload payload payload payload payload payload \nFAILED probe 0 primary_share >= 0.005 0.0000\n",
+   "exit_code": 1
+  },
+  {
+   "n": 9,
+   "kind": "assistant",
+   "text": "Probing shard 1.",
+   "tool_calls": [
+    {
+     "id": "k01",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 1"
+     }
+    }
+   ]
+  },
+  {
+   "n": 10,
+   "kind": "action",
+   "call_id": "k01",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 1"
+   }
+  },
+  {
+   "n": 11,
+   "kind": "tool_result",
+   "call_id": "k01",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 01 start\nline 01-0000 payload payload payload payload payload payload \nline 01-0001 payload payload payload payload payload payload \nline 01-0002 payload payload payload payload payload payload \nline 01-0003 payload payload payload payload payload payload \nline 01-0004 payload payload payload payload payload payload \nline 01-0005 payload payload payload payload payload payload \nline 01-0006 payload payload payload payload payload payload \nline 01-0007 payload payload payload payload payload payload \nline 01-0008 payload payload payload payload payload payload \nline 01-0009 payload payload payload payload payload payload \nline 01-0010 payload payload payload payload payload payload \nline 01-0011 payload payload payload payload payload payload \nline 01-0012 payload payload payload payload payload payload \nline 01-0013 payload payload payload payload payload payload \nline 01-0014 payload payload payload payload payload payload \nline 01-0015 payload payload payload payload payload payload \nline 01-0016 payload payload payload payload payload payload \nline 01-0017 payload payload payload payload payload payload \nline 01-0018 payload payload payload payload payload payload \nline 01-0019 payload payload payload payload payload payload \nline 01-0020 payload payload payload payload payload payload \nline 01-0021 payload payload payload payload payload payload \nline 01-0022 payload payload payload payload payload payload \nline 01-0023 payload payload payload payload payload payload \nline 01-0024 payload payload payload payload payload payload \nline 01-0025 payload payload payload payload payload payload \nline 01-0026 payload payload payload payload payload payload \nline 01-0027 payload payload payload payload payload payload \nline 01-0028 payload payload payload payload payload payload \nline 01-0029 payload payload payload payload payload payload \nline 01-0030 payload payload payload payload payload payload \nline 01-0031 payload payload payload payload payload payload \nline 01-0032 payload payload payload payload payload payload \nline 01-0033 payload payload payload payload payload payload \nline 01-0034 payload payload payload payload payload payload \nline 01-0035 payload payload payload payload payload payload \nline 01-0036 payload payload payload payload payload payload \nline 01-0037 payload payload payload payload payload payload \nline 01-0038 payload payload payload payload payload payload \nline 01-0039 payload payload payload payload payload payload \nline 01-0040 payload payload payload payload payload payload \nline 01-0041 payload payload payload payload payload payload \nline 01-0042 payload payload payload payload payload payload \nline 01-0043 payload payload payload payload payload payload \nline 01-0044 payload payload payload payload payload payload \nline 01-0045 payload payload payload payload payload payload \nline 01-0046 payload payload payload payload payload payload \nline 01-0047 payload payload payload payload payload payload \nline 01-0048 payload payload payload payload payload payload \nline 01-0049 payload payload payload payload payload payload \nline 01-0050 payload payload payload payload payload payload \nline 01-0051 payload payload payload payload payload payload \nline 01-0052 payload payload payload payload payload payload \nline 01-0053 payload payload payload payload payload payload \nline 01-0054 payload payload payload payload payload payload \nline 01-0055 payload payload payload payload payload payload \nline 01-0056 payload payload payload payload payload payload \nline 01-0057 payload payload payload payload payload payload \nline 01-0058 payload payload payload payload payload payload \nline 01-0059 payload payload payload payload payload payload \nline 01-0060 payload payload payload payload payload payload \nline 01-0061 payload payload payload payload payload payload \nline 01-0062 payload payload payload payload payload payload \nline 01-0063 payload payload payload payload payload payload \nline 01-0064 payload payload payload payload payload payload \nline 01-0065 payload payload payload payload payload payload \nline 01-0066 payload payload payload payload payload payload \nline 01-0067 payload payload payload payload payload payload \nline 01-0068 payload payload payload payload payload payload \nline 01-0069 payload payload payload payload payload payload \n4 passed in 0.01s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 12,
+   "kind": "assistant",
+   "text": "Probing shard 2.",
+   "tool_calls": [
+    {
+     "id": "k02",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 2"
+     }
+    }
+   ]
+  },
+  {
+   "n": 13,
+   "kind": "action",
+   "call_id": "k02",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 2"
+   }
+  },
+  {
+   "n": 14,
+   "kind": "tool_result",
+   "call_id": "k02",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 02 start\nline 02-0000 payload payload payload payload payload payload \nline 02-0001 payload payload payload payload payload payload \nline 02-0002 payload payload payload payload payload payload \nline 02-0003 payload payload payload payload payload payload \nline 02-0004 payload payload payload payload payload payload \nline 02-0005 payload payload payload payload payload payload \nline 02-0006 payload payload payload payload payload payload \nline 02-0007 payload payload payload payload payload payload \nline 02-0008 payload payload payload payload payload payload \nline 02-0009 payload payload payload payload payload payload \nline 02-0010 payload payload payload payload payload payload \nline 02-0011 payload payload payload payload payload payload \nline 02-0012 payload payload payload payload payload payload \nline 02-0013 payload payload payload payload payload payload \nline 02-0014 payload payload payload payload payload payload \nline 02-0015 payload payload payload payload payload payload \nline 02-0016 payload payload payload payload payload payload \nline 02-0017 payload payload payload payload payload payload \nline 02-0018 payload payload payload payload payload payload \nline 02-0019 payload payload payload payload payload payload \nline 02-0020 payload payload payload payload payload payload \nline 02-0021 payload payload payload payload payload payload \nline 02-0022 payload payload payload payload payload payload \nline 02-0023 payload payload payload payload payload payload \nline 02-0024 payload payload payload payload payload payload \nline 02-0025 payload payload payload payload payload payload \nline 02-0026 payload payload payload payload payload payload \nline 02-0027 payload payload payload payload payload payload \nline 02-0028 payload payload payload payload payload payload \nline 02-0029 payload payload payload payload payload payload \nline 02-0030 payload payload payload payload payload payload \nline 02-0031 payload payload payload payload payload payload \nline 02-0032 payload payload payload payload payload payload \nline 02-0033 payload payload payload payload payload payload \nline 02-0034 payload payload payload payload payload payload \nline 02-0035 payload payload payload payload payload payload \nline 02-0036 payload payload payload payload payload payload \nline 02-0037 payload payload payload payload payload payload \nline 02-0038 payload payload payload payload payload payload \nline 02-0039 payload payload payload payload payload payload \nline 02-0040 payload payload payload payload payload payload \nline 02-0041 payload payload payload payload payload payload \nline 02-0042 payload payload payload payload payload payload \nline 02-0043 payload payload payload payload payload payload \nline 02-0044 payload payload payload payload payload payload \nline 02-0045 payload payload payload payload payload payload \nline 02-0046 payload payload payload payload payload payload \nline 02-0047 payload payload payload payload payload payload \nline 02-0048 payload payload payload payload payload payload \nline 02-0049 payload payload payload payload payload payload \nline 02-0050 payload payload payload payload payload payload \nline 02-0051 payload payload payload payload payload payload \nline 02-0052 payload payload payload payload payload payload \nline 02-0053 payload payload payload payload payload payload \nline 02-0054 payload payload payload payload payload payload \nline 02-0055 payload payload payload payload payload payload \nline 02-0056 payload payload payload payload payload payload \nline 02-0057 payload payload payload payload payload payload \nline 02-0058 payload payload payload payload payload payload \nline 02-0059 payload payload payload payload payload payload \nline 02-0060 payload payload payload payload payload payload \nline 02-0061 payload payload payload payload payload payload \nline 02-0062 payload payload payload payload payload payload \nline 02-0063 payload payload payload payload payload payload \nline 02-0064 payload payload payload payload payload payload \nline 02-0065 payload payload payload payload payload payload \nline 02-0066 payload payload payload payload payload payload \nline 02-0067 payload payload payload payload payload payload \nline 02-0068 payload payload payload payload payload payload \nline 02-0069 payload payload payload payload payload payload \n5 passed in 0.02s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 15,
+   "kind": "assistant",
+   "text": "Probing shard 3.",
+   "tool_calls": [
+    {
+     "id": "k03",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 3"
+     }
+    }
+   ]
+  },
+  {
+   "n": 16,
+   "kind": "action",
+   "call_id": "k03",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 3"
+   }
+  },
+  {
+   "n": 17,
+   "kind": "tool_result",
+   "call_id": "k03",
+   "name": "exec",
+   "status": "failed",
+   "text": "result block 03 start\nline 03-0000 payload payload payload payload payload payload \nline 03-0001 payload payload payload payload payload payload \nline 03-0002 payload payload payload payload payload payload \nline 03-0003 payload payload payload payload payload payload \nline 03-0004 payload payload payload payload payload payload \nline 03-0005 payload payload payload payload payload payload \nline 03-0006 payload payload payload payload payload payload \nline 03-0007 payload payload payload payload payload payload \nline 03-0008 payload payload payload payload payload payload \nline 03-0009 payload payload payload payload payload payload \nline 03-0010 payload payload payload payload payload payload \nline 03-0011 payload payload payload payload payload payload \nline 03-0012 payload payload payload payload payload payload \nline 03-0013 payload payload payload payload payload payload \nline 03-0014 payload payload payload payload payload payload \nline 03-0015 payload payload payload payload payload payload \nline 03-0016 payload payload payload payload payload payload \nline 03-0017 payload payload payload payload payload payload \nline 03-0018 payload payload payload payload payload payload \nline 03-0019 payload payload payload payload payload payload \nline 03-0020 payload payload payload payload payload payload \nline 03-0021 payload payload payload payload payload payload \nline 03-0022 payload payload payload payload payload payload \nline 03-0023 payload payload payload payload payload payload \nline 03-0024 payload payload payload payload payload payload \nline 03-0025 payload payload payload payload payload payload \nline 03-0026 payload payload payload payload payload payload \nline 03-0027 payload payload payload payload payload payload \nline 03-0028 payload payload payload payload payload payload \nline 03-0029 payload payload payload payload payload payload \nline 03-0030 payload payload payload payload payload payload \nline 03-0031 payload payload payload payload payload payload \nline 03-0032 payload payload payload payload payload payload \nline 03-0033 payload payload payload payload payload payload \nline 03-0034 payload payload payload payload payload payload \nline 03-0035 payload payload payload payload payload payload \nline 03-0036 payload payload payload payload payload payload \nline 03-0037 payload payload payload payload payload payload \nline 03-0038 payload payload payload payload payload payload \nline 03-0039 payload payload payload payload payload payload \nline 03-0040 payload payload payload payload payload payload \nline 03-0041 payload payload payload payload payload payload \nline 03-0042 payload payload payload payload payload payload \nline 03-0043 payload payload payload payload payload payload \nline 03-0044 payload payload payload payload payload payload \nline 03-0045 payload payload payload payload payload payload \nline 03-0046 payload payload payload payload payload payload \nline 03-0047 payload payload payload payload payload payload \nline 03-0048 payload payload payload payload payload payload \nline 03-0049 payload payload payload payload payload payload \nline 03-0050 payload payload payload payload payload payload \nline 03-0051 payload payload payload payload payload payload \nline 03-0052 payload payload payload payload payload payload \nline 03-0053 payload payload payload payload payload payload \nline 03-0054 payload payload payload payload payload payload \nline 03-0055 payload payload payload payload payload payload \nline 03-0056 payload payload payload payload payload payload \nline 03-0057 payload payload payload payload payload payload \nline 03-0058 payload payload payload payload payload payload \nline 03-0059 payload payload payload payload payload payload \nline 03-0060 payload payload payload payload payload payload \nline 03-0061 payload payload payload payload payload payload \nline 03-0062 payload payload payload payload payload payload \nline 03-0063 payload payload payload payload payload payload \nline 03-0064 payload payload payload payload payload payload \nline 03-0065 payload payload payload payload payload payload \nline 03-0066 payload payload payload payload payload payload \nline 03-0067 payload payload payload payload payload payload \nline 03-0068 payload payload payload payload payload payload \nline 03-0069 payload payload payload payload payload payload \nFAILED probe 3 primary_share >= 0.005 0.0003\n",
+   "exit_code": 1
+  },
+  {
+   "n": 18,
+   "kind": "assistant",
+   "text": "Probing shard 4.",
+   "tool_calls": [
+    {
+     "id": "k04",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 4"
+     }
+    }
+   ]
+  },
+  {
+   "n": 19,
+   "kind": "action",
+   "call_id": "k04",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 4"
+   }
+  },
+  {
+   "n": 20,
+   "kind": "tool_result",
+   "call_id": "k04",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 04 start\nline 04-0000 payload payload payload payload payload payload \nline 04-0001 payload payload payload payload payload payload \nline 04-0002 payload payload payload payload payload payload \nline 04-0003 payload payload payload payload payload payload \nline 04-0004 payload payload payload payload payload payload \nline 04-0005 payload payload payload payload payload payload \nline 04-0006 payload payload payload payload payload payload \nline 04-0007 payload payload payload payload payload payload \nline 04-0008 payload payload payload payload payload payload \nline 04-0009 payload payload payload payload payload payload \nline 04-0010 payload payload payload payload payload payload \nline 04-0011 payload payload payload payload payload payload \nline 04-0012 payload payload payload payload payload payload \nline 04-0013 payload payload payload payload payload payload \nline 04-0014 payload payload payload payload payload payload \nline 04-0015 payload payload payload payload payload payload \nline 04-0016 payload payload payload payload payload payload \nline 04-0017 payload payload payload payload payload payload \nline 04-0018 payload payload payload payload payload payload \nline 04-0019 payload payload payload payload payload payload \nline 04-0020 payload payload payload payload payload payload \nline 04-0021 payload payload payload payload payload payload \nline 04-0022 payload payload payload payload payload payload \nline 04-0023 payload payload payload payload payload payload \nline 04-0024 payload payload payload payload payload payload \nline 04-0025 payload payload payload payload payload payload \nline 04-0026 payload payload payload payload payload payload \nline 04-0027 payload payload payload payload payload payload \nline 04-0028 payload payload payload payload payload payload \nline 04-0029 payload payload payload payload payload payload \nline 04-0030 payload payload payload payload payload payload \nline 04-0031 payload payload payload payload payload payload \nline 04-0032 payload payload payload payload payload payload \nline 04-0033 payload payload payload payload payload payload \nline 04-0034 payload payload payload payload payload payload \nline 04-0035 payload payload payload payload payload payload \nline 04-0036 payload payload payload payload payload payload \nline 04-0037 payload payload payload payload payload payload \nline 04-0038 payload payload payload payload payload payload \nline 04-0039 payload payload payload payload payload payload \nline 04-0040 payload payload payload payload payload payload \nline 04-0041 payload payload payload payload payload payload \nline 04-0042 payload payload payload payload payload payload \nline 04-0043 payload payload payload payload payload payload \nline 04-0044 payload payload payload payload payload payload \nline 04-0045 payload payload payload payload payload payload \nline 04-0046 payload payload payload payload payload payload \nline 04-0047 payload payload payload payload payload payload \nline 04-0048 payload payload payload payload payload payload \nline 04-0049 payload payload payload payload payload payload \nline 04-0050 payload payload payload payload payload payload \nline 04-0051 payload payload payload payload payload payload \nline 04-0052 payload payload payload payload payload payload \nline 04-0053 payload payload payload payload payload payload \nline 04-0054 payload payload payload payload payload payload \nline 04-0055 payload payload payload payload payload payload \nline 04-0056 payload payload payload payload payload payload \nline 04-0057 payload payload payload payload payload payload \nline 04-0058 payload payload payload payload payload payload \nline 04-0059 payload payload payload payload payload payload \nline 04-0060 payload payload payload payload payload payload \nline 04-0061 payload payload payload payload payload payload \nline 04-0062 payload payload payload payload payload payload \nline 04-0063 payload payload payload payload payload payload \nline 04-0064 payload payload payload payload payload payload \nline 04-0065 payload payload payload payload payload payload \nline 04-0066 payload payload payload payload payload payload \nline 04-0067 payload payload payload payload payload payload \nline 04-0068 payload payload payload payload payload payload \nline 04-0069 payload payload payload payload payload payload \n7 passed in 0.04s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 21,
+   "kind": "assistant",
+   "text": "Probing shard 5.",
+   "tool_calls": [
+    {
+     "id": "k05",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 5"
+     }
+    }
+   ]
+  },
+  {
+   "n": 22,
+   "kind": "action",
+   "call_id": "k05",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 5"
+   }
+  },
+  {
+   "n": 23,
+   "kind": "tool_result",
+   "call_id": "k05",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 05 start\nline 05-0000 payload payload payload payload payload payload \nline 05-0001 payload payload payload payload payload payload \nline 05-0002 payload payload payload payload payload payload \nline 05-0003 payload payload payload payload payload payload \nline 05-0004 payload payload payload payload payload payload \nline 05-0005 payload payload payload payload payload payload \nline 05-0006 payload payload payload payload payload payload \nline 05-0007 payload payload payload payload payload payload \nline 05-0008 payload payload payload payload payload payload \nline 05-0009 payload payload payload payload payload payload \nline 05-0010 payload payload payload payload payload payload \nline 05-0011 payload payload payload payload payload payload \nline 05-0012 payload payload payload payload payload payload \nline 05-0013 payload payload payload payload payload payload \nline 05-0014 payload payload payload payload payload payload \nline 05-0015 payload payload payload payload payload payload \nline 05-0016 payload payload payload payload payload payload \nline 05-0017 payload payload payload payload payload payload \nline 05-0018 payload payload payload payload payload payload \nline 05-0019 payload payload payload payload payload payload \nline 05-0020 payload payload payload payload payload payload \nline 05-0021 payload payload payload payload payload payload \nline 05-0022 payload payload payload payload payload payload \nline 05-0023 payload payload payload payload payload payload \nline 05-0024 payload payload payload payload payload payload \nline 05-0025 payload payload payload payload payload payload \nline 05-0026 payload payload payload payload payload payload \nline 05-0027 payload payload payload payload payload payload \nline 05-0028 payload payload payload payload payload payload \nline 05-0029 payload payload payload payload payload payload \nline 05-0030 payload payload payload payload payload payload \nline 05-0031 payload payload payload payload payload payload \nline 05-0032 payload payload payload payload payload payload \nline 05-0033 payload payload payload payload payload payload \nline 05-0034 payload payload payload payload payload payload \nline 05-0035 payload payload payload payload payload payload \nline 05-0036 payload payload payload payload payload payload \nline 05-0037 payload payload payload payload payload payload \nline 05-0038 payload payload payload payload payload payload \nline 05-0039 payload payload payload payload payload payload \nline 05-0040 payload payload payload payload payload payload \nline 05-0041 payload payload payload payload payload payload \nline 05-0042 payload payload payload payload payload payload \nline 05-0043 payload payload payload payload payload payload \nline 05-0044 payload payload payload payload payload payload \nline 05-0045 payload payload payload payload payload payload \nline 05-0046 payload payload payload payload payload payload \nline 05-0047 payload payload payload payload payload payload \nline 05-0048 payload payload payload payload payload payload \nline 05-0049 payload payload payload payload payload payload \nline 05-0050 payload payload payload payload payload payload \nline 05-0051 payload payload payload payload payload payload \nline 05-0052 payload payload payload payload payload payload \nline 05-0053 payload payload payload payload payload payload \nline 05-0054 payload payload payload payload payload payload \nline 05-0055 payload payload payload payload payload payload \nline 05-0056 payload payload payload payload payload payload \nline 05-0057 payload payload payload payload payload payload \nline 05-0058 payload payload payload payload payload payload \nline 05-0059 payload payload payload payload payload payload \nline 05-0060 payload payload payload payload payload payload \nline 05-0061 payload payload payload payload payload payload \nline 05-0062 payload payload payload payload payload payload \nline 05-0063 payload payload payload payload payload payload \nline 05-0064 payload payload payload payload payload payload \nline 05-0065 payload payload payload payload payload payload \nline 05-0066 payload payload payload payload payload payload \nline 05-0067 payload payload payload payload payload payload \nline 05-0068 payload payload payload payload payload payload \nline 05-0069 payload payload payload payload payload payload \n8 passed in 0.05s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 24,
+   "kind": "assistant",
+   "text": "Probing shard 6.",
+   "tool_calls": [
+    {
+     "id": "k06",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 6"
+     }
+    }
+   ]
+  },
+  {
+   "n": 25,
+   "kind": "action",
+   "call_id": "k06",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 6"
+   }
+  },
+  {
+   "n": 26,
+   "kind": "tool_result",
+   "call_id": "k06",
+   "name": "exec",
+   "status": "failed",
+   "text": "result block 06 start\nline 06-0000 payload payload payload payload payload payload \nline 06-0001 payload payload payload payload payload payload \nline 06-0002 payload payload payload payload payload payload \nline 06-0003 payload payload payload payload payload payload \nline 06-0004 payload payload payload payload payload payload \nline 06-0005 payload payload payload payload payload payload \nline 06-0006 payload payload payload payload payload payload \nline 06-0007 payload payload payload payload payload payload \nline 06-0008 payload payload payload payload payload payload \nline 06-0009 payload payload payload payload payload payload \nline 06-0010 payload payload payload payload payload payload \nline 06-0011 payload payload payload payload payload payload \nline 06-0012 payload payload payload payload payload payload \nline 06-0013 payload payload payload payload payload payload \nline 06-0014 payload payload payload payload payload payload \nline 06-0015 payload payload payload payload payload payload \nline 06-0016 payload payload payload payload payload payload \nline 06-0017 payload payload payload payload payload payload \nline 06-0018 payload payload payload payload payload payload \nline 06-0019 payload payload payload payload payload payload \nline 06-0020 payload payload payload payload payload payload \nline 06-0021 payload payload payload payload payload payload \nline 06-0022 payload payload payload payload payload payload \nline 06-0023 payload payload payload payload payload payload \nline 06-0024 payload payload payload payload payload payload \nline 06-0025 payload payload payload payload payload payload \nline 06-0026 payload payload payload payload payload payload \nline 06-0027 payload payload payload payload payload payload \nline 06-0028 payload payload payload payload payload payload \nline 06-0029 payload payload payload payload payload payload \nline 06-0030 payload payload payload payload payload payload \nline 06-0031 payload payload payload payload payload payload \nline 06-0032 payload payload payload payload payload payload \nline 06-0033 payload payload payload payload payload payload \nline 06-0034 payload payload payload payload payload payload \nline 06-0035 payload payload payload payload payload payload \nline 06-0036 payload payload payload payload payload payload \nline 06-0037 payload payload payload payload payload payload \nline 06-0038 payload payload payload payload payload payload \nline 06-0039 payload payload payload payload payload payload \nline 06-0040 payload payload payload payload payload payload \nline 06-0041 payload payload payload payload payload payload \nline 06-0042 payload payload payload payload payload payload \nline 06-0043 payload payload payload payload payload payload \nline 06-0044 payload payload payload payload payload payload \nline 06-0045 payload payload payload payload payload payload \nline 06-0046 payload payload payload payload payload payload \nline 06-0047 payload payload payload payload payload payload \nline 06-0048 payload payload payload payload payload payload \nline 06-0049 payload payload payload payload payload payload \nline 06-0050 payload payload payload payload payload payload \nline 06-0051 payload payload payload payload payload payload \nline 06-0052 payload payload payload payload payload payload \nline 06-0053 payload payload payload payload payload payload \nline 06-0054 payload payload payload payload payload payload \nline 06-0055 payload payload payload payload payload payload \nline 06-0056 payload payload payload payload payload payload \nline 06-0057 payload payload payload payload payload payload \nline 06-0058 payload payload payload payload payload payload \nline 06-0059 payload payload payload payload payload payload \nline 06-0060 payload payload payload payload payload payload \nline 06-0061 payload payload payload payload payload payload \nline 06-0062 payload payload payload payload payload payload \nline 06-0063 payload payload payload payload payload payload \nline 06-0064 payload payload payload payload payload payload \nline 06-0065 payload payload payload payload payload payload \nline 06-0066 payload payload payload payload payload payload \nline 06-0067 payload payload payload payload payload payload \nline 06-0068 payload payload payload payload payload payload \nline 06-0069 payload payload payload payload payload payload \nFAILED probe 6 primary_share >= 0.005 0.0006\n",
+   "exit_code": 1
+  },
+  {
+   "n": 27,
+   "kind": "assistant",
+   "text": "Probing shard 7.",
+   "tool_calls": [
+    {
+     "id": "k07",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 7"
+     }
+    }
+   ]
+  },
+  {
+   "n": 28,
+   "kind": "action",
+   "call_id": "k07",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 7"
+   }
+  },
+  {
+   "n": 29,
+   "kind": "tool_result",
+   "call_id": "k07",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 07 start\nline 07-0000 payload payload payload payload payload payload \nline 07-0001 payload payload payload payload payload payload \nline 07-0002 payload payload payload payload payload payload \nline 07-0003 payload payload payload payload payload payload \nline 07-0004 payload payload payload payload payload payload \nline 07-0005 payload payload payload payload payload payload \nline 07-0006 payload payload payload payload payload payload \nline 07-0007 payload payload payload payload payload payload \nline 07-0008 payload payload payload payload payload payload \nline 07-0009 payload payload payload payload payload payload \nline 07-0010 payload payload payload payload payload payload \nline 07-0011 payload payload payload payload payload payload \nline 07-0012 payload payload payload payload payload payload \nline 07-0013 payload payload payload payload payload payload \nline 07-0014 payload payload payload payload payload payload \nline 07-0015 payload payload payload payload payload payload \nline 07-0016 payload payload payload payload payload payload \nline 07-0017 payload payload payload payload payload payload \nline 07-0018 payload payload payload payload payload payload \nline 07-0019 payload payload payload payload payload payload \nline 07-0020 payload payload payload payload payload payload \nline 07-0021 payload payload payload payload payload payload \nline 07-0022 payload payload payload payload payload payload \nline 07-0023 payload payload payload payload payload payload \nline 07-0024 payload payload payload payload payload payload \nline 07-0025 payload payload payload payload payload payload \nline 07-0026 payload payload payload payload payload payload \nline 07-0027 payload payload payload payload payload payload \nline 07-0028 payload payload payload payload payload payload \nline 07-0029 payload payload payload payload payload payload \nline 07-0030 payload payload payload payload payload payload \nline 07-0031 payload payload payload payload payload payload \nline 07-0032 payload payload payload payload payload payload \nline 07-0033 payload payload payload payload payload payload \nline 07-0034 payload payload payload payload payload payload \nline 07-0035 payload payload payload payload payload payload \nline 07-0036 payload payload payload payload payload payload \nline 07-0037 payload payload payload payload payload payload \nline 07-0038 payload payload payload payload payload payload \nline 07-0039 payload payload payload payload payload payload \nline 07-0040 payload payload payload payload payload payload \nline 07-0041 payload payload payload payload payload payload \nline 07-0042 payload payload payload payload payload payload \nline 07-0043 payload payload payload payload payload payload \nline 07-0044 payload payload payload payload payload payload \nline 07-0045 payload payload payload payload payload payload \nline 07-0046 payload payload payload payload payload payload \nline 07-0047 payload payload payload payload payload payload \nline 07-0048 payload payload payload payload payload payload \nline 07-0049 payload payload payload payload payload payload \nline 07-0050 payload payload payload payload payload payload \nline 07-0051 payload payload payload payload payload payload \nline 07-0052 payload payload payload payload payload payload \nline 07-0053 payload payload payload payload payload payload \nline 07-0054 payload payload payload payload payload payload \nline 07-0055 payload payload payload payload payload payload \nline 07-0056 payload payload payload payload payload payload \nline 07-0057 payload payload payload payload payload payload \nline 07-0058 payload payload payload payload payload payload \nline 07-0059 payload payload payload payload payload payload \nline 07-0060 payload payload payload payload payload payload \nline 07-0061 payload payload payload payload payload payload \nline 07-0062 payload payload payload payload payload payload \nline 07-0063 payload payload payload payload payload payload \nline 07-0064 payload payload payload payload payload payload \nline 07-0065 payload payload payload payload payload payload \nline 07-0066 payload payload payload payload payload payload \nline 07-0067 payload payload payload payload payload payload \nline 07-0068 payload payload payload payload payload payload \nline 07-0069 payload payload payload payload payload payload \n10 passed in 0.07s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 30,
+   "kind": "assistant",
+   "text": "Probing shard 8.",
+   "tool_calls": [
+    {
+     "id": "k08",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 8"
+     }
+    }
+   ]
+  },
+  {
+   "n": 31,
+   "kind": "action",
+   "call_id": "k08",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 8"
+   }
+  },
+  {
+   "n": 32,
+   "kind": "tool_result",
+   "call_id": "k08",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 08 start\nline 08-0000 payload payload payload payload payload payload \nline 08-0001 payload payload payload payload payload payload \nline 08-0002 payload payload payload payload payload payload \nline 08-0003 payload payload payload payload payload payload \nline 08-0004 payload payload payload payload payload payload \nline 08-0005 payload payload payload payload payload payload \nline 08-0006 payload payload payload payload payload payload \nline 08-0007 payload payload payload payload payload payload \nline 08-0008 payload payload payload payload payload payload \nline 08-0009 payload payload payload payload payload payload \nline 08-0010 payload payload payload payload payload payload \nline 08-0011 payload payload payload payload payload payload \nline 08-0012 payload payload payload payload payload payload \nline 08-0013 payload payload payload payload payload payload \nline 08-0014 payload payload payload payload payload payload \nline 08-0015 payload payload payload payload payload payload \nline 08-0016 payload payload payload payload payload payload \nline 08-0017 payload payload payload payload payload payload \nline 08-0018 payload payload payload payload payload payload \nline 08-0019 payload payload payload payload payload payload \nline 08-0020 payload payload payload payload payload payload \nline 08-0021 payload payload payload payload payload payload \nline 08-0022 payload payload payload payload payload payload \nline 08-0023 payload payload payload payload payload payload \nline 08-0024 payload payload payload payload payload payload \nline 08-0025 payload payload payload payload payload payload \nline 08-0026 payload payload payload payload payload payload \nline 08-0027 payload payload payload payload payload payload \nline 08-0028 payload payload payload payload payload payload \nline 08-0029 payload payload payload payload payload payload \nline 08-0030 payload payload payload payload payload payload \nline 08-0031 payload payload payload payload payload payload \nline 08-0032 payload payload payload payload payload payload \nline 08-0033 payload payload payload payload payload payload \nline 08-0034 payload payload payload payload payload payload \nline 08-0035 payload payload payload payload payload payload \nline 08-0036 payload payload payload payload payload payload \nline 08-0037 payload payload payload payload payload payload \nline 08-0038 payload payload payload payload payload payload \nline 08-0039 payload payload payload payload payload payload \nline 08-0040 payload payload payload payload payload payload \nline 08-0041 payload payload payload payload payload payload \nline 08-0042 payload payload payload payload payload payload \nline 08-0043 payload payload payload payload payload payload \nline 08-0044 payload payload payload payload payload payload \nline 08-0045 payload payload payload payload payload payload \nline 08-0046 payload payload payload payload payload payload \nline 08-0047 payload payload payload payload payload payload \nline 08-0048 payload payload payload payload payload payload \nline 08-0049 payload payload payload payload payload payload \nline 08-0050 payload payload payload payload payload payload \nline 08-0051 payload payload payload payload payload payload \nline 08-0052 payload payload payload payload payload payload \nline 08-0053 payload payload payload payload payload payload \nline 08-0054 payload payload payload payload payload payload \nline 08-0055 payload payload payload payload payload payload \nline 08-0056 payload payload payload payload payload payload \nline 08-0057 payload payload payload payload payload payload \nline 08-0058 payload payload payload payload payload payload \nline 08-0059 payload payload payload payload payload payload \nline 08-0060 payload payload payload payload payload payload \nline 08-0061 payload payload payload payload payload payload \nline 08-0062 payload payload payload payload payload payload \nline 08-0063 payload payload payload payload payload payload \nline 08-0064 payload payload payload payload payload payload \nline 08-0065 payload payload payload payload payload payload \nline 08-0066 payload payload payload payload payload payload \nline 08-0067 payload payload payload payload payload payload \nline 08-0068 payload payload payload payload payload payload \nline 08-0069 payload payload payload payload payload payload \n11 passed in 0.08s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 33,
+   "kind": "assistant",
+   "text": "Probing shard 9.",
+   "tool_calls": [
+    {
+     "id": "k09",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 9"
+     }
+    }
+   ]
+  },
+  {
+   "n": 34,
+   "kind": "action",
+   "call_id": "k09",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 9"
+   }
+  },
+  {
+   "n": 35,
+   "kind": "tool_result",
+   "call_id": "k09",
+   "name": "exec",
+   "status": "failed",
+   "text": "result block 09 start\nline 09-0000 payload payload payload payload payload payload \nline 09-0001 payload payload payload payload payload payload \nline 09-0002 payload payload payload payload payload payload \nline 09-0003 payload payload payload payload payload payload \nline 09-0004 payload payload payload payload payload payload \nline 09-0005 payload payload payload payload payload payload \nline 09-0006 payload payload payload payload payload payload \nline 09-0007 payload payload payload payload payload payload \nline 09-0008 payload payload payload payload payload payload \nline 09-0009 payload payload payload payload payload payload \nline 09-0010 payload payload payload payload payload payload \nline 09-0011 payload payload payload payload payload payload \nline 09-0012 payload payload payload payload payload payload \nline 09-0013 payload payload payload payload payload payload \nline 09-0014 payload payload payload payload payload payload \nline 09-0015 payload payload payload payload payload payload \nline 09-0016 payload payload payload payload payload payload \nline 09-0017 payload payload payload payload payload payload \nline 09-0018 payload payload payload payload payload payload \nline 09-0019 payload payload payload payload payload payload \nline 09-0020 payload payload payload payload payload payload \nline 09-0021 payload payload payload payload payload payload \nline 09-0022 payload payload payload payload payload payload \nline 09-0023 payload payload payload payload payload payload \nline 09-0024 payload payload payload payload payload payload \nline 09-0025 payload payload payload payload payload payload \nline 09-0026 payload payload payload payload payload payload \nline 09-0027 payload payload payload payload payload payload \nline 09-0028 payload payload payload payload payload payload \nline 09-0029 payload payload payload payload payload payload \nline 09-0030 payload payload payload payload payload payload \nline 09-0031 payload payload payload payload payload payload \nline 09-0032 payload payload payload payload payload payload \nline 09-0033 payload payload payload payload payload payload \nline 09-0034 payload payload payload payload payload payload \nline 09-0035 payload payload payload payload payload payload \nline 09-0036 payload payload payload payload payload payload \nline 09-0037 payload payload payload payload payload payload \nline 09-0038 payload payload payload payload payload payload \nline 09-0039 payload payload payload payload payload payload \nline 09-0040 payload payload payload payload payload payload \nline 09-0041 payload payload payload payload payload payload \nline 09-0042 payload payload payload payload payload payload \nline 09-0043 payload payload payload payload payload payload \nline 09-0044 payload payload payload payload payload payload \nline 09-0045 payload payload payload payload payload payload \nline 09-0046 payload payload payload payload payload payload \nline 09-0047 payload payload payload payload payload payload \nline 09-0048 payload payload payload payload payload payload \nline 09-0049 payload payload payload payload payload payload \nline 09-0050 payload payload payload payload payload payload \nline 09-0051 payload payload payload payload payload payload \nline 09-0052 payload payload payload payload payload payload \nline 09-0053 payload payload payload payload payload payload \nline 09-0054 payload payload payload payload payload payload \nline 09-0055 payload payload payload payload payload payload \nline 09-0056 payload payload payload payload payload payload \nline 09-0057 payload payload payload payload payload payload \nline 09-0058 payload payload payload payload payload payload \nline 09-0059 payload payload payload payload payload payload \nline 09-0060 payload payload payload payload payload payload \nline 09-0061 payload payload payload payload payload payload \nline 09-0062 payload payload payload payload payload payload \nline 09-0063 payload payload payload payload payload payload \nline 09-0064 payload payload payload payload payload payload \nline 09-0065 payload payload payload payload payload payload \nline 09-0066 payload payload payload payload payload payload \nline 09-0067 payload payload payload payload payload payload \nline 09-0068 payload payload payload payload payload payload \nline 09-0069 payload payload payload payload payload payload \nFAILED probe 9 primary_share >= 0.005 0.0009\n",
+   "exit_code": 1
+  },
+  {
+   "n": 36,
+   "kind": "assistant",
+   "text": "Probing shard 10.",
+   "tool_calls": [
+    {
+     "id": "k10",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 10"
+     }
+    }
+   ]
+  },
+  {
+   "n": 37,
+   "kind": "action",
+   "call_id": "k10",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 10"
+   }
+  },
+  {
+   "n": 38,
+   "kind": "tool_result",
+   "call_id": "k10",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 10 start\nline 10-0000 payload payload payload payload payload payload \nline 10-0001 payload payload payload payload payload payload \nline 10-0002 payload payload payload payload payload payload \nline 10-0003 payload payload payload payload payload payload \nline 10-0004 payload payload payload payload payload payload \nline 10-0005 payload payload payload payload payload payload \nline 10-0006 payload payload payload payload payload payload \nline 10-0007 payload payload payload payload payload payload \nline 10-0008 payload payload payload payload payload payload \nline 10-0009 payload payload payload payload payload payload \nline 10-0010 payload payload payload payload payload payload \nline 10-0011 payload payload payload payload payload payload \nline 10-0012 payload payload payload payload payload payload \nline 10-0013 payload payload payload payload payload payload \nline 10-0014 payload payload payload payload payload payload \nline 10-0015 payload payload payload payload payload payload \nline 10-0016 payload payload payload payload payload payload \nline 10-0017 payload payload payload payload payload payload \nline 10-0018 payload payload payload payload payload payload \nline 10-0019 payload payload payload payload payload payload \nline 10-0020 payload payload payload payload payload payload \nline 10-0021 payload payload payload payload payload payload \nline 10-0022 payload payload payload payload payload payload \nline 10-0023 payload payload payload payload payload payload \nline 10-0024 payload payload payload payload payload payload \nline 10-0025 payload payload payload payload payload payload \nline 10-0026 payload payload payload payload payload payload \nline 10-0027 payload payload payload payload payload payload \nline 10-0028 payload payload payload payload payload payload \nline 10-0029 payload payload payload payload payload payload \nline 10-0030 payload payload payload payload payload payload \nline 10-0031 payload payload payload payload payload payload \nline 10-0032 payload payload payload payload payload payload \nline 10-0033 payload payload payload payload payload payload \nline 10-0034 payload payload payload payload payload payload \nline 10-0035 payload payload payload payload payload payload \nline 10-0036 payload payload payload payload payload payload \nline 10-0037 payload payload payload payload payload payload \nline 10-0038 payload payload payload payload payload payload \nline 10-0039 payload payload payload payload payload payload \nline 10-0040 payload payload payload payload payload payload \nline 10-0041 payload payload payload payload payload payload \nline 10-0042 payload payload payload payload payload payload \nline 10-0043 payload payload payload payload payload payload \nline 10-0044 payload payload payload payload payload payload \nline 10-0045 payload payload payload payload payload payload \nline 10-0046 payload payload payload payload payload payload \nline 10-0047 payload payload payload payload payload payload \nline 10-0048 payload payload payload payload payload payload \nline 10-0049 payload payload payload payload payload payload \nline 10-0050 payload payload payload payload payload payload \nline 10-0051 payload payload payload payload payload payload \nline 10-0052 payload payload payload payload payload payload \nline 10-0053 payload payload payload payload payload payload \nline 10-0054 payload payload payload payload payload payload \nline 10-0055 payload payload payload payload payload payload \nline 10-0056 payload payload payload payload payload payload \nline 10-0057 payload payload payload payload payload payload \nline 10-0058 payload payload payload payload payload payload \nline 10-0059 payload payload payload payload payload payload \nline 10-0060 payload payload payload payload payload payload \nline 10-0061 payload payload payload payload payload payload \nline 10-0062 payload payload payload payload payload payload \nline 10-0063 payload payload payload payload payload payload \nline 10-0064 payload payload payload payload payload payload \nline 10-0065 payload payload payload payload payload payload \nline 10-0066 payload payload payload payload payload payload \nline 10-0067 payload payload payload payload payload payload \nline 10-0068 payload payload payload payload payload payload \nline 10-0069 payload payload payload payload payload payload \n13 passed in 0.10s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 39,
+   "kind": "assistant",
+   "text": "Probing shard 11.",
+   "tool_calls": [
+    {
+     "id": "k11",
+     "name": "exec",
+     "arguments": {
+      "cmd": "probe --shard 11"
+     }
+    }
+   ]
+  },
+  {
+   "n": 40,
+   "kind": "action",
+   "call_id": "k11",
+   "name": "exec",
+   "arguments": {
+    "cmd": "probe --shard 11"
+   }
+  },
+  {
+   "n": 41,
+   "kind": "tool_result",
+   "call_id": "k11",
+   "name": "exec",
+   "status": "succeeded",
+   "text": "result block 11 start\nline 11-0000 payload payload payload payload payload payload \nline 11-0001 payload payload payload payload payload payload \nline 11-0002 payload payload payload payload payload payload \nline 11-0003 payload payload payload payload payload payload \nline 11-0004 payload payload payload payload payload payload \nline 11-0005 payload payload payload payload payload payload \nline 11-0006 payload payload payload payload payload payload \nline 11-0007 payload payload payload payload payload payload \nline 11-0008 payload payload payload payload payload payload \nline 11-0009 payload payload payload payload payload payload \nline 11-0010 payload payload payload payload payload payload \nline 11-0011 payload payload payload payload payload payload \nline 11-0012 payload payload payload payload payload payload \nline 11-0013 payload payload payload payload payload payload \nline 11-0014 payload payload payload payload payload payload \nline 11-0015 payload payload payload payload payload payload \nline 11-0016 payload payload payload payload payload payload \nline 11-0017 payload payload payload payload payload payload \nline 11-0018 payload payload payload payload payload payload \nline 11-0019 payload payload payload payload payload payload \nline 11-0020 payload payload payload payload payload payload \nline 11-0021 payload payload payload payload payload payload \nline 11-0022 payload payload payload payload payload payload \nline 11-0023 payload payload payload payload payload payload \nline 11-0024 payload payload payload payload payload payload \nline 11-0025 payload payload payload payload payload payload \nline 11-0026 payload payload payload payload payload payload \nline 11-0027 payload payload payload payload payload payload \nline 11-0028 payload payload payload payload payload payload \nline 11-0029 payload payload payload payload payload payload \nline 11-0030 payload payload payload payload payload payload \nline 11-0031 payload payload payload payload payload payload \nline 11-0032 payload payload payload payload payload payload \nline 11-0033 payload payload payload payload payload payload \nline 11-0034 payload payload payload payload payload payload \nline 11-0035 payload payload payload payload payload payload \nline 11-0036 payload payload payload payload payload payload \nline 11-0037 payload payload payload payload payload payload \nline 11-0038 payload payload payload payload payload payload \nline 11-0039 payload payload payload payload payload payload \nline 11-0040 payload payload payload payload payload payload \nline 11-0041 payload payload payload payload payload payload \nline 11-0042 payload payload payload payload payload payload \nline 11-0043 payload payload payload payload payload payload \nline 11-0044 payload payload payload payload payload payload \nline 11-0045 payload payload payload payload payload payload \nline 11-0046 payload payload payload payload payload payload \nline 11-0047 payload payload payload payload payload payload \nline 11-0048 payload payload payload payload payload payload \nline 11-0049 payload payload payload payload payload payload \nline 11-0050 payload payload payload payload payload payload \nline 11-0051 payload payload payload payload payload payload \nline 11-0052 payload payload payload payload payload payload \nline 11-0053 payload payload payload payload payload payload \nline 11-0054 payload payload payload payload payload payload \nline 11-0055 payload payload payload payload payload payload \nline 11-0056 payload payload payload payload payload payload \nline 11-0057 payload payload payload payload payload payload \nline 11-0058 payload payload payload payload payload payload \nline 11-0059 payload payload payload payload payload payload \nline 11-0060 payload payload payload payload payload payload \nline 11-0061 payload payload payload payload payload payload \nline 11-0062 payload payload payload payload payload payload \nline 11-0063 payload payload payload payload payload payload \nline 11-0064 payload payload payload payload payload payload \nline 11-0065 payload payload payload payload payload payload \nline 11-0066 payload payload payload payload payload payload \nline 11-0067 payload payload payload payload payload payload \nline 11-0068 payload payload payload payload payload payload \nline 11-0069 payload payload payload payload payload payload \n14 passed in 0.11s\n",
+   "exit_code": 0
+  },
+  {
+   "n": 42,
+   "kind": "assistant",
+   "text": "All shards probed; summarizing the outcome."
+  },
+  {
+   "n": 43,
+   "kind": "user",
+   "text": "good -- now make the view fit the verified window"
+  }
+ ],
+ "system": "You are Kern. Tools are frozen for this session.",
+ "tools": [
+  {
+   "name": "read",
+   "input_schema": {
+    "type": "object"
+   }
+  },
+  {
+   "name": "exec",
+   "input_schema": {
+    "type": "object"
+   }
+  }
+ ],
+ "available_fit": 1000,
+ "available_floor": 400,
+ "oracle_anchor": "<work-anchor version=\"c07285a40dfd\">\nobjective: Port the degradation ladder so an oversized history still fits the window\ndone-when:\n- t1: nothing is lost on disk\n</work-anchor>",
+ "oracle_pins_block": "<pinned-facts>\n- [PIN note:fixture0000000000000000000000000000] the retry budget is 3 attempts per turn\n</pinned-facts>",
+ "oracle_work_state": "<work-state>\nnext:\n - t1 [active] shrink bodies with scratch spill · done-when: nothing is lost on disk (ev:3)\ntasks:\n > t1. shrink bodies with scratch spill (ev:3)\ndead-ends (already tried — a bit-identical rerun is blocked unless the targets changed):\n - a1 exec `probe --shard 0` → FAILED (exit=1) ×1 ev:8\n - a10 exec `probe --shard 9` → FAILED (exit=1) ×1 ev:35\n - a4 exec `probe --shard 3` → FAILED (exit=1) ×1 ev:17\n - a7 exec `probe --shard 6` → FAILED (exit=1) ×1 ev:26\nrepeated failure ×4 (different commands, same outcome — you have paid for this already at ev:8,17,26): `FAILED probe 0 primary_share >= 0.005 0.0000`\ndecisions:\n - d1 (user): we must keep the retry budget at 3 · why: provider contract (ev:5)\nnotes (durable findings — do NOT re-derive these):\n - 1 [finding] the journal is never mutated by a projection pass (ev:4)\n</work-state>",
+ "evidence_block": "<execution-evidence journal=\"<HOME>/sessions/<SID>/events.jsonl\">\nReceipts outrank narrative summaries. Success describes this outcome; the receipt is the truth.\n</execution-evidence>",
+ "fit": {
+  "rungs": [
+   "deterministic-episode:0-33(33 events)",
+   "shrink-bodies:2000",
+   "shrink-bodies:800",
+   "shrink-bodies:300",
+   "shrink-bodies:120",
+   "drop-evidence",
+   "dropped-messages:3",
+   "salience-evict"
+  ],
+  "drop_banner": "<system-note>[kern context degradation: the 3 least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>",
+  "fits_after_ladder": true,
+  "anchor_survives": true,
+  "pins_survive": true,
+  "work_state_survives": true,
+  "newest_result_retained": true,
+  "oracle_final_size_tokens": 933,
+  "appended_event_kinds": [
+   "episode",
+   "context_degraded"
+  ]
+ },
+ "floor": {
+  "rungs": [
+   "deterministic-episode:0-33(33 events)",
+   "shrink-bodies:2000",
+   "shrink-bodies:800",
+   "shrink-bodies:300",
+   "shrink-bodies:120",
+   "drop-evidence",
+   "dropped-messages:9",
+   "salience-evict",
+   "drop-anchor"
+  ],
+  "anchor_dropped_last": true,
+  "pins_survive": true,
+  "work_state_survives": true,
+  "is_static_floor_overflow_error": true,
+  "oracle_final_size_tokens": 516,
+  "run1_static_floor_error": "context needs approximately 13652 tokens; input allowance 1707. Compaction ran but ABORTED (summarizer stalled or failed): nothing was removed — retry when the model responds, or start a fresh session. The view was already reduced to its floor (deterministic episode, truncated bodies, dropped exchanges): the system prompt, tool schemas and <work-state> alone do not fit. Configure the verified model context window (KEPIK_CONTEXT_WINDOW) or expose fewer tools."
+ },
+ "note": "Oracle token counts (933/516) are pinned as ORACLE values only: the Rust view omits the deferred execution-evidence block where it is produced by materialize and the Rust tail carries Known/Recall seats Python does not; rung labels, banner, protection, ordering and the static-floor error template are the parity contract."
+}

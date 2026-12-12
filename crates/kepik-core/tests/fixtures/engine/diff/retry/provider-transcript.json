@@ -1,0 +1,38 @@
+[
+  {
+    "index": 0,
+    "events": [
+      {
+        "kind": "error",
+        "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+      }
+    ]
+  },
+  {
+    "index": 1,
+    "events": [
+      {
+        "kind": "error",
+        "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+      }
+    ]
+  },
+  {
+    "index": 2,
+    "events": [
+      {
+        "kind": "error",
+        "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+      }
+    ]
+  },
+  {
+    "index": 3,
+    "events": [
+      {
+        "kind": "error",
+        "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+      }
+    ]
+  }
+]

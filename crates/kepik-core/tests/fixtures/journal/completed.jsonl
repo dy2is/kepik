@@ -1,0 +1,4 @@
+{"n":0,"ts":1,"kind":"meta","cwd":"/fixture/project","parent":null,"model":"offline-fixture"}
+{"n":1,"ts":2,"kind":"user","text":"Finish the fixture turn."}
+{"n":2,"ts":3,"kind":"assistant","text":"Done."}
+{"n":3,"ts":4,"kind":"turn_end","reason":"done"}

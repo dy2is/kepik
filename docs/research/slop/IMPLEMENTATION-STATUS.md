@@ -1,0 +1,123 @@
+# Anti-slop implementation status
+
+This is the execution index for the verified anti-slop research corpus. It is not a
+second quality authority: the journal and engine remain authoritative at
+runtime. This file records sequencing and evidence only.
+
+> **Track ID note:** To avoid colliding with legacy `K0–K10` milestones, active roadmap
+> tracks use **`Q0 / QA / QB / QC / QD`** (equivalent to historical `K0 / KA / KB / KC / KD`
+> IDs referenced inside the archived 2026-12-02 `KEPIK-REMEDIATION-PLAN.md` and `symptom-matrix.json`).
+> All Python scripts (`eval_lab_v2`, `quality_gate.py`, `gate_record.py`) mentioned in older
+> research drafts were retired; measurement tooling lives in `crates/kepik-devtools`.
+
+## Audit result on the current branch
+
+| Cluster | Current state | Consequence |
+|---|---|---|
+| Q0 (K0) | Q0.2 partial; Q0.3 implemented (mechanism register + CI); Q0.4 implemented as a machine-checked symptom matrix; Q0.1 absent | The remaining measurement work is the clean-tree R1 lab in `kepik-devtools` and holdout; no blocking gate may precede it |
+| QA (KA) | QA1–QA5 absent; QA6 partial; QA7 partial. The Phase 1 quality core (`kepik-core/src/quality/`) is ported with a read-only CLI fold (`kepik quality`); the engine gate is not wired | Completion cannot yet rely on independent engine receipts; the ported core is an interface, not a gate |
+| QB (KB) | Not yet audited in code beyond the existing review seam | Do not present model review as evidence |
+| QC (KC) | QC1/QC3/QC5/QC6/QC8 partial; QC2/QC4/QC7 absent | Context and policy protections exist in pieces, not as one contract |
+| QD (KD) | QD1–QD4 absent | No mutation or structural gate may be claimed |
+
+The Phase 2 quality candidate mentioned by the research plan exists only in
+external qualification-wave artifacts. It is not an ancestor or commit in
+this branch. It must be compared and reimplemented or selectively ported only
+after compatibility and trust-boundary review; it is not treated as shipped.
+
+## Execution order
+
+1. **K0.3 — mechanism register**: owner, invariant, tests, negative control,
+   cost, removal condition; CI rejects incomplete entries. Implemented, with
+   self-test negative controls.
+2. **K0.4 — traceability**: every taxonomy symptom has a disposition row,
+   checked in CI. Implemented, with self-test negative controls.
+
+   **Honesty correction (2026-12-06).** The first matrix marked 24 rows
+   `addressed` while this audit table said KA1–KA5, KB and KD were absent. That
+   is the matrix theater the plan warns about: a plan id names what *should*
+   address a symptom, never what does. The validator now refuses an `addressed`
+   or `partial` row that cites no evidence, and the matrix was re-derived
+   against the code. Two mixed groups were split, because grouping let
+   uncovered symptoms borrow coverage from covered ones (`H-04/H-06/H-07` from
+   `H-01/H-02/H-03`; `I-04..I-07` from `I-03`).
+
+   Current honest counts over the 64 symptoms: 1 row `addressed`, 6 `partial`,
+   35 `deferred`, 1 `out-of-scope`. Every `addressed`/`partial` row names the
+   test that proves it and states its own limit.
+3. **Q0.1 (K0.1) — clean-tree offline R1 lab**: A/A, negative controls, holdout
+   governance, power plan, and cost telemetry in `kepik-devtools`. Not yet implemented. No
+   blocking gate may precede it.
+4. **QA7/QA5 — effect/change truth**: make every effect observable and fold a
+   cumulative change set before attempting receipt semantics.
+5. **QA3/QA1/QA2 — independent evidence**: delete text-pattern verification,
+   add fresh engine receipts, then protect tests/gates and add pristine regrade.
+6. **QA4/QA6/QB — completion honesty**: typed claims, claim/evidence matrix,
+   honest blocked/unverified states, reverse-dependent checks, and report fold.
+7. **QC — coordination and anti-slop behavior**: one derived contract,
+   explicit mid-turn request reconciliation, bounded no-progress detection,
+   structural advisory telemetry, and provenance/egress controls.
+8. **QD — calibration only**: mutation and structural gates remain advisory
+   until Kepik's own paired evidence establishes precision, recall, flake, cost,
+   and displacement ceilings.
+
+Every slice must have production wiring, a positive test, a negative control,
+observed evidence, and a removal condition. A model narrative, a green command
+string, or a plan paragraph is never evidence by itself.
+
+## What independent verification actually caught (2026-12-06)
+
+Every port and every fix in the no-Python work was reviewed by a separate agent
+that did not write it and was told to refute, not to praise. This is the record
+of what that bought, including the defects **I** introduced. It is kept because
+the corpus's claim — that a builder's own green is not evidence — was confirmed
+here against my own work, not only against a subagent's.
+
+| Defect | Who introduced it | How it was caught |
+|---|---|---|
+| `refuse_output_inside_repo` fell back to an un-canonicalized ancestor, so a symlink with an absent tail wrote evidence INSIDE the repo | me, in the shared guard | reviewer constructed the path and ran the real binary |
+| The fix for the above normalized `..` lexically, which opened a **worse** hole: `link/../pwned.json` popped the link before resolving it, while the writer followed it physically | me, fixing my own bug | reviewer ran a three-way comparison: pre-fix refused, my version allowed, no-normalize refused |
+| The test I added to pin that normalization was **vacuous** — its intermediate directory existed, so deleting the normalization failed nothing | me | reviewer deleted the normalization in a scratch copy; all tests still passed |
+| `workstate_projection`'s duplicate receipt regexes disagreed with the canonical ones on 8 of 16,928 inputs | pre-existing | a differential I ran before deleting the copy; the archived oracle then showed which side was right |
+| The release classifier was already RED at HEAD: 428 tracked files matched no rule | pre-existing | running the tool instead of assuming it passed |
+| `fixture_scan` missed `.kern` leaks on pure-ASCII input; a symlinked root with a trailing slash was accepted | port agent | reviewer differential against the Python oracle |
+| `evidence_summary` folded a document green that Python refuses, via attribute whitespace normalization | port agent | reviewer built the XML with a literal newline in a name |
+| `install`'s isolation fingerprint was blind to a directory `chmod` | port agent | reviewer chmod'd a sibling directory and watched the tool still print PASS |
+| `french_run`'s marker guard used simple case folding, so `ßureau-28` evaded a cross-scope check | port agent | reviewer reproduced it on both the reply and split-fragment paths |
+| The launch suite's port allocation was a TOCTOU that failed a *different* test on each loaded run | pre-existing | a second failure in the same file after the first was patched |
+
+**The rule this establishes.** A fix is not done when its test passes. It is
+done when deleting the fix makes that test fail, and the deletion was actually
+performed. Three of my own tests failed that standard, and one of my fixes was
+itself a regression. Every round-2 brief now requires a mutation proof, and the
+re-verifier re-runs a sample of those proofs independently.
+
+## Measured cost of the mechanisms landed so far
+
+The user's constraint is that the harness solve these problems **without
+consuming more tokens or requests** — ideally fewer. Every mechanism below is a
+deterministic local check, so none adds a provider call. One removes them.
+
+| Mechanism | Provider requests added | Measured effect |
+|---|---|---|
+| `engine.no_progress_detector` | 0 | **8 → 3 requests** on an exact-repeat loop (5 fewer, 62.5%). `engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress` asserts exactly 3; the negative control `changing_arguments_is_progress_not_a_loop` asserts a progressing turn still reaches its 8-step cap, so the saving is not bought by ending legitimate work early. |
+| `quality.nonzero_collection` | 0 | Pure text predicate over an existing receipt. |
+| `quality.authoritative_exit_status` | 0 | Pure command-string predicate; no re-run of the command. |
+| `sandbox.journal_write_boundary` | 0 | Test-time only; no runtime path. |
+| `quality.symptom_matrix` evidence rule | 0 | Test-time only. |
+| `daemon.request_not_lost_mid_turn` | 0 | Refusal plus a durable queue item; no extra turn. |
+
+**Scope of the measurement.** The 8 → 3 figure comes from one scripted-provider
+fixture with a fixed step cap, not from a distribution of live turns. It is a
+proof that the detector ends the loop before the budget is spent, and a bound on
+that fixture's saving — not a claim about average live traffic. Establishing the
+average is K0.1's clean-tree lab, which is still absent. No number here should be
+read as a measured population effect.
+
+## Token/request discipline
+
+Prefer engine-side folds, hashes, bounded summaries, and cache keys tied to the
+current change set. Do not add repeated instruction prose or a provider review
+when a deterministic local check answers the question. Provider calls may grow
+only for an explicitly measured high-risk path, with A/B token, request, wall
+and success metrics.

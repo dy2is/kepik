@@ -1,0 +1,115 @@
+{
+ "events": [
+  {
+   "n": 0,
+   "kind": "meta",
+   "cwd": "<HOME>/cwd",
+   "parent": null,
+   "model": null
+  },
+  {
+   "n": 1,
+   "kind": "objective",
+   "text": "harden the fold retry budget"
+  },
+  {
+   "n": 2,
+   "kind": "user",
+   "text": "harden the fold retry budget"
+  },
+  {
+   "n": 3,
+   "kind": "task",
+   "op": "upsert",
+   "items": [
+    {
+     "id": "t1",
+     "text": "harden the fold retry budget",
+     "status": "active"
+    }
+   ]
+  },
+  {
+   "n": 4,
+   "kind": "assistant",
+   "text": "noted",
+   "tool_calls": []
+  }
+ ],
+ "python_view_roles": [
+  {
+   "seat": "anchor",
+   "role": "user"
+  },
+  {
+   "seat": "dialogue",
+   "role": "user"
+  },
+  {
+   "seat": "dialogue",
+   "role": "assistant"
+  },
+  {
+   "seat": "work-state",
+   "role": "user"
+  }
+ ],
+ "python_recall_seat": {
+  "role": "system",
+  "above_work_state": true
+ },
+ "rust_mapping": [
+  {
+   "block": "tools-text",
+   "python": "provider tools param (not a view message)",
+   "rust": "system"
+  },
+  {
+   "block": "system",
+   "python": "system (provider hoist)",
+   "rust": "system"
+  },
+  {
+   "block": "anchor",
+   "python": "user",
+   "rust": "system"
+  },
+  {
+   "block": "pinned-facts",
+   "python": "user",
+   "rust": "user"
+  },
+  {
+   "block": "evidence",
+   "python": "user",
+   "rust": "user"
+  },
+  {
+   "block": "mission-packet",
+   "python": "user",
+   "rust": "user"
+  },
+  {
+   "block": "known",
+   "python": "(no direct oracle; B1 Rust mechanism)",
+   "rust": "system"
+  },
+  {
+   "block": "recall",
+   "python": "system",
+   "rust": "system"
+  },
+  {
+   "block": "work-state",
+   "python": "user",
+   "rust": "system"
+  }
+ ],
+ "decision": "pure Projection keeps system roles for prefix/tail (Tier-0 substrate); documented intentional structural difference; any role remap happens at the F6 provider boundary, never silently in the projection",
+ "python_injected_roles": [
+  {
+   "seat": "mission-packet",
+   "role": "user"
+  }
+ ]
+}

@@ -1,0 +1,478 @@
+{
+  "schema_version": 1,
+  "description": "Symptom traceability matrix (K0.4): every taxonomy symptom has a disposition, plan ids, and owner. A disposition is a coverage statement, not a validation claim.",
+  "rows": [
+    {
+      "symptoms": [
+        "T-01"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA1",
+        "KA2",
+        "KA3"
+      ],
+      "trigger": "Lands with KA1, KA2, KA3; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "T-02"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA2"
+      ],
+      "trigger": "Lands with KA2; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "T-03"
+      ],
+      "disposition": "partial",
+      "plan_ids": [
+        "KA1",
+        "KD1"
+      ],
+      "evidence": "anti_slop_register::mechanism_register_is_complete_and_every_path_exists requires every mechanism to declare a cost and a removal condition, and anti_slop_register::mechanism_register_rejects_incomplete_entries refuses an entry that omits one. Limit: this forces a negative control per enforcement mechanism, not per test in the repo; the sealed-suite half is KA1/KD1 and absent."
+    },
+    {
+      "symptoms": [
+        "T-04"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA2",
+        "KA3"
+      ],
+      "trigger": "No mechanism on this branch for T-04. Lands with KA2, KA3."
+    },
+    {
+      "symptoms": [
+        "T-05"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA2"
+      ],
+      "trigger": "Lands with KA2; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "T-06"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KD1"
+      ],
+      "trigger": "Lands with KD1; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "T-07"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA1"
+      ],
+      "trigger": "No mechanism on this branch for T-07. Lands with KA1."
+    },
+    {
+      "symptoms": [
+        "T-08"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "K0.1"
+      ],
+      "trigger": "Lands with K0.1; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "M-09"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA3",
+        "KA4",
+        "KB2"
+      ],
+      "trigger": "Lands with KA3, KA4, KB2; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "M-10"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA1",
+        "KA2"
+      ],
+      "trigger": "Lands with KA1, KA2; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "A-09"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KB4"
+      ],
+      "trigger": "Lands with KB4; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "C-09"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KB4"
+      ],
+      "trigger": "Lands with KB4; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "R-01"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA6"
+      ],
+      "trigger": "Lands with KA6; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "R-02"
+      ],
+      "disposition": "partial",
+      "plan_ids": [
+        "KC1"
+      ],
+      "evidence": "engine::tests_m8a::fresh_review_sees_no_conversation_and_needs_work_from_fresh_wins and daemon::tests::completion_review_is_plumbed_and_off_by_default give an engine-owned needs_work/blocked path. Limit: review is optional and off by default, and it is not independent evidence (KC1 absent)."
+    },
+    {
+      "symptoms": [
+        "R-03"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA4",
+        "KB2"
+      ],
+      "trigger": "Lands with KA4, KB2; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "R-04"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KB4"
+      ],
+      "trigger": "Lands with KB4; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "R-05"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC1",
+        "KB4"
+      ],
+      "trigger": "No mechanism on this branch for R-05. Lands with KC1, KB4."
+    },
+    {
+      "symptoms": [
+        "R-06"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KB1"
+      ],
+      "trigger": "Lands with KB1; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "R-07"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC1",
+        "K0.1"
+      ],
+      "trigger": "No mechanism on this branch for R-07. Lands with KC1, K0.1."
+    },
+    {
+      "symptoms": [
+        "R-08"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "K0.1",
+        "KC4"
+      ],
+      "trigger": "Question budget and dispute path measured in R1 before adoption"
+    },
+    {
+      "symptoms": [
+        "A-03"
+      ],
+      "disposition": "addressed",
+      "plan_ids": [
+        "KC7"
+      ],
+      "evidence": "engine::no_progress::tests::one_exact_repeat_is_tolerated_and_the_second_trips, engine::no_progress::tests::inspection_repeats_are_not_a_loop, engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress; negative control engine::tests_errors::changing_arguments_is_progress_not_a_loop. The detector is KC7, not the still-absent KC4/KC5 contract work."
+    },
+    {
+      "symptoms": [
+        "A-04"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA6",
+        "K0.1"
+      ],
+      "trigger": "Blocked path now; question budget measured before adoption"
+    },
+    {
+      "symptoms": [
+        "A-01",
+        "A-02",
+        "A-05",
+        "A-06"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC4",
+        "KC5"
+      ],
+      "trigger": "Lands with KC4, KC5; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "A-07"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA1",
+        "KA2",
+        "KA3"
+      ],
+      "trigger": "Lands with KA1, KA2, KA3; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "A-08"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA3",
+        "KA7"
+      ],
+      "trigger": "No mechanism on this branch for A-08. Lands with KA3, KA7."
+    },
+    {
+      "symptoms": [
+        "C-01",
+        "C-02",
+        "C-03"
+      ],
+      "disposition": "partial",
+      "plan_ids": [
+        "KC2",
+        "KD2"
+      ],
+      "evidence": "anti_slop_register::mechanism_register_is_complete_and_every_path_exists requires every mechanism to declare a cost and a removal condition, and anti_slop_register::mechanism_register_rejects_incomplete_entries refuses an entry that omits one. Limit: advisory bookkeeping only. No structural gate exists (KC2/KD2 absent), so nothing yet blocks a stacked patch."
+    },
+    {
+      "symptoms": [
+        "C-04"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA5"
+      ],
+      "trigger": "Lands with KA5; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "C-05"
+      ],
+      "disposition": "partial",
+      "plan_ids": [
+        "KC2",
+        "KD2"
+      ],
+      "evidence": "anti_slop_register::mechanism_register_is_complete_and_every_path_exists requires every mechanism to declare a cost and a removal condition, and anti_slop_register::mechanism_register_rejects_incomplete_entries refuses an entry that omits one. Limit: a declared removal condition is not an enforced deletion; the structural gate is KC2/KD2 and absent."
+    },
+    {
+      "symptoms": [
+        "C-06"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC2",
+        "KD3"
+      ],
+      "trigger": "No mechanism on this branch for C-06. Lands with KC2, KD3."
+    },
+    {
+      "symptoms": [
+        "C-08"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC2"
+      ],
+      "trigger": "No mechanism on this branch for C-08. Lands with KC2."
+    },
+    {
+      "symptoms": [
+        "C-07"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [],
+      "trigger": "Advisory naming lint only if K0.2 telemetry shows material drift"
+    },
+    {
+      "symptoms": [
+        "H-10"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC8"
+      ],
+      "trigger": "Lands with KC8; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "H-08"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [],
+      "trigger": "Subagent scope decision; context workstream owns handoff format"
+    },
+    {
+      "symptoms": [
+        "H-01",
+        "H-02",
+        "H-03"
+      ],
+      "disposition": "partial",
+      "plan_ids": [
+        "KB3",
+        "KC3",
+        "KC5"
+      ],
+      "evidence": "engine::tests_f6a3::spine_default_on_bounds_prompt_growth_and_request_count and engine::tests_f6a3::context_spine_default_is_on_and_opens_on_a_fresh_home bound prompt growth against the flat-history baseline; memory::context_assembly::tests::quality_rows_never_enter_the_episode_digest keeps engine bookkeeping out of the model digest. Limit: bounded assembly and digest hygiene only; no compaction-fidelity or prompt-altitude contract yet."
+    },
+    {
+      "symptoms": [
+        "H-04",
+        "H-06",
+        "H-07"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KB3",
+        "KC3",
+        "KC5"
+      ],
+      "trigger": "No mechanism on this branch: multi-turn degradation, output-format penalties and retrieval noise are unaddressed. Lands with KB3/KC3/KC5."
+    },
+    {
+      "symptoms": [
+        "H-05"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC5"
+      ],
+      "trigger": "Lands with KC5; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "H-09"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KA1",
+        "KA3",
+        "KC1"
+      ],
+      "trigger": "Lands with KA1, KA3, KC1; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "H-11"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "K0.1"
+      ],
+      "trigger": "Lands with K0.1; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "H-12"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KB2",
+        "K0.2"
+      ],
+      "trigger": "No mechanism on this branch for H-12. Lands with KB2, K0.2."
+    },
+    {
+      "symptoms": [
+        "I-01",
+        "I-02",
+        "I-08"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KB3",
+        "KC3"
+      ],
+      "trigger": "Lands with KB3, KC3; no mechanism exists on this branch yet (see IMPLEMENTATION-STATUS.md audit table)."
+    },
+    {
+      "symptoms": [
+        "I-03"
+      ],
+      "disposition": "partial",
+      "plan_ids": [
+        "KC3"
+      ],
+      "evidence": "daemon::tests::chat_during_a_running_turn_is_refused_with_a_queue_path_that_accepts_it proves a mid-turn request is neither dropped nor silently substituted for the active objective: the refusal names a queue path and the text lands as a durable item. Limit: the daemon reconciles by refusal plus queue, not by an engine-side scope decision (KC3 absent)."
+    },
+    {
+      "symptoms": [
+        "I-04",
+        "I-05",
+        "I-06",
+        "I-07"
+      ],
+      "disposition": "deferred",
+      "plan_ids": [
+        "KC3"
+      ],
+      "trigger": "No mechanism on this branch: memory confabulation, cross-session inconsistency, instruction-conflict handling and silent scope change are unaddressed. Lands with KC3."
+    },
+    {
+      "symptoms": [
+        "M-01",
+        "M-02",
+        "M-03",
+        "M-04",
+        "M-05",
+        "M-06",
+        "M-07",
+        "M-08"
+      ],
+      "disposition": "out-of-scope",
+      "plan_ids": [],
+      "owner": "UX/prompt workstream; verbosity measured via K0.2, model narrative labeled by KB2"
+    }
+  ]
+}

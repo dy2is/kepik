@@ -1,0 +1,3639 @@
+use super::approval::{
+    ApprovalBroker, ApprovalContext, ApprovalDecision, ApprovalMode, ApprovalRequest,
+    ApprovalResolution, ApprovalWait,
+};
+use super::fs::publication_occurred;
+use super::model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
+use super::policy::{MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};
+use super::process::ProcessSupervisor;
+use super::receipt::{attempt, effect_id, DurableCallState, ReceiptLedger};
+use super::registry::{
+    validate_builtin_arguments, EffectsScope, SUBAGENT_EXECUTOR_DISABLED,
+    SUBAGENT_READ_ONLY_PARENT_RW_REFUSAL,
+};
+use crate::cancellation::TurnCancellation;
+use crate::journal::Journal;
+use crate::provider::ToolCall;
+use crate::tools::FsTool;
+use kepik_types::TerritoryLease;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const APPROVAL_POLICY_VERSION: &str = "policy-v1";
+const APPROVAL_TOOL_SCHEMA_VERSION: &str = "tools-v1";
+const WORKSPACE_ONLY_SANDBOX_PLAN: &str = "workspace-fs-only-v1";
+const STAGED_APPROVAL_TARGET_MAX_BYTES: usize = 256;
+
+pub trait ToolHost: Send + Sync {
+    fn owns_receipts(&self) -> bool {
+        false
+    }
+
+    fn may_execute(&self) -> bool {
+        true
+    }
+
+    /// Advertise read only when this host enforces the exact-name boundary.
+    fn advertises_read(&self) -> bool {
+        false
+    }
+
+    /// Effects scope enforced by this host. Defaults to [`EffectsScope::None`]
+    /// (read-only) so any host that has not opted into a wider boundary never
+    /// advertises effectful descriptors.
+    fn advertises_effects(&self) -> EffectsScope {
+        EffectsScope::None
+    }
+
+    /// The open project capability, if this host grants unleased,
+    /// approval-free workspace mutations. Callers must also respect the
+    /// effective effects scope, which can narrow that grant during a turn.
+    fn project_workspace(&self) -> Option<&FsTool> {
+        None
+    }
+
+    /// Notify the host of the active turn identifier before tool dispatches run,
+    /// so context-bound approval requests bind to the live turn.
+    fn set_turn_id(&self, _turn_id: &str) {}
+
+    /// Optional read-only observation prewarm for a finalized tool batch.
+    /// Implementations must not write receipts or perform mutations here.
+    fn prewarm_read_batch(&self, _calls: &[ToolCall]) {}
+
+    /// Settle a skipped sibling without consulting an executor or approval.
+    /// Receipt-owning hosts must persist this result before returning it.
+    fn record_not_executed(&self, call: &ToolCall, reason: &str) -> io::Result<ToolResult> {
+        Ok(not_executed_result(
+            &ToolCallEnvelope::from_provider(call, "unknown"),
+            reason,
+        ))
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+    ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>>;
+
+    /// Hosts with effect-specific cancellation should override this. The
+    /// default deliberately awaits an already-started effect to completion:
+    /// dropping its future could lose both its effect and its receipt.
+    fn execute_cancellable<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        cancellation: &'a TurnCancellation,
+    ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return cancelled_result(&ToolCallEnvelope::from_provider(call, "unknown"));
+            }
+            self.execute(call).await
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RejectingToolHost;
+
+impl ToolHost for RejectingToolHost {
+    fn may_execute(&self) -> bool {
+        false
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+    ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async move {
+            let envelope = ToolCallEnvelope::from_provider(call, "unknown");
+            ToolResult::rejected(
+                &envelope,
+                ToolErrorKind::Constraint,
+                format!(
+                    "tool '{}' is not enabled in this engine build; no effect was executed",
+                    call.name
+                ),
+            )
+        })
+    }
+}
+
+type LeaseClock = dyn Fn() -> f64 + Send + Sync;
+
+pub struct RuntimeToolHost {
+    fs: FsTool,
+    policy: PolicyEngine,
+    context: PolicyContext,
+    territory_lease: Option<TerritoryLease>,
+    lease_clock: Option<Box<LeaseClock>>,
+    journal: Arc<Mutex<Journal>>,
+    approvals: ApprovalBroker,
+    receipts: ReceiptLedger,
+    session_id: String,
+    approval_timeout: Duration,
+    read_only: bool,
+    /// Optional exact-name dispatch gate. `None` keeps the pre-project shape:
+    /// the host enforces only what policy says. `Some(scope)` refuses any tool
+    /// the scope does not admit BEFORE policy or approval, so an approval-free
+    /// host can never be talked into a process or network effect.
+    effects_scope: Option<EffectsScope>,
+    validate_file_arguments: bool,
+    bound_approvals: bool,
+    policy_version: String,
+    tool_schema_version: String,
+    sandbox_plan_identity: String,
+    active_turn_id: Arc<Mutex<Option<String>>>,
+    call_states: Arc<Mutex<HashMap<String, CallState>>>,
+    active_effects: Arc<Mutex<HashMap<String, EffectLease>>>,
+    process_supervisor: Option<Arc<ProcessSupervisor>>,
+    prewarmed_reads: Arc<Mutex<HashMap<String, (String, String)>>>,
+    #[cfg(test)]
+    post_effect_gate: Option<Arc<PostEffectGate>>,
+}
+
+/// Test-only hold point between a finished effect and its durable receipt
+/// (contract B3). The host signals `reached` and waits for `release`.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct PostEffectGate {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+enum CallState {
+    Running {
+        fingerprint: String,
+        effect_id: String,
+    },
+    Completed {
+        fingerprint: String,
+        effect_id: String,
+        result: ToolResult,
+    },
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct EffectLease {
+    action_id: String,
+    started: bool,
+}
+
+impl RuntimeToolHost {
+    pub fn new(
+        journal: Arc<Mutex<Journal>>,
+        workspace_root: impl AsRef<std::path::Path>,
+        session_id: impl Into<String>,
+    ) -> io::Result<Self> {
+        Self::new_with_approval_mode(
+            journal,
+            workspace_root,
+            session_id,
+            ApprovalMode::FamilyGrants,
+        )
+    }
+
+    /// Use context-bound approvals without family grants and validate file
+    /// arguments against the advertised schema. This grants no capability.
+    pub fn new_with_per_effect_approvals(
+        journal: Arc<Mutex<Journal>>,
+        workspace_root: impl AsRef<std::path::Path>,
+        session_id: impl Into<String>,
+    ) -> io::Result<Self> {
+        Self::new_with_approval_mode(journal, workspace_root, session_id, ApprovalMode::PerEffect)
+    }
+
+    fn new_with_approval_mode(
+        journal: Arc<Mutex<Journal>>,
+        workspace_root: impl AsRef<std::path::Path>,
+        session_id: impl Into<String>,
+        approval_mode: ApprovalMode,
+    ) -> io::Result<Self> {
+        Ok(Self::with_fs_and_approval_mode(
+            journal,
+            FsTool::new(workspace_root)?,
+            session_id,
+            approval_mode,
+        ))
+    }
+
+    /// Use an already opened filesystem root without re-resolving its path.
+    /// This does not grant any additional policy capabilities.
+    pub(crate) fn from_open_workspace(
+        journal: Arc<Mutex<Journal>>,
+        fs: FsTool,
+        session_id: impl Into<String>,
+    ) -> Self {
+        Self::with_fs_and_approval_mode(journal, fs, session_id, ApprovalMode::FamilyGrants)
+    }
+
+    /// Use the operator's open project grant, with its closed read/edit/write
+    /// scope and a separate receipt ledger for this session.
+    pub fn for_project(
+        journal: Arc<Mutex<Journal>>,
+        fs: FsTool,
+        session_id: impl Into<String>,
+    ) -> Self {
+        let context = PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            workspace_root: Some(fs.workspace_root().to_owned()),
+            ..PolicyContext::default()
+        };
+        Self::from_open_workspace(journal, fs, session_id)
+            .with_validated_file_arguments()
+            .with_effects_scope(EffectsScope::WriteEdit)
+            .with_context(context)
+    }
+
+    fn with_fs_and_approval_mode(
+        journal: Arc<Mutex<Journal>>,
+        fs: FsTool,
+        session_id: impl Into<String>,
+        approval_mode: ApprovalMode,
+    ) -> Self {
+        let session_id = session_id.into();
+        Self {
+            fs,
+            policy: PolicyEngine,
+            context: PolicyContext::default(),
+            territory_lease: None,
+            lease_clock: None,
+            journal: journal.clone(),
+            approvals: ApprovalBroker::new_with_mode(
+                journal.clone(),
+                Some(session_id.clone()),
+                approval_mode,
+            ),
+            receipts: ReceiptLedger::new(journal),
+            session_id,
+            approval_timeout: Duration::from_secs(300),
+            read_only: false,
+            effects_scope: None,
+            validate_file_arguments: approval_mode == ApprovalMode::PerEffect,
+            bound_approvals: approval_mode == ApprovalMode::PerEffect,
+            policy_version: APPROVAL_POLICY_VERSION.to_owned(),
+            tool_schema_version: APPROVAL_TOOL_SCHEMA_VERSION.to_owned(),
+            sandbox_plan_identity: WORKSPACE_ONLY_SANDBOX_PLAN.to_owned(),
+            active_turn_id: Arc::new(Mutex::new(None)),
+            call_states: Arc::new(Mutex::new(HashMap::new())),
+            active_effects: Arc::new(Mutex::new(HashMap::new())),
+            process_supervisor: None,
+            prewarmed_reads: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            post_effect_gate: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_post_effect_gate(mut self, gate: Arc<PostEffectGate>) -> Self {
+        self.post_effect_gate = Some(gate);
+        self
+    }
+
+    /// Limit this host to the exact `read` tool name, independently of policy.
+    pub fn with_read_only_tools(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// Enforce an exact-name dispatch scope on this host. A tool the scope
+    /// does not admit is refused with a durable not-executed receipt before
+    /// policy, approval, or dispatch is consulted; `spawn` is exempt because
+    /// the engine serves it (or the host's own named refusal handles it).
+    pub fn with_effects_scope(mut self, scope: EffectsScope) -> Self {
+        self.effects_scope = Some(scope);
+        self
+    }
+
+    /// Validate `read`/`write`/`edit` arguments against the advertised schema
+    /// before policy or dispatch. The staged posture enables this through
+    /// `PerEffect`; the project posture enables it explicitly, because an
+    /// approval-free mutation must be at least as strictly validated as a
+    /// prompted one.
+    pub fn with_validated_file_arguments(mut self) -> Self {
+        self.validate_file_arguments = true;
+        self
+    }
+
+    /// Require context-bound approvals (`ApprovalBroker::request_bound` /
+    /// `respond_bound`) for every approval-gated effect. A change in
+    /// capability root, network mode/hosts, sandbox plan, policy version,
+    /// schema version, turn, or attempt invalidates the grant. This does not
+    /// change family grant policy; use [`Self::new_with_per_effect_approvals`]
+    /// for individually granted effects.
+    pub fn with_bound_approvals(mut self) -> Self {
+        self.bound_approvals = true;
+        self
+    }
+
+    pub fn with_policy_version(mut self, version: impl Into<String>) -> Self {
+        self.policy_version = version.into();
+        self
+    }
+
+    pub fn with_tool_schema_version(mut self, version: impl Into<String>) -> Self {
+        self.tool_schema_version = version.into();
+        self
+    }
+
+    pub fn with_sandbox_plan_identity(mut self, identity: impl Into<String>) -> Self {
+        self.sandbox_plan_identity = identity.into();
+        self
+    }
+
+    pub fn set_active_turn_id(&self, turn_id: &str) {
+        *self
+            .active_turn_id
+            .lock()
+            .expect("active turn id lock poisoned") = Some(turn_id.to_owned());
+    }
+
+    /// Measure the current executor material context for bound approvals.
+    /// The daemon responder and pre-effect revalidation both derive their
+    /// `ApprovalContext` from this snapshot so a root/policy drift fails closed.
+    pub fn approval_context(&self, turn_id: &str, attempt_n: u64) -> ApprovalContext {
+        let capability_root = self
+            .context
+            .workspace_root
+            .as_deref()
+            .unwrap_or_else(|| self.fs.workspace_root())
+            .to_string_lossy()
+            .into_owned();
+        let network_mode = if self.context.network {
+            "allow"
+        } else {
+            "isolated"
+        };
+        ApprovalContext {
+            capability_root,
+            network_mode: network_mode.to_owned(),
+            network_hosts: self.context.network_hosts.clone(),
+            sandbox_plan_identity: self.sandbox_plan_identity.clone(),
+            policy_version: self.policy_version.clone(),
+            tool_schema_version: self.tool_schema_version.clone(),
+            turn_id: turn_id.to_owned(),
+            attempt: attempt_n,
+        }
+    }
+
+    fn current_approval_context(&self, call: &ToolCallEnvelope) -> ApprovalContext {
+        let turn_id = self
+            .active_turn_id
+            .lock()
+            .expect("active turn id lock poisoned")
+            .clone()
+            .or_else(|| {
+                call.turn_start_event
+                    .map(|event_n| format!("turn:{event_n}"))
+            })
+            .unwrap_or_else(|| format!("session:{}", self.session_id));
+        self.approval_context(&turn_id, attempt(call))
+    }
+
+    pub fn with_context(mut self, context: PolicyContext) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// Bind a trusted lease snapshot for `write` and `edit`. This only narrows
+    /// policy; it does not supply approval or grant a tool capability. Hosts
+    /// without a lease keep their previous behavior. A subagent caller must
+    /// supply its lease and stop the host when that lease is revoked.
+    pub fn with_territory_lease(mut self, lease: TerritoryLease) -> Self {
+        self.territory_lease = Some(lease);
+        self
+    }
+
+    /// Provide the issuer's monotonic clock in seconds for time-bounded leases.
+    /// Without a clock in that domain, time expiry cannot be verified and
+    /// mutations are refused. Sequence expiry uses this host's session journal.
+    pub fn with_territory_lease_clock(
+        mut self,
+        clock: impl Fn() -> f64 + Send + Sync + 'static,
+    ) -> Self {
+        self.lease_clock = Some(Box::new(clock));
+        self
+    }
+
+    fn decide(&self, call: &ToolCallEnvelope) -> PolicyDecision {
+        if let Some(lease) = self
+            .territory_lease
+            .as_ref()
+            .filter(|_| matches!(call.tool.as_str(), "write" | "edit"))
+        {
+            let now = lease
+                .expires_at
+                .and_then(|_| self.lease_clock.as_ref().map(|clock| clock()));
+            let current_seq = lease.expires_seq.and_then(|_| {
+                let mut journal = self.journal.lock().expect("journal lock poisoned");
+                journal.refresh().ok()?;
+                journal.read_all().ok()?.last().and_then(|event| event.n())
+            });
+            self.policy.evaluate_in_context(
+                call,
+                self.context
+                    .clone()
+                    .with_territory_lease(lease, now, current_seq),
+            )
+        } else {
+            self.policy.evaluate(call, self.context.clone())
+        }
+    }
+
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
+    }
+
+    pub fn with_process_supervisor(mut self, supervisor: ProcessSupervisor) -> Self {
+        self.process_supervisor = Some(Arc::new(supervisor));
+        self
+    }
+
+    pub fn active_effects(&self) -> Vec<(String, String)> {
+        self.active_effects
+            .lock()
+            .expect("effect lease lock poisoned")
+            .iter()
+            .map(|(call_id, lease)| (call_id.clone(), lease.action_id.clone()))
+            .collect()
+    }
+
+    pub fn approvals(&self) -> ApprovalBroker {
+        self.approvals.clone()
+    }
+
+    fn validate_arguments(&self, call: &ToolCallEnvelope) -> Result<(), String> {
+        if self.validate_file_arguments && matches!(call.tool.as_str(), "read" | "write" | "edit") {
+            if call.call_id.is_empty() {
+                return Err("tool call requires non-empty id and name".into());
+            }
+            // Validate the original arguments, not the fingerprint's
+            // canonical form, which drops some keys.
+            validate_builtin_arguments(&call.tool, &call.arguments)
+        } else {
+            validate_controlled_arguments(call)
+        }
+    }
+
+    fn mutation_content<'a>(
+        &self,
+        call: &'a ToolCallEnvelope,
+        field: &str,
+    ) -> Result<&'a str, String> {
+        if self.validate_file_arguments {
+            // The staged registry requires a string here, but intentionally
+            // allows empty replacement content. Path and edit preconditions
+            // keep their independent non-empty checks.
+            call.arguments
+                .get(field)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("missing string argument '{field}'; no effect was executed"))
+        } else {
+            string_argument(call, field)
+        }
+    }
+
+    async fn invoke(
+        &self,
+        provider_call: &ToolCall,
+        cancellation: &TurnCancellation,
+    ) -> ToolResult {
+        let call_id = provider_call.id.clone();
+        let call = ToolCallEnvelope::from_provider(provider_call, self.session_id.clone());
+        let fingerprint = call.fingerprint();
+        let identity = effect_id(&call);
+        let key = format!("{call_id}:{}", attempt(&call));
+        {
+            let mut states = self
+                .call_states
+                .lock()
+                .expect("tool call state lock poisoned");
+            match states.get(&key).cloned() {
+                Some(CallState::Completed {
+                    fingerprint: previous,
+                    effect_id: previous_effect_id,
+                    result,
+                }) => {
+                    if previous != fingerprint || previous_effect_id != identity {
+                        return conflicting_call_result(&call, &identity);
+                    }
+                    let mut replay = result;
+                    replay.meta = merge_meta(
+                        replay.meta,
+                        serde_json::json!({"idempotent_replay": true, "effect_id": identity}),
+                    );
+                    return replay;
+                }
+                Some(CallState::Running {
+                    fingerprint: previous,
+                    effect_id: previous_effect_id,
+                }) => {
+                    if previous != fingerprint || previous_effect_id != identity {
+                        return conflicting_call_result(&call, &identity);
+                    }
+                    let mut result = ToolResult::new(
+                        &call,
+                        ToolStatus::Running,
+                        false,
+                        "duplicate call attempt is already running; no second effect was started"
+                            .into(),
+                    );
+                    result.error_kind = Some(ToolErrorKind::Constraint);
+                    result.meta =
+                        serde_json::json!({"effect_id": identity, "attempt": attempt(&call)});
+                    return result;
+                }
+                None => {
+                    match self.receipts.recover_call(&call) {
+                        Ok(DurableCallState::Completed(result)) => {
+                            states.insert(
+                                key.clone(),
+                                CallState::Completed {
+                                    fingerprint: fingerprint.clone(),
+                                    effect_id: identity.clone(),
+                                    result: result.clone(),
+                                },
+                            );
+                            let mut replay = result;
+                            replay.meta = merge_meta(
+                                replay.meta,
+                                serde_json::json!({
+                                    "idempotent_replay": true,
+                                    "recovered": true,
+                                    "effect_id": identity,
+                                }),
+                            );
+                            return replay;
+                        }
+                        Ok(DurableCallState::InDoubt { action_id, .. }) => {
+                            let mut result = ToolResult::new(
+                                &call,
+                                ToolStatus::Uncertain,
+                                false,
+                                "a prior action has no durable result; effect outcome is unknown and will not be retried automatically".into(),
+                            );
+                            result.error_kind = Some(ToolErrorKind::Uncertain);
+                            result.meta = serde_json::json!({
+                                "action_id": action_id,
+                                "recovery_required": true,
+                                "effect_id": identity,
+                            });
+                            return result;
+                        }
+                        Ok(DurableCallState::NotSeen) => {}
+                        Err(error) => {
+                            let mut result = ToolResult::new(
+                                &call,
+                                ToolStatus::Uncertain,
+                                false,
+                                format!("could not inspect prior tool receipt; outcome unknown: {error}"),
+                            );
+                            result.error_kind = Some(ToolErrorKind::Uncertain);
+                            return result;
+                        }
+                    }
+                    states.insert(
+                        key.clone(),
+                        CallState::Running {
+                            fingerprint: fingerprint.clone(),
+                            effect_id: identity.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        let result = self
+            .invoke_once(provider_call, cancellation, &identity)
+            .await;
+        self.call_states
+            .lock()
+            .expect("tool call state lock poisoned")
+            .insert(
+                key,
+                CallState::Completed {
+                    fingerprint,
+                    effect_id: identity,
+                    result: result.clone(),
+                },
+            );
+        result
+    }
+
+    async fn invoke_once(
+        &self,
+        provider_call: &ToolCall,
+        cancellation: &TurnCancellation,
+        identity: &str,
+    ) -> ToolResult {
+        let call = ToolCallEnvelope::from_provider(provider_call, self.session_id.clone());
+        if cancellation.is_cancelled() {
+            let mut result = cancelled_result(&call);
+            self.persist_non_effect(&call, &mut result, "cancelled_before_start", identity);
+            return result;
+        }
+        // B4(b1): `spawn` is advertised only when the daemon's subagents gate
+        // is ON, but no child executor is wired in this build. Refuse with the
+        // one named durable receipt rather than the generic read-only refusal,
+        // and refuse an explicit mode=rw under a read-only parent.
+        if call.tool == "spawn" {
+            let explicit_rw = call
+                .arguments
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("rw"));
+            let reason = if self.read_only && explicit_rw {
+                SUBAGENT_READ_ONLY_PARENT_RW_REFUSAL
+            } else {
+                SUBAGENT_EXECUTOR_DISABLED
+            };
+            let mut result = ToolResult::rejected(&call, ToolErrorKind::Constraint, reason);
+            self.persist_non_effect(&call, &mut result, "refused", identity);
+            return result;
+        }
+        if self.read_only && call.tool != "read" {
+            let mut result = ToolResult::rejected(
+                &call,
+                ToolErrorKind::Constraint,
+                "only the read tool is enabled; no effect was executed",
+            );
+            self.persist_non_effect(&call, &mut result, "refused", identity);
+            return result;
+        }
+        if let Some(scope) = self.effects_scope {
+            if call.tool != "spawn" && !scope.admits_name(&call.tool) {
+                let mut result = ToolResult::rejected(
+                    &call,
+                    ToolErrorKind::Constraint,
+                    format!(
+                        "tool '{}' is not enabled in the {} effects scope (only read, edit, and write are available); no effect was executed",
+                        call.tool,
+                        scope.as_str()
+                    ),
+                );
+                self.persist_non_effect(&call, &mut result, "refused", identity);
+                return result;
+            }
+        }
+        // Provider parsers retain invalid calls for a truthful refusal receipt;
+        // they must never turn into an executor invocation or approval prompt.
+        let argument_error = provider_call
+            .error
+            .clone()
+            .or_else(|| {
+                if !call.arguments.is_object() {
+                    Some("tool arguments must be an object".to_owned())
+                } else if call.call_id.is_empty() || call.tool.is_empty() {
+                    Some("tool call requires non-empty id and name".to_owned())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.validate_arguments(&call).err());
+        if argument_error.is_none()
+            && provider_call.name == "read"
+            && matches!(self.decide(&call), PolicyDecision::Allow)
+        {
+            let cached = self
+                .prewarmed_reads
+                .lock()
+                .expect("prewarmed read lock poisoned")
+                .remove(&provider_call.id);
+            if let Some((cached_fingerprint, text)) = cached {
+                // Only consume a prewarm captured for this exact call. A changed
+                // fingerprint falls through to the executor instead of using a
+                // second action for the same effect identity.
+                if cached_fingerprint == call.fingerprint() {
+                    let path = call
+                        .arguments
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let limit = call
+                        .arguments
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(FsTool::default_read_limit() as u64)
+                        as usize;
+                    let mut result = ToolResult::new(&call, ToolStatus::Slate, false, text.clone());
+                    let coverage = read_coverage(&result.text);
+                    result.meta = serde_json::json!({
+                        "constraint":"slate",
+                        "fileslate":"slate",
+                        "coverage":coverage,
+                    });
+                    // Action first: the filesystem observation below is an
+                    // external read, so it must not happen before its durable
+                    // action row.
+                    let action_id = match self.receipts.action(&call, "readonly_prewarm") {
+                        Ok(action_id) => action_id,
+                        Err(error) => {
+                            self.mark_uncertain(&mut result, error, None);
+                            return result;
+                        }
+                    };
+                    // Effect-start boundary before the revalidation read, then
+                    // revalidate the rooted path and the served slice at
+                    // consumption. Changed/missing/retargeted files settle as a
+                    // truthful not-executed row; stale prewarm bytes never
+                    // become a fresh observation.
+                    if let Err(error) = self.receipts.effect_started(&call, &action_id) {
+                        let mut not_used = not_executed_result(
+                            &call,
+                            &format!("effect could not be durably started; no read ran: {error}"),
+                        );
+                        self.persist_result_with_action(&call, &mut not_used, &action_id, identity);
+                        return not_used;
+                    }
+                    let revalidated = self
+                        .fs
+                        .read_file(path, limit)
+                        .is_ok_and(|current| current == text);
+                    if revalidated {
+                        self.persist_result(&call, &mut result, &action_id, identity);
+                        return result;
+                    }
+                    let mut not_used = not_executed_result(
+                        &call,
+                        "prewarmed read no longer matches the file; replan",
+                    );
+                    self.persist_result_with_action(&call, &mut not_used, &action_id, identity);
+                    return not_used;
+                }
+            }
+        }
+        let decision = if let Some(reason) = argument_error {
+            PolicyDecision::Reject {
+                error_kind: ToolErrorKind::Arguments,
+                reason,
+            }
+        } else {
+            self.decide(&call)
+        };
+        match decision {
+            PolicyDecision::Allow => {
+                self.execute_with_receipt(&call, "allow", cancellation, identity)
+                    .await
+            }
+            PolicyDecision::Reject { error_kind, reason } => {
+                let mut result = ToolResult::rejected(&call, error_kind, reason);
+                self.persist_non_effect(&call, &mut result, "refused", identity);
+                result
+            }
+            PolicyDecision::RequireApproval {
+                family,
+                description,
+            } => {
+                let (description, preview) = if self.validate_file_arguments
+                    && matches!(call.tool.as_str(), "write" | "edit")
+                {
+                    let (description, preview) = staged_file_approval_display(&call);
+                    (description, Some(preview))
+                } else {
+                    (description, Self::legacy_preview(&call))
+                };
+                let bound_context = self
+                    .bound_approvals
+                    .then(|| self.current_approval_context(&call));
+                // The resolution, not only the decision, is carried back: a
+                // deadline expiry and a pre-deadline orphan both surface as
+                // `Orphaned`, and the terminal receipt must say which happened.
+                let approval_outcome = if let Some(approval_context) = bound_context.clone() {
+                    let request = ApprovalRequest::new(
+                        &call.call_id,
+                        &family,
+                        call.fingerprint(),
+                        &description,
+                        preview,
+                    );
+                    self.approvals
+                        .request_bound_resolved(
+                            request,
+                            approval_context,
+                            ApprovalWait {
+                                timeout: self.approval_timeout,
+                                cancellation,
+                            },
+                        )
+                        .await
+                } else {
+                    self.approvals
+                        .request_and_wait_cancellable_resolved(
+                            &call.call_id,
+                            &family,
+                            &call.fingerprint(),
+                            &description,
+                            preview,
+                            ApprovalWait {
+                                timeout: self.approval_timeout,
+                                cancellation,
+                            },
+                        )
+                        .await
+                };
+                match approval_outcome {
+                    Ok(ApprovalResolution {
+                        decision: ApprovalDecision::Allow | ApprovalDecision::AllowFamily,
+                        ..
+                    }) => {
+                        if let Some(expected_context) = bound_context {
+                            let revalidated = self.current_approval_context(&call);
+                            if revalidated != expected_context {
+                                let mut result = ToolResult::new(
+                                    &call,
+                                    ToolStatus::Denied,
+                                    false,
+                                    "approval context changed before execution; no effect was executed"
+                                        .into(),
+                                );
+                                self.persist_non_effect(
+                                    &call,
+                                    &mut result,
+                                    "approval_stale_context",
+                                    identity,
+                                );
+                                return result;
+                            }
+                        }
+                        // Authority is re-checked after the operator decision:
+                        // a territory lease can expire while approval is pending.
+                        if let Some(PolicyDecision::Reject { error_kind, reason }) = self
+                            .territory_lease
+                            .as_ref()
+                            .filter(|_| matches!(call.tool.as_str(), "write" | "edit"))
+                            .map(|_| self.decide(&call))
+                        {
+                            let mut result = ToolResult::rejected(
+                                &call,
+                                error_kind,
+                                format!(
+                                    "approval was granted but the authority re-check refused it: \
+                                     {reason}; no effect was executed"
+                                ),
+                            );
+                            self.persist_non_effect(
+                                &call,
+                                &mut result,
+                                "approval_stale_authority",
+                                identity,
+                            );
+                            return result;
+                        }
+                        self.execute_with_receipt(
+                            &call,
+                            "allow_after_approval",
+                            cancellation,
+                            identity,
+                        )
+                        .await
+                    }
+                    Ok(ApprovalResolution {
+                        decision: ApprovalDecision::Deny | ApprovalDecision::DenyFamily,
+                        ..
+                    }) => {
+                        let mut result = ToolResult::new(
+                            &call,
+                            ToolStatus::Denied,
+                            false,
+                            "denied by user".into(),
+                        );
+                        self.persist_non_effect(&call, &mut result, "denied", identity);
+                        result
+                    }
+                    Ok(ApprovalResolution {
+                        decision: ApprovalDecision::Cancelled,
+                        ..
+                    }) => {
+                        let mut result = cancelled_result(&call);
+                        self.persist_non_effect(
+                            &call,
+                            &mut result,
+                            "cancelled_before_start",
+                            identity,
+                        );
+                        result
+                    }
+                    Ok(ApprovalResolution {
+                        decision: ApprovalDecision::Orphaned,
+                        timed_out,
+                    }) => {
+                        let (outcome, text) = if timed_out {
+                            ("approval_timeout", "denied by timeout: the approval deadline expired; no effect was executed")
+                        } else {
+                            (
+                                "approval_orphaned",
+                                "no valid approval was recorded; no effect was executed",
+                            )
+                        };
+                        let mut result =
+                            ToolResult::new(&call, ToolStatus::Denied, false, text.into());
+                        self.persist_non_effect(&call, &mut result, outcome, identity);
+                        result
+                    }
+                    Err(error) => {
+                        let mut result = ToolResult::rejected(
+                            &call,
+                            ToolErrorKind::Approval,
+                            format!("approval could not be resolved: {error}"),
+                        );
+                        self.persist_non_effect(&call, &mut result, "approval_error", identity);
+                        result
+                    }
+                }
+            }
+        }
+    }
+
+    async fn execute_with_receipt(
+        &self,
+        call: &ToolCallEnvelope,
+        policy: &str,
+        cancellation: &TurnCancellation,
+        identity: &str,
+    ) -> ToolResult {
+        if cancellation.is_cancelled() {
+            let mut result = cancelled_result(call);
+            self.persist_non_effect(call, &mut result, "cancelled_before_start", identity);
+            return result;
+        }
+        let action_id = match self.receipts.action(call, policy) {
+            Ok(id) => id,
+            Err(error) => {
+                return ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Protocol,
+                    format!("tool action could not be durably recorded: {error}"),
+                );
+            }
+        };
+        let capability_id = match call.tool.as_str() {
+            "read" | "edit" | "write" => "workspace:rw",
+            "exec" | "py" => "workspace:rw+process",
+            "fetch" | "search" | "scrape" => "web:public",
+            _ => "unknown",
+        };
+        // Durable effect-start boundary BEFORE any external work. If it cannot
+        // be written, the action gets an explicit not-executed terminal row and
+        // the external work is refused rather than executed unrecorded.
+        if let Err(error) = self.receipts.effect_started(call, &action_id) {
+            let mut result = not_executed_result(
+                call,
+                &format!("effect could not be durably started; no external work ran: {error}"),
+            );
+            result.meta = merge_meta(
+                result.meta,
+                serde_json::json!({"effect_id": identity, "effect_not_started": true}),
+            );
+            self.persist_result_with_action(call, &mut result, &action_id, identity);
+            return result;
+        }
+        let result_meta = serde_json::json!({
+            "capability_id": capability_id,
+            "policy": policy,
+            "effect_id": identity,
+            "attempt": attempt(call),
+        });
+        self.active_effects
+            .lock()
+            .expect("effect lease lock poisoned")
+            .insert(
+                call.call_id.clone(),
+                EffectLease {
+                    action_id: action_id.clone(),
+                    started: true,
+                },
+            );
+        // These filesystem operations complete synchronously inside this poll.
+        // Keep the effect/result pair shielded. Future process executors must
+        // cancel/reap their process and return an explicit uncertain receipt.
+        let mut result = self.execute_allowed(call, cancellation).await;
+        result.meta = merge_meta(result.meta, result_meta);
+        #[cfg(test)]
+        if let Some(gate) = &self.post_effect_gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+        // Contract B3: a hard cancel observed after a started effect and before
+        // its receipt is durable cannot be reported as an ordinary outcome —
+        // the turn was told to stop while the effect ran. Message-stop is
+        // cooperative and keeps the ordinary receipt. A process that proved
+        // NotLanded is already `aborted` and is left as is.
+        if cancellation.is_now() && result.executed && has_effect(call) {
+            mark_cancelled_after_action(&mut result);
+        }
+        self.active_effects
+            .lock()
+            .expect("effect lease lock poisoned")
+            .remove(&call.call_id);
+        self.persist_result(call, &mut result, &action_id, identity);
+        result
+    }
+
+    fn persist_result(
+        &self,
+        call: &ToolCallEnvelope,
+        result: &mut ToolResult,
+        action_id: &str,
+        identity: &str,
+    ) {
+        result.meta = merge_meta(
+            result.meta.clone(),
+            serde_json::json!({"effect_id": identity}),
+        );
+        sanitize_result(result);
+        match self.receipts.result(result, action_id) {
+            Ok(receipt_id) => result.receipt_id = Some(receipt_id),
+            Err(error) => {
+                let error_text = error.to_string();
+                self.mark_uncertain(result, error, Some(action_id));
+                self.record_recovery(call, result, Some(action_id), &error_text);
+            }
+        }
+    }
+
+    fn persist_result_with_action(
+        &self,
+        call: &ToolCallEnvelope,
+        result: &mut ToolResult,
+        action_id: &str,
+        identity: &str,
+    ) {
+        result.meta = merge_meta(
+            result.meta.clone(),
+            serde_json::json!({"effect_id": identity}),
+        );
+        sanitize_result(result);
+        match self.receipts.result(result, action_id) {
+            Ok(receipt_id) => result.receipt_id = Some(receipt_id),
+            Err(error) => {
+                let error_text = error.to_string();
+                self.mark_uncertain(result, error, Some(action_id));
+                self.record_recovery(call, result, Some(action_id), &error_text);
+            }
+        }
+    }
+
+    /// Every attempted call gets an action row first, then its terminal result.
+    /// `outcome` classifies the non-effect path (refused, denied, cancelled, …).
+    fn persist_non_effect(
+        &self,
+        call: &ToolCallEnvelope,
+        result: &mut ToolResult,
+        outcome: &str,
+        identity: &str,
+    ) {
+        result.meta = merge_meta(
+            result.meta.clone(),
+            serde_json::json!({
+                "args_hash": call.fingerprint(),
+                "effect_id": identity,
+                "attempt": attempt(call),
+                "outcome": outcome,
+            }),
+        );
+        sanitize_result(result);
+        match self.receipts.non_effect_receipt(call, result, outcome) {
+            Ok(receipt_id) => result.receipt_id = Some(receipt_id),
+            Err(error) => {
+                let error_text = error.to_string();
+                self.mark_uncertain(result, error, None);
+                self.record_recovery(call, result, None, &error_text);
+            }
+        }
+    }
+
+    fn record_recovery(
+        &self,
+        call: &ToolCallEnvelope,
+        result: &ToolResult,
+        action_id: Option<&str>,
+        failure: &str,
+    ) {
+        let error = io::Error::other(failure.to_owned());
+        let _ = self
+            .receipts
+            .emergency_recovery(call, result, action_id, &error);
+    }
+
+    fn mark_uncertain(&self, result: &mut ToolResult, error: io::Error, action_id: Option<&str>) {
+        result.status = ToolStatus::Uncertain;
+        result.error_kind = Some(ToolErrorKind::Uncertain);
+        result.meta = crate::storage::redaction::redact_value(&serde_json::json!({
+            "receipt_persistence_error": error.to_string(),
+            "action_id": action_id,
+        }));
+        // Synthetic error text is served to the model too; the oracle applies
+        // the serving policy uniformly (loop.py:1187), error text included.
+        result.text = super::redact::redact_tool_text(&format!(
+            "tool result could not be durably recorded; outcome unknown: {error}"
+        ))
+        .0;
+    }
+
+    async fn execute_allowed(
+        &self,
+        call: &ToolCallEnvelope,
+        cancellation: &TurnCancellation,
+    ) -> ToolResult {
+        match call.tool.as_str() {
+            "read" => {
+                let path = match string_argument(call, "path") {
+                    Ok(path) => path,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                let limit = call
+                    .arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| FsTool::default_read_limit() as u64)
+                    as usize;
+                match self.fs.read_file(path, limit) {
+                    Ok(text) => ToolResult::new(call, ToolStatus::Succeeded, true, text),
+                    Err(error) => {
+                        let mut result =
+                            ToolResult::failed(call, ToolErrorKind::Input, error.to_string());
+                        result.meta =
+                            serde_json::json!({"path": self.fs.workspace_root().join(path)});
+                        result
+                    }
+                }
+            }
+            "edit" => {
+                let path = match string_argument(call, "path") {
+                    Ok(path) => path,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                let expected = match string_argument(call, "old_str") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                let replacement = match self.mutation_content(call, "new_str") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                match self.fs.edit_file(path, expected, replacement) {
+                    Ok(edit) => {
+                        let mut result = ToolResult::new(
+                            call,
+                            ToolStatus::Succeeded,
+                            true,
+                            format!("edited {}\n{}", path, edit.diff),
+                        );
+                        result.meta = serde_json::json!({
+                            "path": edit.path,
+                            "bytes_written": edit.bytes_written,
+                            "diff": edit.diff,
+                        });
+                        result
+                    }
+                    Err(error) => file_mutation_error(call, error),
+                }
+            }
+            "write" => {
+                let path = match string_argument(call, "path") {
+                    Ok(path) => path,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                let content = match self.mutation_content(call, "content") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
+                    }
+                };
+                let expected = call
+                    .arguments
+                    .get("expected")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match self.fs.edit_file(path, expected, content) {
+                    Ok(edit) => ToolResult::new(
+                        call,
+                        ToolStatus::Succeeded,
+                        true,
+                        format!("wrote {}\n{}", path, edit.diff),
+                    ),
+                    Err(error) => file_mutation_error(call, error),
+                }
+            }
+            "exec" => self.execute_process(call, cancellation).await,
+            "proc" => self.execute_proc(call).await,
+            _ => ToolResult::rejected(
+                call,
+                ToolErrorKind::Constraint,
+                format!(
+                    "tool '{}' is not registered; no effect was executed",
+                    call.tool
+                ),
+            ),
+        }
+    }
+
+    async fn execute_process(
+        &self,
+        call: &ToolCallEnvelope,
+        cancellation: &TurnCancellation,
+    ) -> ToolResult {
+        let Some(supervisor) = self.process_supervisor.as_ref() else {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Environment,
+                "process supervisor is unavailable; no process was started",
+            );
+        };
+        let command = match string_argument(call, "cmd") {
+            Ok(command) => command,
+            Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
+        };
+        if command.len() > 256 * 1024 || command.contains('\0') {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Arguments,
+                "exec command is empty, contains NUL, or exceeds the 256 KiB limit; no effect was executed",
+            );
+        }
+        for key in ["net", "background"] {
+            if call
+                .arguments
+                .get(key)
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Arguments,
+                    format!("exec argument '{key}' must be boolean; no effect was executed"),
+                );
+            }
+        }
+        if call.arguments.get("timeout_ms").is_some_and(|value| {
+            value
+                .as_u64()
+                .is_none_or(|timeout| timeout == 0 || timeout > 300_000)
+        }) {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Arguments,
+                "exec timeout_ms must be an integer from 1 through 300000; no effect was executed",
+            );
+        }
+        if let Some(paths) = call.arguments.get("cited_paths") {
+            let Some(paths) = paths.as_array() else {
+                return ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Arguments,
+                    "exec cited_paths must be an array of strings; no effect was executed",
+                );
+            };
+            if paths.len() > 32
+                || paths.iter().any(|path| {
+                    path.as_str()
+                        .is_none_or(|path| path.is_empty() || path.len() > 4096)
+                })
+            {
+                return ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Arguments,
+                    "exec cited_paths must contain at most 32 bounded strings; no effect was executed",
+                );
+            }
+        }
+        let timeout = call
+            .arguments
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .map(Duration::from_millis);
+        let cited_paths = call
+            .arguments
+            .get("cited_paths")
+            .and_then(Value::as_array)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let network = supervisor.effective_network(
+            call.arguments
+                .get("net")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        if call
+            .arguments
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return match supervisor.spawn_shell_with_paths(command, timeout, network, &cited_paths)
+            {
+                Ok(snapshot) => {
+                    let mut result = ToolResult::new(
+                        call,
+                        ToolStatus::Running,
+                        true,
+                        format!("process started: {}", snapshot.handle),
+                    );
+                    result.meta =
+                        serde_json::to_value(snapshot).unwrap_or_else(|_| serde_json::json!({}));
+                    result
+                }
+                Err(error) => ToolResult::rejected(
+                    call,
+                    match error.kind() {
+                        io::ErrorKind::Unsupported => ToolErrorKind::Environment,
+                        io::ErrorKind::Interrupted => ToolErrorKind::Cancelled,
+                        _ => ToolErrorKind::Environment,
+                    },
+                    format!("process was not started; no effect was executed: {error}"),
+                ),
+            };
+        }
+        match supervisor
+            .run_shell_with_paths(command, timeout, network, cancellation, &cited_paths)
+            .await
+        {
+            Ok(run) => {
+                let status = match run.outcome.classify_status() {
+                    "succeeded" => ToolStatus::Succeeded,
+                    "benign_no_match" => ToolStatus::BenignNoMatch,
+                    "uncertain" => ToolStatus::Uncertain,
+                    "aborted" => ToolStatus::Aborted,
+                    _ => ToolStatus::Failed,
+                };
+                let mut result = ToolResult::new(call, status, true, run.stdout);
+                result.error_kind = match status {
+                    ToolStatus::Succeeded | ToolStatus::BenignNoMatch => None,
+                    ToolStatus::Uncertain => Some(ToolErrorKind::Uncertain),
+                    ToolStatus::Aborted => Some(ToolErrorKind::Cancelled),
+                    _ => Some(if run.outcome.timed_out {
+                        ToolErrorKind::Timeout
+                    } else {
+                        ToolErrorKind::Environment
+                    }),
+                };
+                result.meta = serde_json::json!({
+                    "exit_code": run.outcome.exit_code,
+                    "cancelled": run.outcome.cancelled,
+                    "timed_out": run.outcome.timed_out,
+                    "postcondition": run.outcome.postcondition,
+                    "output_path": run.output_path,
+                    "output_truncated": run.output_truncated,
+                    "excerpt_truncated": run.excerpt_truncated,
+                    "benign_exit": run.benign_exit,
+                    "path_evidence": run.path_evidence,
+                });
+                result
+            }
+            Err(error) => ToolResult::rejected(
+                call,
+                match error.kind() {
+                    io::ErrorKind::Unsupported => ToolErrorKind::Environment,
+                    io::ErrorKind::Interrupted => ToolErrorKind::Cancelled,
+                    _ => ToolErrorKind::Environment,
+                },
+                format!("process was not started; no effect was executed: {error}"),
+            ),
+        }
+    }
+
+    async fn execute_proc(&self, call: &ToolCallEnvelope) -> ToolResult {
+        let Some(supervisor) = self.process_supervisor.as_ref() else {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Environment,
+                "process supervisor is unavailable; no handle was inspected",
+            );
+        };
+        let handle = match string_argument(call, "handle") {
+            Ok(handle) => handle,
+            Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
+        };
+        let operation = match string_argument(call, "op") {
+            Ok(operation) => operation,
+            Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
+        };
+        if !matches!(operation, "status" | "logs" | "kill") {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Arguments,
+                "proc operation must be status, logs, or kill",
+            );
+        }
+        if operation == "logs"
+            && call.arguments.get("max_chars").is_some_and(|value| {
+                value
+                    .as_u64()
+                    .is_none_or(|limit| limit == 0 || limit > 100_000)
+            })
+        {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Arguments,
+                "proc max_chars must be an integer from 1 through 100000",
+            );
+        }
+        match operation {
+            "status" => match supervisor.status(handle) {
+                Ok(snapshot) => {
+                    let mut result = ToolResult::new(
+                        call,
+                        ToolStatus::Succeeded,
+                        true,
+                        serde_json::to_string(&snapshot).unwrap_or_default(),
+                    );
+                    result.meta =
+                        serde_json::to_value(snapshot).unwrap_or_else(|_| serde_json::json!({}));
+                    result
+                }
+                Err(error) => ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Input,
+                    format!("proc status failed; no handle was changed: {error}"),
+                ),
+            },
+            "logs" => {
+                let max_chars = call
+                    .arguments
+                    .get("max_chars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(12_000) as usize;
+                match supervisor.logs(handle, max_chars) {
+                    Ok(logs) => {
+                        let mut result =
+                            ToolResult::new(call, ToolStatus::Succeeded, true, logs.text.clone());
+                        result.meta =
+                            serde_json::to_value(logs).unwrap_or_else(|_| serde_json::json!({}));
+                        result
+                    }
+                    Err(error) => ToolResult::rejected(
+                        call,
+                        ToolErrorKind::Input,
+                        format!("proc logs failed; no handle was changed: {error}"),
+                    ),
+                }
+            }
+            "kill" => match supervisor.kill(handle).await {
+                Ok(snapshot) => {
+                    let mut result = ToolResult::new(
+                        call,
+                        ToolStatus::Uncertain,
+                        true,
+                        format!(
+                            "process {} was stopped; postcondition is unknown",
+                            snapshot.handle
+                        ),
+                    );
+                    result.error_kind = Some(ToolErrorKind::Uncertain);
+                    result.meta =
+                        serde_json::to_value(snapshot).unwrap_or_else(|_| serde_json::json!({}));
+                    result
+                }
+                Err(error) => ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Input,
+                    format!("proc kill failed; no handle was changed: {error}"),
+                ),
+            },
+            _ => unreachable!("proc operation validated above"),
+        }
+    }
+
+    fn legacy_preview(call: &ToolCallEnvelope) -> Option<String> {
+        match call.tool.as_str() {
+            "edit" => Some(format!(
+                "target: {}\nreplacement preview is available after validation",
+                call.arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            )),
+            "write" => Some(format!(
+                "target: {}\ncontent preview is bounded until approval",
+                call.arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn staged_file_approval_display(call: &ToolCallEnvelope) -> (String, String) {
+    use crate::storage::redaction::redact_text_full;
+
+    let argument = |field| call.arguments.get(field).and_then(Value::as_str);
+    let target = match argument("path") {
+        None => "[target unavailable]".to_owned(),
+        // Do not show a prefix: it could disclose part of a secret before a
+        // redaction rule has seen the whole path, or imply a different target.
+        Some(path) if path.len() > STAGED_APPROVAL_TARGET_MAX_BYTES => {
+            "[target omitted: too long]".to_owned()
+        }
+        Some(path) if redact_text_full(path) != path => "[target redacted]".to_owned(),
+        Some(path) => {
+            // Escape backslashes and non-ASCII characters as well as terminal
+            // controls, bidi formatting, and line separators.
+            let escaped: String = path
+                .escape_default()
+                .take(STAGED_APPROVAL_TARGET_MAX_BYTES + 1)
+                .collect();
+            if escaped.len() > STAGED_APPROVAL_TARGET_MAX_BYTES {
+                "[target omitted: escaped form too long]".to_owned()
+            } else {
+                escaped
+            }
+        }
+    };
+    let byte_count = |field| {
+        argument(field).map_or_else(
+            || "byte count unavailable".to_owned(),
+            |text| format!("{} UTF-8 bytes", text.len()),
+        )
+    };
+    let facts = if call.tool == "write" {
+        let expected = if argument("expected").is_some() {
+            "supplied (text omitted)"
+        } else {
+            "not supplied (empty precondition)"
+        };
+        format!(
+            "Proposed write content: {}.\nExpected text: {expected}.",
+            byte_count("content")
+        )
+    } else {
+        format!(
+            "Proposed edit: old text {} (precondition); new text {} (replacement).",
+            byte_count("old_str"),
+            byte_count("new_str"),
+        )
+    };
+    // The preview participates in the fingerprint. Apply the journal scrub
+    // before binding so the broadcast and durable preview agree on recovery.
+    let description = redact_text_full(&format!("{} {target}", call.tool));
+    let preview = redact_text_full(&format!(
+        "target: {target}\n{facts}\nContent omitted. On-disk state and preconditions not verified."
+    ));
+    (description, preview)
+}
+
+impl ToolHost for RuntimeToolHost {
+    fn advertises_read(&self) -> bool {
+        self.read_only
+            || self
+                .effects_scope
+                .is_some_and(|scope| scope.admits_name("read"))
+    }
+
+    /// A host that enforces an exact-name scope advertises exactly that scope;
+    /// a host without one keeps the pre-project `None` (no effects).
+    fn advertises_effects(&self) -> EffectsScope {
+        if self.read_only || self.context.readonly {
+            EffectsScope::None
+        } else {
+            self.effects_scope.unwrap_or(EffectsScope::None)
+        }
+    }
+
+    fn project_workspace(&self) -> Option<&FsTool> {
+        (self.advertises_effects() == EffectsScope::WriteEdit
+            && self.context.workspace_read
+            && self.context.workspace_write
+            && self.context.mutation_approval == MutationApproval::Granted
+            && self.territory_lease.is_none())
+        .then_some(&self.fs)
+    }
+
+    fn set_turn_id(&self, turn_id: &str) {
+        self.set_active_turn_id(turn_id);
+    }
+
+    fn owns_receipts(&self) -> bool {
+        true
+    }
+
+    fn record_not_executed(&self, call: &ToolCall, reason: &str) -> io::Result<ToolResult> {
+        let envelope = ToolCallEnvelope::from_provider(call, self.session_id.clone());
+        let identity = effect_id(&envelope);
+        let mut result = not_executed_result(&envelope, reason);
+        result.meta = merge_meta(
+            result.meta,
+            serde_json::json!({
+                "args_hash": envelope.fingerprint(),
+                "effect_id": identity,
+                "attempt": attempt(&envelope),
+                "outcome": "sibling_aborted",
+            }),
+        );
+        sanitize_result(&mut result);
+        result.receipt_id = Some(self.receipts.non_effect_receipt(
+            &envelope,
+            &result,
+            "sibling_aborted",
+        )?);
+        Ok(result)
+    }
+
+    fn prewarm_read_batch(&self, calls: &[ToolCall]) {
+        if !(2..=4).contains(&calls.len())
+            || calls.iter().any(|call| {
+                let envelope = ToolCallEnvelope::from_provider(call, self.session_id.clone());
+                call.name != "read"
+                    || call.error.is_some()
+                    || !call.arguments.is_object()
+                    || call.arguments.get("path").and_then(Value::as_str).is_none()
+                    || self.validate_arguments(&envelope).is_err()
+                    || !matches!(
+                        self.policy.evaluate(&envelope, self.context.clone()),
+                        PolicyDecision::Allow
+                    )
+            })
+        {
+            return;
+        }
+        let mut cache = self
+            .prewarmed_reads
+            .lock()
+            .expect("prewarmed read lock poisoned");
+        for call in calls {
+            let path = call
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let limit = call
+                .arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(FsTool::default_read_limit() as u64) as usize;
+            if let Ok(text) = self.fs.read_file(path, limit) {
+                cache.insert(
+                    call.id.clone(),
+                    (
+                        ToolCallEnvelope::from_provider(call, self.session_id.clone())
+                            .fingerprint(),
+                        text,
+                    ),
+                );
+            }
+        }
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+    ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async move { self.invoke(call, &TurnCancellation::default()).await })
+    }
+
+    fn execute_cancellable<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        cancellation: &'a TurnCancellation,
+    ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(self.invoke(call, cancellation))
+    }
+}
+
+fn cancelled_result(call: &ToolCallEnvelope) -> ToolResult {
+    let mut result = ToolResult::new(
+        call,
+        ToolStatus::Aborted,
+        false,
+        "operation cancelled before execution; no effect was executed".into(),
+    );
+    result.error_kind = Some(ToolErrorKind::Cancelled);
+    result.meta = serde_json::json!({"not_executed": true, "replan": true});
+    result
+}
+
+fn read_coverage(text: &str) -> Option<String> {
+    let header = text.lines().next()?;
+    let (_, suffix) = header.rsplit_once("  (")?;
+    let (total, range) = suffix.split_once(" lines, showing ")?;
+    let total = total.parse::<usize>().ok()?;
+    let (lo, hi) = range.trim_end_matches(')').split_once('-')?;
+    let lo = lo.parse::<usize>().ok()?;
+    let hi = hi.parse::<usize>().ok()?;
+    let shown = if hi < lo { 0 } else { hi - lo + 1 };
+    Some(format!("coverage: held {shown} of {total} lines ✓fresh"))
+}
+
+/// Whether a call can change state outside the transcript. A plain `read`
+/// and `proc status|logs` only observe, so their outcome is never in doubt.
+fn has_effect(call: &ToolCallEnvelope) -> bool {
+    match call.tool.as_str() {
+        "read" => false,
+        "proc" => call.arguments.get("op").and_then(Value::as_str) == Some("kill"),
+        _ => true,
+    }
+}
+
+fn file_mutation_error(call: &ToolCallEnvelope, error: io::Error) -> ToolResult {
+    let tool = &call.tool;
+    if !publication_occurred(&error) {
+        let mut result = ToolResult::failed(
+            call,
+            ToolErrorKind::Constraint,
+            format!("{tool} failed before publication; this operation did not change the target: {error}"),
+        );
+        result.meta = serde_json::json!({
+            "file_publication": super::receipt::FILE_NOT_PUBLISHED
+        });
+        return result;
+    }
+    let mut result = ToolResult::new(
+        call,
+        ToolStatus::Uncertain,
+        true,
+        format!(
+            "{tool} outcome is uncertain; the target may have changed. Inspect the target before deciding what to do. This operation will not be retried automatically: {error}"
+        ),
+    );
+    result.error_kind = Some(ToolErrorKind::Uncertain);
+    result
+}
+
+/// Sibling of `RuntimeToolHost::mark_uncertain` for a hard cancel that arrived
+/// after the effect: unlike a persistence failure, the effect evidence (text
+/// and meta) is real and is kept; only the claim of an ordinary outcome is
+/// withdrawn.
+fn mark_cancelled_after_action(result: &mut ToolResult) {
+    if !matches!(
+        result.status,
+        ToolStatus::Succeeded | ToolStatus::BenignNoMatch | ToolStatus::Failed
+    ) {
+        return;
+    }
+    let reported = serde_json::to_value(result.status).unwrap_or(Value::Null);
+    result.status = ToolStatus::Uncertain;
+    result.error_kind = Some(ToolErrorKind::Uncertain);
+    result.meta = merge_meta(
+        result.meta.clone(),
+        serde_json::json!({"cancelled_after_action": true, "reported_status": reported}),
+    );
+    result.text = format!(
+        "turn was cancelled while this effect ran; outcome is uncertain and will not be retried automatically\n{}",
+        result.text
+    );
+}
+
+fn not_executed_result(call: &ToolCallEnvelope, reason: &str) -> ToolResult {
+    let mut result = ToolResult::new(
+        call,
+        ToolStatus::NotExecuted,
+        false,
+        format!("NOT executed; replan. {reason}"),
+    );
+    result.error_kind = Some(ToolErrorKind::Constraint);
+    result.meta = serde_json::json!({"not_executed":true,"replan":true});
+    result
+}
+
+fn conflicting_call_result(call: &ToolCallEnvelope, identity: &str) -> ToolResult {
+    let mut result = ToolResult::new(
+        call,
+        ToolStatus::Uncertain,
+        false,
+        "call id was reused with different tool/arguments; no second effect was dispatched".into(),
+    );
+    result.error_kind = Some(ToolErrorKind::Uncertain);
+    result.meta = serde_json::json!({
+        "recovery_required":true,
+        "call_id_conflict":true,
+        "effect_id":identity,
+    });
+    result
+}
+
+fn sanitize_result(result: &mut ToolResult) {
+    // F.3: the single tool-serving boundary. Spans and structural patterns are
+    // always removed; honesty note + meta["redacted"] mark removal. The
+    // durable journal scrub stays in the storage writers.
+    super::redact::serve_tool_result(result);
+}
+
+fn merge_meta(existing: Value, addition: Value) -> Value {
+    let mut object = existing.as_object().cloned().unwrap_or_default();
+    if let Some(addition) = addition.as_object() {
+        object.extend(addition.clone());
+    }
+    Value::Object(object)
+}
+
+fn string_argument<'a>(call: &'a ToolCallEnvelope, name: &str) -> Result<&'a str, String> {
+    call.arguments
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!("missing non-empty string argument '{name}'; no effect was executed")
+        })
+}
+
+fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> {
+    match call.tool.as_str() {
+        "exec" => {
+            let command = string_argument(call, "cmd")?;
+            if command.len() > 256 * 1024 || command.contains('\0') {
+                return Err("exec command contains NUL or exceeds the 256 KiB limit; no effect was executed".into());
+            }
+            for key in ["net", "background"] {
+                if call
+                    .arguments
+                    .get(key)
+                    .is_some_and(|value| !value.is_boolean())
+                {
+                    return Err(format!(
+                        "exec argument '{key}' must be boolean; no effect was executed"
+                    ));
+                }
+            }
+            if call.arguments.get("timeout_ms").is_some_and(|value| {
+                value
+                    .as_u64()
+                    .is_none_or(|timeout| timeout == 0 || timeout > 300_000)
+            }) {
+                return Err("exec timeout_ms must be an integer from 1 through 300000; no effect was executed".into());
+            }
+            if let Some(paths) = call.arguments.get("cited_paths") {
+                let Some(paths) = paths.as_array() else {
+                    return Err(
+                        "exec cited_paths must be an array of strings; no effect was executed"
+                            .into(),
+                    );
+                };
+                if paths.len() > 32
+                    || paths.iter().any(|path| {
+                        path.as_str()
+                            .is_none_or(|path| path.is_empty() || path.len() > 4096)
+                    })
+                {
+                    return Err("exec cited_paths must contain at most 32 bounded strings; no effect was executed".into());
+                }
+            }
+            Ok(())
+        }
+        "proc" => {
+            let operation = string_argument(call, "op")?;
+            if !matches!(operation, "status" | "logs" | "kill") {
+                return Err("proc operation must be status, logs, or kill".into());
+            }
+            if operation == "logs"
+                && call.arguments.get("max_chars").is_some_and(|value| {
+                    value
+                        .as_u64()
+                        .is_none_or(|limit| limit == 0 || limit > 100_000)
+                })
+            {
+                return Err("proc max_chars must be an integer from 1 through 100000".into());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+    use crate::tools::policy::MutationApproval;
+    use tempfile::tempdir;
+
+    fn host() -> (RuntimeToolHost, Arc<Mutex<Journal>>, tempfile::TempDir) {
+        let workspace = tempdir().unwrap();
+        // Keep the journal home alive for the same lifetime as the returned
+        // workspace; a dropped TempDir must not be silently recreated by emit.
+        let journal = Arc::new(Mutex::new(
+            Journal::new(workspace.path().join("kern-home"), "session").unwrap(),
+        ));
+        let host = RuntimeToolHost::new(journal.clone(), workspace.path(), "session").unwrap();
+        (host, journal, workspace)
+    }
+
+    fn call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: format!("call-{name}"),
+            name: name.into(),
+            arguments,
+            provider_index: 0,
+            args_repaired: false,
+            error: None,
+            provider_id: None,
+        }
+    }
+
+    #[test]
+    fn write_and_edit_project_post_publication_errors_as_uncertain() {
+        for name in ["write", "edit"] {
+            let call =
+                ToolCallEnvelope::from_provider(&call(name, serde_json::json!({})), "session");
+            let cause = || io::Error::other("synthetic I/O failure");
+            let before = file_mutation_error(&call, cause());
+            assert_eq!(before.status, ToolStatus::Failed);
+            assert_eq!(before.error_kind, Some(ToolErrorKind::Constraint));
+            assert_eq!(before.meta["file_publication"], "not_published");
+            assert!(before.text.contains("did not change the target"));
+
+            let after = file_mutation_error(&call, super::super::fs::after_publication(cause()));
+            assert_eq!(after.status, ToolStatus::Uncertain);
+            assert_eq!(after.error_kind, Some(ToolErrorKind::Uncertain));
+            assert!(after.executed);
+            assert!(after.text.contains("Inspect the target"));
+            assert!(after.text.contains("will not be retried automatically"));
+            assert!(!after.text.contains("did not change the target"));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_has_action_and_truthful_result_receipts() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let result = host
+            .execute(&call("read", serde_json::json!({"path": "a.txt"})))
+            .await;
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.executed);
+        assert!(result.text.contains("hello"));
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind(), Some("action"));
+        assert_eq!(events[1].kind(), Some("effect_started"));
+        assert_eq!(events[2].kind(), Some("tool_result"));
+        assert_eq!(
+            events[2].get("meta").unwrap()["capability_id"],
+            "workspace:rw"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_tool_allowlist_rejects_forbidden_names_with_durable_results() {
+        use serde_json::json;
+
+        let (host, _, workspace) = host();
+        let host = host.with_read_only_tools().with_context(PolicyContext {
+            readonly: true,
+            ..PolicyContext::default()
+        });
+        let forbidden = [
+            (
+                "edit",
+                json!({"path": "a.txt", "old_str": "a", "new_str": "b"}),
+            ),
+            ("write", json!({"path": "a.txt", "content": "b"})),
+            ("exec", json!({"cmd": "printf 'not run'"})),
+            ("proc", json!({"op": "status", "handle": "proc-1"})),
+            ("py", json!({"code": "print('not run')"})),
+            ("fetch", json!({"url": "https://example.invalid/"})),
+            ("search", json!({"query": "not run"})),
+            ("scrape", json!({"url": "https://example.invalid/"})),
+            ("ask", json!({"question": "not asked"})),
+            ("READ", json!({"path": "a.txt"})),
+            ("read ", json!({"path": "a.txt"})),
+            ("read_alias", json!({"path": "a.txt"})),
+        ];
+
+        let mut receipts = Vec::new();
+        for (name, arguments) in forbidden {
+            let request = call(name, arguments);
+            let result = host.execute(&request).await;
+            assert_eq!(result.status, ToolStatus::Rejected, "tool {name}");
+            assert!(!result.executed, "tool {name} executed");
+            assert_eq!(
+                result.error_kind,
+                Some(ToolErrorKind::Constraint),
+                "tool {name}"
+            );
+            receipts.push((request, result.receipt_id.expect("rejection receipt")));
+        }
+        drop(host);
+
+        let journal =
+            Journal::open_existing(workspace.path().join("kern-home"), "session").unwrap();
+        let events = journal.read_all().unwrap();
+        assert_eq!(events.len(), receipts.len() * 2);
+        for (pair, (request, receipt_id)) in events.as_chunks::<2>().0.iter().zip(receipts) {
+            let action = &pair[0];
+            let result = &pair[1];
+            assert_eq!(action.kind(), Some("action"));
+            assert_eq!(action.get("tool"), Some(&json!(request.name)));
+            assert_eq!(action.get("call_id"), Some(&json!(request.id)));
+            assert_eq!(result.kind(), Some("tool_result"));
+            assert_eq!(result.get("tool"), Some(&json!(request.name)));
+            assert_eq!(result.get("call_id"), Some(&json!(request.id)));
+            assert_eq!(result.get("status"), Some(&json!("rejected")));
+            assert_eq!(result.get("executed"), Some(&json!(false)));
+            assert_eq!(
+                result.get("action_id").and_then(Value::as_str),
+                action.n().map(|n| format!("ev:{n}")).as_deref()
+            );
+            assert_eq!(format!("ev:{}", result.n().unwrap()), receipt_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_is_refused_with_the_named_durable_receipt_and_caps_read_only_parents() {
+        use serde_json::json;
+
+        let (host, journal, _workspace) = host();
+        let host = host.with_read_only_tools();
+
+        let refused = host
+            .execute(&call(
+                "spawn",
+                json!({"objective": "inspect the fixture", "mode": "ro"}),
+            ))
+            .await;
+        assert_eq!(refused.status, ToolStatus::Rejected);
+        assert!(!refused.executed);
+        assert_eq!(refused.error_kind, Some(ToolErrorKind::Constraint));
+        assert_eq!(refused.text, SUBAGENT_EXECUTOR_DISABLED);
+        assert!(refused.receipt_id.is_some());
+
+        let capped = host
+            .execute(&ToolCall {
+                id: "call-spawn-rw".into(),
+                name: "spawn".into(),
+                arguments: json!({"objective": "write the fixture", "mode": "rw"}),
+                provider_index: 0,
+                args_repaired: false,
+                error: None,
+                provider_id: None,
+            })
+            .await;
+        assert_eq!(capped.status, ToolStatus::Rejected);
+        assert!(!capped.executed);
+        assert_eq!(capped.text, SUBAGENT_READ_ONLY_PARENT_RW_REFUSAL);
+        assert!(capped.receipt_id.is_some());
+
+        let events = journal.lock().unwrap().read_all().unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind() == Some("tool_result"))
+            .collect();
+        assert_eq!(
+            results.len(),
+            2,
+            "each refusal is a durable tool_result row"
+        );
+        assert_eq!(results[0].get("tool"), Some(&json!("spawn")));
+        assert_eq!(results[0].get("status"), Some(&json!("rejected")));
+        assert_eq!(results[0].get("executed"), Some(&json!(false)));
+        assert_eq!(
+            results[0].get("text"),
+            Some(&json!(SUBAGENT_EXECUTOR_DISABLED))
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_tool_allowlist_executes_exact_read_with_durable_action_and_result() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let host = host.with_read_only_tools();
+        let result = host
+            .execute(&call("read", serde_json::json!({"path": "a.txt"})))
+            .await;
+
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.executed);
+        assert!(result.text.contains("hello"));
+        assert!(result.receipt_id.is_some());
+
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind(), Some("action"));
+        assert_eq!(events[0].get("tool"), Some(&serde_json::json!("read")));
+        assert_eq!(events[1].kind(), Some("effect_started"));
+        assert_eq!(events[1].get("tool"), Some(&serde_json::json!("read")));
+        assert_eq!(events[2].kind(), Some("tool_result"));
+        assert_eq!(events[2].get("tool"), Some(&serde_json::json!("read")));
+        assert_eq!(events[2].get("executed"), Some(&serde_json::json!(true)));
+        assert!(events[2]
+            .get("action_id")
+            .is_some_and(|value| value.is_string()));
+    }
+
+    #[tokio::test]
+    async fn read_serves_pattern_secrets_verbatim_by_default() {
+        // F.3 file truth: with the knob off, pattern secrets in a served file
+        // read reach the model and the journal verbatim (no rewrite, no note).
+        // Tolerate a concurrently-enabled knob (process-global env): the
+        // knob-on behavior is pinned by the serialized serving battery.
+        if crate::storage::redaction::tool_text_redaction_enabled() {
+            return;
+        }
+        let (host, journal, workspace) = host();
+        std::fs::write(
+            workspace.path().join("cfg.py"),
+            "password = \"hunter2xxxxxxxxxx\"\ntoken = \"sk-ABCDEFGHIJKLMNOPQRST\"\nplain = 1\n",
+        )
+        .unwrap();
+        let result = host
+            .execute(&call("read", serde_json::json!({"path": "cfg.py"})))
+            .await;
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.text.contains("hunter2xxxxxxxxxx"));
+        assert!(result.text.contains("sk-ABCDEFGHIJKLMNOPQRST"));
+        assert!(!result.text.contains("[redacted"));
+        assert!(result.meta.get("redacted").is_none());
+        let events = journal.lock().unwrap().read_all().unwrap();
+        let journal_text = events
+            .iter()
+            .find(|event| event.kind() == Some("tool_result"))
+            .unwrap()
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(journal_text.contains("sk-ABCDEFGHIJKLMNOPQRST"));
+    }
+
+    #[tokio::test]
+    async fn read_serves_file_truth_and_announces_secret_spans() {
+        // F.3: the explicit [secret] contract is always honored, announced in
+        // the text and meta["redacted"], and the journal carries the same bytes.
+        let (host, journal, workspace) = host();
+        std::fs::write(
+            workspace.path().join("notes.md"),
+            "before [secret]sk-LIVEPAYLOAD-abcdefghijklmnop[/secret] after\n",
+        )
+        .unwrap();
+        let result = host
+            .execute(&call("read", serde_json::json!({"path": "notes.md"})))
+            .await;
+        assert!(!result.text.contains("sk-LIVEPAYLOAD-abcdefghijklmnop"));
+        assert!(result.text.contains("[redacted:secret-marked-by-user]"));
+        assert!(result.text.contains("NOT byte-identical"));
+        assert!(result.text.contains("before"));
+        assert!(result.text.contains("after"));
+        assert_eq!(result.meta["redacted"], "secret-marked");
+        let events = journal.lock().unwrap().read_all().unwrap();
+        let journal_text = events
+            .iter()
+            .find(|event| event.kind() == Some("tool_result"))
+            .unwrap()
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(journal_text, result.text);
+    }
+
+    #[tokio::test]
+    async fn unavailable_process_supervisor_is_a_non_executed_refusal() {
+        let (host, journal, _workspace) = host();
+        let host = host.with_context(PolicyContext {
+            readonly: true,
+            ..PolicyContext::default()
+        });
+        let result = host
+            .execute(&call("exec", serde_json::json!({"cmd": "echo unsafe"})))
+            .await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert!(!result.executed);
+        assert!(result.error_kind.is_some());
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind(), Some("action"));
+        assert_eq!(events[1].kind(), Some("tool_result"));
+        assert_eq!(events[1].get("executed"), Some(&serde_json::json!(false)));
+    }
+
+    #[tokio::test]
+    async fn prewarm_requires_policy_and_rechecks_changed_content_and_arguments() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(workspace.path().join("b"), "other\n").unwrap();
+        // Read batching is safe from any policy context only when every member
+        // passes the read policy. It must not depend on an unrelated mutation
+        // approval setting such as readonly mode.
+        let calls = vec![
+            call("read", serde_json::json!({"path":"a","limit":2})),
+            ToolCall {
+                id: "other".into(),
+                ..call("read", serde_json::json!({"path":"b"}))
+            },
+        ];
+        host.prewarm_read_batch(&calls);
+        assert!(journal.lock().unwrap().read_all().unwrap().is_empty());
+        let first = host.execute(&calls[0]).await;
+        assert_eq!(first.status, ToolStatus::Slate);
+        assert_eq!(first.meta["coverage"], "coverage: held 2 of 3 lines ✓fresh");
+        std::fs::write(workspace.path().join("b"), "changed\n").unwrap();
+        let second = host.execute(&calls[1]).await;
+        assert_eq!(second.status, ToolStatus::NotExecuted);
+        assert!(!second.executed);
+        assert_eq!(second.meta["replan"], true);
+        assert!(second.text.contains("no longer matches"));
+
+        let denied = host.with_context(PolicyContext {
+            readonly: true,
+            workspace_read: false,
+            ..PolicyContext::default()
+        });
+        let blocked = vec![
+            ToolCall {
+                id: "denied1".into(),
+                ..call("read", serde_json::json!({"path":"a"}))
+            },
+            ToolCall {
+                id: "denied2".into(),
+                ..call("read", serde_json::json!({"path":"b"}))
+            },
+        ];
+        denied.prewarm_read_batch(&blocked);
+        assert!(denied.prewarmed_reads.lock().unwrap().is_empty());
+        assert_eq!(
+            denied.execute(&blocked[0]).await.status,
+            ToolStatus::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn readonly_malformed_mutation_is_not_misreported_as_user_denial() {
+        let (host, _journal, _workspace) = host();
+        let host = host.with_context(PolicyContext {
+            readonly: true,
+            ..PolicyContext::default()
+        });
+        let mut malformed = call("edit", serde_json::json!({}));
+        malformed.error = Some("bad arguments".into());
+        let result = host.execute(&malformed).await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Arguments));
+    }
+
+    #[tokio::test]
+    async fn malformed_exec_is_rejected_before_approval_or_spawn() {
+        let (host, journal, _workspace) = host();
+        let result = host
+            .execute(&call(
+                "exec",
+                serde_json::json!({"cmd": "printf no", "timeout_ms": 0}),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Arguments));
+        assert!(!result.executed);
+        assert!(host.approvals().pending().is_empty());
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind(), Some("action"));
+        assert_eq!(events[1].kind(), Some("tool_result"));
+        assert_eq!(events[1].get("executed"), Some(&serde_json::json!(false)));
+    }
+
+    #[tokio::test]
+    async fn malformed_proc_is_rejected_before_approval_or_handle_lookup() {
+        let (host, journal, _workspace) = host();
+        let result = host
+            .execute(&call(
+                "proc",
+                serde_json::json!({"op": "unknown", "handle": "proc-1"}),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Arguments));
+        assert!(!result.executed);
+        assert!(host.approvals().pending().is_empty());
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind(), Some("action"));
+        assert_eq!(events[1].kind(), Some("tool_result"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_exec_uses_supervisor_and_records_process_evidence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(root.path(), "session").unwrap()));
+        let workspace = tempdir().unwrap();
+        let bwrap = root.path().join("bwrap-fixture");
+        std::fs::write(
+            &bwrap,
+            b"#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = super::super::sandbox::SandboxConfig::with_bwrap(
+            workspace.path(),
+            root.path(),
+            Some(bwrap),
+            super::super::sandbox::NetworkMode::Isolated,
+        )
+        .unwrap();
+        let supervisor = ProcessSupervisor::new(sandbox, root.path().join("processes")).unwrap();
+        let host = RuntimeToolHost::new(journal.clone(), workspace.path(), "session")
+            .unwrap()
+            .with_process_supervisor(supervisor);
+        let approvals = host.approvals();
+        let task = tokio::spawn(async move {
+            host.execute(&call(
+                "exec",
+                serde_json::json!({
+                    "cmd": "printf supervised; printf supervised > out.txt",
+                    "cited_paths": ["out.txt"]
+                }),
+            ))
+            .await
+        });
+        for _ in 0..100 {
+            if let Some(request) = approvals.pending().first() {
+                approvals
+                    .respond(&request.approval_id, ApprovalDecision::Allow)
+                    .unwrap();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.executed);
+        // The output carries the untrusted-data envelope; the payload is still
+        // present, so assert the payload and, inversely, that the raw text was
+        // not served bare.
+        assert!(result.text.contains("supervised"), "{}", result.text);
+        assert!(!result.text.ends_with("supervised"), "{}", result.text);
+        assert_eq!(result.meta["untrusted"], true);
+        assert_eq!(result.meta["exit_code"], 0);
+        assert_eq!(result.meta["postcondition"], "landed");
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("action"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("tool_result"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_truncation_serves_resolvable_pointer_and_full_artifact() {
+        // CAP-03 exec_offload_dead_code: the model-visible ToolResult.text must
+        // carry the exact meta.output_path plus a retrieval recipe; the full
+        // untruncated output must be readable at that path; the truncation
+        // fact must be truthful in meta (excerpt bounded, artifact complete).
+        use std::os::unix::fs::PermissionsExt;
+        if crate::storage::redaction::tool_text_redaction_enabled() {
+            return;
+        }
+        let root = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(root.path(), "session").unwrap()));
+        let workspace = tempdir().unwrap();
+        let bwrap = root.path().join("bwrap-fixture");
+        std::fs::write(
+            &bwrap,
+            b"#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = super::super::sandbox::SandboxConfig::with_bwrap(
+            workspace.path(),
+            root.path(),
+            Some(bwrap),
+            super::super::sandbox::NetworkMode::Isolated,
+        )
+        .unwrap();
+        let supervisor = ProcessSupervisor::new(sandbox, root.path().join("processes")).unwrap();
+        let host = RuntimeToolHost::new(journal.clone(), workspace.path(), "session")
+            .unwrap()
+            .with_process_supervisor(supervisor);
+        let approvals = host.approvals();
+        let task = tokio::spawn(async move {
+            host.execute(&call(
+                "exec",
+                serde_json::json!({"cmd": "i=0; while [ $i -lt 13000 ]; do printf x; i=$((i+1)); done"}),
+            ))
+            .await
+        });
+        approve_next(&approvals).await;
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert_eq!(result.meta["output_truncated"], false);
+        assert_eq!(result.meta["excerpt_truncated"], true);
+        let output_path = result.meta["output_path"].as_str().unwrap().to_owned();
+        assert!(
+            result.text.contains(&output_path),
+            "served text must embed the exact resolvable output_path"
+        );
+        assert!(result.text.contains("retrieve without re-running"));
+        assert!(result.text.contains("output truncated"));
+        let artifact = std::fs::read_to_string(&output_path).unwrap();
+        assert_eq!(artifact.len(), 13_000);
+        // The durable receipt serves the same pointer (live view == replay).
+        let events = journal.lock().unwrap().read_all().unwrap();
+        let receipt = events
+            .iter()
+            .find(|event| event.kind() == Some("tool_result"))
+            .unwrap();
+        assert!(receipt
+            .get("text")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains(&output_path));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_cat_and_read_agree_on_file_truth() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::storage::redaction::tool_text_redaction_enabled() {
+            return;
+        }
+        let root = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(root.path(), "session").unwrap()));
+        let workspace = tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("cfg.py"),
+            "password = \"hunter2xxxxxxxxxx\"\ntoken = \"sk-ABCDEFGHIJKLMNOPQRST\"\nplain = 1\n",
+        )
+        .unwrap();
+        let bwrap = root.path().join("bwrap-fixture");
+        std::fs::write(
+            &bwrap,
+            b"#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = super::super::sandbox::SandboxConfig::with_bwrap(
+            workspace.path(),
+            root.path(),
+            Some(bwrap),
+            super::super::sandbox::NetworkMode::Isolated,
+        )
+        .unwrap();
+        let supervisor = ProcessSupervisor::new(sandbox, root.path().join("processes")).unwrap();
+        let host = RuntimeToolHost::new(journal.clone(), workspace.path(), "session")
+            .unwrap()
+            .with_process_supervisor(supervisor);
+        let read = host
+            .execute(&call("read", serde_json::json!({"path": "cfg.py"})))
+            .await;
+        let approvals = host.approvals();
+        let cat_path = workspace.path().join("cfg.py");
+        let task = tokio::spawn(async move {
+            host.execute(&call(
+                "exec",
+                serde_json::json!({"cmd": format!("cat {}", cat_path.display())}),
+            ))
+            .await
+        });
+        approve_next(&approvals).await;
+        let exec = task.await.unwrap();
+        assert_eq!(read.status, ToolStatus::Succeeded);
+        assert_eq!(exec.status, ToolStatus::Succeeded);
+        // F.3: one truth — exec(cat f) and read(f) both carry the file's bytes.
+        assert!(read.text.contains("hunter2xxxxxxxxxx"));
+        assert!(exec.text.contains("hunter2xxxxxxxxxx"));
+        assert!(exec.text.contains("sk-ABCDEFGHIJKLMNOPQRST"));
+        assert!(!exec.text.contains("[redacted"));
+    }
+
+    async fn approve_next(approvals: &ApprovalBroker) {
+        for _ in 0..500 {
+            if let Some(request) = approvals.pending().first() {
+                approvals
+                    .respond(&request.approval_id, ApprovalDecision::Allow)
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("approval request never arrived");
+    }
+
+    fn kinds(journal: &Arc<Mutex<Journal>>) -> Vec<String> {
+        journal
+            .lock()
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| event.kind().map(str::to_owned))
+            .collect()
+    }
+
+    fn staged_file_host() -> (RuntimeToolHost, Arc<Mutex<Journal>>, tempfile::TempDir) {
+        let workspace = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(
+            Journal::new(workspace.path().join("kern-home"), "session").unwrap(),
+        ));
+        let host = RuntimeToolHost::new_with_per_effect_approvals(
+            journal.clone(),
+            workspace.path(),
+            "session",
+        )
+        .unwrap()
+        .with_context(PolicyContext {
+            workspace_write: true,
+            workspace_root: Some(workspace.path().to_path_buf()),
+            ..PolicyContext::default()
+        });
+        (host, journal, workspace)
+    }
+
+    /// The 2026-12-10 project posture: the workspace mutation capability is
+    /// granted AND approval-free, while the exact-name scope still refuses
+    /// every other family before policy or dispatch.
+    fn project_file_host() -> (RuntimeToolHost, Arc<Mutex<Journal>>, tempfile::TempDir) {
+        let workspace = tempdir().unwrap();
+        let root = std::fs::canonicalize(workspace.path()).unwrap();
+        let journal = Arc::new(Mutex::new(
+            Journal::new(workspace.path().join("kern-home"), "session").unwrap(),
+        ));
+        let host = RuntimeToolHost::new(journal.clone(), &root, "session")
+            .unwrap()
+            .with_validated_file_arguments()
+            .with_effects_scope(EffectsScope::WriteEdit)
+            .with_context(PolicyContext {
+                workspace_write: true,
+                mutation_approval: MutationApproval::Granted,
+                workspace_root: Some(root),
+                ..PolicyContext::default()
+            });
+        (host, journal, workspace)
+    }
+
+    #[tokio::test]
+    async fn project_host_writes_without_an_approval_and_journals_the_effect() {
+        use serde_json::json;
+
+        let (host, journal, workspace) = project_file_host();
+        let result = host
+            .execute(&call(
+                "write",
+                json!({"path": "new.txt", "content": "project write\n"}),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
+        assert!(result.executed);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("new.txt")).unwrap(),
+            "project write\n"
+        );
+        assert!(
+            host.approvals().pending().is_empty(),
+            "the project posture must not open an approval gate"
+        );
+        assert_eq!(
+            kinds(&journal),
+            vec!["action", "effect_started", "tool_result"],
+            "every approval-free write still writes its durable receipts"
+        );
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(events[2].get("executed"), Some(&json!(true)));
+        assert_eq!(events[2].get("status"), Some(&json!("succeeded")));
+    }
+
+    #[tokio::test]
+    async fn project_host_refuses_other_families_and_path_escapes_without_waiting() {
+        use serde_json::json;
+
+        let (host, journal, workspace) = project_file_host();
+        for (name, arguments) in [
+            ("exec", json!({"cmd": "printf not-run"})),
+            ("py", json!({"code": "print('not-run')"})),
+            ("fetch", json!({"url": "https://example.invalid/"})),
+            ("search", json!({"query": "not run"})),
+            ("scrape", json!({"url": "https://example.invalid/"})),
+            ("proc", json!({"op": "status", "handle": "proc-1"})),
+        ] {
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), host.execute(&call(name, arguments)))
+                    .await
+                    .expect("a scoped refusal must never wait for an approval");
+            assert_eq!(result.status, ToolStatus::Rejected, "tool {name}");
+            assert!(!result.executed, "tool {name} executed");
+            assert!(
+                result
+                    .text
+                    .contains("not enabled in the write_edit effects scope"),
+                "tool {name}: {}",
+                result.text
+            );
+        }
+        for (index, path) in ["/etc/passwd", "../outside.txt", "a/../outside.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut escape = call("write", json!({"path": path, "content": "x"}));
+            escape.id = format!("call-escape-{index}");
+            let result = host.execute(&escape).await;
+            assert_eq!(result.status, ToolStatus::Rejected, "path {path}");
+            assert!(!result.executed);
+        }
+        assert!(!workspace
+            .path()
+            .parent()
+            .unwrap()
+            .join("outside.txt")
+            .exists());
+        assert!(host.approvals().pending().is_empty());
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind() == Some("effect_started")),
+            "no refused call may start an effect"
+        );
+    }
+
+    #[test]
+    fn staged_file_approval_display_reports_utf8_sizes_without_content() {
+        use serde_json::json;
+
+        let write = |content| {
+            ToolCallEnvelope::from_provider(
+                &call("write", json!({"path":"ping.txt","content":content})),
+                "session",
+            )
+        };
+        let (description, preview) = staged_file_approval_display(&write(""));
+        assert_eq!(description, "write ping.txt");
+        assert_eq!(
+            preview,
+            "target: ping.txt\nProposed write content: 0 UTF-8 bytes.\n\
+             Expected text: not supplied (empty precondition).\n\
+             Content omitted. On-disk state and preconditions not verified."
+        );
+        let first = write("é");
+        let second = write("ñ");
+        assert_eq!(
+            staged_file_approval_display(&first),
+            staged_file_approval_display(&second)
+        );
+        assert_ne!(first.fingerprint(), second.fingerprint());
+
+        let edit = ToolCallEnvelope::from_provider(
+            &call(
+                "edit",
+                json!({"path":"ping.txt","old_str":"é🦔","new_str":""}),
+            ),
+            "session",
+        );
+        let (_, preview) = staged_file_approval_display(&edit);
+        assert_eq!(
+            preview,
+            "target: ping.txt\n\
+             Proposed edit: old text 6 UTF-8 bytes (precondition); new text 0 UTF-8 bytes (replacement).\n\
+             Content omitted. On-disk state and preconditions not verified."
+        );
+    }
+
+    #[test]
+    fn staged_file_approval_target_is_escaped_and_overlong_paths_are_omitted() {
+        use serde_json::json;
+
+        let display = |path: &str| {
+            staged_file_approval_display(&ToolCallEnvelope::from_provider(
+                &call("write", json!({"path":path,"content":""})),
+                "session",
+            ))
+        };
+        let (description, preview) = display("a\\b\n\t\u{1b}[31m\u{202e}\u{2028}é");
+        let escaped = r"a\\b\n\t\u{1b}[31m\u{202e}\u{2028}\u{e9}";
+        assert_eq!(description, format!("write {escaped}"));
+        assert_eq!(
+            preview.lines().next().unwrap(),
+            format!("target: {escaped}")
+        );
+
+        for (path, marker) in [
+            (
+                "x".repeat(STAGED_APPROVAL_TARGET_MAX_BYTES + 1),
+                "[target omitted: too long]",
+            ),
+            (
+                "\u{202e}".repeat(STAGED_APPROVAL_TARGET_MAX_BYTES / 3),
+                "[target omitted: escaped form too long]",
+            ),
+            (
+                "token=abcdefghijklmnopqrstuvwxyz.txt".into(),
+                "[target redacted]",
+            ),
+        ] {
+            let (description, preview) = display(&path);
+            assert_eq!(description, format!("write {marker}"));
+            assert_eq!(preview.lines().next().unwrap(), format!("target: {marker}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_file_approval_preview_stays_private_and_bound_through_recovery() {
+        use serde_json::json;
+
+        let (host, journal, workspace) = staged_file_host();
+        let broker = host.approvals();
+        let mut requests = broker.subscribe();
+        let path = "[secret]synthetic\npath[/secret].txt";
+        let content = "synthetic-write-body-é";
+        let expected = "synthetic-expected-body";
+        let write = call(
+            "write",
+            json!({"path":path,"content":content,"expected":expected}),
+        );
+        let check_and_deny = async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.description.lines().count(), 1);
+            assert!(request.description.ends_with("write [target redacted]"));
+            let preview = request.preview.as_deref().unwrap();
+            assert!(preview.starts_with("target: [target redacted]\n"));
+            assert!(preview.contains(&format!(
+                "Proposed write content: {} UTF-8 bytes.",
+                content.len()
+            )));
+            assert!(preview.contains("Expected text: supplied (text omitted)."));
+            let call_fingerprint = ToolCallEnvelope::from_provider(&write, "session").fingerprint();
+            assert_eq!(
+                request.call_fingerprint.as_deref(),
+                Some(call_fingerprint.as_str())
+            );
+            assert_ne!(request.fingerprint, call_fingerprint);
+
+            let event = journal.lock().unwrap().read_all().unwrap().remove(0);
+            assert_eq!(event.kind(), Some("approve_request"));
+            let payload = event.to_value();
+            let serialized = payload.to_string();
+            for omitted in ["synthetic", content, expected] {
+                assert!(!serialized.contains(omitted));
+            }
+            assert_eq!(
+                serde_json::from_value::<ApprovalRequest>(payload.clone()).unwrap(),
+                request
+            );
+            let recovered = ApprovalBroker::new_with_mode(
+                journal.clone(),
+                Some("session".into()),
+                ApprovalMode::PerEffect,
+            );
+            assert!(recovered.recovery_error().is_none());
+            assert_eq!(recovered.pending(), vec![request.clone()]);
+
+            // Change only the persisted preview; recovery must reject the
+            // otherwise identical request instead of presenting it as pending.
+            let mut tampered = payload;
+            tampered["preview"] = json!(format!("{preview}\nAltered preview."));
+            let mut altered =
+                Journal::new(workspace.path().join("altered-journal"), "session").unwrap();
+            altered.emit("approve_request", tampered).unwrap();
+            let altered = ApprovalBroker::new_with_mode(
+                Arc::new(Mutex::new(altered)),
+                Some("session".into()),
+                ApprovalMode::PerEffect,
+            );
+            assert!(altered.recovery_error().is_some());
+            assert!(altered.pending().is_empty());
+
+            assert!(broker
+                .respond_bound(
+                    &request.approval_id,
+                    ApprovalDecision::Deny,
+                    request.context_digest.as_deref().unwrap(),
+                    request.context.as_ref().unwrap(),
+                )
+                .unwrap());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(host.execute(&write), check_and_deny)
+        })
+        .await
+        .expect("staged request must accept a bound denial");
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(!result.executed);
+        assert!(!workspace.path().join(path).exists());
+        assert_eq!(
+            kinds(&journal),
+            [
+                "approve_request",
+                "approve_response",
+                "action",
+                "tool_result"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_file_schema_refuses_invalid_arguments_before_approval_or_effect() {
+        use serde_json::json;
+
+        let (host, journal, workspace) = staged_file_host();
+        let target = workspace.path().join("existing.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let approvals = host.approvals();
+        let mut requests = approvals.subscribe();
+        let invalid_read = call("read", json!({"path":"existing.txt","ask_user":false}));
+        host.prewarm_read_batch(&[
+            invalid_read.clone(),
+            ToolCall {
+                id: "sibling".into(),
+                ..call("read", json!({"path":"existing.txt"}))
+            },
+        ]);
+        assert!(host.prewarmed_reads.lock().unwrap().is_empty());
+
+        let invalid_calls = [
+            invalid_read,
+            call(
+                "write",
+                json!({"path":"new.txt","content":"new","ask_user":false}),
+            ),
+            call(
+                "edit",
+                json!({"path":"existing.txt","old_str":"original\n","new_str":"","ask_user":false}),
+            ),
+            ToolCall {
+                id: "read-invalid-limit".into(),
+                ..call("read", json!({"path":"existing.txt","limit":20_001}))
+            },
+        ];
+        for tool_call in &invalid_calls {
+            let result = tokio::time::timeout(Duration::from_secs(2), host.execute(tool_call))
+                .await
+                .expect("invalid arguments must not wait for approval");
+            assert_eq!(result.status, ToolStatus::Rejected);
+            assert_eq!(result.error_kind, Some(ToolErrorKind::Arguments));
+            assert!(!result.executed);
+        }
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(approvals.pending().is_empty());
+        assert_eq!(
+            kinds(&journal),
+            ["action", "tool_result"].repeat(invalid_calls.len())
+        );
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "original\n");
+        assert!(!workspace.path().join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn staged_file_schema_accepts_read_and_individually_approved_write_and_edit() {
+        use serde_json::json;
+
+        let (host, journal, workspace) = staged_file_host();
+        let approvals = host.approvals();
+        let mutations = [
+            (
+                call("write", json!({"path":"note.txt","content":"original\n"})),
+                None,
+                "original\n",
+            ),
+            (
+                call(
+                    "edit",
+                    json!({"path":"note.txt","old_str":"original\n","new_str":""}),
+                ),
+                Some("original\n"),
+                "",
+            ),
+            (
+                ToolCall {
+                    id: "write-empty".into(),
+                    ..call("write", json!({"path":"empty.txt","content":""}))
+                },
+                None,
+                "",
+            ),
+        ];
+        for (tool_call, before, after) in &mutations {
+            let target = workspace
+                .path()
+                .join(tool_call.arguments["path"].as_str().unwrap());
+            let mut requests = approvals.subscribe();
+            let approve = async {
+                let request = requests.recv().await.unwrap();
+                assert_eq!(request.call_id, tool_call.id);
+                assert_eq!(std::fs::read_to_string(&target).ok().as_deref(), *before);
+                assert!(approvals
+                    .respond_bound(
+                        &request.approval_id,
+                        ApprovalDecision::Allow,
+                        request.context_digest.as_deref().unwrap(),
+                        request.context.as_ref().unwrap(),
+                    )
+                    .unwrap());
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(host.execute(tool_call), approve)
+            })
+            .await
+            .expect("valid mutations must request and accept per-call approval");
+            assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
+            assert!(result.executed);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), *after);
+        }
+        let read = host
+            .execute(&call("read", json!({"path":"note.txt"})))
+            .await;
+        assert_eq!(read.status, ToolStatus::Succeeded, "{}", read.text);
+        assert_eq!(
+            kinds(&journal),
+            [
+                "approve_request",
+                "approve_response",
+                "action",
+                "effect_started",
+                "tool_result",
+            ]
+            .repeat(mutations.len())
+            .into_iter()
+            .chain(["action", "effect_started", "tool_result"])
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn non_staged_hosts_keep_legacy_read_argument_handling() {
+        for read_only in [false, true] {
+            let (host, _journal, workspace) = host();
+            let host = if read_only {
+                host.with_read_only_tools()
+            } else {
+                host
+            };
+            std::fs::write(workspace.path().join("note.txt"), "one\ntwo\n").unwrap();
+            let read = host
+                .execute(&call(
+                    "read",
+                    serde_json::json!({"path":"note.txt","limit":0,"unused":true}),
+                ))
+                .await;
+            assert_eq!(read.status, ToolStatus::Succeeded, "{}", read.text);
+            assert!(read.executed);
+        }
+    }
+
+    #[tokio::test]
+    async fn now_after_write_effect_records_uncertain_and_replays_without_reexecution() {
+        // Contract B3 (a): the write lands, then `now` arrives before its
+        // receipt is durable. The receipt is `uncertain`, keeps the effect
+        // evidence, and a replay of the same call never re-executes it.
+        let (host, journal, workspace) = host();
+        let gate = Arc::new(PostEffectGate::default());
+        let host = Arc::new(host.with_post_effect_gate(gate.clone()));
+        let approvals = host.approvals();
+        let cancellation = TurnCancellation::default();
+        let write = call(
+            "write",
+            serde_json::json!({"path": "new.txt", "content": "landed\n"}),
+        );
+        let task = {
+            let host = host.clone();
+            let cancellation = cancellation.clone();
+            let write = write.clone();
+            tokio::spawn(async move { host.execute_cancellable(&write, &cancellation).await })
+        };
+        approve_next(&approvals).await;
+        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+            .await
+            .expect("effect never reached the post-effect gate");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("new.txt")).unwrap(),
+            "landed\n"
+        );
+        assert!(cancellation.request_now());
+        gate.release.notify_one();
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Uncertain);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Uncertain));
+        assert!(result.executed);
+        assert_eq!(result.meta["cancelled_after_action"], true);
+        assert_eq!(result.meta["reported_status"], "succeeded");
+        assert!(result.text.contains("wrote new.txt"), "{}", result.text);
+        assert!(result.receipt_id.is_some());
+        assert_eq!(
+            kinds(&journal),
+            vec![
+                "approve_request",
+                "approve_response",
+                "action",
+                "effect_started",
+                "tool_result"
+            ]
+        );
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events[4].get("status"),
+            Some(&serde_json::json!("uncertain"))
+        );
+        // In-memory replay: the cached uncertain receipt, no second action.
+        let replay = host.execute(&write).await;
+        assert_eq!(replay.status, ToolStatus::Uncertain);
+        assert_eq!(replay.meta["idempotent_replay"], true);
+        // Durable replay from a recreated host: same answer, still no effect.
+        std::fs::write(workspace.path().join("new.txt"), "operator edit\n").unwrap();
+        let recreated = RuntimeToolHost::new(journal.clone(), workspace.path(), "session").unwrap();
+        let recovered = recreated.execute(&write).await;
+        assert_eq!(recovered.status, ToolStatus::Uncertain);
+        assert_eq!(recovered.meta["recovered"], true);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("new.txt")).unwrap(),
+            "operator edit\n"
+        );
+        assert_eq!(
+            kinds(&journal),
+            vec![
+                "approve_request",
+                "approve_response",
+                "action",
+                "effect_started",
+                "tool_result"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn message_stop_after_write_effect_keeps_the_ordinary_receipt() {
+        // Contract B3 (c) negative: message-stop is cooperative; an effect
+        // that completed under it is reported as what it was.
+        let (host, journal, workspace) = host();
+        let gate = Arc::new(PostEffectGate::default());
+        let host = Arc::new(host.with_post_effect_gate(gate.clone()));
+        let approvals = host.approvals();
+        let cancellation = TurnCancellation::default();
+        let task = {
+            let host = host.clone();
+            let cancellation = cancellation.clone();
+            tokio::spawn(async move {
+                host.execute_cancellable(
+                    &call(
+                        "write",
+                        serde_json::json!({"path": "new.txt", "content": "landed\n"}),
+                    ),
+                    &cancellation,
+                )
+                .await
+            })
+        };
+        approve_next(&approvals).await;
+        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+            .await
+            .expect("effect never reached the post-effect gate");
+        assert!(cancellation.request_message());
+        gate.release.notify_one();
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.meta.get("cancelled_after_action").is_none());
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("new.txt")).unwrap(),
+            "landed\n"
+        );
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events.last().unwrap().get("status"),
+            Some(&serde_json::json!("succeeded"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn now_after_exec_child_exits_records_uncertain_not_succeeded() {
+        // Contract B3 (b): the child has exited and its output is captured;
+        // `now` then arrives before the receipt is durable.
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(root.path(), "session").unwrap()));
+        let workspace = tempdir().unwrap();
+        let bwrap = root.path().join("bwrap-fixture");
+        std::fs::write(
+            &bwrap,
+            b"#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = super::super::sandbox::SandboxConfig::with_bwrap(
+            workspace.path(),
+            root.path(),
+            Some(bwrap),
+            super::super::sandbox::NetworkMode::Isolated,
+        )
+        .unwrap();
+        let supervisor = ProcessSupervisor::new(sandbox, root.path().join("processes")).unwrap();
+        let gate = Arc::new(PostEffectGate::default());
+        let host = Arc::new(
+            RuntimeToolHost::new(journal.clone(), workspace.path(), "session")
+                .unwrap()
+                .with_process_supervisor(supervisor)
+                .with_post_effect_gate(gate.clone()),
+        );
+        let approvals = host.approvals();
+        let cancellation = TurnCancellation::default();
+        let task = {
+            let host = host.clone();
+            let cancellation = cancellation.clone();
+            tokio::spawn(async move {
+                host.execute_cancellable(
+                    &call(
+                        "exec",
+                        serde_json::json!({
+                            "cmd": "printf supervised; printf supervised > out.txt",
+                            "cited_paths": ["out.txt"]
+                        }),
+                    ),
+                    &cancellation,
+                )
+                .await
+            })
+        };
+        approve_next(&approvals).await;
+        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+            .await
+            .expect("exec never reached the post-effect gate");
+        assert!(cancellation.request_now());
+        gate.release.notify_one();
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Uncertain);
+        assert!(result.executed);
+        assert_eq!(result.meta["cancelled_after_action"], true);
+        assert_eq!(result.meta["reported_status"], "succeeded");
+        assert_eq!(result.meta["exit_code"], 0);
+        assert_eq!(result.meta["postcondition"], "landed");
+        // The output carries the untrusted-data envelope; the payload must
+        // still be present, and the raw text must not be served bare.
+        assert!(result.text.contains("supervised"), "{}", result.text);
+        assert!(!result.text.ends_with("supervised"), "{}", result.text);
+        assert_eq!(result.meta["untrusted"], true);
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("action"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.last().unwrap().get("status"),
+            Some(&serde_json::json!("uncertain"))
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_host_owns_one_action_and_one_result_receipt() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let result = host
+            .execute(&call("read", serde_json::json!({"path": "a.txt"})))
+            .await;
+        assert!(result.executed);
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("action"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("tool_result"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_waits_for_approval_and_does_not_mutate_when_denied() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "old\n").unwrap();
+        let approvals = host.approvals();
+        let task = tokio::spawn(async move {
+            host.execute(&call(
+                "edit",
+                serde_json::json!({"path": "a.txt", "old_str": "old\n", "new_str": "new\n"}),
+            ))
+            .await
+        });
+        for _ in 0..50 {
+            if let Some(request) = approvals.pending().first() {
+                approvals
+                    .respond(&request.approval_id, ApprovalDecision::Deny)
+                    .unwrap();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(!result.executed);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("a.txt")).unwrap(),
+            "old\n"
+        );
+        let kinds = journal
+            .lock()
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| event.kind().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            vec![
+                "approve_request",
+                "approve_response",
+                "action",
+                "tool_result"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_dispatch_writes_action_then_aborted_receipt() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let cancellation = TurnCancellation::default();
+        assert!(cancellation.cancel());
+        let result = host
+            .execute_cancellable(
+                &call("read", serde_json::json!({"path": "a.txt"})),
+                &cancellation,
+            )
+            .await;
+        assert_eq!(result.status, ToolStatus::Aborted);
+        assert!(!result.executed);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Cancelled));
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind(), Some("action"));
+        assert_eq!(events[1].kind(), Some("tool_result"));
+        assert_eq!(events[1].get("status"), Some(&serde_json::json!("aborted")));
+        assert_eq!(events[1].get("executed"), Some(&serde_json::json!(false)));
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_waiting_for_approval_records_cancelled_response() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "old\n").unwrap();
+        let cancellation = TurnCancellation::default();
+        let cancelled = cancellation.clone();
+        let approvals = host.approvals();
+        let task = tokio::spawn(async move {
+            host.execute_cancellable(
+                &call(
+                    "edit",
+                    serde_json::json!({"path": "a.txt", "old_str": "old\n", "new_str": "new\n"}),
+                ),
+                &cancellation,
+            )
+            .await
+        });
+        for _ in 0..20 {
+            if !approvals.pending().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(approvals.pending().len(), 1);
+        assert!(cancelled.cancel());
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Aborted);
+        assert!(!result.executed);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("a.txt")).unwrap(),
+            "old\n"
+        );
+        let kinds = journal
+            .lock()
+            .unwrap()
+            .read_all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| event.kind().map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            vec![
+                "approve_request",
+                "approve_response",
+                "action",
+                "tool_result"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_call_id_is_replayed_without_a_second_action() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let first = host
+            .execute(&call("read", serde_json::json!({"path": "a.txt"})))
+            .await;
+        let second = host
+            .execute(&call("read", serde_json::json!({"path": "a.txt"})))
+            .await;
+        assert_eq!(first.status, ToolStatus::Succeeded);
+        assert_eq!(second.status, ToolStatus::Succeeded);
+        assert_eq!(second.meta["idempotent_replay"], true);
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("action"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("tool_result"))
+                .count(),
+            1
+        );
+        assert!(host.active_effects().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recreated_host_recovers_completed_call_from_durable_receipts() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let first = host
+            .execute(&call("read", serde_json::json!({"path": "a.txt"})))
+            .await;
+        let recreated = RuntimeToolHost::new(journal.clone(), workspace.path(), "session").unwrap();
+        let second = recreated
+            .execute(&call("read", serde_json::json!({"path": "a.txt"})))
+            .await;
+        assert_eq!(first.status, ToolStatus::Succeeded);
+        assert_eq!(second.status, ToolStatus::Succeeded);
+        assert_eq!(second.meta["recovered"], true);
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("action"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind() == Some("tool_result"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_call_id_with_changed_arguments_is_uncertain_not_an_old_success() {
+        let (host, journal, workspace) = host();
+        std::fs::write(workspace.path().join("a.txt"), "a").unwrap();
+        std::fs::write(workspace.path().join("b.txt"), "b").unwrap();
+        let first = host
+            .execute(&call("read", serde_json::json!({"path":"a.txt"})))
+            .await;
+        assert_eq!(first.status, ToolStatus::Succeeded);
+        let conflicting = call("read", serde_json::json!({"path":"b.txt"}));
+        let result = host.execute(&conflicting).await;
+        assert_eq!(result.status, ToolStatus::Uncertain);
+        assert!(!result.executed);
+        assert_eq!(result.meta["call_id_conflict"], true);
+        let recreated = RuntimeToolHost::new(journal.clone(), workspace.path(), "session").unwrap();
+        assert_eq!(
+            recreated.execute(&conflicting).await.status,
+            ToolStatus::Uncertain
+        );
+        assert_eq!(
+            journal
+                .lock()
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind() == Some("action"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn recovered_host_refreshes_foreign_completed_receipts_before_dispatch() {
+        let (original, journal, workspace) = host();
+        let session_dir = journal.lock().unwrap().session_dir().to_path_buf();
+        let home = session_dir.parent().unwrap().parent().unwrap();
+        let stale = Arc::new(Mutex::new(Journal::open_existing(home, "session").unwrap()));
+        let recovered = RuntimeToolHost::new(stale, workspace.path(), "session").unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "original").unwrap();
+        let request = call("read", serde_json::json!({"path":"a.txt"}));
+        let first = original.execute(&request).await;
+        std::fs::write(workspace.path().join("a.txt"), "changed").unwrap();
+        let second = recovered.execute(&request).await;
+        assert_eq!(second.text, first.text);
+        assert_eq!(second.meta["recovered"], true);
+        assert_eq!(
+            Journal::open_existing(home, "session")
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind() == Some("action"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn nonexecuted_receipt_requires_same_arguments_after_restart() {
+        let (host, journal, workspace) = host();
+        let original = call("read", serde_json::json!({"path":"a.txt"}));
+        let cancelled = TurnCancellation::default();
+        cancelled.request_now();
+        let first = host.execute_cancellable(&original, &cancelled).await;
+        assert_eq!(first.status, ToolStatus::Aborted);
+        let recreated = RuntimeToolHost::new(journal.clone(), workspace.path(), "session").unwrap();
+        let replay = recreated.execute(&original).await;
+        assert_eq!(replay.status, ToolStatus::Aborted);
+        assert_eq!(replay.meta["recovered"], true);
+        let different = RuntimeToolHost::new(journal.clone(), workspace.path(), "session").unwrap();
+        let changed = different
+            .execute(&call("read", serde_json::json!({"path":"b.txt"})))
+            .await;
+        assert_eq!(changed.status, ToolStatus::Uncertain);
+        assert!(!changed.executed);
+        assert_eq!(journal.lock().unwrap().read_all().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn recreated_host_refuses_to_retry_action_without_result() {
+        let (host, journal, workspace) = host();
+        let call_value = call(
+            "edit",
+            serde_json::json!({
+                "path": "a.txt",
+                "old_str": "old\n",
+                "new_str": "new\n"
+            }),
+        );
+        std::fs::write(workspace.path().join("a.txt"), "old\n").unwrap();
+        let envelope = ToolCallEnvelope::from_provider(&call_value, "session");
+        let action_id = host
+            .receipts
+            .action(&envelope, "allow_after_approval")
+            .unwrap();
+        let recreated = RuntimeToolHost::new(journal, workspace.path(), "session").unwrap();
+        let result = recreated.execute(&call_value).await;
+        assert_eq!(result.status, ToolStatus::Uncertain);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Uncertain));
+        assert_eq!(result.meta["recovery_required"], true);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("a.txt")).unwrap(),
+            "old\n"
+        );
+        assert_eq!(result.meta["action_id"], action_id);
+    }
+
+    #[test]
+    fn receipt_persistence_failure_is_uncertain_not_success() {
+        let (host, _journal, workspace) = host();
+        let call = call("read", serde_json::json!({"path": "missing.txt"}));
+        let envelope = ToolCallEnvelope::from_provider(&call, "session");
+        let mut result = ToolResult::new(&envelope, ToolStatus::Succeeded, true, "did it".into());
+        host.mark_uncertain(
+            &mut result,
+            io::Error::other("simulated receipt failure"),
+            Some("ev:action"),
+        );
+        assert_eq!(result.status, ToolStatus::Uncertain);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Uncertain));
+        assert!(result.text.contains("outcome unknown"));
+        let _ = workspace;
+    }
+
+    #[tokio::test]
+    async fn bound_approval_host_invalidates_changed_root_and_policy_and_executes_matching_context()
+    {
+        let (host, journal, workspace) = host();
+        let host = host.with_bound_approvals();
+        host.set_turn_id("turn-bound-1");
+        let broker = host.approvals();
+
+        // 1. Stale capability root invalidates grant; file is not created and zero effect_started.
+        let mut approvals = broker.subscribe();
+        let mut stale_call = call(
+            "write",
+            serde_json::json!({"path": "stale.txt", "content": "nope\n"}),
+        );
+        stale_call.id = "call-write-stale-root".into();
+        let stale_exec = host.execute(&stale_call);
+        let stale_resp = async {
+            let req = tokio::time::timeout(Duration::from_secs(5), approvals.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let digest = req.context_digest.as_deref().unwrap();
+            let mut changed = req.context.clone().unwrap();
+            changed.capability_root = "/different/root".into();
+            assert!(matches!(
+                broker.respond_bound(&req.approval_id, ApprovalDecision::Allow, digest, &changed),
+                Err(super::super::approval::ApprovalError::StaleContext)
+            ));
+        };
+        let (stale_result, ()) = tokio::join!(stale_exec, stale_resp);
+        assert_eq!(stale_result.status, ToolStatus::Denied);
+        assert!(!stale_result.executed);
+        assert!(!workspace.path().join("stale.txt").exists());
+
+        // 2. Stale policy_version also invalidates grant.
+        let mut policy_call = call(
+            "write",
+            serde_json::json!({"path": "stale-policy.txt", "content": "nope\n"}),
+        );
+        policy_call.id = "call-write-stale-policy".into();
+        let policy_exec = host.execute(&policy_call);
+        let policy_resp = async {
+            let req = tokio::time::timeout(Duration::from_secs(5), approvals.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let digest = req.context_digest.as_deref().unwrap();
+            let mut changed = req.context.clone().unwrap();
+            changed.policy_version = "policy-v2".into();
+            assert!(matches!(
+                broker.respond_bound(&req.approval_id, ApprovalDecision::Allow, digest, &changed),
+                Err(super::super::approval::ApprovalError::StaleContext)
+            ));
+        };
+        let (policy_result, ()) = tokio::join!(policy_exec, policy_resp);
+        assert_eq!(policy_result.status, ToolStatus::Denied);
+        assert!(!policy_result.executed);
+        assert!(!workspace.path().join("stale-policy.txt").exists());
+        assert!(
+            !kinds(&journal).iter().any(|k| k == "effect_started"),
+            "stale bound approvals must never start an effect"
+        );
+
+        // 3. Matching bound context succeeds and records action -> effect_started -> tool_result.
+        let mut ok_call = call(
+            "write",
+            serde_json::json!({"path": "ok.txt", "content": "bound ok\n"}),
+        );
+        ok_call.id = "call-write-ok".into();
+        let ok_exec = host.execute(&ok_call);
+        let ok_resp = async {
+            let req = tokio::time::timeout(Duration::from_secs(5), approvals.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let digest = req.context_digest.as_deref().unwrap();
+            let ctx = req.context.as_ref().unwrap();
+            assert_eq!(ctx.turn_id, "turn-bound-1");
+            assert!(broker
+                .respond_bound(&req.approval_id, ApprovalDecision::Allow, digest, ctx)
+                .unwrap());
+        };
+        let (ok_result, ()) = tokio::join!(ok_exec, ok_resp);
+        assert_eq!(ok_result.status, ToolStatus::Succeeded);
+        assert!(ok_result.executed);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("ok.txt")).unwrap(),
+            "bound ok\n"
+        );
+        let receipt_tail: Vec<String> = kinds(&journal)
+            .into_iter()
+            .filter(|k| matches!(k.as_str(), "action" | "effect_started" | "tool_result"))
+            .collect();
+        assert_eq!(
+            receipt_tail,
+            vec![
+                "action",
+                "tool_result",
+                "action",
+                "tool_result",
+                "action",
+                "effect_started",
+                "tool_result",
+            ]
+        );
+    }
+}

@@ -1,0 +1,15 @@
+{
+ "schema": "kern.fixture/1",
+ "source": "S1 evidence-block oracle: cognitive-gaps-prep/oracle/gen_evidence_fixtures.py (evidence_run.sh, DETERMINISM PASS) over a fresh disposable KERN_HOME under /var/tmp; python 3.14.10; KERN_LOCAL=1 KERN_SANDBOX=0; no network/daemon/live home",
+ "source_path": "/var/tmp/kern-n1-20261111-bZ4Old/cognitive-gaps-prep/fixtures/evidence_fixtures.json",
+ "src_sha256": "10996339b047429027883b79f0e045a6ccf79942bc154798ba74eb0c766fa019",
+ "copied_sha256": "cc49d271d24f7f6bdd0f56cfcebbebf620dac230b002689f7b31308c8b05f386",
+ "source_size_bytes": 132268,
+ "repo_size_bytes": 114407,
+ "normalization": "home-><HOME>; session dir (80 chars)-><SESSION_DIR>; sha256[:24] digest-><DIGEST>; ts dropped; generator.worktree-><WORKTREE>; generator.kern_file-><WORKTREE>/kern/__init__.py; generator.python-><PYTHON>. The repo copy started as a byte copy of the scout-normalized file (sha256 93033bff5d4277099136ddf50bb7109fb6f7a5c7a8eeeec8686aab90cf49f260) and was then extended by the S1-S3 second-review fix pass (E1 Python-class verify arms, E2 unicode/overflow outcome arms, E3 float target arms, T2 one_line table); the cross-review fix pass then added the M1 separator-adjacent `failure(s)[:=]` arms and the C1/C2 Unicode word/space-class + Turkish-i verify arms (counts below updated); copied_sha256 is the CURRENT repo bytes.",
+ "WARNING_bytes_field": "Each arm bytes value is the PRE-normalization CHARACTER count of the un-normalized block (real session dir length 80, digest length 24). It does NOT equal len(block) or len(block.encode()) after normalization, so it is never compared raw; multibyte_bytes_is_character_count asserts the normalized delta (bytes - (80 - len(\"<SESSION_DIR>\"))) and render.bytes == render.text.chars().count() (T10), and every block/lines comparison is byte-identical after normalization. Verified exactly for all 34 verify arms + tables.",
+ "cases": "15 scenarios + 6 direct tables (scrub_cases 11, verify_cases 34, verify_cmd_cases 33, outcome_cases 11, target_cases 23, one_line_cases 6) + receipts_notes{source,result_cap_chars,status_set} — counts updated by the S1-S3 second-review fix pass (E1/E2/E3/T2) and by the cross-review fix pass (M1 separator-adjacent arms; C1/C2 Unicode/Turkish-i arms); the old listing (18/9/12) predates the E1/E2/E3/T2 arms",
+ "probe": "journal_probe evidence_block normalizes root-><HOME>, sid-><SID>; compare by rewriting <HOME>/sessions/<SID> -> <SESSION_DIR> and unresolved-receipts-[0-9a-f]{24}.txt -> unresolved-receipts-<DIGEST>.txt (exact-length digests verified separately).",
+ "probe_comparison": "/var/tmp/kern-n1-20261111-bZ4Old/cognitive-s1/build/probe-vs-oracle.json (25/25 arms, 0 failed)",
+ "note": "Unsigned local development evidence, not release approval; release remains NO-GO."
+}

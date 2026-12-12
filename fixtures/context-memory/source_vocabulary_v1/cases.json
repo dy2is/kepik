@@ -1,0 +1,293 @@
+{
+  "fixture": "source_vocabulary_v1",
+  "generated_by": [
+    "oracle/probe_fold_gate.py",
+    "oracle/make_fixtures.py"
+  ],
+  "oracle_sha256": {
+    "fold_gate_oracle.json": "b260e3df8a3dc438dd5f4d1254fc55f0904a5845e3f36cecbb8f5aa72d86c13a",
+    "fold_gate_oracle2.json": "37f0c3915644c107c138587270c80e6e990e43e9477988ae43d20471dcc07b65"
+  },
+  "python_live_vocabulary": {
+    "fold_promotion": "session:{sid}:fold:{start}-{end}",
+    "r2_verified": "receipt",
+    "r2_facts": "receipt",
+    "r2_recipes": "receipt",
+    "r2_insights": "consolidation",
+    "handoff_user_decision": "user",
+    "memory_tool_note": "session:{sid}:event:{n}:model-note",
+    "memory_tool_note_without_event": "session:{sid}:model-note",
+    "remember_default": "session:{sid}:model-note (sid) else manual:unverified"
+  },
+  "rust_current_vocabulary": {
+    "user": "user",
+    "tool_result": "receipt",
+    "model_authored": "session:{sid}:model-note",
+    "write_default": "session:{sid}:model-note (sid) else manual:unverified"
+  },
+  "rust_historical_vocabulary": {
+    "tool_result": "receipt:ev:{n}",
+    "note": "pre-D08-R2 Rust attribution (D09: kept only as an explicitly historical record). `context_assembly::wiring_source` maps tool_result -> `promotion::source_receipt()` = bare `receipt`; `receipt:ev:<n>` remains a valid STORED source string (rank 4 in per_source_authority) and is still seeded by the promotion reconcile-order test as a historical row, but no live constructor emits it."
+  },
+  "per_source_authority": {
+    "consolidation": {
+      "importance_distinctive": 3,
+      "importance_plain": 2,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "semantic",
+      "kind_inferred_topic_decisions": "episodic",
+      "kind_inferred_topic_facts": "episodic",
+      "kind_inferred_topic_verified": "semantic",
+      "rank": 0
+    },
+    "manual:unverified": {
+      "importance_distinctive": 2,
+      "importance_plain": 1,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "semantic",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "semantic",
+      "rank": 1
+    },
+    "manual:verified": {
+      "importance_distinctive": 4,
+      "importance_plain": 3,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "procedural",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "procedural",
+      "rank": 4
+    },
+    "receipt": {
+      "importance_distinctive": 4,
+      "importance_plain": 3,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "procedural",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "procedural",
+      "rank": 4
+    },
+    "receipt:ev:5": {
+      "importance_distinctive": 4,
+      "importance_plain": 3,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "procedural",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "procedural",
+      "rank": 4
+    },
+    "session:s1:event:9:model-note": {
+      "importance_distinctive": 3,
+      "importance_plain": 2,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "semantic",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "semantic",
+      "rank": 2
+    },
+    "session:s1:fold:10-20": {
+      "importance_distinctive": 3,
+      "importance_plain": 2,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "semantic",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "semantic",
+      "rank": 2
+    },
+    "session:s1:model-note": {
+      "importance_distinctive": 3,
+      "importance_plain": 2,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "semantic",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "semantic",
+      "rank": 2
+    },
+    "tool_result": {
+      "importance_distinctive": 4,
+      "importance_plain": 3,
+      "kind_explicit_identity": "semantic",
+      "kind_explicit_procedural": "procedural",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "procedural",
+      "rank": 4
+    },
+    "user": {
+      "importance_distinctive": 4,
+      "importance_plain": 3,
+      "kind_explicit_identity": "identity",
+      "kind_explicit_procedural": "semantic",
+      "kind_inferred_topic_decisions": "semantic",
+      "kind_inferred_topic_facts": "semantic",
+      "kind_inferred_topic_verified": "semantic",
+      "rank": 3
+    }
+  },
+  "verified_word_boundary": {
+    "verified_word_boundary": {
+      "manual:unverified": 1,
+      "manual:verified": 4,
+      "verified": 4,
+      "caféverified": 0,
+      "verifiedé": 0,
+      "verified日": 0
+    }
+  },
+  "per_source_cap_examples": {
+    "python_event_notes_6": {
+      "candidate_sources": [
+        "session:s:event:0:model-note",
+        "session:s:event:1:model-note",
+        "session:s:event:2:model-note",
+        "session:s:event:3:model-note",
+        "session:s:event:4:model-note",
+        "session:s:event:5:model-note"
+      ],
+      "chosen_count": 6,
+      "chosen_ids": [
+        "d0",
+        "d1",
+        "d2",
+        "d3",
+        "d4",
+        "d5"
+      ]
+    },
+    "python_fold_spans_3x2": {
+      "candidate_sources": [
+        "session:s:fold:0-9",
+        "session:s:fold:0-9",
+        "session:s:fold:0-9",
+        "session:s:fold:10-19",
+        "session:s:fold:10-19",
+        "session:s:fold:10-19"
+      ],
+      "chosen_count": 4,
+      "chosen_ids": [
+        "d0",
+        "d1",
+        "d3",
+        "d4"
+      ]
+    },
+    "python_receipt_group_6": {
+      "candidate_sources": [
+        "receipt",
+        "receipt",
+        "receipt",
+        "receipt",
+        "receipt",
+        "receipt"
+      ],
+      "chosen_count": 2,
+      "chosen_ids": [
+        "d0",
+        "d1"
+      ]
+    },
+    "rust_model_note_group_6": {
+      "candidate_sources": [
+        "session:s:model-note",
+        "session:s:model-note",
+        "session:s:model-note",
+        "session:s:model-note",
+        "session:s:model-note",
+        "session:s:model-note"
+      ],
+      "chosen_count": 2,
+      "chosen_ids": [
+        "d0",
+        "d1"
+      ]
+    },
+    "rust_receipt_ev_group_6": {
+      "candidate_sources": [
+        "receipt:ev:0",
+        "receipt:ev:1",
+        "receipt:ev:2",
+        "receipt:ev:3",
+        "receipt:ev:4",
+        "receipt:ev:5"
+      ],
+      "chosen_count": 6,
+      "chosen_ids": [
+        "d0",
+        "d1",
+        "d2",
+        "d3",
+        "d4",
+        "d5"
+      ]
+    }
+  },
+  "rendered_labels": {
+    "python_event_note": "<recalled memory (deterministic)>\n- [session:s1:event:9:model-note] [semantic] the cache layer uses sqlite\n</recalled>",
+    "python_fold": "<recalled memory (deterministic)>\n- [session:s1:fold:10-20] [semantic] Always keep responses under 500 tokens\n</recalled>",
+    "python_receipt": "<recalled memory (deterministic)>\n- [receipt] [semantic] verified: `pytest -q` -> 42 passed (ev:5)\n</recalled>",
+    "rust_model_note": "<recalled memory (deterministic)>\n- [session:s1:model-note] [semantic] Always keep responses under 500 tokens\n</recalled>",
+    "rust_receipt_ev": "<recalled memory (deterministic)>\n- [receipt:ev:5] [semantic] verified: `pytest -q` -> 42 passed (ev:5)\n</recalled>"
+  },
+  "reconcile_examples": [
+    {
+      "reconcile": "⚠ 2 competing claims for \"facts\" — verify before relying (0 duplicate elided). To resolve: remember(corrected_text, topic=\"facts\", key=<shared_key>) then forget the losers:\nnote:86139d39dda64647bde47778a90753ae [semantic] keep retries at 3 for the pager (ev:5) [source:receipt:ev:5]\nnote:b9adcc984f6b475cba6c8aaa49d88605 [semantic] keep retries at 3 for the pager [source:receipt]",
+      "topic": "facts"
+    },
+    {
+      "reconcile": "Attributed claims for \"decisions\" (current; 0 duplicate elided):\nnote:ea80e7642bb948de8b7b240c67e74151 [semantic] never edit .env during tests [source:user]",
+      "topic": "decisions"
+    }
+  ],
+  "fold_source_sid_in_production": {
+    "production_source_string": "session::fold:10-20",
+    "test_stub_source_string": "session:test-sid:fold:0-9",
+    "explanation": "context.py:2890 reads e.session.sid (Session has only .id) then e.sid (Engine has no sid) -> sid is ALWAYS '' in production"
+  },
+  "dead_wiring": {
+    "engine_has_memory_attr": false,
+    "n_without_engine_memory": 0,
+    "n_with_injected_tree": 1,
+    "explanation": "context.py:2884 reads e.memory; nothing in kern/ ever sets it, so the fold promotion gate is DEAD CODE in the shipped Python runtime"
+  },
+  "norm_text_samples": [
+    {
+      "memory_norm": "always keep responses under 500 tokens",
+      "sha1_lower_raw_16": "6ff7767576844533",
+      "sha1_workstate_norm_12": "ef6d7721a369",
+      "text": "Always keep responses under 500 tokens.",
+      "workstate_norm": "always keep responses under 500 tokens"
+    },
+    {
+      "memory_norm": "the fix is the null guard in pagerpy therefore tests pass",
+      "sha1_lower_raw_16": "48e3a136d9a93eac",
+      "sha1_workstate_norm_12": "0241fc01a148",
+      "text": "the fix is the null guard in pager.py, therefore tests pass",
+      "workstate_norm": "the fix is the null guard in pager py therefore tests pass"
+    },
+    {
+      "memory_norm": "verified pytest teststest_recallpy q 42 passed in 13s ev5",
+      "sha1_lower_raw_16": "7a9faa0f182178fe",
+      "sha1_workstate_norm_12": "17ad72eb0d69",
+      "text": "verified: `pytest tests/test_recall.py -q` -> 42 passed in 1.3s (ev:5)",
+      "workstate_norm": "verified pytest tests test_recall py q 42 passed in 1 3s ev 5"
+    }
+  ],
+  "key_raw_vs_collapsed": {
+    "raw": "  always   use SQLite  ",
+    "stored_text": "always use SQLite",
+    "stored_key": "ef7bddc115e07f5d",
+    "sha1_raw_lower": "ef7bddc115e07f5d",
+    "sha1_collapsed_lower": "0fcb65e88656f9d8"
+  },
+  "reconcile_order_example": {
+    "python_vocabulary": "⚠ 5 competing claims for \"decisions\" — verify before relying (0 duplicate elided). To resolve: remember(corrected_text, topic=\"decisions\", key=<shared_key>) then forget the losers:\nnote:5ea4f67933734eb18272fcd8dcc6d3dd [semantic] fact 4 says the retry budget is 4 [source:receipt]\nnote:3f32b6e16ea14a2fa75ba98db1762b84 [semantic] fact 1 says the retry budget is 1 [source:receipt]\nnote:5e8c03c36c6e4a15b8e513fdff2c3346 [semantic] fact 2 says the retry budget is 2 [source:user]\nnote:a77024d7a7d748e892f9ef66a558f530 [semantic] fact 3 says the retry budget is 3 [source:session:s1:fold:10-20]\nnote:9be7471d3f694e1abe9effab485c4ed1 [semantic] fact 0 says the retry budget is 0 [source:session:s1:model-note]",
+    "rust_current_vocabulary": "⚠ 5 competing claims for \"decisions\" — verify before relying (0 duplicate elided). To resolve: remember(corrected_text, topic=\"decisions\", key=<shared_key>) then forget the losers:\nnote:1c08438540204ef6a2859a523e8752ac [semantic] fact 4 says the retry budget is 4 [source:receipt:ev:9]\nnote:e9376d0d56fd464a97e861357b97814e [semantic] fact 1 says the retry budget is 1 [source:receipt:ev:5]\nnote:3531013a60ec4ed8a6cc1b3c065bda5e [semantic] fact 2 says the retry budget is 2 [source:user]\nnote:12cf590017cf45e88f9746a646d6393d [semantic] fact 3 says the retry budget is 3 [source:session:s1:model-note]\nnote:29d2f532af4b4cffa280f3dde27ab988 [semantic] fact 0 says the retry budget is 0 [source:session:s1:model-note]"
+  }
+}

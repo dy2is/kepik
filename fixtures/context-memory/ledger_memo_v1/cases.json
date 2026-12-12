@@ -1,0 +1,1197 @@
+{
+  "extract_ledger": "kern.recall.extract_ledger (recall.py:135-181)",
+  "freeze": {
+    "event_stream_identity": "a memo hit returns the SAME cached list object; an append returns list(m_entries) + extract_ledger(events[m_count:])",
+    "guard": "reuse iff count >= m_count AND m_stamp == (events[m_count-1].get('n') if m_count else -1)",
+    "invalidate_recall": "clears _ledger_memo and _recall_memo"
+  },
+  "full_extract": {
+    "j1": [
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [
+          "decided the billing retry budget is 28 requests"
+        ],
+        "errors": 0,
+        "kind": "tool_result",
+        "n": 2,
+        "open_threads": [],
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "artifacts": [],
+        "claims": [
+          "I decided to ignore the warning."
+        ],
+        "decisions": [],
+        "errors": 0,
+        "kind": "assistant",
+        "n": 3,
+        "open_threads": [],
+        "text": "I decided to ignore the warning."
+      }
+    ],
+    "j1_renumbered": [
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [
+          "decided the billing retry budget is 28 requests"
+        ],
+        "errors": 0,
+        "kind": "tool_result",
+        "n": 102,
+        "open_threads": [],
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "artifacts": [],
+        "claims": [
+          "I decided to ignore the warning."
+        ],
+        "decisions": [],
+        "errors": 0,
+        "kind": "assistant",
+        "n": 103,
+        "open_threads": [],
+        "text": "I decided to ignore the warning."
+      }
+    ],
+    "j1_rewritten": [
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [
+          "decided the billing retry budget is 40 requests"
+        ],
+        "errors": 0,
+        "kind": "tool_result",
+        "n": 2,
+        "open_threads": [],
+        "text": "decided the billing retry budget is 40 requests"
+      },
+      {
+        "artifacts": [],
+        "claims": [
+          "I decided to ignore the warning."
+        ],
+        "decisions": [],
+        "errors": 0,
+        "kind": "assistant",
+        "n": 3,
+        "open_threads": [],
+        "text": "I decided to ignore the warning."
+      }
+    ],
+    "j2": [
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [
+          "decided the billing retry budget is 28 requests"
+        ],
+        "errors": 0,
+        "kind": "tool_result",
+        "n": 2,
+        "open_threads": [],
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "artifacts": [],
+        "claims": [
+          "I decided to ignore the warning."
+        ],
+        "decisions": [],
+        "errors": 0,
+        "kind": "assistant",
+        "n": 3,
+        "open_threads": [],
+        "text": "I decided to ignore the warning."
+      },
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [
+          "decided to switch the semantic half life to 45 days"
+        ],
+        "errors": 0,
+        "kind": "user",
+        "n": 6,
+        "open_threads": [],
+        "text": "decided to switch the semantic half life to 45 days"
+      },
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [],
+        "errors": 1,
+        "kind": "tool_result",
+        "n": 7,
+        "open_threads": [],
+        "text": "error: retry budget overflow at 28"
+      },
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [],
+        "errors": 0,
+        "kind": "note",
+        "n": 8,
+        "open_threads": [
+          "todo: verify the artifact pointer"
+        ],
+        "text": "todo: verify the artifact pointer"
+      }
+    ],
+    "j2_shrunk": [
+      {
+        "artifacts": [],
+        "claims": [],
+        "decisions": [
+          "decided the billing retry budget is 28 requests"
+        ],
+        "errors": 0,
+        "kind": "tool_result",
+        "n": 2,
+        "open_threads": [],
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "artifacts": [],
+        "claims": [
+          "I decided to ignore the warning."
+        ],
+        "decisions": [],
+        "errors": 0,
+        "kind": "assistant",
+        "n": 3,
+        "open_threads": [],
+        "text": "I decided to ignore the warning."
+      }
+    ]
+  },
+  "journals": {
+    "j1": [
+      {
+        "kind": "user",
+        "n": 1,
+        "text": "billing retry budget question"
+      },
+      {
+        "kind": "tool_result",
+        "n": 2,
+        "name": "exec",
+        "status": "ok",
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "kind": "assistant",
+        "n": 3,
+        "text": "I decided to ignore the warning."
+      },
+      {
+        "kind": "note",
+        "n": 4,
+        "text": "keep the deploy pipeline stable"
+      },
+      {
+        "kind": "objective",
+        "n": 5,
+        "text": "ship the release"
+      }
+    ],
+    "j1_renumbered": [
+      {
+        "kind": "user",
+        "n": 101,
+        "text": "billing retry budget question"
+      },
+      {
+        "kind": "tool_result",
+        "n": 102,
+        "name": "exec",
+        "status": "ok",
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "kind": "assistant",
+        "n": 103,
+        "text": "I decided to ignore the warning."
+      },
+      {
+        "kind": "note",
+        "n": 104,
+        "text": "keep the deploy pipeline stable"
+      },
+      {
+        "kind": "objective",
+        "n": 105,
+        "text": "ship the release"
+      }
+    ],
+    "j1_rewritten_same_stamp": [
+      {
+        "kind": "user",
+        "n": 1,
+        "text": "billing retry budget question"
+      },
+      {
+        "kind": "tool_result",
+        "n": 2,
+        "name": "exec",
+        "status": "ok",
+        "text": "decided the billing retry budget is 40 requests"
+      },
+      {
+        "kind": "assistant",
+        "n": 3,
+        "text": "I decided to ignore the warning."
+      },
+      {
+        "kind": "note",
+        "n": 4,
+        "text": "keep the deploy pipeline stable"
+      },
+      {
+        "kind": "objective",
+        "n": 5,
+        "text": "ship the release"
+      }
+    ],
+    "j2": [
+      {
+        "kind": "user",
+        "n": 1,
+        "text": "billing retry budget question"
+      },
+      {
+        "kind": "tool_result",
+        "n": 2,
+        "name": "exec",
+        "status": "ok",
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "kind": "assistant",
+        "n": 3,
+        "text": "I decided to ignore the warning."
+      },
+      {
+        "kind": "note",
+        "n": 4,
+        "text": "keep the deploy pipeline stable"
+      },
+      {
+        "kind": "objective",
+        "n": 5,
+        "text": "ship the release"
+      },
+      {
+        "kind": "user",
+        "n": 6,
+        "text": "decided to switch the semantic half life to 45 days"
+      },
+      {
+        "kind": "tool_result",
+        "n": 7,
+        "name": "test",
+        "status": "error",
+        "text": "error: retry budget overflow at 28"
+      },
+      {
+        "kind": "note",
+        "n": 8,
+        "text": "todo: verify the artifact pointer"
+      }
+    ],
+    "j2_shrunk": [
+      {
+        "kind": "user",
+        "n": 1,
+        "text": "billing retry budget question"
+      },
+      {
+        "kind": "tool_result",
+        "n": 2,
+        "name": "exec",
+        "status": "ok",
+        "text": "decided the billing retry budget is 28 requests"
+      },
+      {
+        "kind": "assistant",
+        "n": 3,
+        "text": "I decided to ignore the warning."
+      },
+      {
+        "kind": "note",
+        "n": 4,
+        "text": "keep the deploy pipeline stable"
+      }
+    ]
+  },
+  "oracle": "kern.context.ContextManager._ledger_entries (context.py:1242-1269)",
+  "scenarios": {
+    "cold_hit_append": {
+      "appended_equals_full": true,
+      "steps": [
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [
+            5
+          ],
+          "label": "cold_j1",
+          "memo_count": 5,
+          "memo_stamp": 5,
+          "stamp": 5
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [],
+          "label": "hit_j1",
+          "memo_count": 5,
+          "memo_stamp": 5,
+          "stamp": 5
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided to switch the semantic half life to 45 days"
+              ],
+              "errors": 0,
+              "kind": "user",
+              "n": 6,
+              "open_threads": [],
+              "text": "decided to switch the semantic half life to 45 days"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 1,
+              "kind": "tool_result",
+              "n": 7,
+              "open_threads": [],
+              "text": "error: retry budget overflow at 28"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 0,
+              "kind": "note",
+              "n": 8,
+              "open_threads": [
+                "todo: verify the artifact pointer"
+              ],
+              "text": "todo: verify the artifact pointer"
+            }
+          ],
+          "event_count": 8,
+          "extract_calls": [
+            3
+          ],
+          "label": "append_j2",
+          "memo_count": 8,
+          "memo_stamp": 8,
+          "stamp": 8
+        }
+      ]
+    },
+    "empty_then_append": {
+      "append_equals_full": true,
+      "steps": [
+        {
+          "entries": [],
+          "event_count": 0,
+          "extract_calls": [
+            0
+          ],
+          "label": "cold_empty",
+          "memo_count": 0,
+          "memo_stamp": -1,
+          "stamp": -1
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [
+            5
+          ],
+          "label": "append_from_empty",
+          "memo_count": 5,
+          "memo_stamp": 5,
+          "stamp": 5
+        }
+      ]
+    },
+    "invalidate": {
+      "full_after_invalidate": [
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [
+            "decided the billing retry budget is 28 requests"
+          ],
+          "errors": 0,
+          "kind": "tool_result",
+          "n": 2,
+          "open_threads": [],
+          "text": "decided the billing retry budget is 28 requests"
+        },
+        {
+          "artifacts": [],
+          "claims": [
+            "I decided to ignore the warning."
+          ],
+          "decisions": [],
+          "errors": 0,
+          "kind": "assistant",
+          "n": 3,
+          "open_threads": [],
+          "text": "I decided to ignore the warning."
+        },
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [
+            "decided to switch the semantic half life to 45 days"
+          ],
+          "errors": 0,
+          "kind": "user",
+          "n": 6,
+          "open_threads": [],
+          "text": "decided to switch the semantic half life to 45 days"
+        },
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [],
+          "errors": 1,
+          "kind": "tool_result",
+          "n": 7,
+          "open_threads": [],
+          "text": "error: retry budget overflow at 28"
+        },
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [],
+          "errors": 0,
+          "kind": "note",
+          "n": 8,
+          "open_threads": [
+            "todo: verify the artifact pointer"
+          ],
+          "text": "todo: verify the artifact pointer"
+        }
+      ],
+      "invalidate_equals_full": true,
+      "steps": [
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided to switch the semantic half life to 45 days"
+              ],
+              "errors": 0,
+              "kind": "user",
+              "n": 6,
+              "open_threads": [],
+              "text": "decided to switch the semantic half life to 45 days"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 1,
+              "kind": "tool_result",
+              "n": 7,
+              "open_threads": [],
+              "text": "error: retry budget overflow at 28"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 0,
+              "kind": "note",
+              "n": 8,
+              "open_threads": [
+                "todo: verify the artifact pointer"
+              ],
+              "text": "todo: verify the artifact pointer"
+            }
+          ],
+          "event_count": 8,
+          "extract_calls": [
+            8
+          ],
+          "label": "cold_j2",
+          "memo_count": 8,
+          "memo_stamp": 8,
+          "stamp": 8
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided to switch the semantic half life to 45 days"
+              ],
+              "errors": 0,
+              "kind": "user",
+              "n": 6,
+              "open_threads": [],
+              "text": "decided to switch the semantic half life to 45 days"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 1,
+              "kind": "tool_result",
+              "n": 7,
+              "open_threads": [],
+              "text": "error: retry budget overflow at 28"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 0,
+              "kind": "note",
+              "n": 8,
+              "open_threads": [
+                "todo: verify the artifact pointer"
+              ],
+              "text": "todo: verify the artifact pointer"
+            }
+          ],
+          "event_count": 8,
+          "extract_calls": [
+            8
+          ],
+          "label": "after_invalidate_j2",
+          "memo_count": 8,
+          "memo_stamp": 8,
+          "stamp": 8
+        }
+      ]
+    },
+    "no_n_append": {
+      "append_equals_full": true,
+      "cold_equals_full": true,
+      "steps": [
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 0,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 0,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [
+            5
+          ],
+          "label": "cold_no_n",
+          "memo_count": 5,
+          "memo_stamp": null,
+          "stamp": null
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 0,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 0,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            },
+            {
+              "artifacts": [
+                "build/tail-1.0.py"
+              ],
+              "claims": [],
+              "decisions": [
+                "decided the no-n tail fact is build/tail-1.0.py"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 0,
+              "open_threads": [],
+              "text": "decided the no-n tail fact is build/tail-1.0.py"
+            }
+          ],
+          "event_count": 6,
+          "extract_calls": [
+            1
+          ],
+          "label": "append_no_n",
+          "memo_count": 6,
+          "memo_stamp": null,
+          "stamp": null
+        }
+      ]
+    },
+    "renumber": {
+      "full_after_renumber": [
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [
+            "decided the billing retry budget is 28 requests"
+          ],
+          "errors": 0,
+          "kind": "tool_result",
+          "n": 102,
+          "open_threads": [],
+          "text": "decided the billing retry budget is 28 requests"
+        },
+        {
+          "artifacts": [],
+          "claims": [
+            "I decided to ignore the warning."
+          ],
+          "decisions": [],
+          "errors": 0,
+          "kind": "assistant",
+          "n": 103,
+          "open_threads": [],
+          "text": "I decided to ignore the warning."
+        }
+      ],
+      "renumbered_equals_full": true,
+      "steps": [
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [
+            5
+          ],
+          "label": "cold_j1",
+          "memo_count": 5,
+          "memo_stamp": 5,
+          "stamp": 5
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 102,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 103,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [
+            5
+          ],
+          "label": "renumbered_j1",
+          "memo_count": 5,
+          "memo_stamp": 105,
+          "stamp": 105
+        }
+      ]
+    },
+    "shrink": {
+      "full_after_shrink": [
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [
+            "decided the billing retry budget is 28 requests"
+          ],
+          "errors": 0,
+          "kind": "tool_result",
+          "n": 2,
+          "open_threads": [],
+          "text": "decided the billing retry budget is 28 requests"
+        },
+        {
+          "artifacts": [],
+          "claims": [
+            "I decided to ignore the warning."
+          ],
+          "decisions": [],
+          "errors": 0,
+          "kind": "assistant",
+          "n": 3,
+          "open_threads": [],
+          "text": "I decided to ignore the warning."
+        }
+      ],
+      "shrunk_equals_full": true,
+      "steps": [
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided to switch the semantic half life to 45 days"
+              ],
+              "errors": 0,
+              "kind": "user",
+              "n": 6,
+              "open_threads": [],
+              "text": "decided to switch the semantic half life to 45 days"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 1,
+              "kind": "tool_result",
+              "n": 7,
+              "open_threads": [],
+              "text": "error: retry budget overflow at 28"
+            },
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [],
+              "errors": 0,
+              "kind": "note",
+              "n": 8,
+              "open_threads": [
+                "todo: verify the artifact pointer"
+              ],
+              "text": "todo: verify the artifact pointer"
+            }
+          ],
+          "event_count": 8,
+          "extract_calls": [
+            8
+          ],
+          "label": "cold_j2",
+          "memo_count": 8,
+          "memo_stamp": 8,
+          "stamp": 8
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 4,
+          "extract_calls": [
+            4
+          ],
+          "label": "shrunk_j2",
+          "memo_count": 4,
+          "memo_stamp": 4,
+          "stamp": 4
+        }
+      ]
+    },
+    "stale_prefix_same_stamp": {
+      "full_extract": [
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [
+            "decided the billing retry budget is 40 requests"
+          ],
+          "errors": 0,
+          "kind": "tool_result",
+          "n": 2,
+          "open_threads": [],
+          "text": "decided the billing retry budget is 40 requests"
+        },
+        {
+          "artifacts": [],
+          "claims": [
+            "I decided to ignore the warning."
+          ],
+          "decisions": [],
+          "errors": 0,
+          "kind": "assistant",
+          "n": 3,
+          "open_threads": [],
+          "text": "I decided to ignore the warning."
+        }
+      ],
+      "memo_result": [
+        {
+          "artifacts": [],
+          "claims": [],
+          "decisions": [
+            "decided the billing retry budget is 28 requests"
+          ],
+          "errors": 0,
+          "kind": "tool_result",
+          "n": 2,
+          "open_threads": [],
+          "text": "decided the billing retry budget is 28 requests"
+        },
+        {
+          "artifacts": [],
+          "claims": [
+            "I decided to ignore the warning."
+          ],
+          "decisions": [],
+          "errors": 0,
+          "kind": "assistant",
+          "n": 3,
+          "open_threads": [],
+          "text": "I decided to ignore the warning."
+        }
+      ],
+      "stale": true,
+      "steps": [
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [
+            5
+          ],
+          "label": "cold_j1",
+          "memo_count": 5,
+          "memo_stamp": 5,
+          "stamp": 5
+        },
+        {
+          "entries": [
+            {
+              "artifacts": [],
+              "claims": [],
+              "decisions": [
+                "decided the billing retry budget is 28 requests"
+              ],
+              "errors": 0,
+              "kind": "tool_result",
+              "n": 2,
+              "open_threads": [],
+              "text": "decided the billing retry budget is 28 requests"
+            },
+            {
+              "artifacts": [],
+              "claims": [
+                "I decided to ignore the warning."
+              ],
+              "decisions": [],
+              "errors": 0,
+              "kind": "assistant",
+              "n": 3,
+              "open_threads": [],
+              "text": "I decided to ignore the warning."
+            }
+          ],
+          "event_count": 5,
+          "extract_calls": [],
+          "label": "rewritten_j1_same_stamp",
+          "memo_count": 5,
+          "memo_stamp": 5,
+          "stamp": 5
+        }
+      ]
+    }
+  }
+}

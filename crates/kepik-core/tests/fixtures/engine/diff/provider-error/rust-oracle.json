@@ -1,0 +1,406 @@
+{
+  "schema": "kern.engine-oracle/1",
+  "applicable": true,
+  "case_id": "provider-error",
+  "engine": "rust",
+  "capture": {
+    "provenance": "cargo-phase engine_probe capture (examples/engine_probe.rs, loopback SSE replay of the checked-in provider-transcript.json) promoted via python -I scripts/engine_diff.py capture-rust; disposable KERN_HOME/TMPDIR/HOME under the evidence runs root; workspace root under the evidence runs root (masked to <ROOT_A>/<ROOT_B> by the harness)",
+    "determinism": "byte-identical across repeated captures modulo ts (the normalizable class); ts pinning is verbatim; error terminal is the honest leaked-only provider error"
+  },
+  "journal": [
+    {
+      "n": 0,
+      "ts": 1795131536.0649893,
+      "kind": "turn_start",
+      "model": "fixture-model",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c"
+    },
+    {
+      "n": 1,
+      "ts": 1795131536.0661228,
+      "kind": "user",
+      "text": "inspect fixture",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c"
+    },
+    {
+      "n": 2,
+      "ts": 1795131536.0668073,
+      "kind": "provider_request",
+      "request_id": "req_6099da939a0549f9b7b0e9c9b540a2c9",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "iteration": 0,
+      "retry": 0,
+      "request_number": 1,
+      "model": "fixture-model"
+    },
+    {
+      "n": 3,
+      "ts": 1795131536.069253,
+      "kind": "provider_error",
+      "request_id": "req_6099da939a0549f9b7b0e9c9b540a2c9",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "stage": "provider",
+      "error": "fixture provider failure"
+    },
+    {
+      "n": 4,
+      "ts": 1795131536.0700822,
+      "kind": "retry",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "class": "server",
+      "retry": 1,
+      "delay_ms": 100,
+      "billed": true,
+      "billing_risk": "unknown",
+      "stage": "provider",
+      "reason": "fixture provider failure"
+    },
+    {
+      "n": 5,
+      "ts": 1795131536.1724963,
+      "kind": "provider_request",
+      "request_id": "req_aaab5ba1bbdb423380f3f8a24e482f55",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "iteration": 0,
+      "retry": 1,
+      "request_number": 2,
+      "model": "fixture-model"
+    },
+    {
+      "n": 6,
+      "ts": 1795131536.1747322,
+      "kind": "provider_error",
+      "request_id": "req_aaab5ba1bbdb423380f3f8a24e482f55",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "stage": "provider",
+      "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 7,
+      "ts": 1795131536.175483,
+      "kind": "retry",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "class": "server",
+      "retry": 2,
+      "delay_ms": 200,
+      "billed": true,
+      "billing_risk": "unknown",
+      "stage": "provider",
+      "reason": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 8,
+      "ts": 1795131536.3775237,
+      "kind": "provider_request",
+      "request_id": "req_81501a3f8019492c97bbb4169e6e89e7",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "iteration": 0,
+      "retry": 2,
+      "request_number": 3,
+      "model": "fixture-model"
+    },
+    {
+      "n": 9,
+      "ts": 1795131536.379566,
+      "kind": "provider_error",
+      "request_id": "req_81501a3f8019492c97bbb4169e6e89e7",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "stage": "provider",
+      "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 10,
+      "ts": 1795131536.3802536,
+      "kind": "retry",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "class": "server",
+      "retry": 3,
+      "delay_ms": 400,
+      "billed": true,
+      "billing_risk": "unknown",
+      "stage": "provider",
+      "reason": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 11,
+      "ts": 1795131536.7824352,
+      "kind": "provider_request",
+      "request_id": "req_07e67c21b8ac4e939a6fc56830ea47d7",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "iteration": 0,
+      "retry": 3,
+      "request_number": 4,
+      "model": "fixture-model"
+    },
+    {
+      "n": 12,
+      "ts": 1795131536.7846797,
+      "kind": "provider_error",
+      "request_id": "req_07e67c21b8ac4e939a6fc56830ea47d7",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c",
+      "stage": "provider",
+      "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 13,
+      "ts": 1795131536.7855253,
+      "kind": "error",
+      "stage": "stream",
+      "classification": "server",
+      "text": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c"
+    },
+    {
+      "n": 14,
+      "ts": 1795131536.786423,
+      "kind": "turn_end",
+      "reason": "error",
+      "turn_id": "turn_423ae847a0a948119c460361851e7c4c"
+    },
+    {
+      "n": 15,
+      "ts": 1795131573.2904975,
+      "kind": "turn_start",
+      "model": "fixture-model",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4"
+    },
+    {
+      "n": 16,
+      "ts": 1795131573.291367,
+      "kind": "user",
+      "text": "inspect fixture",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4"
+    },
+    {
+      "n": 17,
+      "ts": 1795131573.2920496,
+      "kind": "provider_request",
+      "request_id": "req_86128e1798b64ab88183954a00f1d8b5",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "iteration": 0,
+      "retry": 0,
+      "request_number": 1,
+      "model": "fixture-model"
+    },
+    {
+      "n": 18,
+      "ts": 1795131573.294311,
+      "kind": "provider_error",
+      "request_id": "req_86128e1798b64ab88183954a00f1d8b5",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "stage": "provider",
+      "error": "fixture provider failure"
+    },
+    {
+      "n": 19,
+      "ts": 1795131573.2949781,
+      "kind": "retry",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "class": "server",
+      "retry": 1,
+      "delay_ms": 100,
+      "billed": true,
+      "billing_risk": "unknown",
+      "stage": "provider",
+      "reason": "fixture provider failure"
+    },
+    {
+      "n": 20,
+      "ts": 1795131573.3974597,
+      "kind": "provider_request",
+      "request_id": "req_4b6b0d41283c46c5bce17c36022dfbc2",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "iteration": 0,
+      "retry": 1,
+      "request_number": 2,
+      "model": "fixture-model"
+    },
+    {
+      "n": 21,
+      "ts": 1795131573.3995547,
+      "kind": "provider_error",
+      "request_id": "req_4b6b0d41283c46c5bce17c36022dfbc2",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "stage": "provider",
+      "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 22,
+      "ts": 1795131573.4002957,
+      "kind": "retry",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "class": "server",
+      "retry": 2,
+      "delay_ms": 200,
+      "billed": true,
+      "billing_risk": "unknown",
+      "stage": "provider",
+      "reason": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 23,
+      "ts": 1795131573.6022458,
+      "kind": "provider_request",
+      "request_id": "req_30adf9976048445bbccd00ffaa2b75b1",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "iteration": 0,
+      "retry": 2,
+      "request_number": 3,
+      "model": "fixture-model"
+    },
+    {
+      "n": 24,
+      "ts": 1795131573.6042747,
+      "kind": "provider_error",
+      "request_id": "req_30adf9976048445bbccd00ffaa2b75b1",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "stage": "provider",
+      "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 25,
+      "ts": 1795131573.604967,
+      "kind": "retry",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "class": "server",
+      "retry": 3,
+      "delay_ms": 400,
+      "billed": true,
+      "billing_risk": "unknown",
+      "stage": "provider",
+      "reason": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 26,
+      "ts": 1795131574.007472,
+      "kind": "provider_request",
+      "request_id": "req_fcfcf2b5576e4c19b88f08e990d1ad47",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "iteration": 0,
+      "retry": 3,
+      "request_number": 4,
+      "model": "fixture-model"
+    },
+    {
+      "n": 27,
+      "ts": 1795131574.009331,
+      "kind": "provider_error",
+      "request_id": "req_fcfcf2b5576e4c19b88f08e990d1ad47",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4",
+      "stage": "provider",
+      "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+    },
+    {
+      "n": 28,
+      "ts": 1795131574.0382402,
+      "kind": "error",
+      "stage": "stream",
+      "classification": "server",
+      "text": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4"
+    },
+    {
+      "n": 29,
+      "ts": 1795131574.0389483,
+      "kind": "turn_end",
+      "reason": "error",
+      "turn_id": "turn_8558f630c3a64d4c976b7efff77e25d4"
+    }
+  ],
+  "requests": [
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        }
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        }
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        }
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    {
+      "model": "fixture-model",
+      "messages": [
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        },
+        {
+          "role": "user",
+          "content": "inspect fixture"
+        }
+      ],
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    }
+  ],
+  "frames": [
+    "TurnStarted { turn_id: \"turn_8558f630c3a64d4c976b7efff77e25d4\" }",
+    "Phase(PhaseObservation { phase: Starting, journal_n: 17, receipt_count: 0 })",
+    "UserAccepted { text: \"inspect fixture\", event_n: 16 }",
+    "Phase(PhaseObservation { phase: Boundary, journal_n: 17, receipt_count: 0 })",
+    "Phase(PhaseObservation { phase: Preparing, journal_n: 17, receipt_count: 0 })",
+    "Phase(PhaseObservation { phase: Streaming, journal_n: 18, receipt_count: 0 })",
+    "Provider(Error(\"fixture provider failure\"))",
+    "Phase(PhaseObservation { phase: Streaming, journal_n: 21, receipt_count: 0 })",
+    "Provider(FinishMetadata(Object {\"delta\": Object {}, \"finish_reason\": String(\"stop\")}))",
+    "Provider(Finish(Stop))",
+    "Provider(Error(\"stage=provider leaked-only generation: the model emitted control tokens and nothing usable\"))",
+    "Phase(PhaseObservation { phase: Streaming, journal_n: 24, receipt_count: 0 })",
+    "Provider(FinishMetadata(Object {\"delta\": Object {}, \"finish_reason\": String(\"stop\")}))",
+    "Provider(Finish(Stop))",
+    "Provider(Error(\"stage=provider leaked-only generation: the model emitted control tokens and nothing usable\"))",
+    "Phase(PhaseObservation { phase: Streaming, journal_n: 27, receipt_count: 0 })",
+    "Provider(FinishMetadata(Object {\"delta\": Object {}, \"finish_reason\": String(\"stop\")}))",
+    "Provider(Finish(Stop))",
+    "Provider(Error(\"stage=provider leaked-only generation: the model emitted control tokens and nothing usable\"))",
+    "Phase(PhaseObservation { phase: Closing, journal_n: 29, receipt_count: 0 })",
+    "Error { message: \"stage=provider leaked-only generation: the model emitted control tokens and nothing usable\" }",
+    "TurnEnded { reason: \"error\" }",
+    "Phase(PhaseObservation { phase: Failed, journal_n: 30, receipt_count: 0 })"
+  ],
+  "error": "stage=provider leaked-only generation: the model emitted control tokens and nothing usable"
+}

@@ -1,0 +1,30 @@
+[package]
+name = "kepik-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+similar.workspace = true
+fs2.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+regex.workspace = true
+futures-util.workspace = true
+async-stream.workspace = true
+urlencoding.workspace = true
+unicode-width = "0.2"
+libc = "0.2"
+kepik-types = { path = "../kepik-types" }
+
+[dev-dependencies]
+tempfile.workspace = true
