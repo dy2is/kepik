@@ -3117,6 +3117,7 @@ pub fn verify_native_root(destination: impl AsRef<Path>) -> io::Result<NativeRoo
 struct CopyStats {
     files: u64,
     bytes: u64,
+    #[cfg_attr(windows, allow(dead_code))]
     root_mapping: Option<ArtifactPathMapping>,
 }
 
@@ -3694,6 +3695,7 @@ fn atomic_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 }
 
 fn create_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -3764,6 +3766,8 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

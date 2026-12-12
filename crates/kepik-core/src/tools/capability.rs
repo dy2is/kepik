@@ -101,6 +101,15 @@ impl PathCapability {
                 "session scratch root must not be a symlink",
             ));
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if crate::tools::fs::windows_containment::is_reparse_point(meta.file_attributes()) {
+                return Err(capability_denied(
+                    "session scratch root must not be a reparse point",
+                ));
+            }
+        }
         if !meta.is_dir() {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
@@ -154,7 +163,7 @@ impl PathCapability {
         let rooted = RootedDir::new(self.root.clone())?;
         let parent = rooted.resolve_parent(&relative)?;
         let file = parent.open_existing()?;
-        rooted.ensure_parent_is_beneath_root(&parent.directory)?;
+        rooted.ensure_resolved_parent_beneath_root(&parent)?;
         drop(file);
         Ok(parent.display_path)
     }
@@ -185,18 +194,28 @@ impl PathCapability {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        rooted.ensure_parent_is_beneath_root(&parent.directory)?;
+        rooted.ensure_resolved_parent_beneath_root(&parent)?;
         Ok(parent.display_path)
     }
 
     fn relative_checked(&self, path: &str, allow_absolute: bool) -> io::Result<String> {
         let candidate = Path::new(path);
         let relative = if candidate.is_absolute() && allow_absolute {
-            candidate
-                .strip_prefix(&self.root)
-                .map_err(|_| capability_denied("path escapes capability root"))?
+            match candidate.strip_prefix(&self.root) {
+                Ok(stripped) => stripped.to_path_buf(),
+                Err(_) => {
+                    #[cfg(windows)]
+                    {
+                        strip_windows_root_prefix(&self.root, candidate)?
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        return Err(capability_denied("path escapes capability root"));
+                    }
+                }
+            }
         } else {
-            candidate
+            candidate.to_path_buf()
         };
         let relative = relative
             .to_str()
@@ -337,6 +356,13 @@ impl RootedDir {
         })
     }
 
+    pub(crate) fn ensure_resolved_parent_beneath_root(
+        &self,
+        parent: &ResolvedParent,
+    ) -> io::Result<()> {
+        self.ensure_parent_is_beneath_root(&parent.directory)
+    }
+
     pub(crate) fn ensure_parent_is_beneath_root(&self, parent: &fs::File) -> io::Result<()> {
         use std::os::fd::AsRawFd;
 
@@ -424,7 +450,52 @@ impl ResolvedParent {
             }
             Ok(file)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            use crate::tools::fs::windows_containment;
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+            let target = self.parent_dir.join(&self.name);
+            let metadata = fs::symlink_metadata(&target)?;
+            if metadata.file_type().is_symlink()
+                || windows_containment::is_reparse_point(metadata.file_attributes())
+            {
+                return Err(capability_denied(
+                    "refusing to open Windows symlink or reparse point",
+                ));
+            }
+            if windows_containment::is_device_attribute(metadata.file_attributes())
+                || !metadata.is_file()
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "filesystem target is not a regular file",
+                ));
+            }
+
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(windows_containment::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&target)?;
+            let open_meta = file.metadata()?;
+            if open_meta.file_type().is_symlink()
+                || windows_containment::is_reparse_point(open_meta.file_attributes())
+            {
+                return Err(capability_denied(
+                    "refusing to open Windows symlink or reparse point",
+                ));
+            }
+            if windows_containment::is_device_attribute(open_meta.file_attributes())
+                || !open_meta.is_file()
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "filesystem target is not a regular file",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Err(unsupported_containment())
         }
@@ -461,7 +532,41 @@ impl ResolvedParent {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            use crate::tools::fs::windows_containment;
+            use std::os::windows::fs::MetadataExt;
+
+            let from = self.parent_dir.join(temp_name);
+            let to = self.parent_dir.join(&self.name);
+            match fs::symlink_metadata(&to) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        || windows_containment::is_reparse_point(meta.file_attributes())
+                    {
+                        return Err(capability_denied(
+                            "refusing to replace Windows symlink or reparse point",
+                        ));
+                    }
+                    if !meta.is_file() {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "filesystem target is not a regular file",
+                        ));
+                    }
+                    if noreplace {
+                        return Err(io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            "target already exists",
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            fs::rename(&from, &to)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (temp_name, noreplace);
             Err(unsupported_containment())
@@ -499,7 +604,30 @@ impl ResolvedParent {
             }
             Ok(unsafe { fs::File::from_raw_fd(fd) })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            use crate::tools::fs::windows_containment;
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+            let _ = mode;
+            let temp_path = self.parent_dir.join(temp_name);
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(windows_containment::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&temp_path)?;
+            let meta = file.metadata()?;
+            if meta.file_type().is_symlink()
+                || windows_containment::is_reparse_point(meta.file_attributes())
+            {
+                let _ = fs::remove_file(&temp_path);
+                return Err(capability_denied(
+                    "refusing to write to Windows symlink or reparse point",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (temp_name, mode);
             Err(unsupported_containment())
@@ -521,7 +649,11 @@ impl ResolvedParent {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            fs::remove_file(self.parent_dir.join(sibling_name))
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = sibling_name;
             Err(unsupported_containment())
@@ -529,7 +661,8 @@ impl ResolvedParent {
     }
 
     /// Set file mode bits on a sibling file in the pinned directory via its
-    /// already-opened descriptor (`fchmod`).
+    /// already-opened descriptor (`fchmod` on Linux; read-only attribute on
+    /// Windows).
     pub(crate) fn set_mode_fd(file: &fs::File, mode: u32) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -541,9 +674,32 @@ impl ResolvedParent {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let mut perms = file.metadata()?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly((mode & 0o222) == 0);
+            file.set_permissions(perms)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (file, mode);
+            Err(unsupported_containment())
+        }
+    }
+
+    /// Flush directory metadata for the pinned parent directory.
+    pub(crate) fn sync_parent_dir(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.directory.sync_all()
+        }
+        #[cfg(windows)]
+        {
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
             Err(unsupported_containment())
         }
     }
@@ -557,16 +713,233 @@ fn unsupported_containment() -> io::Error {
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
 #[derive(Debug)]
 pub(crate) struct RootedDir {
     root_path: PathBuf,
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) struct ResolvedParent;
+#[cfg(windows)]
+pub(crate) struct ResolvedParent {
+    pub(crate) parent_dir: PathBuf,
+    pub(crate) name: std::ffi::OsString,
+    pub(crate) display_path: PathBuf,
+}
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn verify_windows_no_reparse_dir(dir: &Path) -> io::Result<()> {
+    use crate::tools::fs::windows_containment;
+    use std::os::windows::fs::MetadataExt;
+
+    let metadata = fs::symlink_metadata(dir)?;
+    if metadata.file_type().is_symlink()
+        || windows_containment::is_reparse_point(metadata.file_attributes())
+    {
+        return Err(capability_denied(
+            "refusing to traverse Windows symlink or reparse point",
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::NotADirectory,
+            "filesystem parent component is not a directory",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_root_path(root: &Path) -> io::Result<()> {
+    use crate::tools::fs::windows_containment;
+
+    verify_windows_no_reparse_dir(root)?;
+    let canonical = fs::canonicalize(root)?;
+    verify_windows_no_reparse_dir(&canonical)?;
+    let expected = windows_containment::normalize_windows_verbatim_path(&root.to_string_lossy());
+    let actual = windows_containment::normalize_windows_verbatim_path(&canonical.to_string_lossy());
+    if expected.to_lowercase() == actual.to_lowercase() {
+        Ok(())
+    } else {
+        Err(capability_denied(
+            "capability root no longer matches its configured path",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_root_prefix(root: &Path, candidate: &Path) -> io::Result<PathBuf> {
+    use crate::tools::fs::windows_containment;
+
+    let root_str = root.to_string_lossy();
+    let cand_str = candidate.to_string_lossy();
+    if !windows_containment::is_contained_in_windows_root(&root_str, &cand_str) {
+        return Err(capability_denied("path escapes capability root"));
+    }
+    let norm_root = windows_containment::normalize_windows_verbatim_path(&root_str);
+    let norm_cand = windows_containment::normalize_windows_verbatim_path(&cand_str);
+    let root_len = norm_root.len();
+    let rest = norm_cand
+        .get(root_len..)
+        .unwrap_or("")
+        .trim_start_matches('\\');
+    if rest.is_empty() {
+        return Err(capability_denied("path has no filename"));
+    }
+    Ok(PathBuf::from(rest))
+}
+
+#[cfg(windows)]
+impl RootedDir {
+    pub(crate) fn new(root_path: PathBuf) -> io::Result<Self> {
+        verify_windows_no_reparse_dir(&root_path)?;
+        let canonical = fs::canonicalize(&root_path)?;
+        verify_windows_no_reparse_dir(&canonical)?;
+        Ok(Self {
+            root_path: canonical,
+        })
+    }
+
+    pub(crate) fn root_identity(&self) -> io::Result<(u64, u64)> {
+        Err(unsupported_containment())
+    }
+
+    pub(crate) fn dup(&self) -> io::Result<Self> {
+        verify_windows_root_path(&self.root_path)?;
+        Ok(Self {
+            root_path: self.root_path.clone(),
+        })
+    }
+
+    pub(crate) fn resolve_parent(&self, path: &str) -> io::Result<ResolvedParent> {
+        use crate::tools::fs::windows_containment;
+
+        let mut components = windows_containment::validate_windows_relative_path(path)?;
+        let name = components
+            .pop()
+            .ok_or_else(|| capability_denied("path has no filename"))?;
+        verify_windows_root_path(&self.root_path)?;
+        let canonical_root = fs::canonicalize(&self.root_path)?;
+
+        let mut current = canonical_root.clone();
+        let mut display_path = self.root_path.clone();
+        for component in components {
+            current.push(&component);
+            verify_windows_no_reparse_dir(&current)?;
+            display_path.push(&component);
+        }
+
+        let canonical_parent = fs::canonicalize(&current)?;
+        verify_windows_no_reparse_dir(&canonical_parent)?;
+        if !windows_containment::is_contained_in_windows_root(
+            &canonical_root.to_string_lossy(),
+            &canonical_parent.to_string_lossy(),
+        ) {
+            return Err(capability_denied("path escapes capability root"));
+        }
+
+        display_path.push(&name);
+        Ok(ResolvedParent {
+            parent_dir: canonical_parent,
+            name: std::ffi::OsString::from(name),
+            display_path,
+        })
+    }
+
+    pub(crate) fn resolve_relative_dir(&self, relative: &str) -> io::Result<PathBuf> {
+        use crate::tools::fs::windows_containment;
+
+        verify_windows_root_path(&self.root_path)?;
+        let canonical_root = fs::canonicalize(&self.root_path)?;
+        if relative == "." {
+            return Ok(canonical_root);
+        }
+        let components = windows_containment::validate_windows_relative_path(relative)?;
+        let mut current = canonical_root.clone();
+        for component in components {
+            current.push(&component);
+            verify_windows_no_reparse_dir(&current)?;
+        }
+        let canonical_dir = fs::canonicalize(&current)?;
+        verify_windows_no_reparse_dir(&canonical_dir)?;
+        if !windows_containment::is_contained_in_windows_root(
+            &canonical_root.to_string_lossy(),
+            &canonical_dir.to_string_lossy(),
+        ) {
+            return Err(capability_denied("path escapes capability root"));
+        }
+        Ok(canonical_dir)
+    }
+
+    pub(crate) fn ensure_resolved_parent_beneath_root(
+        &self,
+        parent: &ResolvedParent,
+    ) -> io::Result<()> {
+        use crate::tools::fs::windows_containment;
+
+        verify_windows_root_path(&self.root_path)?;
+        verify_windows_no_reparse_dir(&parent.parent_dir)?;
+        let canonical_root = fs::canonicalize(&self.root_path)?;
+        let canonical_parent = fs::canonicalize(&parent.parent_dir)?;
+        verify_windows_no_reparse_dir(&canonical_parent)?;
+        if windows_containment::is_contained_in_windows_root(
+            &canonical_root.to_string_lossy(),
+            &canonical_parent.to_string_lossy(),
+        ) {
+            Ok(())
+        } else {
+            Err(capability_denied(
+                "resolved directory moved outside capability root",
+            ))
+        }
+    }
+
+    pub(crate) fn ensure_dir_all(&self, relative_dir: &str) -> io::Result<PathBuf> {
+        use crate::tools::fs::windows_containment;
+
+        let components = windows_containment::validate_windows_relative_path(relative_dir)?;
+        verify_windows_root_path(&self.root_path)?;
+        let canonical_root = fs::canonicalize(&self.root_path)?;
+        let mut current = canonical_root.clone();
+        for component in components {
+            current.push(&component);
+            match fs::create_dir(&current) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            verify_windows_no_reparse_dir(&current)?;
+            let canonical_current = fs::canonicalize(&current)?;
+            verify_windows_no_reparse_dir(&canonical_current)?;
+            if !windows_containment::is_contained_in_windows_root(
+                &canonical_root.to_string_lossy(),
+                &canonical_current.to_string_lossy(),
+            ) {
+                return Err(capability_denied(
+                    "resolved directory moved outside capability root",
+                ));
+            }
+            current = canonical_current;
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+#[derive(Debug)]
+pub(crate) struct RootedDir {
+    root_path: PathBuf,
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) struct ResolvedParent {
+    pub(crate) display_path: PathBuf,
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 impl RootedDir {
     pub(crate) fn new(root_path: PathBuf) -> io::Result<Self> {
         Ok(Self { root_path })
@@ -580,7 +953,10 @@ impl RootedDir {
         Err(unsupported_containment())
     }
 
-    pub(crate) fn ensure_parent_is_beneath_root(&self, _parent: &fs::File) -> io::Result<()> {
+    pub(crate) fn ensure_resolved_parent_beneath_root(
+        &self,
+        _parent: &ResolvedParent,
+    ) -> io::Result<()> {
         Err(unsupported_containment())
     }
 
@@ -613,15 +989,14 @@ fn ensure_scratch_root_disjoint(
             "session scratch root must not reside under .kern",
         ));
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        if let Ok(canonical_home) = fs::canonicalize(&home) {
-            if canonical_root == canonical_home
-                || canonical_root.starts_with(&canonical_home)
-                || canonical_home.starts_with(canonical_root)
-            {
-                return Err(capability_denied(
-                    "session scratch root must not overlap HOME",
-                ));
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(env_key).map(PathBuf::from) {
+            if let Ok(canonical_home) = fs::canonicalize(&home) {
+                if paths_overlap(canonical_root, &canonical_home) {
+                    return Err(capability_denied(
+                        "session scratch root must not overlap HOME",
+                    ));
+                }
             }
         }
     }
@@ -630,16 +1005,28 @@ fn ensure_scratch_root_disjoint(
             Ok(path) => path,
             Err(_) => forbidden.to_path_buf(),
         };
-        if canonical_root == canonical_forbidden
-            || canonical_root.starts_with(&canonical_forbidden)
-            || canonical_forbidden.starts_with(canonical_root)
-        {
+        if paths_overlap(canonical_root, &canonical_forbidden) {
             return Err(capability_denied(
                 "session scratch root overlaps a forbidden directory",
             ));
         }
     }
     Ok(())
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use crate::tools::fs::windows_containment;
+        let l = left.to_string_lossy();
+        let r = right.to_string_lossy();
+        windows_containment::is_contained_in_windows_root(&l, &r)
+            || windows_containment::is_contained_in_windows_root(&r, &l)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right || left.starts_with(right) || right.starts_with(left)
+    }
 }
 
 fn capability_denied(message: impl Into<String>) -> io::Error {

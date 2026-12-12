@@ -198,7 +198,7 @@ impl SessionScratch {
             .resolve_parent(&rel_path)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
         self.rooted
-            .ensure_parent_is_beneath_root(&resolved.directory)
+            .ensure_resolved_parent_beneath_root(&resolved)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
 
         // Fast path: if blob already exists, verify its integrity and return
@@ -250,7 +250,7 @@ impl SessionScratch {
             ResolvedParent::set_mode_fd(&temp_file, 0o400)?;
             drop(temp_file);
             resolved.rename_from_sibling(&temp_name, true)?;
-            resolved.directory.sync_all()?;
+            resolved.sync_parent_dir()?;
             Ok(())
         })();
 
@@ -290,7 +290,7 @@ impl SessionScratch {
             .resolve_parent(&rel_path)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
         self.rooted
-            .ensure_parent_is_beneath_root(&resolved.directory)
+            .ensure_resolved_parent_beneath_root(&resolved)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
         let file = resolved.open_existing()?;
         let bytes = read_bounded(file, self.limits.max_blob_bytes)?;
@@ -321,7 +321,7 @@ impl SessionScratch {
             .resolve_parent(&rel_path)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
         self.rooted
-            .ensure_parent_is_beneath_root(&resolved.directory)
+            .ensure_resolved_parent_beneath_root(&resolved)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
 
         // Inspect existing target (if any) via O_NOFOLLOW to refuse symlinks and
@@ -356,7 +356,7 @@ impl SessionScratch {
             temp_file.sync_all()?;
             drop(temp_file);
             resolved.rename_from_sibling(&temp_name, false)?;
-            resolved.directory.sync_all()?;
+            resolved.sync_parent_dir()?;
             Ok(())
         })();
         if let Err(err) = write_result {
@@ -381,7 +381,7 @@ impl SessionScratch {
             .resolve_parent(&rel_path)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
         self.rooted
-            .ensure_parent_is_beneath_root(&resolved.directory)
+            .ensure_resolved_parent_beneath_root(&resolved)
             .map_err(|err| ScratchError::Containment(err.to_string()))?;
         let file = resolved.open_existing()?;
         let bytes = read_bounded(file, self.limits.max_note_bytes)?;
@@ -424,6 +424,13 @@ impl SessionScratch {
                         {
                             use std::os::unix::fs::PermissionsExt;
                             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                        }
+                        #[cfg(windows)]
+                        {
+                            let mut perms = meta.permissions();
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&path, perms);
                         }
                     }
                 }

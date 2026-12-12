@@ -356,11 +356,11 @@ impl FsTool {
     /// capability instead of re-pinning the root by path per call. The
     /// duplicate is a fresh owned descriptor over the same directory entry.
     pub(crate) fn dup_rooted_dir(&self) -> io::Result<crate::tools::capability::RootedDir> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.rooted.dup()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             RootedDir::new(self.workspace_root.clone())
         }

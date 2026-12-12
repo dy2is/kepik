@@ -673,8 +673,8 @@ fn parse_launch_args(args: &mut impl Iterator<Item = String>) -> io::Result<Laun
     let mut project = false;
     let mut read_only = false;
     let mut dry_run = false;
-    let mut daemon_bin = PathBuf::from("kepik-daemon");
-    let mut tui_bin = PathBuf::from("kepik-tui");
+    let mut daemon_bin = PathBuf::from(format!("kepik-daemon{}", env::consts::EXE_SUFFIX));
+    let mut tui_bin = PathBuf::from(format!("kepik-tui{}", env::consts::EXE_SUFFIX));
     let mut bind = DEFAULT_LAUNCH_BIND.to_owned();
     let mut seen = std::collections::HashSet::new();
     while let Some(arg) = args.next() {
@@ -1212,10 +1212,17 @@ fn has_legacy_component(path: &Path) -> bool {
 }
 
 fn native_state_root() -> PathBuf {
-    env::var_os("KEPIK_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".kepik")))
-        .unwrap_or_default()
+    if let Some(home) = env::var_os("KEPIK_HOME") {
+        return PathBuf::from(home);
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return PathBuf::from(home).join(".kepik");
+    }
+    #[cfg(windows)]
+    if let Some(profile) = env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join(".kepik");
+    }
+    PathBuf::new()
 }
 
 fn doctor_report() -> serde_json::Value {

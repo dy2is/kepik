@@ -192,6 +192,7 @@ impl StagedProjectMemory {
         if fs::read(&source)? != bytes {
             return Err(invalid("source database changed while staging"));
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1128,12 +1129,13 @@ fn check_sidecars(path: &Path) -> io::Result<()> {
                     "unqualified SQLite sidecar; close/checkpoint source first",
                 ))
             }
-            Ok(metadata) =>
-            {
+            Ok(metadata) => {
                 #[cfg(unix)]
                 if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
                     return Err(invalid("staged memory sidecar has hardlink aliases"));
                 }
+                #[cfg(not(unix))]
+                let _ = metadata;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),

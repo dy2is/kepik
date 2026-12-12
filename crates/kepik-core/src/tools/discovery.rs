@@ -11,16 +11,20 @@
 //! entries, result counts, and per-file bytes are capped, and every cap
 //! reports an honest `truncated` marker instead of a silent cut.
 //!
-//! On non-Linux hosts every operation refuses with the same `Unsupported`
-//! containment behavior as the other descriptor-based filesystem tools;
-//! Windows-native containment is a later slice and is deliberately not
-//! attempted here.
+//! On non-Linux, non-Windows hosts every operation refuses with the same
+//! `Unsupported` containment behavior as the other descriptor-based filesystem
+//! tools.
 
+#[cfg(any(target_os = "linux", windows))]
 use crate::tools::capability::{validate_relative, RootedDir};
+#[cfg(any(target_os = "linux", windows))]
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+#[cfg(any(target_os = "linux", windows))]
+use std::io::Read;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", windows))]
 use std::sync::Arc;
 
 /// One directory level listed by `list_dir`.
@@ -56,7 +60,7 @@ pub const DISCOVERY_TOOL_NAMES: [&str; 3] = ["glob", "grep", "list_dir"];
 #[derive(Clone, Debug)]
 pub struct DiscoveryTool {
     root_display: PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     rooted: Option<Arc<RootedDir>>,
 }
 
@@ -97,11 +101,11 @@ impl DiscoveryTool {
     pub fn new(workspace_root: impl AsRef<Path>) -> Self {
         let displayed = workspace_root.as_ref().to_path_buf();
         let canonical = fs::canonicalize(&displayed).unwrap_or_else(|_| displayed.clone());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let rooted = RootedDir::new(canonical.clone()).ok().map(Arc::new);
         Self {
             root_display: canonical,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             rooted,
         }
     }
@@ -114,11 +118,11 @@ impl DiscoveryTool {
     /// succeeds: operations then refuse honestly instead of falling back to
     /// path-based access (the same contract as [`Self::new`]).
     pub fn from_fstool(fs: &crate::tools::FsTool) -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let rooted = fs.dup_rooted_dir().ok().map(Arc::new);
         Self {
             root_display: fs.workspace_root().to_path_buf(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             rooted,
         }
     }
@@ -128,7 +132,7 @@ impl DiscoveryTool {
         &self.root_display
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn pinned(&self) -> io::Result<&Arc<RootedDir>> {
         self.rooted.as_ref().ok_or_else(|| {
             io::Error::new(ErrorKind::Unsupported, DISCOVERY_CONTAINMENT_UNAVAILABLE)
@@ -139,31 +143,14 @@ impl DiscoveryTool {
     /// sorted directories-first then by name, directories suffixed `/`, file
     /// entries annotated with their byte size, capped at
     /// [`MAX_LIST_ENTRIES`] with an honest truncation marker.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn list_dir(&self, path: &str) -> io::Result<DirListing> {
-        use std::os::fd::AsRawFd;
-
         let rooted = self.pinned()?;
         let trimmed = normalize_relative(path)?;
         let dir = open_relative_dir(rooted, &trimmed)?;
-        let dir_fd = dir.as_raw_fd();
-        let listing = fs::read_dir(format!("/proc/self/fd/{dir_fd}"))?;
-        let mut entries: Vec<(std::ffi::OsString, EntryKind)> = Vec::new();
-        let mut scanned = 0usize;
-        let mut truncated = false;
-        for entry in listing.flatten() {
-            scanned += 1;
-            if scanned > MAX_SCAN_ENTRIES {
-                truncated = true;
-                break;
-            }
-            let name = entry.file_name();
-            let Some(kind) = entry_kind(dir_fd, &name) else {
-                // Vanished between listing and stat: not an observation.
-                continue;
-            };
-            entries.push((name, kind));
-        }
+        let mut budget = ScanBudget::default();
+        let mut entries = read_dir_entries(&dir, &mut budget)?;
+        let mut truncated = budget.truncated;
         entries.sort_by(|left, right| {
             entry_rank(left.1)
                 .cmp(&entry_rank(right.1))
@@ -203,7 +190,7 @@ impl DiscoveryTool {
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     pub fn list_dir(&self, _path: &str) -> io::Result<DirListing> {
         Err(io::Error::new(
             ErrorKind::Unsupported,
@@ -221,7 +208,7 @@ impl DiscoveryTool {
     /// Matching is against the path RELATIVE TO the search `path`; a
     /// slash-free pattern (ripgrep-style) also matches the basename at any
     /// depth, so `*.rs` under `src` finds `src/main.rs` and `src/deep/util.rs`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn glob(&self, pattern: &str, path: &str, limit: usize) -> io::Result<GlobOutcome> {
         let parts = validate_pattern(pattern)?;
         let rooted = self.pinned()?;
@@ -242,7 +229,7 @@ impl DiscoveryTool {
             &prefix,
             0,
             &mut budget,
-            &mut |rel: &str, _parent: &fs::File, _name: &std::ffi::OsStr| {
+            &mut |rel: &str, _parent: &WalkDir, _name: &std::ffi::OsStr| {
                 let pattern_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
                 // Match against the path relative to the search prefix, so
                 // `*.rs` under `src` sees `main.rs`, not `src/main.rs`.
@@ -281,7 +268,7 @@ impl DiscoveryTool {
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     pub fn glob(&self, _pattern: &str, _path: &str, _limit: usize) -> io::Result<GlobOutcome> {
         Err(io::Error::new(
             ErrorKind::Unsupported,
@@ -294,7 +281,7 @@ impl DiscoveryTool {
     /// in the first 8 KiB) and files over 8 MiB are skipped and counted.
     /// Output lines are `relpath:line:text`, clipped at 512 characters,
     /// capped at `max_matches` total with an honest truncation marker.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn grep(
         &self,
         pattern: &str,
@@ -341,7 +328,7 @@ impl DiscoveryTool {
             &prefix,
             0,
             &mut budget,
-            &mut |rel: &str, parent: &fs::File, name: &std::ffi::OsStr| {
+            &mut |rel: &str, parent: &WalkDir, name: &std::ffi::OsStr| {
                 // FIX: stop the walk as soon as the stored-match cap is
                 // reached; walking on would only inflate files_scanned.
                 if state.matches >= state.max_matches {
@@ -369,7 +356,7 @@ impl DiscoveryTool {
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     pub fn grep(
         &self,
         _pattern: &str,
@@ -386,6 +373,12 @@ impl DiscoveryTool {
 }
 
 #[cfg(target_os = "linux")]
+type WalkDir = fs::File;
+
+#[cfg(windows)]
+type WalkDir = PathBuf;
+
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EntryKind {
     Dir,
@@ -394,7 +387,7 @@ enum EntryKind {
     Special,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn entry_rank(kind: EntryKind) -> u8 {
     match kind {
         EntryKind::Dir => 0,
@@ -429,28 +422,58 @@ fn entry_kind(dir_fd: std::os::fd::RawFd, name: &std::ffi::OsStr) -> Option<Entr
     }
 }
 
+#[cfg(windows)]
+fn entry_kind_windows(path: &Path) -> Option<EntryKind> {
+    use crate::tools::fs::windows_containment;
+    use std::os::windows::fs::MetadataExt;
+
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || windows_containment::is_reparse_point(metadata.file_attributes())
+    {
+        return Some(EntryKind::Symlink);
+    }
+    if windows_containment::is_device_attribute(metadata.file_attributes()) {
+        return Some(EntryKind::Special);
+    }
+    if metadata.is_dir() {
+        Some(EntryKind::Dir)
+    } else if metadata.is_file() {
+        Some(EntryKind::File(metadata.len()))
+    } else {
+        Some(EntryKind::Special)
+    }
+}
+
 /// Reject empty, absolute, and parent-traversing inputs up front and return
 /// the canonical rooted-relative spelling used for display and resolution.
 /// An absolute input is refused as-is; leading slashes are never stripped
 /// into a silently narrower relative path.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn normalize_relative(path: &str) -> io::Result<String> {
     let candidate = std::path::Path::new(path);
-    if candidate.is_absolute() {
+    if candidate.is_absolute() || path.starts_with('/') || path.starts_with('\\') {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "absolute paths require explicit absolute-in-root mode",
         ));
     }
-    let trimmed = path.trim_matches('/');
+    let trimmed = path.trim_matches(['/', '\\']);
     if trimmed.is_empty() || trimmed == "." {
         return Ok(String::from("."));
     }
     validate_relative(trimmed)?;
+    #[cfg(windows)]
+    {
+        let components =
+            crate::tools::fs::windows_containment::validate_windows_relative_path(trimmed)?;
+        return Ok(components.join("/"));
+    }
+    #[cfg(not(windows))]
     Ok(trimmed.to_owned())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn invalid_pattern(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.to_owned())
 }
@@ -460,7 +483,7 @@ fn invalid_pattern(message: &str) -> io::Error {
 /// count, refused absolute spelling (a leading `/` is never silently
 /// rebased onto the root), no `..` traversal, and at least one component.
 /// `**` is a regular component with multi-component semantics.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn validate_pattern(pattern: &str) -> io::Result<Vec<String>> {
     if pattern.contains('\0') {
         return Err(invalid_pattern("pattern contains NUL"));
@@ -470,7 +493,7 @@ fn validate_pattern(pattern: &str) -> io::Result<Vec<String>> {
             "pattern exceeds {MAX_PATTERN_CHARS} characters"
         )));
     }
-    if pattern.starts_with('/') {
+    if pattern.starts_with('/') || pattern.starts_with('\\') {
         return Err(invalid_pattern(
             "absolute patterns are refused; use a rooted-relative pattern",
         ));
@@ -501,7 +524,7 @@ fn validate_pattern(pattern: &str) -> io::Result<Vec<String>> {
 /// Bounds for the grep regex: the same length and component ceilings, and
 /// no NUL. A regex has no absolute-path semantics, so a leading `/` stays a
 /// literal character match.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn validate_regex_pattern(pattern: &str) -> io::Result<()> {
     if pattern.contains('\0') {
         return Err(invalid_pattern("pattern contains NUL"));
@@ -522,7 +545,7 @@ fn validate_regex_pattern(pattern: &str) -> io::Result<()> {
 /// Wildcard match for one path component: `*` spans characters within the
 /// component (never `/`) and `?` spans exactly one character. Iterative DP,
 /// so a pathological pattern cannot recurse unboundedly.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn segment_matches(pattern: &str, name: &str) -> bool {
     let pattern_chars: Vec<char> = pattern.chars().collect();
     let name_chars: Vec<char> = name.chars().collect();
@@ -545,7 +568,7 @@ fn segment_matches(pattern: &str, name: &str) -> bool {
 /// Match a relative path against glob pattern components. `**` matches zero
 /// or more components. Memoized over suffix lengths, so a pathological
 /// `**`-heavy pattern cannot blow up.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn path_matches(pattern: &[&str], path: &[&str]) -> bool {
     fn inner(pattern: &[&str], path: &[&str], memo: &mut HashMap<(usize, usize), bool>) -> bool {
         let key = (pattern.len(), path.len());
@@ -571,7 +594,7 @@ fn path_matches(pattern: &[&str], path: &[&str]) -> bool {
     inner(pattern, path, &mut memo)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Default)]
 struct ScanBudget {
     scanned: usize,
@@ -584,7 +607,7 @@ struct ScanBudget {
 /// `O_NOFOLLOW | O_DIRECTORY`, so a symlinked component refuses the open
 /// instead of redirecting the walk.
 #[cfg(target_os = "linux")]
-fn open_relative_dir(rooted: &RootedDir, relative: &str) -> io::Result<fs::File> {
+fn open_relative_dir(rooted: &RootedDir, relative: &str) -> io::Result<WalkDir> {
     if relative == "." {
         use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -599,11 +622,16 @@ fn open_relative_dir(rooted: &RootedDir, relative: &str) -> io::Result<fs::File>
     open_child_dir(&resolved.directory, &resolved.name)
 }
 
+#[cfg(windows)]
+fn open_relative_dir(rooted: &RootedDir, relative: &str) -> io::Result<WalkDir> {
+    rooted.resolve_relative_dir(relative)
+}
+
 /// Open one child directory through its already-held parent descriptor.
 /// `O_NOFOLLOW | O_DIRECTORY` means a symlink or a regular file never opens
 /// as a directory: the walk skips it instead of following it.
 #[cfg(target_os = "linux")]
-fn open_child_dir(parent: &fs::File, name: &std::ffi::OsStr) -> io::Result<fs::File> {
+fn open_child_dir(parent: &WalkDir, name: &std::ffi::OsStr) -> io::Result<WalkDir> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
 
@@ -622,27 +650,45 @@ fn open_child_dir(parent: &fs::File, name: &std::ffi::OsStr) -> io::Result<fs::F
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
-/// Depth-first, name-sorted, bounded walk below `dir`. The visitor receives
-/// every non-directory entry as `(relative path, parent descriptor, name)`;
-/// returning `false` stops the whole walk. Directory symlinks are never
-/// followed, and unreadable or vanished entries are skipped: a discovery
-/// walk observes, it does not turn one bad entry into a failed observation.
+#[cfg(windows)]
+fn open_child_dir(parent: &WalkDir, name: &std::ffi::OsStr) -> io::Result<WalkDir> {
+    use crate::tools::fs::windows_containment;
+    use std::os::windows::fs::MetadataExt;
+
+    let child = parent.join(name);
+    let metadata = fs::symlink_metadata(&child)?;
+    if metadata.file_type().is_symlink()
+        || windows_containment::is_reparse_point(metadata.file_attributes())
+        || !metadata.is_dir()
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to traverse non-directory or reparse point",
+        ));
+    }
+    let canonical = fs::canonicalize(&child)?;
+    if !windows_containment::is_contained_in_windows_root(
+        &parent.to_string_lossy(),
+        &canonical.to_string_lossy(),
+    ) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "child directory escapes parent directory",
+        ));
+    }
+    Ok(canonical)
+}
+
 #[cfg(target_os = "linux")]
-fn walk(
-    dir: &fs::File,
-    prefix: &str,
-    depth: usize,
+fn read_dir_entries(
+    dir: &WalkDir,
     budget: &mut ScanBudget,
-    visit: &mut dyn FnMut(&str, &fs::File, &std::ffi::OsStr) -> bool,
-) {
+) -> io::Result<Vec<(std::ffi::OsString, EntryKind)>> {
     use std::os::fd::AsRawFd;
 
     let dir_fd = dir.as_raw_fd();
-    let listing = match fs::read_dir(format!("/proc/self/fd/{dir_fd}")) {
-        Ok(listing) => listing,
-        Err(_) => return,
-    };
-    let mut entries: Vec<(std::ffi::OsString, bool)> = Vec::new();
+    let listing = fs::read_dir(format!("/proc/self/fd/{dir_fd}"))?;
+    let mut entries = Vec::new();
     for entry in listing.flatten() {
         budget.scanned += 1;
         if budget.scanned > MAX_SCAN_ENTRIES {
@@ -650,9 +696,86 @@ fn walk(
             break;
         }
         let name = entry.file_name();
-        let is_dir = matches!(entry_kind(dir_fd, &name), Some(EntryKind::Dir));
-        entries.push((name, is_dir));
+        let Some(kind) = entry_kind(dir_fd, &name) else {
+            continue;
+        };
+        entries.push((name, kind));
     }
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn read_dir_entries(
+    dir: &WalkDir,
+    budget: &mut ScanBudget,
+) -> io::Result<Vec<(std::ffi::OsString, EntryKind)>> {
+    let listing = fs::read_dir(dir)?;
+    let mut entries = Vec::new();
+    for entry in listing.flatten() {
+        budget.scanned += 1;
+        if budget.scanned > MAX_SCAN_ENTRIES {
+            budget.truncated = true;
+            break;
+        }
+        let name = entry.file_name();
+        let Some(kind) = entry_kind_windows(&dir.join(&name)) else {
+            continue;
+        };
+        entries.push((name, kind));
+    }
+    Ok(entries)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn open_regular_file_in_dir(
+    parent: &WalkDir,
+    name: &std::ffi::OsStr,
+    rel: &str,
+) -> io::Result<fs::File> {
+    use crate::tools::capability::ResolvedParent;
+
+    #[cfg(target_os = "linux")]
+    {
+        use crate::tools::fs::open_regular_read_handle;
+
+        let resolved = ResolvedParent {
+            directory: parent.try_clone()?,
+            name: name.to_os_string(),
+            display_path: PathBuf::from(rel),
+        };
+        open_regular_read_handle(&resolved)
+    }
+    #[cfg(windows)]
+    {
+        let resolved = ResolvedParent {
+            parent_dir: parent.clone(),
+            name: name.to_os_string(),
+            display_path: PathBuf::from(rel),
+        };
+        resolved.open_existing()
+    }
+}
+
+/// Depth-first, name-sorted, bounded walk below `dir`. The visitor receives
+/// every non-directory entry as `(relative path, parent handle, name)`;
+/// returning `false` stops the whole walk. Directory symlinks are never
+/// followed, and unreadable or vanished entries are skipped: a discovery
+/// walk observes, it does not turn one bad entry into a failed observation.
+#[cfg(any(target_os = "linux", windows))]
+fn walk(
+    dir: &WalkDir,
+    prefix: &str,
+    depth: usize,
+    budget: &mut ScanBudget,
+    visit: &mut dyn FnMut(&str, &WalkDir, &std::ffi::OsStr) -> bool,
+) {
+    let Ok(raw_entries) = read_dir_entries(dir, budget) else {
+        return;
+    };
+    let mut entries: Vec<(std::ffi::OsString, bool)> = raw_entries
+        .into_iter()
+        .map(|(name, kind)| (name, matches!(kind, EntryKind::Dir)))
+        .collect();
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     for (name, is_dir) in entries {
         let rel = if prefix.is_empty() {
@@ -677,7 +800,7 @@ fn walk(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 struct GrepState<'a> {
     regex: &'a regex::Regex,
     include: Option<&'a [String]>,
@@ -695,15 +818,12 @@ struct GrepState<'a> {
     saturated: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl<'a> GrepState<'a> {
     /// Scan one candidate entry. Only regular files opened through the
     /// shared NOFOLLOW handle are read; FIFOs, sockets, and symlinks are
     /// refused by that handle (never opened, never blocking) and skipped.
-    fn scan_file(&mut self, rel: &str, parent: &fs::File, name: &std::ffi::OsStr) -> bool {
-        use crate::tools::capability::ResolvedParent;
-        use crate::tools::fs::open_regular_read_handle;
-
+    fn scan_file(&mut self, rel: &str, parent: &WalkDir, name: &std::ffi::OsStr) -> bool {
         if let Some(include) = self.include {
             let include_refs: Vec<&str> = include.iter().map(String::as_str).collect();
             // The include filter matches the path RELATIVE TO the search
@@ -722,15 +842,7 @@ impl<'a> GrepState<'a> {
                 return true;
             }
         }
-        let resolved = ResolvedParent {
-            directory: match parent.try_clone() {
-                Ok(duplicated) => duplicated,
-                Err(_) => return true,
-            },
-            name: name.to_os_string(),
-            display_path: PathBuf::from(rel),
-        };
-        let file = match open_regular_read_handle(&resolved) {
+        let file = match open_regular_file_in_dir(parent, name, rel) {
             Ok(file) => file,
             // Not-a-regular-file (FIFO, socket, symlink) and vanished
             // entries are skips, never failures.

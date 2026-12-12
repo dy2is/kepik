@@ -34,6 +34,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::output::{out, outln};
 
+/// Platform filename for a required binary (`<name>` on Unix, `<name>.exe` on Windows).
+fn binary_filename(name: &str) -> String {
+    format!("{name}{}", env::consts::EXE_SUFFIX)
+}
+
 /// The three user-facing Kepik binaries managed by local install/rollback.
 pub const REQUIRED_BINARIES: [&str; 3] = ["kepik", "kepik-daemon", "kepik-tui"];
 
@@ -185,7 +190,7 @@ pub fn run_rollback(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
 
     // Post-restore verification: re-hash restored live binaries on disk.
     for (name, expected) in &prev_manifest.binaries {
-        let live_path = bin_dir.join(name);
+        let live_path = bin_dir.join(binary_filename(name));
         let actual = hash_file(&live_path)?;
         if actual.sha256 != expected.sha256 || actual.size_bytes != expected.size_bytes {
             return Err(io::Error::new(
@@ -323,7 +328,7 @@ fn run_local(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
         Vec::with_capacity(REQUIRED_BINARIES.len());
     let mut source_records = BTreeMap::new();
     for name in REQUIRED_BINARIES {
-        let src_path = from_dir.join(name);
+        let src_path = from_dir.join(binary_filename(name));
         validate_executable_binary(&src_path, name)?;
         let record = hash_file(&src_path)?;
         source_records.insert(name.to_owned(), record.clone());
@@ -338,7 +343,7 @@ fn run_local(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
     // If so, snapshot them atomically BEFORE touching any live binary.
     let all_live_present = REQUIRED_BINARIES
         .iter()
-        .all(|name| bin_dir.join(name).is_file());
+        .all(|name| bin_dir.join(binary_filename(name)).is_file());
 
     let (new_gen, previous_generation) = if all_live_present {
         let prev_gen = existing_manifest
@@ -472,7 +477,7 @@ fn run_status(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
     let mut all_match_manifest = active_manifest.is_some();
 
     for name in REQUIRED_BINARIES {
-        let path = bin_dir.join(name);
+        let path = bin_dir.join(binary_filename(name));
         let meta = fs::metadata(&path).ok();
         let present = meta.as_ref().is_some_and(|m| m.is_file());
         let executable = meta.as_ref().is_some_and(is_executable);
@@ -592,9 +597,10 @@ fn stage_binaries(
     let mut staged = Vec::with_capacity(sources.len());
     for (name, src_path, expected) in sources {
         let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_name = format!(".{name}.kepik-tmp.{}.{nonce}", std::process::id());
+        let file_name = binary_filename(name);
+        let temp_name = format!(".{file_name}.kepik-tmp.{}.{nonce}", std::process::id());
         let temp_path = bin_dir.join(temp_name);
-        let target_path = bin_dir.join(name);
+        let target_path = bin_dir.join(&file_name);
 
         copy_executable_atomic_temp(src_path, &temp_path)?;
         let actual = hash_file(&temp_path)?;
@@ -647,9 +653,10 @@ fn snapshot_live_generation(
     let result = (|| -> io::Result<()> {
         let mut records = BTreeMap::new();
         for name in REQUIRED_BINARIES {
-            let live_path = bin_dir.join(name);
+            let file_name = binary_filename(name);
+            let live_path = bin_dir.join(&file_name);
             let live_record = hash_file(&live_path)?;
-            let backup_path = staging_dir.join(name);
+            let backup_path = staging_dir.join(&file_name);
             copy_executable_atomic_temp(&live_path, &backup_path)?;
             let copied_record = hash_file(&backup_path)?;
             if copied_record != live_record {
@@ -699,7 +706,7 @@ fn verify_backup_snapshot(
                 format!("rollback manifest is missing binary entry: {name}"),
             )
         })?;
-        let backup_path = prev_dir.join(name);
+        let backup_path = prev_dir.join(binary_filename(name));
         validate_executable_binary(&backup_path, name)?;
         let actual = hash_file(&backup_path)?;
         if actual.sha256 != expected.sha256 || actual.size_bytes != expected.size_bytes {
@@ -871,12 +878,23 @@ fn resolve_from_dir(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     })
 }
 
+fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    if let Some(profile) = env::var_os("USERPROFILE") {
+        return Some(PathBuf::from(profile));
+    }
+    None
+}
+
 fn resolve_bin_dir(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(dir) = explicit {
         return Ok(dir);
     }
-    env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local").join("bin"))
+    home_dir()
+        .map(|home| home.join(".local").join("bin"))
         .ok_or_else(|| usage_error("HOME is not set; pass --bin-dir <dir> explicitly"))
 }
 
@@ -887,11 +905,9 @@ fn resolve_state_dir(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(home) = env::var_os("KEPIK_HOME") {
         return Ok(PathBuf::from(home));
     }
-    env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".kepik"))
-        .ok_or_else(|| {
-            usage_error("KEPIK_HOME and HOME are not set; pass --state-dir <dir> explicitly")
-        })
+    home_dir().map(|home| home.join(".kepik")).ok_or_else(|| {
+        usage_error("KEPIK_HOME and HOME are not set; pass --state-dir <dir> explicitly")
+    })
 }
 
 fn validate_safe_target_dir(path: &Path, flag_name: &str) -> io::Result<()> {

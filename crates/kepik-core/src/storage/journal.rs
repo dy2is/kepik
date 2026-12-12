@@ -1983,6 +1983,8 @@ fn sync_parent(path: &Path) -> io::Result<()> {
             File::open(parent)?.sync_all()?;
         }
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
