@@ -48,7 +48,9 @@ async fn main() -> io::Result<()> {
     if config.read_only_slice {
         diagnostics::stderr(format_args!("kepik-daemon read-only slice: enabled"));
     }
-    Daemon::new(config)?
+    let daemon = Daemon::new(config)?;
+    daemon.warm_model_catalog_in_background();
+    daemon
         .serve_until(
             async {
                 // A completed ctrl_c future must not be polled again. When the

@@ -1045,3 +1045,30 @@ fn bare_kepik_invokes_launch_directly_and_supports_implicit_launch_flags() {
         "bare kepik must invoke launch directly: {bare_stderr}"
     );
 }
+
+#[test]
+fn launch_falls_back_to_read_only_when_cwd_contains_kepik_home() {
+    let home = tempfile::tempdir().unwrap();
+    let state = home.path().join(".kepik");
+    let output = Command::new(env!("CARGO_BIN_EXE_kepik"))
+        .current_dir(home.path())
+        .args(["launch", "--dry-run", "--bind", "127.0.0.1:8796"])
+        .env("KEPIK_HOME", &state)
+        .env_remove("KEPIK_EFFECTS")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("KEPIK_EFFECTS=off"), "{stdout}");
+    assert!(stdout.contains("KEPIK_READ_ONLY_SLICE=0"), "{stdout}");
+    assert!(!stdout.contains("project workspace:"), "{stdout}");
+    assert!(
+        stderr.contains("starting in read-only mode"),
+        "expected fallback notice on stderr, got: {stderr}"
+    );
+}

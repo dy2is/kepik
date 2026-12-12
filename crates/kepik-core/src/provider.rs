@@ -656,7 +656,10 @@ fn parse_model_catalog(json: &Value) -> Result<Vec<ModelEntry>, ProviderError> {
         }
         let limits = item.get("limit").filter(|limit| limit.is_object());
         let context_length = positive_limit(item.get("context_length"))
-            .or_else(|| positive_limit(limits.and_then(|limit| limit.get("context"))));
+            .or_else(|| positive_limit(item.get("context_window")))
+            .or_else(|| positive_limit(limits.and_then(|limit| limit.get("context"))))
+            .or_else(|| positive_limit(item.get("input_token_limit")))
+            .or_else(|| positive_limit(item.get("max_context_length")));
         let max_output_tokens = positive_limit(item.get("max_output_tokens"))
             .or_else(|| positive_limit(limits.and_then(|limit| limit.get("output"))));
         entries.push(ModelEntry {
@@ -6800,6 +6803,9 @@ data: {"type":"message_stop"}
                 {"id": "beta", "limit": {"context": 128000, "output": 8192}},
                 {"id": "gamma", "context_length": true, "max_output_tokens": -5},
                 {"id": "delta", "context_length": 0, "limit": {"context": 1000, "output": 1.5}},
+                {"id": "epsilon", "context_window": 256000},
+                {"id": "zeta", "input_token_limit": 1000000},
+                {"id": "eta", "max_context_length": 64000},
                 {"id": "alpha", "context_length": 1},
             ],
         })
@@ -6835,6 +6841,21 @@ data: {"type":"message_stop"}
                 ModelEntry {
                     id: "delta".into(),
                     context_length: Some(1000),
+                    max_output_tokens: None,
+                },
+                ModelEntry {
+                    id: "epsilon".into(),
+                    context_length: Some(256_000),
+                    max_output_tokens: None,
+                },
+                ModelEntry {
+                    id: "zeta".into(),
+                    context_length: Some(1_000_000),
+                    max_output_tokens: None,
+                },
+                ModelEntry {
+                    id: "eta".into(),
+                    context_length: Some(64_000),
                     max_output_tokens: None,
                 },
             ]

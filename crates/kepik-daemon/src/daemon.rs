@@ -684,6 +684,18 @@ impl Daemon {
         self.serve_listener(listener).await
     }
 
+    /// Warm the `/v1/models` catalog cache asynchronously in the background so
+    /// the first turn has the provider's reported `context_window` without
+    /// delaying daemon startup or blocking live requests.
+    pub fn warm_model_catalog_in_background(&self) {
+        let catalog = self.model_catalog.clone();
+        let config = self.config.clone();
+        let known = self.known_models();
+        tokio::spawn(async move {
+            let _ = catalog.models_result(&config, known).await;
+        });
+    }
+
     pub async fn serve_until(
         self,
         shutdown: impl std::future::Future<Output = ()> + Send,
@@ -3714,6 +3726,14 @@ impl Daemon {
                 io::Error::other(error.to_string())
             }
         })?
+        // Wire the model's context window from the cached `/v1/models` catalog
+        // (or conservative well-known fallback) so `provider_request` /
+        // `provider_done` events and the TUI `ctx N%` meter report real values.
+        .with_context_window(
+            self.model_catalog
+                .cached_context_window(&endpoint, &model)
+                .or_else(|| kepik_core::context_budget::known_model_context_window(&model)),
+        )
         // B4(b1): the same resolved subagent gate on every engine branch.
         .with_subagents(self.config.subagents)
         // Product-boundary completion review (default OFF).

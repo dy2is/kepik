@@ -429,13 +429,28 @@ impl ModelCatalog {
         Claimed::Probe { lease: Some(lease) }
     }
 
-    // F6a4 deliberately does NOT expose a context-window lookup from this
-    // cache. `/v1/models` is a generic catalog fetched with bearer auth; this
-    // type does not prove that an entry describes the exact streaming protocol,
-    // route, and authentication scheme used by a chat request. A model-only
-    // picker limit is therefore presentation data, not a meter denominator.
-    // A route-qualified capability/profile source may be added later; until
-    // then the engine receives `None` and the TUI truthfully renders `?`.
+    /// Look up a cached `context_length` for `model_id` on this exact endpoint
+    /// without issuing any network call.
+    ///
+    /// Once a successful `/v1/models` response has been cached for `endpoint`,
+    /// the model's reported context window remains reusable for subsequent turns
+    /// on that same endpoint even after the 30s picker refresh TTL elapses.
+    pub(crate) fn cached_context_window(
+        &self,
+        endpoint: &ProviderEndpoint,
+        model_id: &str,
+    ) -> Option<u64> {
+        let cache = self
+            .cache
+            .lock()
+            .expect("model catalog cache lock poisoned");
+        cache
+            .as_ref()
+            .filter(|cached| cached.endpoint == *endpoint)
+            .and_then(|cached| cached.entries.iter().find(|entry| entry.id == model_id))
+            .and_then(|entry| entry.context_length)
+            .filter(|window| *window > 0)
+    }
 
     /// Build the `models` RPC result. `known` is the session/default
     /// fallback list.

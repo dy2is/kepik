@@ -572,15 +572,34 @@ fn launch(options: LaunchOptions) -> io::Result<()> {
     // directory Kepik is launched from is granted for read/edit/write without
     // per-write approval. `--read-only` is the explicit no-effects opt-out and
     // `--staged` keeps the disposable-workspace, approval-per-effect posture.
+    // When launched from a directory that overlaps the daemon state directory
+    // (such as the user's home directory containing `~/.kepik`), fall back
+    // gracefully to read-only mode instead of letting the daemon fail closed.
+    let forced_staged_env = matches!(
+        env::var_os("KEPIK_EFFECTS").as_deref(),
+        Some(value) if value == "staged"
+    );
+    let auto_read_only = options.project
+        && options.workspace.is_none()
+        && !options.read_only
+        && !forced_staged_env
+        && launch_cwd_overlaps_state_root();
+    let effective_project = options.project && !auto_read_only;
     let effects = if options.workspace.is_some() {
         "staged"
-    } else if options.read_only {
+    } else if options.read_only || auto_read_only {
         "off"
-    } else if options.project {
+    } else if effective_project {
         "project"
     } else {
         return Err(usage_error("launch requires one effects posture"));
     };
+    if auto_read_only {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "kepik: launch directory contains ~/.kepik; starting in read-only mode (cd into a project folder for file edits)"
+        );
+    }
     if options.dry_run {
         println!("Kepik launch plan (no processes started; no files changed)");
         println!("daemon binary: {}", diagnostic_path(&options.daemon_bin));
@@ -591,7 +610,7 @@ fn launch(options: LaunchOptions) -> io::Result<()> {
         if let Some(workspace) = &options.workspace {
             println!("KEPIK_EFFECTS_WORKSPACE={}", diagnostic_path(workspace));
         }
-        if options.project {
+        if effective_project {
             println!(
                 "project workspace: {}",
                 std::env::current_dir()
@@ -989,6 +1008,19 @@ fn validate_disposable_workspace(workspace: &Path) -> io::Result<PathBuf> {
         return Err(usage_error("staged workspace must be empty"));
     }
     Ok(resolved)
+}
+
+fn launch_cwd_overlaps_state_root() -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let state_root = native_state_root();
+    if state_root.as_os_str().is_empty() {
+        return false;
+    }
+    let resolved_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    let resolved_state = resolve_existing_prefix(&state_root).unwrap_or(state_root);
+    paths_overlap(&resolved_cwd, &resolved_state)
 }
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {

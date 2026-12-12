@@ -8311,3 +8311,137 @@ async fn mid_turn_reconciliation_decisions_survive_actor_reload_and_daemon_resta
     assert_eq!(reload_decisions, attach_decisions);
     let _ = restarted.shutdown_actor_for_test(&session_id).await;
 }
+
+/// Live `/v1/models` metadata (`context_length` and `limit.context`) is wired
+/// into the `Engine` for turns on that endpoint so `provider_done` and attach
+/// snapshots carry the real `context_window` instead of leaving the TUI at
+/// `ctx ?`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_wires_context_window_from_models_catalog() {
+    let root = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+
+    let catalog_body = json!({
+        "data": [
+            {
+                "id": "custom-1m-model",
+                "context_length": 1_000_000,
+                "limit": {"context": 1_000_000, "output": 128_000}
+            },
+            {
+                "id": "custom-limit-model",
+                "limit": {"context": 200_000, "output": 32_000}
+            }
+        ]
+    })
+    .to_string();
+    let sse_body = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"content": "ok"}}]}),
+        json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 12}
+        }),
+    );
+
+    let provider = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /v1/models ") {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    catalog_body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(catalog_body.as_bytes()).await.unwrap();
+            } else {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sse_body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(sse_body.as_bytes()).await.unwrap();
+            }
+            socket.shutdown().await.unwrap();
+        }
+    });
+
+    let daemon = Daemon::new(provider_config(root.path(), &base_url, "isolated-test")).unwrap();
+
+    // Populate the catalog cache via the `models` RPC.
+    let models = daemon
+        .handle_request(RpcRequest::new("models", "models", json!({})))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(models["source"], "provider");
+
+    // 1) Model with explicit `context_length: 1_000_000`.
+    let session_1m = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": workspace.path().to_string_lossy(), "model": "custom-1m-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rpc(
+        &daemon,
+        "chat",
+        json!({"session_id": session_1m, "text": "hi"}),
+    )
+    .await
+    .result
+    .unwrap();
+    let events_1m = poll_turn_end(root.path(), &session_1m).await;
+    let done_1m = events_1m
+        .iter()
+        .find(|event| event.kind() == Some("provider_done"))
+        .expect("provider_done event recorded");
+    assert_eq!(done_1m.get("context_window"), Some(&json!(1_000_000)));
+    let attached_1m = rpc(&daemon, "attach", json!({"session_id": session_1m}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(attached_1m["context"]["context_window"], json!(1_000_000));
+    let _ = daemon.shutdown_actor_for_test(&session_1m).await;
+
+    // 2) Model with `limit.context: 200_000`.
+    let session_200k = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": workspace.path().to_string_lossy(), "model": "custom-limit-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rpc(
+        &daemon,
+        "chat",
+        json!({"session_id": session_200k, "text": "hi"}),
+    )
+    .await
+    .result
+    .unwrap();
+    let events_200k = poll_turn_end(root.path(), &session_200k).await;
+    let done_200k = events_200k
+        .iter()
+        .find(|event| event.kind() == Some("provider_done"))
+        .expect("provider_done event recorded");
+    assert_eq!(done_200k.get("context_window"), Some(&json!(200_000)));
+    let _ = daemon.shutdown_actor_for_test(&session_200k).await;
+
+    provider.await.unwrap();
+}

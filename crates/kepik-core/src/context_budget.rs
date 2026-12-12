@@ -459,6 +459,56 @@ impl ToolRetentionBudget {
     }
 }
 
+/// Conservative fallback context window for well-known production models when
+/// the provider's `/v1/models` catalog does not report a limit.
+///
+/// Catalog metadata from `/v1/models` is always preferred over this table.
+/// Unknown or synthetic model IDs (e.g. `"test-model"`, `"fake-model"`) return
+/// `None` so callers never invent a denominator.
+pub fn known_model_context_window(model: &str) -> Option<u64> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .rsplit_once('/')
+        .map(|(_, tail)| tail)
+        .unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    if lower == "gpt-6.3-astra"
+        || lower.starts_with("gpt-6.3-astra-")
+        || lower == "minimax-m4"
+        || lower.starts_with("minimax-m4-")
+        || lower == "deepseek-v4.1-flash"
+        || lower.starts_with("deepseek-v4.1-flash-")
+        || lower == "gemini-4-neon"
+        || lower.starts_with("gemini-4-neon-")
+        || lower.starts_with("gemini-3")
+        || lower.starts_with("gemini-2.5")
+        || lower.starts_with("gemini-2.0")
+        || lower.starts_with("gpt-4.1")
+    {
+        return Some(1_000_000);
+    }
+    if lower.starts_with("gpt-5") {
+        return Some(400_000);
+    }
+    if lower.starts_with("gpt-4o") || lower.starts_with("gpt-4-turbo") {
+        return Some(128_000);
+    }
+    if lower.starts_with("claude-opus-4")
+        || lower.starts_with("claude-sonnet-4")
+        || lower.starts_with("claude-haiku-4")
+        || lower.starts_with("claude-3-7")
+        || lower.starts_with("claude-3-5")
+        || lower.starts_with("claude-3-")
+        || lower.starts_with("claude-4-")
+    {
+        return Some(200_000);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,5 +1156,26 @@ mod tests {
             recall_slot_chars(a as i64, recalibrated) as usize,
             "the mission cap is not the recall-slot cap"
         );
+    }
+
+    #[test]
+    fn known_model_context_window_covers_known_models_and_skips_unknowns() {
+        assert_eq!(known_model_context_window("gpt-6.3-astra"), Some(1_000_000));
+        assert_eq!(known_model_context_window("MiniMax-M4"), Some(1_000_000));
+        assert_eq!(
+            known_model_context_window("deepseek-v4.1-flash"),
+            Some(1_000_000)
+        );
+        assert_eq!(known_model_context_window("gemini-4-neon"), Some(1_000_000));
+        assert_eq!(
+            known_model_context_window("anthropic/claude-opus-4-6"),
+            Some(200_000)
+        );
+        assert_eq!(known_model_context_window("gpt-5.4"), Some(400_000));
+        assert_eq!(known_model_context_window("gpt-4o"), Some(128_000));
+        assert_eq!(known_model_context_window("test-model"), None);
+        assert_eq!(known_model_context_window("fake-model"), None);
+        assert_eq!(known_model_context_window("claude-fixture"), None);
+        assert_eq!(known_model_context_window(""), None);
     }
 }
