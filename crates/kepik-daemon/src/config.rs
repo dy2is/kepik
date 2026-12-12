@@ -909,6 +909,13 @@ fn resolve_startup_path_named(
     let mut resolved = PathBuf::new();
     for component in path.components() {
         match component {
+            Component::Prefix(_) => {
+                // On Windows, a bare drive/UNC prefix (e.g. `C:`) cannot be
+                // canonicalized before its `RootDir` (`\`) is pushed; doing so
+                // fails with `ERROR_INVALID_FUNCTION` (os error 1).
+                resolved.push(component.as_os_str());
+                continue;
+            }
             Component::ParentDir => {
                 resolved.pop();
             }
