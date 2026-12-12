@@ -814,3 +814,199 @@ fn changed_and_no_change_frame_output_at_budget_dimensions() {
     draw(&mut renderer, &mut output, &view, &theme, &draft);
     assert!(output.is_empty());
 }
+
+#[test]
+fn changed_frame_render_at_160x50_is_under_8ms_p95() {
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 60;
+    let theme = Theme::load();
+    let mut view = ViewState::new(COLS, ROWS);
+    for turn in 0..40 {
+        view.push_turn_with_id(
+            format!("user-{turn}"),
+            format!("Explain performance optimization step {turn} for the TUI renderer."),
+            true,
+            &theme,
+        );
+        view.push_activity(
+            format!("activity:read-{turn}"),
+            '•',
+            format!("read crates/kepik-tui/src/render.rs (turn {turn})"),
+            "complete",
+            &theme,
+        );
+        view.push_turn_with_id(
+            format!("assistant-{turn}"),
+            format!(
+                "## Step {turn}\n\n- Keep inline grapheme storage to avoid per-cell allocations.\n- Use `std::mem::swap` for front/back buffers.\n- Preserve all Material 3 Expressive surfaces."
+            ),
+            false,
+            &theme,
+        );
+    }
+    let mut renderer = TerminalRenderer::new(COLS, ROWS);
+    let draft = ComposerDraft::new();
+    let mut output = Vec::with_capacity(32 * 1024);
+    draw(&mut renderer, &mut output, &view, &theme, &draft);
+
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for index in 0..WARMUP + SAMPLES {
+        if index % 2 == 0 {
+            view.jump_home();
+        } else {
+            view.jump_end();
+        }
+        output.clear();
+        let started = Instant::now();
+        draw(&mut renderer, &mut output, &view, &theme, &draft);
+        let elapsed = started.elapsed();
+        assert!(!output.is_empty(), "changed frame must emit cells");
+        if index >= WARMUP {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort_unstable();
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+    eprintln!(
+        "changed_frame_render_at_160x50 (n={}): median={:?}, p95={:?}, max={:?}",
+        samples.len(),
+        samples[samples.len() / 2],
+        p95,
+        samples[samples.len() - 1],
+    );
+    let budget = if cfg!(debug_assertions) {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(8)
+    };
+    assert!(
+        p95 < budget,
+        "changed frame p95 at 160x50 exceeded {budget:?} budget: {p95:?}"
+    );
+}
+
+#[tokio::test]
+async fn stream_delta_to_render_wake_latency_is_under_50ms_p95() {
+    use futures_util::SinkExt;
+    use kepik_tui::daemon_client::{ClientFrame, DaemonClient};
+    use kepik_types::ServerFrame;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    const SAMPLES: usize = 25;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Channel used to coordinate each individual delta emission with the exact
+    // monotonic send timestamp so we measure wake + drain + reduce + paint.
+    let (trigger_tx, mut trigger_rx) = tokio::sync::mpsc::channel::<usize>(1);
+    let (sent_tx, mut sent_rx) = tokio::sync::mpsc::channel::<Instant>(1);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ = stream.set_nodelay(true);
+        let mut ws = accept_async(stream).await.unwrap();
+        let turn_start = json!({
+            "type": "event",
+            "event": {
+                "session_id": "wake-perf",
+                "event_n": 1,
+                "event": "turn_start",
+                "payload": {"turn_id": "t1"}
+            }
+        });
+        ws.send(Message::Text(turn_start.to_string()))
+            .await
+            .unwrap();
+        while let Some(index) = trigger_rx.recv().await {
+            let delta = json!({
+                "type": "event",
+                "event": {
+                    "session_id": "wake-perf",
+                    "event_n": index + 2,
+                    "event": "assistant_delta",
+                    "payload": {
+                        "turn_id": "t1",
+                        "response_id": "r1",
+                        "text": format!(" tok{index}")
+                    }
+                }
+            });
+            let sent_at = Instant::now();
+            ws.send(Message::Text(delta.to_string())).await.unwrap();
+            let _ = sent_tx.send(sent_at).await;
+        }
+    });
+
+    let mut client = DaemonClient::connect(&format!("ws://{addr}"))
+        .await
+        .unwrap();
+    let theme = Theme::load();
+    let mut reducer = ProjectionReducer::default();
+    let mut view = ViewState::new(COLS, ROWS);
+    let draft = ComposerDraft::new();
+    let mut renderer = TerminalRenderer::new(COLS, ROWS);
+    let mut output = Vec::with_capacity(32 * 1024);
+
+    // Drain initial turn_start and paint baseline frame.
+    tokio::time::timeout(Duration::from_secs(2), client.wait_for_frame())
+        .await
+        .expect("turn_start frame should wake client");
+    for frame in client.poll_frames() {
+        if let ClientFrame::Server(frame) = frame {
+            if let ServerFrame::Event { event } = *frame {
+                reducer.reduce(&event, &mut view, &theme);
+            }
+        }
+    }
+    draw(&mut renderer, &mut output, &view, &theme, &draft);
+
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for index in 0..SAMPLES {
+        // Trigger the server to send one live delta while this loop parks on
+        // the exact select structure used by `app.rs` (50ms idle tick).
+        trigger_tx.send(index).await.unwrap();
+        let woke_on_inbox = tokio::select! {
+            biased;
+            () = client.wait_for_frame() => true,
+            () = tokio::time::sleep(Duration::from_millis(50)) => false,
+        };
+        assert!(
+            woke_on_inbox,
+            "delta {index} must wake via DaemonClient::wait_for_frame, not the 50ms idle tick"
+        );
+        let sent_at = sent_rx.recv().await.unwrap();
+        let mut reduced = 0usize;
+        for frame in client.poll_frames() {
+            if let ClientFrame::Server(frame) = frame {
+                if let ServerFrame::Event { event } = *frame {
+                    reducer.reduce(&event, &mut view, &theme);
+                    reduced += 1;
+                }
+            }
+        }
+        assert!(reduced > 0, "wake must yield at least one stream delta");
+        output.clear();
+        draw(&mut renderer, &mut output, &view, &theme, &draft);
+        let elapsed = sent_at.elapsed();
+        assert!(!output.is_empty(), "stream delta must paint visible bytes");
+        samples.push(elapsed);
+    }
+
+    drop(trigger_tx);
+    server.await.unwrap();
+
+    samples.sort_unstable();
+    let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+    eprintln!(
+        "stream_delta_to_render_wake_latency (n={}): median={:?}, p95={:?}, max={:?}",
+        samples.len(),
+        samples[samples.len() / 2],
+        p95,
+        samples[samples.len() - 1],
+    );
+    assert!(
+        p95 <= Duration::from_millis(50),
+        "stream-delta-to-render wake p95 exceeded 50ms budget: {p95:?}"
+    );
+}

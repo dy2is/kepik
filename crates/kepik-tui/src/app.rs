@@ -308,6 +308,80 @@ pub async fn run() -> io::Result<()> {
     run_with_alt_screen(true).await
 }
 
+/// Single-owner terminal input reader thread for the live UI loop.
+///
+/// Running `crossterm::event::poll/read` on a dedicated OS thread lets the
+/// async UI loop `tokio::select!` across terminal input, daemon inbox arrival
+/// (`DaemonClient::wait_for_frame`), and the adaptive `FrameClock` deadline
+/// without blocking Tokio workers or waiting for a coarse tick on incoming
+/// stream deltas.
+///
+/// Spawned only *after* startup capability/picker sync reads and dropped
+/// *before* `TerminalSessionGuard`, so terminal teardown never races with
+/// `event::read`.
+struct TerminalEventPump {
+    rx: tokio::sync::mpsc::UnboundedReceiver<io::Result<Event>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TerminalEventPump {
+    fn spawn() -> io::Result<Self> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = std::sync::Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("kepik-tui-input".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering;
+                // Short poll slice only bounds clean-exit join latency; real
+                // terminal input wakes `poll` immediately in the kernel.
+                const POLL_SLICE: Duration = Duration::from_millis(20);
+                while !thread_stop.load(Ordering::Acquire) {
+                    match event::poll(POLL_SLICE) {
+                        Ok(true) => loop {
+                            let ev = event::read();
+                            let is_err = ev.is_err();
+                            if tx.send(ev).is_err() || is_err {
+                                return;
+                            }
+                            if thread_stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match event::poll(Duration::ZERO) {
+                                Ok(true) => continue,
+                                Ok(false) => break,
+                                Err(err) => {
+                                    let _ = tx.send(Err(err));
+                                    return;
+                                }
+                            }
+                        },
+                        Ok(false) => {}
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            return;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            rx,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for TerminalEventPump {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Hover coalescing for the drain-before-paint loop (M3 Expressive rank 2):
 /// consecutive mouse MOVE events collapse to the latest position —
 /// intermediate hover positions are presentation-only and never change
@@ -1080,6 +1154,13 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     let mut reconnect_attempt = 0_u32;
     let mut reconnecting: Option<ReconnectAttempt> = None;
     let mut next_reconnect = std::time::Instant::now();
+    // Deterministic evidence mode keeps the legacy synchronous `event::poll`
+    // cadence so two PTY captures stay byte-for-byte identical.
+    let mut terminal_events = if motion.deterministic() {
+        None
+    } else {
+        Some(TerminalEventPump::spawn()?)
+    };
 
     loop {
         // One-shot OSC 11 transaction: a terminal that never answers keeps the
@@ -1121,7 +1202,11 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
             daemon_notice = Some(notice);
             needs_render = true;
         }
-        for frame in client.poll_frames() {
+        let frames = client.poll_frames();
+        if !frames.is_empty() {
+            view_state.begin_layout_batch();
+        }
+        for frame in frames {
             match frame {
                 crate::daemon_client::ClientFrame::TransportNotice(notice) => {
                     daemon_notice = Some(notice);
@@ -1363,6 +1448,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 },
             }
         }
+        view_state.end_layout_batch(&theme);
         if reducer.pending_gate.is_some() && view_state.inspector.is_some() {
             view_state.inspector = None;
             daemon_notice = Some("inspector closed: a gate is pending; resolve it first".into());
@@ -2141,7 +2227,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         // the next paint, and the loop never blocks while the queue holds
         // work. Daemon frames are drained at the top of every iteration, so
         // streamed content is never held behind animation.
-        if event_queue.is_empty() {
+        if event_queue.is_empty() && (motion.deterministic() || !client.has_pending_frames()) {
             let stream_live = matches!(
                 view_state.generation,
                 crate::GenerationState::Waiting | crate::GenerationState::Generating
@@ -2155,34 +2241,62 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 ambient_active,
                 paint_over_budget,
             );
-            if event::poll(tick)? {
-                loop {
-                    let event = match event::read()? {
-                        Event::Key(key) => Some(Event::Key(crate::keys::normalize(
-                            key,
-                            crate::keys::enhanced(),
-                        ))),
-                        Event::Osc(body) => {
-                            if let Some(mode) =
-                                background_detection.reply(&body, std::time::Instant::now())
-                            {
-                                daemon_notice = Some(
-                                    request_theme_reload(
-                                        &mut pending_theme_reload,
-                                        ThemeCommand::Detected(mode),
-                                        theme.mode,
-                                    )
-                                    .into(),
-                                );
-                                needs_render = true;
-                            }
-                            None
+            let mut ingest_event = |raw: io::Result<Event>| -> io::Result<()> {
+                let event = match raw? {
+                    Event::Key(key) => Some(Event::Key(crate::keys::normalize(
+                        key,
+                        crate::keys::enhanced(),
+                    ))),
+                    Event::Osc(body) => {
+                        if let Some(mode) =
+                            background_detection.reply(&body, std::time::Instant::now())
+                        {
+                            daemon_notice = Some(
+                                request_theme_reload(
+                                    &mut pending_theme_reload,
+                                    ThemeCommand::Detected(mode),
+                                    theme.mode,
+                                )
+                                .into(),
+                            );
+                            needs_render = true;
                         }
-                        other => Some(other),
-                    };
-                    if let Some(event) = event {
-                        push_coalesced(&mut event_queue, event);
+                        None
                     }
+                    other => Some(other),
+                };
+                if let Some(event) = event {
+                    push_coalesced(&mut event_queue, event);
+                }
+                Ok(())
+            };
+            if let Some(pump) = terminal_events.as_mut() {
+                tokio::select! {
+                    biased;
+                    maybe_ev = pump.rx.recv() => {
+                        if let Some(first) = maybe_ev {
+                            ingest_event(first)?;
+                            while let Ok(ev) = pump.rx.try_recv() {
+                                ingest_event(ev)?;
+                            }
+                        }
+                    }
+                    () = client.wait_for_frame() => {
+                        // Preserve terminal FIFO when both terminal input and a
+                        // daemon frame became ready together.
+                        while let Ok(ev) = pump.rx.try_recv() {
+                            ingest_event(ev)?;
+                        }
+                    }
+                    () = tokio::time::sleep(tick) => {
+                        while let Ok(ev) = pump.rx.try_recv() {
+                            ingest_event(ev)?;
+                        }
+                    }
+                }
+            } else if event::poll(tick)? {
+                loop {
+                    ingest_event(event::read())?;
                     if !event::poll(Duration::ZERO)? {
                         break;
                     }

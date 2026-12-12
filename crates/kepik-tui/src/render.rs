@@ -2,8 +2,8 @@ use crate::capability::{CapabilityProfile, ColorTier, GlyphTier};
 use crate::composer::{ComposerDraft, ComposerGeometry};
 use crate::state::{GenerationState, ScrollbarGeometry, ViewState, LATEST_ERROR_MAX};
 use crate::surface::{
-    cluster_end, layout_text, paint_row, structural_glyph, CellContent, CellState, CellStyle,
-    Surface,
+    cluster_end, is_printable_ascii, layout_text, paint_row, structural_glyph, CellContent,
+    CellState, CellStyle, GraphemeText, Surface,
 };
 use crate::theme::Theme;
 use crossterm::{
@@ -50,7 +50,7 @@ fn surface_left_rail(tier: GlyphTier, style: CellStyle) -> CellState {
         GlyphTier::Ascii => ('|', style.bg),
     };
     CellState {
-        content: CellContent::Grapheme(glyph.to_string()),
+        content: CellContent::Grapheme(glyph.into()),
         style: CellStyle { bg, ..style },
     }
 }
@@ -117,24 +117,6 @@ fn paint_composer_footer(row: &mut [CellState], view: &ViewState, theme: &Theme,
     ];
     let layout = layout_text(runs.into_iter().flatten(), row.len(), false, None);
     paint_row(row, 0, &layout.rows[0]);
-}
-
-/// Counts the bytes a frame actually writes, for the bytes-per-frame budget.
-struct CountingWriter<'a, W: Write> {
-    inner: &'a mut W,
-    bytes: &'a mut u64,
-}
-
-impl<W: Write> Write for CountingWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(buf)?;
-        *self.bytes += written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 /// Copy a projection into the focus surface without treating it as source
@@ -424,6 +406,9 @@ pub struct TerminalRenderer {
     /// transient hero band on row 0). `None` = no toast; the daemon notice
     /// paints as usual. The app owns the dwell/dismiss timing and the springs.
     turn_toast: Option<TurnToastPaint>,
+    /// Reusable ANSI emission scratch buffer, eliminating per-frame BufWriter
+    /// heap allocation and guaranteeing one atomic write to stdout per frame.
+    frame_buf: Vec<u8>,
 }
 
 /// M3 Expressive rank 9 (signature moment #2): the transient turn-completion
@@ -476,6 +461,7 @@ impl TerminalRenderer {
             gate_presentation: crate::gate_modal::GatePresentation::default(),
             gate_exit: None,
             turn_toast: None,
+            frame_buf: Vec::with_capacity(16 * 1024),
         }
     }
 
@@ -944,7 +930,10 @@ impl TerminalRenderer {
                     let kind_glyph = marker
                         .filter(|glyph| unicode_width::UnicodeWidthChar::width(*glyph) == Some(1))
                         .unwrap_or(' ');
-                    let prefix = format!("{kind_glyph} ");
+                    let mut prefix_buf = [0u8; 5];
+                    let glyph_len = kind_glyph.encode_utf8(&mut prefix_buf).len();
+                    prefix_buf[glyph_len] = b' ';
+                    let prefix = std::str::from_utf8(&prefix_buf[..glyph_len + 1]).unwrap_or("  ");
                     let prefix_style = CellStyle {
                         // Marked rows (user lane, activity, gate) keep their
                         // lane/outcome ink; unmarked rows (assistant speech
@@ -959,24 +948,67 @@ impl TerminalRenderer {
                         bg,
                         ..CellStyle::default()
                     };
-                    let runs = std::iter::once((prefix.as_str(), prefix_style)).chain(
-                        line.spans.iter().map(|span| {
-                            (
-                                span.text.as_str(),
-                                CellStyle {
+                    row[0] = surface_left_rail(capability.glyph, prefix_style);
+                    let max_cols = transcript_width.saturating_sub(1);
+                    if max_cols > 0 {
+                        let ascii_fast = is_printable_ascii(prefix)
+                            && line.spans.iter().all(|span| is_printable_ascii(&span.text));
+                        if ascii_fast {
+                            let dest = &mut row[1..1 + max_cols];
+                            let mut col = 0;
+                            for &byte in prefix.as_bytes() {
+                                if col >= max_cols {
+                                    break;
+                                }
+                                dest[col] = CellState {
+                                    content: CellContent::Grapheme(GraphemeText::ascii(byte)),
+                                    style: prefix_style,
+                                };
+                                col += 1;
+                            }
+                            for span in &line.spans {
+                                if col >= max_cols {
+                                    break;
+                                }
+                                let style = CellStyle {
                                     fg: span.fg,
                                     bg: span.bg.map(scrim).unwrap_or(bg),
                                     bold: span.bold,
                                     italic: span.italic,
                                     underline: span.underline,
                                     strike: span.strike,
-                                },
-                            )
-                        }),
-                    );
-                    row[0] = surface_left_rail(capability.glyph, prefix_style);
-                    let layout = layout_text(runs, transcript_width - 1, false, None);
-                    paint_row(row, 1, &layout.rows[0]);
+                                };
+                                for &byte in span.text.as_bytes() {
+                                    if col >= max_cols {
+                                        break;
+                                    }
+                                    dest[col] = CellState {
+                                        content: CellContent::Grapheme(GraphemeText::ascii(byte)),
+                                        style,
+                                    };
+                                    col += 1;
+                                }
+                            }
+                        } else {
+                            let runs = std::iter::once((prefix, prefix_style)).chain(
+                                line.spans.iter().map(|span| {
+                                    (
+                                        span.text.as_str(),
+                                        CellStyle {
+                                            fg: span.fg,
+                                            bg: span.bg.map(scrim).unwrap_or(bg),
+                                            bold: span.bold,
+                                            italic: span.italic,
+                                            underline: span.underline,
+                                            strike: span.strike,
+                                        },
+                                    )
+                                }),
+                            );
+                            let layout = layout_text(runs, max_cols, false, None);
+                            paint_row(row, 1, &layout.rows[0]);
+                        }
+                    }
                 }
             }
 
@@ -1158,20 +1190,13 @@ impl TerminalRenderer {
                             theme.outline_variant,
                         )
                     };
-                    let glyph = ch.to_string();
-                    let layout = layout_text(
-                        [(
-                            glyph.as_str(),
-                            CellStyle {
-                                fg,
-                                ..CellStyle::default()
-                            },
-                        )],
-                        1,
-                        false,
-                        None,
-                    );
-                    paint_row(&mut self.back_buffer[y], scrollbar_x, &layout.rows[0]);
+                    self.back_buffer[y][scrollbar_x] = CellState {
+                        content: CellContent::Grapheme(ch.into()),
+                        style: CellStyle {
+                            fg,
+                            ..CellStyle::default()
+                        },
+                    };
                 }
             }
         }
@@ -1300,6 +1325,10 @@ impl TerminalRenderer {
             let mut x = 0;
             while x < row.len() {
                 let width = match &row[x].content {
+                    CellContent::Grapheme(text) if text.is_single_ascii() => {
+                        x += 1;
+                        continue;
+                    }
                     CellContent::Grapheme(text) => text.width(),
                     CellContent::Continuation => 0,
                 };
@@ -1334,11 +1363,8 @@ impl TerminalRenderer {
         // once, so a supporting terminal presents the frame tear-free.
         // Capability-gated by the caller; unsupported terminals never see
         // these bytes.
-        let mut byte_count = 0_u64;
-        let mut writer = io::BufWriter::new(CountingWriter {
-            inner: stdout,
-            bytes: &mut byte_count,
-        });
+        self.frame_buf.clear();
+        let writer = &mut self.frame_buf;
         if self.sync_output {
             writer.write_all(SYNC_BSU)?;
         }
@@ -1452,11 +1478,9 @@ impl TerminalRenderer {
         if self.sync_output {
             writer.write_all(SYNC_ESU)?;
         }
-        writer.flush()?;
-        // BufWriter's Drop would keep the counter borrow alive to the end of
-        // the scope; drop it explicitly so the frame's byte total is readable.
-        drop(writer);
-        self.last_frame_bytes = byte_count;
+        stdout.write_all(&self.frame_buf)?;
+        stdout.flush()?;
+        self.last_frame_bytes = self.frame_buf.len() as u64;
         self.front_buffer.clone_from(&self.back_buffer);
         self.invalidated = false;
         self.last_cursor_position = Some(cursor_position);
@@ -3895,7 +3919,7 @@ mod tests {
     fn assert_transcript_rail_first(row: &[super::CellState], rail: &str) {
         let rail_column = row
             .iter()
-            .position(|cell| cell.content == super::CellContent::Grapheme(rail.to_owned()));
+            .position(|cell| cell.content == super::CellContent::Grapheme(rail.into()));
         assert_eq!(
             rail_column,
             Some(0),
@@ -4045,7 +4069,7 @@ mod tests {
         let row = ">▐ header"
             .chars()
             .map(|glyph| super::CellState {
-                content: super::CellContent::Grapheme(glyph.to_string()),
+                content: super::CellContent::Grapheme(glyph.into()),
                 style,
             })
             .collect::<Vec<_>>();

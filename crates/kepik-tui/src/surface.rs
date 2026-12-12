@@ -184,10 +184,7 @@ impl<'a> Surface<'a> {
         if width == 0 || x >= row.len() {
             return 0;
         }
-        let layout = layout_text(runs.iter().copied(), width, false, None);
-        let painted = layout.rows[0].len().min(width);
-        paint_row(&mut row[x..x + width], 0, &layout.rows[0][..painted]);
-        painted
+        paint_single_line_runs(row, x, width, runs)
     }
 
     /// Draw a horizontal seam across `rect` at row `y` (inside the rect).
@@ -198,7 +195,7 @@ impl<'a> Surface<'a> {
         }
         let ch = structural_glyph(self.glyph, '─', '-');
         let cell = CellState {
-            content: CellContent::Grapheme(ch.to_string()),
+            content: CellContent::Grapheme(ch.into()),
             style,
         };
         for x in rect.x..rect.right() {
@@ -213,7 +210,7 @@ impl<'a> Surface<'a> {
     pub(crate) fn rail(&mut self, x: usize, y: usize, height: usize, style: CellStyle) {
         let ch = structural_glyph(self.glyph, '┃', '|');
         let cell = CellState {
-            content: CellContent::Grapheme(ch.to_string()),
+            content: CellContent::Grapheme(ch.into()),
             style,
         };
         if x >= self.width {
@@ -229,9 +226,153 @@ impl<'a> Surface<'a> {
     }
 }
 
+const INLINE_GRAPHEME_MAX: usize = 15;
+
+/// Inline-first UTF-8 grapheme storage for terminal cells.
+///
+/// Stores up to 15 UTF-8 bytes inline on the stack (covering all ASCII, CJK,
+/// box-drawing, spinner, and almost all emoji/combining clusters) with zero
+/// heap allocations, falling back to `Box<str>` only for longer clusters.
+#[derive(Clone)]
+pub(crate) enum GraphemeText {
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_GRAPHEME_MAX],
+    },
+    Heap(Box<str>),
+}
+
+impl GraphemeText {
+    pub(crate) const SPACE: Self = Self::ascii(b' ');
+
+    #[inline]
+    pub(crate) const fn ascii(byte: u8) -> Self {
+        let mut bytes = [0u8; INLINE_GRAPHEME_MAX];
+        bytes[0] = byte;
+        Self::Inline { len: 1, bytes }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, bytes } => {
+                // SAFETY: `GraphemeText::Inline` is only constructed from valid
+                // UTF-8 (`str`, `char`, or 7-bit ASCII byte).
+                std::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("")
+            }
+            Self::Heap(text) => text,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_single_ascii(&self) -> bool {
+        matches!(self, Self::Inline { len: 1, bytes } if bytes[0] < 0x80)
+    }
+}
+
+impl std::ops::Deref for GraphemeText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Debug for GraphemeText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for GraphemeText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for GraphemeText {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Inline {
+                    len: a_len,
+                    bytes: a_bytes,
+                },
+                Self::Inline {
+                    len: b_len,
+                    bytes: b_bytes,
+                },
+            ) => a_len == b_len && a_bytes[..usize::from(*a_len)] == b_bytes[..usize::from(*b_len)],
+            _ => self.as_str() == other.as_str(),
+        }
+    }
+}
+
+impl Eq for GraphemeText {}
+
+impl PartialEq<str> for GraphemeText {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for GraphemeText {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for GraphemeText {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl From<&str> for GraphemeText {
+    #[inline]
+    fn from(value: &str) -> Self {
+        let src = value.as_bytes();
+        if src.len() <= INLINE_GRAPHEME_MAX {
+            let mut bytes = [0u8; INLINE_GRAPHEME_MAX];
+            bytes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(value.into())
+        }
+    }
+}
+
+impl From<String> for GraphemeText {
+    #[inline]
+    fn from(value: String) -> Self {
+        if value.len() <= INLINE_GRAPHEME_MAX {
+            Self::from(value.as_str())
+        } else {
+            Self::Heap(value.into_boxed_str())
+        }
+    }
+}
+
+impl From<char> for GraphemeText {
+    #[inline]
+    fn from(value: char) -> Self {
+        let mut bytes = [0u8; INLINE_GRAPHEME_MAX];
+        let len = value.encode_utf8(&mut bytes).len() as u8;
+        Self::Inline { len, bytes }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CellContent {
-    Grapheme(String),
+    Grapheme(GraphemeText),
     /// Occupied by the preceding lead grapheme; never written to the terminal.
     Continuation,
 }
@@ -269,12 +410,55 @@ pub(crate) struct CellState {
 }
 
 impl CellState {
+    #[inline]
     pub(crate) fn blank(style: CellStyle) -> Self {
         Self {
-            content: CellContent::Grapheme(" ".into()),
+            content: CellContent::Grapheme(GraphemeText::SPACE),
             style,
         }
     }
+}
+
+#[inline]
+pub(crate) fn is_printable_ascii(text: &str) -> bool {
+    text.bytes().all(|b| (0x20..=0x7E).contains(&b))
+}
+
+/// Fast single-line painter for styled runs. When all runs are printable ASCII,
+/// writes cells directly into `target[x..x + width]` with zero allocations;
+/// otherwise delegates to `layout_text` to preserve exact grapheme, combining,
+/// tab, and control-character sanitization semantics.
+pub(crate) fn paint_single_line_runs(
+    target: &mut [CellState],
+    x: usize,
+    width: usize,
+    runs: &[(&str, CellStyle)],
+) -> usize {
+    let available = width.min(target.len().saturating_sub(x));
+    if available == 0 {
+        return 0;
+    }
+    if runs.iter().all(|(text, _)| is_printable_ascii(text)) {
+        let mut col = 0;
+        let dest = &mut target[x..x + available];
+        for &(text, style) in runs {
+            for &byte in text.as_bytes() {
+                if col >= available {
+                    return col;
+                }
+                dest[col] = CellState {
+                    content: CellContent::Grapheme(GraphemeText::ascii(byte)),
+                    style,
+                };
+                col += 1;
+            }
+        }
+        return col;
+    }
+    let layout = layout_text(runs.iter().copied(), available, false, None);
+    let painted = layout.rows[0].len().min(available);
+    paint_row(&mut target[x..x + available], 0, &layout.rows[0][..painted]);
+    painted
 }
 
 impl Default for CellState {

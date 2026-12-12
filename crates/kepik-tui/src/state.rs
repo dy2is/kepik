@@ -1048,6 +1048,12 @@ pub struct ViewState {
     /// Presentation only: the header paints its shortened form when present
     /// and stays silent when the daemon did not report one.
     pub session_id: Option<String>,
+    /// Nesting depth for batched layout updates (replay or burst stream drain).
+    /// While > 0, `reflow_from` records the earliest dirty entry index and
+    /// defers wrapping/markdown work until `end_layout_batch`.
+    layout_batch_depth: usize,
+    deferred_reflow_from: Option<usize>,
+    deferred_content_changed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1118,6 +1124,9 @@ impl ViewState {
             tool_groups_expanded: false,
             glyph_tier: crate::capability::GlyphTier::UnicodeSafe,
             session_id: None,
+            layout_batch_depth: 0,
+            deferred_reflow_from: None,
+            deferred_content_changed: false,
         };
         state.recompute_layout(&Theme::load());
         state
@@ -1585,6 +1594,30 @@ impl ViewState {
         self.sticky_scroll = true;
         self.pending_new_content = 0;
         self.clear_find();
+        if self.layout_batch_depth > 0 {
+            self.deferred_reflow_from = Some(0);
+        }
+    }
+
+    /// Coalesce consecutive transcript mutations (replay or burst daemon
+    /// frames) into a single suffix reflow when `end_layout_batch` runs.
+    pub(crate) fn begin_layout_batch(&mut self) {
+        self.layout_batch_depth = self.layout_batch_depth.saturating_add(1);
+    }
+
+    /// Flush any deferred reflow accumulated since the matching
+    /// `begin_layout_batch`.
+    pub(crate) fn end_layout_batch(&mut self, theme: &Theme) {
+        if self.layout_batch_depth == 0 {
+            return;
+        }
+        self.layout_batch_depth -= 1;
+        if self.layout_batch_depth == 0 {
+            if let Some(first) = self.deferred_reflow_from.take() {
+                let content_changed = std::mem::take(&mut self.deferred_content_changed);
+                self.reflow_from(first, theme, content_changed);
+            }
+        }
     }
 
     /// Toggle the local summary surface without touching any durable or
@@ -1900,7 +1933,42 @@ impl ViewState {
         ambient_motion: bool,
         deterministic: bool,
     ) -> bool {
+        if deterministic && self.timed_cards.is_empty() {
+            return false;
+        }
         let width = self.card_width();
+        if !deterministic {
+            let mut matched_cached = 0usize;
+            let mut needs_rebuild = false;
+            for entry in &self.entries {
+                if !matches!(entry.kind, EntryKind::Activity { marker } if marker != '~') {
+                    continue;
+                }
+                let expanded = self.card_body_visible(entry);
+                let source = TimedCardSource::of(entry);
+                if source.running {
+                    needs_rebuild = true;
+                    break;
+                }
+                if let Some(cached) = self.timed_cards.get(&entry.id) {
+                    if cached.width == width
+                        && cached.expanded == expanded
+                        && cached.source == source
+                    {
+                        matched_cached += 1;
+                    } else {
+                        needs_rebuild = true;
+                        break;
+                    }
+                } else if reducer.has_tool_timing(&entry.id) {
+                    needs_rebuild = true;
+                    break;
+                }
+            }
+            if !needs_rebuild && matched_cached == self.timed_cards.len() {
+                return false;
+            }
+        }
         let mut next: HashMap<String, TimedCardRows> = HashMap::new();
         for entry in &self.entries {
             let marker = match entry.kind {
@@ -1983,6 +2051,14 @@ impl ViewState {
     /// Entries before `first` retain their parsed/wrapped rows. Any width or
     /// palette change invalidates the whole layout, not the source ledger.
     fn reflow_from(&mut self, first: usize, theme: &Theme, content_changed: bool) {
+        if self.layout_batch_depth > 0 {
+            self.deferred_reflow_from = Some(
+                self.deferred_reflow_from
+                    .map_or(first, |prev| prev.min(first)),
+            );
+            self.deferred_content_changed |= content_changed;
+            return;
+        }
         let previous_total_lines = self.total_lines;
         let was_sticky = self.sticky_scroll;
         let old_anchor = (!was_sticky)

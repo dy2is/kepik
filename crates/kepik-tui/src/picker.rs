@@ -95,7 +95,7 @@ pub(crate) fn island_frame(surface: &mut Surface<'_>, rect: Rect, style: CellSty
     let horizontal = structural_glyph(surface.glyph(), '─', '-');
     let vertical = structural_glyph(surface.glyph(), '│', '|');
     let cell = |ch: char| CellState {
-        content: CellContent::Grapheme(ch.to_string()),
+        content: CellContent::Grapheme(ch.into()),
         style,
     };
     let put = |surface: &mut Surface<'_>, x: usize, y: usize, ch: char| {

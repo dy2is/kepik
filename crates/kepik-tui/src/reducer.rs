@@ -3331,10 +3331,19 @@ impl ProjectionReducer {
     pub fn reduce_replay(&mut self, events: &[WireEvent], view: &mut ViewState, theme: &Theme) {
         let was_in_replay = self.in_replay_mode;
         self.in_replay_mode = true;
+        view.begin_layout_batch();
         for event in events {
             self.reduce(event, view, theme);
         }
+        view.end_layout_batch(theme);
         self.in_replay_mode = was_in_replay;
+    }
+
+    /// Whether the reducer recorded client-observed timing for this activity entry.
+    pub(crate) fn has_tool_timing(&self, entry_id: &str) -> bool {
+        entry_id
+            .strip_prefix("activity:")
+            .is_some_and(|id| self.tool_timings.contains_key(id))
     }
 
     /// Render a tool card with this session's observations. This is a paint

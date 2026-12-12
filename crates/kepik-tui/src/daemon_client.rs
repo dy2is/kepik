@@ -7,11 +7,14 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::env;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 /// Daemon transport with exactly one reader and one ordered writer.
 ///
@@ -22,6 +25,7 @@ pub struct DaemonClient {
     endpoint: String,
     outgoing: mpsc::Sender<Message>,
     incoming: mpsc::Receiver<ClientFrame>,
+    inbox_notify: Arc<Notify>,
     deferred: VecDeque<ClientFrame>,
     next_id: u64,
     connected: bool,
@@ -165,21 +169,29 @@ pub enum ClientFrame {
 impl DaemonClient {
     pub async fn connect(endpoint: &str) -> io::Result<Self> {
         let url = normalize_endpoint(endpoint)?;
-        let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url.clone()))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon connect timed out"))?
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let (socket, _) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_async_with_config(url.clone(), None, true),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon connect timed out"))?
+        .map_err(|error| io::Error::other(error.to_string()))?;
         let (mut writer, mut reader) = socket.split();
         let (outgoing, mut outgoing_rx) = mpsc::channel::<Message>(OUTBOX_CAPACITY);
         let (incoming, incoming_rx) = mpsc::channel::<ClientFrame>(INBOX_CAPACITY);
+        let inbox_notify = Arc::new(Notify::new());
+        let reader_notify = Arc::clone(&inbox_notify);
         let transport = tokio::spawn(async move {
             // Either half ending tears down the other. A failed writer must
             // wake an RPC waiting on the reader; reconnect must not leave an
             // idle reader task holding the previous socket alive.
             let peer_closed = tokio::select! {
                 () = write_loop(&mut writer, &mut outgoing_rx) => false,
-                peer_closed = read_loop(&mut reader, &incoming) => peer_closed,
+                peer_closed = read_loop(&mut reader, &incoming, &reader_notify) => peer_closed,
             };
+            // Wake any UI waiter once on transport close so disconnect state
+            // is observed without waiting for an idle tick.
+            reader_notify.notify_one();
             if peer_closed {
                 // Tungstenite queues the close reply when it reads Close.
                 // Reunite to discard any unsent item in the split sink, then
@@ -192,6 +204,7 @@ impl DaemonClient {
             endpoint: url,
             outgoing,
             incoming: incoming_rx,
+            inbox_notify,
             deferred: VecDeque::new(),
             next_id: 1,
             connected: true,
@@ -466,6 +479,20 @@ impl DaemonClient {
         !self.deferred.is_empty() || !self.incoming.is_empty()
     }
 
+    /// Wait until a daemon frame is ready to drain or the transport signals an
+    /// arrival/close edge. Registers the coalescing waiter before checking
+    /// `has_pending_frames()` so concurrent enqueues cannot be lost and an
+    /// empty closed inbox never busy-spins.
+    pub async fn wait_for_frame(&self) {
+        let notified = self.inbox_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.has_pending_frames() {
+            return;
+        }
+        notified.await;
+    }
+
     pub fn poll_frames(&mut self) -> Vec<ClientFrame> {
         let mut frames = if self.has_pending_frames() {
             Vec::with_capacity(POLL_FRAME_BUDGET)
@@ -512,6 +539,7 @@ impl DaemonClient {
             endpoint: DEFAULT_DAEMON_ENDPOINT.to_owned(),
             outgoing,
             incoming: incoming_rx,
+            inbox_notify: Arc::new(Notify::new()),
             deferred: deferred.into(),
             next_id: 1,
             // Model a graceful stop: the transport has ended but polling
@@ -588,7 +616,11 @@ where
     }
 }
 
-async fn read_loop<R>(mut reader: R, incoming: &mpsc::Sender<ClientFrame>) -> bool
+async fn read_loop<R>(
+    mut reader: R,
+    incoming: &mpsc::Sender<ClientFrame>,
+    inbox_notify: &Notify,
+) -> bool
 where
     R: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
@@ -601,6 +633,7 @@ where
                 let _ = incoming.try_send(ClientFrame::TransportNotice(format!(
                     "daemon read error: {error}"
                 )));
+                inbox_notify.notify_one();
                 break;
             }
         };
@@ -635,8 +668,10 @@ where
             let _ = incoming.try_send(ClientFrame::TransportNotice(
                 "daemon inbox is full; reconnect to replay authoritative state".into(),
             ));
+            inbox_notify.notify_one();
             break;
         }
+        inbox_notify.notify_one();
     }
     false
 }
@@ -1464,6 +1499,7 @@ mod tests {
             endpoint: DEFAULT_DAEMON_ENDPOINT.to_owned(),
             outgoing,
             incoming: incoming_rx,
+            inbox_notify: Arc::new(Notify::new()),
             deferred,
             next_id: 1,
             connected: true,
@@ -1516,6 +1552,7 @@ mod tests {
             endpoint: DEFAULT_DAEMON_ENDPOINT.to_owned(),
             outgoing,
             incoming: incoming_rx,
+            inbox_notify: Arc::new(Notify::new()),
             deferred: VecDeque::from([buffered_event(0), buffered_event(1)]),
             next_id: 1,
             connected: true,
@@ -1544,6 +1581,7 @@ mod tests {
             endpoint: DEFAULT_DAEMON_ENDPOINT.to_owned(),
             outgoing,
             incoming: incoming_rx,
+            inbox_notify: Arc::new(Notify::new()),
             deferred: VecDeque::new(),
             next_id: 1,
             connected: true,
