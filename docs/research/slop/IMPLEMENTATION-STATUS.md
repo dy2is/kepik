@@ -15,7 +15,7 @@ runtime. This file records sequencing and evidence only.
 | Cluster | Current state | Consequence |
 |---|---|---|
 | Q0 (K0) | Q0.1 partial (`kepik-devtools r1-lab` implemented; holdout & power plan open); Q0.2 partial; Q0.3 implemented (mechanism register + CI); Q0.4 implemented as a machine-checked symptom matrix | Offline A/A + negative-control R1 lab (`kepik.r1-lab/1`) is pure measurement only; holdout governance and power plan remain open and no blocking gate precedes calibrated baselines |
-| QA (KA) | QA1–QA5 partial substrate only (no engine gate); QA6 partial; QA7 partial. `ChangeSet` (`change_set.rs`, `uncertain_paths`, `is_protected_oracle_path`) and `CheckReceipt` freshness/verdict fold (`check_receipt.rs`, `CompletionEvidenceVerdict`) landed as deterministic core substrate wired into read-only `kepik quality report`; `CheckRunner` and the engine blocking gate are NOT wired | Completion cannot yet rely on independent engine receipts or an engine blocking gate; the substrate provides deterministic change-set binding, fail-closed uncertain-mutation blocking, and protected-path detection for the read-only fold and future gate |
+| QA (KA) | QA1–QA5 partial substrate only (no engine gate); QA6 partial; QA7 partial. `ChangeSet` (`change_set.rs`, `uncertain_paths`, `is_protected_oracle_path`) and `CheckReceipt` freshness/verdict fold (`check_receipt.rs`, `CompletionEvidenceVerdict`) landed as deterministic core substrate wired into read-only `kepik quality report`; engine-owned `CheckRunner` is implemented through the existing isolated bounded exec path; the engine blocking gate is NOT wired | The engine can now produce an independent digest-bound `CheckReceipt` on explicit invocation, but completion does not yet invoke it and no blocking engine gate exists; the substrate provides deterministic change-set binding, fail-closed uncertain-mutation blocking, and protected-path detection for the read-only fold and future gate |
 | QB (KB) | Not yet audited in code beyond the existing review seam | Do not present model review as evidence |
 | QC (KC) | QC1/QC3/QC5/QC6/QC8 partial; QC2/QC4/QC7 absent | Context and policy protections exist in pieces, not as one contract |
 | QD (KD) | QD1–QD4 absent | No mutation or structural gate may be claimed |
@@ -116,6 +116,7 @@ deterministic local check, so none adds a provider call. One removes them.
 | `quality.nonzero_collection` | 0 | Pure text predicate over an existing receipt. |
 | `quality.authoritative_exit_status` | 0 | Pure command-string predicate; no re-run of the command. |
 | `quality.change_set_and_receipt_freshness` | 0 | Pure deterministic journal fold over existing `write`/`edit` and `quality_check` rows; no model calls, no `exec`, no blocking gate. |
+| `quality.check_runner` | 0 | One explicitly requested, bounded, network-isolated local check through the existing `ProcessSupervisor`; no provider call. No blocking engine gate exists yet. |
 | `sandbox.journal_write_boundary` | 0 | Test-time only; no runtime path. |
 | `quality.symptom_matrix` evidence rule | 0 | Test-time only. |
 | `daemon.request_not_lost_mid_turn` | 0 | Refusal plus a durable queue item; no extra turn. |

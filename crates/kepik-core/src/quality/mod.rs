@@ -18,6 +18,7 @@
 
 pub mod change_set;
 pub mod check_receipt;
+pub mod check_runner;
 pub mod classify;
 pub mod row;
 pub mod schema;
@@ -32,6 +33,7 @@ pub use check_receipt::{
     fold_session_evidence, CheckReceipt, CheckReceiptError, CompletionEvidenceVerdict,
     SessionEvidenceFold,
 };
+pub use check_runner::{CheckRunResult, CheckRunner};
 pub use classify::{
     classify_diff, classify_task, intent_from_prompt, irreversible_effect, ClassifierInputs,
     IntentFacts, PostureFacts, TierDecision, WorkspaceFacts,

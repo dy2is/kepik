@@ -282,6 +282,30 @@
       "negative_control": "project_exec::missing_bwrap_fails_closed_without_host_fallback; project_exec::none_and_staged_scopes_refuse_exec_before_spawn",
       "cost": "M",
       "removal_condition": "Remove only if project builds retain equivalent engine-backed receipts, contained execution, network isolation, bounded process lifetime/output, and posture-negative controls without this mechanism."
+    },
+    {
+      "id": "quality.check_runner",
+      "owner": "kepik-core",
+      "contract": "The engine runs one verification command for the current ChangeSet only through the existing isolated SandboxConfig + ProcessSupervisor path. The resulting CheckReceipt carries the observed exit code, canonical collected-test judgement, authoritative-exit judgement, timestamps, and the exact ChangeSet digest. Uncertain changes, missing or failing Bubblewrap, timeout, cancellation, truncated output, zero collection, non-zero exit, and masked status fail closed and never verify; host execution is never a fallback.",
+      "paths": [
+        "crates/kepik-core/src/quality/check_runner.rs",
+        "crates/kepik-core/src/quality/check_receipt.rs",
+        "crates/kepik-core/tests/check_runner.rs"
+      ],
+      "tests": [
+        "check_runner::green_run_with_collected_tests_is_verified",
+        "check_runner::nonzero_exit_is_unverified_and_truthful",
+        "check_runner::zero_collected_is_unverified",
+        "check_runner::masked_pipe_is_not_verified",
+        "check_runner::timeout_is_unverified",
+        "check_runner::missing_bwrap_is_blocked_without_host_fallback",
+        "check_runner::further_edit_makes_the_receipt_stale",
+        "check_runner::uncertain_change_set_is_refused_before_spawn",
+        "check_runner::cancellation_is_blocked_before_spawn"
+      ],
+      "negative_control": "check_runner::missing_bwrap_is_blocked_without_host_fallback and check_runner::uncertain_change_set_is_refused_before_spawn prove that removing either fail-closed guard executes the forbidden workspace marker or changes the expected blocked result.",
+      "cost": "S",
+      "removal_condition": "Remove only when a replacement engine-owned runner preserves the same ChangeSet binding, reuse of canonical evidence predicates, isolated bounded executor, and fail-closed controls without adding a second process spawner."
     }
   ]
 }
