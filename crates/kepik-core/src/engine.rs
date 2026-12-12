@@ -2446,11 +2446,24 @@ impl Engine {
                         // legacy bytes bit-for-bit when the spine is off.
                         let stream = match &prepared {
                             Some(view) => {
+                                // Completed prior assistant turns recorded in the
+                                // journal may carry `thinking` / `thinking_signature`
+                                // for TUI `/thinking` display. Never replay unbound
+                                // prior assistant reasoning back over the wire — doing
+                                // so causes `validate_staged_message_fields` to fail
+                                // Turn 2+ on every reasoning model.
+                                let mut projection = view.projection.clone();
+                                for message in &mut projection.messages {
+                                    if message.role == "assistant" {
+                                        message.reasoning = None;
+                                        message.reasoning_signature = None;
+                                    }
+                                }
                                 self.client
                                     .stream_chat_projected(
                                         protocol,
                                         self.model.clone(),
-                                        &view.projection,
+                                        &projection,
                                         &request_options,
                                     )
                                     .await?
