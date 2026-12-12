@@ -238,6 +238,27 @@
       "negative_control": "r1_lab::tests::negative_control_failure_is_refused_fail_closed_and_writes_no_file",
       "cost": "S",
       "removal_condition": "Remove only when a successor offline measurement harness preserves clean-tree and out-of-repo fail-closed guarantees, HEAD pinning, A/A repeatability, negative-control separation checks, and zero-gate purity."
+    },
+    {
+      "id": "quality.change_set_and_receipt_freshness",
+      "owner": "kepik-core",
+      "contract": "ChangeSet folds workspace write/edit action and terminal receipts deterministically into change_set_sha256, fails closed into uncertain_paths on in-doubt mutations, and surfaces protected_touches for oracle/test/workflow/register paths. CheckReceipt::is_fresh_for binds exit_code==0, authoritative_exit_status (reusing memory::evidence), collected_count>0, and current change_set_sha256; CompletionEvidenceVerdict never folds missing, stale, zero-collected, or uncertain evidence to Verified.",
+      "paths": [
+        "crates/kepik-core/src/quality/change_set.rs",
+        "crates/kepik-core/src/quality/check_receipt.rs",
+        "crates/kepik-core/src/quality/mod.rs",
+        "crates/kepik-cli/src/quality.rs"
+      ],
+      "tests": [
+        "quality::change_set::tests::deterministic_fold_from_write_and_edit_journal_rows",
+        "quality::change_set::tests::protected_oracle_paths_are_detected_and_surfaced",
+        "quality::check_receipt::tests::clean_change_set_with_fresh_authoritative_receipt_is_verified",
+        "quality::check_receipt::tests::fold_session_evidence_over_real_journal_rows",
+        "quality::tests::report_folds_change_set_protected_touches_and_check_freshness"
+      ],
+      "negative_control": "quality::check_receipt::tests::subsequent_edit_invalidates_older_check_receipt, quality::check_receipt::tests::uncertain_mutation_blocks_even_with_green_check_receipt, quality::check_receipt::tests::zero_or_missing_collected_count_is_unverified, quality::check_receipt::tests::non_authoritative_exit_status_or_piped_command_is_unverified",
+      "cost": "S",
+      "removal_condition": "Remove only when an engine-owned completion gate and CheckRunner supersede this substrate with equivalent change-set binding, fail-closed uncertain-mutation blocking, protected-oracle detection, and zero-collection/authoritative-exit invariants."
     }
   ]
 }

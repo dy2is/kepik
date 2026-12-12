@@ -16,12 +16,22 @@
 //! `docs/research/slop/mechanism-register.json`.
 #![allow(dead_code)]
 
+pub mod change_set;
+pub mod check_receipt;
 pub mod classify;
 pub mod row;
 pub mod schema;
 pub mod tier;
 pub mod verdict;
 
+pub use change_set::{
+    canonicalize_relative_path, is_protected_oracle_path, ChangeEntry, ChangeSet, MutationKind,
+    MutationReceipt, MutationReceiptOutcome, ProtectedPathPolicy,
+};
+pub use check_receipt::{
+    fold_session_evidence, CheckReceipt, CheckReceiptError, CompletionEvidenceVerdict,
+    SessionEvidenceFold,
+};
 pub use classify::{
     classify_diff, classify_task, intent_from_prompt, irreversible_effect, ClassifierInputs,
     IntentFacts, PostureFacts, TierDecision, WorkspaceFacts,

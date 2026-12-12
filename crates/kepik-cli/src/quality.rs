@@ -13,7 +13,8 @@
 
 use kepik_core::quality::schema::{QUALITY_CLASSIFY_SCHEMA, QUALITY_SESSION_REPORT_SCHEMA};
 use kepik_core::quality::{
-    classify_diff, is_quality_kind, VerdictRow, CLASSIFIER_VERSION, QUALITY_POLICY_VERSION,
+    classify_diff, fold_session_evidence, is_quality_kind, CheckReceipt, VerdictRow,
+    CLASSIFIER_VERSION, QUALITY_POLICY_VERSION,
 };
 use kepik_core::Journal;
 use serde_json::{json, Value};
@@ -320,14 +321,25 @@ pub(crate) fn fold_report(
             }),
         })
         .collect::<Vec<_>>();
+    let evidence = fold_session_evidence(events);
     let checks = checks
         .iter()
         .map(|event| {
-            json!({
+            let mut item = json!({
                 "turn_id": event.get("turn_id").cloned().unwrap_or(Value::Null),
                 "check": event.get("check").cloned().unwrap_or(Value::Null),
                 "status": event.get("status").cloned().unwrap_or(Value::Null),
-            })
+            });
+            if let Ok(receipt) = CheckReceipt::from_journal_event(event) {
+                item["check_id"] = json!(receipt.check_id);
+                item["command"] = json!(receipt.command);
+                item["exit_code"] = json!(receipt.exit_code);
+                item["collected_count"] = json!(receipt.collected_count);
+                item["change_set_sha256"] = json!(receipt.change_set_sha256);
+                item["authoritative_exit_status"] = json!(receipt.authoritative_exit_status);
+                item["fresh"] = json!(receipt.is_fresh_for(&evidence.change_set));
+            }
+            item
         })
         .collect::<Vec<_>>();
     let usage = fold_usage(events);
@@ -348,6 +360,13 @@ pub(crate) fn fold_report(
         "verdict": verdict,
         "verdicts": verdicts,
         "checks": checks,
+        "change_set": {
+            "change_set_sha256": evidence.change_set.change_set_sha256,
+            "touched_paths": evidence.change_set.touched_paths(),
+            "uncertain_paths": evidence.change_set.uncertain_paths,
+            "protected_touches": evidence.change_set.protected_touches,
+        },
+        "completion_evidence": evidence.completion_verdict,
         "usage": usage,
         "verdict_hash": verdict_hash,
         "event_count": events.len(),
@@ -733,5 +752,114 @@ mod tests {
             "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n"
         ));
         assert!(looks_like_diff("--- a/a.rs\n+++ b/a.rs\n"));
+    }
+
+    #[test]
+    fn report_folds_change_set_protected_touches_and_check_freshness() {
+        let mut events = vec![
+            plan("t2", "auto"),
+            event(
+                "action",
+                json!({
+                    "call_id": "c1",
+                    "tool": "edit",
+                    "arguments": {"path": "crates/kepik-core/tests/anti_slop_register.rs", "old_str": "a", "new_str": "b"},
+                    "executed": false,
+                }),
+            ),
+            event(
+                "tool_result",
+                json!({
+                    "call_id": "c1",
+                    "tool": "edit",
+                    "status": "succeeded",
+                    "executed": true,
+                    "action_id": "ev:0",
+                }),
+            ),
+        ];
+        let initial_report = fold_report("s1", &events, None);
+        let digest = initial_report["change_set"]["change_set_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            initial_report["change_set"]["protected_touches"],
+            json!(["crates/kepik-core/tests/anti_slop_register.rs"])
+        );
+        assert_eq!(initial_report["completion_evidence"]["state"], "unverified");
+
+        events.push(event(
+            "quality_check",
+            json!({
+                "turn_id": "t1",
+                "check_id": "check:cargo-test",
+                "command": "cargo test -p kepik-core --locked",
+                "exit_code": 0,
+                "collected_count": 5,
+                "change_set_sha256": digest,
+                "authoritative_exit_status": true,
+                "started_at": 100,
+                "finished_at": 200,
+            }),
+        ));
+        let verified_report = fold_report("s1", &events, None);
+        assert_eq!(verified_report["completion_evidence"]["state"], "verified");
+        assert_eq!(verified_report["checks"][0]["fresh"], true);
+
+        // Subsequent edit makes the earlier check receipt stale -> unverified.
+        events.push(event(
+            "action",
+            json!({
+                "call_id": "c2",
+                "tool": "write",
+                "arguments": {"path": "src/lib.rs", "content": "pub fn changed() {}"},
+                "executed": false,
+            }),
+        ));
+        events.push(event(
+            "tool_result",
+            json!({
+                "call_id": "c2",
+                "tool": "write",
+                "status": "succeeded",
+                "executed": true,
+                "action_id": "ev:0",
+            }),
+        ));
+        let stale_report = fold_report("s1", &events, None);
+        assert_eq!(stale_report["completion_evidence"]["state"], "unverified");
+        assert_eq!(stale_report["checks"][0]["fresh"], false);
+    }
+
+    #[test]
+    fn report_blocks_completion_evidence_on_uncertain_mutation() {
+        let events = vec![
+            plan("t2", "auto"),
+            event(
+                "action",
+                json!({
+                    "call_id": "c1",
+                    "tool": "write",
+                    "arguments": {"path": "src/lib.rs", "content": "pub fn x() {}"},
+                    "executed": false,
+                }),
+            ),
+            event(
+                "effect_started",
+                json!({
+                    "call_id": "c1",
+                    "tool": "write",
+                    "action_id": "ev:0",
+                    "executed": true,
+                }),
+            ),
+        ];
+        let report = fold_report("s1", &events, None);
+        assert_eq!(report["completion_evidence"]["state"], "blocked");
+        assert_eq!(
+            report["change_set"]["uncertain_paths"],
+            json!(["src/lib.rs"])
+        );
     }
 }

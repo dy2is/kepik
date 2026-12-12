@@ -15,7 +15,7 @@ runtime. This file records sequencing and evidence only.
 | Cluster | Current state | Consequence |
 |---|---|---|
 | Q0 (K0) | Q0.1 partial (`kepik-devtools r1-lab` implemented; holdout & power plan open); Q0.2 partial; Q0.3 implemented (mechanism register + CI); Q0.4 implemented as a machine-checked symptom matrix | Offline A/A + negative-control R1 lab (`kepik.r1-lab/1`) is pure measurement only; holdout governance and power plan remain open and no blocking gate precedes calibrated baselines |
-| QA (KA) | QA1–QA5 absent; QA6 partial; QA7 partial. The Phase 1 quality core (`kepik-core/src/quality/`) is ported with a read-only CLI fold (`kepik quality`); the engine gate is not wired | Completion cannot yet rely on independent engine receipts; the ported core is an interface, not a gate |
+| QA (KA) | QA1–QA5 partial substrate only (no engine gate); QA6 partial; QA7 partial. `ChangeSet` (`change_set.rs`, `uncertain_paths`, `is_protected_oracle_path`) and `CheckReceipt` freshness/verdict fold (`check_receipt.rs`, `CompletionEvidenceVerdict`) landed as deterministic core substrate wired into read-only `kepik quality report`; `CheckRunner` and the engine blocking gate are NOT wired | Completion cannot yet rely on independent engine receipts or an engine blocking gate; the substrate provides deterministic change-set binding, fail-closed uncertain-mutation blocking, and protected-path detection for the read-only fold and future gate |
 | QB (KB) | Not yet audited in code beyond the existing review seam | Do not present model review as evidence |
 | QC (KC) | QC1/QC3/QC5/QC6/QC8 partial; QC2/QC4/QC7 absent | Context and policy protections exist in pieces, not as one contract |
 | QD (KD) | QD1–QD4 absent | No mutation or structural gate may be claimed |
@@ -54,8 +54,14 @@ after compatibility and trust-boundary review; it is not treated as shipped.
    writes one hash-pinned JSON file strictly outside the repo. Holdout
    governance, power plan, and multi-task corpus calibration remain open; no
    blocking gate precedes them.
-4. **QA7/QA5 — effect/change truth**: make every effect observable and fold a
-   cumulative change set before attempting receipt semantics.
+4. **QA (Block 2 Slice 1) — deterministic evidence substrate**: `ChangeSet`
+   (`crates/kepik-core/src/quality/change_set.rs`), protected oracle/test/gate
+   path detection (`is_protected_oracle_path`, `protected_touches`), and
+   `CheckReceipt` freshness binding + `CompletionEvidenceVerdict`
+   (`crates/kepik-core/src/quality/check_receipt.rs`) landed as pure
+   deterministic core substrate wired into read-only `kepik quality report`
+   (`quality.change_set_and_receipt_freshness`). `CheckRunner`, `exec`, and the
+   engine blocking gate remain unimplemented/unwired.
 5. **QA3/QA1/QA2 — independent evidence**: delete text-pattern verification,
    add fresh engine receipts, then protect tests/gates and add pristine regrade.
 6. **QA4/QA6/QB — completion honesty**: typed claims, claim/evidence matrix,
@@ -109,6 +115,7 @@ deterministic local check, so none adds a provider call. One removes them.
 | `engine.no_progress_detector` | 0 | **8 → 3 requests** on an exact-repeat loop (5 fewer, 62.5%). `engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress` asserts exactly 3; the negative control `changing_arguments_is_progress_not_a_loop` asserts a progressing turn still reaches its 8-step cap, so the saving is not bought by ending legitimate work early. |
 | `quality.nonzero_collection` | 0 | Pure text predicate over an existing receipt. |
 | `quality.authoritative_exit_status` | 0 | Pure command-string predicate; no re-run of the command. |
+| `quality.change_set_and_receipt_freshness` | 0 | Pure deterministic journal fold over existing `write`/`edit` and `quality_check` rows; no model calls, no `exec`, no blocking gate. |
 | `sandbox.journal_write_boundary` | 0 | Test-time only; no runtime path. |
 | `quality.symptom_matrix` evidence rule | 0 | Test-time only. |
 | `daemon.request_not_lost_mid_turn` | 0 | Refusal plus a durable queue item; no extra turn. |
