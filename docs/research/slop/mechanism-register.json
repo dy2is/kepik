@@ -220,6 +220,24 @@
       "negative_control": "m6_sandbox::real_bwrap_refuses_journal_mutation_and_the_engine_bytes_survive: binding the state tree writable kills the test at the visibility probe (exit 30) and, with that probe removed, at the fabricated-append probe (exit 31). The in-sandbox positive control must still write into the workspace, so a sandbox that broke every command cannot pass.",
       "cost": "S",
       "removal_condition": "Remove only when a replacement containment test attempts the same five mutation classes against the real sandbox and additionally proves the journal-integrity audit detects an out-of-band row, closing the same-uid residual risk this test records."
+    },
+    {
+      "id": "devtools.r1_lab",
+      "owner": "kepik-devtools",
+      "contract": "kepik-devtools r1-lab is a pure-measurement offline lab (never a blocking gate): it refuses dirty git working trees, pins HEAD via git rev-parse HEAD, runs A/A pairs (2 runs each) of the repeating-effect loop arm and the progressing negative-control arm against Engine over an ephemeral loopback fixture with zero external network calls, fails closed if A/A runs diverge or negative control fails to separate, and writes one hash-pinned JSON evidence file (kepik.r1-lab/1) strictly outside the repository.",
+      "paths": [
+        "crates/kepik-devtools/src/r1_lab.rs",
+        "crates/kepik-devtools/src/support.rs",
+        "crates/kepik-devtools/src/bin/kepik_devtools.rs"
+      ],
+      "tests": [
+        "r1_lab::tests::clean_temp_git_repo_succeeds_and_writes_hash_pinned_evidence_outside_repo",
+        "r1_lab::tests::dirty_temp_git_repo_is_refused_fail_closed_and_writes_no_file",
+        "r1_lab::tests::output_path_inside_repo_is_refused_fail_closed"
+      ],
+      "negative_control": "r1_lab::tests::negative_control_failure_is_refused_fail_closed_and_writes_no_file",
+      "cost": "S",
+      "removal_condition": "Remove only when a successor offline measurement harness preserves clean-tree and out-of-repo fail-closed guarantees, HEAD pinning, A/A repeatability, negative-control separation checks, and zero-gate purity."
     }
   ]
 }

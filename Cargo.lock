@@ -847,12 +847,14 @@ dependencies = [
 name = "kepik-devtools"
 version = "0.6.0"
 dependencies = [
+ "kepik-core",
  "regex",
  "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

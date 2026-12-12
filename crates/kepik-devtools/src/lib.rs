@@ -12,3 +12,4 @@ pub mod fixture_scan;
 pub mod fixture_scan_contract;
 pub mod model_evidence;
 pub mod pty_bench;
+pub mod r1_lab;

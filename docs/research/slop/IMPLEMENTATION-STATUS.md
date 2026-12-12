@@ -14,7 +14,7 @@ runtime. This file records sequencing and evidence only.
 
 | Cluster | Current state | Consequence |
 |---|---|---|
-| Q0 (K0) | Q0.2 partial; Q0.3 implemented (mechanism register + CI); Q0.4 implemented as a machine-checked symptom matrix; Q0.1 absent | The remaining measurement work is the clean-tree R1 lab in `kepik-devtools` and holdout; no blocking gate may precede it |
+| Q0 (K0) | Q0.1 partial (`kepik-devtools r1-lab` implemented; holdout & power plan open); Q0.2 partial; Q0.3 implemented (mechanism register + CI); Q0.4 implemented as a machine-checked symptom matrix | Offline A/A + negative-control R1 lab (`kepik.r1-lab/1`) is pure measurement only; holdout governance and power plan remain open and no blocking gate precedes calibrated baselines |
 | QA (KA) | QA1–QA5 absent; QA6 partial; QA7 partial. The Phase 1 quality core (`kepik-core/src/quality/`) is ported with a read-only CLI fold (`kepik quality`); the engine gate is not wired | Completion cannot yet rely on independent engine receipts; the ported core is an interface, not a gate |
 | QB (KB) | Not yet audited in code beyond the existing review seam | Do not present model review as evidence |
 | QC (KC) | QC1/QC3/QC5/QC6/QC8 partial; QC2/QC4/QC7 absent | Context and policy protections exist in pieces, not as one contract |
@@ -45,9 +45,15 @@ after compatibility and trust-boundary review; it is not treated as shipped.
    Current honest counts over the 64 symptoms: 1 row `addressed`, 6 `partial`,
    35 `deferred`, 1 `out-of-scope`. Every `addressed`/`partial` row names the
    test that proves it and states its own limit.
-3. **Q0.1 (K0.1) — clean-tree offline R1 lab**: A/A, negative controls, holdout
-   governance, power plan, and cost telemetry in `kepik-devtools`. Not yet implemented. No
-   blocking gate may precede it.
+3. **Q0.1 (K0.1) — clean-tree offline R1 lab**: `kepik-devtools r1-lab`
+   (`crates/kepik-devtools/src/r1_lab.rs`, schema `kepik.r1-lab/1`) is
+   implemented as pure offline measurement: it refuses dirty trees, pins
+   `HEAD`, runs A/A pairs of the repeating-effect loop arm and progressing
+   negative-control arm against `Engine` over a loopback fixture (0 network
+   calls), refuses A/A divergence or failed negative-control separation, and
+   writes one hash-pinned JSON file strictly outside the repo. Holdout
+   governance, power plan, and multi-task corpus calibration remain open; no
+   blocking gate precedes them.
 4. **QA7/QA5 — effect/change truth**: make every effect observable and fold a
    cumulative change set before attempting receipt semantics.
 5. **QA3/QA1/QA2 — independent evidence**: delete text-pattern verification,
@@ -110,9 +116,10 @@ deterministic local check, so none adds a provider call. One removes them.
 **Scope of the measurement.** The 8 → 3 figure comes from one scripted-provider
 fixture with a fixed step cap, not from a distribution of live turns. It is a
 proof that the detector ends the loop before the budget is spent, and a bound on
-that fixture's saving — not a claim about average live traffic. Establishing the
-average is K0.1's clean-tree lab, which is still absent. No number here should be
-read as a measured population effect.
+that fixture's saving — not a claim about average live traffic. The clean-tree offline lab (`kepik-devtools r1-lab`, `devtools.r1_lab`) now
+reproduces and hash-pins this A/A and negative-control baseline on demand; a
+multi-task or live-traffic population distribution remains open, so no number
+here should be read as a measured population effect.
 
 ## Token/request discipline
 

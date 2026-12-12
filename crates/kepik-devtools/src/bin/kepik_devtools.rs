@@ -4,7 +4,7 @@
 //! fail-closed, and can never approve, waive, sign or promote a gate.
 
 use kepik_devtools::support::{ExitCode, ToolError};
-use kepik_devtools::{chat_check, fixture_scan, model_evidence, pty_bench};
+use kepik_devtools::{chat_check, fixture_scan, model_evidence, pty_bench, r1_lab};
 
 type Handler = fn(&[String]) -> Result<ExitCode, ToolError>;
 
@@ -16,6 +16,7 @@ fn registry() -> Vec<(&'static str, Handler)> {
         model_evidence::subcommands(),
         pty_bench::subcommands(),
         chat_check::subcommands(),
+        r1_lab::subcommands(),
     ] {
         all.extend(module);
     }

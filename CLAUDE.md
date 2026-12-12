@@ -71,6 +71,8 @@ The verified research corpus and CI-checked registers live in [`docs/research/sl
 
 - Never run `git reset --hard`, `git clean -fd`, or commands that discard unreviewed work.
 - Build one working vertical slice at a time; avoid dead isolated modules.
+- **Primary-source verification:** verify external APIs, crate behavior, and protocol specs
+  against primary or official sources (via web/MCP research when available) rather than guessing from memory.
 - **Required acceptance gate** (run in WSL as `marty`, in order):
   1. `cargo fmt --all -- --check`
   2. `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
