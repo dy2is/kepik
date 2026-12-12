@@ -282,17 +282,17 @@ mod tests {
                 "clear the visible transcript (local; daemon history unchanged)"
             )]
         );
-        assert_eq!(
-            filter_commands("daemon-dependent"),
-            vec![
-                ("/agent", "unsupported: daemon-dependent"),
-                ("/undo", "unsupported: daemon-dependent"),
-                ("/rewind", "unsupported: daemon-dependent"),
-                ("/fork", "unsupported: daemon-dependent"),
-                ("/tools", "unsupported: daemon-dependent"),
-                ("/history", "unsupported: daemon-dependent"),
-            ]
-        );
+        assert!(filter_commands("unsupported").is_empty());
+        assert!(filter_commands("daemon-dependent").is_empty());
+        for cmd in ["/agent", "/undo", "/rewind", "/fork", "/tools", "/history"] {
+            let matches = filter_commands(cmd);
+            assert!(
+                matches
+                    .iter()
+                    .any(|(name, desc)| *name == cmd && desc.contains("daemon-backed")),
+                "expected {cmd} to be daemon-backed, got {matches:?}"
+            );
+        }
         assert!(filter_commands("no-such-command").is_empty());
     }
 
@@ -558,61 +558,30 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_commands_have_bounded_honest_notices_and_no_rpc_shape() {
-        let expected = [
-            (
-                "/agent",
-                "/agent is unavailable: daemon-backed agent control is not supported",
-            ),
-            (
-                "/undo",
-                "/undo is unavailable: daemon-backed command unavailable",
-            ),
-            (
-                "/rewind",
-                "/rewind is unavailable: daemon-backed command unavailable",
-            ),
-            (
-                "/fork",
-                "/fork is unavailable: daemon-backed command unavailable",
-            ),
-            (
-                "/tools",
-                "/tools is unavailable: daemon-backed command unavailable",
-            ),
-            (
-                "/history",
-                "/history is unavailable: daemon-backed command unavailable",
-            ),
-        ];
-        for (command, expected_notice) in expected {
-            let notice = unsupported_command_notice(command).expect("exact command");
-            assert_eq!(notice, expected_notice);
-            assert!(notice.is_ascii() && notice.chars().all(|c| !c.is_control()));
-            assert!(notice.chars().count() <= 128, "notice exceeded bound");
-        }
-    }
-
-    #[test]
-    fn unsupported_commands_require_exact_tokens_and_preserve_prompt_boundaries() {
+    fn all_formerly_stubbed_commands_are_now_supported_and_wired() {
         for command in ["/agent", "/undo", "/rewind", "/fork", "/tools", "/history"] {
-            assert!(unsupported_command_notice(command).is_some());
+            assert_eq!(
+                unsupported_command_notice(command),
+                None,
+                "{command} should no longer be unsupported"
+            );
+            assert!(
+                crate::commands::daemon_slash_command(command).is_some(),
+                "{command} should dispatch as a daemon slash command"
+            );
             for ordinary_prompt in [
                 format!("{command} extra"),
-                format!("{command} "),
                 format!("{command}x"),
                 format!("prefix{command}"),
                 format!(" {command}"),
             ] {
                 assert_eq!(
-                    unsupported_command_notice(&ordinary_prompt),
+                    crate::commands::daemon_slash_command(&ordinary_prompt),
                     None,
                     "ordinary prompt was consumed: {ordinary_prompt:?}"
                 );
             }
         }
-        // `/new` creates and attaches via the session switcher; it must never
-        // regress to a stale "unavailable" notice.
         assert_eq!(unsupported_command_notice("/new"), None);
         assert_eq!(unsupported_command_notice("/model"), None);
         assert_eq!(unsupported_command_notice("/context"), None);
@@ -621,19 +590,63 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_command_consumption_clears_only_exact_composer_text() {
-        for input in ["/agent", "/undo", "/rewind", "/fork", "/tools", "/history"] {
-            let mut draft = ComposerDraft::from(input);
-            if unsupported_command_notice(draft.as_str()).is_some() {
-                draft.clear();
-            }
-            assert_eq!(draft.as_str(), "");
-        }
-        for input in ["/new now", "/agentive", "/undo please", "/history-old"] {
-            let draft = ComposerDraft::from(input);
-            assert!(unsupported_command_notice(draft.as_str()).is_none());
-            assert_eq!(draft.as_str(), input);
-        }
+    fn daemon_slash_command_response_formatters_produce_readable_notices() {
+        let undo_msg = crate::notices::format_undo_notice(&json!({
+            "undone_turns": 1,
+            "remaining_events": 4,
+            "file_mutations_present": true,
+        }));
+        assert!(undo_msg.contains("undid 1 turn"));
+        assert!(undo_msg.contains("workspace file edits remain on disk"));
+
+        let rewind_msg = crate::notices::format_rewind_notice(&json!({
+            "rewound_turns": 2,
+            "remaining_events": 1,
+            "file_mutations_present": false,
+        }));
+        assert!(rewind_msg.contains("rewound 2 turns"));
+        assert!(!rewind_msg.contains("remain on disk"));
+
+        let (fork_id, fork_msg) = crate::notices::format_fork_notice(&json!({
+            "session_id": "sess_abc123",
+            "copied_events": 9,
+        }))
+        .expect("fork notice");
+        assert_eq!(fork_id, "sess_abc123");
+        assert_eq!(fork_msg, "Forked session -> sess_abc123 (9 events)");
+
+        let tools_msg = crate::notices::format_tools_notice(&json!({
+            "effects_posture": "project",
+            "read_only": false,
+            "tools": ["read", "edit", "write", "exec"],
+        }));
+        assert!(tools_msg.contains("project"));
+        assert!(tools_msg.contains("exec"));
+
+        let empty_hist = crate::notices::format_history_notice(&json!({
+            "total_turns": 0,
+            "turns": [],
+        }));
+        assert_eq!(empty_hist, "No turns in this session yet");
+
+        let hist_msg = crate::notices::format_history_notice(&json!({
+            "total_turns": 1,
+            "turns": [{"turn_index": 1, "user_preview": "hello", "assistant_preview": "hi"}],
+        }));
+        assert!(hist_msg.contains("#1: hello -> hi"));
+
+        let agent_msg = crate::notices::format_agent_notice(&json!({
+            "model": "gpt-5.4",
+            "effects_posture": "project",
+            "context_spine": true,
+            "completion_honesty_gate": true,
+            "subagents_enabled": false,
+            "deepthink_enabled": false,
+            "protocol": "kepik.ws.v1",
+        }));
+        assert!(agent_msg.contains("model=gpt-5.4"));
+        assert!(agent_msg.contains("honesty_gate=on"));
+        assert!(agent_msg.contains("proto=kepik.ws.v1"));
     }
 
     #[test]

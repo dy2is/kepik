@@ -1483,8 +1483,10 @@ impl Journal {
             .unwrap_or_else(|| self.session_dir.join(format!(".{key}.lock")))
     }
 
-    #[cfg(test)]
-    fn cut_and_archive(
+    /// Atomically truncate the journal to `upto` events, archiving any removed
+    /// tail into a timestamped or operation-tagged JSONL file in the session
+    /// directory and renumbering the kept events sequentially.
+    pub fn cut_and_archive(
         &mut self,
         upto: usize,
         reason: &str,

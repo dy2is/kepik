@@ -1071,14 +1071,26 @@ impl Daemon {
                     request.method
                 ),
             ),
-            "fork" | "rewind" | "undo" => RpcResponse::failure(
-                &request,
-                "history_mutation_unavailable",
-                format!(
-                    "daemon {} is unavailable until checkpoint and restore parity gates pass",
-                    request.method
-                ),
-            ),
+            "fork" => match self.fork_session(&request.params).await {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err((code, message)) => RpcResponse::failure(&request, code, message),
+            },
+            "undo" => match self.undo_session(&request.params).await {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err((code, message)) => RpcResponse::failure(&request, code, message),
+            },
+            "rewind" => match self.rewind_session(&request.params).await {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err((code, message)) => RpcResponse::failure(&request, code, message),
+            },
+            "tools" => match self.tools_report(&request.params) {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err(error) => RpcResponse::failure(&request, "tools", error.to_string()),
+            },
+            "agent" => match self.agent_profile(&request.params) {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err(error) => RpcResponse::failure(&request, "agent", error.to_string()),
+            },
             "cu_status" | "cu_kill" => RpcResponse::failure(
                 &request,
                 "computer_use_unavailable",
@@ -1829,17 +1841,261 @@ impl Daemon {
             .and_then(Value::as_u64)
             .unwrap_or(HISTORY_PAGE_LIMIT)
             .clamp(1, HISTORY_PAGE_LIMIT);
+        let turn_limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, HISTORY_PAGE_LIMIT) as usize;
         let mut journal = self.open_client_journal(session_id)?;
         journal.refresh()?;
-        let events = journal.read_all()?;
-        let total = events.len();
-        let events = events
+        let all_events = journal.read_all()?;
+        let total = all_events.len();
+        let (turns, total_turns) = turn_summaries(&all_events, turn_limit);
+        let events = all_events
             .into_iter()
             .filter(|event| event.n().unwrap_or_default() >= start)
             .take(limit as usize)
             .map(|event| event.to_value())
             .collect::<Vec<_>>();
-        Ok(json!({"events": events, "total": total}))
+        Ok(json!({
+            "session_id": session_id,
+            "events": events,
+            "total": total,
+            "turns": turns,
+            "total_turns": total_turns,
+        }))
+    }
+
+    async fn shutdown_idle_session_actor(
+        &self,
+        session_id: &str,
+    ) -> Result<(), (&'static str, String)> {
+        if self.is_session_running(session_id) {
+            return Err((
+                "turn_in_progress",
+                format!("cannot mutate session '{session_id}' while a turn is in progress"),
+            ));
+        }
+        let handle = self
+            .session_actors
+            .lock()
+            .expect("session actor lock poisoned")
+            .get(session_id)
+            .cloned();
+        if let Some(handle) = handle {
+            if handle.running.load(Ordering::Acquire) {
+                return Err((
+                    "turn_in_progress",
+                    format!("cannot mutate session '{session_id}' while a turn is in progress"),
+                ));
+            }
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if handle
+                .tx
+                .send(SessionActorCommand::Shutdown { ack: ack_tx })
+                .await
+                .is_ok()
+            {
+                let _ = ack_rx.await;
+            }
+            self.remove_actor_if_generation(session_id, handle.generation);
+        }
+        Ok(())
+    }
+
+    async fn fork_session(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let source_session_id = session_id_from(params, "fork")
+            .map_err(|err| ("fork", err.to_string()))?
+            .to_owned();
+        if self.is_session_running(&source_session_id) {
+            return Err((
+                "turn_in_progress",
+                format!("cannot fork session '{source_session_id}' while a turn is in progress"),
+            ));
+        }
+        let mut source = self
+            .open_client_journal(&source_session_id)
+            .map_err(|err| ("fork", err.to_string()))?;
+        source.refresh().map_err(|err| ("fork", err.to_string()))?;
+        let new_session_id = format!("sess_{}", uuid::Uuid::new_v4().simple());
+        let child = source
+            .fork(&new_session_id, None)
+            .map_err(|err| ("fork", err.to_string()))?;
+        let copied_events = child
+            .read_all()
+            .map_err(|err| ("fork", err.to_string()))?
+            .len();
+        let summary = summary_from_journal(&new_session_id, &child, &child.meta());
+        self.sessions
+            .write()
+            .expect("daemon session registry lock poisoned")
+            .insert(new_session_id.clone(), summary);
+        Ok(json!({
+            "session_id": new_session_id,
+            "source_session_id": source_session_id,
+            "copied_events": copied_events,
+        }))
+    }
+
+    async fn undo_session(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let session_id = session_id_from(params, "undo")
+            .map_err(|err| ("undo", err.to_string()))?
+            .to_owned();
+        let outcome = self.truncate_turns(&session_id, 1, "undo").await?;
+        Ok(json!({
+            "session_id": session_id,
+            "undone_turns": outcome.removed_turns,
+            "remaining_events": outcome.remaining_events,
+            "file_mutations_present": outcome.file_mutations_present,
+        }))
+    }
+
+    async fn rewind_session(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let session_id = session_id_from(params, "rewind")
+            .map_err(|err| ("rewind", err.to_string()))?
+            .to_owned();
+        let turns = match params.get("turns") {
+            None | Some(Value::Null) => 1usize,
+            Some(value) => {
+                let raw = value
+                    .as_u64()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| ("rewind", "rewind turns must be an integer >= 1".to_owned()))?;
+                usize::try_from(raw)
+                    .map_err(|_| ("rewind", "rewind turns is too large".to_owned()))?
+            }
+        };
+        let outcome = self.truncate_turns(&session_id, turns, "rewind").await?;
+        Ok(json!({
+            "session_id": session_id,
+            "rewound_turns": outcome.removed_turns,
+            "remaining_events": outcome.remaining_events,
+            "file_mutations_present": outcome.file_mutations_present,
+        }))
+    }
+
+    async fn truncate_turns(
+        &self,
+        session_id: &str,
+        turns: usize,
+        reason: &'static str,
+    ) -> Result<TurnTruncateOutcome, (&'static str, String)> {
+        self.shutdown_idle_session_actor(session_id).await?;
+        let mut journal = self
+            .open_client_journal(session_id)
+            .map_err(|err| (reason, err.to_string()))?;
+        journal.refresh().map_err(|err| (reason, err.to_string()))?;
+        let events = journal
+            .read_all()
+            .map_err(|err| (reason, err.to_string()))?;
+        let turn_starts = turn_start_indices(&events);
+        if turn_starts.is_empty() {
+            return Err((
+                "nothing_to_undo",
+                format!("no turns to {reason} in session '{session_id}'"),
+            ));
+        }
+        let removed_turns = turns.min(turn_starts.len());
+        let cut_idx = turn_starts[turn_starts.len() - removed_turns];
+        let file_mutations_present = events_have_file_mutations(&events[cut_idx..]);
+        journal
+            .cut_and_archive(cut_idx, reason, None)
+            .map_err(|err| (reason, err.to_string()))?;
+        let remaining = journal
+            .read_all()
+            .map_err(|err| (reason, err.to_string()))?;
+        let last_event_n = remaining
+            .iter()
+            .filter_map(|event| event.n())
+            .max()
+            .unwrap_or_default();
+        self.event_seq
+            .lock()
+            .expect("event sequence lock poisoned")
+            .insert(session_id.to_owned(), last_event_n);
+        self.rebuild_pending_gates(session_id, &remaining);
+        let summary = summary_from_journal(session_id, &journal, &journal.meta());
+        self.sessions
+            .write()
+            .expect("daemon session registry lock poisoned")
+            .insert(
+                session_id.to_owned(),
+                SessionSummary {
+                    running: false,
+                    ..summary
+                },
+            );
+        Ok(TurnTruncateOutcome {
+            removed_turns,
+            remaining_events: remaining.len(),
+            file_mutations_present,
+        })
+    }
+
+    fn tools_report(&self, params: &Value) -> io::Result<Value> {
+        let session_id = params
+            .get("session_id")
+            .or_else(|| params.get("session"))
+            .or_else(|| params.get("sid"))
+            .and_then(Value::as_str);
+        let capabilities = self.capabilities_report();
+        let enabled_tools = capabilities
+            .get("enabled_tools")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let effects_posture = capabilities
+            .get("effects_posture")
+            .and_then(Value::as_str)
+            .unwrap_or("off");
+        let tools_posture = capabilities
+            .get("tools_posture")
+            .and_then(Value::as_str)
+            .unwrap_or(effects_posture);
+        let read_only = !self.effects_capabilities().is_mutating()
+            && (self.config.read_only_slice || tools_posture == "read");
+        Ok(json!({
+            "session_id": session_id,
+            "tools": enabled_tools,
+            "descriptors": capabilities.get("tools").cloned().unwrap_or_else(|| json!([])),
+            "effects_posture": effects_posture,
+            "tools_posture": tools_posture,
+            "read_only": read_only,
+        }))
+    }
+
+    fn agent_profile(&self, params: &Value) -> io::Result<Value> {
+        let session_id = params
+            .get("session_id")
+            .or_else(|| params.get("session"))
+            .or_else(|| params.get("sid"))
+            .and_then(Value::as_str);
+        let model = session_id
+            .and_then(|sid| self.open_client_journal(sid).ok())
+            .and_then(|mut journal| {
+                let _ = journal.refresh();
+                journal
+                    .meta()
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.configured_default_model());
+        let capabilities = self.capabilities_report();
+        let effects_posture = capabilities
+            .get("effects_posture")
+            .and_then(Value::as_str)
+            .unwrap_or("off");
+        Ok(json!({
+            "session_id": session_id,
+            "model": model,
+            "effects_posture": effects_posture,
+            "context_spine": self.config.context_spine,
+            "completion_honesty_gate": true,
+            "subagents_enabled": self.config.subagents,
+            "deepthink_enabled": self.config.deepthink_enabled(),
+            "protocol": kepik_types::PROTOCOL,
+        }))
     }
 
     fn context(&self, params: &Value) -> io::Result<Value> {
@@ -4644,6 +4900,111 @@ impl ToolHost for ScopedEffectsToolHost {
         }
         self.inner.execute_cancellable(call, cancellation)
     }
+}
+
+struct TurnTruncateOutcome {
+    removed_turns: usize,
+    remaining_events: usize,
+    file_mutations_present: bool,
+}
+
+fn turn_start_indices(events: &[kepik_core::journal::JournalEvent]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut open_turn_start = false;
+    for (idx, event) in events.iter().enumerate() {
+        match event.kind() {
+            Some("turn_start") => {
+                starts.push(idx);
+                open_turn_start = true;
+            }
+            Some("user") => {
+                if open_turn_start {
+                    open_turn_start = false;
+                } else {
+                    starts.push(idx);
+                }
+            }
+            Some("turn_end") => {
+                open_turn_start = false;
+            }
+            _ => {}
+        }
+    }
+    starts
+}
+
+fn events_have_file_mutations(events: &[kepik_core::journal::JournalEvent]) -> bool {
+    events.iter().any(|event| match event.kind() {
+        Some("file_mutation" | "checkpoint") => true,
+        Some("tool_call" | "tool_result") => {
+            let tool = event
+                .get("name")
+                .or_else(|| event.get("tool"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            matches!(
+                tool,
+                "write" | "edit" | "exec" | "apply_patch" | "delete" | "move"
+            ) || event
+                .get("effect")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e == "workspace_mutation")
+                || event
+                    .get("mutating")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        }
+        _ => false,
+    })
+}
+
+fn preview_text(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}...")
+    } else {
+        taken
+    }
+}
+
+fn turn_summaries(
+    events: &[kepik_core::journal::JournalEvent],
+    limit: usize,
+) -> (Vec<Value>, usize) {
+    let starts = turn_start_indices(events);
+    let total_turns = starts.len();
+    let skip = total_turns.saturating_sub(limit);
+    let mut turns = Vec::with_capacity(total_turns.saturating_sub(skip));
+    for (idx, &start) in starts.iter().enumerate().skip(skip) {
+        let end = starts.get(idx + 1).copied().unwrap_or(events.len());
+        let slice = &events[start..end];
+        let user_event = slice.iter().find(|e| e.kind() == Some("user"));
+        let user_text = user_event
+            .and_then(|e| e.get("text").or_else(|| e.get("content")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let assistant_text = slice
+            .iter()
+            .rev()
+            .find(|e| e.kind() == Some("assistant"))
+            .and_then(|e| e.get("text").or_else(|| e.get("content")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ts = user_event
+            .and_then(|e| e.get("ts"))
+            .or_else(|| slice.first().and_then(|e| e.get("ts")))
+            .cloned()
+            .unwrap_or(Value::Null);
+        turns.push(json!({
+            "turn_index": idx + 1,
+            "user_preview": preview_text(user_text, 80),
+            "assistant_preview": preview_text(assistant_text, 80),
+            "ts": ts,
+        }));
+    }
+    (turns, total_turns)
 }
 
 #[cfg(test)]

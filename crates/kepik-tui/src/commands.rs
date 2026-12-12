@@ -38,13 +38,25 @@ pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
             "acknowledge interrupted recovery; /recover call=applied|not_applied|unknown [-- reason] for in-doubt writes (daemon-backed; no replay)",
         ),
         ("/model", "choose the session model (daemon-backed)"),
-        ("/agent", "unsupported: daemon-dependent"),
-        ("/undo", "unsupported: daemon-dependent"),
-        ("/rewind", "unsupported: daemon-dependent"),
-        ("/fork", "unsupported: daemon-dependent"),
+        ("/agent", "show active agent runtime profile (daemon-backed)"),
+        ("/undo", "undo the last conversation turn (daemon-backed)"),
+        (
+            "/rewind",
+            "rewind N conversation turns, default 1 (daemon-backed)",
+        ),
+        (
+            "/fork",
+            "fork this session into a new session (daemon-backed)",
+        ),
         ("/context", "show the daemon context report (read-only)"),
-        ("/tools", "unsupported: daemon-dependent"),
-        ("/history", "unsupported: daemon-dependent"),
+        (
+            "/tools",
+            "show active daemon tools and effects posture (daemon-backed)",
+        ),
+        (
+            "/history",
+            "show recent conversation turns in this session (daemon-backed)",
+        ),
         ("/bell", "on|off terminal bell at turn end + gates (local)"),
         ("/verbosity", "quiet|normal|chatty tool-card detail (local)"),
         (
@@ -286,6 +298,49 @@ pub(crate) fn motion_command(input: &str) -> Option<MotionCommand> {
     }
 }
 
+/// Parsed action for daemon-backed slash commands (`/undo`, `/rewind`, `/fork`,
+/// `/tools`, `/history`, `/agent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DaemonSlashCommand {
+    Undo,
+    Rewind { turns: u64 },
+    Fork,
+    Tools,
+    History { limit: u64 },
+    Agent,
+}
+
+/// Parse daemon-backed slash commands with explicit token boundaries.
+pub(crate) fn daemon_slash_command(input: &str) -> Option<DaemonSlashCommand> {
+    match input {
+        "/undo" => Some(DaemonSlashCommand::Undo),
+        "/fork" => Some(DaemonSlashCommand::Fork),
+        "/tools" => Some(DaemonSlashCommand::Tools),
+        "/agent" => Some(DaemonSlashCommand::Agent),
+        "/rewind" => Some(DaemonSlashCommand::Rewind { turns: 1 }),
+        "/history" => Some(DaemonSlashCommand::History { limit: 20 }),
+        _ => {
+            if let Some(rest) = input.strip_prefix("/rewind") {
+                if !rest.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                let turns = rest.trim().parse::<u64>().ok().filter(|n| *n >= 1)?;
+                return Some(DaemonSlashCommand::Rewind { turns });
+            }
+            if let Some(rest) = input.strip_prefix("/history") {
+                if !rest.starts_with(char::is_whitespace) {
+                    return None;
+                }
+                let limit = rest.trim().parse::<u64>().ok().filter(|n| *n >= 1)?;
+                return Some(DaemonSlashCommand::History {
+                    limit: limit.min(200),
+                });
+            }
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +491,47 @@ mod tests {
                 Some(VerbosityCommand::Set(expected))
             );
         }
+    }
+
+    #[test]
+    fn daemon_slash_commands_parse_exact_and_parameterized_forms() {
+        assert_eq!(
+            daemon_slash_command("/undo"),
+            Some(DaemonSlashCommand::Undo)
+        );
+        assert_eq!(
+            daemon_slash_command("/fork"),
+            Some(DaemonSlashCommand::Fork)
+        );
+        assert_eq!(
+            daemon_slash_command("/tools"),
+            Some(DaemonSlashCommand::Tools)
+        );
+        assert_eq!(
+            daemon_slash_command("/agent"),
+            Some(DaemonSlashCommand::Agent)
+        );
+        assert_eq!(
+            daemon_slash_command("/rewind"),
+            Some(DaemonSlashCommand::Rewind { turns: 1 })
+        );
+        assert_eq!(
+            daemon_slash_command("/rewind 3"),
+            Some(DaemonSlashCommand::Rewind { turns: 3 })
+        );
+        assert_eq!(daemon_slash_command("/rewind 0"), None);
+        assert_eq!(daemon_slash_command("/rewind abc"), None);
+        assert_eq!(daemon_slash_command("/rewinder"), None);
+        assert_eq!(
+            daemon_slash_command("/history"),
+            Some(DaemonSlashCommand::History { limit: 20 })
+        );
+        assert_eq!(
+            daemon_slash_command("/history 10"),
+            Some(DaemonSlashCommand::History { limit: 10 })
+        );
+        assert_eq!(daemon_slash_command("/history 0"), None);
+        assert_eq!(daemon_slash_command("/undo now"), None);
+        assert_eq!(daemon_slash_command("/agentive"), None);
     }
 }

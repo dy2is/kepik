@@ -3607,7 +3607,6 @@ async fn known_unavailable_lifecycle_methods_are_not_reported_as_unknown() {
     let daemon = Daemon::new(DaemonConfig::loopback(root.path())).unwrap();
     for (method, code) in [
         ("restart", "lifecycle_unavailable"),
-        ("undo", "history_mutation_unavailable"),
         ("cu_status", "computer_use_unavailable"),
     ] {
         let response = daemon
@@ -8444,4 +8443,163 @@ async fn turn_wires_context_window_from_models_catalog() {
     let _ = daemon.shutdown_actor_for_test(&session_200k).await;
 
     provider.await.unwrap();
+}
+
+#[tokio::test]
+async fn fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end() {
+    let root = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let mut config = DaemonConfig::loopback(root.path());
+    config.enable_project_effects(workspace.path()).unwrap();
+    config.subagents = true;
+    config.context_spine = true;
+    let daemon = Daemon::new(config).unwrap();
+
+    let created = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": workspace.path().to_string_lossy(), "model": "gpt-5.4"}),
+    )
+    .await
+    .result
+    .unwrap();
+    let session_id = created["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Undo on an empty session returns nothing_to_undo cleanly.
+    let empty_undo = rpc(&daemon, "undo", json!({"session_id": session_id})).await;
+    assert_eq!(empty_undo.error.unwrap().code, "nothing_to_undo");
+
+    // Seed two turns into the session journal (second turn includes a mutating tool_result).
+    {
+        let mut journal = Journal::open_existing(root.path(), &session_id).unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id": "t1"}))
+            .unwrap();
+        journal
+            .emit("user", json!({"text": "first prompt", "turn_id": "t1"}))
+            .unwrap();
+        journal
+            .emit("assistant", json!({"text": "first reply", "turn_id": "t1"}))
+            .unwrap();
+        journal.emit("turn_end", json!({"turn_id": "t1"})).unwrap();
+
+        journal
+            .emit("turn_start", json!({"turn_id": "t2"}))
+            .unwrap();
+        journal
+            .emit("user", json!({"text": "second prompt", "turn_id": "t2"}))
+            .unwrap();
+        journal
+            .emit(
+                "tool_result",
+                json!({"name": "write", "ok": true, "turn_id": "t2"}),
+            )
+            .unwrap();
+        journal
+            .emit(
+                "assistant",
+                json!({"text": "second reply", "turn_id": "t2"}),
+            )
+            .unwrap();
+        journal.emit("turn_end", json!({"turn_id": "t2"})).unwrap();
+    }
+
+    // 1. history returns both raw events and structured chronological turns.
+    let history = rpc(
+        &daemon,
+        "history",
+        json!({"session_id": session_id, "limit": 20}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(history["total_turns"], 2);
+    let turns = history["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["turn_index"], 1);
+    assert_eq!(turns[0]["user_preview"], "first prompt");
+    assert_eq!(turns[0]["assistant_preview"], "first reply");
+    assert_eq!(turns[1]["turn_index"], 2);
+    assert_eq!(turns[1]["user_preview"], "second prompt");
+    assert_eq!(turns[1]["assistant_preview"], "second reply");
+
+    // 2. tools returns live project posture tools + read_only=false.
+    let tools = rpc(&daemon, "tools", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(tools["effects_posture"], "project");
+    assert_eq!(tools["read_only"], false);
+    let active_tools = tools["tools"].as_array().unwrap();
+    assert!(active_tools.iter().any(|t| t == "read"));
+    assert!(active_tools.iter().any(|t| t == "write"));
+    assert!(active_tools.iter().any(|t| t == "exec"));
+
+    // 3. agent returns live runtime profile.
+    let agent = rpc(&daemon, "agent", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(agent["model"], "gpt-5.4");
+    assert_eq!(agent["effects_posture"], "project");
+    assert_eq!(agent["context_spine"], true);
+    assert_eq!(agent["completion_honesty_gate"], true);
+    assert_eq!(agent["subagents_enabled"], true);
+    assert_eq!(agent["protocol"], kepik_types::PROTOCOL);
+
+    // 4. fork copies all events into a new sess_* session and attach works on it.
+    let forked = rpc(&daemon, "fork", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    let forked_id = forked["session_id"].as_str().unwrap().to_owned();
+    assert!(forked_id.starts_with("sess_"));
+    assert_eq!(forked["source_session_id"], session_id);
+    assert!(forked["copied_events"].as_u64().unwrap() >= 9);
+    let forked_history = rpc(&daemon, "history", json!({"session_id": forked_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(forked_history["total_turns"], 2);
+
+    // 5. undo on the source removes turn 2 and reports file_mutations_present=true.
+    let undone = rpc(&daemon, "undo", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(undone["undone_turns"], 1);
+    assert_eq!(undone["file_mutations_present"], true);
+    let after_undo = rpc(&daemon, "history", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(after_undo["total_turns"], 1);
+    assert_eq!(after_undo["turns"][0]["user_preview"], "first prompt");
+
+    // 6. rewind on the forked session removes both turns cleanly.
+    let bad_rewind = rpc(
+        &daemon,
+        "rewind",
+        json!({"session_id": forked_id, "turns": 0}),
+    )
+    .await;
+    assert!(bad_rewind.error.is_some());
+    let rewound = rpc(
+        &daemon,
+        "rewind",
+        json!({"session_id": forked_id, "turns": 2}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(rewound["rewound_turns"], 2);
+    assert_eq!(rewound["file_mutations_present"], true);
+    let after_rewind = rpc(&daemon, "history", json!({"session_id": forked_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(after_rewind["total_turns"], 0);
 }

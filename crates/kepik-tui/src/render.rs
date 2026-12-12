@@ -5656,10 +5656,8 @@ mod tests {
         palette.sync("/und");
         view.palette = Some(palette);
         let text = live_screen(&view, &ComposerDraft::from("/und"), 80, 9).join("\n");
-        // The island pads the name to its own column, so the reason is read
-        // as two facts rather than one contiguous string.
         assert!(
-            text.contains("/undo") && text.contains("unavailable:"),
+            text.contains("/undo") && !text.contains("unavailable:"),
             "{text}"
         );
 

@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_lists_the_whole_registry_with_unavailable_last() {
+    fn empty_query_lists_the_whole_registry_with_all_commands_available() {
         let palette = Palette::new();
         assert_eq!(
             palette.visible_len(),
@@ -552,14 +552,12 @@ mod tests {
         );
         let names = names(&palette);
         assert_eq!(names[0], "/help");
-        let first_unavailable = palette
-            .visible_entries()
-            .position(|entry| entry.unavailable.is_some())
-            .unwrap();
-        assert!(palette
-            .visible_entries()
-            .skip(first_unavailable)
-            .all(|entry| entry.unavailable.is_some()));
+        assert!(
+            palette
+                .visible_entries()
+                .all(|entry| entry.unavailable.is_none()),
+            "expected all 34 commands to be available"
+        );
     }
 
     #[test]
@@ -586,10 +584,7 @@ mod tests {
         let ranked = names(&palette);
         assert_eq!(ranked.first(), Some(&"/agent"), "prefix stays ranked first");
         assert_eq!(palette.tab(), PaletteAction::Complete("/agent".into()));
-        assert_eq!(
-            palette.enter("/a"),
-            PaletteAction::Refuse("/agent is unavailable: daemon-dependent".into())
-        );
+        assert_eq!(palette.enter("/a"), PaletteAction::Run("/agent".into()));
         palette.move_down();
         assert!(palette.selected_entry().unwrap().unavailable.is_none());
         assert!(palette.sync("/zzz-no-match"));
@@ -653,15 +648,12 @@ mod tests {
         palette.sync("/help");
         palette.move_down();
         assert_eq!(palette.enter("/help"), PaletteAction::Run("/help".into()));
-        // Typed exactly: submitted as typed so the app's notice explains it.
+        // Typed exactly: submitted as typed.
         palette.sync("/undo");
         assert_eq!(palette.enter("/undo"), PaletteAction::Run("/undo".into()));
-        // Selected but not typed: refused with the reason, palette stays.
+        // Prefix-selected daemon-backed command runs cleanly.
         palette.sync("/und");
-        assert_eq!(
-            palette.enter("/und"),
-            PaletteAction::Refuse("/undo is unavailable: daemon-dependent".into())
-        );
+        assert_eq!(palette.enter("/und"), PaletteAction::Run("/undo".into()));
         palette.sync("/zzzz");
         assert_eq!(palette.enter("/zzzz"), PaletteAction::Close);
     }
@@ -720,7 +712,7 @@ mod tests {
         palette.sync("/und");
         let wide = paint(120, GlyphTier::UnicodeSafe, &palette);
         assert!(wide.contains("▸ /undo"), "{wide}");
-        assert!(wide.contains("unavailable: daemon-dependent"), "{wide}");
+        assert!(wide.contains("daemon-backed"), "{wide}");
         assert!(wide.contains("Tab complete"), "{wide}");
         let narrow = paint(60, GlyphTier::Ascii, &palette);
         assert!(narrow.contains("> /undo"), "{narrow}");
@@ -775,6 +767,11 @@ mod tests {
     #[test]
     fn unavailable_rows_are_faint_and_navigation_skips_them() {
         let mut palette = Palette::new();
+        palette.entries.push(PaletteEntry {
+            name: "/synthetic-unavail",
+            description: "unsupported: synthetic test entry",
+            unavailable: Some("synthetic test entry"),
+        });
         palette.sync("/");
         let theme = Theme::select_mode(crate::theme::ThemeMode::Dark).unwrap();
         // Every visible entry: navigation must never land on an unavailable
@@ -794,7 +791,7 @@ mod tests {
             assert!(entry.unavailable.is_none());
         }
         // An unavailable row paints faint on the base fill — no wash.
-        palette.sync("/und");
+        palette.sync("/synthetic-unavail");
         let cols = 120;
         let rows = 24;
         let rect =

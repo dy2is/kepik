@@ -131,20 +131,171 @@ pub(crate) fn is_queue_command(input: &str) -> bool {
 }
 
 /// Consume commands that are listed for discoverability but have no safe
-/// implementation in an attached TUI. `/new` is not here: it creates and
-/// attaches through the session switcher. Matching is exact: arguments and
-/// prefixes stay ordinary prompts. The helper takes no sender so unsupported
-/// commands cannot accidentally acquire an RPC path.
-pub(crate) fn unsupported_command_notice(input: &str) -> Option<&'static str> {
-    match input {
-        "/agent" => Some("/agent is unavailable: daemon-backed agent control is not supported"),
-        "/undo" => Some("/undo is unavailable: daemon-backed command unavailable"),
-        "/rewind" => Some("/rewind is unavailable: daemon-backed command unavailable"),
-        "/fork" => Some("/fork is unavailable: daemon-backed command unavailable"),
-        "/tools" => Some("/tools is unavailable: daemon-backed command unavailable"),
-        "/history" => Some("/history is unavailable: daemon-backed command unavailable"),
-        _ => None,
+/// implementation in an attached TUI. All registered slash commands are now
+/// supported locally or via the daemon, so this returns `None`.
+pub(crate) fn unsupported_command_notice(_input: &str) -> Option<&'static str> {
+    None
+}
+
+pub(crate) fn format_undo_notice(result: &Value) -> String {
+    let undone = result
+        .get("undone_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let remaining = result
+        .get("remaining_events")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mutations = result
+        .get("file_mutations_present")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if mutations {
+        format!(
+            "undid {undone} turn ({remaining} events left); workspace file edits remain on disk"
+        )
+    } else {
+        format!("undid {undone} turn ({remaining} events left)")
     }
+}
+
+pub(crate) fn format_rewind_notice(result: &Value) -> String {
+    let rewound = result
+        .get("rewound_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let remaining = result
+        .get("remaining_events")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mutations = result
+        .get("file_mutations_present")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let noun = if rewound == 1 { "turn" } else { "turns" };
+    if mutations {
+        format!(
+            "rewound {rewound} {noun} ({remaining} events left); workspace file edits remain on disk"
+        )
+    } else {
+        format!("rewound {rewound} {noun} ({remaining} events left)")
+    }
+}
+
+pub(crate) fn format_fork_notice(result: &Value) -> Option<(String, String)> {
+    let new_id = result
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())?
+        .to_owned();
+    let copied = result
+        .get("copied_events")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let notice = format!("Forked session -> {new_id} ({copied} events)");
+    Some((new_id, notice))
+}
+
+pub(crate) fn format_tools_notice(result: &Value) -> String {
+    let posture = result
+        .get("effects_posture")
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    let read_only = result
+        .get("read_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tools = result
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let tools_label = if tools.is_empty() {
+        "none".to_owned()
+    } else {
+        tools
+    };
+    let mode = if read_only { " (read-only)" } else { "" };
+    format!("tools [{posture}{mode}]: {tools_label}")
+}
+
+pub(crate) fn format_history_notice(result: &Value) -> String {
+    let total_turns = result
+        .get("total_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let turns = result
+        .get("turns")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if turns.is_empty() {
+        return "No turns in this session yet".to_owned();
+    }
+    let mut lines = Vec::with_capacity(turns.len() + 1);
+    lines.push(format!("history ({} of {total_turns} turns):", turns.len()));
+    for turn in turns.iter().rev().take(8).rev() {
+        let idx = turn.get("turn_index").and_then(Value::as_u64).unwrap_or(0);
+        let user = turn
+            .get("user_preview")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let assistant = turn
+            .get("assistant_preview")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if assistant.is_empty() {
+            lines.push(format!("  #{idx}: {user}"));
+        } else {
+            lines.push(format!("  #{idx}: {user} -> {assistant}"));
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn format_agent_notice(result: &Value) -> String {
+    let model = result
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let posture = result
+        .get("effects_posture")
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    let spine = result
+        .get("context_spine")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let honesty = result
+        .get("completion_honesty_gate")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let subagents = result
+        .get("subagents_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let deepthink = result
+        .get("deepthink_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let protocol = result
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("kepik.ws.v1");
+    let flag = |on: bool| if on { "on" } else { "off" };
+    format!(
+        "agent: model={model} posture={posture} honesty_gate={} spine={} subagents={} deepthink={} proto={protocol}",
+        flag(honesty),
+        flag(spine),
+        flag(subagents),
+        flag(deepthink),
+    )
 }
 
 /// Unknown slash input is consumed locally instead of being sent as a model

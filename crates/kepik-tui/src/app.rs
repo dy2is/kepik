@@ -1151,6 +1151,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     let mut pending_context_request: Option<Value> = None;
     let mut pending_sessions_request: Option<Value> = None;
     let mut pending_switch: Option<crate::session_switcher::SwitchTarget> = None;
+    let mut pending_switch_notice: Option<String> = None;
+    let mut pending_daemon_command: Option<(Value, crate::commands::DaemonSlashCommand)> = None;
     let mut pending_queue_change: Option<crate::inspector::PendingQueueChange> = None;
     let mut pending_recovery_request: Option<Value> = None;
     let mut pending_steer_request: Option<PendingSteer> = None;
@@ -1450,6 +1452,82 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             }
                             needs_render = true;
                         }
+                        if let Some((ref request_id, command)) = pending_daemon_command {
+                            if response.req_id.as_ref() == Some(request_id)
+                                || response.id.as_ref() == Some(request_id)
+                            {
+                                pending_daemon_command = None;
+                                let label = match command {
+                                    crate::commands::DaemonSlashCommand::Undo => "/undo",
+                                    crate::commands::DaemonSlashCommand::Rewind { .. } => "/rewind",
+                                    crate::commands::DaemonSlashCommand::Fork => "/fork",
+                                    crate::commands::DaemonSlashCommand::Tools => "/tools",
+                                    crate::commands::DaemonSlashCommand::History { .. } => {
+                                        "/history"
+                                    }
+                                    crate::commands::DaemonSlashCommand::Agent => "/agent",
+                                };
+                                if let Some(error) = response.error.as_ref() {
+                                    daemon_notice =
+                                        Some(format!("{label} failed: {}", error.message));
+                                } else if let Some(result) = response.result.as_ref() {
+                                    match command {
+                                        crate::commands::DaemonSlashCommand::Undo => {
+                                            let notice = crate::notices::format_undo_notice(result);
+                                            pending_switch = Some(
+                                                crate::session_switcher::SwitchTarget::Existing(
+                                                    session_id.clone(),
+                                                ),
+                                            );
+                                            pending_switch_notice = Some(notice);
+                                        }
+                                        crate::commands::DaemonSlashCommand::Rewind { .. } => {
+                                            let notice =
+                                                crate::notices::format_rewind_notice(result);
+                                            pending_switch = Some(
+                                                crate::session_switcher::SwitchTarget::Existing(
+                                                    session_id.clone(),
+                                                ),
+                                            );
+                                            pending_switch_notice = Some(notice);
+                                        }
+                                        crate::commands::DaemonSlashCommand::Fork => {
+                                            if let Some((new_id, notice)) =
+                                                crate::notices::format_fork_notice(result)
+                                            {
+                                                pending_switch = Some(
+                                                    crate::session_switcher::SwitchTarget::Existing(
+                                                        new_id,
+                                                    ),
+                                                );
+                                                pending_switch_notice = Some(notice);
+                                            } else {
+                                                daemon_notice = Some(
+                                                    "/fork failed: daemon returned no session_id"
+                                                        .into(),
+                                                );
+                                            }
+                                        }
+                                        crate::commands::DaemonSlashCommand::Tools => {
+                                            daemon_notice =
+                                                Some(crate::notices::format_tools_notice(result));
+                                        }
+                                        crate::commands::DaemonSlashCommand::History { .. } => {
+                                            daemon_notice =
+                                                Some(crate::notices::format_history_notice(result));
+                                        }
+                                        crate::commands::DaemonSlashCommand::Agent => {
+                                            daemon_notice =
+                                                Some(crate::notices::format_agent_notice(result));
+                                        }
+                                    }
+                                } else {
+                                    daemon_notice =
+                                        Some(format!("{label} failed: daemon returned no result"));
+                                }
+                                needs_render = true;
+                            }
+                        }
                     }
                 },
             }
@@ -1482,6 +1560,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
             pending_models_request = None;
             pending_sessions_request = None;
             pending_interrupt_request = None;
+            pending_daemon_command = None;
+            pending_switch_notice = None;
             view_state.session_switcher = None;
             let model_delivery_uncertain = pending_model_request.take().is_some();
             let queue_change_uncertain = pending_queue_change.take().is_some();
@@ -1669,10 +1749,12 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     pending_sessions_request = None;
                     pending_interrupt_request = None;
                     find_input.finish(&mut input_buffer);
-                    daemon_notice = Some(format!(
-                        "attached to session {}",
-                        crate::sessions::shortened_session_id(&session_id)
-                    ));
+                    daemon_notice = Some(pending_switch_notice.take().unwrap_or_else(|| {
+                        format!(
+                            "attached to session {}",
+                            crate::sessions::shortened_session_id(&session_id)
+                        )
+                    }));
                 }
                 Err(error) => {
                     // The detach may already have landed: let the reconnect
@@ -3454,6 +3536,71 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                     }
                                 }
                             }
+                            needs_render = true;
+                            continue;
+                        }
+                        if let Some(command) = crate::commands::daemon_slash_command(&entered) {
+                            if pending_daemon_command.is_some() {
+                                daemon_notice = Some(
+                                    "previous daemon command still pending; wait for response"
+                                        .into(),
+                                );
+                            } else if view_only
+                                && matches!(
+                                    command,
+                                    crate::commands::DaemonSlashCommand::Undo
+                                        | crate::commands::DaemonSlashCommand::Rewind { .. }
+                                        | crate::commands::DaemonSlashCommand::Fork
+                                )
+                            {
+                                daemon_notice = Some(
+                                    "session is view-only; cannot mutate or fork session".into(),
+                                );
+                            } else {
+                                let (method, params, status) = match command {
+                                    crate::commands::DaemonSlashCommand::Undo => (
+                                        "undo",
+                                        json!({"session_id": session_id}),
+                                        "undoing last turn...".to_owned(),
+                                    ),
+                                    crate::commands::DaemonSlashCommand::Rewind { turns } => (
+                                        "rewind",
+                                        json!({"session_id": session_id, "turns": turns}),
+                                        format!("rewinding {turns} turn(s)..."),
+                                    ),
+                                    crate::commands::DaemonSlashCommand::Fork => (
+                                        "fork",
+                                        json!({"session_id": session_id}),
+                                        "forking session...".to_owned(),
+                                    ),
+                                    crate::commands::DaemonSlashCommand::Tools => (
+                                        "tools",
+                                        json!({"session_id": session_id}),
+                                        "fetching active tools...".to_owned(),
+                                    ),
+                                    crate::commands::DaemonSlashCommand::History { limit } => (
+                                        "history",
+                                        json!({"session_id": session_id, "limit": limit}),
+                                        "fetching session history...".to_owned(),
+                                    ),
+                                    crate::commands::DaemonSlashCommand::Agent => (
+                                        "agent",
+                                        json!({"session_id": session_id}),
+                                        "fetching agent profile...".to_owned(),
+                                    ),
+                                };
+                                match client.send_request(method, params) {
+                                    Ok(request_id) => {
+                                        pending_daemon_command = Some((request_id, command));
+                                        daemon_notice = Some(status);
+                                    }
+                                    Err(error) => {
+                                        daemon_notice =
+                                            Some(format!("/{method} request not sent: {error}"));
+                                    }
+                                }
+                            }
+                            input_buffer.clear();
                             needs_render = true;
                             continue;
                         }

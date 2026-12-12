@@ -1314,7 +1314,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .map_err(|error| format!("invalid slash /detach request: {error}"))?;
                 if request.get("method").and_then(Value::as_str) != Some("detach") {
                     let command = if mode == FixtureMode::SlashUnsupported {
-                        "/undo"
+                        "/bogus"
                     } else {
                         "/detach"
                     };
@@ -3054,7 +3054,7 @@ fn run_tui_with_wait(
                 Some(FixtureMode::SlashReview) => b"/review\r",
                 Some(FixtureMode::SlashDebug) => b"/info\r",
                 Some(FixtureMode::SlashHelp) => b"/help\r",
-                Some(FixtureMode::SlashUnsupported) => b"/undo\r",
+                Some(FixtureMode::SlashUnsupported) => b"/bogus\r",
                 _ => b"\x04",
             };
             write_all(master.as_raw_fd(), key).map_err(|error| error.to_string())?;
@@ -3161,7 +3161,7 @@ fn run_tui_with_wait(
             review_stage = 2;
         } else if mode == Some(FixtureMode::SlashUnsupported)
             && unsupported_stage == 1
-            && screen.contains("/undo is unavailable: daemon-backed command unavailable")
+            && screen.contains("/bogus is not a recognized command; use /help for commands")
         {
             // Unsupported commands are handled locally. Keep the TUI alive
             // until its notice renders, then detach exactly once with Ctrl-D.
@@ -4599,8 +4599,8 @@ fn tui_pty_unsupported_undo_renders_notice_without_rpc_before_ctrl_d_detach() {
     );
     output.assert_restored(true);
     assert!(
-        output.saw("/undo is unavailable: daemon-backed command unavailable"),
-        "unsupported /undo notice did not render"
+        output.saw("/bogus is not a recognized command; use /help for commands"),
+        "unknown /bogus notice did not render"
     );
     assert!(!String::from_utf8_lossy(&output.bytes).contains("panicked"));
 }

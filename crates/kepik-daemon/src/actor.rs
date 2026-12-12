@@ -187,7 +187,6 @@ pub(crate) enum SessionActorCommand {
         persist_terminal: bool,
         response: oneshot::Sender<io::Result<()>>,
     },
-    #[cfg(test)]
     Shutdown {
         ack: oneshot::Sender<()>,
     },
@@ -1071,7 +1070,6 @@ impl SessionActor {
                     );
                     let _ = response.send(result);
                 }
-                #[cfg(test)]
                 SessionActorCommand::Shutdown { ack } => {
                     let _ = self.subagent_release_all("shutdown", "actor_shutdown");
                     if let Some(turn) = self.running_turn.take() {

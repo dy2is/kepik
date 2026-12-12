@@ -65,6 +65,7 @@ pub(crate) enum Availability {
     /// Requires a live daemon RPC to take effect.
     Daemon,
     /// Not yet wired; will show an error or be silently dropped.
+    #[allow(dead_code)]
     Unsupported,
 }
 
@@ -389,23 +390,23 @@ pub(crate) fn command_entries() -> &'static [CommandEntry] {
         },
         CommandEntry {
             name: "/agent",
-            description: "switch agent (unavailable)",
-            availability: Availability::Unsupported,
+            description: "show active agent runtime profile",
+            availability: Availability::Daemon,
         },
         CommandEntry {
             name: "/undo",
-            description: "undo last action (unavailable)",
-            availability: Availability::Unsupported,
+            description: "undo the last conversation turn",
+            availability: Availability::Daemon,
         },
         CommandEntry {
             name: "/rewind",
-            description: "rewind to checkpoint (unavailable)",
-            availability: Availability::Unsupported,
+            description: "rewind N conversation turns (/rewind [N])",
+            availability: Availability::Daemon,
         },
         CommandEntry {
             name: "/fork",
-            description: "fork session (unavailable)",
-            availability: Availability::Unsupported,
+            description: "fork this session into a new session",
+            availability: Availability::Daemon,
         },
         CommandEntry {
             name: "/context",
@@ -414,13 +415,13 @@ pub(crate) fn command_entries() -> &'static [CommandEntry] {
         },
         CommandEntry {
             name: "/tools",
-            description: "list tools (unavailable)",
-            availability: Availability::Unsupported,
+            description: "show active tools and effects posture",
+            availability: Availability::Daemon,
         },
         CommandEntry {
             name: "/history",
-            description: "show session history (unavailable)",
-            availability: Availability::Unsupported,
+            description: "show recent turns in this session",
+            availability: Availability::Daemon,
         },
         CommandEntry {
             name: "/bell",
@@ -1311,14 +1312,20 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_commands_show_unavail_marker() {
-        let rows = build_rows("/fork");
-        let buffer = paint_with(100, 30, &rows, "/fork", 0, GlyphTier::UnicodeSafe);
-        let text = full_text(&buffer, 100, 30);
-        assert!(
-            text.contains("unavail"),
-            "unsupported marker missing: {text}"
-        );
+    fn formerly_stubbed_commands_show_daemon_marker() {
+        for cmd in ["/fork", "/undo", "/rewind", "/tools", "/history", "/agent"] {
+            let rows = build_rows(cmd);
+            let buffer = paint_with(100, 30, &rows, cmd, 0, GlyphTier::UnicodeSafe);
+            let text = full_text(&buffer, 100, 30);
+            assert!(
+                text.contains("daemon"),
+                "daemon marker missing for {cmd}: {text}"
+            );
+            assert!(
+                !text.contains("unavail"),
+                "unexpected unavailable marker for {cmd}: {text}"
+            );
+        }
     }
 
     // ── No replacement glyphs ─────────────────────────────────────────────────
