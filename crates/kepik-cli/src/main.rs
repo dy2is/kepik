@@ -39,6 +39,7 @@ use std::path::{Component, Path, PathBuf};
 
 use kepik_core::storage::redaction::{contains_secret_pattern, redact_for_diagnostics};
 
+mod install;
 mod output;
 mod quality;
 
@@ -213,6 +214,12 @@ fn run() -> io::Result<()> {
         }
         Some("quality") => {
             return quality::run(&mut args);
+        }
+        Some("install") => {
+            return install::run(&mut args);
+        }
+        Some("rollback") => {
+            return install::run_rollback(&mut args);
         }
         _ => {}
     }
