@@ -696,10 +696,16 @@ fn format_read_output(
     if capped {
         bytes.truncate(MAX_READ_BYTES as usize);
     }
+    let mut invalid_at = None;
     let content = match String::from_utf8(bytes) {
         Ok(content) => content,
         Err(error) if capped => {
             let valid_bytes = error.utf8_error().valid_up_to();
+            // An incomplete code point at the cap is normal for UTF-8 text.
+            // A malformed sequence earlier in the file is a different limit.
+            if error.utf8_error().error_len().is_some() {
+                invalid_at = Some(valid_bytes);
+            }
             String::from_utf8(error.into_bytes()[..valid_bytes].to_vec())
                 .expect("valid_up_to identifies a valid UTF-8 prefix")
         }
@@ -710,9 +716,19 @@ fn format_read_output(
             ));
         }
     };
+    let text_boundary = invalid_at.map(|at| format!(
+        "Text preview stopped at invalid UTF-8 at byte {at}. The read tool uses line offsets and cannot page past this point."
+    ));
     let total = content.lines().count();
+    if total == 0 {
+        if let Some(reason) = text_boundary {
+            return Err(io::Error::new(ErrorKind::InvalidData, reason));
+        }
+    }
     if offset > 1 && offset > total {
-        let message = if capped {
+        let message = if let Some(reason) = text_boundary {
+            format!("offset {offset} exceeds the readable prefix of {total} lines. {reason}")
+        } else if capped {
             format!("offset {offset} exceeds the readable prefix of {total} lines ({MAX_READ_BYTES} byte cap)")
         } else {
             format!("offset {offset} exceeds the file length of {total} lines")
@@ -738,7 +754,10 @@ fn format_read_output(
             output.push_str(&format!("{:>5}\t{line}", index + offset));
         }
     }
-    if capped {
+    if let Some(reason) = text_boundary {
+        output.push('\n');
+        output.push_str(&reason);
+    } else if capped {
         output.push_str(&format!(
             "\n... (truncated: file larger than {MAX_READ_BYTES} bytes)"
         ));
@@ -1595,6 +1614,26 @@ mod tests {
         let result = tool.read_file("large", 20_000).unwrap();
         assert!(result.contains("truncated: file larger than 8388608 bytes"));
         assert!(result.len() < MAX_READ_BYTES as usize + 256);
+    }
+
+    #[test]
+    fn capped_binary_read_explains_the_text_boundary() {
+        let root = tempdir().unwrap();
+        let mut content = b"HEADER\xff".to_vec();
+        content.resize(MAX_READ_BYTES as usize + 1, 0);
+        fs::write(root.path().join("large"), &content).unwrap();
+        let tool = FsTool::new(root.path()).unwrap();
+        let result = tool.read_file("large", 1).unwrap();
+        assert!(result.contains("HEADER"));
+        assert!(result.contains("invalid UTF-8 at byte 6"), "{result}");
+        assert!(result.contains("line offsets"));
+        let error = tool.read_page("large", 2, 1).unwrap_err();
+        assert!(error.to_string().contains("invalid UTF-8 at byte 6"));
+        content[0] = 0xff;
+        fs::write(root.path().join("large"), content).unwrap();
+        let error = tool.read_file("large", 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("invalid UTF-8 at byte 0"));
     }
 
     #[test]

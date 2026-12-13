@@ -28,6 +28,14 @@ kepik launch
   └─ spawns kepik-tui (WS client only -> ProjectionReducer -> M3E Render)
 ```
 
+## Project instructions
+
+The default engine embeds [project_instructions.md](../crates/kepik-core/src/engine/project_instructions.md) at compile time. Edit that file to adjust the wording, rebuild and replace the daemon, then restart it. For a native build run `cargo build --release --locked -p kepik-daemon`. Desktop starts its own daemon when it opens a project.
+
+The context assembler includes these instructions in each ordinary model request. The text consumes input tokens. It adds no separate request, tool call or refusal retry. User messages and tool results stay separate. The legacy path with `KEPIK_CONTEXT_SPINE=0` keeps its original payload. Tool permissions and completion checks are enforced separately.
+
+Run `cargo test --locked -p kepik-core --test completion_honesty` to check the instruction text on the wire and the evidence rules with a local provider fixture.
+
 ## Key Environment Variables
 
 | Variable | Default | Purpose |

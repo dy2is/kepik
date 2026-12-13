@@ -430,6 +430,11 @@ pub fn claims_successful_completion(text: &str) -> bool {
     ];
     for mat in rx.find_iter(&lower) {
         let before = &lower[..mat.start()];
+        // In "for verified creators", verified qualifies an identity. Skip just
+        // this match, keeping any actual claims in the same response in scope.
+        if mat.as_str() == "verified" && describes_identity(before, &lower[mat.end()..]) {
+            continue;
+        }
         if NEGATION_PREFIXES
             .iter()
             .any(|prefix| before.ends_with(prefix))
@@ -439,6 +444,31 @@ pub fn claims_successful_completion(text: &str) -> bool {
         return true;
     }
     false
+}
+
+fn describes_identity(before: &str, after: &str) -> bool {
+    let Some(noun) = after.strip_prefix(char::is_whitespace) else {
+        return false;
+    };
+    let noun = noun.trim_start().split(|c: char| !c.is_alphabetic()).next();
+    matches!(
+        before.split_whitespace().next_back(),
+        Some("a" | "an" | "the" | "for" | "by" | "from" | "to" | "only" | "as" | "of")
+    ) && matches!(
+        noun,
+        Some(
+            "creator"
+                | "creators"
+                | "user"
+                | "users"
+                | "account"
+                | "accounts"
+                | "publisher"
+                | "publishers"
+                | "developer"
+                | "developers"
+        )
+    )
 }
 
 /// `verification_receipt` (`context.py:321-338`): NEGATIVE-FIRST; an exit code

@@ -286,6 +286,7 @@ impl Conversation {
                             self.rows.push(Row::Note(tr("Stopped").into()))
                         }
                         "budget" => self.rows.push(Row::Note(tr("Turn limit reached").into())),
+                        "unverified" => self.rows.push(Row::Note(tr("Kepik could not verify the reported result. Check it before relying on it.").into())),
                         _ if matches!(self.rows.last(), Some(Row::Error(_))) => {}
                         "" => self
                             .rows

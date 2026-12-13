@@ -35,6 +35,32 @@ fn fresh_receipt_for(cs: &ChangeSet) -> CheckReceipt {
 }
 
 #[test]
+fn verified_identity_is_not_a_completion_claim() {
+    let cs = sample_mutated_change_set();
+    for question in [
+        "> Is there a procedure for verified creators to request help?",
+        "Can a verified account submit a ticket?",
+        "Only verified users can access this page.",
+    ] {
+        let decision = CompletionHonestyGate::evaluate(&cs, &[], question);
+        assert!(decision.is_not_applicable(), "{question}");
+        assert!(!decision.claims_completion);
+        assert_eq!(decision.effective_narrative(question), question);
+        for claim in [
+            "I verified the change.",
+            "All tests passed.",
+            "I verified users.",
+        ] {
+            let text = format!("{question}\n\n{claim}");
+            assert!(
+                CompletionHonestyGate::evaluate(&cs, &[], &text).is_unverified(),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unsupported_completion_claim_is_unverified_with_exact_reason() {
     let cs = sample_mutated_change_set();
     let narrative = "Done! All tests pass.";
@@ -235,6 +261,7 @@ async fn spawn_single_reply_gemini_server(
         }
         let mut body = vec![0; content_length];
         request.read_exact(&mut body).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
         let stream = format!(
             "data: {}\n\n",
@@ -254,6 +281,12 @@ async fn spawn_single_reply_gemini_server(
             .write_all(response.as_bytes())
             .await
             .unwrap();
+        let instruction = payload["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        let expected = include_str!("../src/engine/project_instructions.md").trim();
+        assert!(!expected.is_empty());
+        assert_eq!(instruction.trim(), expected);
     });
     (format!("http://{address}"), request_count, handle)
 }

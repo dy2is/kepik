@@ -35,6 +35,10 @@ use std::sync::Arc;
 // facts, retry resilience and the scripted test provider. Re-exported at the
 // crate root.
 pub mod budget;
+
+// Static, provider-neutral instructions. Keep user and tool content in their own roles.
+const PROJECT_INSTRUCTIONS: &str = include_str!("engine/project_instructions.md");
+
 /// F6a2/F6a3: the provider-boundary role mapper + the context spine
 /// (`KEPIK_CONTEXT_SPINE`). Physically `engine/context_pipeline.rs`; declared
 /// here since F6a3 (re-homed from lib.rs — a `pub use` there keeps the old
@@ -2392,7 +2396,7 @@ impl Engine {
                     snapshot,
                     turn_id,
                     &[],
-                    "",
+                    PROJECT_INSTRUCTIONS,
                     request_options.max_output_tokens,
                     #[cfg(test)]
                     Some(&self.journal),

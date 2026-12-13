@@ -15,6 +15,19 @@ fn send(c: &mut Conversation, kind: &str, mut fields: Value) {
 }
 
 #[test]
+fn unverified_turn_keeps_the_answer_and_explains_missing_evidence() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "assistant_committed", json!({"text":"Draft"}));
+    send(&mut c, "turn_end", json!({"reason":"unverified"}));
+    assert!(!c.busy());
+    assert!(
+        matches!(&c.rows[..], [Row::Assistant(answer), Row::Note(note)]
+        if answer == "Draft" && note == tr("Kepik could not verify the reported result. Check it before relying on it."))
+    );
+}
+
+#[test]
 fn live_commit_preserves_segments_and_ignores_other_sessions() {
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"t1"}));

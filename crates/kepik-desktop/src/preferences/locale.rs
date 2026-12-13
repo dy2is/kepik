@@ -186,6 +186,7 @@ fn french(label: &'static str) -> &'static str {
         "Turn limit reached" => "Limite d’étapes atteinte",
         "Untitled conversation" => "Conversation sans titre",
         "Unverified" => "Non vérifié",
+        "Kepik could not verify the reported result. Check it before relying on it." => "Kepik n’a pas pu confirmer le résultat annoncé. Vérifiez-le avant de vous y fier.",
         "Updates were lost. Reconnect to load the latest session state." => "Des mises à jour ont été perdues. Reconnectez-vous pour récupérer le dernier état de la session.",
         "Using ChatGPT plan" => "Abonnement ChatGPT actif",
         "Waiting for Kepik" => "En attente de Kepik",
