@@ -65,6 +65,16 @@ pub struct ToolGates {
 }
 
 impl EffectsScope {
+    /// Only the Linux backend can confine project commands. A missing
+    /// bubblewrap executable still fails closed at planning time.
+    pub const fn project() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::WriteEditExec
+        } else {
+            Self::WriteEdit
+        }
+    }
+
     /// Whether this scope admits the given canonical descriptor. Availability
     /// is checked separately by the caller; this answers only the scope
     /// question, so it is meaningful even for an unavailable descriptor.

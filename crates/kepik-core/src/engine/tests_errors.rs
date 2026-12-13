@@ -245,37 +245,55 @@ async fn tool_call_identity_fixture() -> EngineError {
     error
 }
 
-/// The continuation-exhausted arm: eight batch iterations hit the
-/// `MAX_TOOL_ITERATIONS` guard with no committed success.
-async fn continuation_exhausted_fixture() -> EngineError {
-    let responses = (0..8)
+/// A turn may perform many tool batches before answering. Each batch
+/// consumes one step regardless of the number of calls it contains.
+#[tokio::test]
+async fn long_tool_turn_reaches_answer_after_twelve_batches() {
+    let mut responses: Vec<_> = (0..12)
         .map(|iteration| {
             Response::sse(tool_stream(
-                vec![tool(
-                    &format!("c{iteration}"),
-                    "read",
-                    json!({"path": "a.txt"}),
-                )],
+                (0..2)
+                    .map(|index| {
+                        tool(
+                            &format!("c{iteration}_{index}"),
+                            "read",
+                            json!({"path": format!("{index}.txt")}),
+                        )
+                    })
+                    .collect(),
                 "tool_calls",
                 true,
             ))
         })
         .collect();
+    responses.push(answer("finished reading"));
     let provider = ScriptedProvider::start(responses).await;
     let mut harness = Harness::new(&provider);
-    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
-    let error = run_turn(&mut harness.engine).await.unwrap_err();
-    error
+    for index in 0..2 {
+        std::fs::write(
+            harness.workspace.path().join(format!("{index}.txt")),
+            "hello",
+        )
+        .unwrap();
+    }
+    run_turn(&mut harness.engine).await.unwrap();
+    assert_eq!(provider.finish().await.len(), 13);
+    let rows = harness.events();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.kind() == Some("tool_result"))
+            .count(),
+        24
+    );
+    assert_eq!(rows.last().unwrap().get("reason"), Some(&json!("done")));
+    assert!(rows.iter().any(|row| row.kind() == Some("assistant")
+        && row.get("text") == Some(&json!("finished reading"))));
 }
 
 // ---- A-03 no-progress loop ------------------------------------------------
 
-/// A continuation that repeats the SAME effect with identical arguments makes
-/// no progress. Approvals are granted, so each repetition really executes and
-/// really costs a request; the turn must end with the loop reason before the
-/// step cap is spent.
-#[tokio::test]
-async fn repeating_an_effect_ends_the_turn_as_no_progress() {
+/// Repeat an identical effect to exercise the typed no-progress terminal.
+async fn continuation_exhausted_fixture() -> EngineError {
     // Exactly three requests are served: the third identical effect trips the
     // detector. A fourth response would never be consumed, and the fixture
     // would fail its accept deadline instead of proving the early stop.
@@ -300,23 +318,23 @@ async fn repeating_an_effect_ends_the_turn_as_no_progress() {
     let allow = async {
         // Grant every effect the loop asks for; the point is that the harness
         // detects no progress, not that the effects were refused.
-        while let Ok(Ok(request)) = timeout(DEADLINE, requests.recv()).await {
+        for _ in 0..2 {
+            let Ok(Ok(request)) = timeout(DEADLINE, requests.recv()).await else {
+                break;
+            };
             let _ = approvals.respond(&request.approval_id, ApprovalDecision::Allow);
         }
     };
-    let ((result, _), ()) = tokio::join!(harness.run(), allow);
-    let message = result.unwrap_err();
-    assert!(
-        message.contains("no progress"),
-        "the reason must name the loop, not a generic budget: {}",
-        message
-    );
+    let (result, ()) = tokio::join!(run_turn(&mut harness.engine), allow);
+    assert_eq!(provider.finish().await.len(), 3);
+    result.unwrap_err()
+}
+
+#[tokio::test]
+async fn repeating_an_effect_ends_the_turn_as_no_progress() {
+    let message = continuation_exhausted_fixture().await.to_string();
+    assert!(message.contains("no progress"), "{}", message);
     assert!(message.contains("identical arguments"), "{}", message);
-    assert_eq!(
-        provider.finish().await.len(),
-        3,
-        "the loop is detected before the remaining step budget is spent"
-    );
 }
 
 /// The negative control: changing the arguments each iteration is progress,
@@ -342,26 +360,38 @@ async fn changing_arguments_is_progress_not_a_loop() {
         .collect();
     let provider = ScriptedProvider::start(responses).await;
     let mut harness = Harness::new(&provider);
+    harness.engine.test_budget = Some(TurnBudget {
+        max_steps: Some(8),
+        max_requests: None,
+        max_seconds: None,
+    });
     std::fs::write(harness.workspace.path().join("a.txt"), "v0\n").unwrap();
     let approvals = harness.approvals.clone();
     let mut requests = approvals.subscribe();
     let allow = async {
-        while let Ok(Ok(request)) = timeout(DEADLINE, requests.recv()).await {
+        for _ in 0..8 {
+            let Ok(Ok(request)) = timeout(DEADLINE, requests.recv()).await else {
+                break;
+            };
             let _ = approvals.respond(&request.approval_id, ApprovalDecision::Allow);
         }
     };
     let ((result, _), ()) = tokio::join!(harness.run(), allow);
-    let message = result.unwrap_err();
-    assert!(
-        !message.contains("no progress"),
-        "distinct arguments are progress: {}",
-        message
-    );
+    result.unwrap();
+    assert_eq!(provider.finish().await.len(), 8);
     assert_eq!(
-        provider.finish().await.len(),
-        8,
-        "the step cap ends this turn"
+        std::fs::read_to_string(harness.workspace.path().join("a.txt")).unwrap(),
+        "v8\n"
     );
+    let rows = harness.events();
+    let budget = rows
+        .iter()
+        .find(|row| row.kind() == Some("budget"))
+        .unwrap();
+    assert_eq!(budget.get("axis"), Some(&json!("steps")));
+    assert_eq!(budget.get("max_steps"), Some(&json!(8)));
+    assert_eq!(budget.get("steps"), Some(&json!(8)));
+    assert_eq!(rows.last().unwrap().get("reason"), Some(&json!("budget")));
 }
 
 /// The steering arm: a pending item is claimed at seam A, then the

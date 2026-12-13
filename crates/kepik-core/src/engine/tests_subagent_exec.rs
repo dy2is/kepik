@@ -619,11 +619,21 @@ async fn a_read_only_host_never_lends_write_authority_to_a_child() {
     );
 }
 
-fn project_engine_for(provider: &ScriptedProvider, home: &TempDir, workspace: &TempDir) -> Engine {
+fn project_engine_for(
+    provider: &ScriptedProvider,
+    home: &TempDir,
+    workspace: &TempDir,
+    with_exec: bool,
+) -> Engine {
     let files = FsTool::new(workspace.path()).unwrap();
     let journal = Journal::new(home.path(), "parent").unwrap();
     let host_journal = Arc::new(Mutex::new(Journal::new(home.path(), "parent").unwrap()));
-    let host = RuntimeToolHost::for_project(host_journal, files.clone(), "parent");
+    let host = if with_exec {
+        RuntimeToolHost::for_project_with_exec(host_journal, files.clone(), "parent", home.path())
+            .unwrap()
+    } else {
+        RuntimeToolHost::for_project(host_journal, files.clone(), "parent")
+    };
     Engine::with_parts_spine(
         journal,
         files,
@@ -632,7 +642,11 @@ fn project_engine_for(provider: &ScriptedProvider, home: &TempDir, workspace: &T
         "test-model",
         None,
     )
-    .with_effects_scope(EffectsScope::WriteEdit)
+    .with_effects_scope(if with_exec {
+        EffectsScope::project()
+    } else {
+        EffectsScope::WriteEdit
+    })
     .with_subagents(true)
     .with_subagent_depth(0)
 }
@@ -642,6 +656,15 @@ fn project_engine_for(provider: &ScriptedProvider, home: &TempDir, workspace: &T
 /// journal holds the durable receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_parent_spawns_a_writing_child_that_writes_inside_the_workspace() {
+    check_project_child(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn platform_project_host_delegates_workspace_writes_without_shell_authority() {
+    check_project_child(true).await;
+}
+
+async fn check_project_child(with_exec: bool) {
     let provider = ScriptedProvider::start(vec![
         Response::sse(tool_stream(
             vec![spawn_call(
@@ -669,7 +692,7 @@ async fn project_parent_spawns_a_writing_child_that_writes_inside_the_workspace(
     .await;
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
-    let mut engine = project_engine_for(&provider, &home, &workspace);
+    let mut engine = project_engine_for(&provider, &home, &workspace, with_exec);
 
     let mut events = Vec::new();
     tokio::time::timeout(
@@ -686,6 +709,9 @@ async fn project_parent_spawns_a_writing_child_that_writes_inside_the_workspace(
         4,
         "parent request, child write request, child report, parent continuation"
     );
+    let tools = requests[1]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["function"]["name"] == "write"));
+    assert!(!tools.iter().any(|tool| tool["function"]["name"] == "exec"));
     let child_users: Vec<&str> = requests[1]["messages"]
         .as_array()
         .unwrap()
@@ -1014,15 +1040,15 @@ async fn token_cap_stops_the_child_before_another_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steps_cap_below_the_engine_bound_stops_the_child() {
+async fn steps_cap_above_eight_stops_the_child_at_its_declared_limit() {
     let mut responses = vec![Response::sse(tool_stream(
         vec![spawn_call(
             "call-spawn-steps",
-            json!({"objective": "read many files", "mode": "ro", "steps_cap": 5}),
+            json!({"objective": "read many files", "mode": "ro", "steps_cap": 10}),
         )],
         "tool_calls",
     ))];
-    for index in 0..5 {
+    for index in 0..10 {
         responses.push(Response::sse(tool_stream(
             vec![read_call(
                 &format!("child-read-{index}"),
@@ -1035,7 +1061,7 @@ async fn steps_cap_below_the_engine_bound_stops_the_child() {
     let provider = ScriptedProvider::start(responses).await;
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
-    for index in 0..5 {
+    for index in 0..10 {
         std::fs::write(
             workspace.path().join(format!("fixture{index}.txt")),
             "fixture\n",
@@ -1062,7 +1088,7 @@ async fn steps_cap_below_the_engine_bound_stops_the_child() {
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(
-        error.contains("steps budget (5 tool-call turns)"),
+        error.contains("steps budget (10 tool-call turns)"),
         "finish error: {error:?}"
     );
     let child_sid = rows
@@ -1081,8 +1107,8 @@ async fn steps_cap_below_the_engine_bound_stops_the_child() {
             .iter()
             .filter(|row| row.kind() == Some("provider_request"))
             .count(),
-        5,
-        "the child stops at its declared step cap, not the engine's 8"
+        10,
+        "the child stops at its declared step cap"
     );
     let budget = child_rows
         .iter()

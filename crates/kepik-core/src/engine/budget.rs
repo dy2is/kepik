@@ -8,7 +8,8 @@ pub struct TurnBudget {
 }
 
 impl TurnBudget {
-    /// Missing, zero, and invalid environment settings disable that axis.
+    /// Missing, zero, and invalid values leave the axis unset. The engine
+    /// supplies a default step limit and honors any child step contract.
     /// Parse each limit at the width used by its counter or duration.
     pub fn from_env() -> Self {
         Self {

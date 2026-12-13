@@ -71,7 +71,9 @@ pub(crate) mod subagents;
 pub(crate) mod verified_effect;
 use std::time::Instant;
 
-const MAX_TOOL_ITERATIONS: usize = 8;
+/// Default ceiling for a parent turn, including the final response.
+/// Explicit step budgets replace this default, including child spawn caps.
+const DEFAULT_TURN_STEPS: u32 = 120;
 
 /// Engine advertisement is a pure selection over the canonical builtin
 /// descriptors, filtered by an explicit [`EffectsScope`]. A schema reaches the
@@ -1528,8 +1530,7 @@ impl Engine {
 
     /// B4(b3): install the child turn's step cap (the resolved spawn
     /// contract's `steps_cap`). It replaces only the steps axis of the turn
-    /// budget; the request and wall-clock axes keep their configured values,
-    /// and the engine's own `MAX_TOOL_ITERATIONS` bound is never raised.
+    /// budget. Request and wall-clock limits remain in force.
     pub(crate) fn with_step_cap(mut self, steps: u32) -> Self {
         self.turn_step_cap = Some(steps);
         self
@@ -1607,7 +1608,7 @@ impl Engine {
     /// A child can inherit the host's approval-free grant only while the
     /// effective engine scope permits writes.
     fn project_files_for_child(&self, scope: EffectsScope) -> Option<&FsTool> {
-        if scope == EffectsScope::WriteEdit {
+        if scope.admits_name("write") {
             self.tool_host.project_workspace()
         } else {
             None
@@ -2205,6 +2206,7 @@ impl Engine {
         if let Some(steps) = self.turn_step_cap {
             budget.max_steps = Some(steps);
         }
+        let max_steps = *budget.max_steps.get_or_insert(DEFAULT_TURN_STEPS);
         let started = Instant::now();
         let mut requests = 0_u32;
         // B4(b3): the child turn's token accounting. `tokens_used` sums each
@@ -2228,7 +2230,9 @@ impl Engine {
         // once per turn (the env policy is stable for the turn). Unknown models
         // and a disabled policy keep the default request shape.
         let request_options = self.reasoning_request_options();
-        for iteration in 0..MAX_TOOL_ITERATIONS {
+        // The last boundary records exhaustion before billing another request.
+        // Every batch already requested can finish and journal its receipts.
+        for iteration in 0..=max_steps {
             if cancellation.is_cancelled() {
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
@@ -2238,11 +2242,11 @@ impl Engine {
             if iteration > 0 && cancellation.message_stop_requested() {
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
-            if let Some(axis) = budget.check(iteration as u32, requests, started) {
+            if let Some(axis) = budget.check(iteration, requests, started) {
                 return self.stop_for_budget(
                     turn_id,
                     axis,
-                    Value::Null,
+                    serde_json::json!({"steps": iteration, "max_steps": max_steps}),
                     requests,
                     receipts,
                     &mut emit,
@@ -2373,7 +2377,7 @@ impl Engine {
                 // the turn total keeps what earlier attempts already reported.
                 attempt_tally = TokenTally::default();
                 attempt_tokens = 0;
-                if let Some(axis) = budget.check(iteration as u32, requests, started) {
+                if let Some(axis) = budget.check(iteration, requests, started) {
                     return self.stop_for_budget(
                         turn_id,
                         axis,
@@ -2945,20 +2949,6 @@ impl Engine {
                 );
             }
             if !tool_calls.is_empty() || matches!(finish_reason, Some(FinishReason::ToolCalls)) {
-                if iteration + 1 >= MAX_TOOL_ITERATIONS {
-                    return self.fail_turn_with_artifacts(
-                        EngineError::ContinuationExhausted {
-                            message:
-                                "tool continuation budget exhausted; no assistant success was committed"
-                                    .into(),
-                        },
-                        turn_id,
-                        &text.salvage,
-                        &facts,
-                        receipts,
-                        &mut emit,
-                    );
-                }
                 // Plan §4.3: the provider ID is saved and the internal ID is
                 // replaced BEFORE the assistant event is journaled, so every
                 // downstream receipt (action, tool_result, provider request)
@@ -3173,10 +3163,9 @@ impl Engine {
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
             // Leave steering queued if no follow-up request can read it.
-            if iteration + 1 < MAX_TOOL_ITERATIONS
-                && budget
-                    .check((iteration + 1) as u32, requests, started)
-                    .is_none()
+            if budget
+                .check(iteration.saturating_add(1), requests, started)
+                .is_none()
                 && self.steering_port.has_pending().await?
             {
                 let mut boundary_assistant = serde_json::json!({

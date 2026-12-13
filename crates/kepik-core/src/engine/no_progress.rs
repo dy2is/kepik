@@ -4,10 +4,7 @@
 //!
 //! The corpus's A-03 ("unbounded loops") names the observable signature: the
 //! same fingerprint (tool + canonical arguments) is requested again and again
-//! across iterations. The existing guard is a fixed step cap
-//! (`MAX_TOOL_ITERATIONS`), which is a bound but not a diagnosis: it ends the
-//! turn with "budget exhausted" long after the model started looping, and the
-//! user pays every intermediate request.
+//! across iterations. Detecting the loop early saves the remaining turn budget.
 //!
 //! This detector is deliberately narrow, because a false positive aborts
 //! legitimate work:

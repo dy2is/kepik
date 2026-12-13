@@ -91,8 +91,37 @@ pub struct SandboxConfig {
 }
 
 // No host /etc tree, user homes, /run, /var, or host temporary directory.
-#[cfg(not(windows))]
 const RUNTIME_DIRS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
+
+impl SandboxStatus {
+    /// A process supervisor alone cannot enforce workspace or network isolation.
+    pub fn for_bwrap(binary: Option<&Path>) -> Self {
+        if !cfg!(target_os = "linux") {
+            return Self {
+                available: false,
+                kind: if cfg!(windows) { "windows_job_object" } else { "unsupported" }.into(),
+                reason: Some("Project exec requires filesystem and network isolation. Only Linux with bubblewrap is supported.".into()),
+            };
+        }
+        match binary {
+            Some(path) if path.is_file() => SandboxStatus {
+                available: true,
+                kind: "bubblewrap".into(),
+                reason: None,
+            },
+            Some(_) => SandboxStatus {
+                available: false,
+                kind: "bubblewrap".into(),
+                reason: Some("configured bubblewrap executable is not a file".into()),
+            },
+            None => SandboxStatus {
+                available: false,
+                kind: "bubblewrap".into(),
+                reason: Some("bubblewrap is not available on PATH".into()),
+            },
+        }
+    }
+}
 
 impl SandboxConfig {
     pub fn detect(
@@ -100,14 +129,7 @@ impl SandboxConfig {
         kepik_home: impl AsRef<Path>,
         network: NetworkMode,
     ) -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            Self::with_bwrap(workspace, kepik_home, find_windows_cmd(), network)
-        }
-        #[cfg(not(windows))]
-        {
-            Self::with_bwrap(workspace, kepik_home, find_on_path("bwrap"), network)
-        }
+        Self::with_bwrap(workspace, kepik_home, find_on_path("bwrap"), network)
     }
 
     pub fn with_bwrap(
@@ -133,46 +155,7 @@ impl SandboxConfig {
     /// Execution must treat every bubblewrap setup failure as a failure, never
     /// retry the command on the host.
     pub fn status(&self) -> SandboxStatus {
-        #[cfg(windows)]
-        {
-            match &self.bwrap {
-                Some(path) if path.is_file() => SandboxStatus {
-                    available: true,
-                    kind: "windows_job_object".into(),
-                    reason: None,
-                },
-                Some(_) => SandboxStatus {
-                    available: false,
-                    kind: "windows_job_object".into(),
-                    reason: Some("configured Windows shell executable is not a file".into()),
-                },
-                None => SandboxStatus {
-                    available: false,
-                    kind: "windows_job_object".into(),
-                    reason: Some("cmd.exe is not available".into()),
-                },
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            match &self.bwrap {
-                Some(path) if path.is_file() => SandboxStatus {
-                    available: true,
-                    kind: "bubblewrap".into(),
-                    reason: None,
-                },
-                Some(_) => SandboxStatus {
-                    available: false,
-                    kind: "bubblewrap".into(),
-                    reason: Some("configured bubblewrap executable is not a file".into()),
-                },
-                None => SandboxStatus {
-                    available: false,
-                    kind: "bubblewrap".into(),
-                    reason: Some("bubblewrap is not available on PATH".into()),
-                },
-            }
-        }
+        SandboxStatus::for_bwrap(self.bwrap.as_deref())
     }
 
     pub fn plan_shell(&self, command: &str) -> io::Result<SandboxPlan> {
@@ -204,19 +187,6 @@ impl SandboxConfig {
                     .unwrap_or_else(|| "sandbox unavailable".into()),
             ));
         }
-        #[cfg(windows)]
-        {
-            let cwd = normalize_windows_cwd(&self.workspace)?;
-            let args = vec!["/D".into(), "/S".into(), "/C".into(), command.into()];
-            Ok(SandboxPlan {
-                program: self.bwrap.clone().expect("availability checked"),
-                args,
-                cwd,
-                kepik_home: self.kepik_home.clone(),
-                network,
-            })
-        }
-        #[cfg(not(windows))]
         {
             let workspace = path_argument(&self.workspace)?;
             let mut args: Vec<String> = [
@@ -436,22 +406,6 @@ pub fn normalize_windows_cwd_str(raw: &str) -> io::Result<String> {
     Ok(raw.to_owned())
 }
 
-#[cfg(windows)]
-fn find_windows_cmd() -> Option<PathBuf> {
-    if let Some(comspec) = env::var_os("COMSPEC") {
-        let candidate = PathBuf::from(comspec);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if let Some(on_path) = find_on_path("cmd.exe") {
-        return Some(on_path);
-    }
-    env::var_os("SYSTEMROOT")
-        .map(|root| PathBuf::from(root).join("System32").join("cmd.exe"))
-        .filter(|candidate| candidate.is_file())
-}
-
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
@@ -508,6 +462,19 @@ mod tests {
         SandboxConfig::with_bwrap(workspace, kepik_home, Some(bwrap), network).unwrap()
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn shell_presence_cannot_enable_unconfined_exec() {
+        let workspace = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let config = fixture_config(workspace.path(), home.path(), NetworkMode::Isolated);
+        assert!(!config.status().available);
+        assert_eq!(
+            config.plan_shell("echo hello").unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
     #[test]
     fn invalid_commands_are_refused() {
         let workspace = tempdir().unwrap();
@@ -544,6 +511,7 @@ mod tests {
         assert!(error.to_string().contains("enforcement"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn full_network_requires_explicit_configuration_and_keeps_host_net() {
         let workspace = tempdir().unwrap();
@@ -609,6 +577,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn plan_mounts_only_workspace_writable_with_private_tmp() {
         let workspace = tempdir().unwrap();
@@ -651,6 +620,7 @@ mod tests {
         assert!(plan.args.contains(&"--disable-userns".into()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn git_directory_is_mounted_read_only_not_followed_through_symlinks() {
         let workspace = tempdir().unwrap();

@@ -257,12 +257,9 @@ impl super::Engine {
         )?;
         let tool_journal = Arc::new(Mutex::new(Journal::open_existing(&kepik_home, &child_sid)?));
         let child_host = if child_can_write {
-            RuntimeToolHost::for_project_with_exec(
-                tool_journal,
-                files.clone(),
-                &child_sid,
-                &kepik_home,
-            )?
+            // The child inherits the open file grant only. Enforce that
+            // boundary in dispatch even if a provider invents an exec call.
+            RuntimeToolHost::for_project(tool_journal, files.clone(), &child_sid)
         } else {
             RuntimeToolHost::from_open_workspace(tool_journal, files.clone(), &child_sid)
                 .with_read_only_tools()

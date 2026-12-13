@@ -266,6 +266,9 @@ impl RuntimeToolHost {
         session_id: impl Into<String>,
         kepik_home: impl AsRef<std::path::Path>,
     ) -> io::Result<Self> {
+        if EffectsScope::project() != EffectsScope::WriteEditExec {
+            return Ok(Self::for_project(journal, fs, session_id));
+        }
         let session_id = session_id.into();
         let output_dir = journal
             .lock()
@@ -1335,8 +1338,10 @@ impl RuntimeToolHost {
                 let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
                 match discovery.glob(pattern, path, limit) {
                     Ok(outcome) => {
-                        let mut result =
-                            ToolResult::new(call, ToolStatus::Succeeded, true, outcome.text);
+                        let text = search_text(outcome.text, outcome.truncated, || {
+                            "No matching paths in the searched workspace.".to_owned()
+                        });
+                        let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
                         result.meta = serde_json::json!({
                             "root": outcome.root,
                             "count": outcome.count,
@@ -1373,8 +1378,13 @@ impl RuntimeToolHost {
                 let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
                 match discovery.grep(pattern, path, include, case_insensitive, max_matches) {
                     Ok(outcome) => {
-                        let mut result =
-                            ToolResult::new(call, ToolStatus::Succeeded, true, outcome.text);
+                        let text = search_text(outcome.text, outcome.truncated, || {
+                            format!(
+                                "No matches in {} scanned workspace files.",
+                                outcome.files_scanned
+                            )
+                        });
+                        let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
                         result.meta = serde_json::json!({
                             "root": outcome.root,
                             "matches": outcome.matches,
@@ -1609,7 +1619,30 @@ impl RuntimeToolHost {
                     "aborted" => ToolStatus::Aborted,
                     _ => ToolStatus::Failed,
                 };
-                let mut result = ToolResult::new(call, status, true, run.stdout);
+                // The provider receives only the receipt text. Keep the process
+                // exit distinct from evidence about workspace effects.
+                let mut text = run.output_excerpt;
+                if status != ToolStatus::Succeeded || text.is_empty() {
+                    let exit = run.outcome.exit_code.map_or_else(
+                        || "no exit code".to_owned(),
+                        |code| format!("exit code {code}"),
+                    );
+                    let reason = run
+                        .outcome
+                        .postcondition_reason
+                        .as_deref()
+                        .unwrap_or_default();
+                    let summary = format!(
+                        "[process {exit}, {}] {reason}",
+                        run.outcome.classify_status()
+                    );
+                    text = if text.is_empty() {
+                        summary.trim_end().to_owned()
+                    } else {
+                        format!("{}\n{text}", summary.trim_end())
+                    };
+                }
+                let mut result = ToolResult::new(call, status, true, text);
                 result.error_kind = match status {
                     ToolStatus::Succeeded | ToolStatus::BenignNoMatch => None,
                     ToolStatus::Uncertain => Some(ToolErrorKind::Uncertain),
@@ -1625,6 +1658,7 @@ impl RuntimeToolHost {
                     "cancelled": run.outcome.cancelled,
                     "timed_out": run.outcome.timed_out,
                     "postcondition": run.outcome.postcondition,
+                    "postcondition_reason": run.outcome.postcondition_reason,
                     "output_path": run.output_path,
                     "output_truncated": run.output_truncated,
                     "excerpt_truncated": run.excerpt_truncated,
@@ -1852,7 +1886,7 @@ impl ToolHost for RuntimeToolHost {
     }
 
     fn project_workspace(&self) -> Option<&FsTool> {
-        (self.advertises_effects() == EffectsScope::WriteEdit
+        (self.advertises_effects().admits_name("write")
             && self.context.workspace_read
             && self.context.workspace_write
             && self.context.mutation_approval == MutationApproval::Granted
@@ -1948,6 +1982,16 @@ impl ToolHost for RuntimeToolHost {
         cancellation: &'a TurnCancellation,
     ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(self.invoke(call, cancellation))
+    }
+}
+
+fn search_text(text: String, truncated: bool, no_match: impl FnOnce() -> String) -> String {
+    if !text.is_empty() {
+        text
+    } else if truncated {
+        "Search stopped before completion with no matches so far.".to_owned()
+    } else {
+        no_match()
     }
 }
 
@@ -2371,6 +2415,29 @@ mod tests {
             results[0].get("text"),
             Some(&json!(SUBAGENT_EXECUTOR_DISABLED))
         );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn empty_discovery_results_explain_the_search_scope() {
+        let (host, _journal, workspace) = host();
+        std::fs::create_dir(workspace.path().join("src")).unwrap();
+        std::fs::write(workspace.path().join("src/sample.txt"), "hello").unwrap();
+        let host = host.with_read_only_tools();
+        for (name, field, message) in [
+            ("glob", "count", "No matching paths"),
+            ("grep", "matches", "No matches"),
+        ] {
+            let result = host
+                .execute(&call(
+                    name,
+                    serde_json::json!({"pattern": "absent_fixture", "path": "src"}),
+                ))
+                .await;
+            assert_eq!(result.status, ToolStatus::Succeeded, "{result:?}");
+            assert_eq!(result.meta[field], 0);
+            assert!(result.text.contains(message), "{}", result.text);
+        }
     }
 
     #[tokio::test]

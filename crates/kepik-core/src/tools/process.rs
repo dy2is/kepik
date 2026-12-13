@@ -38,6 +38,8 @@ const SUPERVISOR_STATE_NAME: &str = "supervisor.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessRun {
     pub outcome: ProcessOutcome,
+    /// One shared excerpt budget for both streams in a foreground receipt.
+    pub(crate) output_excerpt: String,
     pub stdout: String,
     pub stderr: String,
     pub output_path: PathBuf,
@@ -654,6 +656,7 @@ impl ProcessSupervisor {
             )?;
             return Ok(ProcessRun {
                 outcome,
+                output_excerpt: output.to_owned(),
                 stdout: output.into(),
                 stderr: String::new(),
                 output_path,
@@ -686,8 +689,7 @@ impl ProcessSupervisor {
                 path: output_path.as_path(),
                 artifact_capped: output_truncated,
             });
-        let excerpt_truncated = stdout_text.chars().count() > MAX_MODEL_OUTPUT_CHARS
-            || stderr_text.chars().count() > MAX_MODEL_OUTPUT_CHARS;
+        let excerpt_truncated = output.chars().count() > MAX_MODEL_OUTPUT_CHARS;
         let path_evidence = capture_final_evidence(&cited_paths, &initial_evidence);
         let (exit_code, cancelled, timed_out, postcondition, postcondition_reason, benign_exit) =
             match wait_result? {
@@ -744,6 +746,11 @@ impl ProcessSupervisor {
         }
         Ok(ProcessRun {
             outcome,
+            output_excerpt: bounded_excerpt_with_limit(
+                &output,
+                MAX_MODEL_OUTPUT_CHARS,
+                spill.as_ref(),
+            ),
             stdout: bounded_excerpt_with_limit(
                 &stdout_text,
                 MAX_MODEL_OUTPUT_CHARS,

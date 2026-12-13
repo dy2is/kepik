@@ -95,6 +95,22 @@ async fn real_bwrap_nonzero_exit_is_truthful() {
     assert_eq!(result.status, ToolStatus::Failed);
     assert_eq!(result.meta["exit_code"], json!(23));
     assert_eq!(rows(&journal).last().unwrap()["exit_code"], json!(23));
+    assert!(result.text.contains("[stderr]\nerr"), "{}", result.text);
+    assert!(result.text.contains("exit code 23"));
+    assert_eq!(rows(&journal).last().unwrap()["text"], result.text);
+}
+
+#[tokio::test]
+async fn real_bwrap_unverified_exit_reports_why_even_without_output() {
+    let (host, journal, _home, _workspace) = host();
+    let mut request = call("quiet", "true", None);
+    request.arguments = json!({"cmd": "true"});
+    let result = host.execute(&request).await;
+    assert_eq!(result.status, ToolStatus::Uncertain);
+    assert_eq!(result.meta["exit_code"], json!(0));
+    assert!(result.text.contains("exit code 0"), "{}", result.text);
+    assert!(result.text.contains("no cited path probe"));
+    assert_eq!(rows(&journal).last().unwrap()["text"], result.text);
 }
 
 #[tokio::test]

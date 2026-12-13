@@ -1241,15 +1241,7 @@ impl Daemon {
 
     /// Configured post-synthesis [`EffectsScope`] derived from startup posture.
     pub(crate) fn configured_effects_scope(&self) -> EffectsScope {
-        if self.config.effects.is_mutating() {
-            if self.config.effects == EffectsPosture::Project {
-                EffectsScope::WriteEditExec
-            } else {
-                EffectsScope::WriteEdit
-            }
-        } else {
-            EffectsScope::None
-        }
+        self.effects_capabilities().scope()
     }
 
     /// Update the live DeepThink thinking lock for `session_id`.
@@ -1435,16 +1427,7 @@ impl Daemon {
         let gates = ToolGates {
             subagents: self.config.subagents,
         };
-        let mut tools = builtin_descriptors_with(
-            if project {
-                EffectsScope::WriteEditExec
-            } else if mutating {
-                EffectsScope::WriteEdit
-            } else {
-                EffectsScope::None
-            },
-            gates,
-        );
+        let mut tools = builtin_descriptors_with(capabilities.scope(), gates);
         if mutating {
             tools.retain(|descriptor| {
                 capabilities.allows(&descriptor.name) || descriptor.name == "spawn"
@@ -1520,7 +1503,9 @@ impl Daemon {
                     .map(|path| path.to_string_lossy().into_owned()),
                 "thinking_effects_scope": "none",
             },
-            "reason": if project {
+            "reason": if project && !capabilities.allows("exec") {
+                "project effects: rooted discovery, read, edit and write without per-command approval. Shell execution requires an isolated backend."
+            } else if project {
                 "project effects: rooted discovery, read, edit, write, and bounded bubblewrap-confined exec without per-command approval; network and outside paths are refused"
             } else if mutating {
                 "staged effects: only read, edit, and write inside the disposable workspace; every write/edit requires approval"
@@ -3916,11 +3901,7 @@ impl Daemon {
             let effective_scope = if thinking_locked {
                 EffectsScope::None
             } else {
-                if self.config.effects == EffectsPosture::Project {
-                    EffectsScope::WriteEditExec
-                } else {
-                    EffectsScope::WriteEdit
-                }
+                self.configured_effects_scope()
             };
             // Only the staged posture publishes approval gates; the project
             // posture has none to publish, so no broker is registered.
@@ -4617,16 +4598,24 @@ impl EffectsCapabilities {
         self.posture
     }
 
+    const fn scope(self) -> EffectsScope {
+        match self.posture {
+            EffectsPosture::Project => EffectsScope::project(),
+            EffectsPosture::Staged => EffectsScope::WriteEdit,
+            EffectsPosture::Off | EffectsPosture::On => EffectsScope::None,
+        }
+    }
+
     /// Exact tool-name boundary. Order matches the canonical registry order.
     /// Slice 1.1: the read-only discovery family rides with `read` in every
     /// mutating posture; Off/On stay empty.
     pub(crate) const fn enabled_tools(self) -> &'static [&'static str] {
-        match self.posture {
-            EffectsPosture::Staged => &["read", "edit", "write", "glob", "grep", "list_dir"],
-            EffectsPosture::Project => {
+        match self.scope() {
+            EffectsScope::WriteEdit => &["read", "edit", "write", "glob", "grep", "list_dir"],
+            EffectsScope::WriteEditExec => {
                 &["read", "edit", "write", "glob", "grep", "list_dir", "exec"]
             }
-            EffectsPosture::Off | EffectsPosture::On => &[],
+            EffectsScope::None => &[],
         }
     }
 
@@ -4640,10 +4629,10 @@ impl EffectsCapabilities {
     }
 
     pub(crate) const fn effect_families(self) -> &'static [&'static str] {
-        match self.posture {
-            EffectsPosture::Staged => &["workspace:rw"],
-            EffectsPosture::Project => &["workspace:rw", "workspace:rw+process"],
-            EffectsPosture::Off | EffectsPosture::On => &[],
+        match self.scope() {
+            EffectsScope::WriteEdit => &["workspace:rw"],
+            EffectsScope::WriteEditExec => &["workspace:rw", "workspace:rw+process"],
+            EffectsScope::None => &[],
         }
     }
 
@@ -4871,11 +4860,7 @@ impl ToolHost for ScopedEffectsToolHost {
             && self.capabilities.allows("edit")
             && self.capabilities.allows("write")
         {
-            if self.capabilities.posture() == EffectsPosture::Project {
-                EffectsScope::WriteEditExec
-            } else {
-                EffectsScope::WriteEdit
-            }
+            self.capabilities.scope()
         } else {
             EffectsScope::None
         }
@@ -5322,7 +5307,11 @@ mod effects_host_tests {
         let (host, state) = project_host(workspace.path());
         assert_eq!(
             host.allowed_tools(),
-            &["read", "edit", "write", "glob", "grep", "list_dir", "exec"]
+            if cfg!(target_os = "linux") {
+                &["read", "edit", "write", "glob", "grep", "list_dir", "exec"][..]
+            } else {
+                &["read", "edit", "write", "glob", "grep", "list_dir"][..]
+            }
         );
 
         let write = tool_call(
@@ -5459,12 +5448,20 @@ mod effects_host_tests {
         assert_eq!(report["tools_posture"], json!("project"));
         assert_eq!(
             report["enabled_tools"],
-            json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
+            if cfg!(target_os = "linux") {
+                json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
+            } else {
+                json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+            }
         );
         assert_eq!(report["approval_required_tools"], json!([]));
         assert_eq!(
             report["effect_families"],
-            json!(["workspace:rw", "workspace:rw+process"])
+            if cfg!(target_os = "linux") {
+                json!(["workspace:rw", "workspace:rw+process"])
+            } else {
+                json!(["workspace:rw"])
+            }
         );
         assert_eq!(report["effects_ready"], json!(true));
         assert!(report["effects_workspace"].is_null());

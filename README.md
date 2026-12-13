@@ -55,6 +55,20 @@ Then inside any project directory, simply run:
 kepik
 ```
 
+## Turn budgets
+
+A parent turn defaults to 120 model steps, including the final answer. A step
+can request several tools together. Set `KEPIK_MAX_STEPS` to a positive integer
+before starting the daemon to change the limit. A child uses its own spawn
+budget (50 steps by default, configurable from 5 to 120). Request and time
+limits still apply. When a budget runs out, Kepik records the completed tool
+results and stops before the next request. Repeating an identical effect can
+stop the turn earlier.
+
+Native Windows project sessions use the six workspace tools. Shell execution
+requires Linux or WSL with Bubblewrap. Files outside the project, including
+external session histories, are outside the workspace grant.
+
 ## Documentation
 
 - [`CLAUDE.md`](CLAUDE.md) — project constitution (single source of truth)
