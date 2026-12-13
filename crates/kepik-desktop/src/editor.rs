@@ -21,10 +21,8 @@ impl Editor {
     }
 
     pub fn shortcut(&mut self, ctx: &Context) -> bool {
-        let toggle = ctx.input_mut(|input| {
-            input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E)
-                || (self.expanded && input.consume_key(Modifiers::NONE, Key::Escape))
-        });
+        let toggle =
+            ctx.input_mut(|input| self.expanded && input.consume_key(Modifiers::NONE, Key::Escape));
         if toggle {
             self.toggle();
         }

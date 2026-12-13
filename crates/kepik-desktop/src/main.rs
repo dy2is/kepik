@@ -7,8 +7,10 @@ use preferences::{prefs_path, tr, Preferences};
 mod conversation;
 mod design;
 mod editor;
+mod effort;
 mod emoji;
 mod illustration;
+mod keys;
 mod models;
 mod panels;
 mod system_theme;
@@ -59,18 +61,24 @@ fn initial_project() -> Option<PathBuf> {
         .set_title(tr("Open a folder for Kepik"))
         .pick_folder()
 }
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
 enum Panel {
     Models,
     Settings,
     Accounts,
-    Access,
+    Display,
+    Chat,
+    Project,
+    Keys,
+    Help,
+    Effort,
     History,
     Exit,
 }
 #[derive(Default)]
 struct Accounts {
     info: Value,
+    filter: u8,
     query: String,
     provider: String,
     models: Vec<Value>,
@@ -109,6 +117,9 @@ struct Desktop {
     closing_panel: Option<Panel>,
     accounts: Accounts,
     picker: models::Picker,
+    from_picker: bool,
+    sheet: keys::Sheet,
+    effort: effort::Effort,
     filter: String,
     error: String,
     opening: Option<u64>,
@@ -159,6 +170,9 @@ impl Desktop {
             closing_panel: None,
             accounts: Accounts::default(),
             picker: models::Picker::default(),
+            from_picker: false,
+            sheet: Default::default(),
+            effort: Default::default(),
             filter: String::new(),
             error: String::new(),
             opening: None,
@@ -203,6 +217,7 @@ impl Desktop {
     }
     fn locked(&self) -> bool {
         self.opening.is_some()
+            || self.effort.pending.is_some()
             || self.picker.switching.is_some()
             || self.submitting.is_some()
             || self.conversation.busy()
@@ -226,6 +241,7 @@ impl Desktop {
         self.swap_draft("");
         self.model.clear();
         self.route.clear();
+        self.effort = Default::default();
         self.conversation = Conversation::default();
         self.focus = true;
         self.error.clear();
@@ -281,6 +297,7 @@ impl Desktop {
     }
     fn open_accounts(&mut self) {
         self.accounts.models.clear();
+        self.from_picker = self.panel == Some(Panel::Models);
         self.panel = Some(Panel::Accounts);
         self.accounts.query.clear();
         self.accounts.entry = None;
@@ -351,6 +368,10 @@ impl Desktop {
         }
     }
     fn response(&mut self, id: u64, method: &str, result: Result<Value, String>) {
+        if method == "reasoning" {
+            self.effort_reply(id, result);
+            return;
+        }
         if method == "models" {
             if self.picker.pending != Some(id) {
                 return;
@@ -380,6 +401,7 @@ impl Desktop {
                         && v["model"].is_string() =>
                 {
                     self.model = v["model"].as_str().unwrap().into();
+                    self.load_effort();
                     self.focus = true;
                     self.refresh_sessions();
                 }
@@ -460,6 +482,7 @@ impl Desktop {
                 self.model = v["session"]["model"].as_str().unwrap_or_default().into();
 
                 self.route = v["connection_name"].as_str().unwrap_or_default().into();
+                self.effort = effort::Effort::from_snapshot(&v["reasoning"]);
                 self.conversation.attach(&v);
                 self.stopping = false;
                 self.focus = true;
@@ -496,6 +519,13 @@ impl Desktop {
                 }
                 Notice::Response { id, method, result } => self.response(id, &method, result),
                 Notice::Frame(value) => {
+                    if value["event"] == "reasoning"
+                        && value["session_id"] == self.session
+                        && value["model"] == self.model
+                        && self.effort.pending.is_none()
+                    {
+                        self.effort = effort::Effort::from_snapshot(&value);
+                    }
                     let busy = self.conversation.busy();
                     self.conversation.frame(&value);
                     if busy && !self.conversation.busy() {
@@ -515,6 +545,7 @@ impl Desktop {
                     self.send_on_attach = false;
                     self.accounts = Accounts::default();
                     self.picker = models::Picker::default();
+                    self.effort = Default::default();
                 }
             }
         }
@@ -536,6 +567,11 @@ impl eframe::App for Desktop {
             }
             ctx.data_mut(|d| d.insert_temp(scale_id, scale));
         }
+        let old_keys = self.prefs.keys;
+        self.key_capture(ctx);
+        if old_keys != self.prefs.keys {
+            self.save(ctx);
+        }
         self.zoom_shortcuts(ctx);
         if let Some((seed, dark)) = self.system.poll(ctx) {
             self.seed = seed;
@@ -556,25 +592,34 @@ impl eframe::App for Desktop {
             self.panel = Some(Panel::Exit);
         }
         if self.panel.is_none() {
-            if self.editor.shortcut(ctx) {
-                self.focus = true;
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-                self.fresh();
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
-                self.change_project(ctx);
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
-                self.panel = Some(Panel::History);
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::M)) && self.online {
-                self.start_picker();
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
-                self.panel = Some(Panel::Settings);
+            use keys::Action;
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+                self.sheet = Default::default();
+                self.panel = Some(Panel::Help);
+            } else {
+                match self.prefs.keys.take(ctx) {
+                    Some(Action::New) => self.fresh(),
+                    Some(Action::Open) => self.change_project(ctx),
+                    Some(Action::History) => self.panel = Some(Panel::History),
+                    Some(Action::Models) if self.online => self.start_picker(),
+                    Some(Action::Settings) => self.panel = Some(Panel::Settings),
+                    Some(Action::Expand) => {
+                        self.editor.toggle();
+                        self.focus = true;
+                    }
+                    _ => {
+                        if self.editor.shortcut(ctx) {
+                            self.focus = true;
+                        }
+                    }
+                }
             }
         }
+        self.conversation.configure(
+            self.prefs.smooth && self.theme.motion,
+            self.prefs.summaries,
+            self.prefs.expand_tools,
+        );
         let wide = !self.editor.expanded
             && ctx.screen_rect().width() >= 920.
             && !self.prefs.compact

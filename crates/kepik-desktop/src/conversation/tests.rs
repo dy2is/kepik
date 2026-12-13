@@ -1,3 +1,4 @@
+mod interaction;
 use super::*;
 use serde_json::json;
 
@@ -173,4 +174,122 @@ fn long_paths_code_and_responses_stay_inside_the_reading_pane() {
             });
         });
     }
+}
+
+#[test]
+fn summaries_require_an_explicit_provider_marker_and_a_request() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    for payload in [
+        json!({"response_id":"r","text":"unmarked"}),
+        json!({"response_id":"r","summary":false,"text":"not a summary"}),
+        json!({"text":"no request","summary":true}),
+        json!({"response_id":" ","text":"blank request","summary":true}),
+        json!({"response_id":"r","text":"  ","summary":true}),
+        json!({"response_id":"r","text":"wrong flag","summary":"true"}),
+        json!({"payload":{"response_id":"r","text":"other turn","summary":true,"turn_id":"t2"}}),
+    ] {
+        send(&mut c, "thinking", payload);
+    }
+    send(
+        &mut c,
+        "assistant",
+        json!({"thinking":"private","thinking_signature":"opaque","text":""}),
+    );
+    assert!(c.rows.is_empty());
+    for (id, text) in [
+        ("r1", "First"),
+        ("r2", "Separate"),
+        ("r1", "\n\n"),
+        ("r1", "Second."),
+    ] {
+        send(
+            &mut c,
+            "thinking",
+            json!({"response_id":id,"text":text,"summary":true}),
+        );
+    }
+    assert_eq!(c.rows.len(), 2);
+    assert!(matches!(&c.rows[0],Row::Summary{text,open:false} if text=="First\n\nSecond."));
+    assert!(matches!(&c.rows[1],Row::Summary{text,..} if text=="Separate"));
+    send(&mut c, "turn_end", json!({"reason":"done"}));
+    send(
+        &mut c,
+        "thinking",
+        json!({"response_id":"r2","text":"late","summary":true}),
+    );
+    assert!(matches!(&c.rows[1],Row::Summary{text,..} if text=="Separate"));
+    send(&mut c, "turn_start", json!({"turn_id":"t2"}));
+    send(
+        &mut c,
+        "thinking",
+        json!({"response_id":"r2","text":"new","summary":true}),
+    );
+    assert!(matches!(&c.rows[2],Row::Summary{text,..} if text=="new"));
+}
+
+#[test]
+fn replay_merges_summary_spool_and_live_tail_once_without_fragmenting_the_answer() {
+    let mut c = attached();
+    c.attach(&json!({
+        "session":{"session_id":"project"},"running":true,
+        "replay":[
+            {"session":"project","event":"turn_start","turn_id":"t","journal_n":1},
+            {"session":"project","event":"thinking","event_id":"journal-3","journal_n":3,"payload":{"summary":true,"response_id":"r","text":"Summary"}},
+            {"session":"project","event":"stream_thinking","event_id":"journal-5","journal_n":5,"payload":{"summary":true,"response_id":"r","text":" continued."}},
+            {"session":"project","event":"assistant","journal_n":6,"text":"Hello, world."}
+        ],
+        "live_tail":[
+            {"session":"project","event":"text","journal_n":2,"text":"Hello, "},
+            {"session":"project","event":"thinking","event_id":"live-3","journal_n":3,"summary":true,"response_id":"r","text":"Summary"},
+            {"session":"project","event":"text","journal_n":4,"text":"world."}
+        ]
+    }));
+    send(
+        &mut c,
+        "thinking",
+        json!({"event_id":"live-3","summary":true,"response_id":"r","text":"Summary"}),
+    );
+    assert_eq!(c.rows.len(), 2);
+    assert!(matches!(&c.rows[0],Row::Assistant(s) if s=="Hello, world."));
+    assert!(matches!(&c.rows[1],Row::Summary{text,..} if text=="Summary continued."));
+}
+
+#[test]
+fn instant_commit_and_empty_metadata_never_erase_streamed_text() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({}));
+    for part in ["A", "🦔", "e", "\u{301}"] {
+        send(&mut c, "text", json!({"text":part}));
+    }
+    send(&mut c, "assistant", json!({"text":"","usage":{}}));
+    send(&mut c, "assistant_committed", json!({"text":""}));
+    assert!(matches!(&c.rows[0],Row::Assistant(s) if s=="A🦔e\u{301}"));
+    // The paint code has never run. A complete commit is immediately final.
+    send(
+        &mut c,
+        "assistant_committed",
+        json!({"text":"A🦔e\u{301}. Done!"}),
+    );
+    assert!(matches!(&c.rows[0],Row::Assistant(s) if s=="A🦔e\u{301}. Done!"));
+    assert!(c.streaming.is_none());
+    send(&mut c, "turn_end", json!({"reason":"done"}));
+    assert_eq!(c.rows.len(), 1);
+}
+
+#[test]
+fn tool_preference_applies_to_history_and_new_rows_without_overriding_manual_changes() {
+    let mut c = attached();
+    send(&mut c, "tool", json!({"call_id":"c","tool":"read"}));
+    c.configure(true, true, true);
+    assert!(matches!(&c.rows[0],Row::Activity(a) if a.open));
+    if let Row::Activity(a) = &mut c.rows[0] {
+        a.open = false;
+    }
+    c.configure(false, false, true);
+    send(&mut c, "tool", json!({"call_id":"d","tool":"write"}));
+    assert!(matches!(&c.rows[0],Row::Activity(a) if !a.open));
+    assert!(matches!(&c.rows[1],Row::Activity(a) if a.open));
+    c.configure(false, false, false);
+    assert!(matches!(&c.rows[1],Row::Activity(a) if !a.open));
 }

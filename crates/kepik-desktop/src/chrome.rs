@@ -83,7 +83,7 @@ impl Desktop {
                         }
                     }
                     let folder = self.project_name();
-                    let available = ui.available_width() - if wide { 164. } else { 210. };
+                    let available = ui.available_width() - if wide { 207. } else { 253. };
                     let label = if available < 146. {
                         ""
                     } else if self.conversation.is_empty() {
@@ -110,15 +110,16 @@ impl Desktop {
                         vec2(width, 40.),
                     )
                     .on_hover_text(format!(
-                        "{}   Ctrl+O\n{}",
+                        "{}   {}\n{}",
                         tr("Open folder"),
+                        self.prefs.keys.label(keys::Action::Open),
                         self.project.display()
                     ))
                     .clicked()
                     {
                         self.change_project(ctx);
                     }
-                    let drag_w = (ui.available_width() - if wide { 133. } else { 176. }).max(8.);
+                    let drag_w = (ui.available_width() - if wide { 176. } else { 219. }).max(8.);
                     let (rect, drag) =
                         ui.allocate_exact_size(vec2(drag_w, 40.), Sense::click_and_drag());
                     if resize.is_none() {
@@ -158,6 +159,17 @@ impl Desktop {
                             bold(15.),
                             t.muted,
                         );
+                    }
+                    if icon(
+                        ui,
+                        t,
+                        ic::QUESTION,
+                        &format!("{}   F1", tr("Keyboard shortcuts")),
+                    )
+                    .clicked()
+                    {
+                        self.sheet = Default::default();
+                        self.panel = Some(Panel::Help);
                     }
                     if !wide && icon(ui, t, ic::GEAR, tr("Settings")).clicked() {
                         self.panel = Some(Panel::Settings);

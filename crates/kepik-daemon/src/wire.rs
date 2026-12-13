@@ -267,9 +267,8 @@ pub(crate) fn event_to_wire(
             "thinking",
             json!({"text": text, "summary": true, "response_id": request_id}),
         ),
-        EngineEvent::Provider(ProviderEvent::Artifact(value)) => {
-            ("artifact", json!({"value": value}))
-        }
+        // Opaque provider artifacts belong to session continuation only.
+        EngineEvent::Provider(ProviderEvent::Artifact(_)) => return None,
         EngineEvent::Provider(ProviderEvent::FinishMetadata(value)) => {
             ("finish_metadata", json!({"value": value}))
         }
@@ -468,6 +467,29 @@ fn project_spooled_outcome(payload: &mut Value, unverified: &BTreeSet<u64>) {
     }
 }
 
+/// Keep one identity across broadcast, reconnect and history replay.
+/// Never trust old untyped provider reasoning, signatures or opaque artifacts.
+fn public_summary(session_id: &str, event: &JournalEvent) -> Option<WireEvent> {
+    let p = event.get("payload")?;
+    if event.get("event")?.as_str()? != "thinking" || p["summary"] != true {
+        return None;
+    }
+    let text = p["text"].as_str().filter(|s| !s.is_empty())?;
+    let request = p["response_id"].as_str().filter(|s| !s.is_empty())?;
+    let mut frame = WireEvent::live(
+        session_id,
+        event.get("event_n")?.as_u64()?,
+        "thinking",
+        json!({"summary":true,"text":text,"response_id":request}),
+    );
+    frame.journal_n = event.n();
+    frame.turn_id = event
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(frame)
+}
+
 /// Produce transcript frames without altering the raw journal or history RPC.
 /// `unverified` was computed against the entire prefix before applying `since`.
 pub(crate) fn journal_replay(
@@ -485,6 +507,13 @@ pub(crate) fn journal_replay(
                 return None;
             }
             let kind = event.kind()?;
+            if kind == "stream_thinking" {
+                let mut frame = public_summary(session_id, event)?;
+                if replayed {
+                    frame.payload["replayed"] = Value::Bool(true);
+                }
+                return Some(frame);
+            }
             // Text spools are a transport cache, not another assistant row.
             // Open turns recover them through durable_live_tail; closed turns
             // replay only their committed assistant text, including partials.
@@ -498,6 +527,10 @@ pub(crate) fn journal_replay(
                 .filter(|(key, _)| !matches!(key.as_str(), "n" | "ts" | "kind"))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
+            if kind == "assistant" {
+                payload.remove("thinking");
+                payload.remove("thinking_signature");
+            }
             if kind == "tool_result" && unverified.contains(&n) {
                 set_unverified_outcome(&mut payload);
             } else if kind == "stream_result" {
@@ -535,7 +568,8 @@ pub(crate) fn durable_live_tail(
         .filter_map(|event| {
             let kind = event.kind()?;
             let event_name = match kind {
-                "stream_thinking" | "stream_text" | "stream_tool" | "stream_result" => {
+                "stream_thinking" => return public_summary(session_id, event),
+                "stream_text" | "stream_tool" | "stream_result" => {
                     event.get("event").and_then(Value::as_str)?
                 }
                 _ => return None,
@@ -1460,6 +1494,41 @@ mod tests {
                 "{phase:?} selects no wire frame"
             );
         }
+    }
+
+    #[test]
+    fn thinking_replay_is_public_and_shares_identity_with_live_tail() {
+        let row = |value: Value| JournalEvent {
+            fields: value.as_object().unwrap().clone(),
+        };
+        let rows = [
+            row(json!({"n":0,"kind":"turn_start","turn_id":"t"})),
+            row(
+                json!({"n":1,"kind":"stream_thinking","event":"thinking","event_n":10,"turn_id":"t",
+                "payload":{"text":"public","response_id":"r","summary":true,"signature":"hidden"}}),
+            ),
+            row(
+                json!({"n":2,"kind":"stream_thinking","event":"thinking","event_n":11,"turn_id":"t",
+                "payload":{"text":"hidden","response_id":"r","summary":false}}),
+            ),
+            row(
+                json!({"n":3,"kind":"assistant","text":"answer","thinking":"hidden","thinking_signature":"hidden"}),
+            ),
+        ];
+        let replay = journal_replay("s", &rows, None, &Default::default(), false);
+        let live = durable_live_tail("s", &rows, &Default::default());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0], replay[1]);
+        assert_eq!(live[0].server_event_id.as_deref(), Some("e_s_10"));
+        assert_eq!(
+            live[0].payload,
+            json!({"summary":true,"response_id":"r","text":"public"})
+        );
+        assert!(!serde_json::to_string(&replay).unwrap().contains("hidden"));
+        let private = EngineEvent::Provider(ProviderEvent::Artifact(
+            json!({"encrypted_content":"hidden"}),
+        ));
+        assert!(event_to_wire("s", private, &Mutex::new(BTreeMap::new()), None).is_none());
     }
 
     #[test]

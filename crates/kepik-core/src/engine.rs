@@ -202,6 +202,53 @@ fn request_reasoning_from_env(
     )
 }
 
+/// First-party Responses supports more exact model IDs and tiers than a
+/// general Responses-compatible endpoint. Never infer support from a prefix.
+/// https://developers.openai.com/api/docs/guides/latest-model
+/// https://developers.openai.com/api/docs/models/gpt-5.3-codex
+pub fn session_effort_levels(
+    model: &str,
+    protocol: ProviderProtocol,
+    direct_responses: bool,
+) -> &'static [&'static str] {
+    if direct_responses && protocol == ProviderProtocol::OpenAiResponses {
+        match model {
+            "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra"
+            | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra" => {
+                return &["low", "medium", "high", "xhigh", "max"]
+            }
+            "gpt-5.2-codex" | "gpt-5.3-codex" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano"
+            | "gpt-5.5" => return &["low", "medium", "high", "xhigh"],
+            _ => {}
+        }
+    }
+    match crate::provider::verified_peak_reasoning(protocol, model) {
+        Some(ReasoningConfig::Effort(_)) => &["low", "medium", "high"],
+        _ => &[],
+    }
+}
+
+/// A session override takes precedence over process policy. Off omits the
+/// effort request entirely, leaving the provider free to use its own default.
+pub fn session_effort(
+    model: &str,
+    protocol: ProviderProtocol,
+    direct_responses: bool,
+    selection: Option<&str>,
+) -> Option<ReasoningEffort> {
+    let levels = session_effort_levels(model, protocol, direct_responses);
+    if levels.is_empty() {
+        return None;
+    }
+    let selected = selection.filter(|s| *s != "default");
+    match selected {
+        Some("xhigh") if levels.contains(&"xhigh") => Some(ReasoningEffort::XHigh),
+        Some("max") if levels.contains(&"max") => Some(ReasoningEffort::Max),
+        Some("low" | "medium" | "high" | "off") => parse_reasoning_effort(selected),
+        _ => parse_reasoning_effort(std::env::var("KEPIK_REASONING_EFFORT").ok().as_deref()),
+    }
+}
+
 /// Discrete effort the main chat request would plan for `model` under the
 /// process policy. This does not validate request readiness or send anything.
 pub fn planned_main_request_effort(model: &str) -> Option<&'static str> {
@@ -210,9 +257,7 @@ pub fn planned_main_request_effort(model: &str) -> Option<&'static str> {
     static ROUTE_LOOKUP: std::sync::LazyLock<ProviderClient> =
         std::sync::LazyLock::new(|| ProviderClient::new("", ""));
     match request_reasoning_from_env(model, ROUTE_LOOKUP.resolved_protocol(model).ok())? {
-        ReasoningConfig::Effort(ReasoningEffort::Low) => Some("low"),
-        ReasoningConfig::Effort(ReasoningEffort::Medium) => Some("medium"),
-        ReasoningConfig::Effort(ReasoningEffort::High) => Some("high"),
+        ReasoningConfig::Effort(level) => Some(level.wire_name()),
         ReasoningConfig::BudgetTokens(_) => None,
     }
 }
@@ -900,6 +945,7 @@ pub struct Engine {
     /// wall-clock axes keep their configured values). `None` on every root:
     /// the product boundary never sets it, only the child runner does.
     turn_step_cap: Option<u32>,
+    session_effort: Option<String>,
     /// B4(b3): the child turn's token cap (input+output, summed from the
     /// provider usage samples the turn actually observed). `None` on roots and
     /// when the spawn declared none; the runner validates the value.
@@ -1120,6 +1166,7 @@ impl Engine {
             subagents: false,
             subagent_depth: 0,
             turn_step_cap: None,
+            session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
             review_client: None,
@@ -1262,6 +1309,7 @@ impl Engine {
             subagents: false,
             subagent_depth: 0,
             turn_step_cap: None,
+            session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
             review_client: None,
@@ -1391,6 +1439,7 @@ impl Engine {
             subagents: false,
             subagent_depth: 0,
             turn_step_cap: None,
+            session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
             review_client: None,
@@ -1444,6 +1493,7 @@ impl Engine {
             subagents: false,
             subagent_depth: 0,
             turn_step_cap: None,
+            session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
             review_client: None,
@@ -1482,6 +1532,7 @@ impl Engine {
             subagents: false,
             subagent_depth: 0,
             turn_step_cap: None,
+            session_effort: None,
             turn_token_cap: None,
             review_client: None,
             deepthink: None,
@@ -1531,6 +1582,12 @@ impl Engine {
     /// Bind the daemon-selected client before starting the turn.
     pub fn with_session_provider(mut self, client: ProviderClient) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Apply a session-local override for the main request only.
+    pub fn with_session_effort(mut self, selection: Option<&str>) -> Self {
+        self.session_effort = selection.map(str::to_owned);
         self
     }
 
@@ -1651,7 +1708,16 @@ impl Engine {
         RequestOptions {
             tools,
             max_output_tokens: self.max_output_tokens_setting(protocol),
-            reasoning: request_reasoning_from_env(&self.model, protocol),
+            reasoning: protocol
+                .and_then(|protocol| {
+                    session_effort(
+                        &self.model,
+                        protocol,
+                        self.client.uses_stateless_responses(),
+                        self.session_effort.as_deref(),
+                    )
+                })
+                .map(ReasoningConfig::Effort),
         }
     }
 

@@ -39,7 +39,7 @@ impl Desktop {
                 Kind::Tonal,
                 vec2(ui.available_width(), 54.),
             )
-            .on_hover_text("Ctrl+N")
+            .on_hover_text(self.prefs.keys.label(keys::Action::New))
             .clicked()
             {
                 self.fresh();
@@ -69,7 +69,7 @@ impl Desktop {
                     Kind::Plain,
                     vec2(ui.available_width(), 48.),
                 )
-                .on_hover_text("F2")
+                .on_hover_text(self.prefs.keys.label(keys::Action::Settings))
                 .clicked()
                 {
                     self.panel = Some(Panel::Settings);
@@ -85,7 +85,11 @@ impl Desktop {
             .inner_margin(Margin::symmetric(13, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(ic::MAGNIFYING_GLASS).size(19.).color(t.muted));
+                    ui.label(
+                        RichText::new(ic::MAGNIFYING_GLASS)
+                            .font(design::symbol(19.))
+                            .color(t.muted),
+                    );
                     ui.add(
                         TextEdit::singleline(&mut self.filter)
                             .frame(false)
@@ -271,7 +275,7 @@ impl Desktop {
         };
         let edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
         self.composer(ui, edit);
-        if welcome && edit.bottom() + 30. < bottom {
+        if self.prefs.show_path && welcome && edit.bottom() + 30. < bottom {
             let path = design::elide(
                 ui.painter(),
                 &self.project.display().to_string(),
@@ -345,7 +349,11 @@ impl Desktop {
             } else {
                 (
                     ic::ARROWS_OUT_SIMPLE,
-                    format!("{}   Ctrl+Shift+E", tr("Expand editor")),
+                    format!(
+                        "{}   {}",
+                        tr("Expand editor"),
+                        self.prefs.keys.label(keys::Action::Expand)
+                    ),
                 )
             };
             let button = icon(ui, t, glyph, &tip);
@@ -407,10 +415,23 @@ impl Desktop {
                 ui.add_enabled_ui(
                     self.online && !self.locked() && self.accounts.request.is_none(),
                     |ui| {
+                        let compact = room < 620.;
+                        let reserve = if self.has_effort() {
+                            if compact {
+                                48.
+                            } else {
+                                132.
+                            }
+                        } else {
+                            0.
+                        };
                         self.model_button(
                             ui,
-                            (room - 133.).min(if room > 620. { 270. } else { 315. }),
+                            (room - 133. - reserve).min(if room > 620. { 246. } else { 315. }),
                         );
+                        if self.has_effort() {
+                            self.effort_button(ui, compact);
+                        }
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -442,7 +463,10 @@ impl Desktop {
                             }
                         });
                     }
-                    if (bottom.width() > 640. || (self.editor.expanded && bottom.width() > 500.))
+                    if self.prefs.hints
+                        && ui.available_width() > 224.
+                        && (bottom.width() > 640.
+                            || (self.editor.expanded && bottom.width() > 500.))
                         && configured
                     {
                         let hint = if self.stopping {

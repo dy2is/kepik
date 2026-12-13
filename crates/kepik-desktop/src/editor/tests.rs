@@ -39,7 +39,8 @@ fn expansion_uses_explicit_send_and_escape_restores_the_preference() {
     let _ = ctx.run(Default::default(), |ctx| {
         let press = |event| ctx.input_mut(|i| i.events = vec![event]);
         press(key(Key::E, command | Modifiers::SHIFT));
-        assert!(editor.shortcut(ctx) && editor.expanded);
+        assert_eq!(prefs.keys.take(ctx), Some(keys::Action::Expand));
+        editor.toggle();
         press(key(Key::Enter, Modifiers::NONE));
         assert!(!editor.bindings(prefs).consume_send(ctx));
         assert_eq!(ctx.input(|i| i.events.len()), 1);

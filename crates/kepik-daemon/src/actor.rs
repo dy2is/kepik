@@ -74,6 +74,10 @@ pub(crate) enum SessionActorCommand {
         delivery: kepik_core::steering::SteeringDelivery,
         response: oneshot::Sender<io::Result<()>>,
     },
+    SetEffort {
+        effort: String,
+        response: oneshot::Sender<io::Result<Value>>,
+    },
     SetModel {
         model: String,
         response: oneshot::Sender<io::Result<Value>>,
@@ -925,6 +929,10 @@ impl SessionActor {
                     let result = self.steering_delivered(delivery);
                     let _ = response.send(result);
                 }
+                SessionActorCommand::SetEffort { effort, response } => {
+                    let result = self.set_effort(effort);
+                    let _ = response.send(result);
+                }
                 SessionActorCommand::SetModel { model, response } => {
                     let result = self.set_model(model);
                     let _ = response.send(result);
@@ -1271,6 +1279,38 @@ impl SessionActor {
         Ok(accepted_rx)
     }
 
+    fn set_effort(&mut self, effort: String) -> io::Result<Value> {
+        if self.running_turn.is_some() && !self.reap_finished_turn() {
+            return Err(invalid("Cannot change effort during a turn."));
+        }
+        self.running_turn = None;
+        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        if journal.turn_is_open() || journal.pending_restore_intent()?.is_some() {
+            return Err(invalid("Finish session recovery before changing effort."));
+        }
+        let mut meta = journal.meta();
+        meta.insert("reasoning_effort".into(), json!(effort));
+        let state = self.daemon.reasoning_state(&self.session_id, &meta);
+        if state["supported"] != true
+            || (!matches!(effort.as_str(), "default" | "off")
+                && !state["levels"]
+                    .as_array()
+                    .is_some_and(|levels| levels.iter().any(|e| e == &effort)))
+        {
+            return Err(invalid(
+                "This effort is not supported by the session model and provider.",
+            ));
+        }
+        journal.emit("meta", json!({"reasoning_effort":effort}))?;
+        self.daemon.publish_live(WireEvent::live(
+            &self.session_id,
+            self.daemon.next_event_n(&self.session_id),
+            "reasoning",
+            state.clone(),
+        ));
+        Ok(state)
+    }
+
     fn set_model(&mut self, model: String) -> io::Result<Value> {
         require_real_model(Some(&model))?;
         if self.running_turn.is_some() && !self.reap_finished_turn() {
@@ -1278,7 +1318,11 @@ impl SessionActor {
         }
         self.running_turn = None;
         let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
-        let row = journal.emit("meta", json!({"model": model}))?;
+        let mut update = json!({"model":model});
+        if journal.meta().contains_key("reasoning_effort") {
+            update["reasoning_effort"] = json!("default");
+        }
+        let row = journal.emit("meta", update)?;
         let composer = self.daemon.composer_metadata(&model, row.n());
         self.daemon.publish_live(WireEvent::live(
             &self.session_id,

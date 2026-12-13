@@ -27,6 +27,47 @@ pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
     .clicked()
 }
 
+// Panels at the same origin share a frame. Only incoming content moves.
+#[derive(Clone, Copy)]
+struct Slide {
+    page: Id,
+    depth: u8,
+    at: f64,
+    direction: f32,
+}
+
+fn transition(ctx: &Context, page: Id, depth: u8, enabled: bool) -> (f32, f32) {
+    let id = Id::new("settings-slide");
+    let now = ctx.input(|i| i.time);
+    let slide = ctx.data_mut(|d| {
+        let old = d.get_temp::<Slide>(id);
+        let current = match old {
+            Some(prev) if prev.page == page => prev,
+            Some(prev) => Slide {
+                page,
+                depth,
+                at: now,
+                direction: if depth < prev.depth { -1. } else { 1. },
+            },
+            None => Slide {
+                page,
+                depth,
+                at: now - 1.,
+                direction: 1.,
+            },
+        };
+        d.insert_temp(id, current);
+        current
+    });
+    let x = ((now - slide.at) / 0.22).clamp(0., 1.) as f32;
+    if !enabled || x >= 1. {
+        return (0., 1.);
+    }
+    ctx.request_repaint();
+    let remaining = (1. - x).powi(3);
+    (slide.direction * 32. * remaining, 1. - 0.85 * remaining)
+}
+
 impl Desktop {
     fn back(&mut self) {
         if self.panel == Some(Panel::Models)
@@ -49,10 +90,23 @@ impl Desktop {
                 self.accounts.message.clear();
                 return;
             }
-            self.panel = Some(Panel::Settings);
+            self.panel = Some(if self.from_picker {
+                Panel::Models
+            } else {
+                Panel::Settings
+            });
+            self.from_picker = false;
             return;
         }
-        if self.panel == Some(Panel::Access) {
+        if self.panel == Some(Panel::Keys) && self.sheet.from_help {
+            self.panel = Some(Panel::Help);
+            self.sheet = Default::default();
+            return;
+        }
+        if matches!(
+            self.panel,
+            Some(Panel::Project | Panel::Chat | Panel::Display | Panel::Keys)
+        ) {
             self.panel = Some(Panel::Settings);
             return;
         }
@@ -71,6 +125,7 @@ impl Desktop {
         }
         if k <= 0.001 && self.panel.is_none() {
             self.closing_panel = None;
+            ctx.data_mut(|d| d.remove::<Slide>(Id::new("settings-slide")));
         }
         let Some(panel) = self.panel.or(self.closing_panel) else {
             return;
@@ -85,6 +140,17 @@ impl Desktop {
             .inner_margin(22);
         let id = Id::new("preferences");
         let offset = vec2(0., (1. - k) * 34.);
+        let depth = match panel {
+            Panel::Settings | Panel::Help | Panel::History | Panel::Exit | Panel::Effort => 0,
+            Panel::Models => u8::from(self.picker.source.is_some()),
+            Panel::Accounts => {
+                1 + u8::from(self.accounts.entry.is_some() || !self.accounts.models.is_empty())
+            }
+            _ => 1,
+        };
+        let page = Id::new((panel, depth, self.accounts.entry.is_some()));
+        let (shift, alpha) = transition(ctx, page, depth, t.motion);
+        let before = self.prefs;
         let modal = Modal::new(id)
             .area(Modal::default_area(id).fade_in(false).anchor(Align2::CENTER_CENTER,offset))
             .backdrop_color(Color32::from_black_alpha((125.*k) as u8))
@@ -93,24 +159,33 @@ impl Desktop {
                 ui.set_opacity(k);
                 if self.panel.is_none(){ui.disable();}
                 ui.set_width(w);
-                if matches!(panel, Panel::Settings | Panel::Accounts | Panel::History | Panel::Models) {
+                if panel!=Panel::Exit {
                     ui.set_height(h + 64.);
                 }
+                let bounds=ui.max_rect();
+                ui.scope_builder(UiBuilder::new().id_salt(page).max_rect(bounds.translate(vec2(shift,0.))),|ui|{
+                ui.set_clip_rect(ui.clip_rect().intersect(bounds.expand(3.)));
+                ui.set_opacity(k*alpha);
                 let name = match panel {
                     Panel::Models => tr("Choose a model"),
                     Panel::Settings => tr("Settings"),
                     Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
                     Panel::Accounts if self.accounts.models.is_empty() => tr("Accounts & models"),
                     Panel::Accounts => tr("Choose a model"),
-                    Panel::Access => tr("Project access"),
+                    Panel::Display=>tr("Appearance"),
+                    Panel::Chat=>tr("Conversation"),
+                    Panel::Project=>tr("Project and tools"),
+                    Panel::Help=>tr("Keyboard shortcuts"),
+                    Panel::Keys=>tr("Edit shortcuts"),
+                    Panel::Effort=>tr("Reasoning effort"),
                     Panel::History => tr("Conversations"),
                     Panel::Exit => tr("Close Kepik?"),
                 };
                 ui.horizontal(|ui| {
-                    if (matches!(panel,Panel::Accounts|Panel::Access) || (panel==Panel::Models && self.picker.source.is_some())) && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
+                    if (matches!(panel,Panel::Accounts|Panel::Display|Panel::Chat|Panel::Keys|Panel::Project) || (panel==Panel::Models && self.picker.source.is_some())) && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
                         self.back();
                     }
-                    ui.label(RichText::new(name).font(bold(24.)));
+                    ui.label(RichText::new(name).font(bold(if w<405. {19.}else{24.})));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon(ui, t, ic::X, tr("Close")).clicked() {
                             self.panel = None;
@@ -120,15 +195,21 @@ impl Desktop {
                 });
                 ui.add_space(12.);
                 match panel {
-                    Panel::Settings => {
-                        ScrollArea::vertical()
-                            .max_height(h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| self.preferences(ui));
+                    Panel::Settings|Panel::Display|Panel::Chat|Panel::Project|Panel::Help|Panel::Keys|Panel::Effort => {
+                        ScrollArea::vertical().id_salt(page).max_height(h).auto_shrink([false,true]).show(ui,|ui|{
+                            match panel {
+                                Panel::Settings=>self.preferences(ui),
+                                Panel::Chat=>self.chat_preferences(ui),
+                                Panel::Project=>self.project_preferences(ui),
+                                Panel::Display=>self.display_preferences(ui),
+                                Panel::Effort=>self.effort_options(ui),
+                                _=>self.shortcuts(ui,panel==Panel::Keys),
+                            }
+                        });
                     }
                     Panel::Models => self.model_picker(ui),
                     Panel::Accounts => self.connections(ui, h),
-                    Panel::Access => self.access(ui, ctx),
+
                     Panel::History => {
                         self.search(ui);
                         self.history(ui, h - 78.);
@@ -150,7 +231,11 @@ impl Desktop {
                         });
                     }
                 }
+                });
             });
+        if before != self.prefs {
+            self.save(ctx);
+        }
         if modal.should_close() && self.panel == Some(panel) {
             self.back();
         }
@@ -158,28 +243,6 @@ impl Desktop {
             self.accounts.entry = None;
         }
     }
-    fn access(&mut self, ui: &mut Ui, ctx: &Context) {
-        let t = self.theme;
-        group(ui, t, |ui| {
-            ui.label(RichText::new(self.project.display().to_string()).font(bold(16.)));
-            let detail = if self.tools.iter().any(|a| a == "edit") {
-                tr("Kepik can read and change files inside this folder without asking for each edit.")
-            } else {
-                tr("File editing is unavailable.")
-            };
-            subtitle(ui, t, detail);
-        });
-        ui.add_space(10.);
-        ui.label(RichText::new(tr("Tools reported by the daemon")).font(bold(15.)));
-        subtitle(ui, t, &self.tools.join(", "));
-        if self.route == "Gemini API (text)" {
-            subtitle(ui, t, tr("The selected connection only supports text."));
-        }
-        if action(ui, t, ic::FOLDER_OPEN, tr("Open another folder")) {
-            self.change_project(ctx);
-        }
-    }
-
     fn connections(&mut self, ui: &mut Ui, h: f32) {
         let t = self.theme;
         if !self.online {
@@ -208,17 +271,46 @@ impl Desktop {
         if !self.accounts.message.is_empty() {
             subtitle(ui, t, &self.accounts.message);
         }
+        let plan = plan_info(&self.accounts.info, &self.accounts.provider);
         if let Some(entry) = &mut self.accounts.entry {
             let (secret, value) = match entry {
                 Entry::Key(key) => (true, key),
                 Entry::Model(id) => (false, id),
             };
-            ui.label(RichText::new(&self.accounts.provider).font(bold(18.)));
+            let provider_label = providers(&self.accounts.info)
+                .into_iter()
+                .find(|p| p.id == self.accounts.provider)
+                .map(|p| p.label)
+                .unwrap_or_default();
+            ui.label(RichText::new(provider_label).font(bold(18.)));
+            if let Some(metadata) = plan {
+                subtitle(ui,t,tr("Use the dedicated plan key. Check your plan’s overage settings before use."));
+                if self.accounts.provider == "minimax-plan" {
+                    subtitle(
+                        ui,
+                        t,
+                        tr("After the included quota, MiniMax may use your remaining credits."),
+                    );
+                }
+                if let Some(hint) = metadata["key_hint"].as_str().filter(|v| !v.is_empty()) {
+                    subtitle(ui, t, &format!("{} · {hint}", tr("Plan key")));
+                }
+                if let Some(link) = metadata["manage_url"]
+                    .as_str()
+                    .filter(|s| s.starts_with("https://"))
+                {
+                    ui.hyperlink_to(tr("Manage plan"), link);
+                }
+            }
             let field = ui.add(
                 TextEdit::singleline(value)
                     .password(secret)
                     .hint_text(if secret {
-                        tr("API key")
+                        if plan.is_some() {
+                            tr("Plan key")
+                        } else {
+                            tr("API key")
+                        }
                     } else {
                         tr("Exact model ID")
                     })
@@ -258,6 +350,14 @@ impl Desktop {
             return;
         }
         let choosing = !self.accounts.models.is_empty();
+        if !choosing {
+            preferences::segments(
+                ui,
+                t,
+                &mut self.accounts.filter,
+                [(0, tr("All")), (1, tr("Plans")), (2, tr("Connected"))],
+            );
+        }
         let hint = if choosing {
             tr("Search models")
         } else {
@@ -305,6 +405,18 @@ impl Desktop {
                     }
                 } else {
                     for p in providers(&self.accounts.info) {
+                        let plan =
+                            p.id == "chatgpt" || plan_info(&self.accounts.info, &p.id).is_some();
+                        let connected = has(&self.accounts.info, "keys", &p.id)
+                            || has(&self.accounts.info, "saved", &p.id)
+                            || matches!(p.id.as_str(), "usage" | "logout" | "forget_router")
+                            || (p.id == "chatgpt" && self.accounts.info["connected"] == true)
+                            || (p.id == "openrouter" && self.accounts.info["router"] == true);
+                        if (self.accounts.filter == 1 && !plan)
+                            || (self.accounts.filter == 2 && !connected)
+                        {
+                            continue;
+                        }
                         if !format!("{} {}", p.id, p.label)
                             .to_lowercase()
                             .contains(&query)
@@ -356,10 +468,11 @@ impl Desktop {
                                     FontId::proportional(13.5),
                                     t.muted,
                                 );
-                                if response
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(detail)
-                                    .clicked()
+                                if id != "zai"
+                                    && response
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(detail)
+                                        .clicked()
                                 {
                                     self.accounts.provider = id.clone();
                                     if keyed {
@@ -404,6 +517,12 @@ impl Desktop {
     }
 }
 
+fn plan_info<'a>(info: &'a Value, id: &str) -> Option<&'a Value> {
+    info["presets"]
+        .as_array()?
+        .iter()
+        .find(|p| p["id"] == id && p["plan"] == true)
+}
 pub(super) fn has(info: &Value, field: &str, id: &str) -> bool {
     info[field]
         .as_array()
@@ -489,13 +608,15 @@ pub(super) fn providers(info: &Value) -> Vec<Provider> {
         false,
     );
     add("google", tr("Gemini API"), tr("Text only"), true, false);
-    add(
-        "zai",
-        "Z.ai Coding Plan",
-        tr("Coding subscription key"),
-        true,
-        true,
-    );
+    if has(info, "saved", "zai") {
+        add(
+            "zai",
+            "Z.ai Coding Plan",
+            tr("Unsupported here. Remove saved access."),
+            false,
+            false,
+        );
+    }
     add(
         "compatible",
         tr("Compatible API"),
@@ -507,7 +628,17 @@ pub(super) fn providers(info: &Value) -> Vec<Provider> {
         if let (Some(id), Some(label), Some(origin)) =
             (p["id"].as_str(), p["label"].as_str(), p["origin"].as_str())
         {
-            add(id, label, origin, true, true);
+            add(
+                id,
+                label,
+                if p["plan"] == true {
+                    tr("Coding subscription key")
+                } else {
+                    origin
+                },
+                true,
+                true,
+            );
         }
     }
     list

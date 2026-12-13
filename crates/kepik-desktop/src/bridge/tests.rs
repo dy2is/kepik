@@ -259,3 +259,106 @@ async fn owned_daemon_stops_on_parent_eof() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+fn owned_daemon_streams_before_the_provider_can_finish() {
+    use std::io::{BufRead, BufReader as Reader, Read, Write};
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let mut command = test_command(home.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    command.env(
+        "KEPIK_BASE_URL",
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut socket = stream.unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            let mut reader = Reader::new(&mut socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = size.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            if !first.contains("/chat/completions") {
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"data\":[]}}").unwrap();
+                continue;
+            }
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["stream"],
+                true
+            );
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for text in ["First", " second"] {
+                let evt =
+                    json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
+                write!(socket, "data: {evt}\n\n").unwrap();
+                socket.flush().unwrap();
+                if text == "First" {
+                    wait.recv_timeout(Duration::from_secs(8))
+                        .expect("first text buffered");
+                }
+            }
+            write!(socket, "data: [DONE]\n\n").unwrap();
+            break;
+        }
+    });
+    let b = Bridge::launch(
+        project.path().to_owned(),
+        egui::Context::default(),
+        Ok(command),
+    );
+    assert!(matches!(receive(&b), Notice::Ready));
+    let session = rpc(&b, "new", json!({})).unwrap();
+    let sid = &session["session"]["session_id"];
+    let snapshot = rpc(&b, "attach", json!({"session_id":sid})).unwrap();
+    let mut view = crate::conversation::Conversation::default();
+    view.attach(&snapshot);
+    let req = b
+        .request("chat", json!({"session_id":sid,"text":"stream test"}))
+        .unwrap();
+    let mut text = String::new();
+    loop {
+        match receive(&b) {
+            Notice::Response { id, result, .. } if id == req => {
+                result.unwrap();
+            }
+            Notice::Frame(v) => {
+                view.frame(&v);
+                if v["event"] == "text" {
+                    text.push_str(v["text"].as_str().unwrap());
+                    if text == "First" {
+                        assert!(view.busy());
+                        release.send(()).unwrap();
+                    }
+                }
+                if v["event"] == "turn_end" {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(text, "First second");
+    assert!(!view.busy());
+    peer.join().unwrap();
+}

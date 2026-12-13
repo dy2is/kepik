@@ -1,0 +1,160 @@
+use super::{attached, send, Conversation};
+use egui::{pos2, vec2, Color32, Context, Event, FullOutput, Pos2, RawInput, Rect, Shape};
+use serde_json::json;
+
+fn context() -> Context {
+    let ctx = Context::default();
+    crate::design::fonts(&ctx);
+    ctx
+}
+
+fn show(
+    ctx: &Context,
+    c: &mut Conversation,
+    time: f64,
+    motion: bool,
+    click: Option<bool>,
+) -> FullOutput {
+    let pointer = pos2(105., 30.);
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 360.))),
+        time: Some(time),
+        events: vec![Event::PointerMoved(pointer)],
+        ..Default::default()
+    };
+    if let Some(pressed) = click {
+        input.events.push(Event::PointerButton {
+            pos: pointer,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+    }
+    let theme = crate::design::Theme::new(Color32::BLUE, false, motion);
+    ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| c.show(ui, &theme));
+    })
+}
+
+fn painted<'a>(output: &'a FullOutput, text: &str) -> Option<&'a egui::text::LayoutJob> {
+    output.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.job.text == text => Some(t.galley.job.as_ref()),
+        _ => None,
+    })
+}
+
+fn wave(output: &FullOutput) -> Option<&[Pos2]> {
+    output.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Path(p) if p.points.len() == 49 => Some(p.points.as_slice()),
+        _ => None,
+    })
+}
+
+#[test]
+fn summary_is_opt_in_to_read_and_collapsible_even_while_streaming() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({}));
+    send(
+        &mut c,
+        "thinking",
+        json!({"summary":true,"response_id":"r","text":"Provider **summary**"}),
+    );
+    let label = crate::tr("Reasoning summary");
+    let closed = show(&ctx, &mut c, 0., false, None);
+    assert!(painted(&closed, label).is_some());
+    assert!(painted(&closed, "Provider summary").is_none());
+    show(&ctx, &mut c, 0.1, false, Some(true));
+    let opened = show(&ctx, &mut c, 0.2, false, Some(false));
+    assert!(painted(&opened, "Provider summary").is_some());
+    send(
+        &mut c,
+        "thinking",
+        json!({"summary":true,"response_id":"r","text":" appended."}),
+    );
+    let extended = show(&ctx, &mut c, 0.3, false, None);
+    assert!(painted(&extended, "Provider summary appended.").is_some());
+    c.configure(true, false, false);
+    let hidden = show(&ctx, &mut c, 0.4, false, None);
+    assert!(painted(&hidden, label).is_none());
+    assert!(painted(&hidden, "Provider summary appended.").is_none());
+    c.configure(true, true, false);
+    show(&ctx, &mut c, 0.5, false, None);
+    show(&ctx, &mut c, 0.6, false, Some(true));
+    let closed = show(&ctx, &mut c, 0.7, false, Some(false));
+    assert!(painted(&closed, label).is_some());
+    assert!(painted(&closed, "Provider summary appended.").is_none());
+    send(&mut c, "turn_end", json!({"reason":"done"}));
+    assert!(!c.is_empty());
+    c.configure(true, false, false);
+    assert!(c.is_empty());
+}
+
+#[test]
+fn progress_tracks_only_live_work_and_respects_reduced_motion() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({}));
+    let start = show(&ctx, &mut c, 0., true, None);
+    let later = show(&ctx, &mut c, 0.2, true, None);
+    assert!(wave(&start).is_some());
+    assert_ne!(wave(&start), wave(&later));
+    let fixed = show(&ctx, &mut c, 0.4, false, None);
+    let still = show(&ctx, &mut c, 0.6, false, None);
+    assert!(wave(&fixed).is_some());
+    assert_eq!(wave(&fixed), wave(&still));
+    send(&mut c, "ask_request", json!({"ask_id":"question"}));
+    assert!(wave(&show(&ctx, &mut c, 0.8, true, None)).is_none());
+    send(&mut c, "ask_response", json!({"ask_id":"question"}));
+    assert!(wave(&show(&ctx, &mut c, 1., true, None)).is_some());
+    send(&mut c, "turn_end", json!({"reason":"done"}));
+    assert!(wave(&show(&ctx, &mut c, 1.2, true, None)).is_none());
+}
+
+#[test]
+fn live_tint_never_delays_text_or_splits_joined_emoji() {
+    let ctx = context();
+    let mut c = attached();
+    let base = crate::design::Theme::new(Color32::BLUE, false, true).text;
+    send(&mut c, "turn_start", json!({}));
+    send(&mut c, "text", json!({"text":"First 👩"}));
+    let fresh = show(&ctx, &mut c, 0., true, None);
+    assert_ne!(
+        painted(&fresh, "First 👩").unwrap().sections[0]
+            .format
+            .color,
+        base
+    );
+    let settled = show(&ctx, &mut c, 0.2, true, None);
+    assert_eq!(
+        painted(&settled, "First 👩").unwrap().sections[0]
+            .format
+            .color,
+        base
+    );
+    send(&mut c, "text", json!({"text":"\u{200d}💻"}));
+    let joined = show(&ctx, &mut c, 0.25, true, None);
+    let job = painted(&joined, "First 👩‍💻").unwrap();
+    assert_eq!(job.sections.len(), 2);
+    assert_eq!(&job.text[job.sections[1].byte_range.clone()], "👩‍💻");
+    assert_eq!(job.sections[0].format.color, base);
+    assert_ne!(job.sections[1].format.color, base);
+    send(
+        &mut c,
+        "assistant_committed",
+        json!({"text":"First 👩‍💻, done."}),
+    );
+    let committed = show(&ctx, &mut c, 0.26, true, None);
+    let job = painted(&committed, "First 👩‍💻, done.").unwrap();
+    assert_eq!(job.sections[0].format.color, base);
+    for (enabled, motion, text) in [(true, false, "Static"), (false, true, "Immediate")] {
+        c.configure(enabled, true, false);
+        send(&mut c, "provider_request", json!({}));
+        send(&mut c, "text", json!({"text":text}));
+        let frame = show(&ctx, &mut c, 0.3, motion, None);
+        assert_eq!(
+            painted(&frame, text).unwrap().sections[0].format.color,
+            base
+        );
+    }
+}

@@ -192,6 +192,11 @@ impl ProviderClient {
     ) -> Result<Value, ProviderError> {
         let mut body = Self::openai_responses_body(model, &[], options, true)?;
         body["input"] = Value::Array(history.input(model, messages)?);
+        // OpenAI omits public summaries unless explicitly requested.
+        // https://developers.openai.com/api/docs/guides/reasoning
+        if let Some(ReasoningConfig::Effort(_)) = options.reasoning {
+            body["reasoning"]["summary"] = Value::from("auto");
+        }
         if let Some(mut functions) = body.get_mut("tools").map(Value::take) {
             if let Some(tools) = functions.as_array_mut() {
                 for tool in tools {

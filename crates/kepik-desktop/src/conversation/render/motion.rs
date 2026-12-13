@@ -1,0 +1,115 @@
+//! Live feedback only. Never queue text for playback or alter what can be copied.
+use super::{bold, tr, Theme};
+use egui::{pos2, text::LayoutJob, vec2, Align2, Color32, Sense, Stroke, Ui};
+use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
+
+const SETTLE: f64 = 0.16;
+
+#[derive(Default)]
+pub(in crate::conversation) struct Ink {
+    // Measured from the end of the last rendered Markdown block. A new
+    // block can contain fewer bytes than the delta that introduced it.
+    pending: usize,
+    arrivals: Vec<(usize, f64)>,
+}
+
+impl Ink {
+    pub(in crate::conversation) fn arrive(&mut self, previous: usize, bytes: usize) {
+        if previous == 0 {
+            self.pending = 0;
+            self.arrivals.clear();
+        }
+        self.pending += bytes;
+    }
+
+    pub(super) fn advance(&mut self, now: f64, enabled: bool) {
+        if !enabled {
+            self.arrivals.clear();
+        } else {
+            self.arrivals.retain(|(_, at)| now - at < SETTLE);
+            if self.pending > 0 {
+                for (bytes, _) in &mut self.arrivals {
+                    *bytes += self.pending;
+                }
+                self.arrivals.push((self.pending, now));
+            }
+        }
+        self.pending = 0;
+    }
+
+    // Only the tint changes. The first frame contains the entire received
+    // string, including combining marks and joined emoji.
+    pub(super) fn tint(&self, job: &mut LayoutJob, now: f64, primary: Color32) {
+        if self.arrivals.is_empty() || job.text.is_empty() {
+            return;
+        }
+        let mut end = job.text.len();
+        let mut boundaries = job.text.grapheme_indices(true).rev().peekable();
+        for &(bytes, at) in self.arrivals.iter().rev() {
+            let target = job.text.len().saturating_sub(bytes);
+            while boundaries.peek().is_some_and(|(pos, _)| *pos > target) {
+                boundaries.next();
+            }
+            let start = boundaries.peek().map_or(0, |(pos, _)| *pos);
+            if start >= end {
+                continue;
+            }
+            let amount = 0.76 * (1. - ((now - at) / SETTLE).clamp(0., 1.) as f32).powi(2);
+            let mut first = job.sections.partition_point(|s| s.byte_range.end <= start);
+            if first < job.sections.len() && job.sections[first].byte_range.start < start {
+                let mut tail = job.sections[first].clone();
+                tail.leading_space = 0.;
+                tail.byte_range.start = start;
+                job.sections[first].byte_range.end = start;
+                first += 1;
+                job.sections.insert(first, tail);
+            }
+            for part in &mut job.sections[first..] {
+                if part.byte_range.start >= end {
+                    break;
+                }
+                part.format.color = part.format.color.lerp_to_gamma(primary, amount);
+            }
+            end = start;
+            if end == 0 {
+                break;
+            }
+        }
+    }
+}
+
+// One uninterrupted stroke, like a row of quills. Animate the envelope
+// instead of moving the label or suggesting a percentage of completion.
+pub(super) fn working(ui: &mut Ui, t: Theme) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+    let label = tr("Working");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let phase = if t.motion {
+        ui.ctx().request_repaint_after(Duration::from_millis(32));
+        ui.input(|input| (input.time * 4.2).rem_euclid(std::f64::consts::TAU) as f32)
+    } else {
+        0.
+    };
+    let y = rect.center().y;
+    let x = rect.left() + 2.;
+    let points = (0..=48)
+        .map(|i| {
+            let u = i as f32 / 48.;
+            let envelope = (u * std::f32::consts::PI).sin();
+            let wave = (u * std::f32::consts::TAU * 3. - phase).sin();
+            pos2(x + u * 42., y + wave * (2. + 4. * envelope))
+        })
+        .collect();
+    ui.painter().line(points, Stroke::new(2.6_f32, t.primary));
+    ui.painter().text(
+        pos2(x + 55., y),
+        Align2::LEFT_CENTER,
+        label,
+        bold(14.),
+        t.muted,
+    );
+}

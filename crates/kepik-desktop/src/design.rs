@@ -112,6 +112,9 @@ pub fn hex(s: &str) -> Color32 {
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("DM Bold".into()))
 }
+pub fn symbol(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("Kepik Icons".into()))
+}
 pub fn fonts(ctx: &Context) {
     ctx.set_fonts(font_definitions());
 }
@@ -132,6 +135,8 @@ pub fn font_definitions() -> FontDefinitions {
         .unwrap()
         .insert(0, "DM Sans".into());
     egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
+    defs.families
+        .insert(symbol(16.).family, vec!["phosphor".into()]);
     let mut bold = defs.families[&FontFamily::Proportional].clone();
     bold.insert(0, "DM Bold".into());
     defs.families
@@ -193,7 +198,7 @@ pub fn control(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
-            FontId::proportional(if size.x >= 46. { 24. } else { 21. }),
+            symbol(if size.x >= 46. { 24. } else { 21. }),
             ink,
         );
     } else {
@@ -216,7 +221,7 @@ pub fn control(
                 pos2(x + 9., rect.center().y),
                 Align2::CENTER_CENTER,
                 glyph,
-                FontId::proportional(20.),
+                symbol(20.),
                 ink,
             );
         }
@@ -260,7 +265,16 @@ pub fn icon(ui: &mut Ui, t: Theme, glyph: &str, tip: &str) -> Response {
     control(ui, t, glyph, "", Kind::Plain, vec2(40., 40.)).on_hover_text(tip)
 }
 pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+    let text = ui.painter().layout(
+        label.to_owned(),
+        FontId::proportional(16.),
+        t.text,
+        (ui.available_width() - 66.).max(40.),
+    );
+    let (rect, r) = ui.allocate_exact_size(
+        vec2(ui.available_width(), (text.size().y + 14.).max(48.)),
+        Sense::click(),
+    );
     r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, r.enabled(), *on, label));
     let r = r.on_hover_cursor(CursorIcon::PointingHand);
     let click = r.clicked();
@@ -270,13 +284,7 @@ pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
     let k = ui.ctx().animate_bool(r.id, *on);
     let p = ui.painter();
     let y = rect.center().y;
-    p.text(
-        pos2(rect.left(), y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(16.),
-        t.text,
-    );
+    p.galley(pos2(rect.left(), y - text.size().y * 0.5), text, t.text);
     let track = Rect::from_center_size(pos2(rect.right() - 27., y), vec2(52., 32.));
     let fill = if *on { t.primary } else { t.high };
     p.rect(
@@ -297,7 +305,7 @@ pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
             center,
             Align2::CENTER_CENTER,
             egui_phosphor::regular::CHECK,
-            FontId::proportional(16.),
+            symbol(16.),
             t.primary,
         );
     }

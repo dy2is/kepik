@@ -25,7 +25,7 @@ arrow keys and Enter. Esc goes back. When space permits, click the settings hint
 | OpenAI API | Add a key or set `OPENAI_API_KEY` | Separate API billing |
 | Google Gemini API | Add a key or set `GEMINI_API_KEY` or `GOOGLE_API_KEY` | Gemini API, text only |
 | Anthropic API | Add a key or set `ANTHROPIC_API_KEY` | API billing. [Claude subscription credentials are restricted](https://code.claude.com/docs/en/legal-and-compliance). |
-| [Z.ai Coding Plan](https://docs.z.ai/devpack/tool/others) | Add the plan key or set `ZAI_CODING_KEY` | Dedicated coding endpoint. Set `KEPIK_ZAI_MODEL` to override the `glm-5.4` preset. |
+| [Subscription presets](PLANS.md) | Select the service and region and enter a dedicated plan key | Check plan limits and overage settings before use. |
 | Compatible API | Set `KEPIK_BASE_URL` and optionally `KEPIK_API_KEY` before launch. Daemon settings take precedence. | Configured OpenAI Chat Completions server, including local services |
 
 For a key-based provider, click **Add key** or press **F3** on its row.
@@ -36,7 +36,7 @@ remain available. A saved key takes priority over an environment key.
 
 For compatible servers without a model catalog, press **F4** on the
 provider row and enter the exact model ID supplied by the provider. This
-also works with the presets below and Z.ai. Selecting an ID does not verify
+also works with the presets below. Selecting an ID does not verify
 access or tool support. Providers can restrict clients, models, regions or
 tools. Check your plan and billing settings, including any paid overage
 option, before sending a prompt.
@@ -44,25 +44,33 @@ option, before sending a prompt.
 ## Additional Chat Completions presets
 
 The daemon ships a fixed list of endpoints based on [Models.dev](https://models.dev/)
-and provider documentation. It fetches available models on request.
+and provider documentation. Depending on the provider, it shows local model
+suggestions or retrieves a remote catalog on request.
 Each preset takes a separate key. Use a plan key for a plan endpoint.
-For [OpenCode Go](https://opencode.ai/docs/console/go/) use the Go console key.
+Check [subscription connections](PLANS.md) for key formats, regional limits,
+OpenCode Go balance usage and MiniMax Credits. [Z.ai restricts Coding Plan](https://docs.z.ai/devpack/tool/others)
+to listed tools. You can remove an old key. Z.ai API requires a separate
+connection with pay-as-you-go billing.
 These presets cover the Chat Completions protocol. Being listed does not
 guarantee that every account or model supports Kepik's requests.
 
 | Provider | Optional environment variable | API base |
 | --- | --- | --- |
 | OpenCode Go | `OPENCODE_GO_API_KEY` | `https://opencode.ai/inference/go/openai/v1` |
-| Kimi Code Plan | `KIMI_API_KEY` | `https://api.kimi.ai/coding/v1` |
+| MiniMax M Plan (Token / Coding Plan) | `MINIMAX_PLAN_API_KEY` | `https://api.minimax.io/v1` |
+| Kimi Code Plan (China) | `KIMI_CODING_CN_KEY` | `https://api.kimi.com/coding/v1` |
+| Kimi Code Plan | `KIMI_CODING_KEY` | `https://api.kimi.ai/coding/v1` |
 | Alibaba Coding Plan | `ALIBABA_CODING_PLAN_API_KEY` | `https://coding-intl.dashscope.aliyuncs.com/v1` |
-| Alibaba Token Plan | `ALIBABA_TOKEN_PLAN_API_KEY` | `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1` |
+| QwenCloud Token Plan | `ALIBABA_TOKEN_PLAN_API_KEY` | `https://token-plan.maas.qwencloudapi.com/compatible-mode/v1` |
 | StepFun Step Plan | `STEPFUN_PLAN_API_KEY` | `https://api.stepfun.ai/step_plan/v1` |
 | Xiaomi Token Plan (EU) | `XIAOMI_PLAN_API_KEY` | `https://token-plan-ams.xiaomimimo.com/v1` |
-| Umans Coding Plan | `UMANS_AI_CODING_PLAN_API_KEY` | `https://api.code.umans.ai/v1` |
-| SCNet Token Plan | `SCNET_API_KEY` | `https://api.scnet.cn/api/llm/v1` |
+| Umans (prepaid) | `UMANS_AI_CODING_PLAN_API_KEY` | `https://api.code.umans.ai/v1` |
+| SCNet Token Plan | `SCNET_TOKEN_PLAN_API_KEY` | `https://api.scnet.cn/api/llm/v1` |
 | Ollama Cloud | `OLLAMA_API_KEY` | `https://ollama.com/v1` |
 | Poe | `POE_API_KEY` | `https://api.poe.com/v1` |
 | OpenCode Console | `OPENCODE_API_KEY` | `https://opencode.ai/inference/openai/v1` |
+| MiniMax API (pay as you go) | `MINIMAX_API_KEY` | `https://api.minimax.io/v1` |
+| Z.ai API (pay as you go) | `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4` |
 | DeepSeek | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1` |
 | Mistral AI | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` |
 | xAI | `XAI_API_KEY` | `https://api.x.ai/v1` |

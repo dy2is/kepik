@@ -37,6 +37,12 @@ pub(super) struct Preferences {
     pub(super) reduce_motion: bool,
     pub(super) compact: bool,
     pub(super) ctrl_enter: bool,
+    pub keys: keys::Keys,
+    pub smooth: bool,
+    pub summaries: bool,
+    pub expand_tools: bool,
+    pub hints: bool,
+    pub show_path: bool,
     language: Language,
     typeface: Typeface,
     zoom: u8,
@@ -49,6 +55,12 @@ impl Default for Preferences {
             reduce_motion: false,
             compact: false,
             ctrl_enter: false,
+            keys: Default::default(),
+            smooth: true,
+            summaries: true,
+            expand_tools: false,
+            hints: true,
+            show_path: true,
             language: Language::Auto,
             typeface: Typeface::DmSans,
             zoom: 100,
@@ -148,26 +160,232 @@ impl Desktop {
 
     pub(super) fn preferences(&mut self, ui: &mut Ui) {
         let t = self.theme;
-        group(ui, t, |ui| {
-            if self.online && self.session.is_empty() && self.default_model().is_none() {
-                subtitle(
-                    ui,
-                    t,
-                    tr("Choose a model before sending your first message."),
+        if self.online && self.session.is_empty() && self.default_model().is_none() {
+            subtitle(
+                ui,
+                t,
+                tr("Choose a model before sending your first message."),
+            );
+        }
+        let items = [
+            (
+                Panel::Accounts,
+                ic::PLUGS_CONNECTED,
+                tr("Accounts & models"),
+                tr("Subscriptions, keys and providers"),
+            ),
+            (
+                Panel::Display,
+                ic::PALETTE,
+                tr("Appearance"),
+                tr("Language, theme, text and motion"),
+            ),
+            (
+                Panel::Chat,
+                ic::CHAT_CIRCLE_TEXT,
+                tr("Conversation"),
+                tr("Sending, streaming and reasoning"),
+            ),
+            (
+                Panel::Project,
+                ic::FOLDER_OPEN,
+                tr("Project and tools"),
+                tr("Folder, tool details and step limit"),
+            ),
+            (
+                Panel::Keys,
+                ic::KEYBOARD,
+                tr("Edit shortcuts"),
+                tr("Choose your own key combinations"),
+            ),
+        ];
+        for (index, (panel, glyph, name, desc)) in items.into_iter().enumerate() {
+            let width = ui.available_width();
+            let (r, response) = ui.allocate_exact_size(vec2(width, 76.), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+            let p = ui.painter();
+            let top = if index == 0 { 24 } else { 6 };
+            let bottom = if index == items.len() - 1 { 24 } else { 6 };
+            let corner = CornerRadius {
+                nw: top,
+                ne: top,
+                sw: bottom,
+                se: bottom,
+            };
+            let hot = response.has_focus() || response.hovered();
+            p.rect_filled(r, corner, if hot { t.high } else { t.container });
+            let center = r.left_center() + vec2(34., 0.);
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                glyph,
+                design::symbol(24.),
+                t.primary,
+            );
+            for (s, font, dy, color) in [
+                (name, bold(17.), -11., t.text),
+                (desc, FontId::proportional(14.), 12., t.muted),
+            ] {
+                p.text(
+                    r.left_center() + vec2(62., dy),
+                    Align2::LEFT_CENTER,
+                    design::elide(p, s, font.clone(), width - 104.),
+                    font,
+                    color,
                 );
             }
-            if action(ui, t, ic::PLUGS_CONNECTED, tr("Accounts & models")) {
-                self.open_accounts();
+            p.text(
+                r.right_center() - vec2(23., 0.),
+                Align2::CENTER_CENTER,
+                ic::CARET_RIGHT,
+                design::symbol(16.),
+                t.muted,
+            );
+            if response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(desc)
+                .clicked()
+            {
+                if panel == Panel::Accounts {
+                    self.open_accounts();
+                } else {
+                    self.sheet = Default::default();
+                    self.panel = Some(panel);
+                }
             }
-            if action(ui, t, ic::SHIELD_CHECK, tr("Project access")) {
-                self.panel = Some(Panel::Access);
+        }
+        ui.add_space(16.);
+        heading(ui, t, ic::SLIDERS_HORIZONTAL, tr("Quick settings"));
+        group(ui, t, |ui| {
+            toggle(
+                ui,
+                t,
+                &mut self.prefs.ctrl_enter,
+                tr("Ctrl + Enter to send"),
+            );
+            toggle(ui, t, &mut self.prefs.reduce_motion, tr("Reduce motion"));
+        });
+        ui.add_space(10.);
+        let confirm = ui.id().with("reset-preferences");
+        let armed =
+            ui.data(|d| d.get_temp::<f64>(confirm)).unwrap_or_default() > ui.input(|i| i.time);
+        if action(
+            ui,
+            t,
+            ic::ARROW_COUNTER_CLOCKWISE,
+            if armed {
+                tr("Confirm reset")
+            } else {
+                tr("Reset preferences")
+            },
+        ) {
+            if armed {
+                self.prefs = Preferences::default();
             }
+            let until = if armed { 0. } else { ui.input(|i| i.time) + 5. };
+            ui.data_mut(|d| d.insert_temp(confirm, until));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(5));
+        }
+        subtitle(
+            ui,
+            t,
+            tr("Keeps your accounts, conversations and step limit."),
+        );
+    }
+
+    pub(super) fn chat_preferences(&mut self, ui: &mut Ui) {
+        let t = self.theme;
+        group(ui, t, |ui| {
+            heading(ui, t, ic::PENCIL_SIMPLE, tr("Composer"));
+            toggle(
+                ui,
+                t,
+                &mut self.prefs.ctrl_enter,
+                tr("Ctrl + Enter to send"),
+            );
+            subtitle(
+                ui,
+                t,
+                tr("In the expanded editor, Enter always adds a line."),
+            );
+            toggle(ui, t, &mut self.prefs.hints, tr("Show shortcut hints"));
+        });
+        ui.add_space(6.);
+        group(ui, t, |ui| {
+            heading(ui, t, ic::CHAT_CIRCLE_TEXT, tr("Replies"));
+            ui.add_enabled_ui(!self.prefs.reduce_motion, |ui| {
+                toggle(ui, t, &mut self.prefs.smooth, tr("Animate incoming text"));
+            });
+            if self.prefs.reduce_motion {
+                subtitle(ui, t, tr("Disabled while reduced motion is on."));
+            }
+            toggle(
+                ui,
+                t,
+                &mut self.prefs.summaries,
+                tr("Show reasoning summaries"),
+            );
+            subtitle(ui, t, tr("Only shown when the provider shares a summary."));
+        });
+        ui.add_space(6.);
+        group(ui, t, |ui| {
+            heading(ui, t, ic::BRAIN, tr("Reasoning effort"));
+            self.effort_options(ui);
+        });
+    }
+
+    pub(super) fn project_preferences(&mut self, ui: &mut Ui) {
+        let t = self.theme;
+        group(ui, t, |ui| {
+            heading(ui, t, ic::FOLDER_OPEN, tr("Project"));
+            ui.add(Label::new(self.project.display().to_string()).wrap());
+            toggle(
+                ui,
+                t,
+                &mut self.prefs.show_path,
+                tr("Show path on welcome screen"),
+            );
             if action(ui, t, ic::FOLDER_OPEN, tr("Open another folder")) {
                 self.change_project(ui.ctx());
             }
         });
-        let before = self.prefs;
         ui.add_space(6.);
+        group(ui, t, |ui| {
+            heading(ui, t, ic::WRENCH, tr("Tools"));
+            toggle(
+                ui,
+                t,
+                &mut self.prefs.expand_tools,
+                tr("Expand tool details"),
+            );
+            if !self.online {
+                subtitle(ui, t, tr("Waiting for Kepik…"));
+            } else if self.route == "Gemini API (text)" {
+                subtitle(ui, t, tr("The selected connection only supports text."));
+            } else {
+                subtitle(
+                    ui,
+                    t,
+                    if self.tools.iter().any(|a| a == "edit") {
+                        tr("Kepik can read and change files inside this folder without asking for each edit.")
+                    } else {
+                        tr("File editing is unavailable.")
+                    },
+                );
+                if !self.tools.is_empty() {
+                    ui.collapsing(tr("Tools reported by the daemon"), |ui| {
+                        subtitle(ui, t, &self.tools.join(", "))
+                    });
+                }
+            }
+        });
+        ui.add_space(6.);
+        group(ui, t, |ui| self.turn_budget(ui));
+    }
+
+    pub(super) fn display_preferences(&mut self, ui: &mut Ui) {
+        let t = self.theme;
         group(ui, t, |ui| {
             heading(ui, t, ic::TRANSLATE, tr("Language"));
             segments(
@@ -244,69 +462,11 @@ impl Desktop {
             });
         });
         ui.add_space(6.);
-        group(ui, t, |ui| self.turn_budget(ui));
-        ui.add_space(6.);
         group(ui, t, |ui| {
-            heading(ui, t, ic::KEYBOARD, tr("Keyboard shortcuts"));
-            toggle(
-                ui,
-                t,
-                &mut self.prefs.ctrl_enter,
-                tr("Ctrl + Enter to send"),
-            );
-            let (send, newline) = if self.prefs.ctrl_enter {
-                (tr("Ctrl + Enter"), tr("Enter"))
-            } else {
-                (tr("Enter"), tr("Shift + Enter"))
-            };
-            for (name, keys) in [
-                (tr("Send message"), send),
-                (tr("New line"), newline),
-                (tr("New conversation"), "Ctrl + N"),
-                (tr("Open folder"), "Ctrl + O"),
-                (tr("Conversations"), "Ctrl + K"),
-                (tr("Change model"), "Ctrl + M"),
-                (tr("Expand editor"), "Ctrl + Shift + E"),
-                (tr("Settings"), "F2"),
-                (tr("Zoom in"), "Ctrl + +"),
-                (tr("Zoom out"), "Ctrl + -"),
-                (tr("Reset zoom"), "Ctrl + 0"),
-            ] {
-                ui.horizontal(|ui| {
-                    subtitle(ui, t, name);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::NONE
-                            .fill(t.high)
-                            .corner_radius(8)
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(keys).font(bold(14.)).color(t.text))
-                            });
-                    });
-                });
-            }
+            heading(ui, t, ic::EYE, tr("Preview"));
+            ui.label(RichText::new(tr("The quick brown fox jumps over the lazy dog.")).size(17.));
+            ui.label(RichText::new("Kepik   0123456789").font(bold(17.)));
         });
-        ui.add_space(8.);
-        if control(
-            ui,
-            t,
-            ic::ARROW_COUNTER_CLOCKWISE,
-            tr("Reset preferences"),
-            Kind::Outline,
-            vec2(ui.available_width(), 46.),
-        )
-        .clicked()
-        {
-            self.prefs = Preferences::default();
-        }
-        subtitle(
-            ui,
-            t,
-            tr("Keeps your accounts, conversations and step limit."),
-        );
-        if before != self.prefs {
-            self.save(ui.ctx());
-        }
     }
 
     fn turn_budget(&mut self, ui: &mut Ui) {
@@ -350,13 +510,22 @@ impl Desktop {
 
 fn heading(ui: &mut Ui, t: Theme, glyph: &str, title: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(glyph).size(21.).color(t.primary));
+        ui.label(
+            RichText::new(glyph)
+                .font(design::symbol(21.))
+                .color(t.primary),
+        );
         ui.label(RichText::new(title).font(bold(17.)));
     });
     ui.add_space(4.);
 }
 
-fn segments<T: Copy + PartialEq>(ui: &mut Ui, t: Theme, value: &mut T, choices: [(T, &str); 3]) {
+pub(super) fn segments<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    t: Theme,
+    value: &mut T,
+    choices: [(T, &str); 3],
+) {
     let width = (ui.available_width() - 8.) / 3.;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.;

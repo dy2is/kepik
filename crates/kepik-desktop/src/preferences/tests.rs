@@ -31,6 +31,7 @@ fn changes_survive_restart_and_reset_replaces_the_whole_file() {
         language: Language::French,
         typeface: Typeface::System,
         zoom: 115,
+        ..Preferences::default()
     };
     for expected in [prefs, Preferences::default()] {
         expected.write(&path).unwrap();
@@ -76,7 +77,13 @@ fn font_changes_keep_accents_icons_and_bold_text() {
             ctx.fonts(|fonts| {
                 for font in [FontId::proportional(16.), bold(16.)] {
                     assert!(fonts.has_glyphs(&font, "Réglages français"));
-                    assert!(fonts.has_glyphs(&font, ic::CHECK));
+                    assert!(fonts.has_glyphs(&design::symbol(16.), ic::CHECK));
+                    for c in 'a'..='z' {
+                        assert!(
+                            fonts.glyph_width(&font, c) > 1.,
+                            "invisible {c} in {face:?}"
+                        );
+                    }
                 }
             });
         });

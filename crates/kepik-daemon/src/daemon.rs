@@ -91,6 +91,7 @@ pub(crate) const SESSION_MUTATING_METHODS: &[&str] = &[
     "approve",
     "answer",
     "model",
+    "reasoning",
     "recover",
     "subagent_spawn",
     "subagent_steer",
@@ -105,6 +106,7 @@ const SWARM_RPC_METHODS: &[&str] = &[
 ];
 pub(crate) const READ_ONLY_SLICE_CODE: &str = "read_only_slice";
 
+mod reasoning;
 mod settings;
 #[derive(Clone)]
 pub struct Daemon {
@@ -1152,6 +1154,10 @@ impl Daemon {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err(error) => RpcResponse::failure(&request, "queue_cancel", error.to_string()),
             },
+            "reasoning" => match self.reasoning_request(&request.params).await {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err(error) => RpcResponse::failure(&request, "reasoning", error.to_string()),
+            },
             "model" => match self.set_model(&request.params).await {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err(error) => RpcResponse::failure(&request, "model", error.to_string()),
@@ -1745,6 +1751,14 @@ impl Daemon {
             self.composer_metadata(&snapshot.session.model, model_revision)
                 .as_ref(),
         );
+        let reasoning = self.reasoning_state(session_id, &meta);
+        if let Some(composer) = result.get_mut("composer").and_then(Value::as_object_mut) {
+            composer.remove("planned_effort");
+            if reasoning["effort"].as_str().is_some_and(|s| s != "off") {
+                composer.insert("planned_effort".into(), reasoning["effort"].clone());
+            }
+        }
+        result["reasoning"] = reasoning;
         result["connection_name"] = json!(self.settings.label(&meta));
         result["turn_steps"] = json!(self.settings.steps());
         result["active_objective"] = serde_json::to_value(&active_objective).unwrap_or(Value::Null);
@@ -4031,6 +4045,7 @@ impl Daemon {
                 io::Error::other(error.to_string())
             }
         })?
+        .with_session_effort(meta.get("reasoning_effort").and_then(Value::as_str))
         .with_step_cap(self.settings.steps());
         let engine = match selected {
             Some(client) => engine.with_session_provider(client),

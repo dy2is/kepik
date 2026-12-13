@@ -627,7 +627,7 @@ impl LedgerEntry {
             && self.status.as_deref() == Some("thinking")
     }
 
-    fn has_thinking_summary(&self) -> bool {
+    pub(crate) fn has_thinking_summary(&self) -> bool {
         self.is_thinking()
             && self.raw_text.chars().any(|ch| {
                 !ch.is_whitespace()

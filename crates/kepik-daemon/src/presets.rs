@@ -1,6 +1,9 @@
 //! Reviewed OpenAI Chat Completions origins. No dynamic endpoint from
 //! a network catalog may decide where a user's credential gets sent.
 //! Endpoint reference: https://models.dev/ and the provider documentation.
+mod plans;
+pub(crate) use plans::{key_allowed, plan, RETIRED_ZAI};
+
 pub(crate) struct Preset {
     pub id: &'static str,
     pub label: &'static str,
@@ -21,10 +24,22 @@ presets![
         "OPENCODE_GO_API_KEY"
     ),
     (
+        "minimax-plan",
+        "MiniMax M Plan (Token / Coding Plan)",
+        "https://api.minimax.io",
+        "MINIMAX_PLAN_API_KEY"
+    ),
+    (
+        "kimi-cn",
+        "Kimi Code Plan (China)",
+        "https://api.kimi.com/coding",
+        "KIMI_CODING_CN_KEY"
+    ),
+    (
         "kimi",
         "Kimi Code Plan",
         "https://api.kimi.ai/coding",
-        "KIMI_API_KEY"
+        "KIMI_CODING_KEY"
     ),
     (
         "alibaba-plan",
@@ -34,7 +49,7 @@ presets![
     ),
     (
         "qwen-plan",
-        "Alibaba Token Plan",
+        "QwenCloud Token Plan",
         "https://token-plan.maas.qwencloudapi.com/compatible-mode",
         "ALIBABA_TOKEN_PLAN_API_KEY"
     ),
@@ -52,7 +67,7 @@ presets![
     ),
     (
         "umans",
-        "Umans Coding Plan",
+        "Umans (prepaid)",
         "https://api.code.umans.ai",
         "UMANS_AI_CODING_PLAN_API_KEY"
     ),
@@ -60,7 +75,7 @@ presets![
         "scnet",
         "SCNet Token Plan",
         "https://api.scnet.cn/api/llm",
-        "SCNET_API_KEY"
+        "SCNET_TOKEN_PLAN_API_KEY"
     ),
     (
         "ollama",
@@ -74,6 +89,18 @@ presets![
         "OpenCode Console",
         "https://opencode.ai/inference/openai",
         "OPENCODE_API_KEY"
+    ),
+    (
+        "minimax",
+        "MiniMax API (pay as you go)",
+        "https://api.minimax.io",
+        "MINIMAX_API_KEY"
+    ),
+    (
+        "zai-api",
+        "Z.ai API (pay as you go)",
+        "https://api.z.ai/api/paas/v4",
+        "ZAI_API_KEY"
     ),
     (
         "deepseek",
@@ -229,7 +256,6 @@ pub(crate) fn key_name(id: &str) -> Option<&'static str> {
         "openai" => Some("OPENAI_API_KEY"),
         "anthropic" => Some("ANTHROPIC_API_KEY"),
         "google" => Some("GEMINI_API_KEY"),
-        "zai" => Some("ZAI_CODING_KEY"),
         _ => find(id).map(|p| p.env),
     }
 }

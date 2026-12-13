@@ -3,6 +3,43 @@
   "description": "Mechanisms that enforce Kepik invariants. Every entry has an owner, contract, tests, cost, and removal condition.",
   "entries": [
     {
+      "id": "desktop.responses",
+      "owner": "kepik-desktop",
+      "contract": "Render live text without waiting for completion. Restrict collapsible reasoning to provider-marked public summaries and tie effort changes to the attached model and session.",
+      "paths": [
+        "crates/kepik-desktop/src/conversation/render/motion.rs",
+        "crates/kepik-desktop/src/effort.rs",
+        "crates/kepik-daemon/src/daemon/reasoning.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-tui/src/app.rs"
+      ],
+      "tests": [
+        "bridge::tests::owned_daemon_streams_before_the_provider_can_finish",
+        "daemon::reasoning::tests::session_effort_is_durable_isolated_and_validated",
+        "conversation::tests::interaction::summary_is_opt_in_to_read_and_collapsible_even_while_streaming"
+      ],
+      "negative_control": "effort::tests::only_a_matching_session_may_offer_effort",
+      "cost": "M",
+      "removal_condition": "Remove when shared session metadata and a public-only stream projection preserve the same guarantees across clients."
+    },
+    {
+      "id": "provider.subscription_routes",
+      "owner": "kepik-daemon",
+      "contract": "Choose the explicit plan credential and origin. Prevent fallback to a metered provider and keep retired plan credentials removable.",
+      "paths": [
+        "crates/kepik-daemon/src/presets/plans.rs",
+        "crates/kepik-daemon/src/daemon/settings/plan_tests.rs",
+        "crates/kepik-core/src/provider/plan.rs"
+      ],
+      "tests": [
+        "daemon::settings::plan_tests::plan_choices_bind_to_the_specific_key_and_never_switch_to_metered_api"
+      ],
+      "negative_control": "daemon::settings::plan_tests::restricted_plan_is_removable_but_cannot_be_used_or_migrated",
+      "cost": "S",
+      "removal_condition": "Remove when an equivalent authenticated plan directory enforces origin and billing isolation."
+    },
+    {
       "id": "desktop.editor",
       "owner": "kepik-desktop",
       "contract": "Keep the same Unicode draft and selection through reflow. Reserve plain Enter for a line break in expanded view.",
@@ -46,11 +83,15 @@
         "crates/kepik-desktop/src/preferences.rs",
         "crates/kepik-desktop/src/preferences/tests.rs",
         "crates/kepik-desktop/src/preferences/locale.rs",
+        "crates/kepik-desktop/src/keys.rs",
+        "crates/kepik-desktop/src/preferences/typography.rs",
         "crates/kepik-desktop/src/models.rs",
         "crates/kepik-desktop/src/chrome.rs"
       ],
       "tests": [
         "preferences::tests::changes_survive_restart_and_reset_replaces_the_whole_file",
+        "keys::tests::exact_shortcuts_persist_and_reject_duplicates_and_clipboard_keys",
+        "preferences::tests::font_changes_keep_accents_icons_and_bold_text",
         "models::tests::presentation_keeps_the_wire_id_distinct",
         "chrome::tests::edges_leave_the_middle_for_dragging"
       ],

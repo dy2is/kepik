@@ -36,6 +36,9 @@ fn pretty(id: &str) -> String {
 
 fn brand(id: &str) -> Option<&'static str> {
     let id = id.to_ascii_lowercase();
+    if matches!(id.as_str(), "alibaba-plan" | "qwen-plan") {
+        return Some("qwen");
+    }
     let name = id.rsplit('/').next()?.split(['-', '_', ':']).next()?;
     match name {
         "gpt" | "o1" | "o3" | "o4" | "chatgpt" | "openai" | "codex" => Some("openai"),
@@ -114,7 +117,7 @@ pub(super) fn mark(ui: &Ui, t: Theme, id: &str, center: Pos2) {
             center,
             Align2::CENTER_CENTER,
             ic::CPU,
-            FontId::proportional(21.),
+            design::symbol(21.),
             t.primary,
         );
     }
@@ -135,6 +138,9 @@ impl Desktop {
             sources.push((String::new(), tr("Default connection").to_owned()));
         }
         for p in panels::providers(info) {
+            if p.id == "zai" {
+                continue;
+            }
             if (p.id == "chatgpt" && info["connected"] == true)
                 || (p.id == "openrouter" && info["router"] == true)
                 || panels::has(info, "keys", &p.id)
@@ -237,10 +243,16 @@ impl Desktop {
             r.right_center() - vec2(17., 0.),
             Align2::CENTER_CENTER,
             ic::CARET_DOWN,
-            FontId::proportional(15.),
+            design::symbol(15.),
             t.muted,
         );
-        let tip = format!("{}   Ctrl+M\n{}  {}", tr("Change model"), self.route, id);
+        let tip = format!(
+            "{}   {}\n{}  {}",
+            tr("Change model"),
+            self.prefs.keys.label(keys::Action::Models),
+            self.route,
+            id
+        );
         if response
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip)
@@ -267,11 +279,7 @@ impl Desktop {
         }
         let Some(source) = self.picker.source.clone() else {
             if sources.is_empty() {
-                panels::subtitle(
-                    ui,
-                    t,
-                    tr("Configure a connection in Settings to use a model."),
-                );
+                panels::subtitle(ui, t, tr("Add a connection to choose a model."));
             } else {
                 panels::subtitle(ui, t, tr("Choose a connection"));
             }
@@ -293,8 +301,8 @@ impl Desktop {
                         }
                     }
                 });
-            if panels::action(ui, t, ic::GEAR, tr("Settings")) {
-                self.panel = Some(Panel::Settings);
+            if panels::action(ui, t, ic::PLUS, tr("Add connection")) {
+                self.open_accounts();
             }
             return;
         };

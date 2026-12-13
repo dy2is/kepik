@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::time::{timeout, Instant};
 
 mod native_catalog;
+mod plan;
 mod stateless;
 pub use stateless::ResponseHistory;
 
@@ -76,15 +77,19 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    XHigh,
+    Max,
 }
 
 impl ReasoningEffort {
     /// Verified wire spelling shared by the effort-accepting routes.
-    fn wire_name(self) -> &'static str {
+    pub fn wire_name(self) -> &'static str {
         match self {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }
@@ -761,6 +766,10 @@ impl ProviderClient {
         })
     }
 
+    pub(crate) fn uses_stateless_responses(&self) -> bool {
+        self.responses_history.is_some()
+    }
+
     /// Send `store: false` on OpenAI Responses requests. By default the field is omitted.
     pub fn with_responses_storage_disabled(mut self) -> Self {
         self.responses_storage_disabled = true;
@@ -828,7 +837,10 @@ impl ProviderClient {
     }
 
     fn chat_endpoint(&self, path: &str) -> String {
-        if self.base_url == "https://api.z.ai/api/coding/paas/v4" {
+        if matches!(
+            self.base_url.as_str(),
+            "https://api.z.ai/api/coding/paas/v4" | "https://api.z.ai/api/paas/v4"
+        ) {
             format!("{}/{path}", self.base_url)
         } else {
             format!("{}/v1/{path}", self.base_url)
@@ -2615,6 +2627,8 @@ struct ResponsesSseDecoder {
     complete: bool,
     failure: Option<ResponsesFailure>,
     tools: BTreeMap<String, ResponsesTool>,
+    summary_part: Option<(u64, u64)>,
+    summary_seen: bool,
     /// D3/P6: non-comment line arrived since the last `take_activity`.
     activity: bool,
 }
@@ -2707,18 +2721,39 @@ impl ResponsesSseDecoder {
                     output.push(ProviderEvent::Text(delta.into()));
                 }
             }
-            "response.reasoning_summary_text.delta" => {
-                if let Some(delta) = value["delta"].as_str() {
+            "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => {
+                let part = (
+                    value["output_index"].as_u64().unwrap_or_default(),
+                    value["summary_index"].as_u64().unwrap_or_default(),
+                );
+                let new_part = self.summary_part != Some(part);
+                if new_part {
+                    self.summary_seen = false;
+                }
+                // A final summary can be the only public text available on a
+                // buffered route. Do not duplicate an already streamed part.
+                let done = value["type"] == "response.reasoning_summary_text.done";
+                let text = if done {
+                    value["text"].as_str().filter(|_| !self.summary_seen)
+                } else {
+                    value["delta"].as_str()
+                };
+                if let Some(delta) = text.filter(|s| !s.is_empty()) {
+                    let separator = if new_part && self.summary_part.is_some() {
+                        "\n\n"
+                    } else {
+                        ""
+                    };
+                    self.summary_part = Some(part);
+                    self.summary_seen = true;
                     output.push(ProviderEvent::Thinking {
-                        text: delta.into(),
+                        text: format!("{separator}{delta}"),
                         signature: None,
                         summary: true,
                     });
                 }
             }
-            "response.reasoning_summary_part.added"
-            | "response.reasoning_summary_text.done"
-            | "response.reasoning.encrypted_content" => {
+            "response.reasoning_summary_part.added" | "response.reasoning.encrypted_content" => {
                 output.push(ProviderEvent::Artifact(value.clone()));
             }
             "response.output_item.done" => {

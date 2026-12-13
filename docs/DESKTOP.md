@@ -6,7 +6,7 @@ Open a project with `kepik-desktop .` or pass a folder path. Without an argument
 
 ## Working in a project
 
-The selected directory is the boundary for automatic file changes. Inspect **Settings → Project access** before sending a request. One composer handles questions, file work and follow-ups. A file reference inserts a project-relative path into the draft. It does not upload the file. The model can ask the daemon to read it. Sending a request can transmit the prompt and tool results to the selected provider.
+The selected directory is the boundary for automatic file changes. Inspect **Settings → Project and tools** before sending a request. One composer handles questions, file work and follow-ups. A file reference inserts a project-relative path into the draft. It does not upload the file. The model can ask the daemon to read it. Sending a request can transmit the prompt and tool results to the selected provider.
 
 Open **Settings** with F2. **Accounts & models** distinguishes subscription access from separately billed API connections. Provider availability depends on the daemon and the account. The model button beside the paperclip shows connected catalogs, recent models and search. On the default connection you can change the model in place. Selecting a bound account or leaving one starts a new conversation and carries your draft. A new conversation from a selected connection checks the previous account binding. If it changed, choose the connection again in Settings. Model names and local [Lobe Icons](https://github.com/lobehub/lobe-icons) marks are presentation hints. The exact catalog ID determines the request. The [license](../crates/kepik-desktop/assets/marks/LICENSE) accompanies the icons from `@lobehub/icons-static-png` 2.13.0.
 
@@ -14,18 +14,33 @@ Choose system language, French or English, select light or dark appearance, redu
 
 Desktop preferences live in the Kepik config directory in `desktop.json`. The daemon handles connection storage separately. The step limit applies to subsequent turns for the current daemon lifetime. One step can issue multiple tool calls.
 
+## Settings, shortcuts and reasoning
+
+Open the question mark in the title strip or press **F1** for a searchable reference. **Edit shortcuts** opens the same editor as Settings. Each of the six configurable actions accepts Ctrl with a letter, optionally Shift, or F2 through F9. Editing keys, F1, Escape, zoom and Enter behavior remain separate. Press Escape to cancel recording. Duplicate assignments leave the old mapping intact. Reset shortcuts affects only those six actions. The design separates discovery as in [Slack](https://slack.com/help/articles/201374536-Slack-keyboard-shortcuts1) from remapping as in [VS Code](https://code.visualstudio.com/docs/configure/keybindings).
+
+Settings has five sections. The two frequent switches are also on its first page.
+
+- **Accounts & models** filters all providers, plans or connected accounts. In the model picker, Back returns to sources and **Add connection** opens accounts directly. See [subscription setup and billing](PLANS.md).
+- **Appearance** controls language, palette, sidebar, zoom, typography, preview and reduced motion. Menus use directional slide and fade inspired by [Material shared axis](https://developer.android.com/reference/com/google/android/material/transition/platform/MaterialSharedAxis).
+- **Conversation** controls shortcut hints, sending, incoming text animation and visibility of provider summaries. The progress trace animates while the daemon is working. Turning off animation still shows text as it arrives. Providers that buffer their replies can still produce a single update.
+- **Project and tools** shows the current directory and actual daemon permissions beside controls for opening a different directory, displaying its path on the welcome screen, expanding tool details and changing the step budget. These controls do not grant or revoke filesystem permission.
+- **Edit shortcuts** captures and saves actual key combinations. The shortcut reference reflects changes and the current editor mode.
+
+For supported conversations, the brain icon beside the model opens **Reasoning effort**. The daemon reports supported levels, rejects changes during a turn and stores the choice on the current session. Changing models clears the override. Default follows Kepik's process policy. Model controlled omits the explicit effort and summary request. Higher effort may cost more. Only explicitly marked public summaries can be expanded. Some models supply none. On the terminal, `/thinking` and Ctrl+W save the display choice. Use `/focus` to return to the transcript if focus mode is hiding it.
+
 ## Long drafts
 
 Wrapped lines grow the composer up to 46% of usable height or 310 logical pixels, whichever is smaller, subject to the minimum control height. Further input scrolls inside it. Use the diagonal arrows to edit across the window. The same text field retains its draft and selection. Expanded editing always uses Enter for line breaks and Ctrl+Enter to send. Collapse restores your usual shortcut. Drafts remain editable text even after a large paste. Provider context limits still apply.
 
 [ChatGPT release notes](https://help.openai.com/en/articles/6825453-chatgpt-release-notes) describe automatic conversion of large pastes to attachments. A [full-window editor request](https://community.openai.com/t/feature-request-full-screen-prompt-editor-for-new-and-existing-chats/1404655) and [Claude users discussing lost reading space](https://www.reddit.com/r/ClaudeAI/comments/1w2jv7e/how_do_you_manage_limited_vertical_screen_space/) informed the expandable field. These are individual reports. Test both a new draft and a follow-up that refers to a visible response.
 
-| Interaction | Result |
+| Default shortcut or action | Result |
 |---|---|
 | Enter / Shift+Enter | Send / insert a line break with default inline settings |
 | Ctrl+Shift+E | Expand or collapse the editor |
 | Ctrl+Enter | Send when expanded or when enabled in Settings |
 | Ctrl+M | Change model |
+| F1 / F2 | Shortcut reference / Settings |
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom in, zoom out or restore 100% |
 | Ctrl+N | Start another conversation |
 | Ctrl+K | Search conversations within the project |

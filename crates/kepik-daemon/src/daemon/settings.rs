@@ -118,7 +118,7 @@ impl Settings {
                     None
                 }
             })
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && presets::key_allowed(id, s).is_ok())
     }
     fn remember(&self, slot: &str, value: &impl serde::Serialize) {
         if vault::save(&self.home, slot, value).is_err() {
@@ -146,12 +146,12 @@ impl Settings {
         let mut info = json!({"connected":false,"steps":self.steps()});
         info["presets"] = json!(presets::PRESETS
             .iter()
-            .map(|p| json!({"id":p.id,"label":p.label,"env":p.env,"origin":p.origin}))
+            .map(presets::Preset::describe)
             .collect::<Vec<_>>());
         info["keys"] = json!(presets::PRESETS
             .iter()
             .map(|p| p.id)
-            .chain(["openai", "google", "anthropic", "zai"])
+            .chain(["openai", "google", "anthropic"])
             .filter(|id| self.key(id).is_some())
             .collect::<Vec<_>>());
         info["saved"] = json!(self
@@ -248,11 +248,7 @@ impl Daemon {
 
     fn compatible_client(&self, id: &str) -> io::Result<ProviderClient> {
         let (base, key) = if id == "zai" {
-            let key = self
-                .settings
-                .key(id)
-                .ok_or_else(|| invalid("Set ZAI_CODING_KEY before launching Kepik."))?;
-            ("https://api.z.ai/api/coding/paas/v4".to_owned(), key)
+            return Err(invalid(presets::RETIRED_ZAI));
         } else if let Some(preset) = presets::find(id) {
             let key = self
                 .settings
@@ -308,18 +304,32 @@ impl Daemon {
                 let models = client.list_models().await.map_err(unavailable)?;
                 Ok(models.into_iter().map(|m| json!({"id":m.id})).collect())
             }
-            "zai" => {
-                self.compatible_client(id)?;
-                let model = std::env::var("KEPIK_ZAI_MODEL").unwrap_or_else(|_| "glm-5.4".into());
-                require_real_model(Some(&model))?;
-                Ok(vec![json!({"id":model})])
-            }
+            "zai" => Err(invalid(presets::RETIRED_ZAI)),
             _ if id == "compatible" || presets::find(id).is_some() => {
-                let list = self
-                    .compatible_client(id)?
-                    .list_models()
-                    .await
-                    .map_err(unavailable)?;
+                let client = self.compatible_client(id)?;
+                if let Some(plan) = presets::plan(id).filter(|p| !p.models.is_empty()) {
+                    return Ok(plan
+                        .models
+                        .iter()
+                        .map(|model| json!({"id":model}))
+                        .collect());
+                }
+                if id == "zai-api" {
+                    return Ok(vec![json!({"id":"glm-5.4"})]);
+                }
+                // Go publishes a public catalog outside the inference protocol path.
+                // Keep the credential out of this request.
+                let catalog = if id == "go" {
+                    ProviderClient::with_direct_protocol(
+                        "https://opencode.ai/inference/go",
+                        "",
+                        ProviderProtocol::OpenAi,
+                    )
+                    .map_err(unavailable)?
+                } else {
+                    client
+                };
+                let list = catalog.list_models().await.map_err(unavailable)?;
                 Ok(list.into_iter().map(|m| json!({"id":m.id})).collect())
             }
             "openai" | "anthropic" | "google" => {
@@ -395,7 +405,10 @@ impl Daemon {
             .map_err(|_| invalid("A connection request is still in progress."))?;
         let id = p["provider"].as_str().unwrap_or_default();
         match p["op"].as_str() {
-            Some("save_key" | "forget_key") if presets::key_name(id).is_some() => {
+            Some("save_key" | "connect" | "start") if id == "zai" => {
+                Err(invalid(presets::RETIRED_ZAI))
+            }
+            Some("save_key" | "forget_key") if presets::key_name(id).is_some() || id == "zai" => {
                 let mut keys = self.settings.keys.lock().unwrap().clone();
                 if keys.is_empty()
                     && vault::exists(&self.settings.home, "keys")
@@ -413,6 +426,7 @@ impl Daemon {
                                 && s.bytes().all(|c| c.is_ascii_graphic())
                         })
                         .ok_or_else(|| invalid("Invalid key. Paste one line only."))?;
+                    presets::key_allowed(id, key).map_err(invalid)?;
                     keys.insert(id.to_owned(), key.to_owned());
                     self.settings.remember("keys", &keys);
                 } else {
@@ -490,7 +504,7 @@ impl Daemon {
                 *self.settings.catalog.lock().unwrap() = None;
                 let models = if let Some(model) = p["model"]
                     .as_str()
-                    .filter(|_| presets::find(id).is_some() || matches!(id, "compatible" | "zai"))
+                    .filter(|_| presets::find(id).is_some() || id == "compatible")
                 {
                     require_real_model(Some(model))?;
                     self.compatible_client(id)?;
@@ -504,10 +518,14 @@ impl Daemon {
                 let mut info = self.settings.account_info();
                 info["models"] = json!(models);
                 if info["notice"].is_null() {
-                    info["notice"] = json!(format!(
-                        "{}   Select a model to start a fresh session.",
-                        name(id)
-                    ));
+                    info["notice"] = if let Some(plan) = presets::plan(id) {
+                        json!(format!("{} Access depends on your plan.", plan.billing))
+                    } else {
+                        json!(format!(
+                            "{}   Select a model to start a fresh session.",
+                            name(id)
+                        ))
+                    };
                 }
                 *self.settings.catalog.lock().unwrap() = Some(Catalog {
                     provider: id.into(),
@@ -679,7 +697,14 @@ impl Daemon {
                         .ok_or_else(|| invalid("Missing account binding."))?;
                     (self.router_client(Some(binding))?, false)
                 }
-                id if matches!(id, "compatible" | "zai") || presets::find(id).is_some() => {
+                "zai" => return Err(invalid(presets::RETIRED_ZAI)),
+                "go" => (
+                    self.compatible_client("go")?
+                        .with_opencode_go_session(sid)
+                        .map_err(error)?,
+                    false,
+                ),
+                id if id == "compatible" || presets::find(id).is_some() => {
                     (self.compatible_client(id)?, false)
                 }
                 _ => return Err(invalid("Unknown connection. Open /connect.")),
@@ -702,9 +727,11 @@ impl Daemon {
 }
 
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
-    fn paired(root: &Path) -> Daemon {
+    pub(super) fn paired(root: &Path) -> Daemon {
         let mut daemon = Daemon::new(DaemonConfig::loopback(root)).unwrap();
         daemon.settings = Arc::new(Settings::new(root, Some("test-ui".into())));
         daemon

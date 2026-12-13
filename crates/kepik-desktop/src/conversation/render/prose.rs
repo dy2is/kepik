@@ -1,5 +1,5 @@
 //! Render selectable Markdown. Keep tool output and user input literal.
-use super::{bold, copy, elide, label, plain, tr, Theme};
+use super::{bold, copy, elide, label, tr, Ink, Theme};
 use egui::{
     cache::{ComputerMut, FrameCache},
     text::LayoutJob,
@@ -60,10 +60,26 @@ impl ComputerMut<(&str, Palette), Arc<Vec<Block>>> for Markdown {
 }
 
 pub(super) fn answer(ui: &mut Ui, t: Theme, text: &str) {
+    render(ui, t, text, None);
+}
+
+pub(super) fn live_answer(ui: &mut Ui, t: Theme, text: &str, ink: &Ink) {
+    render(ui, t, text, Some(ink));
+}
+
+fn text_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, ink: Option<&Ink>) {
+    if let Some(ink) = ink {
+        ink.tint(&mut job, ui.input(|i| i.time), t.primary);
+    }
+    label(ui, job);
+}
+
+fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {
     // Only the streaming message or a palette change needs a fresh parse.
     type Answers = FrameCache<Arc<Vec<Block>>, Markdown>;
     let blocks = ui.memory_mut(|m| m.caches.cache::<Answers>().get((text, Palette::from(t))));
     for (i, block) in blocks.iter().enumerate() {
+        let ink = ink.filter(|_| i + 1 == blocks.len());
         let inset = (block.depth.min(4) * 18 + block.quotes.min(3) * 16)
             .min((ui.available_width() - 168.).max(0.) as usize);
         if i > 0 {
@@ -82,9 +98,9 @@ pub(super) fn answer(ui: &mut Ui, t: Theme, text: &str) {
             .show(ui, |ui| {
                 ui.push_id(i, |ui| match &block.body {
                     Body::Text { job, .. } => {
-                        label(ui, job.clone());
+                        text_label(ui, t, job.clone(), ink);
                     }
-                    Body::Code { language, source } => code(ui, t, language, source),
+                    Body::Code { language, source } => code(ui, t, language, source, ink),
                     Body::Rule => {
                         ui.separator();
                     }
@@ -165,7 +181,7 @@ impl Table {
     }
 }
 
-fn code(ui: &mut Ui, t: Theme, language: &str, source: &str) {
+fn code(ui: &mut Ui, t: Theme, language: &str, source: &str, ink: Option<&Ink>) {
     let width = (ui.available_width() - 32.).max(1.);
     Frame::new()
         .fill(t.container)
@@ -188,12 +204,15 @@ fn code(ui: &mut Ui, t: Theme, language: &str, source: &str) {
                 });
             });
             ui.add_space(4.);
-            plain(
-                ui,
-                source.strip_suffix('\n').unwrap_or(source),
-                FontId::monospace(14.),
-                21.,
-                t.text,
+            let job = LayoutJob::simple_format(
+                source.strip_suffix('\n').unwrap_or(source).to_owned(),
+                egui::TextFormat {
+                    font_id: FontId::monospace(14.),
+                    line_height: Some(21.),
+                    color: t.text,
+                    ..Default::default()
+                },
             );
+            text_label(ui, t, job, ink);
         });
 }

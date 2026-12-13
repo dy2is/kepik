@@ -71,10 +71,9 @@ impl Typeface {
             ] {
                 defs.font_data.insert(name.into(), face.clone());
                 let order = defs.families.get_mut(&family).expect("desktop family");
-                // Some platform fonts define glyphs in the icon font's private range.
-                order.retain(|f| f != "phosphor");
+                // Phosphor includes zero-width Latin placeholders. Never let it
+                // resolve ordinary letters before the selected text face.
                 order.insert(0, name.into());
-                order.insert(0, "phosphor".into());
             }
         }
         ctx.set_fonts(defs);

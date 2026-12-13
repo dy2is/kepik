@@ -23,11 +23,32 @@ pub struct Conversation {
     activities: HashMap<(bool, String), usize>,
     streaming: Option<usize>,
     jump: bool,
+    summaries: HashMap<String, usize>,
+    options: DisplayOptions,
+    ink: render::Ink,
+}
+
+#[derive(Clone, Copy)]
+struct DisplayOptions {
+    smooth: bool,
+    reasoning: bool,
+    expand_tools: bool,
+}
+
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self {
+            smooth: true,
+            reasoning: true,
+            expand_tools: false,
+        }
+    }
 }
 
 enum Row {
     User(String),
     Assistant(String),
+    Summary { text: String, open: bool },
     Activity(Activity),
     Note(String),
     Error(String),
@@ -87,8 +108,28 @@ fn gate_id(event: &Value) -> &str {
 }
 
 impl Conversation {
+    pub fn configure(&mut self, smooth_streaming: bool, show_reasoning: bool, expand_tools: bool) {
+        if self.options.expand_tools != expand_tools {
+            for row in &mut self.rows {
+                if let Row::Activity(item) = row {
+                    item.open = expand_tools;
+                }
+            }
+        }
+        self.options = DisplayOptions {
+            smooth: smooth_streaming,
+            reasoning: show_reasoning,
+            expand_tools,
+        };
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && !self.running && !self.blocked()
+        !self.running
+            && !self.blocked()
+            && self
+                .rows
+                .iter()
+                .all(|row| matches!(row, Row::Summary { .. }) && !self.options.reasoning)
     }
 
     pub fn busy(&self) -> bool {
@@ -133,6 +174,7 @@ impl Conversation {
         *self = Self {
             session: field(&result["session"], "session_id").into(),
             view_only: result["view_only"] == true || result["session"]["view_only"] == true,
+            options: self.options,
             ..Self::default()
         };
         let mut events: Vec<_> = ["replay", "live_tail"]
@@ -141,9 +183,20 @@ impl Conversation {
             .flatten()
             .collect();
         events.sort_by_key(|event| event["journal_n"].as_u64().unwrap_or(u64::MAX));
-        for event in events {
+        // Snapshot replay and the flattened live tail use distinct event IDs
+        // for the same journal position. Prefer the latter when both exist.
+        for (i, event) in events.iter().enumerate() {
+            if let Some(n) = event["journal_n"].as_u64() {
+                if events
+                    .get(i + 1)
+                    .is_some_and(|next| next["journal_n"].as_u64() == Some(n))
+                {
+                    continue;
+                }
+            }
             self.frame(event);
         }
+        self.ink = render::Ink::default();
         // A historical suspension may have been settled since it occurred.
         self.recovery = result["recovery_required"] == true;
         self.running = result["running"]
@@ -194,6 +247,7 @@ impl Conversation {
                 }
                 self.finish_pending();
                 self.activities.clear();
+                self.summaries.clear();
                 self.turn = turn.map(str::to_owned);
                 self.turn_start = self.rows.len();
                 self.ended = false;
@@ -213,6 +267,7 @@ impl Conversation {
                 self.rows.push(Row::Error(detail.into()));
                 if event["terminal"] == true {
                     self.running = false;
+                    self.ended = true;
                     self.finish_pending();
                 }
             }
@@ -244,32 +299,71 @@ impl Conversation {
             _ if self.ended => {}
             "user" | "user_accepted" => self.rows.push(Row::User(text.into())),
             "provider_request" => self.streaming = None,
+            "thinking" | "stream_thinking" => self.summary(event),
             "assistant_delta" | "text" if !text.is_empty() => {
-                if self.streaming.is_some_and(|i| self.rows.len() != i + 1) {
+                // A summary may be interleaved with text from the same
+                // request. Keep that iteration in one replaceable segment.
+                if self.streaming.is_some_and(|i| {
+                    self.rows[i + 1..]
+                        .iter()
+                        .any(|row| !matches!(row, Row::Summary { .. }))
+                }) {
                     self.streaming = None;
                 }
                 if let Some(Row::Assistant(s)) = self.streaming.map(|i| &mut self.rows[i]) {
+                    self.ink.arrive(s.len(), text.len());
                     s.push_str(text);
                 } else {
+                    self.ink.arrive(0, text.len());
                     self.streaming = Some(self.rows.len());
                     self.rows.push(Row::Assistant(text.into()));
                 }
             }
-            "assistant" => {
+            "assistant" if !text.is_empty() => {
                 // Journal commits contain only one provider iteration.
                 if let Some(i) = self.streaming.take() {
                     self.rows[i] = Row::Assistant(text.into());
-                } else if !text.is_empty() {
+                } else {
                     self.rows.push(Row::Assistant(text.into()));
                 }
             }
-            "assistant_committed" => self.commit_turn(text),
+            "assistant_committed" if !text.is_empty() => self.commit_turn(text),
             "action" | "tool" | "tool_result" | "result" => self.activity(event, false),
             "subagent_spawn" | "subagent_finish" | "subagent_terminal" => {
                 self.activity(event, true)
             }
             "note" if !text.is_empty() => self.rows.push(Row::Note(text.into())),
             _ => {}
+        }
+    }
+
+    fn summary(&mut self, event: &Value) {
+        // The journal spool nests its payload. Never project raw assistant
+        // thinking, signatures or unmarked deltas into the transcript.
+        let payload = event.get("payload").unwrap_or(event);
+        let id = field(payload, "response_id");
+        let text = field(payload, "text");
+        if payload["summary"] != true
+            || id.trim().is_empty()
+            || text.is_empty()
+            || self
+                .turn
+                .as_deref()
+                .zip(payload["turn_id"].as_str())
+                .is_some_and(|(t, u)| t != u)
+        {
+            return;
+        }
+        if let Some(&i) = self.summaries.get(id) {
+            if let Row::Summary { text: s, .. } = &mut self.rows[i] {
+                s.push_str(text);
+            }
+        } else if !text.trim().is_empty() {
+            self.summaries.insert(id.into(), self.rows.len());
+            self.rows.push(Row::Summary {
+                text: text.into(),
+                open: false,
+            });
         }
     }
 
@@ -323,7 +417,7 @@ impl Conversation {
                 status: Status::Pending,
                 output: String::new(),
                 receipt: None,
-                open: false,
+                open: self.options.expand_tools,
             }));
             index
         });

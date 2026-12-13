@@ -289,8 +289,26 @@ fn toggle_activity_at_pointer(
     true
 }
 
-fn thinking_notice(expanded: bool) -> String {
-    if expanded {
+fn toggle_thinking(
+    view: &mut crate::ViewState,
+    theme: &Theme,
+    prefs: &mut crate::prefs::Prefs,
+) -> String {
+    view.toggle_thinking(theme);
+    prefs.thinking_shown = view.show_thinking;
+    if crate::prefs::save(prefs).is_err() {
+        return "Thinking visibility changed for this session only. Could not save preferences."
+            .into();
+    }
+    thinking_notice(view)
+}
+
+fn thinking_notice(view: &crate::ViewState) -> String {
+    if view.show_thinking && !view.entries.iter().any(|e| e.has_thinking_summary()) {
+        "Thinking expanded · no public summary received from the provider yet"
+    } else if view.show_thinking && view.focus_mode {
+        "Thinking expanded · /focus restores the transcript"
+    } else if view.show_thinking {
         "Thinking summaries expanded · Ctrl-W collapses all"
     } else {
         "Thinking summaries collapsed · click a heading or Ctrl-W expands all"
@@ -2616,15 +2634,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     // A picker owns the input surface. Close it before replacing
                     // its only visible instruction, otherwise printable keys
                     // are silently swallowed by a hidden modal.
-                    if view_state.model_picker.is_some() {
-                        view_state.model_picker = None;
-                        daemon_notice = Some("model picker closed; thinking toggle applied".into());
-                    }
+                    view_state.model_picker = None;
                     // Presentation-only; no gate, find, or transport state changes.
-                    view_state.toggle_thinking(&theme);
-                    if view_state.model_picker.is_none() {
-                        daemon_notice = Some(thinking_notice(view_state.show_thinking));
-                    }
+                    daemon_notice = Some(toggle_thinking(&mut view_state, &theme, &mut prefs));
                     needs_render = true;
                 }
                 (InputAction::ToggleActivityDetails, _) => {
@@ -3284,8 +3296,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             continue;
                         }
                         if is_thinking_command(input_buffer.as_str()) {
-                            view_state.toggle_thinking(&theme);
-                            daemon_notice = Some(thinking_notice(view_state.show_thinking));
+                            daemon_notice =
+                                Some(toggle_thinking(&mut view_state, &theme, &mut prefs));
                             input_buffer.clear();
                             needs_render = true;
                             continue;
@@ -4325,6 +4337,18 @@ mod tests {
             let text: String = line.spans.iter().map(|span| span.text.as_str()).collect();
             text.contains("succeeded · 4s")
         }));
+    }
+
+    #[test]
+    fn thinking_notice_distinguishes_absent_summaries_and_focus() {
+        let theme = Theme::load();
+        let mut view = crate::ViewState::new(80, 24);
+        view.toggle_thinking(&theme);
+        assert!(super::thinking_notice(&view).contains("no public summary"));
+        view.push_activity("summary", '~', "Check".into(), "thinking", &theme);
+        assert!(!super::thinking_notice(&view).contains("no public summary"));
+        view.toggle_focus();
+        assert!(super::thinking_notice(&view).contains("/focus"));
     }
 
     #[test]

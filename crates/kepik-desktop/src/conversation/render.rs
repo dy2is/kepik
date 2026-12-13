@@ -1,7 +1,7 @@
 //! Material transcript. Reserve tonal containment for the prompt, code and
 //! related tool calls. Keep the answer itself on the reading surface.
 use super::{Activity, Conversation, Row, Status};
-use crate::design::{bold, control, elide, Kind, Theme};
+use crate::design::{bold, control, elide, symbol, Kind, Theme};
 use crate::{emoji::label, tr};
 use egui::{
     pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
@@ -11,11 +11,16 @@ use egui::{
 use egui_phosphor::regular as icon;
 use std::time::Duration;
 
+mod motion;
 mod prose;
+pub(super) use motion::Ink;
 
 impl Conversation {
     pub fn show(&mut self, ui: &mut Ui, theme: &Theme) {
         let t = *theme;
+        let animate = self.options.smooth && t.motion && self.running && !self.blocked();
+        self.ink
+            .advance(ui.input(|i| i.time), animate && self.streaming.is_some());
         let scroll = ScrollArea::vertical()
             .id_salt(("transcript", self.session.clone()))
             .stick_to_bottom(true)
@@ -32,15 +37,25 @@ impl Conversation {
                             ui.spacing_mut().item_spacing.y = 2.;
                             ui.add_space(if width < 500. { 3. } else { 16. });
                             for i in 0..self.rows.len() {
+                                if !self.options.reasoning
+                                    && matches!(self.rows[i], Row::Summary { .. })
+                                {
+                                    continue;
+                                }
                                 let first = i == 0 || !matches!(self.rows[i - 1], Row::Activity(_));
                                 let last = !matches!(self.rows.get(i + 1), Some(Row::Activity(_)));
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
                                     Row::User(s) => user(ui, t, s),
                                     Row::Assistant(s) if !s.is_empty() => {
-                                        prose::answer(ui, t, s);
+                                        if self.streaming == Some(i) && animate {
+                                            prose::live_answer(ui, t, s, &self.ink);
+                                        } else {
+                                            prose::answer(ui, t, s);
+                                        }
                                         ui.add_space(10.);
                                     }
                                     Row::Assistant(_) => {}
+                                    Row::Summary { text, open } => summary(ui, t, text, open),
                                     Row::Activity(item) => activity(ui, t, item, first, last),
                                     Row::Error(s) => notice(ui, t.error, icon::WARNING, s),
                                     Row::Note(s) => notice(ui, t.muted, icon::INFO, s),
@@ -48,8 +63,8 @@ impl Conversation {
                             }
                             if let Some(reason) = self.blocked_reason() {
                                 notice(ui, t.error, icon::WARNING, reason);
-                            } else if self.running && self.streaming.is_none() {
-                                notice(ui, t.primary, icon::CIRCLE_DASHED, tr("Working"));
+                            } else if self.running {
+                                motion::working(ui, t);
                             }
                             ui.add_space(if width < 500. { 2. } else { 18. });
                             if std::mem::take(&mut self.jump) {
@@ -88,6 +103,81 @@ impl Conversation {
                 });
             }
         }
+    }
+}
+
+fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
+    let title = tr("Reasoning summary");
+    let font = bold(14.);
+    let width = (ui
+        .painter()
+        .layout_no_wrap(title.into(), font.clone(), t.muted)
+        .size()
+        .x
+        + 76.)
+        .min(ui.available_width());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
+    if response.clicked() {
+        *open = !*open;
+    }
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Button, response.enabled(), *open, title));
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    if response.hovered() || response.has_focus() {
+        let stroke = if response.has_focus() {
+            Stroke::new(2_f32, t.primary)
+        } else {
+            Stroke::NONE
+        };
+        p.rect(rect, 20, t.container, stroke, StrokeKind::Inside);
+    }
+    let y = rect.center().y;
+    p.text(
+        pos2(rect.left() + 18., y),
+        Align2::CENTER_CENTER,
+        icon::PATH,
+        symbol(19.),
+        t.primary,
+    );
+    let title = elide(p, title, font.clone(), (width - 69.).max(1.));
+    p.text(
+        pos2(rect.left() + 35., y),
+        Align2::LEFT_CENTER,
+        title,
+        font,
+        t.muted,
+    );
+    let caret = if *open {
+        icon::CARET_DOWN
+    } else {
+        icon::CARET_RIGHT
+    };
+    p.text(
+        pos2(rect.right() - 18., y),
+        Align2::CENTER_CENTER,
+        caret,
+        symbol(16.),
+        t.muted,
+    );
+    if *open {
+        let body = Frame::new()
+            .inner_margin(Margin {
+                left: 24,
+                right: 8,
+                top: 4,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+                prose::answer(ui, t, text);
+            });
+        let rect = body.response.rect;
+        ui.painter().vline(
+            rect.left() + 9.,
+            rect.y_range(),
+            Stroke::new(2_f32, t.outline),
+        );
+        ui.add_space(6.);
     }
 }
 
@@ -130,7 +220,7 @@ fn user(ui: &mut Ui, t: Theme, prompt: &str) {
 
 fn notice(ui: &mut Ui, color: Color32, glyph: &str, text: &str) {
     ui.horizontal_top(|ui| {
-        ui.label(RichText::new(glyph).size(19.).color(color));
+        ui.label(RichText::new(glyph).font(symbol(19.)).color(color));
         plain(ui, text, FontId::proportional(14.), 20., color);
     });
 }
@@ -156,7 +246,7 @@ fn copy(ui: &mut Ui, t: Theme, content: &str) {
 impl Status {
     fn style(self, t: Theme) -> (&'static str, &'static str, Color32) {
         match self {
-            Self::Pending => (tr("Running"), icon::CIRCLE_DASHED, t.primary),
+            Self::Pending => (tr("Running"), icon::HOURGLASS_SIMPLE, t.primary),
             Self::Succeeded => (tr("Succeeded"), icon::CHECK, t.success),
             Self::Failed => (tr("Failed"), icon::WARNING, t.error),
             Self::Refused => (tr("Refused"), icon::MINUS_CIRCLE, t.error),
@@ -228,7 +318,7 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
             pos2(rect.left() + 22., title_y),
             Align2::CENTER_CENTER,
             glyph,
-            FontId::proportional(19.),
+            symbol(19.),
             tone,
         );
         painter.text(
@@ -253,7 +343,7 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
             } else {
                 icon::CARET_RIGHT
             },
-            FontId::proportional(18.),
+            symbol(18.),
             t.muted,
         );
     }

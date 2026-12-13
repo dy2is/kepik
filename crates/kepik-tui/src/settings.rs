@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 const TABS: [&str; 3] = ["Appearance", "Agent", "Accounts"];
 const STEPS: [u32; 7] = [20, 50, 80, 120, 200, 300, 500];
-const CONNECTIONS: [(&str, &str, &str); 8] = [
+const CONNECTIONS: [(&str, &str, &str); 7] = [
     (
         "chatgpt",
         "Sign in with ChatGPT",
@@ -34,11 +34,6 @@ const CONNECTIONS: [(&str, &str, &str); 8] = [
         "anthropic",
         "Anthropic API",
         "Uses ANTHROPIC_API_KEY. Claude subscriptions do not apply.",
-    ),
-    (
-        "zai",
-        "Z.ai Coding Plan",
-        "Uses ZAI_CODING_KEY with the dedicated coding endpoint.",
     ),
     (
         "compatible",
@@ -294,7 +289,7 @@ impl Settings {
                     .collect();
                 for (row, (id, _, _)) in rows.iter_mut().zip(CONNECTIONS) {
                     row.target = id.into();
-                    if matches!(id, "google" | "openai" | "anthropic" | "zai")
+                    if matches!(id, "google" | "openai" | "anthropic")
                         && !self.keys.contains(&row.target)
                     {
                         row.value = "Add key".into();
@@ -322,23 +317,33 @@ impl Settings {
                 }
                 for p in &self.providers {
                     let Some(id) = p["id"].as_str() else { continue };
-                    let mut row = Row::new(
-                        p["label"].as_str().unwrap_or(id),
-                        &format!(
+                    let hint = if let Some(billing) = p["billing"].as_str() {
+                        format!("{billing}   {}", p["env"].as_str().unwrap_or(""))
+                    } else {
+                        format!(
                             "{}   {}",
                             p["env"].as_str().unwrap_or(""),
                             p["origin"].as_str().unwrap_or("")
-                        ),
-                        "Add key",
-                    );
+                        )
+                    };
+                    let mut row = Row::new(p["label"].as_str().unwrap_or(id), &hint, "Add key");
                     row.target = id.into();
                     if self.keys.contains(&row.target) {
                         row.value = "Models".into();
                     }
                     rows.push(row);
                 }
+                if self.saved.iter().any(|id| id == "zai") {
+                    let mut retired = Row::new(
+                        "Z.ai Coding Plan",
+                        "Unavailable in Kepik. Remove the saved key.",
+                        "Forget",
+                    );
+                    retired.target = "zai".into();
+                    rows.push(retired);
+                }
                 for row in &mut rows {
-                    if self.saved.contains(&row.target) {
+                    if row.target != "zai" && self.saved.contains(&row.target) {
                         row.value = "Saved".into();
                     }
                 }
@@ -487,7 +492,7 @@ impl Settings {
                 }
                 if key == KeyCode::F(4)
                     && (self.providers.iter().any(|p| p["id"] == self.provider)
-                        || matches!(self.provider.as_str(), "zai" | "compatible"))
+                        || self.provider == "compatible")
                 {
                     self.entry = Some(Entry {
                         model: true,
@@ -638,6 +643,9 @@ impl Settings {
             );
         }
         self.provider = row.target.clone();
+        if self.provider == "zai" {
+            return Action::Request(json!({"op":"forget_key","provider":"zai"}));
+        }
         if row.value == "Add key" {
             self.entry = Some(Entry::default());
             return Action::None;
@@ -710,7 +718,17 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
         );
     }
     if let Some(entry) = &state.entry {
-        let title = if entry.model { "Model ID" } else { "API key" };
+        let plan = state
+            .providers
+            .iter()
+            .find(|p| p["id"] == state.provider && p["plan"] == true);
+        let title = if entry.model {
+            "Model ID"
+        } else if plan.is_some() {
+            "Subscription key"
+        } else {
+            "API key"
+        };
         let row = l.list.y;
         s.text(
             x,
@@ -735,6 +753,13 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
             primary,
         );
         if p.h >= 14 {
+            let hint = plan.map(|p| {
+                format!(
+                    "{}   {}",
+                    p["key_hint"].as_str().unwrap_or(""),
+                    p["billing"].as_str().unwrap_or("")
+                )
+            });
             s.text(
                 x,
                 row + 4,
@@ -742,7 +767,8 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
                 if entry.model {
                     "Enter a model ID from your provider."
                 } else {
-                    "Stored with Windows user protection when available."
+                    hint.as_deref()
+                        .unwrap_or("Stored with Windows user protection when available.")
                 },
                 c.muted,
             );
@@ -906,6 +932,27 @@ mod tests {
             screen(&s, w, h, GlyphTier::Ascii);
         }
     }
+    #[test]
+    fn subscription_entry_labels_keys_and_retired_access_only_offers_removal() {
+        let mut s = Settings::new(Prefs::default(), "Default".into(), 120, true);
+        s.update(&json!({"saved":["zai"], "presets":[{"id":"minimax-plan","label":"MiniMax M Plan","plan":true,"key_hint":"sk-cp-","billing":"Plan credits."}]}));
+        for c in "minimax".chars() {
+            key(&mut s, KeyCode::Char(c));
+        }
+        key(&mut s, KeyCode::Enter);
+        let drawn = screen(&s, 80, 24, GlyphTier::UnicodeSafe);
+        assert!(drawn.contains("Subscription key") && drawn.contains("sk-cp-"));
+        key(&mut s, KeyCode::Esc);
+        key(&mut s, KeyCode::Esc);
+        for c in "zai".chars() {
+            key(&mut s, KeyCode::Char(c));
+        }
+        let Action::Request(v) = key(&mut s, KeyCode::Enter) else {
+            panic!("expected removal")
+        };
+        assert_eq!(v, json!({"op":"forget_key","provider":"zai"}));
+    }
+
     #[test]
     fn settings_masks_private_input_and_filters_models() {
         let mut s = Settings::new(Prefs::default(), "Default".into(), 120, true);

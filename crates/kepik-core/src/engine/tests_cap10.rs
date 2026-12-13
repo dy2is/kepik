@@ -242,3 +242,97 @@ fn reasoning_effort_policy_defaults_to_peak_and_parses_overrides() {
         Some(ReasoningEffort::High)
     );
 }
+
+/// A stateless ChatGPT/API request must deliver public text and summary
+/// chunks before response.completed. The server withholds that final event.
+#[tokio::test]
+async fn session_effort_streams_public_parts_before_completion() {
+    use std::time::Duration;
+    let body = [
+        json!({"type":"response.reasoning_text.delta","delta":"private"}),
+        json!({"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"Plan"}),
+        json!({"type":"response.reasoning_summary_text.done","summary_index":0,"text":"Plan"}),
+        json!({"type":"response.reasoning_summary_text.done","summary_index":1,"text":"Check"}),
+        json!({"type":"response.output_text.delta","delta":"First"}),
+        json!({"type":"response.output_text.delta","delta":" second"}),
+        json!({"type":"response.completed","response":{"status":"completed"}}),
+    ]
+    .into_iter()
+    .map(frame)
+    .collect();
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(body).pause_after_events(5, Duration::from_secs(2))
+    ])
+    .await;
+    let mut harness =
+        Harness::with_model_and_protocol(&provider, ProviderProtocol::OpenAiResponses, "gpt-5.4");
+    harness.engine.client = harness
+        .engine
+        .client
+        .clone()
+        .with_stateless_tools(Default::default());
+    harness.engine = harness.engine.with_session_effort(Some("xhigh"));
+    let mut public = String::new();
+    let mut text = String::new();
+    let cancel = TurnCancellation::default();
+    let started = std::time::Instant::now();
+    harness
+        .engine
+        .chat_events_cancellable("inspect", &cancel, |event| match event {
+            EngineEvent::ThinkingSummaryDelta { text, .. } => public.push_str(&text),
+            EngineEvent::AssistantDelta { text: delta } => {
+                text.push_str(&delta);
+                cancel.cancel();
+            }
+            _ => {}
+        })
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "response buffered until completion"
+    );
+    assert_eq!(public, "Plan\n\nCheck");
+    assert_eq!(text, "First");
+    let requests = provider.finish().await;
+    assert_eq!(
+        requests[0]["reasoning"],
+        json!({"effort":"xhigh","summary":"auto"})
+    );
+    assert_eq!(requests[0]["stream"], true);
+    assert_eq!(requests[0]["store"], false);
+}
+
+#[test]
+fn session_effort_is_route_bound() {
+    assert_eq!(
+        session_effort(
+            "gpt-5.2-codex",
+            ProviderProtocol::OpenAiResponses,
+            true,
+            Some("xhigh")
+        ),
+        Some(ReasoningEffort::XHigh)
+    );
+    let protocol = ProviderProtocol::OpenAiResponses;
+    assert_eq!(
+        session_effort("gpt-6.2-sol", protocol, true, Some("max")),
+        Some(ReasoningEffort::Max)
+    );
+    assert_eq!(
+        session_effort("gpt-6.2-sol", protocol, true, Some("off")),
+        None
+    );
+    assert_eq!(
+        session_effort("gpt-6.2-sol", protocol, false, Some("max")),
+        None
+    );
+    assert_eq!(
+        session_effort("gpt-6.2-sol", ProviderProtocol::OpenAi, true, Some("high")),
+        None
+    );
+    assert_eq!(
+        session_effort("gpt-6.2-sol-unknown", protocol, true, Some("high")),
+        None
+    );
+}
