@@ -157,9 +157,8 @@ fn ascii_cards_keep_every_meta_separator_ascii() {
         None,
         &theme,
     ));
-    // A fresh view starts expanded; fold it so the meta row (and its
-    // separators) is what gets painted.
-    view.toggle_activity_details(&theme);
+    // A fresh view starts collapsed so the meta row (and its separators) is
+    // painted immediately.
     let rows = rows(&view);
     let joined = rows.join("\n");
     assert!(rows.iter().all(|row| row.is_ascii()), "{rows:#?}");

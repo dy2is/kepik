@@ -161,6 +161,7 @@ pub(crate) fn tool_and_target(label: &str) -> (&str, &str) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn run_summary(entries: &[(&str, &str)]) -> String {
     run_summary_with_glyph(entries, GlyphTier::UnicodeSafe)
 }

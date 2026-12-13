@@ -1,12 +1,21 @@
 use crate::models::ModelPicker;
 use crate::theme::Theme;
 use crossterm::style::Color;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct Turn {
     pub text: String,
     pub is_user: bool,
+}
+
+/// Clickable disclosure target painted on a transcript row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityClickTarget {
+    /// Toggle a single routine-success activity card by its ledger entry ID.
+    Card(String),
+    /// Toggle a quiet tool group by its canonical key (`group:<first_entry_id>`).
+    Group(String),
 }
 
 /// Limits for the daemon-owned TODO projection. These are wire-independent
@@ -878,13 +887,31 @@ impl ContextObservation {
             + u128::from(self.cache_creation_input_tokens.unwrap_or(0))
     }
 
-    /// The three honest label states: `?` when the frozen window is unknown
-    /// for this request, a whole-number percentage otherwise (never clamped:
-    /// a truthful value above 100% is shown as itself).
+    /// Honest context-window percentage label: `?` when the frozen window is
+    /// unknown or zero, `"0%"` when zero input tokens were reported, an exact
+    /// whole-number percentage when `tokens * 100` divides the window evenly
+    /// (preserving exact `u128` arithmetic even above 100%), and high-precision
+    /// decimal formatting otherwise so small turns on 1M-token models never
+    /// appear stuck at `"0%"`.
     pub(crate) fn percent_label(&self) -> String {
-        match self.context_window {
-            Some(window) => format!("{}%", self.total_input_tokens() * 100 / u128::from(window)),
-            None => "?".to_owned(),
+        let Some(window) = self.context_window.filter(|&w| w > 0) else {
+            return "?".to_owned();
+        };
+        let tokens = self.total_input_tokens();
+        if tokens == 0 {
+            return "0%".to_owned();
+        }
+        let window_u128 = u128::from(window);
+        if (tokens * 100).is_multiple_of(window_u128) {
+            return format!("{}%", tokens * 100 / window_u128);
+        }
+        let pct = (tokens as f64) * 100.0 / (window_u128 as f64);
+        if pct < 0.01 {
+            format!("{:.3}%", pct.max(0.001))
+        } else if pct < 10.0 {
+            format!("{pct:.2}%")
+        } else {
+            format!("{pct:.1}%")
         }
     }
 }
@@ -1037,6 +1064,13 @@ pub struct ViewState {
     /// marker, status, receipt, and diff counts. It never changes source
     /// ledger entries, daemon projections, or the focus surface.
     pub show_activity_details: bool,
+    /// Per-item overrides whose expanded state is inverted relative to the
+    /// global `show_activity_details` / `tool_groups_expanded` flags. Single
+    /// cards use their ledger entry ID; quiet groups use `"group:<first_id>"`.
+    toggled_activity_ids: BTreeSet<String>,
+    /// Per-wrapped-line clickable activity disclosure target (card header or
+    /// quiet-group summary row), parallel to `wrapped_lines`.
+    line_click_targets: Vec<Option<ActivityClickTarget>>,
     /// Tool card verbosity level (Quiet / Normal / Chatty).
     pub verbosity: crate::prefs::Verbosity,
     /// When true, quiet-tool groups are rendered as their individual members.
@@ -1119,7 +1153,9 @@ impl ViewState {
             focus_mode: false,
             show_thinking: false,
             thinking_card_overrides: HashSet::new(),
-            show_activity_details: true,
+            show_activity_details: false,
+            toggled_activity_ids: BTreeSet::new(),
+            line_click_targets: Vec::new(),
             verbosity: crate::prefs::Verbosity::Normal,
             tool_groups_expanded: false,
             glyph_tier: crate::capability::GlyphTier::UnicodeSafe,
@@ -1583,10 +1619,12 @@ impl ViewState {
         self.wrapped_lines.clear();
         self.timed_cards.clear();
         self.thinking_card_overrides.clear();
+        self.toggled_activity_ids.clear();
         self.entry_line_starts.clear();
         self.line_markers.clear();
         self.line_rails.clear();
         self.line_rail_inks.clear();
+        self.line_click_targets.clear();
         self.scroll_offset = 0;
         self.total_lines = 0;
         self.max_scroll_offset = 0;
@@ -1669,12 +1707,54 @@ impl ViewState {
         true
     }
 
-    /// Toggle local activity-body visibility while retaining the complete source
-    /// ledger and the compact activity metadata needed to read its outcome.
+    /// Toggle local activity-body visibility AND quiet-tool grouping together,
+    /// clearing any per-card/per-group click overrides so every card and group
+    /// follows the new global state cleanly.
     pub fn toggle_activity_details(&mut self, theme: &Theme) {
         self.show_activity_details = !self.show_activity_details;
-        self.tool_groups_expanded = !self.tool_groups_expanded;
+        self.tool_groups_expanded = self.show_activity_details;
+        self.toggled_activity_ids.clear();
         self.reflow_from(0, theme, false);
+    }
+
+    /// Resolve an absolute wrapped transcript row to a clickable activity card
+    /// or quiet-group disclosure target.
+    pub fn activity_click_target_at_row(&self, row: usize) -> Option<&ActivityClickTarget> {
+        self.line_click_targets.get(row).and_then(Option::as_ref)
+    }
+
+    /// Toggle one routine-success activity card or one quiet tool group by
+    /// target without affecting any other card or group.
+    pub fn toggle_activity_target(&mut self, target: &ActivityClickTarget, theme: &Theme) -> bool {
+        match target {
+            ActivityClickTarget::Card(id) => {
+                let Some(index) = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.id == *id && Self::is_collapsible_activity(entry))
+                else {
+                    return false;
+                };
+                if !self.toggled_activity_ids.remove(id) {
+                    self.toggled_activity_ids.insert(id.clone());
+                }
+                self.reflow_from(index, theme, false);
+                true
+            }
+            ActivityClickTarget::Group(group_key) => {
+                let Some(first_id) = group_key.strip_prefix("group:") else {
+                    return false;
+                };
+                let Some(index) = self.entries.iter().position(|entry| entry.id == first_id) else {
+                    return false;
+                };
+                if !self.toggled_activity_ids.remove(group_key) {
+                    self.toggled_activity_ids.insert(group_key.clone());
+                }
+                self.reflow_from(index, theme, false);
+                true
+            }
+        }
     }
 
     /// Set tool card verbosity level and reflow ledger entries if changed.
@@ -1884,6 +1964,20 @@ impl ViewState {
             self.thinking_card_overrides
                 .retain(|id| thinking_ids.contains(id.as_str()));
         }
+        if !self.toggled_activity_ids.is_empty() {
+            let activity_ids: HashSet<_> = self
+                .entries
+                .iter()
+                .filter(
+                    |entry| matches!(entry.kind, EntryKind::Activity { marker } if marker != '~'),
+                )
+                .map(|entry| entry.id.as_str())
+                .collect();
+            self.toggled_activity_ids.retain(|id| {
+                let raw = id.strip_prefix("group:").unwrap_or(id.as_str());
+                activity_ids.contains(raw)
+            });
+        }
         self.reflow_from(0, theme, false);
     }
 
@@ -1896,18 +1990,42 @@ impl ViewState {
         max_width.saturating_sub(2)
     }
 
+    fn is_routine_success(entry: &LedgerEntry) -> bool {
+        matches!(entry.kind, EntryKind::Activity { marker } if marker != '~')
+            && crate::tool_grouping::classify_status(entry.status.as_deref())
+                == crate::tool_grouping::Outcome::Ok
+    }
+
+    fn is_collapsible_activity(entry: &LedgerEntry) -> bool {
+        if !Self::is_routine_success(entry) {
+            return false;
+        }
+        let label = entry
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let body = entry.raw_text.trim();
+        let body_is_label = label.is_some_and(|l| l == body);
+        let has_body = !body.is_empty() && !body_is_label;
+        has_body || entry.diff.as_deref().is_some_and(|diff| !diff.is_empty())
+    }
+
     /// Whether an activity card paints its body. Failures and unknown
     /// outcomes are always expanded; only a known routine success may recede
-    /// under the quiet/normal verbosity policy. One policy for the static and
-    /// the timed card, so a live sample can never disagree with the layout.
+    /// under the quiet/normal verbosity policy (or be individually toggled via
+    /// click). One policy for the static and the timed card, so a live sample
+    /// can never disagree with the layout.
     fn card_body_visible(&self, entry: &LedgerEntry) -> bool {
-        let routine_success = matches!(entry.kind, EntryKind::Activity { marker } if marker != '~')
-            && matches!(entry.status.as_deref(), Some("succeeded" | "complete"));
-        match self.verbosity {
-            crate::prefs::Verbosity::Quiet => !routine_success,
-            crate::prefs::Verbosity::Normal => self.show_activity_details || !routine_success,
-            crate::prefs::Verbosity::Chatty => true,
+        if !Self::is_routine_success(entry) {
+            return true;
         }
+        let base_expanded = match self.verbosity {
+            crate::prefs::Verbosity::Quiet => false,
+            crate::prefs::Verbosity::Normal => self.show_activity_details,
+            crate::prefs::Verbosity::Chatty => true,
+        };
+        base_expanded ^ self.toggled_activity_ids.contains(&entry.id)
     }
 
     /// Wire the live in-card tool timing into the transcript layout.
@@ -2109,6 +2227,7 @@ impl ViewState {
         let mut markers = Vec::new();
         let mut rails = Vec::new();
         let mut rail_inks = Vec::new();
+        let mut click_targets: Vec<Option<ActivityClickTarget>> = Vec::new();
         let mut starts = Vec::new();
         let mut index = first;
         while index < self.entries.len() {
@@ -2149,9 +2268,8 @@ impl ViewState {
                     end += 1;
                 }
                 if end > index + 1 {
-                    for _ in index + 1..end {
-                        starts.push(line_start + before);
-                    }
+                    let group_key = format!("group:{}", entry.id);
+                    let group_expanded = self.toggled_activity_ids.contains(&group_key);
                     let members = &self.entries[index..end];
                     let summary_inputs = members
                         .iter()
@@ -2162,37 +2280,118 @@ impl ViewState {
                             (tool, target)
                         })
                         .collect::<Vec<_>>();
-                    let summary = crate::tool_grouping::run_summary(&summary_inputs);
-                    // A group summary is navigation, not an outcome claim
-                    // (spec §6.3): neutral on secondary_container with the
-                    // structural ▸ marker, never the success voice.
+                    let summary = crate::tool_grouping::run_summary_with_glyph(
+                        &summary_inputs,
+                        self.glyph_tier,
+                    );
                     let tone = theme.on_surface;
                     let bg = theme.secondary_container;
-                    let marker = crate::surface::structural_glyph(self.glyph_tier, '▸', '>');
-                    lines.push(RenderLine {
-                        spans: vec![StyledSpan {
-                            text: format!("{marker} {summary}  [Ctrl-E expand]"),
-                            fg: tone,
+                    if !group_expanded {
+                        for _ in index + 1..end {
+                            starts.push(line_start + before);
+                        }
+                        // A group summary is navigation, not an outcome claim
+                        // (spec §6.3): neutral on secondary_container with the
+                        // structural ▸ marker, never the success voice.
+                        let marker = crate::surface::structural_glyph(self.glyph_tier, '▸', '>');
+                        lines.push(RenderLine {
+                            spans: vec![StyledSpan {
+                                text: format!("{marker} {summary}  [Ctrl-E expand]"),
+                                fg: tone,
+                                bg: Some(bg),
+                                bold: false,
+                                italic: false,
+                                underline: false,
+                                strike: false,
+                            }],
+                            is_user: false,
                             bg: Some(bg),
-                            bold: false,
-                            italic: false,
-                            underline: false,
-                            strike: false,
-                        }],
-                        is_user: false,
-                        bg: Some(bg),
-                    });
-                    markers.push(Some('>'));
-                    rails.push(true);
-                    rail_inks.push(None);
-                    lines.push(RenderLine {
-                        spans: Vec::new(),
-                        is_user: false,
-                        bg: None,
-                    });
-                    markers.push(None);
-                    rails.push(false);
-                    rail_inks.push(None);
+                        });
+                        markers.push(Some('>'));
+                        rails.push(true);
+                        rail_inks.push(None);
+                        click_targets.push(Some(ActivityClickTarget::Group(group_key)));
+                        lines.push(RenderLine {
+                            spans: Vec::new(),
+                            is_user: false,
+                            bg: None,
+                        });
+                        markers.push(None);
+                        rails.push(false);
+                        rail_inks.push(None);
+                        click_targets.push(None);
+                    } else {
+                        // Individually expanded via click: render a clickable
+                        // ▾ header row so clicking it again collapses just this
+                        // group, followed by its member cards.
+                        let marker = crate::surface::structural_glyph(self.glyph_tier, '▾', 'v');
+                        lines.push(RenderLine {
+                            spans: vec![StyledSpan {
+                                text: format!("{marker} {summary}  [click collapse]"),
+                                fg: tone,
+                                bg: Some(bg),
+                                bold: false,
+                                italic: false,
+                                underline: false,
+                                strike: false,
+                            }],
+                            is_user: false,
+                            bg: Some(bg),
+                        });
+                        markers.push(Some('>'));
+                        rails.push(true);
+                        rail_inks.push(None);
+                        click_targets.push(Some(ActivityClickTarget::Group(group_key)));
+                        for (offset_in_group, member) in members.iter().enumerate() {
+                            let member_before = lines.len();
+                            if offset_in_group > 0 {
+                                starts.push(line_start + member_before);
+                            }
+                            let member_marker = match member.kind {
+                                EntryKind::Activity { marker } => marker,
+                                _ => '>',
+                            };
+                            self.render_ledger_entry(
+                                member,
+                                member_marker,
+                                theme,
+                                max_width,
+                                &mut lines,
+                            );
+                            let added = lines.len().saturating_sub(member_before);
+                            if added > 0 {
+                                markers.extend(std::iter::repeat_n(None, added));
+                                rails.extend(std::iter::repeat_n(true, added));
+                                let ink = member.status.as_deref().map(|status| {
+                                    crate::tool_grouping::classify_status(Some(status)).tone(theme)
+                                });
+                                rail_inks.extend(std::iter::repeat_n(ink, added));
+                                markers[member_before] = Some(member_marker);
+                                click_targets.extend(std::iter::repeat_n(None, added));
+                                if Self::is_collapsible_activity(member) {
+                                    let target = ActivityClickTarget::Card(member.id.clone());
+                                    if !self.card_body_visible(member) {
+                                        for slot in
+                                            &mut click_targets[member_before..member_before + added]
+                                        {
+                                            *slot = Some(target.clone());
+                                        }
+                                    } else {
+                                        click_targets[member_before] = Some(target);
+                                    }
+                                }
+                            }
+                            lines.push(RenderLine {
+                                spans: Vec::new(),
+                                is_user: false,
+                                bg: None,
+                            });
+                            markers.push(None);
+                            rails.push(false);
+                            rail_inks.push(None);
+                            click_targets.push(None);
+                        }
+                    }
                     index = end;
                     continue;
                 }
@@ -2257,6 +2456,17 @@ impl ViewState {
                 markers.extend(std::iter::repeat_n(None, added));
                 rails.extend(std::iter::repeat_n(false, added));
                 rail_inks.extend(std::iter::repeat_n(None, added));
+                click_targets.extend(std::iter::repeat_n(None, added));
+                if !thinking && Self::is_collapsible_activity(entry) {
+                    let target = ActivityClickTarget::Card(entry.id.clone());
+                    if !self.card_body_visible(entry) {
+                        for slot in &mut click_targets[before..before + added] {
+                            *slot = Some(target.clone());
+                        }
+                    } else {
+                        click_targets[before] = Some(target);
+                    }
+                }
                 markers[before] = match entry.kind {
                     EntryKind::Speech { is_user: true } => None,
                     EntryKind::Activity { .. } if thinking => Some(if thinking_expanded {
@@ -2320,6 +2530,7 @@ impl ViewState {
                 markers.push(None);
                 rails.push(false);
                 rail_inks.push(None);
+                click_targets.push(None);
             }
             index += 1;
         }
@@ -2328,11 +2539,13 @@ impl ViewState {
         self.line_markers.truncate(line_start);
         self.line_rails.truncate(line_start);
         self.line_rail_inks.truncate(line_start);
+        self.line_click_targets.truncate(line_start);
         self.entry_line_starts.truncate(first);
         self.wrapped_lines.extend(lines);
         self.line_markers.extend(markers);
         self.line_rails.extend(rails);
         self.line_rail_inks.extend(rail_inks);
+        self.line_click_targets.extend(click_targets);
         self.entry_line_starts.extend(starts);
         self.layout_width = self.terminal_width;
         if self.layout_theme.as_ref() != Some(theme) {
@@ -2540,10 +2753,8 @@ impl ViewState {
     ) {
         // Only known successful tool outcomes may recede. Running commands,
         // failure/refusal evidence, and unknown outcomes stay expanded.
-        let routine_success = matches!(entry.kind, EntryKind::Activity { marker } if marker != '~')
-            && matches!(entry.status.as_deref(), Some("succeeded" | "complete"));
         let card_expanded = self.card_body_visible(entry);
-        let show_activity_details = self.show_activity_details || !routine_success;
+        let show_activity_details = card_expanded;
         if matches!(entry.kind, EntryKind::Activity { marker } if marker != '~') {
             // A live card paints the rows the app sampled for this frame (the
             // in-card 2 Hz spinner and honest elapsed seconds); every other
@@ -3083,11 +3294,20 @@ mod tests {
             .map(|span| span.text.as_str())
             .collect::<String>();
         assert!(!visible.contains("bluebird summary"));
-        assert!(visible.contains("tool result"));
+        assert!(visible.contains("complete"));
+        view.toggle_activity_details(&theme);
+        let expanded = view
+            .wrapped_lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert!(!expanded.contains("bluebird summary"));
+        assert!(expanded.contains("tool result"));
     }
 
     #[test]
-    fn activity_details_default_to_visible_and_toggle_reversibly_without_losing_ledger() {
+    fn activity_details_default_to_collapsed_and_toggle_reversibly_without_losing_ledger() {
         let (mut view, theme) = state();
         view.push_activity_with_projection(
             "tool-1",
@@ -3122,9 +3342,6 @@ mod tests {
                 .collect::<String>()
         };
 
-        assert!(view.show_activity_details);
-        assert!(rendered(&view).contains("raw tool body"));
-        view.toggle_activity_details(&theme);
         let collapsed = rendered(&view);
         assert!(!view.show_activity_details);
         assert!(!collapsed.contains("raw tool body"));
@@ -3163,6 +3380,10 @@ mod tests {
                 .map(|entry| entry.0.clone())
                 .collect::<Vec<_>>()
         );
+
+        view.toggle_activity_details(&theme);
+        assert!(!view.show_activity_details);
+        assert!(!rendered(&view).contains("raw tool body"));
     }
 
     #[test]
@@ -3191,8 +3412,14 @@ mod tests {
                 .collect::<String>()
         };
 
-        // Normal verbosity (default): both are expanded when show_activity_details is true
+        // Normal verbosity (default): routine success starts collapsed; failure stays expanded
         assert_eq!(view.verbosity, crate::prefs::Verbosity::Normal);
+        assert!(!view.show_activity_details);
+        assert!(!rendered(&view).contains("successful tool output"));
+        assert!(rendered(&view).contains("failed error traceback"));
+
+        // Turning details on expands routine success in Normal verbosity
+        view.toggle_activity_details(&theme);
         assert!(rendered(&view).contains("successful tool output"));
         assert!(rendered(&view).contains("failed error traceback"));
 
@@ -3251,11 +3478,129 @@ mod tests {
     }
 
     #[test]
+    fn context_observation_percent_label_high_precision_and_exact_integers() {
+        let obs = |input_tokens: u64, context_window: Option<u64>| super::ContextObservation {
+            input_tokens,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+            output_tokens: None,
+            context_window,
+        };
+        assert_eq!(obs(100, None).percent_label(), "?");
+        assert_eq!(obs(100, Some(0)).percent_label(), "?");
+        assert_eq!(obs(0, Some(1_000_000)).percent_label(), "0%");
+        assert_eq!(obs(1, Some(1_000_000)).percent_label(), "0.001%");
+        assert_eq!(obs(40, Some(1_000_000)).percent_label(), "0.004%");
+        assert_eq!(obs(1_400, Some(1_000_000)).percent_label(), "0.14%");
+        assert_eq!(obs(23_500, Some(1_000_000)).percent_label(), "2.35%");
+        assert_eq!(obs(125_000, Some(1_000_000)).percent_label(), "12.5%");
+        assert_eq!(obs(100, Some(200)).percent_label(), "50%");
+        assert_eq!(obs(200, Some(200)).percent_label(), "100%");
+    }
+
+    #[test]
+    fn unified_ctrl_e_toggles_single_cards_and_quiet_groups_together_and_clears_overrides() {
+        let (mut view, theme) = state();
+        view.push_activity(
+            "activity:m1",
+            '>',
+            "mcp_search docs".into(),
+            "running",
+            &theme,
+        );
+        assert!(view.update_activity_result_with_receipt(
+            "m1",
+            "{\"results\": [\"secret-json-payload\"]}",
+            "succeeded",
+            None,
+            &theme,
+        ));
+        view.push_activity("activity:q1", '>', "list_dir src".into(), "running", &theme);
+        assert!(view.update_activity_result_with_receipt(
+            "q1",
+            "a.rs\nb.rs",
+            "succeeded",
+            None,
+            &theme
+        ));
+        view.push_activity(
+            "activity:q2",
+            '>',
+            "read src/a.rs".into(),
+            "running",
+            &theme,
+        );
+        assert!(view.update_activity_result_with_receipt(
+            "q2",
+            "fn a() {}",
+            "succeeded",
+            None,
+            &theme
+        ));
+        view.push_activity(
+            "activity:q3",
+            '>',
+            "read src/b.rs".into(),
+            "running",
+            &theme,
+        );
+        assert!(view.update_activity_result_with_receipt(
+            "q3",
+            "fn b() {}",
+            "succeeded",
+            None,
+            &theme
+        ));
+
+        let rendered = |v: &ViewState| {
+            v.wrapped_lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+
+        // Default (details OFF): BOTH standalone routine card and quiet group start collapsed.
+        let initial = rendered(&view);
+        assert!(!view.show_activity_details);
+        assert!(!view.tool_groups_expanded);
+        assert!(!initial.contains("secret-json-payload"));
+        assert!(initial.contains("Explored 1 list · 2 reads"));
+
+        // Per-card click expands ONLY mcp_search; quiet group stays collapsed.
+        let card_target = super::ActivityClickTarget::Card("activity:m1".into());
+        assert!(view.toggle_activity_target(&card_target, &theme));
+        let card_only = rendered(&view);
+        assert!(card_only.contains("secret-json-payload"));
+        assert!(card_only.contains("Explored 1 list · 2 reads"));
+
+        // Global Ctrl-E expands BOTH standalone cards and quiet groups, clearing overrides.
+        view.toggle_activity_details(&theme);
+        assert!(view.show_activity_details);
+        assert!(view.tool_groups_expanded);
+        let all_expanded = rendered(&view);
+        assert!(all_expanded.contains("secret-json-payload"));
+        assert!(!all_expanded.contains("Explored 1 list · 2 reads"));
+        assert!(all_expanded.contains("fn a() {}"));
+        assert!(all_expanded.contains("fn b() {}"));
+
+        // Global Ctrl-E again collapses BOTH standalone cards and quiet groups together.
+        view.toggle_activity_details(&theme);
+        assert!(!view.show_activity_details);
+        assert!(!view.tool_groups_expanded);
+        let all_collapsed = rendered(&view);
+        assert!(!all_collapsed.contains("secret-json-payload"));
+        assert!(all_collapsed.contains("Explored 1 list · 2 reads"));
+        assert!(!all_collapsed.contains("fn a() {}"));
+    }
+
+    #[test]
     fn find_matches_visible_user_assistant_and_tool_text_case_insensitively() {
         let (mut view, theme) = state();
         view.push_turn("User Needle".into(), true, &theme);
         view.push_turn("assistant NEEDLE".into(), false, &theme);
         view.push_activity("tool-1", '•', "tool needle".into(), "complete", &theme);
+        view.toggle_activity_details(&theme);
 
         view.set_find_query("nEeDlE");
         assert_eq!(view.find_query(), Some("nEeDlE"));

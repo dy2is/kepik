@@ -27,9 +27,6 @@ fn assert_safety_outcome_stays_visible(status: &str, body: &str) {
     let theme = Theme::load();
     let mut view = ViewState::new(120, 30);
     view.push_activity("safety-result", '•', body.into(), status, &theme);
-    assert_body_visible(&view, body);
-
-    view.toggle_activity_details(&theme);
     assert!(!view.show_activity_details);
     assert_eq!(view.entries.len(), 1);
     assert_eq!(view.entries[0].raw_text, body);
@@ -37,9 +34,16 @@ fn assert_safety_outcome_stays_visible(status: &str, body: &str) {
     assert!(rendered(&view).contains(status));
     assert_body_visible(&view, body);
 
-    // Results arriving after collapse have the same safety visibility policy.
+    // Toggling details on and back off preserves safety visibility.
+    view.toggle_activity_details(&theme);
+    assert!(view.show_activity_details);
+    assert_body_visible(&view, body);
+    view.toggle_activity_details(&theme);
+    assert!(!view.show_activity_details);
+    assert_body_visible(&view, body);
+
+    // Results arriving while collapsed have the same safety visibility policy.
     let mut quiet_view = ViewState::new(120, 30);
-    quiet_view.toggle_activity_details(&theme);
     quiet_view.push_activity("new-safety-result", '•', body.into(), status, &theme);
     assert!(!quiet_view.show_activity_details);
     assert_eq!(quiet_view.entries.len(), 1);
@@ -129,8 +133,11 @@ fn missing_status_keeps_evidence_visible_when_details_are_collapsed() {
     // Direct ledger changes use the documented public recompute path.
     view.entries[0].status = None;
     view.recompute_layout(&theme);
+    assert!(!view.show_activity_details);
     assert_body_visible(&view, body);
 
+    view.toggle_activity_details(&theme);
+    assert!(view.show_activity_details);
     view.toggle_activity_details(&theme);
     assert!(!view.show_activity_details);
     assert_eq!(view.entries.len(), 1);
@@ -156,7 +163,6 @@ fn failed_result_keeps_changed_lines_and_receipt_visible_when_details_are_collap
         &theme,
     );
 
-    view.toggle_activity_details(&theme);
     assert!(!view.show_activity_details);
     assert_eq!(view.entries.len(), 1);
     assert_eq!(view.entries[0].raw_text, body);
@@ -193,9 +199,6 @@ fn successful_tool_body_collapses_and_restores_without_losing_result_or_receipt(
         Some("read-receipt".into()),
         &theme,
     ));
-    assert_body_visible(&view, body);
-
-    view.toggle_activity_details(&theme);
     assert!(!view.show_activity_details);
     assert_eq!(view.entries.len(), 1);
     assert_eq!(view.entries[0].raw_text, body);
@@ -224,11 +227,19 @@ fn explicitly_shown_thinking_is_independent_of_routine_activity_details() {
     view.push_activity("reasoning", '~', thinking.into(), "thinking", &theme);
     view.push_activity("listing", '•', routine.into(), "succeeded", &theme);
     assert!(!view.show_thinking);
+    assert!(!view.show_activity_details);
     assert!(!rendered(&view).contains(thinking));
-    assert_body_visible(&view, routine);
+    assert!(!rendered(&view).contains(routine));
 
     view.toggle_thinking(&theme);
     assert!(view.show_thinking);
+    assert_body_visible(&view, thinking);
+    assert!(!rendered(&view).contains(routine));
+
+    view.toggle_activity_details(&theme);
+    assert!(view.show_thinking);
+    assert!(view.show_activity_details);
+    assert_body_visible(&view, routine);
     assert_body_visible(&view, thinking);
 
     view.toggle_activity_details(&theme);
@@ -268,7 +279,6 @@ fn streaming_failure_replaces_running_row_while_routine_details_are_collapsed() 
         &theme,
     );
     view.push_turn(trailing_answer.into(), false, &theme);
-    view.toggle_activity_details(&theme);
     assert!(!view.show_activity_details);
     assert_body_visible(&view, running);
     assert!(!rendered(&view).contains(routine));

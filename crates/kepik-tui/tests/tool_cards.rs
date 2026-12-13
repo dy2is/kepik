@@ -37,6 +37,7 @@ fn edit_result_renders_a_file_header_and_numbered_signed_hunk_lines() {
         None,
         &theme,
     ));
+    view.toggle_activity_details(&theme);
     let rows = rows(&view);
     let joined = rows.join("\n");
     // File header: path on the left, counts and range on the right.
@@ -115,7 +116,6 @@ fn collapsed_routine_success_keeps_label_outcome_diff_header_and_folded_count() 
         None,
         &theme,
     );
-    view.toggle_activity_details(&theme);
     let rows = rows(&view);
     let joined = rows.join("\n");
     assert!(rows[0].starts_with("edit src/lib.rs"), "{joined}");

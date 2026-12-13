@@ -3708,6 +3708,7 @@ mod tests {
             None,
             &theme,
         );
+        view_state.toggle_activity_details(&theme);
         let input_buffer = ComposerDraft::new();
         let mut renderer = TerminalRenderer::new(100, 24);
         let mut output = Vec::new();
@@ -3762,6 +3763,7 @@ mod tests {
         view.push_turn("assistant answer".into(), false, &theme);
         let draft = ComposerDraft::new();
 
+        view.toggle_activity_details(&theme);
         let mut expanded_renderer = TerminalRenderer::new(120, 30);
         let expanded = String::from_utf8(render_frame(
             &mut expanded_renderer,
@@ -4324,7 +4326,7 @@ mod tests {
         assert_eq!(super::focus_lines(&view, &test_capability()), focus);
         view.toggle_thinking(&theme);
         assert!(view.show_thinking);
-        assert!(!view.show_activity_details);
+        assert!(view.show_activity_details);
         assert_eq!(super::focus_lines(&view, &test_capability()), focus);
         view.toggle_focus();
         let collapsed = view
@@ -4386,6 +4388,7 @@ mod tests {
         crossterm::style::force_color_output(true);
         let mut view_state = ViewState::new(80, 24);
         view_state.push_activity("activity-1", '•', "tool output".into(), "complete", &theme);
+        view_state.toggle_activity_details(&theme);
         view_state.push_turn("assistant reply".into(), false, &theme);
 
         let input_buffer = ComposerDraft::new();

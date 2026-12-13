@@ -241,6 +241,53 @@ fn toggle_thinking_at_pointer(
     true
 }
 
+/// Toggle a single clickable tool card header or quiet-group summary row under
+/// the pointer, without affecting other cards or groups.
+fn toggle_activity_at_pointer(
+    view: &mut crate::ViewState,
+    theme: &Theme,
+    (cols, rows): (u16, u16),
+    (column, row): (u16, u16),
+    gate_exit_active: bool,
+) -> bool {
+    use crate::state::{field_end_for_height, LEDGER_GUTTER};
+
+    if view.focus_mode
+        || view.modal_open()
+        || gate_exit_active
+        || crate::capability::LayoutBand::live(cols, rows)
+            == crate::capability::LayoutBand::Recovery
+        || usize::from(column) >= usize::from(cols).saturating_sub(LEDGER_GUTTER)
+    {
+        return false;
+    }
+    let Some(visual_row) = usize::from(row).checked_sub(view.field_top()) else {
+        return false;
+    };
+    let visible_height = view
+        .viewport_height
+        .min(field_end_for_height(usize::from(rows)).saturating_sub(view.field_top()));
+    if visual_row >= visible_height {
+        return false;
+    }
+    let offset = view.scroll_offset;
+    let Some(target) = view
+        .activity_click_target_at_row(offset + visual_row)
+        .cloned()
+    else {
+        return false;
+    };
+    if !view.toggle_activity_target(&target, theme) {
+        return false;
+    }
+    // Keep the clicked card header or group summary in view when expanding at
+    // the tail of the transcript.
+    if view.scroll_offset > offset {
+        view.scroll_up(view.scroll_offset - offset);
+    }
+    true
+}
+
 fn thinking_notice(expanded: bool) -> String {
     if expanded {
         "Thinking summaries expanded · Ctrl-W collapses all"
@@ -3876,6 +3923,12 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                 (cols, rows),
                                 (mouse.column, mouse.row),
                                 gate_exit.is_some(),
+                            ) || toggle_activity_at_pointer(
+                                &mut view_state,
+                                &theme,
+                                (cols, rows),
+                                (mouse.column, mouse.row),
+                                gate_exit.is_some(),
                             ) {
                                 press_hit = None;
                             } else {
@@ -4208,6 +4261,168 @@ mod tests {
             false,
         ));
         assert_eq!(view.total_lines, 1);
+    }
+
+    #[test]
+    fn activity_click_toggles_single_card_and_quiet_group_independently() {
+        let theme = Theme::load();
+        let size = (100, 30);
+        let mut view = crate::ViewState::new(size.0, size.1);
+        view.push_activity(
+            "activity:m1",
+            '>',
+            "mcp_search docs".into(),
+            "running",
+            &theme,
+        );
+        assert!(view.update_activity_result_with_receipt(
+            "m1",
+            "line-one\nline-two\nline-three",
+            "succeeded",
+            None,
+            &theme,
+        ));
+        view.push_activity(
+            "activity:m2",
+            '>',
+            "mcp_call fetch".into(),
+            "running",
+            &theme,
+        );
+        assert!(view.update_activity_result_with_receipt(
+            "m2",
+            "other-card-body",
+            "succeeded",
+            None,
+            &theme,
+        ));
+        view.push_activity("activity:q1", '>', "list_dir src".into(), "running", &theme);
+        assert!(view.update_activity_result_with_receipt("q1", "a.rs", "succeeded", None, &theme));
+        view.push_activity(
+            "activity:q2",
+            '>',
+            "read src/a.rs".into(),
+            "running",
+            &theme,
+        );
+        assert!(view.update_activity_result_with_receipt(
+            "q2",
+            "fn a() {}",
+            "succeeded",
+            None,
+            &theme
+        ));
+
+        let visible_text = |v: &crate::ViewState| {
+            v.wrapped_lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        let row_of = |v: &crate::ViewState, needle: &str| -> u16 {
+            let line_idx = v
+                .wrapped_lines
+                .iter()
+                .position(|line| {
+                    let row: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+                    row.contains(needle)
+                })
+                .expect("expected row in transcript");
+            (v.field_top() + line_idx - v.scroll_offset) as u16
+        };
+
+        // Initially everything routine is collapsed.
+        assert!(!visible_text(&view).contains("line-one"));
+        assert!(!visible_text(&view).contains("other-card-body"));
+        assert!(visible_text(&view).contains("▸ Explored 1 list · 1 read"));
+
+        // Clicking right gutter or while modal open does nothing.
+        let m1_row = row_of(&view, "mcp_search docs");
+        assert!(!toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (98, m1_row),
+            false
+        ));
+        view.open_help("");
+        assert!(!toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (10, m1_row),
+            false
+        ));
+        view.close_help();
+
+        // Click m1 header -> expands ONLY m1.
+        assert!(toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (10, m1_row),
+            false
+        ));
+        assert!(visible_text(&view).contains("line-one"));
+        assert!(!visible_text(&view).contains("other-card-body"));
+        assert!(visible_text(&view).contains("▸ Explored 1 list · 1 read"));
+
+        // Clicking m1 body row does NOT collapse it; clicking m1 header DOES.
+        let m1_body_row = row_of(&view, "line-one");
+        assert!(!toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (10, m1_body_row),
+            false
+        ));
+        assert!(toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (10, m1_row),
+            false
+        ));
+        assert!(!visible_text(&view).contains("line-one"));
+
+        // Click quiet group summary row -> expands ONLY that group with ▾ header.
+        let group_row = row_of(&view, "▸ Explored 1 list · 1 read");
+        assert!(toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (10, group_row),
+            false
+        ));
+        assert!(visible_text(&view).contains("▾ Explored 1 list · 1 read"));
+        assert!(visible_text(&view).contains("list_dir src"));
+        assert!(visible_text(&view).contains("read src/a.rs"));
+        assert!(!visible_text(&view).contains("fn a() {}"));
+
+        // Click member card inside expanded group -> expands ONLY that member.
+        let q2_row = row_of(&view, "read src/a.rs");
+        assert!(toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (10, q2_row),
+            false
+        ));
+        assert!(visible_text(&view).contains("fn a() {}"));
+        assert!(!visible_text(&view).contains("other-card-body"));
+
+        // Click ▾ group header -> collapses ONLY that group back to ▸ summary.
+        let expanded_group_row = row_of(&view, "▾ Explored 1 list · 1 read");
+        assert!(toggle_activity_at_pointer(
+            &mut view,
+            &theme,
+            size,
+            (10, expanded_group_row),
+            false,
+        ));
+        assert!(visible_text(&view).contains("▸ Explored 1 list · 1 read"));
+        assert!(!visible_text(&view).contains("fn a() {}"));
     }
 
     fn mouse(kind: MouseEventKind, column: u16) -> Event {
