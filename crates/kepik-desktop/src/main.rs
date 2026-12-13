@@ -14,6 +14,7 @@ mod keys;
 mod models;
 mod panels;
 mod system_theme;
+mod updates;
 mod workspace;
 
 use bridge::{Bridge, Notice};
@@ -92,6 +93,7 @@ enum Entry {
 }
 
 struct Desktop {
+    updates: updates::Updates,
     project: PathBuf,
     prefs: Preferences,
     theme: Theme,
@@ -146,6 +148,7 @@ impl Desktop {
         theme.apply(ctx);
         let bridge = Bridge::start(project.clone(), ctx.clone());
         Self {
+            updates: Default::default(),
             project,
             prefs,
             theme,
@@ -554,6 +557,9 @@ impl Desktop {
 }
 
 impl eframe::App for Desktop {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.updates.finish();
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         // Winit stores physical limits. Refresh them after the new scale takes effect.
         let scale = ctx.pixels_per_point();
@@ -584,6 +590,7 @@ impl eframe::App for Desktop {
             self.theme.apply(ctx);
         }
         self.receive(ctx);
+        self.updates.poll(ctx, self.prefs.channel);
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close
             && (self.locked() || !self.draft.is_empty() || !self.drafts.is_empty())

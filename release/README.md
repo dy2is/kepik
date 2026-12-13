@@ -1,14 +1,68 @@
-# Manual Windows release review
+# Windows x64 releases
 
-Before distributing a signed build, run the preflight on a dedicated, updated Windows host. It checks both final executables without launching them. Use the SHA-256 of the approved publisher's DER certificate from a separate trusted record.
+Choose **Stable** for everyday use or **Nightly** to try a preview. The [Latest release](https://github.com/dy2is/kepik/releases/latest) points to Stable. Find Nightly builds marked **Pre-release** in [all releases](https://github.com/dy2is/kepik/releases). Both channels use the same signing and review process.
+
+Download `Kepik-windows-x64.zip`, extract it, and run `KepikSetup.exe` beside the extracted `app/` directory. Setup checks the four bundled executables against the lengths and SHA-256 hashes recorded at build time. Keep them together.
+
+GitHub Releases also offers `kepik.exe`, `kepik-tui.exe`, `kepik-daemon.exe`, `kepik-desktop.exe` and the signed updater `KepikSetup.exe` individually. Download all four application binaries to the same folder for portable use. `SHA256SUMS` covers the ZIP and the five separate executables. Compare `Get-FileHash -Algorithm SHA256 .\Kepik-windows-x64.zip` with the ZIP entry. Check the publisher before running anything.
+
+## Configure publication once
+
+[Windows release](../.github/workflows/release.yml) is opt-in. A new `v*` tag without the opt-in fails on a GitHub-hosted runner before requesting a signing machine. No workflow in this directory creates or pushes tags.
+
+1. Restrict creation of `v*` tags to release maintainers. Block updates and deletions. Enable immutable releases where available. Configure the [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) `windows-release` with selected **tags** matching `v*`, required reviewers and self-review disabled. Confirm the plan supports these protections and the release job can request `contents: write`.
+2. Provide an isolated, single-job Windows x64 runner with labels `self-hosted`, `Windows`, `X64`, `kepik-signing`. Restrict access outside the workflow to reviewed releases only. Labels alone provide no isolation. GitHub [recommends private repositories for self-hosted runners](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access). Never expose a signing host to pull requests, forks or arbitrary workflows. Leave publication disabled if this isolation is unavailable. Destroy the runner after each attempt.
+3. Install a current Actions runner, Git, PowerShell 7.4+, Rustup with the [pinned toolchain](../rust-toolchain.toml) and `x86_64-pc-windows-msvc`, Visual Studio C++ Build Tools, and Windows SDK [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) on PATH. Require active, updated Microsoft Defender, its PowerShell cmdlets, and permission to run [MpCmdRun](https://learn.microsoft.com/en-us/defender-endpoint/command-line-arguments-microsoft-defender-antivirus) elevated. Validate this on the isolated runner image.
+4. Provision the signing identity in the runner account's `CurrentUser\My` certificate store with a hardware-backed signing provider usable by SignTool. Keep private keys off GitHub and out of the repository. Set these **environment variables** under GitHub Actions configuration variables for `windows-release`.
+
+   | Variable | Value |
+   | --- | --- |
+   | `KEPIK_CERT_THUMBPRINT` | 40 hex digits for the Windows certificate selector. SignTool uses SHA-256 for the file and timestamp. |
+   | `KEPIK_CERT_SHA256` | 64 hex digits from a separate trusted record of the approved publisher's DER certificate. |
+   | `KEPIK_TIMESTAMP_URL` | Approved RFC 3161 timestamp service URL without credentials. |
+
+5. Only after configuration, set the Actions **repository variable** `KEPIK_WINDOWS_RELEASE` to `enabled`. The hosted job needs this value before the protected environment becomes available.
+
+## Release a reviewed revision
+
+Update the workspace version and lockfile, run the acceptance gates in [CLAUDE.md](../CLAUDE.md), and review the exact revision including dependencies, build scripts and workflow. An authorized maintainer can then push one new tag matching `[workspace.package].version` in Cargo.toml with an initial `v`.
+
+| Channel | Example Cargo version | Matching tag | GitHub publication |
+| --- | --- | --- | --- |
+| Stable | `0.7.0` | `v0.7.0` | Full release, marked Latest |
+| Nightly | `0.7.0-nightly.20261214.1` | `v0.7.0-nightly.20261214.1` | Prerelease, never Latest |
+
+Use `vX.Y.Z-nightly.YYYYMMDD.N` with a valid calendar date and a nonnegative run number without leading zeros. Increase the run number for another build on the same date. Each Nightly requires its own tagged prerelease version. There is no scheduled build or moving tag.
+
+The hosted job checks the fixtures and inherited Cargo versions. Confirm the independent workspace checks for this revision and resolve any earlier Defender alert before approving the protected job. Approval permits signing **and** publication.
+
+The runner passes the approved publisher fingerprint as `KEPIK_RELEASE_CERT_SHA256` to both Cargo builds so Desktop and Setup can validate updates against that pin. It builds with `--release --locked`, signs and verifies all four apps, then sets `KEPIK_SETUP_SOURCE` to the absolute directory holding their signed copies. It builds, signs and verifies setup, scans the ZIP and compares each ZIP member with the verified bytes. The JSON preflight reports in the job log include final hashes and Defender definition versions. Keep them with the source revision, target and compiler version.
+
+Only verified downloads and their checksum file go to a new [draft release](https://docs.github.com/en/rest/releases/releases). The final step checks the tag again and requires the complete set of seven [GitHub asset digests](https://docs.github.com/en/rest/releases/assets) before publishing. GitHub uses separate requests for these operations. Avoid concurrent edits. On failure check the release state, investigate any incomplete draft and never publish it by hand. The workflow does not overwrite existing assets.
+
+## Setup and desktop updates
+
+Extract the complete Windows ZIP and run `KepikSetup.exe` beside its `app` folder. Setup looks for a remembered installation, then checks `%LOCALAPPDATA%\Programs\Kepik` and `%USERPROFILE%\.local\bin`. The package remains usable offline. Selecting a channel changes the GitHub lookup. The local install button always uses the bundled version. The GitHub action retrieves a newer setup or opens the release page for a development build. Setup refuses known downgrades.
+
+Windows Desktop checks GitHub at startup and every six hours. The default follows the installed build until a preference is saved. In Settings, choose **Kepik updates** to select Stable, Nightly or Off. Only release metadata is requested during checks, with no account, session or project data. The title bar shows a download icon only for newer versions. Select it to download while working. Cancel from Settings, close normally to apply, or click the checkmark to request a normal close. Draft and active-turn checks still apply. Keep Desktop open until verification completes. Close other Kepik processes before replacing files.
+
+A build without a pinned publisher opens the official release page instead of installing downloaded files. The signed path requires the same publisher certificate for setup and the running installation. Certificate changes require a manually verified update. The first release and end-to-end testing against signed assets require the protected signing environment above.
+
+## Local review
+
+Run the offline checks from the workspace root on Windows. The first uses unsigned text fixtures and simulated policy failures. The second uses text fixtures and simulated builds, signing, preflight and GitHub requests for both channels.
 
 ```powershell
 .\release\Test-WindowsVerification.ps1
+.\release\Test-WindowsRelease.ps1
+```
+
+For manual preflight on a dedicated, updated Windows host, set `$candidateDirectory` to the directory containing the final files and `$approvedCertificateSha256` from the independent trusted record.
+
+```powershell
 .\release\Verify-Windows.ps1 -Directory $candidateDirectory -SignerCertificateSha256 $approvedCertificateSha256
 ```
 
-The test uses temporary text fixtures. The preflight requires valid Authenticode signatures from the pinned publisher and active, up-to-date Microsoft Defender. It checks scan results, detection history and the final hashes. Treat errors, detections or missing output as a failed review. Historical detections involving the same file path require review as well.
+The default checks the desktop and daemon. Add `-Scope Applications` to cover all four apps, `-Scope Installer` for `KepikSetup.exe`, or `-Scope Archive` for the ZIP scan only. Each executable requires valid Authenticode from the pinned publisher. Treat any error, missing output, file change or detection, including historical detections for the same path, as a failed review. These checks cannot guarantee safety or prevent direct transfers.
 
-Archive the JSON output with the source revision, target and compiler version. This is a manual check. It cannot prevent direct transfers and provides no guarantee of safety.
-
-Keep any flagged file quarantined and suspend distribution pending investigation. Both desktop and terminal clients can start the daemon automatically. Publishers can request [Microsoft file analysis](https://www.microsoft.com/en-us/wdsi/filesubmission?persona=SoftwareDeveloper) of the exact build. Keep case details private.
+An earlier unsigned daemon triggered Defender. Both clients can start it automatically. Keep flagged files quarantined and suspend distribution pending investigation. Publishers can request [Microsoft file analysis](https://www.microsoft.com/en-us/wdsi/filesubmission?persona=SoftwareDeveloper) of the exact build. Keep case details private.

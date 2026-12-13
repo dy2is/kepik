@@ -4,6 +4,10 @@ use egui::*;
 use std::f32::consts::TAU;
 
 pub fn hedgehog(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool) {
+    mascot(ui, center, s, t, scene, scene);
+}
+
+pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bool) {
     let p = ui.painter();
     let at = |x: f32, y: f32| center + vec2(x - 100., y - 64.) * s;
     let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -36,7 +40,7 @@ pub fn hedgehog(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool) {
     let ember = hex("#D44E14");
     let mango = hex("#FFAA58");
     let peach = hex("#FFD8AA");
-    if scene {
+    if backdrop {
         let straw = t.tint;
         let sage = t.primary;
         let mist = t.tertiary;

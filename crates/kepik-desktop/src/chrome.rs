@@ -83,7 +83,9 @@ impl Desktop {
                         }
                     }
                     let folder = self.project_name();
-                    let available = ui.available_width() - if wide { 207. } else { 253. };
+                    let available = ui.available_width()
+                        - self.updates.width()
+                        - if wide { 207. } else { 253. };
                     let label = if available < 146. {
                         ""
                     } else if self.conversation.is_empty() {
@@ -119,7 +121,10 @@ impl Desktop {
                     {
                         self.change_project(ctx);
                     }
-                    let drag_w = (ui.available_width() - if wide { 176. } else { 219. }).max(8.);
+                    let drag_w = (ui.available_width()
+                        - self.updates.width()
+                        - if wide { 176. } else { 219. })
+                    .max(8.);
                     let (rect, drag) =
                         ui.allocate_exact_size(vec2(drag_w, 40.), Sense::click_and_drag());
                     if resize.is_none() {
@@ -160,6 +165,7 @@ impl Desktop {
                             t.muted,
                         );
                     }
+                    self.updates.badge(ui, t);
                     if icon(
                         ui,
                         t,

@@ -39,6 +39,22 @@ pub(super) fn translate(label: &'static str) -> &'static str {
 
 fn french(label: &'static str) -> &'static str {
     match label {
+        "Off" => "Désactivé",
+        "Install on close · Click to close now" => "Installation à la fermeture · Cliquer pour fermer maintenant",
+        "Cancel update" => "Annuler la mise à jour",
+        "Kepik updates" => "Mises à jour de Kepik",
+        "Automatic checks are off" => "Vérifications automatiques désactivées",
+        "Checking GitHub…" => "Vérification sur GitHub…",
+        "GitHub is unavailable" => "GitHub est indisponible",
+        "No release on this channel yet" => "Aucune version publiée sur ce canal",
+        "No newer version on this channel" => "Aucune version plus récente sur ce canal",
+        "Update available · Open GitHub" => "Mise à jour disponible · Ouvrir GitHub",
+        "Download and install when Kepik closes" => "Télécharger et installer à la fermeture de Kepik",
+        "Update failed · Try again" => "Échec de la mise à jour · Réessayer",
+        "Downloading" => "Téléchargement",
+        "Get update" => "Obtenir la mise à jour",
+        "Check now" => "Vérifier maintenant",
+        "Update could not start. The current version was kept." => "La mise à jour n’a pas pu démarrer. La version actuelle est conservée.",
         "A decision is pending. Resolve it in the terminal or stop this turn." => "Une décision est en attente. Répondez dans le terminal ou arrêtez la réponse en cours.",
         "A step may call several tools. Applies to new turns until the project closes." => "Une étape peut mobiliser plusieurs outils. La limite s’applique aux prochaines réponses jusqu’à la fermeture du projet.",
         "API key" => "Clé API",

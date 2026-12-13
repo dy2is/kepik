@@ -43,6 +43,7 @@ pub(super) struct Preferences {
     pub expand_tools: bool,
     pub hints: bool,
     pub show_path: bool,
+    pub channel: updates::Channel,
     language: Language,
     typeface: Typeface,
     zoom: u8,
@@ -61,6 +62,7 @@ impl Default for Preferences {
             expand_tools: false,
             hints: true,
             show_path: true,
+            channel: Default::default(),
             language: Language::Auto,
             typeface: Typeface::DmSans,
             zoom: 100,
@@ -266,6 +268,14 @@ impl Desktop {
             toggle(ui, t, &mut self.prefs.reduce_motion, tr("Reduce motion"));
         });
         ui.add_space(10.);
+        if cfg!(windows) {
+            heading(ui, t, ic::DOWNLOAD_SIMPLE, tr("Kepik updates"));
+            group(ui, t, |ui| {
+                ui.label(format!("Kepik v{}", env!("CARGO_PKG_VERSION")));
+                self.updates.settings(ui, t, &mut self.prefs.channel);
+            });
+            ui.add_space(12.);
+        }
         let confirm = ui.id().with("reset-preferences");
         let armed =
             ui.data(|d| d.get_temp::<f64>(confirm)).unwrap_or_default() > ui.input(|i| i.time);

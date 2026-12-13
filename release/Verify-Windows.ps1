@@ -1,28 +1,38 @@
 # Windows distribution preflight. Run against final signed files on a
-# dedicated Windows machine. Never run either candidate executable here.
+# dedicated Windows machine. Never run any candidate executable here.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Directory,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SignerCertificateSha256
+    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SignerCertificateSha256,
+    [ValidateSet('Desktop', 'Applications', 'Installer', 'Archive')][string]$Scope = 'Desktop'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$results = foreach ($name in 'kepik-daemon.exe', 'kepik-desktop.exe') {
+$names = switch ($Scope) {
+    Desktop { 'kepik-daemon.exe', 'kepik-desktop.exe' }
+    Applications { 'kepik-daemon.exe', 'kepik-desktop.exe', 'kepik.exe', 'kepik-tui.exe' }
+    Installer { 'KepikSetup.exe' }
+    Archive { 'Kepik-windows-x64.zip' }
+}
+$results = foreach ($name in $names) {
     $file = Get-Item -LiteralPath (Join-Path $Directory $name)
     if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected a regular file for $name"
     }
     $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
-    $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
-    if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) {
-        throw "Distribution blocked. $name Authenticode status $($signature.Status)"
-    }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $pin = [BitConverter]::ToString($sha.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '')
-    } finally { $sha.Dispose() }
-    if ($pin -ne $SignerCertificateSha256) {
-        throw "Distribution blocked. Unexpected publisher for $name"
+    $pin = $null
+    if ($Scope -ne 'Archive') {
+        $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+        if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) {
+            throw "Distribution blocked. $name Authenticode status $($signature.Status)"
+        }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $pin = [BitConverter]::ToString($sha.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '')
+        } finally { $sha.Dispose() }
+        if ($pin -ne $SignerCertificateSha256) {
+            throw "Distribution blocked. Unexpected publisher for $name"
+        }
     }
     $status = Get-MpComputerStatus
     if (!$status.AntivirusEnabled -or !$status.RealTimeProtectionEnabled -or

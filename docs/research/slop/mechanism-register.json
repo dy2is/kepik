@@ -102,17 +102,63 @@
     {
       "id": "release.windows",
       "owner": "release",
-      "contract": "Manually check final Windows files for publisher identity, active protection and scan results before sharing.",
+      "contract": "Require pinned signatures, active Windows protection, clean scans and matching asset digests before public release.",
       "paths": [
         "release/Verify-Windows.ps1",
-        "release/Test-WindowsVerification.ps1"
+        "release/Test-WindowsVerification.ps1",
+        "release/Get-ReleaseChannel.ps1",
+        "release/New-WindowsRelease.ps1",
+        "release/Publish-WindowsRelease.ps1",
+        "release/Test-WindowsRelease.ps1",
+        ".github/workflows/release.yml"
       ],
       "tests": [
-        "release/Test-WindowsVerification.ps1"
+        "release/Test-WindowsVerification.ps1",
+        "release/Test-WindowsRelease.ps1"
       ],
-      "negative_control": "Unsigned inert daemon fixture must be rejected during signature verification.",
-      "cost": "S",
-      "removal_condition": "Remove when the signed release pipeline independently enforces the same checks and records final hashes."
+      "negative_control": "Reject an unsigned inert daemon fixture and any asset mismatch before publication.",
+      "cost": "M",
+      "removal_condition": "Remove when the distribution service independently enforces the same checks and records final hashes."
+    },
+    {
+      "id": "setup.windows",
+      "owner": "kepik-setup",
+      "contract": "Pin the offline executable set to this build. Detect existing installations, refuse known downgrades and restore previous files after a failed replacement.",
+      "paths": [
+        "crates/kepik-setup/build.rs",
+        "crates/kepik-setup/src/install.rs",
+        "crates/kepik-setup/src/main.rs",
+        "crates/kepik-setup/src/native.rs",
+        "crates/kepik-setup/src/ui.rs"
+      ],
+      "tests": [
+        "install::tests::fresh_current_update_repair_preserves_unrelated_files",
+        "install::tests::failed_publish_restores_existing_files_and_removes_new_ones",
+        "discovery_tests::discovery_prefers_the_last_valid_custom_install_then_the_local_install"
+      ],
+      "negative_control": "install::tests::same_length_tampering_in_last_file_never_replaces_any_executable",
+      "cost": "M",
+      "removal_condition": "Remove when Windows provides equivalent verified updates for both manual and managed copies."
+    },
+    {
+      "id": "setup.updates",
+      "owner": "kepik-updates",
+      "contract": "Keep GitHub release channels separate. Only stage explicitly requested updates with matching sizes, SHA-256 digests and pinned Authenticode signatures.",
+      "paths": [
+        "crates/kepik-updates/src/lib.rs",
+        "crates/kepik-updates/src/package.rs",
+        "crates/kepik-updates/src/signature.rs",
+        "crates/kepik-setup/src/online.rs",
+        "crates/kepik-desktop/src/updates.rs"
+      ],
+      "tests": [
+        "tests::channels_do_not_mix_even_with_inconsistent_metadata",
+        "package::tests::exact_asset_bytes_and_metadata_are_required",
+        "updates::tests::idle_checks_and_errors_do_not_create_title_bar_noise"
+      ],
+      "negative_control": "Removing the digest check must fail the equal-length modified download fixture. Removing the draft filter must expose the draft fixture.",
+      "cost": "M",
+      "removal_condition": "Remove when a platform store provides authenticated, opt-in updates across both channels."
     },
     {
       "id": "desktop.project_bridge",

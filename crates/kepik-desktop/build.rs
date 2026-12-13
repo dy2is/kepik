@@ -20,7 +20,7 @@ fn pixel(x: f32, y: f32) -> [u8; 4] {
         [0, 0, 0, 0]
     }
 }
-fn main() {
+pub fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let rgba: Vec<u8> = (0..128 * 128)
@@ -62,7 +62,14 @@ fn main() {
     }
     res.set_icon(path.to_str().unwrap())
         .set("ProductName", "Kepik")
-        .set("FileDescription", "Kepik Desktop")
+        .set(
+            "FileDescription",
+            if env!("CARGO_PKG_NAME") == "kepik-setup" {
+                "Kepik Setup"
+            } else {
+                "Kepik Desktop"
+            },
+        )
         .compile()
         .unwrap();
 }

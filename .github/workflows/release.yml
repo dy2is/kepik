@@ -1,0 +1,70 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event.created && !github.event.deleted
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Require explicit release configuration
+        if: vars.KEPIK_WINDOWS_RELEASE != 'enabled'
+        run: throw 'Windows publication disabled. Configure the signing runner and environment in release/README.md, then set the KEPIK_WINDOWS_RELEASE repository variable to enabled.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check fixtures and Stable or Nightly workspace version
+        id: version
+        shell: pwsh
+        run: |
+          ./release/Test-WindowsVerification.ps1
+          ./release/Test-WindowsRelease.ps1
+          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Cargo metadata failed.' }
+          ./release/Get-ReleaseChannel.ps1 -Tag $env:GITHUB_REF_NAME -WorkspaceVersions $metadata.packages.version
+          "version=$($metadata.packages[0].version)" >> $env:GITHUB_OUTPUT
+
+  release:
+    needs: check
+    environment: windows-release
+    runs-on: [self-hosted, Windows, X64, kepik-signing]
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign, verify and package Windows x64
+        id: package
+        env:
+          CERT_THUMBPRINT: ${{ vars.KEPIK_CERT_THUMBPRINT }}
+          CERT_SHA256: ${{ vars.KEPIK_CERT_SHA256 }}
+          TIMESTAMP_URL: ${{ vars.KEPIK_TIMESTAMP_URL }}
+        run: |
+          rustc -Vv
+          $hash = ./release/New-WindowsRelease.ps1 -Directory "$env:RUNNER_TEMP\kepik-release" `
+            -Thumbprint $env:CERT_THUMBPRINT -SignerCertificateSha256 $env:CERT_SHA256 -TimestampUrl $env:TIMESTAMP_URL
+          "checksum=$hash" >> $env:GITHUB_OUTPUT
+      - name: Publish only after all draft assets match
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKSPACE_VERSION: ${{ needs.check.outputs.version }}
+          APPROVED_CHECKSUM: ${{ steps.package.outputs.checksum }}
+        run: |
+          ./release/Publish-WindowsRelease.ps1 -Directory "$env:RUNNER_TEMP\kepik-release" `
+            -Checksum $env:APPROVED_CHECKSUM -Tag $env:GITHUB_REF_NAME -Commit $env:GITHUB_SHA `
+            -WorkspaceVersion $env:WORKSPACE_VERSION
