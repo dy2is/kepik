@@ -37,6 +37,7 @@ async fn fixture() {
     let listener = TcpListener::from_std(provider.try_clone().unwrap()).unwrap();
 
     let (mut first, mut socket) = DaemonChild::start(root.path(), address).await;
+    answer_startup_catalog(&listener).await;
     let (created, _) = rpc(
         &mut socket,
         "new",
@@ -75,6 +76,7 @@ async fn fixture() {
     drop(socket);
 
     let (mut second, mut socket) = DaemonChild::start(root.path(), address).await;
+    answer_startup_catalog(&listener).await;
     let params = json!({"session_id": SESSION});
     let (snapshot, live) = rpc(&mut socket, "attach", params.clone()).await;
     assert!(
@@ -160,8 +162,8 @@ async fn fixture() {
     }
     second.interrupt_and_wait().await;
 
-    // The fixture accepts exactly one connection and keeps the listener alive
-    // across both process lifetimes. After both exits, check its kernel backlog
+    // Exactly one catalog read per startup and one chat request overall.
+    // After both exits, check the listener backlog
     // directly: no quiet-period sleep or async listener scheduling assumption.
     assert!(
         matches!(provider.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
@@ -262,6 +264,41 @@ impl DaemonChild {
             self.startup
         );
     }
+}
+
+// Complete the daemon's background catalog probe before sending any RPC.
+// Each process must issue exactly this GET, with no auth and no request body.
+async fn answer_startup_catalog(listener: &TcpListener) {
+    let (stream, _) = timeout(DEADLINE, listener.accept())
+        .await
+        .expect("catalog probe deadline")
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "GET /v1/models HTTP/1.1\r\n");
+    loop {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.split_once(':').expect("catalog header");
+        assert!(!name.eq_ignore_ascii_case("authorization"));
+        assert!(!name.eq_ignore_ascii_case("transfer-encoding"));
+        if name.eq_ignore_ascii_case("content-length") {
+            assert_eq!(value.trim(), "0");
+        }
+    }
+    let body = json!({"data": [{"id": MODEL}]}).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+    );
+    stream
+        .get_mut()
+        .write_all(response.as_bytes())
+        .await
+        .unwrap();
 }
 
 async fn send_one_delta(listener: &TcpListener) -> TcpStream {

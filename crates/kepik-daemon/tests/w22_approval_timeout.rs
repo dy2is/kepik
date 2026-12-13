@@ -568,18 +568,15 @@ async fn late_attach_within_the_timeout_can_still_approve() {
     let approved = next_response(&mut socket, "approve-1").await;
     assert!(approved.error.is_none(), "{approved:?}");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if std::fs::read_to_string(workspace.path().join("note.txt"))
-            .ok()
-            .as_deref()
-            == Some("alpha\n")
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "approved write never landed");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // File visibility precedes journal settlement. Wait for the durable turn
+    // boundary before reading either. The fixture supplies no review response,
+    // so the approved effect lands while completion remains unverified.
+    let terminal = next_event(&mut socket, "turn_end", Duration::from_secs(5)).await;
+    assert_eq!(terminal["reason"], json!("unverified"));
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
+        "alpha\n"
+    );
     let events = journal_events(state.path(), &session_id);
     assert!(
         events
