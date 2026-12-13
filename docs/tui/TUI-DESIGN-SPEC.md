@@ -8,8 +8,8 @@ Synthesis of the two winning proposals ("Living Field M3E", "Living Field / Spin
 |---|----------|------------|
 | D1 | Composer rung: P1 said "panel" in the component spec but "element/focused composer" in the surface system | **Composer dock = `surface_container_high` (panel rung) in every section.** `surface_container_highest` (element) is reserved for the approval gate, ask gate, and session switcher only. Matches `docs/RUST-TUI-SURFACES.md` §6 vocabulary. |
 | D2 | Worst-case field coverage: `on_surface` floors were stated only "on every rung", but speech paints on `Color::Reset` | **Worst-case Reset rules (WCR)** adopted (§3.4): fills < 1.10:1 vs worst-case Reset carry a mandatory `outline_variant` edge; field inks are validated against the *detected* terminal background, with OSC 11 detection + `prefs.theme_mode` auto protocol (§7.3) so a light theme can never silently paint on a black terminal (the measured daylight 1.43:1 speech failure). |
-| D3 | Compact status lane "collapses into the header's second cell row" vs `HEADER_ROWS=1` | **The status row always exists** inside the 6-row chrome budget. At Compact it collapses *in place* to essential facts (connection + ctx %, dropping elapsed and queue depth); ctx % is never hidden. No second header row exists or is needed. |
-| D4 | P2's row arithmetic (HEADER+NOTICE+DOCK+FOOTER = 6, plus status = 7) | **No `FOOTER_ROWS` token exists.** Constants are `HEADER_ROWS=1, NOTICE_ROWS=1, STATUS_ROWS=1, DOCK_ROWS=3` (+ `LEDGER_GUTTER=3` columns) = exactly 6 chrome rows; viewport stays `height - 6` (`state.rs:460/895`). The change is a **pure row reassignment**: notice moves up to row 1, status moves down to `dock_y-1` with the dock re-anchored to the true bottom edge (`dock_y = rows-3`). Viewport height, wrap width (`width-6`, `state.rs:1031`), scroll anchoring, and `ScrollbarGeometry` survive without a reflow-model change. |
+| D3 | Compact status lane | The last row always shows connection and context pressure. Compact layouts drop elapsed time and queue depth first. |
+| D4 | Row budget | Section 3.6 defines the field, notice band, composer and status lane. Moving the band preserves the transcript height and wrap width. |
 | D5 | P1's normalize-vs-pins contradiction ("never alter current mappings" vs "normalize daylight by derivation") | **Staged, both true, written down:** Wave 1 adds roles/pairs *without altering existing mapped role values* (PTY RGB pins at `tests/pty.rs:2625-2641` and theme-reload hexes at `1435-1479` keep holding); light-mode defects are compensated by paint rules (edge rule, rail rules). Wave 2 lands Rust-side ladder derivation on top of the shared JSON (stock hex never edited) **and re-captures every affected PTY pin in the same commit**, with side-by-side light/dark captures as the evidence the user judges. |
 | D6 | Validator ambiguity: "strict refusal for all illegal palettes" vs "pair-legality on user input" | **Two-tier contract:** *authored* (kern-shipped) themes get the full floor set including chroma floors and strict refusal; *user Matugen* themes get pair-legality only — failures keep last-known-good (already implemented at `theme_reload.rs:59`) and report once with role names and ratios, never file paths or source content. |
 | D7 | 150 ms island reveal (P2) vs PTY byte determinism | **Cut.** All state transitions (theme swap, modal open/close, expand/collapse, gate resolution) are atomic between frames. The only continuous motion is the spinner; the only timed motion is the ~150 ms trailing resize debounce (motion *hygiene*, not animation). Reduced-motion is the default posture, not an opt-out. |
@@ -68,7 +68,7 @@ Depth is tonal, not shadowed. Rungs R0–R4 map 1:1 onto M3's surfaceContainerLo
 The TUI never paints the field base it does not own: speech and marginalia rows stay `Color::Reset`. Rung fills are painted only where the TUI genuinely owns cells — bands, cards, islands, wells.
 
 ### 3.3 Z-order and scrim
-One table, applied in the compositor: **gate > palette > switcher > picker/help/inspector > notice > error > field**, with the modal-scrim pass preceding all modal layers. A daemon notice can never paint over a pending approval (notices queue while a gate is open). Scrim: when any modal is open, field rows blend ~35% toward `scrim` via the existing tone-mix idiom; surviving field ink ≥ 3.0:1; gate fill vs scrimmed field ≥ 1.35:1. The scrim blend is a deterministic pure function — byte-identical frames remain byte-identical.
+The gate owns the foreground, followed by the session switcher, model picker, help, inspector and command palette. The notice band has its own row below the field. Gate feedback takes precedence over a hard error, then the turn toast, daemon notice and owner label. While a gate is open it suppresses toasts and ordinary notices. Scrim: when any modal is open, field rows blend ~35% toward `scrim` via the existing tone-mix idiom; surviving field ink ≥ 3.0:1; gate fill vs scrimmed field ≥ 1.35:1. The scrim blend is a deterministic pure function — byte-identical frames remain byte-identical.
 
 ### 3.4 Worst-case Reset rules (WCR)
 1. **WCR-1 (fills):** any painted fill measuring < 1.10:1 against *both* pure black and pure white must carry an `outline_variant` edge. Unconditional.
@@ -78,15 +78,16 @@ One table, applied in the compositor: **gate > palette > switcher > picker/help/
 ### 3.5 Density and layout
 Five layout bands computed **per frame from the live frame size** (never the frozen startup profile): ≥ 120 (Regular), 80–119, 60–79 (Compact), 20–59 (Minimal), < 20 (Recovery). Every island reads the shared live tier — no surface-private breakpoints, so a frame can never mix treatments.
 
-### 3.6 Row budget (named constants, shared by `state.rs` and `render.rs`)
-`HEADER_ROWS=1, NOTICE_ROWS=1, STATUS_ROWS=1, DOCK_ROWS=3, LEDGER_GUTTER=3` — chrome totals exactly 6; viewport = `height − 6`; wrap width = `width − 6`. Geometry (H = rows):
-- **Row 0 — Header** (new; replaces today's blank lane): brand word "kern" in primary, session short-ID + title in on_surface, model/agent and owner (LINK facts when view-only) in on_surface_variant, right-aligned. The error band takes the header lane when `latest_error` is active. No context meter here (facts painted once; the status lane owns live pressure).
-- **Row 1 — Notice row:** transient notices as severity washes (§6.7).
-- **Rows 2 … H−4 — Field:** the spine ledger (§6.1). Viewport unchanged at H−6 rows.
-- **Row H−4 (`dock_y−1`) — Status lane:** connection, turn state, pressure (§6.6).
-- **Rows H−3 … H−1 — Composer dock:** dock re-anchored to the bottom edge (input lives where the cursor lives); `dock_y = rows − 3`.
+### 3.6 Row budget
 
-Because the six chrome rows are reassigned rather than added, scroll anchoring, viewport math, and scrollbar bounds change only by their anchor offsets — the reflow model is untouched.
+The terminal uses zero-based coordinates. The layout in `state.rs` reserves six rows below the transcript, plus one bottom edge when the terminal is at least 24 rows tall.
+
+- **Transcript** begins at row 0 and ends immediately before the notice band. The scrollbar and overlays stay within this field. The text has a three-cell gutter on each side.
+- **Notice band** occupies `dock_y - 1`. The rail, fill and text share the horizontal bounds of the composer. Empty space on both sides stays clear.
+- **Composer** starts at `dock_y` and uses four panel rows with the optional edge below.
+- **Status** uses the last row.
+
+Terminals smaller than 20 columns or eight rows use the recovery view. A pending gate retains its keys-first fallback where it fits.
 
 ## 4. Shape, typography, glyph language
 
@@ -139,26 +140,26 @@ R4 element fill + closed outline frame (rounded corners) + **warning rail on the
 Same island vocabulary, R4 element, `tertiary` as the option accent: numbered option rows on selection-pair highlight, **wrapped labels, never clipped**. Free-text editor gains Left/Right/Home/End/Delete (like the inspector editor) with a visible `N/2000` counter at the cap instead of silent input stop. **Escape is journalled as dismissed, distinct from deny** (dual-protocol; Python already distinguishes).
 
 ### 6.7 Chrome: notices, error band
-Notice severities use `ok_soft` / `warn_soft` / `danger_soft` washes with their validated inks, glyph + word redundancy, edge rule in light mode. The hard error band becomes an R3-grade surface: `error_container` fill + `on_error` ink (Theme gains both fields), replacing today's unsanctioned error-ink-on-Reset band. Z-order per §3.3; fallback bands for tiny terminals keep keys first and never share a row with a modal.
+Notices carry a severity marker, label and validated tonal wash. Hard errors use the error container and its paired foreground. Keep the end of the cause and the /info hint when shortening a message. Completion toasts retain their inverse colors and motion policy. All three share the single row defined in §3.6.
 
 ### 6.8 Markdown and code blocks
 Fenced code becomes a closed single-line `outline_variant` frame (top/bottom rules meeting a right edge) or a pure left rail on the lowest-rung ground — one idiom, replacing the open pseudo-box whose bottom rule was nine unrelated cells. Tables compute emitted width `1 + 3c + Σcol` before paint and clamp the column budget so the last column is never silently dropped. Headings primary, links accent + underline, rules `outline_variant`.
 
 ### 6.9 Composer dock
-R3 panel fill (D1), draft ink `bright`, prompt prefix and 1-cell rail in primary; focused prefix block = primary fill + `on_primary` `›`; placeholder `on_surface_variant`. Geometry: `dock_width = min(DOCK_MAX=96, cols − 2)` centered (`(cols − width) / 2`), full-width in Compact — replacing the hardcoded 76 and its duplicate (`render.rs:363`, `palette.rs:528`); breakpoint read from the live frame size each render. Three rows: tiered key hints (keys bright, actions muted, collapsed by band per `keys.rs`), draft viewport, cursor row; reverse-video block cursor; draft and fill are separate styles. Paste renders a chip (`pasted N chars`) with the payload size-bounded. This removes the daylight primary-on-element 4.28:1 pair and restores the canonical hierarchy (rail is the primary channel; ink is bright).
+The composer uses an R3 panel with a one-cell primary rail. Center the panel at a maximum width of 112 cells. The minimum gutter is one cell below 60 columns and two cells otherwise. The draft keeps its own cursor, scrolling and paste handling.
 
 ### 6.10 Status lane
-Single compact row at `dock_y − 1`: **LINK** lane (connected / reconnecting n/6 / view-only · owner), **TURN** lane (idle / preparing / thinking / running-tool / approval needed / stalled), **PRESSURE** lane (ctx %, elapsed, queue n). Facts in `on_surface_variant` with faint separators; only live states earn voice ink + glyph — connecting spinner primary, degraded warning, failed error — never static color. Collapse order when narrow: elapsed + token detail, then queue, then adjectives — **ctx percentage is never hidden** (D3: the row always exists; Compact collapses facts in place). `stalled` and `outcome unknown` are distinct words from `failed`. Scrollbar bounds follow the same constants.
+Single compact row at the bottom of the terminal: **LINK** lane (connected / reconnecting n/6 / view-only · owner), **TURN** lane (idle / preparing / thinking / running-tool / approval needed / stalled), **PRESSURE** lane (ctx %, elapsed, queue n). Facts in `on_surface_variant` with faint separators; only live states earn voice ink + glyph — connecting spinner primary, degraded warning, failed error — never static color. Collapse order when narrow: elapsed + token detail, then queue, then adjectives — **ctx percentage is never hidden** (D3: the row always exists; Compact collapses facts in place). `stalled` and `outcome unknown` are distinct words from `failed`. Scrollbar bounds follow the same constants.
 
 ### 6.11 Islands: picker, palette, help, inspector, session switcher
 Shared island chrome: panel fill, closed outline frame, primary title, selection-pair rows, muted meta, hover/active rows on the `menu` rung (with weight/word change for mono). All five read the shared live layout tier — no private constants.
-- **Palette:** anchored to `dock_x`/dock width; rect bottom edge stops above the status row and never covers the notice row, so a refusal reason stays visible; faint for unavailable commands (never outline-as-ink); names in primary.
+- **Palette:** anchored to `dock_x`/dock width; the bottom edge stops above the notice row, so a refusal reason stays visible; faint for unavailable commands (never outline-as-ink); names in primary.
 - **Help:** below the 52-column detail width, rows become two logical rows (bold key line, indented muted action line) instead of hiding descriptions; registry counts and gate scroll keys (PgUp/PgDn/Home/End) documented truthfully; scroll position outranks registry counts in the header; the 256-row cap prints a marker when hit.
 - **Inspector:** truthful totals — `Queue 64 of 96`, `Tasks done 3 of 16 (+N hidden)` — fed by daemon totals kept beside `TODO_MAX_ITEMS=16` and the 64-row queue bound; every silent `.take()` cap prints `…+N`; qid column bounded so state/text columns keep a real measure; edit field uses the selection pair; wells on card rung.
 - **Session switcher:** R4 element rung (it can take irreversible actions), rounded corners, short session IDs.
 
 ### 6.12 Scrollbar and pointer
-Rightmost column: track `│` in `outline_variant`, thumb `▐` in `outline` (≥ 2.2 vs track). One visibility predicate (focus mode OR any modal open) shared by painter and hit-test; **wheel and drag events are ignored while any modal is open** so a click can never scroll content underneath a gate.
+The rightmost field column carries the track `│` in `outline_variant` and thumb `▐` in `outline` (contrast ≥ 2.2). Painting and drag hit testing share one visibility check. Navigation keys and wheel events target only the foremost surface, including the startup session switcher. A wheel step moves three rows and clamps at either end. Inline editors keep their caret keys. Over the unobstructed composer the wheel scrolls the draft. A hidden transcript never receives input through an overlay or the gate exit animation.
 
 ### 6.13 Tiny recovery screen (< 20 × 8)
 Canvas screen: centered "terminal too small" in bright, "resize to continue" in muted, `q quit` chord with key in bright. A pending approval still renders its keys-first fallback band here — the invariant is **the keys-first band paints at any size, or key capture is suppressed** — so an operator can never face an invisible gate that is eating keys.

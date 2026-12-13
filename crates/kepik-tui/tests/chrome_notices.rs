@@ -111,6 +111,7 @@ fn duplicate_notice_is_diff_quiet_latest_notice_wins_and_clear_erases_the_row() 
     let theme = Theme::select_mode(ThemeMode::Dark).unwrap();
     for cols in [40, 80] {
         let view = ViewState::new(cols, 24);
+        let notice_row = 17; // composer_rect.y (18) - 1 on 24-row terminal
         let mut renderer = TerminalRenderer::new(cols, 24);
         let mut screen = Screen::new(cols as usize, 24);
         let notice = Some("first request pending");
@@ -121,8 +122,12 @@ fn duplicate_notice_is_diff_quiet_latest_notice_wins_and_clear_erases_the_row() 
             GlyphTier::UnicodeSafe,
             notice,
         ));
-        assert!(screen.row(0).contains("PENDING"));
-        assert!(screen.row(0).contains("first request pending"));
+        assert!(
+            screen.row(0).trim().is_empty(),
+            "row 0 reclaimed for transcript"
+        );
+        assert!(screen.row(notice_row).contains("PENDING"));
+        assert!(screen.row(notice_row).contains("first request pending"));
         assert!(render(&mut renderer, &view, &theme, GlyphTier::UnicodeSafe, notice).is_empty());
 
         screen.apply(&render(
@@ -132,7 +137,7 @@ fn duplicate_notice_is_diff_quiet_latest_notice_wins_and_clear_erases_the_row() 
             GlyphTier::UnicodeSafe,
             Some("theme reloaded"),
         ));
-        let row = screen.row(0);
+        let row = screen.row(notice_row);
         assert!(row.contains("OK"), "{row}");
         assert!(row.contains("theme reloaded"), "{row}");
         assert!(!row.contains("pending"), "stale notice: {row}");
@@ -146,7 +151,11 @@ fn duplicate_notice_is_diff_quiet_latest_notice_wins_and_clear_erases_the_row() 
             GlyphTier::UnicodeSafe,
             None,
         ));
-        assert!(screen.row(0).trim().is_empty(), "{}", screen.row(0));
+        assert!(
+            screen.row(notice_row).trim().is_empty(),
+            "{}",
+            screen.row(notice_row)
+        );
     }
 }
 
@@ -207,10 +216,12 @@ fn ascii_chrome_uses_ascii_structure_but_preserves_notice_payload() {
             GlyphTier::Ascii,
             Some("note:\n café 界"),
         ));
-        let notice = screen.row(0);
+        let notice_row = 17; // composer_rect.y (18) - 1 on 24-row terminal
+        let notice = screen.row(notice_row);
         assert!(notice.contains("i INFO"), "{notice}");
         assert!(notice.contains("note: / café 界"), "{notice}");
         assert!(!notice.contains(['·', '…']), "{notice}");
+        assert!(screen.row(0).trim().is_empty());
         let status = screen.row(23);
         assert!(status.is_ascii(), "{status}");
         assert!(status.contains("idle | ctx -"), "{status}");

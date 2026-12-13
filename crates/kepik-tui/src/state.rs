@@ -70,7 +70,8 @@ pub const DT_PATH_MAX: usize = 256;
 pub const DT_POINTER_MAX: usize = 192;
 pub const DT_TAG_MAX: usize = 64;
 
-/// The notice band owns row 0; there is no persistent header.
+/// There is no persistent top header; the transcript begins at row 0 and the
+/// single notice/error/toast band is docked directly above the composer.
 pub(crate) const HEADER_ROWS: usize = 0;
 pub(crate) const NOTICE_ROWS: usize = 1;
 pub(crate) const STATUS_ROWS: usize = 1;
@@ -82,27 +83,45 @@ const DOCK_EDGE_MIN_HEIGHT: usize = 24;
 /// is painted at column 0, with the two gap cells after the rail.
 pub(crate) const LEDGER_GUTTER: usize = 3;
 pub(crate) const THINKING_LABEL: &str = "Thinking";
-pub(crate) const NOTICE_ROW: usize = HEADER_ROWS;
-pub(crate) const FIELD_TOP: usize = HEADER_ROWS + NOTICE_ROWS;
+pub(crate) const FIELD_TOP: usize = HEADER_ROWS;
 
 /// Reserve the panel and, where there is room, a row for its bottom edge.
 pub(crate) fn dock_rows_for_height(rows: usize) -> usize {
     DOCK_PANEL_ROWS + usize::from(rows >= DOCK_EDGE_MIN_HEIGHT)
 }
 
-/// Exclusive bottom of the transcript field, for both projected and live frame heights.
-pub(crate) fn field_end_for_height(rows: usize) -> usize {
+/// Top row of the composer dock, anchored above the bottom status lane.
+pub(crate) fn dock_y_for_height(rows: usize) -> usize {
     rows.saturating_sub(dock_rows_for_height(rows) + STATUS_ROWS)
+}
+
+/// The single notice/error/toast band row, docked directly above the composer.
+pub(crate) fn notice_row_for_height(rows: usize) -> usize {
+    dock_y_for_height(rows).saturating_sub(NOTICE_ROWS)
+}
+
+/// Exclusive bottom of the transcript field, for both projected and live frame heights.
+/// Stops cleanly above the composer-docked notice band.
+pub(crate) fn field_end_for_height(rows: usize) -> usize {
+    notice_row_for_height(rows)
 }
 
 pub(crate) fn field_height(rows: usize) -> usize {
     field_end_for_height(rows).saturating_sub(FIELD_TOP)
 }
 
-/// Keep an overlay between the notice and the composer, or signal that it cannot fit.
+/// A compact overlay uses the last field row. In recovery mode the gate
+/// still needs a keys-first line even when no transcript row fits.
+pub(crate) fn fallback_row(rows: usize) -> Option<usize> {
+    field_end_for_height(rows)
+        .checked_sub(1)
+        .or_else(|| rows.checked_sub(5))
+}
+
+/// Keep an overlay above the notice band, or signal that it cannot fit.
 pub(crate) fn field_panel_top(rows: usize, height: usize, preferred: usize) -> Option<usize> {
     let last_top = field_end_for_height(rows).checked_sub(height)?;
-    (last_top >= FIELD_TOP).then(|| preferred.clamp(FIELD_TOP, last_top))
+    Some(preferred.clamp(FIELD_TOP, last_top))
 }
 
 /// Horizontal bounds shared by the composer and its command palette.
@@ -1186,25 +1205,28 @@ impl ViewState {
             || self.palette.is_some()
     }
 
-    /// First painted transcript row (below the row-0 notice band).
+    /// First painted transcript row (top of screen; notices dock above the composer).
     pub(crate) fn field_top(&self) -> usize {
         FIELD_TOP
     }
 
-    /// Row just past the transcript field. Marty UX wave D4: the status lane
-    /// moved BELOW the dock to the last row, so the field now runs right up to
-    /// the dock's first row instead of stopping one row early for the old bar.
-    /// The transcript gains one row after the header is removed
-    /// from the live chrome row budget.
+    /// Row just past the transcript field (directly above the composer-docked notice band).
     pub(crate) fn field_end(&self) -> usize {
-        self.dock_y()
+        field_end_for_height(usize::from(self.terminal_height))
     }
 
     /// Top row of the composer dock: re-anchored to the true bottom edge.
+    #[cfg(test)]
     pub(crate) fn dock_y(&self) -> usize {
         // Marty UX wave D4: the slim status lane owns the last row, BELOW the
         // composer, so the dock sits one row higher than the bottom edge.
-        field_end_for_height(usize::from(self.terminal_height))
+        dock_y_for_height(usize::from(self.terminal_height))
+    }
+
+    /// Row of the single notice/error/toast band, directly above the composer.
+    #[cfg(test)]
+    pub(crate) fn notice_row(&self) -> usize {
+        notice_row_for_height(usize::from(self.terminal_height))
     }
 
     /// Marty UX wave D4: the slim status lane's own row — the last row of the
@@ -3106,7 +3128,12 @@ mod tests {
             let rows = usize::from(rows);
             assert_eq!(view.status_row(), rows - 1);
             assert_eq!(view.dock_y(), rows - 1 - dock_rows);
-            assert_eq!(view.field_top(), 1);
+            assert_eq!(
+                view.notice_row(),
+                view.dock_y().saturating_sub(super::NOTICE_ROWS)
+            );
+            assert_eq!(view.field_top(), 0);
+            assert_eq!(view.field_end(), view.notice_row());
             assert_eq!(view.field_end() - view.field_top(), view.viewport_height);
         }
     }
@@ -3797,7 +3824,7 @@ mod tests {
         assert_eq!(
             ScrollbarGeometry::new(100, 0),
             ScrollbarGeometry {
-                track_start: 1,
+                track_start: super::FIELD_TOP,
                 track_height: 0,
                 thumb_height: 0,
             }
@@ -3805,7 +3832,7 @@ mod tests {
         assert_eq!(
             ScrollbarGeometry::new(0, 10),
             ScrollbarGeometry {
-                track_start: 1,
+                track_start: super::FIELD_TOP,
                 track_height: 10,
                 thumb_height: 0,
             }

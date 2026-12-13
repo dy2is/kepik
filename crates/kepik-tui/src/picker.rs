@@ -458,7 +458,7 @@ pub(crate) fn paint_picker(
 /// Tiny terminals cannot host an island. Keep the selected model discoverable
 /// in one opaque band above the dock instead of painting a clipped frame.
 fn paint_picker_fallback(surface: &mut Surface<'_>, picker: &ModelPicker, theme: &Theme) {
-    let Some(row) = surface.height().checked_sub(5) else {
+    let Some(row) = crate::state::fallback_row(surface.height()) else {
         return;
     };
     let style = crate::surface::CellStyle {

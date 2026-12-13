@@ -1128,7 +1128,7 @@ fn availability_style(availability: &Availability, theme: &Theme, base: CellStyl
 
 /// Tiny-terminal fallback: one opaque band above the dock.
 fn paint_help_fallback(surface: &mut Surface<'_>, rows: &[HelpRow], query: &str, theme: &Theme) {
-    let Some(row_y) = surface.height().checked_sub(5) else {
+    let Some(row_y) = crate::state::fallback_row(surface.height()) else {
         return;
     };
     let style = CellStyle {

@@ -54,7 +54,7 @@ pub(crate) struct GateModal {
     /// Largest valid preview scroll start, refreshed by every paint so
     /// Home/End and arrow scrolling stay accurate when wrapping changes the
     /// row count with terminal width. `0` means "not painted yet".
-    pub(crate) scroll_max: Cell<usize>,
+    pub(crate) scroll_max: Cell<Option<usize>>,
     /// Focused ask row; `options.len()` is the free-text row.
     pub(crate) cursor: usize,
     pub(crate) checked: Vec<bool>,
@@ -70,7 +70,7 @@ pub(crate) struct GateModal {
     /// Capture policy resolved at modal creation; no timers are started here.
     pub(crate) deterministic: bool,
     /// Gate-local feedback (blocked-quit, Enter-never-allows, editor
-    /// validation). Painted on the notice band above the island even though
+    /// validation). Painted on the notice band below the island even though
     /// daemon notices stay queued while the gate owns the screen.
     pub(crate) notice: Option<&'static str>,
 }
@@ -82,7 +82,7 @@ impl GateModal {
             checked: vec![false; gate.options.len()],
             gate,
             scroll: 0,
-            scroll_max: Cell::new(0),
+            scroll_max: Cell::new(None),
             cursor: 0,
             editing,
             text: String::new(),
@@ -240,8 +240,14 @@ pub(crate) fn handle_key(modal: &mut GateModal, key: KeyEvent) -> GateKey {
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if !modal.is_editing() {
+        if let Some(motion) = crate::scroll::Scroll::key(key.code) {
+            navigate(modal, motion);
+            return GateKey::Changed;
+        }
+    }
     let outcome = match modal.gate.kind {
-        GateKind::Approval => approval_key(modal, key, plain),
+        GateKind::Approval => approval_key(key, plain),
         GateKind::Ask if modal.editing => editor_key(modal, key, plain),
         GateKind::Ask => ask_key(modal, key, plain),
     };
@@ -251,7 +257,7 @@ pub(crate) fn handle_key(modal: &mut GateModal, key: KeyEvent) -> GateKey {
     outcome
 }
 
-fn approval_key(modal: &mut GateModal, key: KeyEvent, plain: bool) -> GateKey {
+fn approval_key(key: KeyEvent, plain: bool) -> GateKey {
     match key.code {
         KeyCode::Char('y') if plain => GateKey::Send(GateAction::Allow),
         KeyCode::Char('a') if plain => GateKey::Send(GateAction::AllowFamily),
@@ -259,54 +265,39 @@ fn approval_key(modal: &mut GateModal, key: KeyEvent, plain: bool) -> GateKey {
         KeyCode::Esc => GateKey::Send(GateAction::Deny),
         KeyCode::Enter => GateKey::Notice("Enter never allows; press y to allow once or n to deny"),
         KeyCode::Char('q') if plain => GateKey::Notice(GATE_OPEN_NOTICE),
-        KeyCode::Up => scroll(modal, -1),
-        KeyCode::Down => scroll(modal, 1),
-        KeyCode::PageUp => scroll(modal, -8),
-        KeyCode::PageDown => scroll(modal, 8),
-        KeyCode::Home => {
-            modal.scroll = 0;
-            GateKey::Changed
-        }
-        KeyCode::End => scroll(modal, isize::MAX / 2),
         _ => GateKey::Ignored,
     }
 }
 
-fn scroll(modal: &mut GateModal, delta: isize) -> GateKey {
-    // Clamped against the painted window; `scroll_max` is refreshed by every
-    // paint because wrapping changes the row count with terminal width.
-    let painted = modal.scroll_max.get();
-    let bound = if painted > 0 {
-        painted
-    } else {
-        preview_line_count(&modal.gate).saturating_sub(1)
-    };
-    let next = if delta < 0 {
-        modal.scroll.saturating_sub(delta.unsigned_abs())
-    } else {
-        modal.scroll.saturating_add(delta as usize)
-    };
-    modal.scroll = next.min(bound);
-    GateKey::Changed
+pub(crate) fn navigate(modal: &mut GateModal, motion: crate::scroll::Scroll) {
+    use crate::scroll::Scroll;
+    use crate::sessions::PickerNavigation as Nav;
+    modal.notice = None;
+    match modal.gate.kind {
+        GateKind::Approval => {
+            // A painted zero means the whole preview fits. Only fall back to
+            // the logical line count before the first paint.
+            let bound = modal
+                .scroll_max
+                .get()
+                .unwrap_or_else(|| preview_line_count(&modal.gate).saturating_sub(1));
+            modal.scroll = motion.position(modal.scroll, bound + 1, 8);
+        }
+        GateKind::Ask => {
+            let rows = modal.free_row() + 1;
+            modal.cursor = match motion {
+                Scroll::Key(Nav::Up) => (modal.cursor + rows - 1) % rows,
+                Scroll::Key(Nav::Down) => (modal.cursor + 1) % rows,
+                _ => motion.position(modal.cursor, rows, 8),
+            };
+        }
+    }
 }
 
 fn ask_key(modal: &mut GateModal, key: KeyEvent, plain: bool) -> GateKey {
-    let rows = modal.free_row() + 1;
     match key.code {
-        KeyCode::Up => {
-            modal.cursor = (modal.cursor + rows - 1) % rows;
-            GateKey::Changed
-        }
-        KeyCode::Down | KeyCode::Tab => {
-            modal.cursor = (modal.cursor + 1) % rows;
-            GateKey::Changed
-        }
-        KeyCode::Home => {
-            modal.cursor = 0;
-            GateKey::Changed
-        }
-        KeyCode::End => {
-            modal.cursor = modal.free_row();
+        KeyCode::Tab => {
+            modal.cursor = (modal.cursor + 1) % (modal.free_row() + 1);
             GateKey::Changed
         }
         KeyCode::Esc => GateKey::Send(GateAction::Dismiss),
@@ -728,8 +719,8 @@ pub(crate) fn gate_geometry(
     let chrome = 5 + usize::from(has_body) * 2 + usize::from(has_description);
     let description = description_len.clamp(1, MAX_DESCRIPTION_ROWS);
     let desired = chrome + usize::from(has_description) * description + body_len;
-    // The island lives strictly inside the transcript field viewport: below
-    // the notice band and above the composer and status lane, keeping
+    // The island lives strictly inside the transcript field viewport, above
+    // the notice band, the composer and status lane, keeping
     // gate-local notices, status facts and the suspended draft visible.
     let available = crate::state::field_height(rows);
     let width_probe = centered_island(cols, rows.max(8), panel_width(cols), 3, 0)?;
@@ -1496,7 +1487,7 @@ pub(crate) fn paint_gate_presented(
                 // truncation fact with the true totals.
                 let combined_len = description.len() + view.rows.len();
                 let max_start = combined_len.saturating_sub(geometry.body_rows);
-                modal.scroll_max.set(max_start);
+                modal.scroll_max.set(Some(max_start));
                 let start = modal.scroll.min(max_start);
                 let end_row = (start + geometry.body_rows).min(combined_len);
                 for offset in 0..geometry.body_rows.min(combined_len - start) {
@@ -1670,7 +1661,7 @@ pub(crate) fn paint_gate_exit(
     else {
         // Tiny terminals: a single static outcome band above the dock, keys
         // never advertised because there are none.
-        if let Some(row) = rows.checked_sub(5) {
+        if let Some(row) = crate::state::fallback_row(rows) {
             surface.fill(
                 Rect::new(0, row, cols, 1),
                 CellStyle {
@@ -1949,7 +1940,7 @@ fn sending_label(width: usize, glyph: GlyphTier) -> String {
 /// keeps the gate, its target, the keys, and the hidden-preview fact
 /// discoverable. Keys come first so they survive the clip.
 fn paint_gate_fallback(surface: &mut Surface<'_>, modal: &GateModal, theme: &Theme) {
-    let Some(row) = surface.height().checked_sub(5) else {
+    let Some(row) = crate::state::fallback_row(surface.height()) else {
         return;
     };
     let glyph = surface.glyph();
@@ -2545,14 +2536,8 @@ mod tests {
     fn island_stays_above_the_notice_band_and_dock() {
         for (cols, rows) in [(120, 34), (80, 24), (60, 20), (44, 16)] {
             let geometry = gate_geometry(cols, rows, 3, 40).expect("island fits");
-            // The island lives inside the field viewport: below the header
-            // and notice rows, above the status lane and the dock, so
-            // gate-local notices on the band stay visible while the gate is
-            // open (spec §3.3/§6.5).
-            assert!(
-                geometry.panel.y >= crate::state::FIELD_TOP,
-                "{cols}x{rows}: {geometry:?}"
-            );
+            // The long preview uses all field rows without covering feedback.
+            assert_eq!(geometry.panel.y, 0, "{cols}x{rows}: {geometry:?}");
             assert!(
                 geometry.panel.bottom() <= crate::state::field_end_for_height(rows),
                 "{cols}x{rows}: {geometry:?}"
@@ -2755,8 +2740,8 @@ mod tests {
                     }
                 }
                 // The island also stays inside the field viewport, so the
-                // notice band (row 0) and the status lane keep their cells.
-                assert!(geometry.panel.y >= 1, "{cols}x{rows}: {geometry:?}");
+                // composer-docked notice band and the status lane keep their cells.
+
                 assert!(
                     geometry.panel.bottom() <= crate::state::field_end_for_height(rows),
                     "{cols}x{rows}: {geometry:?}"
@@ -3490,9 +3475,9 @@ mod tests {
             .is_some_and(|notice| notice.contains("Enter never allows")));
         // The gate is still open and no action was sent by either key.
         assert!(modal.notice.is_some());
-        // The island never paints the notice row: geometry stays below it.
+        // The island never paints the composer-docked notice row: geometry stays above it.
         let geometry = gate_layout(&modal, 60, 20, GlyphTier::UnicodeSafe).expect("island fits");
-        assert_eq!(geometry.panel.y, 1);
+        assert!(geometry.panel.bottom() <= crate::state::notice_row_for_height(20));
     }
 
     #[test]

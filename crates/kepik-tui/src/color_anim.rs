@@ -586,7 +586,7 @@ impl ColorLuts {
                     .insert((from, to), ColorLut::new(from, to, capability));
             }
         }
-        // Rank 9 turn-completion hero: the toast pop-in eases the row-0 band
+        // Rank 9 turn-completion hero: the toast pop-in eases the docked band
         // fill (surface_container_low -> inverse_surface) and ink (on_surface
         // -> the outcome's stepped inverse voice) together on effects_default,
         // exactly like the rank-5/6 selected-row crossfade. Every pair is
@@ -1204,10 +1204,10 @@ pub(crate) fn hover_row_at(
     if view.model_picker.is_none() && view.inspector.is_none() {
         if let Some(palette) = view.palette.as_ref() {
             let (dock_x, dock_width) = crate::state::dock_bounds(cols);
-            let dock_y = crate::state::field_end_for_height(rows);
+            let dock_y = crate::state::dock_y_for_height(rows);
             if let Some(rect) = crate::palette::palette_rect(
                 cols,
-                dock_y.saturating_sub(crate::state::STATUS_ROWS),
+                dock_y.saturating_sub(crate::state::NOTICE_ROWS),
                 dock_x,
                 dock_width,
                 palette.visible_len(),

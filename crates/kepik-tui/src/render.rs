@@ -403,7 +403,7 @@ pub struct TerminalRenderer {
     /// The resolution ghost (`None` = no ghost). The app owns the hold timer.
     gate_exit: Option<crate::gate_modal::GateExit>,
     /// M3 Expressive rank 9: presentation-only turn-completion toast (the
-    /// transient hero band on row 0). `None` = no toast; the daemon notice
+    /// transient hero band above the composer). `None` = no toast; the daemon notice
     /// paints as usual. The app owns the dwell/dismiss timing and the springs.
     turn_toast: Option<TurnToastPaint>,
     /// Reusable ANSI emission scratch buffer, eliminating per-frame BufWriter
@@ -412,7 +412,7 @@ pub struct TerminalRenderer {
 }
 
 /// M3 Expressive rank 9 (signature moment #2): the transient turn-completion
-/// toast painted on row 0, overriding the daemon notice while active. It is
+/// toast painted above the composer, overriding the daemon notice while active. It is
 /// presentation-only chrome metadata (the daemon stop reason), never model
 /// output. `blend` is the pop-in spring value (0 = chrome rung, 1 = settled
 /// inverse band). The stop reason remains available in the Inspector after the
@@ -508,26 +508,26 @@ impl TerminalRenderer {
         self.turn_toast = toast;
     }
 
-    /// M3 Expressive rank 9: paint the transient turn-completion hero band on
-    /// row 0. The fill+ink pop-in eases over the rank-6 Oklab LUTs (chrome
-    /// rung -> inverse band, body ink -> stepped inverse voice); a missing
-    /// LUT (empty store or failed validation) paints the static inverse pair,
-    /// so the palette is never refused. Glyph+word always carries the outcome,
-    /// so monochrome (where the pair collapses to Reset) survives.
+    /// M3 Expressive rank 9: paint the transient turn-completion hero band
+    /// docked directly above the composer (exact composer `x` and `width`,
+    /// with matching left accent rail). The fill+ink pop-in eases over the
+    /// rank-6 Oklab LUTs (chrome rung -> inverse band, body ink -> stepped
+    /// inverse voice); a missing LUT (empty store or failed validation) paints
+    /// the static inverse pair, so the palette is never refused. Glyph+word
+    /// always carries the outcome, so monochrome survives.
     fn paint_turn_toast(
-        &mut self,
+        band: &mut [CellState],
+        color_luts: &crate::color_anim::ColorLuts,
         toast: &TurnToastPaint,
         theme: &Theme,
         capability: &CapabilityProfile,
     ) {
         let voice = toast.outcome.inverse_voice(theme);
-        let bg = self
-            .color_luts
+        let bg = color_luts
             .toast_bg()
             .map(|lut| lut.sample(toast.blend))
             .unwrap_or(theme.inverse_surface);
-        let fg = self
-            .color_luts
+        let fg = color_luts
             .toast_fg(voice)
             .map(|lut| lut.sample(toast.blend))
             .unwrap_or(voice);
@@ -536,8 +536,8 @@ impl TerminalRenderer {
             bg,
             ..CellStyle::default()
         };
-        let row = &mut self.back_buffer[crate::state::NOTICE_ROW];
-        row.fill(CellState::blank(band_style));
+        band.fill(CellState::blank(band_style));
+        band[0] = surface_left_rail(capability.glyph, band_style);
         // The daemon reason is chrome metadata: control bytes never paint and
         // the length stays bounded. Marty UX wave D4: the word comes from the
         // ONE shared badge builder (`chrome::stop_badge_word`) so the toast and
@@ -567,14 +567,15 @@ impl TerminalRenderer {
             };
             runs.push(("  Ctrl-End latest".to_owned(), hint_style));
         }
+        let content = &mut band[1..];
         let mut x = 0usize;
         for (text, style) in runs {
-            if x >= row.len() {
+            if x >= content.len() {
                 break;
             }
-            let layout = layout_text([(text.as_str(), style)], row.len() - x, false, None);
-            let painted = layout.rows[0].len().min(row.len() - x);
-            paint_row(row, x, &layout.rows[0][..painted]);
+            let layout = layout_text([(text.as_str(), style)], content.len() - x, false, None);
+            let painted = layout.rows[0].len().min(content.len() - x);
+            paint_row(content, x, &layout.rows[0][..painted]);
             x += painted;
         }
     }
@@ -583,13 +584,26 @@ impl TerminalRenderer {
         &mut self,
         view: &ViewState,
         notice: Option<&str>,
+        composer_panel: crate::surface::Rect,
         theme: &Theme,
         capability: &CapabilityProfile,
     ) {
-        // A single row owns top chrome. A gate's key feedback wins; ordinary
-        // notices and completion toasts stay suppressed during the decision.
+        // A single row docked directly above the composer owns notices/errors/toasts,
+        // constrained to the exact horizontal bounds of the composer panel.
+        // A gate's key feedback wins; ordinary notices and completion toasts
+        // stay suppressed during the decision.
+        let Some(notice_y) = composer_panel.y.checked_sub(crate::state::NOTICE_ROWS) else {
+            return;
+        };
+        let Some(band) = self
+            .back_buffer
+            .get_mut(notice_y)
+            .and_then(|row| row.get_mut(composer_panel.x..composer_panel.right()))
+            .filter(|band| !band.is_empty())
+        else {
+            return;
+        };
         let gate_notice = view.gate_modal.as_ref().and_then(|gate| gate.notice);
-        let row = &mut self.back_buffer[crate::state::NOTICE_ROW];
         if let Some(error) = view
             .latest_error
             .as_deref()
@@ -600,53 +614,79 @@ impl TerminalRenderer {
                 bg: theme.error_container,
                 ..CellStyle::default()
             };
-            row.fill(CellState::blank(style));
+            band.fill(CellState::blank(style));
+            band[0] = surface_left_rail(capability.glyph, style);
             // Keep the actionable cause (the tail) and the real recovery command.
-            let prefix = "! ERROR  ";
-            let hint = "see /info";
-            let available = row.len().saturating_sub(prefix.len() + hint.len() + 3);
-            let body = crate::chrome::ellipsize_tail(error, available);
-            let text = format!("{prefix}{body} · {hint}");
-            let layout = layout_text([(text.as_str(), style)], row.len(), false, None);
-            paint_row(row, 0, &layout.rows[0]);
+            let prefix = " ! ERROR  ";
+            let sep = if capability.glyph == GlyphTier::Ascii {
+                " / "
+            } else {
+                " · "
+            };
+            let hint = if band.len() < 40 {
+                "/info"
+            } else {
+                "see /info"
+            };
+            let content = &mut band[1..];
+            let available = content
+                .len()
+                .saturating_sub(prefix.len() + hint.len() + sep.width());
+            let body = crate::chrome::ellipsize_tail_glyph(error, available, capability.glyph);
+            let text = format!("{prefix}{body}{sep}{hint}");
+            let layout = layout_text([(text.as_str(), style)], content.len(), false, None);
+            paint_row(content, 0, &layout.rows[0]);
         } else if let Some(toast) = self
             .turn_toast
-            .clone()
+            .as_ref()
             .filter(|_| view.gate_modal.is_none())
         {
-            self.paint_turn_toast(&toast, theme, capability);
+            Self::paint_turn_toast(band, &self.color_luts, toast, theme, capability);
         } else if let Some(notice) = if view.gate_modal.is_some() {
             gate_notice
         } else {
             notice
         } {
-            let runs = crate::chrome::notice_runs(notice, theme, capability.glyph, row.len());
-            row.fill(CellState::blank(CellStyle {
+            let runs = crate::chrome::notice_runs(notice, theme, capability.glyph, band.len() - 1);
+            let Some(label) = runs.first() else { return };
+            band.fill(CellState::blank(CellStyle {
                 fg: theme.on_surface,
-                bg: theme.surface_container_low,
+                bg: label.style.bg,
                 ..CellStyle::default()
             }));
+            band[0] = surface_left_rail(
+                capability.glyph,
+                CellStyle {
+                    bold: false,
+                    ..label.style
+                },
+            );
+            let content = &mut band[1..];
             let mut x = 0;
             for run in runs {
-                if x >= row.len() {
+                if x >= content.len() {
                     break;
                 }
-                let layout =
-                    layout_text([(run.text.as_str(), run.style)], row.len() - x, false, None);
-                let painted = layout.rows[0].len().min(row.len() - x);
-                paint_row(row, x, &layout.rows[0][..painted]);
+                let layout = layout_text(
+                    [(run.text.as_str(), run.style)],
+                    content.len() - x,
+                    false,
+                    None,
+                );
+                let painted = layout.rows[0].len().min(content.len() - x);
+                paint_row(content, x, &layout.rows[0][..painted]);
                 x += painted;
             }
         } else if let Some(owner) = view.owner.as_deref() {
             let width = owner.width();
-            if width > 0 && width < row.len() {
+            if width > 0 && width <= band.len() {
                 let style = CellStyle {
                     fg: theme.on_surface_variant,
                     ..CellStyle::default()
                 };
                 let layout = layout_text([(owner, style)], width, false, None);
-                let x = row.len() - width - 1;
-                paint_row(row, x, &layout.rows[0]);
+                let x = band.len().saturating_sub(width);
+                paint_row(band, x, &layout.rows[0]);
             }
         }
     }
@@ -754,7 +794,7 @@ impl TerminalRenderer {
         let dock_y = composer.panel.y;
         let status_row = usize::from(rows).saturating_sub(crate::state::STATUS_ROWS);
         let field_top = view_state.field_top();
-        let field_end = dock_y;
+        let field_end = crate::state::field_end_for_height(usize::from(rows));
         let viewport_height = view_state
             .viewport_height
             .min(field_end.saturating_sub(field_top));
@@ -1202,7 +1242,7 @@ impl TerminalRenderer {
         }
 
         if !tiny {
-            self.paint_notice_band(view_state, notice, theme, capability);
+            self.paint_notice_band(view_state, notice, composer.panel, theme, capability);
         }
 
         // Modal surfaces composite above the field, lowest first: picker,
@@ -1257,13 +1297,13 @@ impl TerminalRenderer {
                 && view_state.inspector.is_none()
             {
                 if let Some(palette) = view_state.palette.as_ref() {
-                    // End above the status row so a refusal reason stays
+                    // End above the notice row so a refusal reason stays
                     // visible above the dock.
                     let mut surface =
                         Surface::new(&mut self.back_buffer, cols as usize, capability.glyph);
                     if let Some(rect) = crate::palette::palette_rect(
                         cols as usize,
-                        dock_y.saturating_sub(crate::state::STATUS_ROWS),
+                        dock_y.saturating_sub(crate::state::NOTICE_ROWS),
                         dock_x,
                         dock_width,
                         palette.visible_len(),
@@ -1286,7 +1326,7 @@ impl TerminalRenderer {
                         crate::palette::paint_palette_fallback(
                             &mut surface,
                             palette,
-                            dock_y.saturating_sub(crate::state::STATUS_ROWS + 1),
+                            dock_y.saturating_sub(crate::state::NOTICE_ROWS + 1),
                             theme,
                         );
                     }
@@ -2489,7 +2529,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_and_scrollbar_end_at_the_composer_at_40_80_120_columns() {
+    fn transcript_and_scrollbar_end_above_the_notice_band_at_40_80_120_columns() {
         let theme = Theme::select_mode(crate::theme::ThemeMode::Dark).unwrap();
         for cols in [40, 80, 120] {
             const RECORDS: usize = 40;
@@ -2515,7 +2555,7 @@ mod tests {
             view.max_scroll_offset = RECORDS - view.viewport_height;
             view.scroll_offset = 0;
             assert_eq!(view.viewport_height, 17);
-            assert_eq!(view.field_top(), 1);
+            assert_eq!(view.field_top(), 0);
             let mut renderer = TerminalRenderer::new(cols, 24);
             let mut screen = AnsiScreen::new(usize::from(cols), 24);
             screen.replay(&render_frame(
@@ -2524,11 +2564,11 @@ mod tests {
                 &ComposerDraft::new(),
                 "daemon",
             ));
-            assert_eq!(screen.row_text(0).trim(), "");
             assert!(
-                screen.row_text(1).starts_with("▐") && screen.row_text(1).contains("record-00")
+                screen.row_text(0).starts_with("▐") && screen.row_text(0).contains("record-00")
             );
-            assert!(screen.row_text(17).contains("record-16"));
+            assert!(screen.row_text(16).contains("record-16"));
+            assert_eq!(screen.row_text(17).trim(), "");
             assert!(!screen.row_text(18).contains("record-17"));
             for y in 0..24u16 {
                 let edge = &screen.cells[usize::from(y)][usize::from(cols - 1)].content;
@@ -2536,7 +2576,7 @@ mod tests {
                 let hit = crate::scrollbar::scrollbar_hit_test(&view, y, cols - 1, cols, 24);
                 assert_eq!(
                     hit,
-                    (1..18).contains(&usize::from(y)),
+                    (0..17).contains(&usize::from(y)),
                     "{cols} columns, row {y}"
                 );
                 assert_eq!(painted, hit, "{cols} columns, row {y}");
@@ -2548,8 +2588,8 @@ mod tests {
                     24
                 ));
             }
-            assert_eq!(view.scrollbar_drag_offset(0), None);
-            assert_eq!(view.scrollbar_drag_offset(1), Some(0));
+            assert_eq!(view.scrollbar_drag_offset(0), Some(0));
+            assert_eq!(view.scrollbar_drag_offset(17), None);
         }
     }
 
@@ -2577,17 +2617,17 @@ mod tests {
             ] {
                 assert_eq!(
                     (panel.y, panel.bottom()),
-                    (1, 11),
+                    (0, 10),
                     "{name} at {cols} columns"
                 );
             }
-            // The palette keeps its intentional one-row gap above the dock.
-            // At this height a long list can use the first transcript row.
+            // The palette sits directly above the composer-docked notice band
+            // and can use the top transcript row (row 0).
             let (dock_x, dock_width) = crate::state::dock_bounds(cols);
             let palette = crate::palette::palette_rect(cols, 10, dock_x, dock_width, 100).unwrap();
             assert_eq!(
                 (palette.y, palette.bottom()),
-                (1, 10),
+                (0, 10),
                 "palette at {cols} columns"
             );
         }
@@ -2598,9 +2638,11 @@ mod tests {
         let theme = Theme::select_mode(crate::theme::ThemeMode::Dark).unwrap();
         let capability = test_capability();
         let draft = ComposerDraft::from("unsent draft");
-        for cols in [40, 80, 120] {
+        for cols in [40, 80, 120, 161] {
             let mut view = view_with_gate(cols, false);
             view.owner = Some("local owner".into());
+            let composer = super::ComposerGeometry::for_size(cols, 24);
+            let notice_y = composer.panel.y - 1;
             let mut renderer = TerminalRenderer::new(cols, 24);
             let mut screen = AnsiScreen::new(usize::from(cols), 24);
             let render = |renderer: &mut TerminalRenderer,
@@ -2626,13 +2668,43 @@ mod tests {
                     .unwrap();
                 screen.replay(&output);
                 screen.assert_matches(renderer);
-                screen.row_text(0)
+                // The half-block rail uses the terminal background. From the
+                // next cell through the right edge, the fill must be continuous.
+                if notice.is_some() {
+                    let cells =
+                        &renderer.back_buffer[notice_y][composer.panel.x..composer.panel.right()];
+                    assert_eq!(cells[0].style.bg, crossterm::style::Color::Reset);
+                    assert_grapheme(renderer, composer.panel.x, notice_y, "▐");
+                    assert_ne!(cells[1].style.bg, crossterm::style::Color::Reset);
+                    assert!(cells[1..]
+                        .iter()
+                        .all(|cell| cell.style.bg == cells[1].style.bg));
+                }
+                // Zero overflow outside composer_rect.x..composer_rect.right().
+                for x in 0..composer.panel.x {
+                    assert_eq!(
+                        renderer.back_buffer[notice_y][x].style.bg,
+                        crossterm::style::Color::Reset,
+                        "left overflow at col {x} ({cols} cols)"
+                    );
+                }
+                for x in composer.panel.right()..usize::from(cols) {
+                    assert_eq!(
+                        renderer.back_buffer[notice_y][x].style.bg,
+                        crossterm::style::Color::Reset,
+                        "right overflow at col {x} ({cols} cols)"
+                    );
+                }
+                screen.row_text(notice_y)
             };
             assert!(render(&mut renderer, &mut screen, &view, None)
                 .trim_end()
                 .ends_with("local owner"));
             let notice = Some("daemon notice");
-            assert!(render(&mut renderer, &mut screen, &view, notice).contains("daemon notice"));
+            let band = render(&mut renderer, &mut screen, &view, notice);
+            assert!(band.contains("daemon notice"));
+            assert_grapheme(&renderer, composer.panel.x, notice_y, "▐");
+            assert!(screen.row_text(0).contains("user lane text"));
             renderer.set_turn_toast(Some(super::TurnToastPaint {
                 outcome: crate::tool_grouping::Outcome::Ok,
                 reason: "done".into(),
@@ -2641,12 +2713,14 @@ mod tests {
             }));
             let band = render(&mut renderer, &mut screen, &view, notice);
             assert!(band.contains("STOP done") && !band.contains("daemon notice"));
+            assert_grapheme(&renderer, composer.panel.x, notice_y, "▐");
             view.latest_error = Some("Readable failure".into());
-            assert!(render(&mut renderer, &mut screen, &view, notice)
-                .starts_with("! ERROR  Readable failure"));
+            let band = render(&mut renderer, &mut screen, &view, notice);
+            assert!(band.contains("! ERROR  Readable failure"), "{band}");
+            assert_grapheme(&renderer, composer.panel.x, notice_y, "▐");
             view.gate_modal = view_with_gate(cols, true).gate_modal;
             // With no local gate feedback, the error remains visible and the toast is suppressed.
-            assert!(render(&mut renderer, &mut screen, &view, notice).starts_with("! ERROR"));
+            assert!(render(&mut renderer, &mut screen, &view, notice).contains("! ERROR"));
             view.gate_modal.as_mut().unwrap().notice = Some("Enter never allows");
             let band = render(&mut renderer, &mut screen, &view, notice);
             assert!(
@@ -2686,24 +2760,33 @@ mod tests {
             .unwrap();
         let mut screen = AnsiScreen::new(80, 24);
         screen.replay(&output);
-        let visible = screen.row_text(0);
-        assert!(
-            visible.starts_with("! ERROR  Readable failure"),
-            "{visible}"
-        );
+        let composer = super::ComposerGeometry::for_size(80, 24);
+        let notice_y = composer.panel.y - 1;
+        let visible = screen.row_text(notice_y);
+        assert!(visible.contains("! ERROR  Readable failure"), "{visible}");
         assert!(visible.contains("see /info"), "{visible}");
         assert!(visible.contains("still safe"));
-        // Row 0 is the notice/error band: a hard error owns it outright, so
-        // the incidental daemon notice is suppressed while the failure reason
-        // is shown (the reason is never hidden behind a status notice).
-        assert!(!screen.row_text(0).contains("incidental notice"));
+        // The composer-docked notice/error band owns row `composer.panel.y - 1`:
+        // a hard error owns it outright, so the incidental daemon notice is
+        // suppressed while the failure reason is shown.
+        assert!(!visible.contains("incidental notice"));
+        assert!(screen.row_text(0).trim().is_empty());
         // The hard error band is an R3 error_container surface with
-        // on_error_container ink (spec §6.7), not error ink on Reset.
+        // on_error_container ink (spec §6.7), constrained to composer bounds.
         assert_eq!(
-            renderer.back_buffer[0][0].style.fg,
+            renderer.back_buffer[notice_y][composer.panel.x].style.fg,
             theme.on_error_container
         );
-        assert_eq!(renderer.back_buffer[0][0].style.bg, theme.error_container);
+        assert_eq!(
+            renderer.back_buffer[notice_y][composer.panel.x + 1]
+                .style
+                .bg,
+            theme.error_container
+        );
+        assert_eq!(
+            renderer.back_buffer[notice_y][0].style.bg,
+            crossterm::style::Color::Reset
+        );
         assert!(screen.row_text(view.dock_y() + 1).contains("unsent draft"));
         screen.assert_matches(&renderer);
     }
@@ -2719,14 +2802,13 @@ mod tests {
         let output = render_frame(&mut renderer, &view, &ComposerDraft::new(), "connected");
         screen.replay(&output);
         screen.assert_matches(&renderer);
-        // User polish: row 0 stays blank/clean when idle (no persistent "kern" brand).
-        assert_eq!(screen.row_text(0).trim(), "");
-        // The field begins below the notice band (spec §3.6); the rail is
-        // pinned to column 0 even on a plain assistant row.
-        assert_eq!(screen.row_text(1).trim(), "▐  resumed transcript");
+        // Transcript starts cleanly at row 0 (notices dock above the composer);
+        // the rail is pinned to column 0 even on a plain assistant row.
+        assert_eq!(screen.row_text(0).trim(), "▐  resumed transcript");
+        assert_eq!(screen.row_text(1).trim(), "");
         assert_eq!(screen.row_text(2).trim(), "");
         assert_eq!(screen.row_text(4).trim(), "");
-        assert_eq!(screen.cells[1][3].style.bg, crossterm::style::Color::Reset);
+        assert_eq!(screen.cells[0][3].style.bg, crossterm::style::Color::Reset);
     }
 
     /// M3 Expressive rank 4 (attributes): a markdown link paints in the
@@ -2892,15 +2974,15 @@ mod tests {
             let runs = printed_runs(&output, 20, 24);
             let transcript = runs
                 .iter()
-                .filter(|((_, y), _)| *y == 1)
+                .filter(|((_, y), _)| *y == 0)
                 .map(|(_, text)| text.as_str())
                 .collect::<String>();
             assert_eq!(transcript.contains('界'), expected);
             assert!(!transcript.contains('z'));
             if expected {
-                assert_grapheme(&renderer, 18, 1, "界");
+                assert_grapheme(&renderer, 18, 0, "界");
                 assert_eq!(
-                    renderer.back_buffer[1][19].content,
+                    renderer.back_buffer[0][19].content,
                     super::CellContent::Continuation
                 );
                 assert!(
@@ -2908,7 +2990,7 @@ mod tests {
                     "continuation was emitted: {transcript:?}"
                 );
             } else {
-                assert_grapheme(&renderer, 19, 1, " ");
+                assert_grapheme(&renderer, 19, 0, " ");
             }
         }
     }
@@ -2923,33 +3005,33 @@ mod tests {
         // The rail owns column 0; the wide header starts after the gutter.
         assert!(runs
             .iter()
-            .any(|(position, text)| *position == (0, 1) && text == "▐  "));
+            .any(|(position, text)| *position == (0, 0) && text == "▐  "));
         assert!(runs
             .iter()
-            .any(|(position, text)| *position == (3, 1) && text == "界x"));
+            .any(|(position, text)| *position == (3, 0) && text == "界x"));
 
         let narrow = view_with_spans(20, vec![span("a")]);
         let output = render_frame(&mut renderer, &narrow, &draft, "daemon");
-        assert_grapheme(&renderer, 3, 1, "a");
-        assert_grapheme(&renderer, 4, 1, " ");
-        assert_grapheme(&renderer, 5, 1, " ");
+        assert_grapheme(&renderer, 3, 0, "a");
+        assert_grapheme(&renderer, 4, 0, " ");
+        assert_grapheme(&renderer, 5, 0, " ");
         let runs = printed_runs(&output, 20, 24);
         assert!(runs
             .iter()
-            .any(|(position, text)| *position == (3, 1) && text == "a"));
+            .any(|(position, text)| *position == (3, 0) && text == "a"));
         assert!(runs
             .iter()
-            .any(|(position, text)| *position == (4, 1) && text == "  "));
+            .any(|(position, text)| *position == (4, 0) && text == "  "));
 
         let shifted = view_with_spans(20, vec![span("a界")]);
         let output = render_frame(&mut renderer, &shifted, &draft, "daemon");
         let runs = printed_runs(&output, 20, 24);
         assert!(runs
             .iter()
-            .any(|(position, text)| *position == (4, 1) && text == "界"));
-        assert_grapheme(&renderer, 4, 1, "界");
+            .any(|(position, text)| *position == (4, 0) && text == "界"));
+        assert_grapheme(&renderer, 4, 0, "界");
         assert_eq!(
-            renderer.back_buffer[1][5].content,
+            renderer.back_buffer[0][5].content,
             super::CellContent::Continuation
         );
         assert!(render_frame(&mut renderer, &shifted, &draft, "daemon").is_empty());
@@ -2962,15 +3044,15 @@ mod tests {
         let view = view_with_spans(20, vec![span("e"), second, span("\u{200d}💻x")]);
         let mut renderer = TerminalRenderer::new(20, 24);
         let output = render_frame(&mut renderer, &view, &ComposerDraft::new(), "daemon");
-        assert_grapheme(&renderer, 3, 1, "e\u{301}");
-        assert_grapheme(&renderer, 4, 1, "👩\u{200d}💻");
+        assert_grapheme(&renderer, 3, 0, "e\u{301}");
+        assert_grapheme(&renderer, 4, 0, "👩\u{200d}💻");
         assert_eq!(
-            renderer.back_buffer[1][5].content,
+            renderer.back_buffer[0][5].content,
             super::CellContent::Continuation
         );
-        assert_grapheme(&renderer, 6, 1, "x");
-        assert!(!renderer.back_buffer[1][3].style.bold);
-        assert!(renderer.back_buffer[1][4].style.bold);
+        assert_grapheme(&renderer, 6, 0, "x");
+        assert!(!renderer.back_buffer[0][3].style.bold);
+        assert!(renderer.back_buffer[0][4].style.bold);
         let runs = printed_runs(&output, 20, 24);
         assert!(runs.iter().any(|(_, text)| text.ends_with("e\u{301}")));
         assert!(runs.iter().any(|(_, text)| text == "👩\u{200d}💻"));
@@ -2989,9 +3071,9 @@ mod tests {
         printed_runs(&output, 80, 24);
         // The rail owns column 0; the marker cell is blanked rather than
         // painted raw (a control marker must never reach the terminal).
-        assert_grapheme(&renderer, 0, 1, "▐");
-        assert_grapheme(&renderer, 1, 1, " ");
-        assert_grapheme(&renderer, 4, 1, "\u{fffd}");
+        assert_grapheme(&renderer, 0, 0, "▐");
+        assert_grapheme(&renderer, 1, 0, " ");
+        assert_grapheme(&renderer, 4, 0, "\u{fffd}");
         assert_grapheme(&renderer, 8, 20, "\u{fffd}");
         assert!(String::from_utf8(output).unwrap().contains('\u{fffd}'));
         assert_eq!(view.wrapped_lines[0].spans[0].text, payload);
@@ -3197,8 +3279,7 @@ mod tests {
         let output = render_frame(&mut renderer, &view, &draft, "daemon");
         printed_runs(&output, 20, 24);
         assert_eq!(renderer.back_buffer[0][0].style.bg, Color::Reset);
-        assert_eq!(renderer.back_buffer[1][0].style.bg, Color::Reset);
-        for cell in &renderer.back_buffer[1][1..] {
+        for cell in &renderer.back_buffer[0][1..] {
             assert_eq!(cell.style.bg, theme.surface_container_low);
         }
         // Marty UX wave D4 + user polish: the slim status lane owns the LAST
@@ -3294,7 +3375,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            renderer.back_buffer[1][5].content,
+            renderer.back_buffer[0][5].content,
             super::CellContent::Grapheme("x".into())
         );
     }
@@ -3357,12 +3438,14 @@ mod tests {
             .render_with_writer(&mut output, frame(Some(unsafe_notice)))
             .unwrap();
         let runs = printed_runs(&output, 20, 8);
-        // The notice is one severity-marked band; control bytes are dropped
-        // rather than painted as replacement glyphs. The notice band is row 0
-        // (spec §3.6): there is no header lane above it.
+        let composer = super::ComposerGeometry::for_size(20, 8);
+        let notice_y = composer.panel.y - 1;
+        // The notice is one severity-marked band docked directly above the
+        // composer with exact composer bounds; control bytes are dropped
+        // rather than painted as replacement glyphs.
         let notice_row = runs
             .iter()
-            .filter(|((_, y), _)| *y == 0)
+            .filter(|((_, y), _)| *y == notice_y)
             .map(|(_, text)| text.as_str())
             .collect::<String>();
         assert!(
@@ -3379,11 +3462,22 @@ mod tests {
         );
         assert!(!output.windows(2).any(|bytes| bytes == b"\x1b]"));
         assert_eq!(renderer.last_cursor_position, Some((8, 4)));
-        // The notice row is a severity-toned band (spec §6.7): this notice
-        // classifies as Info, so it rides the info soft wash.
-        assert!(renderer.back_buffer[0]
-            .iter()
-            .all(|cell| cell.style.bg == theme.info_soft));
+        // The notice row is a severity-toned band (spec §6.7) constrained
+        // to exact composer bounds with matching left rail and zero overflow.
+        assert_grapheme(&renderer, composer.panel.x, notice_y, "▐");
+        assert!(
+            renderer.back_buffer[notice_y][composer.panel.x + 1..composer.panel.right()]
+                .iter()
+                .all(|cell| cell.style.bg == theme.info_soft)
+        );
+        assert_eq!(
+            renderer.back_buffer[notice_y][0].style.bg,
+            crossterm::style::Color::Reset
+        );
+        assert_eq!(
+            renderer.back_buffer[notice_y][19].style.bg,
+            crossterm::style::Color::Reset
+        );
         let mut unchanged = Vec::new();
         renderer
             .render_with_writer(&mut unchanged, frame(Some(unsafe_notice)))
@@ -3395,7 +3489,7 @@ mod tests {
             .unwrap();
         assert!(!cleared.is_empty());
         printed_runs(&cleared, 20, 8);
-        assert!(renderer.back_buffer[0].iter().all(
+        assert!(renderer.back_buffer[notice_y].iter().all(
             |cell| matches!(&cell.content, super::CellContent::Grapheme(text) if text == " ")
         ));
         assert_eq!(draft.as_str(), "draft");
@@ -3531,7 +3625,7 @@ mod tests {
             } else {
                 assert!(runs
                     .iter()
-                    .any(|((_, y), text)| *y == 1 && text.contains("transcript survives resize")));
+                    .any(|((_, y), text)| *y == 0 && text.contains("transcript survives resize")));
                 assert!(runs
                     .iter()
                     .any(|((_, y), text)| *y == 19 && text.contains("draft survives resize")));
@@ -3646,8 +3740,8 @@ mod tests {
         screen.replay(b"\x1b[48;2;91;32;17m");
         screen.replay(&output);
         screen.assert_matches(&renderer);
-        assert!(screen.row_text(1).contains("assistant reply"));
-        for cell in &screen.cells[1] {
+        assert!(screen.row_text(0).contains("assistant reply"));
+        for cell in &screen.cells[0] {
             assert_eq!(
                 cell.style.bg,
                 crossterm::style::Color::Reset,
@@ -5128,16 +5222,15 @@ mod tests {
                 .map(|(_, text)| text.as_str())
                 .collect::<String>()
         };
-        let island: String = (2..20).map(row).collect();
+        let island: String = (0..view_state.notice_row()).map(row).collect();
         assert!(island.contains("APPROVAL"), "{island}");
         assert!(island.contains("cargo test --workspace"), "{island}");
-        // The status lane (dock_y - 1 = 20) and the dock itself are never
-        // covered; the notice queues while the gate is open.
-        for y in 20..24 {
+        // Gate feedback, draft and status all stay outside the island.
+        for y in view_state.notice_row()..24 {
             assert!(!row(y).contains("APPROVAL"), "island leaked onto row {y}");
         }
         assert!(
-            !row(0).contains("incidental"),
+            !row(view_state.notice_row()).contains("incidental"),
             "notice painted while the gate was open"
         );
     }
@@ -5154,7 +5247,7 @@ mod tests {
         let mut renderer = TerminalRenderer::new(80, 24);
         render_frame(&mut renderer, &view, &draft, "daemon");
         assert_eq!(
-            renderer.back_buffer[1][1].style.bg,
+            renderer.back_buffer[0][1].style.bg,
             theme.surface_container_low
         );
 
@@ -5167,7 +5260,7 @@ mod tests {
             35,
         );
         assert_eq!(
-            scrimmed.back_buffer[1][1].style.bg, expected,
+            scrimmed.back_buffer[0][1].style.bg, expected,
             "owned fill was not scrimmed while a modal is open"
         );
         // The blend is deterministic: the same state renders to the same bytes.
@@ -5558,8 +5651,9 @@ mod tests {
             );
         }
         assert_eq!(view.dock_y(), 18);
+        assert_eq!(view.notice_row(), 17);
         assert_eq!(view.status_row(), 23);
-        assert_eq!(view.field_end(), 18);
+        assert_eq!(view.field_end(), 17);
         assert!(
             !screen[18].contains("ctx"),
             "the dock's first row must not hold the lane: {:?}",
@@ -5732,7 +5826,13 @@ mod tests {
         for rows in 8..=30u16 {
             let mut view = ViewState::new(80, rows);
             view.open_help("");
-            let text = live_screen(&view, &ComposerDraft::new(), 80, rows).join("\n");
+            view.latest_error = Some("failure".into());
+            let frame = live_screen(&view, &ComposerDraft::new(), 80, rows);
+            assert!(
+                frame[view.notice_row()].contains("ERROR"),
+                "help covers error at {rows} rows"
+            );
+            let text = frame[..view.notice_row()].join("\n");
             assert!(text.contains("HELP"), "help rows={rows}\n{text}");
 
             for tab in [
@@ -5952,8 +6052,13 @@ mod tb_responsive_tests {
             "the actionable cause must survive at 60 columns: {output}"
         );
         assert!(
-            output.contains("…"),
-            "the truncation must be visible, not silent: {output}"
+            output.contains('~'),
+            "the ASCII truncation marker must be visible, not silent: {output}"
+        );
+        let unicode = frame(60, 24, GlyphTier::UnicodeSafe, Some(cause));
+        assert!(
+            unicode.contains("relative URL without a base") && unicode.contains('…'),
+            "the Unicode truncation marker must survive at 60 columns: {unicode}"
         );
     }
 

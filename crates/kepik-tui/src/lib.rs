@@ -58,6 +58,7 @@ pub mod python_history;
 pub(crate) mod recovery_input;
 pub mod reducer;
 pub mod render;
+mod scroll;
 pub mod scrollbar;
 pub(crate) mod session_switcher;
 pub mod sessions;

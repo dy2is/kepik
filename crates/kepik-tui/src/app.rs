@@ -8,6 +8,7 @@ use crate::daemon_client::{DaemonClient, ReconnectAttempt};
 use crate::history::load_python_history;
 use crate::input::*;
 use crate::notices::*;
+use crate::scroll::{self, Scroll};
 use crate::scrollbar::scrollbar_hit_test;
 use crate::sessions::*;
 use crate::theme_reload::*;
@@ -1187,7 +1188,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     // from the reducer's live terminal-edge signal; dismissed on turn_start /
     // disconnect / gate open / newer notice (event-driven under deterministic
     // mode) or after the live dwell. The last notice snapshot lets a newer
-    // daemon notice win the row-0 band over an aging toast.
+    // daemon notice win the docked band over an aging toast.
     let mut turn_toast: Option<TurnToastState> = None;
     let mut last_notice_snapshot: Option<String> = None;
     let mut pending_chat_request: Option<PendingSend> = None;
@@ -2449,14 +2450,27 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 _ => InputAction::Ignore,
             };
             match (action, event) {
+                // Editors keep caret keys. Draft arrows can recall history.
+                (InputAction::Key(key), _)
+                    if view_state.modal_open()
+                        && Scroll::key(key.code).is_some_and(|motion| {
+                            scroll::dispatch(&mut view_state, motion, gate_exit.is_some())
+                        }) =>
+                {
+                    needs_render = true;
+                }
                 (InputAction::JumpEnd, _) => {
                     // Keep local navigation out of find, gate, and model-picker
                     // modes; Ctrl-End must never edit the composer or send RPC.
-                    if view_state.model_picker.is_none()
+                    if !view_state.modal_open()
                         && !find_input.is_active()
                         && reducer.pending_gate.is_none()
                     {
-                        view_state.jump_end();
+                        scroll::dispatch(
+                            &mut view_state,
+                            Scroll::Key(PickerNavigation::End),
+                            gate_exit.is_some(),
+                        );
                         needs_render = true;
                     }
                 }
@@ -2834,12 +2848,6 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             view_state.help_escape();
                             daemon_notice = None;
                         }
-                        KeyCode::Up => view_state.help_scroll_up(),
-                        KeyCode::Down => view_state.help_scroll_down(),
-                        KeyCode::PageUp => view_state.help_page_up(),
-                        KeyCode::PageDown => view_state.help_page_down(),
-                        KeyCode::Home => view_state.help_home(),
-                        KeyCode::End => view_state.help_end(),
                         KeyCode::Backspace => view_state.help_backspace(),
                         KeyCode::Char(character)
                             if !key
@@ -2858,12 +2866,6 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     let mut close = false;
                     if let Some(picker) = view_state.model_picker.as_mut() {
                         match key.code {
-                            KeyCode::Up => picker.move_up(),
-                            KeyCode::Down => picker.move_down(),
-                            KeyCode::PageUp => picker.page_up(8),
-                            KeyCode::PageDown => picker.page_down(8),
-                            KeyCode::Home => picker.home(),
-                            KeyCode::End => picker.end(),
                             KeyCode::Backspace => picker.backspace_query(),
                             KeyCode::Esc => {
                                 // Esc peels one layer: clear a filter first,
@@ -2981,20 +2983,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 (InputAction::Key(key), _)
                     if view_state.palette.is_some()
                         && reducer.pending_gate.is_none()
-                        && matches!(
-                            key.code,
-                            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Esc
-                        ) =>
+                        && matches!(key.code, KeyCode::Tab | KeyCode::Esc) =>
                 {
                     let action = view_state.palette.as_mut().map(|palette| match key.code {
-                        KeyCode::Up => {
-                            palette.move_up();
-                            crate::palette::PaletteAction::Handled
-                        }
-                        KeyCode::Down => {
-                            palette.move_down();
-                            crate::palette::PaletteAction::Handled
-                        }
                         KeyCode::Tab => palette.tab(),
                         _ => crate::palette::PaletteAction::Close,
                     });
@@ -3762,14 +3753,6 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         }
                         needs_render = true;
                     }
-                    KeyCode::PageUp => {
-                        view_state.page_up();
-                        needs_render = true;
-                    }
-                    KeyCode::PageDown => {
-                        view_state.page_down();
-                        needs_render = true;
-                    }
                     KeyCode::Up | KeyCode::Down
                         if key.modifiers.is_empty()
                             && !find_input.is_active()
@@ -3805,24 +3788,19 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                 false
                             };
                             if !used_history && input_buffer.is_empty() {
-                                if upward {
-                                    view_state.scroll_up(1);
-                                } else {
-                                    view_state.scroll_down(1);
+                                if let Some(motion) = Scroll::key(key.code) {
+                                    scroll::dispatch(&mut view_state, motion, gate_exit.is_some());
                                 }
                             }
                         }
                         needs_render = true;
                     }
-                    KeyCode::Up => {
-                        view_state.scroll_up(1);
-                        needs_render = true;
+                    _ => {
+                        if let Some(motion) = Scroll::key(key.code) {
+                            scroll::dispatch(&mut view_state, motion, gate_exit.is_some());
+                            needs_render = true;
+                        }
                     }
-                    KeyCode::Down => {
-                        view_state.scroll_down(1);
-                        needs_render = true;
-                    }
-                    _ => {}
                 },
                 (_, Event::Paste(text)) if view_state.gate_modal.is_some() => {
                     if let Some(modal) = view_state
@@ -3871,12 +3849,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     // hit-testing; coalesced Moves already collapsed to the
                     // latest position, and the hit re-resolves every loop.
                     last_pointer = Some((mouse.column, mouse.row));
-                    // One shared predicate for paint and pointer (spec §6.12):
-                    // while any modal is open the scrollbar is not painted and
-                    // wheel and drag events are ignored, so a pointer can
-                    // never scroll content underneath a gate. The gate-exit
-                    // ghost hides the scrollbar too, so it is routed here as
-                    // well: a click on the hidden column must not page.
+                    // Clicks and drags require a painted scrollbar. Wheel
+                    // events follow the same foreground route as navigation keys.
                     let scrollbar_is_visible =
                         scrollbar_painted(&view_state, cols, rows, gate_exit.is_some());
                     let on_scrollbar =
@@ -3897,9 +3871,10 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         MouseEventKind::ScrollDown if on_dock => {
                             input_buffer.scroll_draft(composer.text.w, DraftDirection::Down);
                         }
-                        MouseEventKind::ScrollUp if scrollbar_is_visible => view_state.scroll_up(3),
-                        MouseEventKind::ScrollDown if scrollbar_is_visible => {
-                            view_state.scroll_down(3)
+                        kind @ (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {
+                            if let Some(motion) = Scroll::wheel(kind) {
+                                scroll::dispatch(&mut view_state, motion, gate_exit.is_some());
+                            }
                         }
                         MouseEventKind::Down(crossterm::event::MouseButton::Left)
                             if on_scrollbar && scrollbar_is_visible =>
@@ -5405,5 +5380,221 @@ mod tests {
                 .contains("STOP"));
             }
         }
+    }
+
+    fn overflowing_transcript_view() -> crate::ViewState {
+        let theme = crate::Theme::load();
+        let mut view = crate::ViewState::new(80, 24);
+        for i in 0..40 {
+            view.push_turn(format!("transcript line {i}"), false, &theme);
+        }
+        view.jump_home();
+        view.scroll_down(10);
+        view
+    }
+
+    #[test]
+    fn unified_scroll_honors_editor_recovery_and_palette_focus() {
+        let mut view = overflowing_transcript_view();
+        let before = view.scroll_offset;
+        view.palette = Some(crate::palette::Palette::new());
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(view.palette.as_ref().unwrap().selected, 3);
+        scroll::dispatch(&mut view, Scroll::key(KeyCode::Up).unwrap(), false);
+        assert_eq!(view.palette.as_ref().unwrap().selected, 2);
+        scroll::dispatch(&mut view, Scroll::WheelUp, false);
+        assert_eq!(view.palette.as_ref().unwrap().selected, 0);
+        assert_eq!(view.scroll_offset, before);
+        view.resize(18, 7, &crate::Theme::load());
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(view.palette.as_ref().unwrap().selected, 0);
+        view.resize(80, 24, &crate::Theme::load());
+        view.palette = None;
+        let before_edit = view.scroll_offset;
+        let mut inspector = crate::inspector::Inspector::new(crate::inspector::InspectorTab::Queue);
+        inspector.editing = Some(crate::inspector::QueueEdit {
+            qid: "q0".into(),
+            draft: ComposerDraft::from("draft"),
+        });
+        view.queue_items = (0..6)
+            .map(|i| json!({"qid": format!("q{i}"), "text": "queued"}))
+            .collect();
+        view.inspector = Some(inspector);
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(view.inspector.as_ref().unwrap().selected, 0);
+        assert_eq!(view.scroll_offset, before_edit);
+    }
+
+    #[test]
+    fn unified_scroll_routes_mouse_wheel_to_help_without_leaking_to_transcript() {
+        let mut view = overflowing_transcript_view();
+        let before_transcript = view.scroll_offset;
+        view.open_help("");
+
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        let scrolled = view.help.as_ref().unwrap().scroll_offset;
+        assert_eq!(scrolled, 3);
+        assert_eq!(
+            view.scroll_offset, before_transcript,
+            "Help wheel scroll must never leak to Transcript"
+        );
+
+        scroll::dispatch(&mut view, Scroll::WheelUp, false);
+        assert_eq!(view.help.as_ref().unwrap().scroll_offset, 0);
+        assert_eq!(view.scroll_offset, before_transcript);
+    }
+
+    #[test]
+    fn unified_scroll_routes_mouse_wheel_to_inspector_without_leaking_to_transcript() {
+        let mut view = overflowing_transcript_view();
+        let before_transcript = view.scroll_offset;
+        view.queue_items = (0..12)
+            .map(|i| json!({"qid": format!("q{i}"), "text": format!("queued {i}"), "state": "queued"}))
+            .collect();
+        let inspector = crate::inspector::Inspector::new(crate::inspector::InspectorTab::Queue);
+        view.inspector = Some(inspector);
+        view.inspector.as_mut().unwrap().confirm_cancel = Some("q0".into());
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert!(view.inspector.as_ref().unwrap().confirm_cancel.is_none());
+        assert_eq!(view.inspector.as_ref().unwrap().selected, 3);
+        assert_eq!(
+            view.scroll_offset, before_transcript,
+            "Inspector wheel scroll must never leak to Transcript"
+        );
+
+        scroll::dispatch(&mut view, Scroll::WheelUp, false);
+        assert_eq!(view.inspector.as_ref().unwrap().selected, 0);
+        assert_eq!(view.scroll_offset, before_transcript);
+
+        // Text tab (Debug) scrolls `inspector.scroll` without touching Transcript.
+        let mut info_view = overflowing_transcript_view();
+        let mut info_inspector =
+            crate::inspector::Inspector::new(crate::inspector::InspectorTab::Debug);
+        info_inspector.debug = (0..40)
+            .map(|i| (format!("key_{i}"), format!("debug value {i}")))
+            .collect();
+        info_view.inspector = Some(info_inspector);
+        scroll::dispatch(&mut info_view, Scroll::WheelDown, false);
+        assert_eq!(info_view.inspector.as_ref().unwrap().scroll, 3);
+        assert_eq!(info_view.scroll_offset, before_transcript);
+    }
+
+    #[test]
+    fn unified_scroll_routes_mouse_wheel_to_model_picker_without_leaking_to_transcript() {
+        let mut view = overflowing_transcript_view();
+        let before_transcript = view.scroll_offset;
+        let mut picker = crate::models::ModelPicker::loading(None);
+        let payload = json!({
+            "models": (0..10).map(|i| json!({"id": format!("model-{i}"), "label": format!("Model {i}")})).collect::<Vec<_>>()
+        });
+        let (entries, source, detail) = crate::models::parse_catalog(&payload);
+        picker.set_catalog(entries, source, detail);
+        view.model_picker = Some(picker);
+
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(
+            view.model_picker
+                .as_ref()
+                .unwrap()
+                .selected_entry()
+                .map(|e| e.id.as_str()),
+            Some("model-3")
+        );
+        assert_eq!(
+            view.scroll_offset, before_transcript,
+            "ModelPicker wheel scroll must never leak to Transcript"
+        );
+
+        scroll::dispatch(&mut view, Scroll::WheelUp, false);
+        assert_eq!(
+            view.model_picker
+                .as_ref()
+                .unwrap()
+                .selected_entry()
+                .map(|e| e.id.as_str()),
+            Some("model-0")
+        );
+        assert_eq!(view.scroll_offset, before_transcript);
+    }
+
+    #[test]
+    fn unified_scroll_routes_mouse_wheel_to_session_switcher_without_leaking_to_transcript() {
+        let mut view = overflowing_transcript_view();
+        let before_transcript = view.scroll_offset;
+        let mut switcher = crate::session_switcher::SessionSwitcher::loading(None);
+        let payload = json!({
+            "sessions": (0..10).map(|i| json!({"session_id": format!("sess-{i}"), "label": format!("Session {i}")})).collect::<Vec<_>>()
+        });
+        switcher.set_listing(&payload).expect("valid session list");
+        view.session_switcher = Some(switcher);
+
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(
+            view.session_switcher
+                .as_ref()
+                .unwrap()
+                .selected_entry()
+                .map(|e| e.id.as_str()),
+            Some("sess-3")
+        );
+        assert_eq!(
+            view.scroll_offset, before_transcript,
+            "SessionSwitcher wheel scroll must never leak to Transcript"
+        );
+
+        scroll::dispatch(&mut view, Scroll::WheelUp, false);
+        assert_eq!(
+            view.session_switcher
+                .as_ref()
+                .unwrap()
+                .selected_entry()
+                .map(|e| e.id.as_str()),
+            Some("sess-0")
+        );
+        assert_eq!(view.scroll_offset, before_transcript);
+    }
+
+    #[test]
+    fn unified_scroll_routes_mouse_wheel_to_gate_preview_and_transcript() {
+        let mut view = overflowing_transcript_view();
+        let before_transcript = view.scroll_offset;
+        let preview = (0..30)
+            .map(|i| format!("+line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let gate = kepik_types::PendingGate {
+            session_id: "sess-1".into(),
+            gate_id: "g1".into(),
+            call_id: None,
+            kind: kepik_types::GateKind::Approval,
+            description: "approve edit".into(),
+            fingerprint: None,
+            preview: Some(preview),
+            options: Vec::new(),
+            multiple: false,
+        };
+        view.gate_modal = Some(crate::gate_modal::GateModal::new(gate));
+
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(view.gate_modal.as_ref().unwrap().scroll, 3);
+        assert_eq!(
+            view.scroll_offset, before_transcript,
+            "GatePreview wheel scroll must never leak to Transcript"
+        );
+
+        view.gate_modal.as_ref().unwrap().scroll_max.set(Some(0));
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(view.gate_modal.as_ref().unwrap().scroll, 0);
+
+        // Close gate: Transcript becomes the active target.
+        view.gate_modal = None;
+        // Gate-exit ghost suppresses Transcript wheel scrolling.
+        scroll::dispatch(&mut view, Scroll::WheelUp, true);
+        assert_eq!(view.scroll_offset, before_transcript);
+        // Live transcript scrolls cleanly up and down.
+        scroll::dispatch(&mut view, Scroll::WheelUp, false);
+        assert_eq!(view.scroll_offset, before_transcript - 3);
+        scroll::dispatch(&mut view, Scroll::WheelDown, false);
+        assert_eq!(view.scroll_offset, before_transcript);
     }
 }

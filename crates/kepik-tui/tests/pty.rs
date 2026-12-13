@@ -2527,7 +2527,12 @@ fn run_tui_with_wait(
             let running = status_lane(&screen, config).contains("generating");
             let idle = lane_connected_idle(&screen, config);
             let kept = rows.into_iter().eq(STOP_KEYS_DRAFT.lines());
-            let notice = screen.lines().next().unwrap_or_default();
+            let notice_row = {
+                let total = usize::from(config.rows);
+                let dock_rows = 4 + usize::from(total >= 24);
+                total.saturating_sub(dock_rows + 2)
+            };
+            let notice = screen.lines().nth(notice_row).unwrap_or_default();
             let input = match stop_keys_stage {
                 0 if running => Some("\x1b[200~discard running α\nsecond line\x1b[201~"),
                 1 if running && rows == ["discard running α", "second line"] => Some("\x03"),
@@ -3122,15 +3127,35 @@ fn run_tui_with_wait(
             && screen.contains("HELP")
             && screen.contains("FILTER")
         {
-            write_all(master.as_raw_fd(), b"\x1b").map_err(|error| error.to_string())?;
+            // SGR wheel events over the open help island, followed by
+            // keyboard navigation. Wait for each rendered position.
+            write_all(master.as_raw_fd(), b"\x1b[<65;5;5M").map_err(|error| error.to_string())?;
             help_stage = 2;
         } else if mode == Some(FixtureMode::SlashHelp)
             && help_stage == 2
+            && screen.contains("rows 4-")
+        {
+            write_all(master.as_raw_fd(), b"\x1b[A").map_err(|error| error.to_string())?;
+            help_stage = 3;
+        } else if mode == Some(FixtureMode::SlashHelp)
+            && help_stage == 3
+            && screen.contains("rows 3-")
+        {
+            write_all(master.as_raw_fd(), b"\x1b[<64;5;5M").map_err(|error| error.to_string())?;
+            help_stage = 4;
+        } else if mode == Some(FixtureMode::SlashHelp)
+            && help_stage == 4
+            && screen.contains("rows 1-")
+        {
+            write_all(master.as_raw_fd(), b"\x1b").map_err(|error| error.to_string())?;
+            help_stage = 5;
+        } else if mode == Some(FixtureMode::SlashHelp)
+            && help_stage == 5
             && !(screen.contains("HELP") && screen.contains("FILTER"))
         {
             write_all(master.as_raw_fd(), b"\x04").map_err(|error| error.to_string())?;
             sent_final_detach = true;
-            help_stage = 3;
+            help_stage = 6;
         } else if mode == Some(FixtureMode::SlashDebug)
             && debug_stage == 1
             // D5: /info is the canonical name now; the HUD still opens.
@@ -3265,7 +3290,7 @@ fn run_tui_with_wait(
     if mode == Some(FixtureMode::SlashDebug) && debug_stage != 3 {
         return Err("TUI exited without rendering both debug aliases and detaching".to_owned());
     }
-    if mode == Some(FixtureMode::SlashHelp) && help_stage != 3 {
+    if mode == Some(FixtureMode::SlashHelp) && help_stage != 6 {
         return Err("TUI exited without rendering multiline help and detaching".to_owned());
     }
     if mode == Some(FixtureMode::SlashUnsupported) && unsupported_stage != 2 {
@@ -4921,9 +4946,17 @@ fn tui_pty_deterministic_mode_gates_the_motion_kernel_and_sync_output() {
             .lines()
             .position(|line| line.contains('╭') || line.contains('┌'))
     };
-    let island_frames: Vec<&String> = output
-        .screens
-        .iter()
+    // PTY reads can end halfway through an island or span several paints.
+    // Replay every cell-changing frame at the renderer's paired SGR resets
+    // (ResetColor + Attribute::Reset). Check the raw stream for square corners too.
+    let reset = b"\x1b[0m\x1b[0m";
+    assert!(!bytes.contains('┌'), "square gate corner reached the wire");
+    let island_frames: Vec<String> = output
+        .bytes
+        .windows(reset.len())
+        .enumerate()
+        .filter(|(_, window)| *window == reset)
+        .map(|(i, _)| screen_text(&output.bytes[..i + reset.len()], PtyConfig::STANDARD))
         .filter(|screen| screen.contains("APPROVAL") || screen.contains("QUESTION"))
         .collect();
     assert!(
@@ -5765,9 +5798,13 @@ fn rank9_pulse_wash(theme: &kepik_tui::Theme) -> crossterm::style::Color {
     }
 }
 
-/// The row-0 notice/toast band text (HEADER_ROWS = 0).
+/// The composer-docked notice/toast band text (`composer_rect.y - 1`).
 fn rank9_band(screen: &str) -> &str {
-    screen.lines().next().unwrap_or("")
+    let lines: Vec<&str> = screen.lines().collect();
+    let total = lines.len();
+    let dock_rows = 4 + usize::from(total >= 24);
+    let notice_row = total.saturating_sub(dock_rows + 2);
+    lines.get(notice_row).copied().unwrap_or("")
 }
 
 /// (1) The clean turn-completion hero under deterministic mode: the STOP badge
@@ -5827,7 +5864,7 @@ fn tui_pty_turn_completion_hero_deterministic() {
         bytes.contains(&rank9_fg(theme.inverse_success)),
         "inverse_success ink SGR missing from the clean hero band"
     );
-    // The toast is edge-triggered: it appears on row 0 only AFTER the terminal
+    // The toast is edge-triggered: it appears above the composer only AFTER the terminal
     // turn_end (the first screen, before any turn, carries no toast), and the
     // durable footer badge persists independently. Observable dismissal across
     // a new turn_start is pinned in tui_pty_refused_turn_never_wears_success
@@ -5838,7 +5875,7 @@ fn tui_pty_turn_completion_hero_deterministic() {
             .screens
             .iter()
             .any(|s| rank9_band(s).contains("STOP done")),
-        "the turn toast never painted on row 0"
+        "the turn toast never painted above the composer"
     );
     let first_screen = first.screens.first().expect("no screens");
     assert!(
@@ -5942,7 +5979,7 @@ fn tui_pty_refused_turn_never_wears_success() {
         !output.bytes.contains(&0x07),
         "a non-clean turn rang the bell"
     );
-    // Observable toast dismissal: the refused toast appears on row 0 after its
+    // Observable toast dismissal: the refused toast appears above the composer after its
     // terminal edge, then a later turn_start clears it — the final screen (the
     // error turn) no longer carries the refused toast. The fact is transient;
     // each turn's durable badge persists in its own footer.
@@ -5951,7 +5988,7 @@ fn tui_pty_refused_turn_never_wears_success() {
             .screens
             .iter()
             .any(|s| rank9_band(s).contains("STOP refused")),
-        "the refused toast never painted on row 0"
+        "the refused toast never painted above the composer"
     );
     let last = output.screens.last().expect("no screens");
     assert!(
@@ -5998,7 +6035,7 @@ fn tui_pty_bell_rings_on_clean_turn_end_and_gate_open() {
 
 /// (4) Attach replay never rings or pops a toast: a historical turn_end + gate
 /// replayed at attach (NON-deterministic, so a wrongly-armed bell WOULD ring)
-/// produces NO BEL byte and NO toast on row 0; the historical STOP fact stays
+/// produces NO BEL byte and NO toast above the composer; the historical STOP fact stays
 /// static in the durable footer.
 #[test]
 fn tui_pty_replay_never_rings() {
@@ -6024,13 +6061,13 @@ fn tui_pty_replay_never_rings() {
     assert!(output.status.success());
     // No BEL byte from replay (the bell is enabled in this non-deterministic run).
     assert!(!output.bytes.contains(&0x07), "attach replay rang the bell");
-    // No toast pop on row 0 — the historical fact is static, not announced.
+    // No toast pop above the composer — the historical fact is static, not announced.
     assert!(
         !output
             .screens
             .iter()
             .any(|s| rank9_band(s).contains("STOP done")),
-        "attach replay popped a turn toast on row 0"
+        "attach replay popped a turn toast above the composer"
     );
     // The historical STOP fact still projects into the durable footer.
     assert!(

@@ -106,13 +106,19 @@ mod scrollbar_routing_tests {
         let view = overflowing_view();
 
         // The renderer paints the scrollbar across the transcript field,
-        // beginning immediately below the row-0 notice band and ending above
-        // the composer/status chrome. The notice and footer rows must not
+        // beginning at row 0 and ending directly above the composer-docked
+        // notice band. The notice, composer, and status rows must not
         // capture drags.
-        assert!(!scrollbar_hit_test(&view, 0, 79, 80, 24));
-        assert!(!scrollbar_hit_test(&view, 20, 79, 80, 24));
-        assert!(scrollbar_hit_test(&view, 1, 79, 80, 24));
+        assert!(scrollbar_hit_test(&view, 0, 79, 80, 24));
         assert!(scrollbar_hit_test(&view, 4, 79, 80, 24));
+        assert!(!scrollbar_hit_test(
+            &view,
+            view.notice_row() as u16,
+            79,
+            80,
+            24
+        ));
+        assert!(!scrollbar_hit_test(&view, 20, 79, 80, 24));
     }
 
     #[test]
@@ -135,8 +141,8 @@ mod scrollbar_routing_tests {
         let mut view = overflowing_view();
         view.viewport_height = 1;
         assert!(scrollbar_visible(&view, 80, 24));
-        assert!(scrollbar_hit_test(&view, 1, 79, 80, 24));
-        assert!(!scrollbar_hit_test(&view, 2, 79, 80, 24));
+        assert!(scrollbar_hit_test(&view, 0, 79, 80, 24));
+        assert!(!scrollbar_hit_test(&view, 1, 79, 80, 24));
         view.viewport_height = 0;
         assert!(!scrollbar_visible(&view, 80, 24));
         assert!(!scrollbar_hit_test(&view, 1, 79, 80, 24));
@@ -200,13 +206,13 @@ mod scrollbar_routing_tests {
     #[test]
     fn track_click_pages_without_starting_a_drag() {
         let mut view = overflowing_view();
-        assert!(scrollbar_hit_test(&view, 2, 79, 80, 24));
+        assert!(scrollbar_hit_test(&view, 1, 79, 80, 24));
 
-        // Row 2 is above the thumb, so a left-down pages up. A track click
-        // has no grab offset and must not make a following drag move the thumb.
-        let offset = view.scrollbar_drag_offset(2);
+        // Row 1 is above the thumb (thumb starts at row 2), so a left-down pages up.
+        // A track click has no grab offset and must not make a following drag move the thumb.
+        let offset = view.scrollbar_drag_offset(1);
         let is_dragging = offset.is_some();
-        view.handle_scrollbar_click(2, 24);
+        view.handle_scrollbar_click(1, 24);
         assert_eq!(offset, None);
         assert!(!is_dragging);
         let after_click = view.scroll_offset;
@@ -220,8 +226,8 @@ mod scrollbar_routing_tests {
     #[test]
     fn thumb_down_starts_drag_and_drag_updates_scroll() {
         let mut view = overflowing_view();
-        // At offset 10 the thumb starts at track row 3 (field top 1 + rel 2).
-        let offset = view.scrollbar_drag_offset(3);
+        // At offset 10 the thumb starts at track row 2 (field top 0 + rel 2).
+        let offset = view.scrollbar_drag_offset(2);
         assert_eq!(offset, Some(0));
         let is_dragging = offset.is_some();
         assert!(is_dragging);

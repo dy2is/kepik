@@ -1914,25 +1914,25 @@ pub(crate) fn queue_row_items(
 // ── Keys ────────────────────────────────────────────────────────────────────
 
 impl Inspector {
-    fn content_len(&self, data: InspectorData<'_>, cols: usize, rows: usize) -> usize {
-        content_rows(self, data, list_width(cols, rows), GlyphTier::Ascii).len()
-    }
-
-    fn page(&self, data: InspectorData<'_>, cols: usize, rows: usize) -> usize {
-        let len = self.content_len(data, cols, rows);
-        inspector_geometry(cols, rows, len, self.editing.is_some())
+    pub(crate) fn navigate(
+        &mut self,
+        motion: crate::scroll::Scroll,
+        data: InspectorData<'_>,
+        cols: usize,
+        rows: usize,
+    ) {
+        // Moving focus cancels an armed queue removal, including wheel input.
+        self.confirm_cancel = None;
+        let len = content_rows(self, data, list_width(cols, rows), GlyphTier::Ascii).len();
+        let page = inspector_geometry(cols, rows, len, false)
             .map_or(1, |geometry| geometry.list.h)
-            .max(1)
-    }
-
-    fn max_scroll(&self, data: InspectorData<'_>, cols: usize, rows: usize) -> usize {
-        self.content_len(data, cols, rows)
-            .saturating_sub(self.page(data, cols, rows))
-    }
-
-    fn scroll_by(&mut self, delta: isize, data: InspectorData<'_>, cols: usize, rows: usize) {
-        let max = self.max_scroll(data, cols, rows);
-        self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+            .max(1);
+        if self.tab == InspectorTab::Queue {
+            self.selected = motion.position(self.selected, queue_rows(data.queue).len(), page);
+        } else {
+            let max = len.saturating_sub(page);
+            self.scroll = motion.position(self.scroll, max + 1, page);
+        }
     }
 
     /// Route one key. The island owns navigation and printable input while
@@ -1994,6 +1994,10 @@ impl Inspector {
             return InspectorCommand::None;
         }
 
+        if let Some(motion) = crate::scroll::Scroll::key(key.code) {
+            self.navigate(motion, data, cols, rows);
+            return InspectorCommand::None;
+        }
         let armed = self.confirm_cancel.take();
         match key.code {
             KeyCode::Esc => return InspectorCommand::Close,
@@ -2009,29 +2013,6 @@ impl Inspector {
                 let index = digit as usize - '1' as usize;
                 self.show(InspectorTab::ALL[index]);
             }
-            KeyCode::Up if self.tab == InspectorTab::Queue => {
-                self.selected = self.selected.saturating_sub(1);
-            }
-            KeyCode::Down if self.tab == InspectorTab::Queue => {
-                let len = queue_rows(data.queue).len();
-                self.selected = (self.selected + 1).min(len.saturating_sub(1));
-            }
-            KeyCode::Home if self.tab == InspectorTab::Queue => self.selected = 0,
-            KeyCode::End if self.tab == InspectorTab::Queue => {
-                self.selected = queue_rows(data.queue).len().saturating_sub(1);
-            }
-            KeyCode::Up => self.scroll_by(-1, data, cols, rows),
-            KeyCode::Down => self.scroll_by(1, data, cols, rows),
-            KeyCode::PageUp => {
-                let page = self.page(data, cols, rows) as isize;
-                self.scroll_by(-page, data, cols, rows);
-            }
-            KeyCode::PageDown => {
-                let page = self.page(data, cols, rows) as isize;
-                self.scroll_by(page, data, cols, rows);
-            }
-            KeyCode::Home => self.scroll = 0,
-            KeyCode::End => self.scroll = self.max_scroll(data, cols, rows),
             KeyCode::Char(action @ ('e' | 'x')) if plain && self.tab == InspectorTab::Queue => {
                 let rows = queue_rows(data.queue);
                 let Some(row) = rows.get(self.selected) else {
@@ -2446,7 +2427,7 @@ fn paint_fallback(
     data: InspectorData<'_>,
     theme: &Theme,
 ) {
-    let Some(row) = surface.height().checked_sub(5) else {
+    let Some(row) = crate::state::fallback_row(surface.height()) else {
         return;
     };
     let style = CellStyle {
@@ -2793,21 +2774,15 @@ mod tests {
 
     #[test]
     fn inspector_island_stays_inside_the_field_viewport() {
-        // Even a long bounded table never covers the notice band (row 0) or
-        // the status lane (rows - 4): the island scrolls instead (§3.6).
-        let top = crate::state::FIELD_TOP;
+        // A long table can use the first row but must leave notices visible.
         for (cols, rows) in [(100, 24), (80, 30), (60, 20)] {
             let Some(geometry) = inspector_geometry(cols, rows, 200, false) else {
                 continue;
             };
-            assert!(
-                geometry.panel.y >= top,
-                "island covers the notice row at {cols}x{rows}: {:?}",
-                geometry
-            );
+            assert_eq!(geometry.panel.y, 0, "{cols}x{rows}: {geometry:?}");
             assert!(
                 geometry.panel.bottom() <= crate::state::field_end_for_height(rows),
-                "island covers the status lane at {cols}x{rows}: {:?}",
+                "island covers the notice band at {cols}x{rows}: {:?}",
                 geometry
             );
         }

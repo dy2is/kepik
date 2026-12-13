@@ -443,7 +443,7 @@ pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, 
     std::borrow::Cow::Borrowed(path)
 }
 
-fn ellipsize_tail_glyph(text: &str, width: usize, glyph: GlyphTier) -> String {
+pub(crate) fn ellipsize_tail_glyph(text: &str, width: usize, glyph: GlyphTier) -> String {
     ellipsize_tail_with_marker(text, width, structural_glyph(glyph, '…', '~'))
 }
 

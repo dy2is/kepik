@@ -204,7 +204,14 @@ impl SessionSwitcher {
             .or_else(|| visible.first().map(|index| &self.entries[*index]))
     }
 
-    fn navigate(&mut self, navigation: PickerNavigation, page: usize) {
+    pub(crate) fn scroll(&mut self, motion: crate::scroll::Scroll) {
+        let (navigation, page) = motion.navigation(8);
+        if matches!(self.state, SwitcherState::Busy(_))
+            || (self.filtering
+                && matches!(navigation, PickerNavigation::Home | PickerNavigation::End))
+        {
+            return;
+        }
         let position = self.selected_position();
         let visible = self.visible();
         if visible.is_empty() {
@@ -241,17 +248,8 @@ pub(crate) fn handle_key(switcher: &mut SessionSwitcher, key: KeyEvent) -> Switc
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    let navigation = match key.code {
-        KeyCode::Up => Some(PickerNavigation::Up),
-        KeyCode::Down => Some(PickerNavigation::Down),
-        KeyCode::PageUp => Some(PickerNavigation::PageUp),
-        KeyCode::PageDown => Some(PickerNavigation::PageDown),
-        KeyCode::Home if !switcher.filtering => Some(PickerNavigation::Home),
-        KeyCode::End if !switcher.filtering => Some(PickerNavigation::End),
-        _ => None,
-    };
-    if let Some(navigation) = navigation {
-        switcher.navigate(navigation, 8);
+    if let Some(motion) = crate::scroll::Scroll::key(key.code) {
+        switcher.scroll(motion);
         return SwitcherKey::Changed;
     }
     match key.code {
@@ -524,9 +522,19 @@ pub(crate) async fn choose_at_startup(
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            dirty = true;
-            continue;
+        let key = match event::read()? {
+            Event::Mouse(mouse) => {
+                if let Some(motion) = crate::scroll::Scroll::wheel(mouse.kind) {
+                    dirty = crate::scroll::dispatch(&mut view_state, motion, false);
+                    notice = None;
+                }
+                continue;
+            }
+            Event::Key(key) => key,
+            _ => {
+                dirty = true;
+                continue;
+            }
         };
         let key = crate::keys::normalize(key, crate::keys::enhanced());
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('c' | 'd')) {
@@ -882,7 +890,7 @@ fn paint_switcher_fallback(
     switcher: &mut SessionSwitcher,
     theme: &Theme,
 ) {
-    let Some(row) = surface.height().checked_sub(5) else {
+    let Some(row) = crate::state::fallback_row(surface.height()) else {
         return;
     };
     let style = CellStyle {

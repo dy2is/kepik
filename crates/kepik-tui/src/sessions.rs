@@ -4,7 +4,6 @@
 //! pure, daemon-order-preserving helpers it is built on.
 
 use crate::state::ViewState;
-#[cfg(test)]
 use crossterm::event::KeyCode;
 use serde_json::Value;
 use std::ops::Range;
@@ -394,7 +393,6 @@ pub(crate) enum PickerNavigation {
     End,
 }
 
-#[cfg(test)]
 pub(crate) fn picker_navigation(key: &KeyCode) -> Option<PickerNavigation> {
     match key {
         KeyCode::Up => Some(PickerNavigation::Up),

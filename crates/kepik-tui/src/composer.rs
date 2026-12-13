@@ -13,7 +13,7 @@ pub(crate) struct ComposerGeometry {
 impl ComposerGeometry {
     pub(crate) fn for_size(cols: u16, rows: u16) -> Self {
         let (x, width) = crate::state::dock_bounds(usize::from(cols));
-        let y = crate::state::field_end_for_height(usize::from(rows));
+        let y = crate::state::dock_y_for_height(usize::from(rows));
         Self {
             panel: Rect::new(x, y, width, crate::state::DOCK_PANEL_ROWS),
             // The left rail and its padding use two cells; the right gutter

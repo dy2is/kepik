@@ -202,6 +202,18 @@ impl Palette {
         self.selected = next;
     }
 
+    /// Page and wheel movements stop at the last focusable command.
+    pub(crate) fn scroll(&mut self, motion: crate::scroll::Scroll) {
+        let enabled: Vec<_> = self
+            .visible_entries()
+            .enumerate()
+            .filter_map(|(i, entry)| entry.unavailable.is_none().then_some(i))
+            .collect();
+        if let Some(current) = enabled.iter().position(|&i| i == self.selected) {
+            self.selected = enabled[motion.position(current, enabled.len(), MAX_ROWS)];
+        }
+    }
+
     pub(crate) fn tab(&self) -> PaletteAction {
         match self.selected_entry() {
             Some(entry) => PaletteAction::Complete(entry.name.to_owned()),
