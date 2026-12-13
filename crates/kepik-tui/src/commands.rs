@@ -59,10 +59,6 @@ pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
         ),
         ("/bell", "on|off terminal bell at turn end + gates (local)"),
         ("/verbosity", "quiet|normal|chatty tool-card detail (local)"),
-        (
-            "/motion",
-            "on|off reduced motion, persistent (local; KEPIK_TUI_REDUCED_MOTION wins)",
-        ),
     ]
 }
 
@@ -472,13 +468,6 @@ mod tests {
         assert!(description("/bell").contains("on|off"));
         assert_eq!(bell_command("/bell on"), Some(BellCommand::Set(true)));
         assert_eq!(bell_command("/bell off"), Some(BellCommand::Set(false)));
-
-        assert!(description("/motion").contains("on|off"));
-        assert_eq!(motion_command("/motion on"), Some(MotionCommand::Set(true)));
-        assert_eq!(
-            motion_command("/motion off"),
-            Some(MotionCommand::Set(false))
-        );
 
         assert!(description("/verbosity").contains("quiet|normal|chatty"));
         for (level, expected) in [

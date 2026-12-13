@@ -110,7 +110,7 @@ fn gate_exit_suppresses_the_scrollbar_pointer_target() {
 fn vnext_help_commands_are_visible_without_overflow_in_all_required_modes() {
     for cols in [40u16, 80, 120] {
         for glyph in [GlyphTier::Ascii, GlyphTier::UnicodeSafe] {
-            for command in ["/swarm", "/reasoning", "/steer-agent", "/motion"] {
+            for command in ["/swarm", "/reasoning", "/steer-agent"] {
                 let bytes = render_help(cols, glyph, command);
                 let output = String::from_utf8_lossy(&bytes);
                 assert!(
@@ -131,7 +131,7 @@ fn vnext_help_commands_are_visible_without_overflow_in_all_required_modes() {
 
 #[test]
 fn vnext_help_commands_have_plain_english_descriptions() {
-    for command in ["/swarm", "/reasoning", "/steer-agent", "/motion"] {
+    for command in ["/swarm", "/reasoning", "/steer-agent"] {
         let bytes = render_help(120, GlyphTier::Ascii, command);
         let output = String::from_utf8_lossy(&bytes);
         assert!(
@@ -139,10 +139,7 @@ fn vnext_help_commands_have_plain_english_descriptions() {
             "{command} is marked unavailable"
         );
         assert!(
-            output.contains("cockpit")
-                || output.contains("DeepThink")
-                || output.contains("steer")
-                || output.contains("reduced motion"),
+            output.contains("cockpit") || output.contains("DeepThink") || output.contains("steer"),
             "{command} has no readable description"
         );
     }

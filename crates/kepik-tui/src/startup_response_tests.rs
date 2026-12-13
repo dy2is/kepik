@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn command_registry_is_bounded_and_filters_prefix_or_substring() {
-        assert_eq!(commands().len(), 31);
+        assert_eq!(commands().len(), 30);
         assert_eq!(
             filter_commands("/hel"),
             vec![("/help", "show this command help")]
