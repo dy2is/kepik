@@ -91,6 +91,7 @@ pub struct SandboxConfig {
 }
 
 // No host /etc tree, user homes, /run, /var, or host temporary directory.
+#[cfg(not(windows))]
 const RUNTIME_DIRS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
 
 impl SandboxConfig {
@@ -99,7 +100,14 @@ impl SandboxConfig {
         kepik_home: impl AsRef<Path>,
         network: NetworkMode,
     ) -> io::Result<Self> {
-        Self::with_bwrap(workspace, kepik_home, find_on_path("bwrap"), network)
+        #[cfg(windows)]
+        {
+            Self::with_bwrap(workspace, kepik_home, find_windows_cmd(), network)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::with_bwrap(workspace, kepik_home, find_on_path("bwrap"), network)
+        }
     }
 
     pub fn with_bwrap(
@@ -125,22 +133,45 @@ impl SandboxConfig {
     /// Execution must treat every bubblewrap setup failure as a failure, never
     /// retry the command on the host.
     pub fn status(&self) -> SandboxStatus {
-        match &self.bwrap {
-            Some(path) if path.is_file() => SandboxStatus {
-                available: true,
-                kind: "bubblewrap".into(),
-                reason: None,
-            },
-            Some(_) => SandboxStatus {
-                available: false,
-                kind: "bubblewrap".into(),
-                reason: Some("configured bubblewrap executable is not a file".into()),
-            },
-            None => SandboxStatus {
-                available: false,
-                kind: "bubblewrap".into(),
-                reason: Some("bubblewrap is not available on PATH".into()),
-            },
+        #[cfg(windows)]
+        {
+            match &self.bwrap {
+                Some(path) if path.is_file() => SandboxStatus {
+                    available: true,
+                    kind: "windows_job_object".into(),
+                    reason: None,
+                },
+                Some(_) => SandboxStatus {
+                    available: false,
+                    kind: "windows_job_object".into(),
+                    reason: Some("configured Windows shell executable is not a file".into()),
+                },
+                None => SandboxStatus {
+                    available: false,
+                    kind: "windows_job_object".into(),
+                    reason: Some("cmd.exe is not available".into()),
+                },
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match &self.bwrap {
+                Some(path) if path.is_file() => SandboxStatus {
+                    available: true,
+                    kind: "bubblewrap".into(),
+                    reason: None,
+                },
+                Some(_) => SandboxStatus {
+                    available: false,
+                    kind: "bubblewrap".into(),
+                    reason: Some("configured bubblewrap executable is not a file".into()),
+                },
+                None => SandboxStatus {
+                    available: false,
+                    kind: "bubblewrap".into(),
+                    reason: Some("bubblewrap is not available on PATH".into()),
+                },
+            }
         }
     }
 
@@ -173,90 +204,105 @@ impl SandboxConfig {
                     .unwrap_or_else(|| "sandbox unavailable".into()),
             ));
         }
-        let workspace = path_argument(&self.workspace)?;
-        let mut args: Vec<String> = [
-            "--unshare-all",
-            "--unshare-user",
-            "--disable-userns",
-            "--die-with-parent",
-            "--cap-drop",
-            "ALL",
-            "--tmpfs",
-            "/",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        if network == NetworkMode::Full {
-            // Only an explicitly configured Full capability may retain host net.
-            args.push("--share-net".into());
+        #[cfg(windows)]
+        {
+            let cwd = normalize_windows_cwd(&self.workspace)?;
+            let args = vec!["/D".into(), "/S".into(), "/C".into(), command.into()];
+            Ok(SandboxPlan {
+                program: self.bwrap.clone().expect("availability checked"),
+                args,
+                cwd,
+                kepik_home: self.kepik_home.clone(),
+                network,
+            })
         }
-        for directory in RUNTIME_DIRS {
-            if Path::new(directory).is_dir() {
-                args.extend(["--ro-bind".into(), (*directory).into(), (*directory).into()]);
+        #[cfg(not(windows))]
+        {
+            let workspace = path_argument(&self.workspace)?;
+            let mut args: Vec<String> = [
+                "--unshare-all",
+                "--unshare-user",
+                "--disable-userns",
+                "--die-with-parent",
+                "--cap-drop",
+                "ALL",
+                "--tmpfs",
+                "/",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            if network == NetworkMode::Full {
+                // Only an explicitly configured Full capability may retain host net.
+                args.push("--share-net".into());
             }
-        }
-        let cache = Path::new("/etc/ld.so.cache");
-        if fs::symlink_metadata(cache).is_ok_and(|metadata| metadata.is_file()) {
+            for directory in RUNTIME_DIRS {
+                if Path::new(directory).is_dir() {
+                    args.extend(["--ro-bind".into(), (*directory).into(), (*directory).into()]);
+                }
+            }
+            let cache = Path::new("/etc/ld.so.cache");
+            if fs::symlink_metadata(cache).is_ok_and(|metadata| metadata.is_file()) {
+                args.extend([
+                    "--ro-bind".into(),
+                    path_argument(cache)?,
+                    path_argument(cache)?,
+                ]);
+            }
             args.extend([
-                "--ro-bind".into(),
-                path_argument(cache)?,
-                path_argument(cache)?,
+                "--proc".into(),
+                "/proc".into(),
+                "--remount-ro".into(),
+                "/proc".into(),
+                "--dev".into(),
+                "/dev".into(),
+                "--tmpfs".into(),
+                "/tmp".into(),
+                "--dir".into(),
+                "/tmp/home".into(),
+                "--bind".into(),
+                workspace.clone(),
+                workspace.clone(),
             ]);
+            let git = self.workspace.join(".git");
+            // Never follow a workspace-controlled .git symlink to a host directory.
+            if fs::symlink_metadata(&git).is_ok_and(|metadata| !metadata.file_type().is_symlink()) {
+                let git = path_argument(&git)?;
+                args.extend(["--ro-bind".into(), git.clone(), git]);
+            }
+            args.extend([
+                "--remount-ro".into(),
+                "/".into(),
+                "--clearenv".into(),
+                "--setenv".into(),
+                "PATH".into(),
+                "/usr/bin:/bin".into(),
+                "--setenv".into(),
+                "HOME".into(),
+                "/tmp/home".into(),
+                "--setenv".into(),
+                "TMPDIR".into(),
+                "/tmp".into(),
+                "--setenv".into(),
+                "LANG".into(),
+                "C.UTF-8".into(),
+                "--chdir".into(),
+                workspace,
+                "--".into(),
+                "/bin/bash".into(),
+                "--noprofile".into(),
+                "--norc".into(),
+                "-c".into(),
+                command.into(),
+            ]);
+            Ok(SandboxPlan {
+                program: self.bwrap.clone().expect("availability checked"),
+                args,
+                cwd: self.workspace.clone(),
+                kepik_home: self.kepik_home.clone(),
+                network,
+            })
         }
-        args.extend([
-            "--proc".into(),
-            "/proc".into(),
-            "--remount-ro".into(),
-            "/proc".into(),
-            "--dev".into(),
-            "/dev".into(),
-            "--tmpfs".into(),
-            "/tmp".into(),
-            "--dir".into(),
-            "/tmp/home".into(),
-            "--bind".into(),
-            workspace.clone(),
-            workspace.clone(),
-        ]);
-        let git = self.workspace.join(".git");
-        // Never follow a workspace-controlled .git symlink to a host directory.
-        if fs::symlink_metadata(&git).is_ok_and(|metadata| !metadata.file_type().is_symlink()) {
-            let git = path_argument(&git)?;
-            args.extend(["--ro-bind".into(), git.clone(), git]);
-        }
-        args.extend([
-            "--remount-ro".into(),
-            "/".into(),
-            "--clearenv".into(),
-            "--setenv".into(),
-            "PATH".into(),
-            "/usr/bin:/bin".into(),
-            "--setenv".into(),
-            "HOME".into(),
-            "/tmp/home".into(),
-            "--setenv".into(),
-            "TMPDIR".into(),
-            "/tmp".into(),
-            "--setenv".into(),
-            "LANG".into(),
-            "C.UTF-8".into(),
-            "--chdir".into(),
-            workspace,
-            "--".into(),
-            "/bin/bash".into(),
-            "--noprofile".into(),
-            "--norc".into(),
-            "-c".into(),
-            command.into(),
-        ]);
-        Ok(SandboxPlan {
-            program: self.bwrap.clone().expect("availability checked"),
-            args,
-            cwd: self.workspace.clone(),
-            kepik_home: self.kepik_home.clone(),
-            network,
-        })
     }
 
     pub fn workspace(&self) -> &Path {
@@ -291,30 +337,119 @@ fn validate_roots(workspace: &Path, kepik_home: &Path) -> io::Result<()> {
             "workspace and daemon state must not overlap",
         ));
     }
-    for reserved in RUNTIME_DIRS.iter().copied().chain([
-        "/etc", "/proc", "/dev", "/run", "/sys", "/tmp", "/var", "/home", "/root",
-    ]) {
-        let reserved = Path::new(reserved);
-        if reserved.starts_with(workspace)
-            || (workspace.starts_with(reserved)
-                && !matches!(reserved.to_str(), Some("/tmp" | "/var" | "/home")))
-        {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "workspace conflicts with a reserved sandbox mount",
-            ));
+    #[cfg(windows)]
+    {
+        if let Some(userprofile) = env::var_os("USERPROFILE") {
+            let userprofile_path = PathBuf::from(&userprofile);
+            if let Ok(home) = fs::canonicalize(&userprofile_path) {
+                if home.starts_with(workspace) {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "the host home cannot be a sandbox workspace",
+                    ));
+                }
+            }
+            if let Ok(kern_dir) = fs::canonicalize(userprofile_path.join(".kern")) {
+                if workspace.starts_with(&kern_dir) || kern_dir.starts_with(workspace) {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "workspace and user .kern state must not overlap",
+                    ));
+                }
+            }
         }
-    }
-    if let Some(home) = env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok()) {
-        if home.starts_with(workspace) {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "the host home cannot be a sandbox workspace",
-            ));
+        for var in ["SYSTEMROOT", "WINDIR"] {
+            if let Some(sysroot) = env::var_os(var).and_then(|path| fs::canonicalize(path).ok()) {
+                if workspace.starts_with(&sysroot) || sysroot.starts_with(workspace) {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "workspace conflicts with a reserved Windows system directory",
+                    ));
+                }
+            }
         }
+        normalize_windows_cwd(workspace)?;
     }
-    path_argument(workspace)?;
+    #[cfg(not(windows))]
+    {
+        for reserved in RUNTIME_DIRS.iter().copied().chain([
+            "/etc", "/proc", "/dev", "/run", "/sys", "/tmp", "/var", "/home", "/root",
+        ]) {
+            let reserved = Path::new(reserved);
+            if reserved.starts_with(workspace)
+                || (workspace.starts_with(reserved)
+                    && !matches!(reserved.to_str(), Some("/tmp" | "/var" | "/home")))
+            {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "workspace conflicts with a reserved sandbox mount",
+                ));
+            }
+        }
+        if let Some(home) = env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok()) {
+            if home.starts_with(workspace) {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "the host home cannot be a sandbox workspace",
+                ));
+            }
+        }
+        path_argument(workspace)?;
+    }
     Ok(())
+}
+
+/// Normalize a Windows working directory path for `cmd.exe`.
+///
+/// `fs::canonicalize` on Windows returns verbatim `\\?\C:\...` paths, which
+/// `cmd.exe` rejects as a current directory. This strips `\\?\` for local
+/// drive paths (`\\?\C:\foo` -> `C:\foo`) and rejects unsafe verbatim/UNC
+/// paths (`\\?\UNC\...` or `\\server\share`).
+pub fn normalize_windows_cwd(path: &Path) -> io::Result<PathBuf> {
+    let raw = path_argument(path)?;
+    normalize_windows_cwd_str(&raw).map(PathBuf::from)
+}
+
+pub fn normalize_windows_cwd_str(raw: &str) -> io::Result<String> {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "UNC paths are not supported as a Windows exec working directory",
+            ));
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Ok(rest.to_owned());
+        }
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "unsupported verbatim Windows path for exec working directory",
+        ));
+    }
+    if raw.starts_with(r"\\") {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "UNC paths are not supported as a Windows exec working directory",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+#[cfg(windows)]
+fn find_windows_cmd() -> Option<PathBuf> {
+    if let Some(comspec) = env::var_os("COMSPEC") {
+        let candidate = PathBuf::from(comspec);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(on_path) = find_on_path("cmd.exe") {
+        return Some(on_path);
+    }
+    env::var_os("SYSTEMROOT")
+        .map(|root| PathBuf::from(root).join("System32").join("cmd.exe"))
+        .filter(|candidate| candidate.is_file())
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -604,6 +739,46 @@ env"#,
         assert_eq!(
             fs::read_to_string(workspace.join(".git/config")).unwrap(),
             "gitconfig"
+        );
+    }
+
+    #[test]
+    fn windows_cwd_normalizer_strips_verbatim_drive_and_rejects_unc() {
+        assert_eq!(
+            normalize_windows_cwd_str(r"\\?\C:\Users\Dysis\proj").unwrap(),
+            r"C:\Users\Dysis\proj"
+        );
+        assert_eq!(
+            normalize_windows_cwd_str(r"\\?\d:\work\repo").unwrap(),
+            r"d:\work\repo"
+        );
+        assert_eq!(
+            normalize_windows_cwd_str(r"C:\Users\Dysis\proj").unwrap(),
+            r"C:\Users\Dysis\proj"
+        );
+        assert_eq!(
+            normalize_windows_cwd_str(r"\\?\UNC\server\share\proj")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            normalize_windows_cwd_str(r"\\?\unc\server\share\proj")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            normalize_windows_cwd_str(r"\\server\share\proj")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            normalize_windows_cwd_str(r"\\?\Volume{01234567}\proj")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
         );
     }
 }

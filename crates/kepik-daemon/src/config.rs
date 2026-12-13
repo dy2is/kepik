@@ -541,31 +541,68 @@ fn raw_exec_net_reason(value: Option<&std::ffi::OsStr>) -> String {
 /// snapshot is frozen in the config so the capability report never re-reads
 /// the environment and can only report what startup actually observed.
 fn snapshot_sandbox_status() -> kepik_core::SandboxStatus {
-    let bwrap = std::env::var_os("KEPIK_BWRAP")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("PATH").and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|directory| directory.join("bwrap"))
-                    .find(|candidate| candidate.is_file())
+    #[cfg(windows)]
+    {
+        let shell = std::env::var_os("COMSPEC")
+            .map(std::path::PathBuf::from)
+            .filter(|candidate| candidate.is_file())
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|directory| directory.join("cmd.exe"))
+                        .find(|candidate| candidate.is_file())
+                })
             })
-        });
-    match bwrap {
-        Some(path) if path.is_file() => kepik_core::SandboxStatus {
-            available: true,
-            kind: "bubblewrap".to_owned(),
-            reason: None,
-        },
-        Some(_) => kepik_core::SandboxStatus {
-            available: false,
-            kind: "bubblewrap".to_owned(),
-            reason: Some("configured bubblewrap executable is not a file".to_owned()),
-        },
-        None => kepik_core::SandboxStatus {
-            available: false,
-            kind: "bubblewrap".to_owned(),
-            reason: Some("bubblewrap is not available on PATH".to_owned()),
-        },
+            .or_else(|| {
+                std::env::var_os("SYSTEMROOT")
+                    .map(|root| {
+                        std::path::PathBuf::from(root)
+                            .join("System32")
+                            .join("cmd.exe")
+                    })
+                    .filter(|candidate| candidate.is_file())
+            });
+        match shell {
+            Some(_) => kepik_core::SandboxStatus {
+                available: true,
+                kind: "windows_job_object".to_owned(),
+                reason: None,
+            },
+            None => kepik_core::SandboxStatus {
+                available: false,
+                kind: "windows_job_object".to_owned(),
+                reason: Some("cmd.exe is not available".to_owned()),
+            },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let bwrap = std::env::var_os("KEPIK_BWRAP")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|directory| directory.join("bwrap"))
+                        .find(|candidate| candidate.is_file())
+                })
+            });
+        match bwrap {
+            Some(path) if path.is_file() => kepik_core::SandboxStatus {
+                available: true,
+                kind: "bubblewrap".to_owned(),
+                reason: None,
+            },
+            Some(_) => kepik_core::SandboxStatus {
+                available: false,
+                kind: "bubblewrap".to_owned(),
+                reason: Some("configured bubblewrap executable is not a file".to_owned()),
+            },
+            None => kepik_core::SandboxStatus {
+                available: false,
+                kind: "bubblewrap".to_owned(),
+                reason: Some("bubblewrap is not available on PATH".to_owned()),
+            },
+        }
     }
 }
 
@@ -2584,6 +2621,9 @@ mod effects_config_tests {
         let config = DaemonConfig::loopback(tempdir().unwrap().path());
         assert!(config.mcp_disabled());
         assert_eq!(config.sandbox_exec_net(), kepik_core::NetworkMode::Isolated);
+        #[cfg(windows)]
+        assert_eq!(config.sandbox_status().kind, "windows_job_object");
+        #[cfg(not(windows))]
         assert_eq!(config.sandbox_status().kind, "bubblewrap");
     }
 

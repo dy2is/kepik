@@ -243,7 +243,7 @@ impl ProcessSupervisor {
         let handle = format!("proc-{output_id}");
         let output_path = self.output_dir.join(format!("{handle}.log"));
         fs::write(&output_path, [])?;
-        let mut child = command_for_plan(&plan)?;
+        let (mut child, guard) = command_for_plan(&plan)?;
         let pid = child.id();
         let starttime_ticks = pid.and_then(process_starttime_ticks);
         let process = Arc::new(BackgroundProcess {
@@ -282,7 +282,7 @@ impl ProcessSupervisor {
         // The durable record must exist before the handle is advertised; a
         // supervisor restart cannot reconcile a handle it never wrote.
         if let Err(error) = persist_handle_snapshot(&handle_record_for_task, &process.snapshot()) {
-            kill_process_group_sync(pid);
+            guard.terminate_sync();
             let _ = child.start_kill();
             return Err(error);
         }
@@ -301,12 +301,12 @@ impl ProcessSupervisor {
                 tokio::spawn(capture_stream_live(stderr, process_for_task.clone(), false));
             let wait_result = wait_for_child(
                 &mut child,
-                pid,
+                &guard,
                 timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT),
                 &cancellation,
             )
             .await;
-            if finish_live_capture_tasks(stdout_task, stderr_task, pid)
+            if finish_live_capture_tasks(stdout_task, stderr_task, &guard)
                 .await
                 .is_err()
             {
@@ -586,7 +586,7 @@ impl ProcessSupervisor {
         let initial_evidence = capture_initial_evidence(&cited_paths)?;
         let output_id = self.reserve_handle_id()?;
         let output_path = self.output_dir.join(format!("process-{output_id}.log"));
-        let mut child = command_for_plan(&plan)?;
+        let (mut child, guard) = command_for_plan(&plan)?;
         let pid = child.id();
         let starttime_ticks = pid.and_then(process_starttime_ticks);
         let stdout = child
@@ -617,15 +617,15 @@ impl ProcessSupervisor {
             path_evidence: initial_evidence.clone(),
         };
         if let Err(error) = persist_handle_snapshot(&handle_record, &running_snapshot) {
-            kill_process_group_sync(pid);
+            guard.terminate_sync();
             let _ = child.start_kill();
             return Err(error);
         }
         let stdout_task = tokio::spawn(capture_stream(stdout));
         let stderr_task = tokio::spawn(capture_stream(stderr));
         let deadline = timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
-        let wait_result = wait_for_child(&mut child, pid, deadline, cancellation).await;
-        let capture = finish_capture_tasks(stdout_task, stderr_task, pid).await;
+        let wait_result = wait_for_child(&mut child, &guard, deadline, cancellation).await;
+        let capture = finish_capture_tasks(stdout_task, stderr_task, &guard).await;
         if capture.is_err() {
             let path_evidence = capture_final_evidence(&cited_paths, &initial_evidence);
             let output =
@@ -781,9 +781,200 @@ enum WaitResult {
     },
 }
 
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use tokio::process::Child;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+    }
+
+    #[derive(Debug)]
+    pub(super) struct WindowsJobObject {
+        handle: *mut c_void,
+    }
+
+    // Win32 kernel Job Object handles are process-global and thread-safe to
+    // terminate or close from any thread.
+    unsafe impl Send for WindowsJobObject {}
+    unsafe impl Sync for WindowsJobObject {}
+
+    impl WindowsJobObject {
+        pub(super) fn new() -> io::Result<Self> {
+            let handle = unsafe { CreateJobObjectW(null_mut(), null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info: JobObjectExtendedLimitInformation = unsafe { zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(err);
+            }
+            Ok(Self { handle })
+        }
+
+        pub(super) fn assign_child(&self, child: &Child) -> io::Result<()> {
+            let Some(raw_process) = child.raw_handle() else {
+                return Ok(());
+            };
+            let ok = unsafe { AssignProcessToJobObject(self.handle, raw_process.cast::<c_void>()) };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            // If the child exited before assignment completed, nothing remains
+            // to contain. Otherwise fail closed so the caller kills the child.
+            let mut exit_code: u32 = STILL_ACTIVE;
+            let queried = unsafe {
+                GetExitCodeProcess(raw_process.cast::<c_void>(), &mut exit_code as *mut u32)
+            };
+            if queried != 0 && exit_code != STILL_ACTIVE {
+                return Ok(());
+            }
+            Err(err)
+        }
+
+        pub(super) fn terminate(&self) -> io::Result<()> {
+            let ok = unsafe { TerminateJobObject(self.handle, 1) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub(super) fn pid_is_alive(pid: u32) -> bool {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code as *mut u32) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+struct ProcessTreeGuard {
+    #[cfg(unix)]
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<Arc<windows_job::WindowsJobObject>>,
+}
+
+impl ProcessTreeGuard {
+    fn terminate_sync(&self) {
+        #[cfg(unix)]
+        kill_process_group_sync(self.pid);
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.terminate();
+        }
+    }
+
+    async fn terminate(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            terminate_process_group_pid(self.pid).await
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = &self.job {
+                job.terminate()?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(())
+        }
+    }
+}
+
 async fn wait_for_child(
     child: &mut Child,
-    pid: Option<u32>,
+    guard: &ProcessTreeGuard,
     timeout: Duration,
     cancellation: &TurnCancellation,
 ) -> io::Result<WaitResult> {
@@ -794,7 +985,7 @@ async fn wait_for_child(
         }
         if cancellation.is_cancelled() || Instant::now() >= deadline {
             let timed_out = !cancellation.is_cancelled();
-            terminate_process_group(child, pid).await?;
+            guard.terminate().await?;
             return Ok(WaitResult::Cancelled {
                 status: Some(child.wait().await?),
                 timed_out,
@@ -807,17 +998,11 @@ async fn wait_for_child(
     }
 }
 
-async fn terminate_process_group(_child: &mut Child, pid: Option<u32>) -> io::Result<()> {
-    terminate_process_group_pid(pid).await
-}
-
+#[cfg(unix)]
 fn kill_process_group_sync(pid: Option<u32>) {
-    #[cfg(unix)]
     if let Some(pid) = pid {
         let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 pub(crate) async fn terminate_process_group_pid(pid: Option<u32>) -> io::Result<()> {
@@ -846,11 +1031,11 @@ pub(crate) async fn terminate_process_group_pid(pid: Option<u32>) -> io::Result<
 async fn finish_live_capture_tasks(
     mut stdout_task: tokio::task::JoinHandle<io::Result<()>>,
     mut stderr_task: tokio::task::JoinHandle<io::Result<()>>,
-    pid: Option<u32>,
+    guard: &ProcessTreeGuard,
 ) -> io::Result<()> {
     let stdout = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stdout_task).await;
     if stdout.is_err() {
-        let _ = terminate_process_group_pid(pid).await;
+        let _ = guard.terminate().await;
         stderr_task.abort();
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -859,7 +1044,7 @@ async fn finish_live_capture_tasks(
     }
     let stderr = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stderr_task).await;
     if stderr.is_err() {
-        let _ = terminate_process_group_pid(pid).await;
+        let _ = guard.terminate().await;
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "stderr capture did not drain after process exit",
@@ -877,11 +1062,11 @@ async fn finish_live_capture_tasks(
 async fn finish_capture_tasks(
     mut stdout_task: tokio::task::JoinHandle<io::Result<CapturedStream>>,
     mut stderr_task: tokio::task::JoinHandle<io::Result<CapturedStream>>,
-    pid: Option<u32>,
+    guard: &ProcessTreeGuard,
 ) -> io::Result<(CapturedStream, CapturedStream)> {
     let stdout = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stdout_task).await;
     if stdout.is_err() {
-        let _ = terminate_process_group_pid(pid).await;
+        let _ = guard.terminate().await;
         stderr_task.abort();
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -890,7 +1075,7 @@ async fn finish_capture_tasks(
     }
     let stderr = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stderr_task).await;
     if stderr.is_err() {
-        let _ = terminate_process_group_pid(pid).await;
+        let _ = guard.terminate().await;
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "stderr capture did not drain after process exit",
@@ -905,14 +1090,41 @@ async fn finish_capture_tasks(
     Ok((stdout, stderr))
 }
 
-fn command_for_plan(plan: &super::sandbox::SandboxPlan) -> io::Result<Child> {
+fn command_for_plan(plan: &super::sandbox::SandboxPlan) -> io::Result<(Child, ProcessTreeGuard)> {
+    #[cfg(windows)]
+    let job = windows_job::WindowsJobObject::new()?;
+
     let mut command = Command::new(&plan.program);
     configure_sandboxed_command(&mut command, plan);
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    command.spawn()
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut child = command.spawn()?;
+
+    #[cfg(windows)]
+    {
+        if let Err(error) = job.assign_child(&child) {
+            let _ = child.start_kill();
+            return Err(error);
+        }
+        Ok((
+            child,
+            ProcessTreeGuard {
+                job: Some(Arc::new(job)),
+            },
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        Ok((child, ProcessTreeGuard { pid }))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok((child, ProcessTreeGuard {}))
+    }
 }
 
 /// The shared process configuration used by every sandboxed child: args, cwd,
@@ -923,7 +1135,25 @@ pub(crate) fn configure_sandboxed_command(
     command: &mut Command,
     plan: &super::sandbox::SandboxPlan,
 ) {
-    command.args(&plan.args).current_dir(&plan.cwd);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Pass cmd.exe `/D /S /C` with raw_arg so embedded quotes in the
+        // command string are not mangled by MSVC argument escaping.
+        if plan.args.len() >= 2 && plan.args[plan.args.len() - 2].eq_ignore_ascii_case("/C") {
+            let split = plan.args.len() - 1;
+            command.args(&plan.args[..split]);
+            command.raw_arg(format!("\"{}\"", plan.args[split]));
+        } else {
+            command.args(&plan.args);
+        }
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        command.args(&plan.args);
+    }
+    command.current_dir(&plan.cwd);
     command.env_clear();
     for (key, value) in safe_environment(plan) {
         command.env(key, value);
@@ -935,7 +1165,59 @@ pub(crate) fn configure_sandboxed_command(
 }
 
 fn safe_environment(plan: &super::sandbox::SandboxPlan) -> Vec<(String, String)> {
-    scrub_environment(plan, env::vars())
+    #[cfg(windows)]
+    {
+        let _ = plan;
+        scrub_windows_environment(env::vars())
+    }
+    #[cfg(not(windows))]
+    {
+        scrub_environment(plan, env::vars())
+    }
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "PATH",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+];
+
+/// Windows-safe environment allowlist scrubber. Matches variable names
+/// case-insensitively, preserves only safe baseline Windows/toolchain vars,
+/// and never leaks API keys, tokens, or `KEPIK_HOME`.
+#[cfg(any(windows, test))]
+pub(crate) fn scrub_windows_environment(
+    source: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut upper_map: HashMap<String, String> = HashMap::new();
+    for (key, value) in source {
+        let upper = key.to_ascii_uppercase();
+        upper_map.entry(upper).or_insert(value);
+    }
+    WINDOWS_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|key| {
+            let value = upper_map.get(*key)?;
+            if value.is_empty() || pattern_secret_probe(value) || denied_env_key(key) {
+                return None;
+            }
+            Some(((*key).into(), value.clone()))
+        })
+        .collect()
 }
 
 /// CAP-03 (py_env_unscrubbed_vs_exec): the SINGLE shared environment policy
@@ -943,6 +1225,7 @@ fn safe_environment(plan: &super::sandbox::SandboxPlan) -> Vec<(String, String)>
 /// `command_for_plan` (env_clear + this allowlist); the future `py` port MUST
 /// route through the same constructor — an inherited-env spawn is the defect
 /// the Python oracle still has (kern/syscalls.py:2040 vs :1372-1402).
+#[cfg(any(not(windows), test))]
 fn scrub_environment(
     plan: &super::sandbox::SandboxPlan,
     source: impl IntoIterator<Item = (String, String)>,
@@ -1322,7 +1605,12 @@ fn pid_is_alive(pid: u32) -> bool {
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pid_is_alive(pid: u32) -> bool {
+    windows_job::pid_is_alive(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_is_alive(_pid: u32) -> bool {
     false
 }
@@ -2199,6 +2487,106 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn windows_env_scrubber_strips_secrets_and_kepik_home_while_preserving_baseline() {
+        let source = vec![
+            (
+                "Path".to_string(),
+                r"C:\Windows\System32;C:\Tools".to_string(),
+            ),
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+            (
+                "ComSpec".to_string(),
+                r"C:\Windows\System32\cmd.exe".to_string(),
+            ),
+            ("WINDIR".to_string(), r"C:\Windows".to_string()),
+            ("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string()),
+            (
+                "TEMP".to_string(),
+                r"C:\Users\Dysis\AppData\Local\Temp".to_string(),
+            ),
+            (
+                "TMP".to_string(),
+                r"C:\Users\Dysis\AppData\Local\Temp".to_string(),
+            ),
+            ("USERNAME".to_string(), "Dysis".to_string()),
+            ("USERPROFILE".to_string(), r"C:\Users\Dysis".to_string()),
+            ("HOMEDRIVE".to_string(), "C:".to_string()),
+            ("HOMEPATH".to_string(), r"\Users\Dysis".to_string()),
+            (
+                "CARGO_HOME".to_string(),
+                r"C:\Users\Dysis\.cargo".to_string(),
+            ),
+            (
+                "RUSTUP_HOME".to_string(),
+                r"C:\Users\Dysis\.rustup".to_string(),
+            ),
+            ("NUMBER_OF_PROCESSORS".to_string(), "16".to_string()),
+            ("PROCESSOR_ARCHITECTURE".to_string(), "AMD64".to_string()),
+            ("OS".to_string(), "Windows_NT".to_string()),
+            (
+                "OPENAI_API_KEY".to_string(),
+                "sk-openai-secret-1234567890".to_string(),
+            ),
+            (
+                "ANTHROPIC_API_KEY".to_string(),
+                "sk-ant-secret-1234567890".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY".to_string(),
+                "AIzaSyFakeSecretKey123456789".to_string(),
+            ),
+            (
+                "KEPIK_API_KEY".to_string(),
+                "sk-kepik-secret-1234567890".to_string(),
+            ),
+            ("GH_TOKEN".to_string(), "ghp_abcdefghijklmnop".to_string()),
+            (
+                "GITHUB_TOKEN".to_string(),
+                "ghp_1234567890abcdef".to_string(),
+            ),
+            (
+                "KEPIK_HOME".to_string(),
+                r"C:\Users\Dysis\.kern".to_string(),
+            ),
+            ("UNLISTED_CUSTOM".to_string(), "should-not-leak".to_string()),
+        ];
+        let scrubbed: HashMap<String, String> =
+            scrub_windows_environment(source).into_iter().collect();
+        assert_eq!(
+            scrubbed.get("PATH").map(String::as_str),
+            Some(r"C:\Windows\System32;C:\Tools")
+        );
+        assert_eq!(
+            scrubbed.get("SYSTEMROOT").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            scrubbed.get("COMSPEC").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(
+            scrubbed.get("CARGO_HOME").map(String::as_str),
+            Some(r"C:\Users\Dysis\.cargo")
+        );
+        assert_eq!(scrubbed.get("OS").map(String::as_str), Some("Windows_NT"));
+        for forbidden in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "KEPIK_API_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "KEPIK_HOME",
+            "UNLISTED_CUSTOM",
+        ] {
+            assert!(
+                !scrubbed.contains_key(forbidden),
+                "{forbidden} must be stripped from Windows exec env"
+            );
         }
     }
 }
