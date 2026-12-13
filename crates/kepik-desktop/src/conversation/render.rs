@@ -2,9 +2,11 @@
 //! related tool calls. Keep the answer itself on the reading surface.
 use super::{Activity, Conversation, Row, Status};
 use crate::design::{bold, control, elide, Kind, Theme};
+use crate::{emoji::label, tr};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Layout,
-    Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetType,
+    pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
+    Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Ui,
+    WidgetInfo, WidgetType,
 };
 use egui_phosphor::regular as icon;
 use std::time::Duration;
@@ -47,7 +49,7 @@ impl Conversation {
                             if let Some(reason) = self.blocked_reason() {
                                 notice(ui, t.error, icon::WARNING, reason);
                             } else if self.running && self.streaming.is_none() {
-                                notice(ui, t.primary, icon::CIRCLE_DASHED, "Working");
+                                notice(ui, t.primary, icon::CIRCLE_DASHED, tr("Working"));
                             }
                             ui.add_space(if width < 500. { 2. } else { 18. });
                             if std::mem::take(&mut self.jump) {
@@ -58,14 +60,27 @@ impl Conversation {
                 });
             });
         if scroll.content_size.y - scroll.inner_rect.height() - scroll.state.offset.y > 88. {
+            let latest_width = ui
+                .painter()
+                .layout_no_wrap(tr("Latest").into(), bold(14.5), t.text)
+                .size()
+                .x
+                + 64.;
             let rect = Rect::from_center_size(
                 scroll.inner_rect.center_bottom() - vec2(0., 32.),
-                vec2(118., 40.),
+                vec2(latest_width.max(118.), 40.),
             );
             if scroll.inner_rect.contains_rect(rect) {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    if control(ui, t, icon::ARROW_DOWN, "Latest", Kind::Tonal, rect.size())
-                        .clicked()
+                    if control(
+                        ui,
+                        t,
+                        icon::ARROW_DOWN,
+                        tr("Latest"),
+                        Kind::Tonal,
+                        rect.size(),
+                    )
+                    .clicked()
                     {
                         self.jump = true;
                         ui.ctx().request_repaint();
@@ -74,6 +89,21 @@ impl Conversation {
             }
         }
     }
+}
+
+fn plain(ui: &mut Ui, text: &str, font_id: FontId, height: f32, color: Color32) {
+    label(
+        ui,
+        LayoutJob::simple_format(
+            text.to_owned(),
+            TextFormat {
+                font_id,
+                color,
+                line_height: Some(height),
+                ..Default::default()
+            },
+        ),
+    );
 }
 
 fn user(ui: &mut Ui, t: Theme, prompt: &str) {
@@ -92,17 +122,7 @@ fn user(ui: &mut Ui, t: Theme, prompt: &str) {
             .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
                 ui.set_max_width(width);
-                ui.add(
-                    Label::new(
-                        RichText::new(prompt)
-                            .size(16.)
-                            .line_height(Some(24.))
-                            .color(t.on_accent),
-                    )
-                    .wrap()
-                    .halign(Align::Min)
-                    .selectable(true),
-                );
+                plain(ui, prompt, FontId::proportional(16.), 24., t.on_accent);
             });
     });
     ui.add_space(if narrow { 8. } else { 16. });
@@ -111,16 +131,7 @@ fn user(ui: &mut Ui, t: Theme, prompt: &str) {
 fn notice(ui: &mut Ui, color: Color32, glyph: &str, text: &str) {
     ui.horizontal_top(|ui| {
         ui.label(RichText::new(glyph).size(19.).color(color));
-        ui.add(
-            Label::new(
-                RichText::new(text)
-                    .size(14.)
-                    .line_height(Some(20.))
-                    .color(color),
-            )
-            .wrap()
-            .selectable(true),
-        );
+        plain(ui, text, FontId::proportional(14.), 20., color);
     });
 }
 
@@ -131,11 +142,11 @@ fn copy(ui: &mut Ui, t: Theme, content: &str) {
         .data(|d| d.get_temp::<f64>(id))
         .is_some_and(|until| now < until);
     let (glyph, title) = if active {
-        (icon::CHECK, "Copied")
+        (icon::CHECK, tr("Copied"))
     } else {
-        (icon::COPY, "Copy")
+        (icon::COPY, tr("Copy"))
     };
-    if control(ui, t, glyph, title, Kind::Plain, vec2(102., 36.)).clicked() {
+    if control(ui, t, glyph, title, Kind::Plain, vec2(112., 36.)).clicked() {
         ui.ctx().copy_text(content.to_owned());
         ui.data_mut(|d| d.insert_temp(id, now + 1.6));
         ui.ctx().request_repaint_after(Duration::from_millis(1610));
@@ -145,14 +156,14 @@ fn copy(ui: &mut Ui, t: Theme, content: &str) {
 impl Status {
     fn style(self, t: Theme) -> (&'static str, &'static str, Color32) {
         match self {
-            Self::Pending => ("Running", icon::CIRCLE_DASHED, t.primary),
-            Self::Succeeded => ("Succeeded", icon::CHECK, t.success),
-            Self::Failed => ("Failed", icon::WARNING, t.error),
-            Self::Refused => ("Refused", icon::MINUS_CIRCLE, t.error),
-            Self::Skipped => ("Not executed", icon::MINUS_CIRCLE, t.muted),
-            Self::Cached => ("Cached", icon::CLOCK, t.muted),
-            Self::Timeout => ("Timed out", icon::WARNING, t.error),
-            Self::Unverified => ("Unverified", icon::WARNING, t.error),
+            Self::Pending => (tr("Running"), icon::CIRCLE_DASHED, t.primary),
+            Self::Succeeded => (tr("Succeeded"), icon::CHECK, t.success),
+            Self::Failed => (tr("Failed"), icon::WARNING, t.error),
+            Self::Refused => (tr("Refused"), icon::MINUS_CIRCLE, t.error),
+            Self::Skipped => (tr("Not executed"), icon::MINUS_CIRCLE, t.muted),
+            Self::Cached => (tr("Cached"), icon::CLOCK, t.muted),
+            Self::Timeout => (tr("Timed out"), icon::WARNING, t.error),
+            Self::Unverified => (tr("Unverified"), icon::WARNING, t.error),
         }
     }
 }
@@ -260,42 +271,28 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
             .show(ui, |ui| {
                 ui.set_width((width - 32.).max(1.));
                 if !item.target.is_empty() {
-                    ui.add(
-                        Label::new(RichText::new(&item.target).font(bold(14.)).color(t.text))
-                            .wrap()
-                            .selectable(true),
-                    );
+                    plain(ui, &item.target, bold(14.), 20., t.text);
                 }
                 if let Some(receipt) = &item.receipt {
                     ui.label(
-                        RichText::new(format!("Receipt {receipt}"))
+                        RichText::new(format!("{} {receipt}", tr("Receipt")))
                             .size(13.)
                             .color(t.muted),
                     );
                 }
                 if !item.output.is_empty() {
                     ui.add_space(6.);
-                    ui.add(
-                        Label::new(
-                            RichText::new(&item.output)
-                                .monospace()
-                                .size(13.)
-                                .line_height(Some(19.))
-                                .color(t.text),
-                        )
-                        .wrap()
-                        .selectable(true),
-                    );
+                    plain(ui, &item.output, FontId::monospace(13.), 19., t.text);
                     copy(ui, t, &item.output);
                 } else if item.status == Status::Pending {
                     ui.label(
-                        RichText::new("Waiting for a result")
+                        RichText::new(tr("Waiting for a result"))
                             .size(14.)
                             .color(t.muted),
                     );
                 } else {
                     ui.label(
-                        RichText::new("No output was supplied.")
+                        RichText::new(tr("No output was supplied."))
                             .size(14.)
                             .color(t.muted),
                     );

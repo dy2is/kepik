@@ -113,6 +113,9 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("DM Bold".into()))
 }
 pub fn fonts(ctx: &Context) {
+    ctx.set_fonts(font_definitions());
+}
+pub fn font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     for (name, bytes) in [
         (
@@ -133,7 +136,7 @@ pub fn fonts(ctx: &Context) {
     bold.insert(0, "DM Bold".into());
     defs.families
         .insert(FontFamily::Name("DM Bold".into()), bold);
-    ctx.set_fonts(defs);
+    defs
 }
 
 #[derive(Clone, Copy, PartialEq)]

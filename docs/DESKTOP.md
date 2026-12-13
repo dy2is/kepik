@@ -1,25 +1,41 @@
 # Kepik Desktop preview
 
+See the [Windows release review](../release/README.md) before sharing binaries. The application starts its sibling daemon when you open a project.
+
 Open a project with `kepik-desktop .` or pass a folder path. Without an argument the application asks the system for a folder. Under WSLg, pass the path directly if the Linux desktop portal is unavailable. Build both siblings with `cargo build --locked --release -p kepik-daemon -p kepik-desktop`. Keep them together and update them together. The terminal launcher still opens the TUI.
 
 ## Working in a project
 
-The selected directory is the boundary for automatic file changes. Inspect **Project access** before sending a request. One composer handles questions, file work and follow-ups. A file reference inserts a project-relative path into the draft. It does not upload the file. The model can ask the daemon to read it. Sending a request can transmit the prompt and tool results to the selected provider.
+The selected directory is the boundary for automatic file changes. Inspect **Settings → Project access** before sending a request. One composer handles questions, file work and follow-ups. A file reference inserts a project-relative path into the draft. It does not upload the file. The model can ask the daemon to read it. Sending a request can transmit the prompt and tool results to the selected provider.
 
-Open **Settings** with F2. **Accounts & models** distinguishes subscription access from separately billed API connections. Provider availability depends on the daemon and the account. Choosing a model starts a separate conversation. A new conversation from a selected connection checks the previous account binding. If it changed, choose the connection again in Settings. Desktop preferences live in the Kepik config directory in `desktop.json`. The daemon handles connection storage separately. The step limit applies to subsequent turns for the current daemon lifetime. One step can issue multiple tool calls.
+Open **Settings** with F2. **Accounts & models** distinguishes subscription access from separately billed API connections. Provider availability depends on the daemon and the account. The model button beside the paperclip shows connected catalogs, recent models and search. On the default connection you can change the model in place. Selecting a bound account or leaving one starts a new conversation and carries your draft. A new conversation from a selected connection checks the previous account binding. If it changed, choose the connection again in Settings. Model names and local [Lobe Icons](https://github.com/lobehub/lobe-icons) marks are presentation hints. The exact catalog ID determines the request. The [license](../crates/kepik-desktop/assets/marks/LICENSE) accompanies the icons from `@lobehub/icons-static-png` 2.13.0.
+
+Choose system language, French or English, select light or dark appearance, reduce motion, collapse the sidebar, change text face and scale, or require Ctrl+Enter to send. DM Sans remains the default. Windows also offers Segoe UI and Georgia when installed. Linux offers DejaVu Sans and Serif. [Segoe UI Emoji](https://learn.microsoft.com/en-us/typography/font-list/segoe-ui-emoji) supplies color glyphs on supported systems. Unsupported sequences fall back to ordinary text. Technical errors and provider output can retain their original language.
+
+Desktop preferences live in the Kepik config directory in `desktop.json`. The daemon handles connection storage separately. The step limit applies to subsequent turns for the current daemon lifetime. One step can issue multiple tool calls.
+
+## Long drafts
+
+Wrapped lines grow the composer up to 46% of usable height or 310 logical pixels, whichever is smaller, subject to the minimum control height. Further input scrolls inside it. Use the diagonal arrows to edit across the window. The same text field retains its draft and selection. Expanded editing always uses Enter for line breaks and Ctrl+Enter to send. Collapse restores your usual shortcut. Drafts remain editable text even after a large paste. Provider context limits still apply.
+
+[ChatGPT release notes](https://help.openai.com/en/articles/6825453-chatgpt-release-notes) describe automatic conversion of large pastes to attachments. A [full-window editor request](https://community.openai.com/t/feature-request-full-screen-prompt-editor-for-new-and-existing-chats/1404655) and [Claude users discussing lost reading space](https://www.reddit.com/r/ClaudeAI/comments/1w2jv7e/how_do_you_manage_limited_vertical_screen_space/) informed the expandable field. These are individual reports. Test both a new draft and a follow-up that refers to a visible response.
 
 | Interaction | Result |
 |---|---|
-| Enter / Shift+Enter | Send / insert a line break |
+| Enter / Shift+Enter | Send / insert a line break with default inline settings |
+| Ctrl+Shift+E | Expand or collapse the editor |
+| Ctrl+Enter | Send when expanded or when enabled in Settings |
+| Ctrl+M | Change model |
+| Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom in, zoom out or restore 100% |
 | Ctrl+N | Start another conversation |
 | Ctrl+K | Search conversations within the project |
 | Ctrl+O | Choose another project after finishing work and clearing drafts |
-| Escape | Back out of a panel |
+| Escape | Back out of a panel or collapse the expanded editor |
 | Stop | Request interruption and wait for the daemon's result |
 
 Unsent drafts stay in memory while switching conversations. Closing with drafts or active work requires confirmation. The history list uses an existing title or a short first-line preview of the first accepted prompt. It orders by recent activity and stays local to the paired project view. Avoid sharing screenshots of private projects. There is no model request to generate titles.
 
-This preview renders a subset of Markdown. Recovery of a write with an uncertain outcome still requires the TUI. A refused edit with evidence that nothing was published can be retried after reading the current lines. An older unresolved receipt remains unresolved until explicitly settled. See [settlement](decisions/002-in-doubt-settlement.md).
+Assistant text supports headings, emphasis, lists, task markers, quotes, inline and fenced code and locally scrolling tables. Links and remote images stay inert. Copying code preserves the original lines. Recovery of a write with an uncertain outcome still requires the TUI. A refused edit with evidence that nothing was published can be retried after reading the current lines. An older unresolved receipt remains unresolved until explicitly settled. See [settlement](decisions/002-in-doubt-settlement.md).
 
 ## Design review
 

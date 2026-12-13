@@ -1,8 +1,8 @@
 use super::*;
-use design::{bold, control, icon, toggle, Kind};
+use design::{bold, control, icon, Kind};
 use egui_phosphor::regular as ic;
 
-fn group(ui: &mut Ui, t: Theme, f: impl FnOnce(&mut Ui)) {
+pub(super) fn group(ui: &mut Ui, t: Theme, f: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(t.container)
         .inner_margin(Margin::symmetric(16, 10))
@@ -12,10 +12,10 @@ fn group(ui: &mut Ui, t: Theme, f: impl FnOnce(&mut Ui)) {
             f(ui);
         });
 }
-fn subtitle(ui: &mut Ui, t: Theme, text: &str) {
+pub(super) fn subtitle(ui: &mut Ui, t: Theme, text: &str) {
     ui.label(RichText::new(text).size(14.).color(t.muted));
 }
-fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
+pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
     control(
         ui,
         t,
@@ -29,6 +29,16 @@ fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
 
 impl Desktop {
     fn back(&mut self) {
+        if self.panel == Some(Panel::Models)
+            && self.picker.source.is_some()
+            && self.accounts.request.is_none()
+        {
+            self.picker = models::Picker::default();
+            self.accounts.models.clear();
+            self.accounts.query.clear();
+            self.accounts.message.clear();
+            return;
+        }
         if self.panel == Some(Panel::Accounts) {
             if self.accounts.entry.take().is_some() {
                 return;
@@ -42,43 +52,67 @@ impl Desktop {
             self.panel = Some(Panel::Settings);
             return;
         }
+        if self.panel == Some(Panel::Access) {
+            self.panel = Some(Panel::Settings);
+            return;
+        }
         self.panel = None;
         self.focus = true;
     }
     pub fn modal(&mut self, ctx: &Context) {
-        let Some(panel) = self.panel else {
+        let k = chrome::progress(
+            ctx,
+            "dialog-motion",
+            self.panel.is_some(),
+            self.theme.motion,
+        );
+        if self.panel.is_some() {
+            self.closing_panel = self.panel;
+        }
+        if k <= 0.001 && self.panel.is_none() {
+            self.closing_panel = None;
+        }
+        let Some(panel) = self.panel.or(self.closing_panel) else {
             return;
         };
         let t = self.theme;
-        let w = (ctx.screen_rect().width() - 90.).clamp(340., 520.);
-        let h = (ctx.screen_rect().height() - 190.).clamp(300., 510.);
+        let width = ctx.screen_rect().width();
+        let w = (width - 90.).clamp(340., 520.).min((width - 60.).max(260.));
+        let h = (ctx.screen_rect().height() - 162.).clamp(236., 620.);
         let frame = Frame::NONE
             .corner_radius(30)
-            .fill(t.surface)
+            .fill(t.surface.gamma_multiply(k))
             .inner_margin(22);
-        let modal = Modal::new(Id::new("preferences"))
+        let id = Id::new("preferences");
+        let offset = vec2(0., (1. - k) * 34.);
+        let modal = Modal::new(id)
+            .area(Modal::default_area(id).fade_in(false).anchor(Align2::CENTER_CENTER,offset))
+            .backdrop_color(Color32::from_black_alpha((125.*k) as u8))
             .frame(frame)
             .show(ctx, |ui| {
+                ui.set_opacity(k);
+                if self.panel.is_none(){ui.disable();}
                 ui.set_width(w);
-                if matches!(panel, Panel::Settings | Panel::Accounts | Panel::History) {
+                if matches!(panel, Panel::Settings | Panel::Accounts | Panel::History | Panel::Models) {
                     ui.set_height(h + 64.);
                 }
                 let name = match panel {
-                    Panel::Settings => "Settings",
-                    Panel::Accounts if self.accounts.entry.is_some() => "Connection details",
-                    Panel::Accounts if self.accounts.models.is_empty() => "Accounts & models",
-                    Panel::Accounts => "Choose a model",
-                    Panel::Access => "Project access",
-                    Panel::History => "Conversations",
-                    Panel::Exit => "Close Kepik?",
+                    Panel::Models => tr("Choose a model"),
+                    Panel::Settings => tr("Settings"),
+                    Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
+                    Panel::Accounts if self.accounts.models.is_empty() => tr("Accounts & models"),
+                    Panel::Accounts => tr("Choose a model"),
+                    Panel::Access => tr("Project access"),
+                    Panel::History => tr("Conversations"),
+                    Panel::Exit => tr("Close Kepik?"),
                 };
                 ui.horizontal(|ui| {
-                    if panel == Panel::Accounts && icon(ui, t, ic::ARROW_LEFT, "Back").clicked() {
+                    if (matches!(panel,Panel::Accounts|Panel::Access) || (panel==Panel::Models && self.picker.source.is_some())) && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
                         self.back();
                     }
                     ui.label(RichText::new(name).font(bold(24.)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon(ui, t, ic::X, "Close").clicked() {
+                        if icon(ui, t, ic::X, tr("Close")).clicked() {
                             self.panel = None;
                             self.focus = true;
                         }
@@ -92,6 +126,7 @@ impl Desktop {
                             .auto_shrink([false, true])
                             .show(ui, |ui| self.preferences(ui));
                     }
+                    Panel::Models => self.model_picker(ui),
                     Panel::Accounts => self.connections(ui, h),
                     Panel::Access => self.access(ui, ctx),
                     Panel::History => {
@@ -99,18 +134,15 @@ impl Desktop {
                         self.history(ui, h - 78.);
                     }
                     Panel::Exit => {
-                        ui.label(concat!(
-                            "Closing stops active work and discards unsent drafts. ",
-                            "Saved conversations stay on this device."
-                        ));
+                        ui.label(tr("Closing stops active work and discards unsent drafts. Saved conversations stay on this device."));
                         ui.add_space(16.);
                         ui.horizontal(|ui| {
-                            if control(ui, t, "", "Keep open", Kind::Tonal, vec2(134., 46.))
+                            if control(ui, t, "", tr("Keep open"), Kind::Tonal, vec2(134., 46.))
                                 .clicked()
                             {
                                 self.panel = None;
                             }
-                            if control(ui, t, "", "Close", Kind::Primary, vec2(110., 46.)).clicked()
+                            if control(ui, t, "", tr("Close"), Kind::Primary, vec2(110., 46.)).clicked()
                             {
                                 self.close = true;
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -131,111 +163,31 @@ impl Desktop {
         group(ui, t, |ui| {
             ui.label(RichText::new(self.project.display().to_string()).font(bold(16.)));
             let detail = if self.tools.iter().any(|a| a == "edit") {
-                "Kepik can read and change files inside this folder without asking for each edit."
+                tr("Kepik can read and change files inside this folder without asking for each edit.")
             } else {
-                "File editing is unavailable."
+                tr("File editing is unavailable.")
             };
             subtitle(ui, t, detail);
         });
         ui.add_space(10.);
-        ui.label(RichText::new("Tools reported by the daemon").font(bold(15.)));
+        ui.label(RichText::new(tr("Tools reported by the daemon")).font(bold(15.)));
         subtitle(ui, t, &self.tools.join(", "));
         if self.route == "Gemini API (text)" {
-            subtitle(ui, t, "The selected connection only supports text.");
+            subtitle(ui, t, tr("The selected connection only supports text."));
         }
-        if action(ui, t, ic::FOLDER_OPEN, "Open another folder") {
+        if action(ui, t, ic::FOLDER_OPEN, tr("Open another folder")) {
             self.change_project(ctx);
         }
     }
 
-    fn preferences(&mut self, ui: &mut Ui) {
-        let t = self.theme;
-        let mut changed = false;
-        group(ui, t, |ui| {
-            ui.label(RichText::new("Appearance").font(bold(17.)));
-            ui.add_space(3.);
-            let width = (ui.available_width() - 8.) / 3.;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                for (value, label) in [
-                    (None, "System"),
-                    (Some(false), "Light"),
-                    (Some(true), "Dark"),
-                ] {
-                    let selected = self.prefs.dark == value;
-                    if control(
-                        ui,
-                        t,
-                        "",
-                        label,
-                        if selected {
-                            Kind::Primary
-                        } else {
-                            Kind::Outline
-                        },
-                        vec2(width, 42.),
-                    )
-                    .clicked()
-                    {
-                        self.prefs.dark = value;
-                        changed = true;
-                    }
-                }
-            });
-            ui.add_space(6.);
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(22., 20.), Sense::hover());
-                ui.painter().circle_filled(r.center(), 9., self.seed);
-                subtitle(ui, t, "System accent");
-            });
-            changed |= toggle(ui, t, &mut self.prefs.reduce_motion, "Reduce motion");
-            changed |= toggle(ui, t, &mut self.prefs.compact, "Collapse sidebar");
-        });
-        if changed {
-            self.save(ui.ctx());
-        }
-        group(ui, t, |ui| {
-            if self.online && self.session.is_empty() && self.default_model().is_none() {
-                subtitle(ui, t, "Choose a model before sending your first message.");
-            }
-            if action(ui, t, ic::PLUGS_CONNECTED, "Accounts & models") {
-                self.open_accounts();
-            }
-            if action(ui, t, ic::SHIELD_CHECK, "Project access") {
-                self.panel = Some(Panel::Access);
-            }
-        });
-        group(ui, t, |ui| {
-            let mut steps = self.accounts.info["steps"].as_u64().unwrap_or(120) as u32;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Steps per turn").font(bold(16.)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let r = ui.add(DragValue::new(&mut steps).range(1..=u32::MAX));
-                    if r.drag_stopped()
-                        || r.lost_focus()
-                        || (r.changed() && !r.dragged() && !r.has_focus())
-                    {
-                        self.settings(json!({"op":"steps","steps":steps}));
-                    }
-                    if r.changed() {
-                        self.accounts.info["steps"] = json!(steps);
-                    }
-                });
-            });
-            subtitle(
-                ui,
-                t,
-                "A step may call several tools. Applies to new turns until the project closes.",
-            );
-            if !self.accounts.message.is_empty() {
-                subtitle(ui, t, &self.accounts.message);
-            }
-        });
-    }
     fn connections(&mut self, ui: &mut Ui, h: f32) {
         let t = self.theme;
         if !self.online {
-            subtitle(ui, t, "Reconnect to the project before managing accounts.");
+            subtitle(
+                ui,
+                t,
+                tr("Reconnect to the project before managing accounts."),
+            );
             return;
         }
         if let Some((_, op)) = &self.accounts.request {
@@ -245,9 +197,9 @@ impl Desktop {
                     if op == "connect"
                         && matches!(self.accounts.provider.as_str(), "chatgpt" | "openrouter")
                     {
-                        "Check your browser for consent. Waiting for the provider…"
+                        tr("Check your browser for consent. Waiting for the provider…")
                     } else {
-                        "Waiting for Kepik…"
+                        tr("Waiting for Kepik…")
                     },
                 );
             });
@@ -265,11 +217,15 @@ impl Desktop {
             let field = ui.add(
                 TextEdit::singleline(value)
                     .password(secret)
-                    .hint_text(if secret { "API key" } else { "Exact model ID" })
+                    .hint_text(if secret {
+                        tr("API key")
+                    } else {
+                        tr("Exact model ID")
+                    })
                     .desired_width(ui.available_width()),
             );
             if secret {
-                subtitle(ui,t,"Your Windows profile protects saved keys. If encryption is unavailable, the key stays in memory for this session.");
+                subtitle(ui,t,tr("Your Windows profile protects saved keys. If encryption is unavailable, the key stays in memory for this session."));
             }
             let valid = !value.trim().is_empty();
             let submit = ui
@@ -278,7 +234,11 @@ impl Desktop {
                         ui,
                         t,
                         "",
-                        if secret { "Save key" } else { "Select model" },
+                        if secret {
+                            tr("Save key")
+                        } else {
+                            tr("Select model")
+                        },
                         Kind::Primary,
                         vec2(165., 46.),
                     )
@@ -299,9 +259,9 @@ impl Desktop {
         }
         let choosing = !self.accounts.models.is_empty();
         let hint = if choosing {
-            "Search models"
+            tr("Search models")
         } else {
-            "Search providers"
+            tr("Search providers")
         };
         ui.add(
             TextEdit::singleline(&mut self.accounts.query)
@@ -370,21 +330,22 @@ impl Desktop {
                                     14,
                                     if hover { t.high } else { t.container },
                                 );
-                                let width = w - 28.;
+                                models::mark(ui, t, &id, rect.left_center() + vec2(23., 0.));
+                                let width = w - 59.;
                                 painter.text(
-                                    rect.left_top() + vec2(14., 9.),
+                                    rect.left_top() + vec2(45., 9.),
                                     Align2::LEFT_TOP,
                                     design::elide(painter, &p.label, bold(16.), width),
                                     bold(16.),
                                     t.text,
                                 );
                                 let detail = if keyed {
-                                    format!("Add key   ·   {}", p.detail)
+                                    format!("{}   ·   {}", tr("Add key"), p.detail)
                                 } else {
                                     p.detail
                                 };
                                 painter.text(
-                                    rect.left_top() + vec2(14., 32.),
+                                    rect.left_top() + vec2(45., 32.),
                                     Align2::LEFT_TOP,
                                     design::elide(
                                         painter,
@@ -407,18 +368,22 @@ impl Desktop {
                                         choice = Some(json!({"op":"connect","provider":id}));
                                     }
                                 }
-                                if p.key && !keyed && icon(ui, t, ic::KEY, "Change key").clicked() {
+                                if p.key
+                                    && !keyed
+                                    && icon(ui, t, ic::KEY, tr("Change key")).clicked()
+                                {
                                     self.accounts.provider = id.clone();
                                     self.accounts.entry = Some(Entry::Key(String::new()));
                                 }
                                 if p.manual
                                     && !keyed
-                                    && icon(ui, t, ic::PENCIL, "Enter a model ID").clicked()
+                                    && icon(ui, t, ic::PENCIL, tr("Enter a model ID")).clicked()
                                 {
                                     self.accounts.provider = id.clone();
                                     self.accounts.entry = Some(Entry::Model(String::new()));
                                 }
-                                if saved && icon(ui, t, ic::TRASH, "Forget saved key").clicked() {
+                                if saved && icon(ui, t, ic::TRASH, tr("Forget saved key")).clicked()
+                                {
                                     choice = Some(json!({"op":"forget_key","provider":id}));
                                 }
                             });
@@ -426,12 +391,12 @@ impl Desktop {
                     }
                 }
                 if count == 0 {
-                    subtitle(ui, t, "No matches. Try a shorter name.");
+                    subtitle(ui, t, tr("No matches. Try a shorter name."));
                 }
             });
         if let Some(request) = choice {
             if request["op"] == "start" && self.locked() {
-                self.accounts.message = "Finish this turn before switching.".into();
+                self.accounts.message = tr("Finish this turn before switching.").into();
             } else {
                 self.settings(request);
             }
@@ -439,19 +404,19 @@ impl Desktop {
     }
 }
 
-fn has(info: &Value, field: &str, id: &str) -> bool {
+pub(super) fn has(info: &Value, field: &str, id: &str) -> bool {
     info[field]
         .as_array()
         .is_some_and(|items| items.iter().any(|v| v == id))
 }
-struct Provider {
-    id: String,
-    label: String,
+pub(super) struct Provider {
+    pub id: String,
+    pub label: String,
     detail: String,
     key: bool,
     manual: bool,
 }
-fn providers(info: &Value) -> Vec<Provider> {
+pub(super) fn providers(info: &Value) -> Vec<Provider> {
     let mut list = Vec::new();
     let mut add = |id: &str, label: &str, detail: &str, key, manual| {
         list.push(Provider {
@@ -466,9 +431,9 @@ fn providers(info: &Value) -> Vec<Provider> {
         "chatgpt",
         "ChatGPT",
         if info["connected"] == true {
-            "Connected   ·   View plan models"
+            tr("Connected   ·   View plan models")
         } else {
-            "Sign in with an eligible ChatGPT plan"
+            tr("Sign in with an eligible ChatGPT plan")
         },
         false,
         false,
@@ -476,15 +441,15 @@ fn providers(info: &Value) -> Vec<Provider> {
     if info["registration"] == true || info["connected"] == true {
         add(
             "usage",
-            "Manage ChatGPT usage",
-            "Open your plan in the browser",
+            tr("Manage ChatGPT usage"),
+            tr("Open your plan in the browser"),
             false,
             false,
         );
         add(
             "logout",
-            "Sign out of ChatGPT",
-            "Remove access on this device",
+            tr("Sign out of ChatGPT"),
+            tr("Remove access on this device"),
             false,
             false,
         );
@@ -493,9 +458,9 @@ fn providers(info: &Value) -> Vec<Provider> {
         "openrouter",
         "OpenRouter",
         if info["router"] == true {
-            "Connected   ·   View models"
+            tr("Connected   ·   View models")
         } else {
-            "Authorize a key with your OpenRouter credits"
+            tr("Authorize a key with your OpenRouter credits")
         },
         false,
         false,
@@ -503,32 +468,38 @@ fn providers(info: &Value) -> Vec<Provider> {
     if info["router"] == true || info["router_saved"] == true {
         add(
             "forget_router",
-            "Disconnect OpenRouter",
-            "Forget local access. Revoke the key in OpenRouter.",
+            tr("Disconnect OpenRouter"),
+            tr("Forget local access. Revoke the key in OpenRouter."),
             false,
             false,
         );
     }
-    add("openai", "OpenAI API", "Separate API billing", true, false);
     add(
-        "anthropic",
-        "Anthropic API",
-        "Separate API billing",
+        "openai",
+        tr("OpenAI API"),
+        tr("Separate API billing"),
         true,
         false,
     );
-    add("google", "Gemini API", "Text only", true, false);
+    add(
+        "anthropic",
+        tr("Anthropic API"),
+        tr("Separate API billing"),
+        true,
+        false,
+    );
+    add("google", tr("Gemini API"), tr("Text only"), true, false);
     add(
         "zai",
         "Z.ai Coding Plan",
-        "Coding subscription key",
+        tr("Coding subscription key"),
         true,
         true,
     );
     add(
         "compatible",
-        "Compatible API",
-        "Configured Chat Completions server",
+        tr("Compatible API"),
+        tr("Configured Chat Completions server"),
         false,
         true,
     );

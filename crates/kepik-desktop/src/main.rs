@@ -1,9 +1,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //! One project, one conversation, one source of truth: the local Kepik daemon.
 mod bridge;
+mod chrome;
+mod preferences;
+use preferences::{prefs_path, tr, Preferences};
 mod conversation;
 mod design;
+mod editor;
+mod emoji;
 mod illustration;
+mod models;
 mod panels;
 mod system_theme;
 mod workspace;
@@ -28,6 +34,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_app_id("Kepik")
+            .with_decorations(false)
             .with_icon(icon)
             .with_inner_size([1230., 810.])
             .with_min_inner_size([460., 530.]),
@@ -49,29 +56,12 @@ fn initial_project() -> Option<PathBuf> {
         return Some(path);
     }
     rfd::FileDialog::new()
-        .set_title("Open a folder for Kepik")
+        .set_title(tr("Open a folder for Kepik"))
         .pick_folder()
 }
-fn prefs_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .map(|p| PathBuf::from(p).join(".config"))
-        })
-        .map(|p| p.join("kepik").join("desktop.json"))
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-#[serde(default)]
-struct Preferences {
-    dark: Option<bool>,
-    reduce_motion: bool,
-    compact: bool,
-}
-
 #[derive(PartialEq, Clone, Copy)]
 enum Panel {
+    Models,
     Settings,
     Accounts,
     Access,
@@ -111,11 +101,14 @@ struct Desktop {
     route: String,
     tools: Vec<String>,
     conversation: Conversation,
+    editor: editor::Editor,
     draft: String,
     drafts: BTreeMap<String, String>,
     focus: bool,
     panel: Option<Panel>,
+    closing_panel: Option<Panel>,
     accounts: Accounts,
+    picker: models::Picker,
     filter: String,
     error: String,
     opening: Option<u64>,
@@ -131,6 +124,7 @@ impl Desktop {
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        prefs.apply(ctx);
         let seed = Color32::from_rgb(112, 76, 185);
         let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
         let theme = Theme::new(
@@ -157,11 +151,14 @@ impl Desktop {
             route: String::new(),
             tools: vec![],
             conversation: Conversation::default(),
+            editor: Default::default(),
             draft: String::new(),
             drafts: BTreeMap::new(),
             focus: true,
             panel: None,
+            closing_panel: None,
             accounts: Accounts::default(),
+            picker: models::Picker::default(),
             filter: String::new(),
             error: String::new(),
             opening: None,
@@ -171,26 +168,11 @@ impl Desktop {
             close: false,
         }
     }
-    fn save(&mut self, ctx: &Context) {
-        self.theme = Theme::new(
-            self.seed,
-            self.prefs.dark.unwrap_or(self.system_dark),
-            !self.prefs.reduce_motion,
-        );
-        self.theme.apply(ctx);
-        if prefs_path().is_none_or(|p| {
-            std::fs::create_dir_all(p.parent().unwrap())
-                .and_then(|_| std::fs::write(p, serde_json::to_vec_pretty(&self.prefs).unwrap()))
-                .is_err()
-        }) {
-            self.error = "Could not save your desktop preferences.".into();
-        }
-    }
     fn project_name(&self) -> &str {
         self.project
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("Project")
+            .unwrap_or(tr("Project"))
     }
     fn request(&mut self, method: &str, params: Value) -> Option<u64> {
         match self.bridge.request(method, params) {
@@ -221,6 +203,7 @@ impl Desktop {
     }
     fn locked(&self) -> bool {
         self.opening.is_some()
+            || self.picker.switching.is_some()
             || self.submitting.is_some()
             || self.conversation.busy()
             || self
@@ -257,6 +240,7 @@ impl Desktop {
             self.drafts
                 .insert(self.session.clone(), std::mem::take(&mut self.draft));
         }
+        self.editor = Default::default();
         self.session = id.to_owned();
         self.draft = self.drafts.remove(id).unwrap_or_default();
     }
@@ -296,6 +280,7 @@ impl Desktop {
         }
     }
     fn open_accounts(&mut self) {
+        self.accounts.models.clear();
         self.panel = Some(Panel::Accounts);
         self.accounts.query.clear();
         self.accounts.entry = None;
@@ -305,12 +290,13 @@ impl Desktop {
     }
     fn change_project(&mut self, ctx: &Context) {
         if self.locked() || !self.draft.is_empty() || !self.drafts.is_empty() {
-            self.error = "Finish the current turn and clear drafts before changing folders.".into();
+            self.error =
+                tr("Finish the current turn and clear drafts before changing folders.").into();
             return;
         }
         if let Some(path) = rfd::FileDialog::new()
             .set_directory(&self.project)
-            .set_title("Open a folder for Kepik")
+            .set_title(tr("Open a folder for Kepik"))
             .pick_folder()
         {
             if path != self.project {
@@ -341,10 +327,10 @@ impl Desktop {
             if let Some(sid) = value["session_id"].as_str() {
                 self.accounts.models.clear();
                 self.accounts.query.clear();
-                self.carry_draft = true;
+                self.carry_draft = op == "start";
                 self.attach(sid);
             } else {
-                self.accounts.message = "Session was not created.".into();
+                self.accounts.message = tr("Session was not created.").into();
             }
             return;
         }
@@ -357,11 +343,51 @@ impl Desktop {
         }
         self.accounts.message = value["notice"].as_str().unwrap_or_default().into();
         if let Some(models) = value["models"].as_array() {
+            if self.panel == Some(Panel::Models) {
+                self.accounts.message.clear();
+            }
             self.accounts.models = models.clone();
             self.accounts.query.clear();
         }
     }
     fn response(&mut self, id: u64, method: &str, result: Result<Value, String>) {
+        if method == "models" {
+            if self.picker.pending != Some(id) {
+                return;
+            }
+            self.picker.pending = None;
+            if self.panel == Some(Panel::Models) {
+                match result {
+                    Ok(v) => {
+                        self.accounts.models = v["models"].as_array().cloned().unwrap_or_default();
+                        self.accounts.message = v["detail"].as_str().unwrap_or_default().into();
+                    }
+                    Err(e) => self.accounts.message = e,
+                }
+            }
+            return;
+        }
+        if method == "model" {
+            if self.picker.switching != Some(id) {
+                return;
+            }
+            self.picker.switching = None;
+            self.panel = None;
+            match result {
+                Ok(v)
+                    if v["accepted"] == true
+                        && v["session_id"] == self.session
+                        && v["model"].is_string() =>
+                {
+                    self.model = v["model"].as_str().unwrap().into();
+                    self.focus = true;
+                    self.refresh_sessions();
+                }
+                Ok(_) => self.error = tr("Incomplete session snapshot.").into(),
+                Err(e) => self.error = e,
+            }
+            return;
+        }
         if method == "settings" {
             self.handle_settings(id, result);
             return;
@@ -403,7 +429,7 @@ impl Desktop {
                         let preview = text.trim().chars().take(72).collect::<String>();
                         self.sessions.insert(
                             0,
-                            json!({"session_id":id,"title":format!("Draft  {preview}")}),
+                            json!({"session_id":id,"title":format!("{}  {preview}",tr("Draft"))}),
                         );
                     }
                 }
@@ -413,17 +439,17 @@ impl Desktop {
                     self.attach(sid)
                 } else {
                     self.send_on_attach = false;
-                    self.error = "Did not receive a new session.".into();
+                    self.error = tr("Did not receive a new session.").into();
                 }
             }
             "attach" => {
                 let send = std::mem::take(&mut self.send_on_attach);
                 let Some(sid) = v["session"]["session_id"].as_str() else {
-                    self.error = "Incomplete session snapshot.".into();
+                    self.error = tr("Incomplete session snapshot.").into();
                     return;
                 };
                 let carry = std::mem::take(&mut self.carry_draft);
-                if (send || carry) && self.session.is_empty() {
+                if carry || (send && self.session.is_empty()) {
                     self.session = sid.to_owned();
                     if self.draft.is_empty() {
                         self.draft = self.drafts.remove(sid).unwrap_or_default();
@@ -444,6 +470,7 @@ impl Desktop {
                 }
             }
             "chat" => {
+                self.editor = Default::default();
                 self.draft.clear();
                 self.focus = true;
                 self.refresh_sessions();
@@ -487,6 +514,7 @@ impl Desktop {
                     self.submitting = None;
                     self.send_on_attach = false;
                     self.accounts = Accounts::default();
+                    self.picker = models::Picker::default();
                 }
             }
         }
@@ -496,6 +524,19 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // Winit stores physical limits. Refresh them after the new scale takes effect.
+        let scale = ctx.pixels_per_point();
+        let scale_id = Id::new("minimum-window-scale");
+        if ctx.data(|d| d.get_temp::<f32>(scale_id)) != Some(scale) {
+            let min = vec2(460., 530.);
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min));
+            let size = ctx.screen_rect().size();
+            if size.min(min) != min && !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size.max(min)));
+            }
+            ctx.data_mut(|d| d.insert_temp(scale_id, scale));
+        }
+        self.zoom_shortcuts(ctx);
         if let Some((seed, dark)) = self.system.poll(ctx) {
             self.seed = seed;
             self.system_dark = dark;
@@ -515,6 +556,9 @@ impl eframe::App for Desktop {
             self.panel = Some(Panel::Exit);
         }
         if self.panel.is_none() {
+            if self.editor.shortcut(ctx) {
+                self.focus = true;
+            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
                 self.fresh();
             }
@@ -524,30 +568,25 @@ impl eframe::App for Desktop {
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
                 self.panel = Some(Panel::History);
             }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::M)) && self.online {
+                self.start_picker();
+            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
                 self.panel = Some(Panel::Settings);
             }
         }
-        let wide =
-            ctx.screen_rect().width() >= 920. && !self.prefs.compact && !self.sessions.is_empty();
+        let wide = !self.editor.expanded
+            && ctx.screen_rect().width() >= 920.
+            && !self.prefs.compact
+            && !self.sessions.is_empty();
         let t = self.theme;
-        if wide {
-            SidePanel::left("drawer")
-                .resizable(false)
-                .exact_width(264.)
-                .show_separator_line(false)
-                .frame(
-                    Frame::NONE
-                        .fill(t.base)
-                        .inner_margin(Margin::symmetric(16, 18)),
-                )
-                .show(ctx, |ui| self.sidebar(ui));
-        }
+        self.title_strip(ctx, wide);
+        self.drawer(ctx, wide);
         CentralPanel::default()
             .frame(Frame::NONE.fill(t.base).inner_margin(Margin {
                 left: if wide { 0 } else { 10 },
                 right: 10,
-                top: 10,
+                top: 0,
                 bottom: 10,
             }))
             .show(ctx, |ui| {
@@ -557,7 +596,7 @@ impl eframe::App for Desktop {
                     .inner_margin(Margin::symmetric(18, 14))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        self.workspace(ui, wide);
+                        self.workspace(ui);
                     });
             });
         self.modal(ctx);

@@ -3,6 +3,77 @@
   "description": "Mechanisms that enforce Kepik invariants. Every entry has an owner, contract, tests, cost, and removal condition.",
   "entries": [
     {
+      "id": "desktop.editor",
+      "owner": "kepik-desktop",
+      "contract": "Keep the same Unicode draft and selection through reflow. Reserve plain Enter for a line break in expanded view.",
+      "paths": [
+        "crates/kepik-desktop/src/editor.rs",
+        "crates/kepik-desktop/src/editor/tests.rs",
+        "crates/kepik-desktop/src/workspace.rs",
+        "crates/kepik-desktop/src/preferences.rs"
+      ],
+      "tests": [
+        "editor::tests::large_paste_keeps_selection_across_width_changes",
+        "editor::tests::inline_growth_leaves_the_conversation_readable"
+      ],
+      "negative_control": "editor::tests::expansion_uses_explicit_send_and_escape_restores_the_preference",
+      "cost": "S",
+      "removal_condition": "Remove if a common composer preserves selection, growth bounds and explicit submission across layouts."
+    },
+    {
+      "id": "desktop.rendering",
+      "owner": "kepik-desktop",
+      "contract": "Render rich text locally while keeping original copy and cursor positions and leaving external resources inert.",
+      "paths": [
+        "crates/kepik-desktop/src/conversation/render/prose.rs",
+        "crates/kepik-desktop/src/conversation/render/prose/tests.rs",
+        "crates/kepik-desktop/src/emoji.rs",
+        "crates/kepik-desktop/src/emoji/raster.rs"
+      ],
+      "tests": [
+        "conversation::render::prose::tests::wide_table_scrolls_locally_without_hover_reflow",
+        "emoji::tests::preserves_wrapping_selection_and_draft"
+      ],
+      "negative_control": "conversation::render::prose::tests::copy_preserves_long_lines_and_clicking_link_has_no_side_effects",
+      "cost": "M",
+      "removal_condition": "Remove when native text rendering supports system color glyphs and an equivalent inert Markdown renderer."
+    },
+    {
+      "id": "desktop.preferences",
+      "owner": "kepik-desktop",
+      "contract": "Persist presentation and keyboard choices independently of the daemon and preserve exact model IDs.",
+      "paths": [
+        "crates/kepik-desktop/src/preferences.rs",
+        "crates/kepik-desktop/src/preferences/tests.rs",
+        "crates/kepik-desktop/src/preferences/locale.rs",
+        "crates/kepik-desktop/src/models.rs",
+        "crates/kepik-desktop/src/chrome.rs"
+      ],
+      "tests": [
+        "preferences::tests::changes_survive_restart_and_reset_replaces_the_whole_file",
+        "models::tests::presentation_keeps_the_wire_id_distinct",
+        "chrome::tests::edges_leave_the_middle_for_dragging"
+      ],
+      "negative_control": "preferences::tests::send_requires_an_exact_chord_and_preserves_multiline_input",
+      "cost": "S",
+      "removal_condition": "Remove when shared native controls cover the same local preferences and preserve exact identifiers."
+    },
+    {
+      "id": "release.windows",
+      "owner": "release",
+      "contract": "Manually check final Windows files for publisher identity, active protection and scan results before sharing.",
+      "paths": [
+        "release/Verify-Windows.ps1",
+        "release/Test-WindowsVerification.ps1"
+      ],
+      "tests": [
+        "release/Test-WindowsVerification.ps1"
+      ],
+      "negative_control": "Unsigned inert daemon fixture must be rejected during signature verification.",
+      "cost": "S",
+      "removal_condition": "Remove when the signed release pipeline independently enforces the same checks and records final hashes."
+    },
+    {
       "id": "desktop.project_bridge",
       "owner": "kepik-desktop",
       "contract": "Only the paired project window may request project previews. New provider conversations retain the previous binding or refuse the change. The child drains on parent loss.",

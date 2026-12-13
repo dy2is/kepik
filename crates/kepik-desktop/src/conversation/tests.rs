@@ -148,7 +148,7 @@ fn long_paths_code_and_responses_stay_inside_the_reading_pane() {
     send(
         &mut c,
         "assistant",
-        json!({"text":format!("## Heading\n- **intro**\n```rust\n{long}\n```")}),
+        json!({"text":format!("## Heading\n- **intro**\n\n> {long}\n\n| Header | B | C | D |\n| :--- | --- | :-: | ---: |\n| {long} | 👋 | {long} | 42 |\n\n```rust\n{long}\n```")}),
     );
     for width in [280., 640., 1120.] {
         let input = egui::RawInput {

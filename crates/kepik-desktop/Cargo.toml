@@ -19,6 +19,13 @@ kepik-types = { path = "../kepik-types" }
 rfd = "0.15"
 material-colors = "0.5"
 
+pulldown-cmark = { version = "0.13", default-features = false }
+rustybuzz = "0.20"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+unicode-segmentation = "1"
+sys-locale = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [build-dependencies]
 winresource = "0.1"
 

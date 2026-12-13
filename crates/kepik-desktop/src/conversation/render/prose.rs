@@ -1,100 +1,171 @@
-//! Render a small, inert Markdown subset. Never fetch images, launch links,
-//! execute code, or pass tool output through markup.
-use super::{bold, copy, elide, Theme};
+//! Render selectable Markdown. Keep tool output and user input literal.
+use super::{bold, copy, elide, label, plain, tr, Theme};
 use egui::{
-    text::LayoutJob, Align, FontId, Frame, Label, Layout, Margin, RichText, TextFormat, Ui,
+    cache::{ComputerMut, FrameCache},
+    text::LayoutJob,
+    vec2, Align, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui,
 };
+use pulldown_cmark::Alignment;
+use std::sync::Arc;
 
-pub(super) fn answer(ui: &mut Ui, t: Theme, text: &str) {
-    let mut lines = text.split_inclusive('\n');
-    while let Some(line) = lines.next() {
-        let plain = line.trim_end();
-        if let Some(language) = plain.trim_start().strip_prefix("```") {
-            // An unclosed fence is normal while the response is streaming.
-            let mut source = String::new();
-            for next in lines.by_ref() {
-                if next.trim() == "```" {
-                    break;
-                }
-                source.push_str(next);
-            }
-            code(ui, t, language.trim(), &source);
-        } else if plain.is_empty() {
-            ui.add_space(8.);
-        } else if let Some((title, size)) =
-            [("# ", 25.), ("## ", 22.), ("### ", 19.), ("#### ", 17.)]
-                .iter()
-                .find_map(|(prefix, size)| plain.strip_prefix(prefix).map(|s| (s, *size)))
-        {
-            ui.add_space(5.);
-            ui.add(
-                Label::new(RichText::new(title).font(bold(size)).color(t.text))
-                    .wrap()
-                    .selectable(true),
-            );
-            ui.add_space(3.);
-        } else if let Some(item) = plain
-            .strip_prefix("- ")
-            .or_else(|| plain.strip_prefix("* "))
-        {
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new("•").color(t.primary).size(18.));
-                ui.add(Label::new(inline(item, t)).wrap().selectable(true));
-            });
-        } else {
-            ui.add(Label::new(inline(plain, t)).wrap().selectable(true));
+mod parse;
+#[cfg(test)]
+mod tests;
+
+struct Block {
+    depth: usize,
+    quotes: usize,
+    body: Body,
+}
+
+enum Body {
+    Text { job: LayoutJob, heading: bool },
+    Code { language: String, source: String },
+    Rule,
+    Table(Table),
+}
+
+#[derive(Default)]
+struct Table {
+    columns: Vec<Alignment>,
+    rows: Vec<Vec<LayoutJob>>,
+}
+
+#[derive(Clone, Copy, Hash)]
+struct Palette {
+    text: Color32,
+    primary: Color32,
+    muted: Color32,
+    container: Color32,
+}
+
+impl From<Theme> for Palette {
+    fn from(t: Theme) -> Self {
+        Self {
+            text: t.text,
+            primary: t.primary,
+            muted: t.muted,
+            container: t.container,
         }
     }
 }
 
-fn inline(mut remaining: &str, t: Theme) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    let regular = TextFormat {
-        color: t.text,
-        font_id: FontId::proportional(16.),
-        line_height: Some(24.),
-        ..Default::default()
-    };
-    while let Some(index) = remaining.find(['`', '*']) {
-        job.append(&remaining[..index], 0., regular.clone());
-        remaining = &remaining[index..];
-        let (mark, style) = if remaining.starts_with('`') {
-            (
-                "`",
-                TextFormat {
-                    font_id: FontId::monospace(14.),
-                    background: t.container,
-                    ..regular.clone()
-                },
-            )
-        } else if remaining.starts_with("**") {
-            (
-                "**",
-                TextFormat {
-                    font_id: bold(16.),
-                    ..regular.clone()
-                },
-            )
-        } else {
-            job.append("*", 0., regular.clone());
-            remaining = &remaining[1..];
-            continue;
-        };
-        let rest = &remaining[mark.len()..];
-        if let Some((inside, after)) = rest.split_once(mark) {
-            job.append(inside, 0., style);
-            remaining = after;
-        } else {
-            job.append(mark, 0., regular.clone());
-            remaining = rest;
+#[derive(Default)]
+struct Markdown;
+
+impl ComputerMut<(&str, Palette), Arc<Vec<Block>>> for Markdown {
+    fn compute(&mut self, (text, palette): (&str, Palette)) -> Arc<Vec<Block>> {
+        Arc::new(parse::parse(text, palette))
+    }
+}
+
+pub(super) fn answer(ui: &mut Ui, t: Theme, text: &str) {
+    // Only the streaming message or a palette change needs a fresh parse.
+    type Answers = FrameCache<Arc<Vec<Block>>, Markdown>;
+    let blocks = ui.memory_mut(|m| m.caches.cache::<Answers>().get((text, Palette::from(t))));
+    for (i, block) in blocks.iter().enumerate() {
+        let inset = (block.depth.min(4) * 18 + block.quotes.min(3) * 16)
+            .min((ui.available_width() - 168.).max(0.) as usize);
+        if i > 0 {
+            let gap = if matches!(block.body, Body::Text { heading: true, .. }) {
+                12.
+            } else {
+                5.
+            };
+            ui.add_space(gap);
+        }
+        let rect = Frame::new()
+            .inner_margin(Margin {
+                left: inset as i8,
+                ..Default::default()
+            })
+            .show(ui, |ui| {
+                ui.push_id(i, |ui| match &block.body {
+                    Body::Text { job, .. } => {
+                        label(ui, job.clone());
+                    }
+                    Body::Code { language, source } => code(ui, t, language, source),
+                    Body::Rule => {
+                        ui.separator();
+                    }
+                    Body::Table(table) => table.show(ui, t),
+                });
+            })
+            .response
+            .rect;
+        if block.quotes > 0 && inset > 6 {
+            let x = rect.left() + inset as f32 - 10.;
+            ui.painter()
+                .vline(x, rect.y_range(), Stroke::new(3_f32, t.primary));
         }
     }
-    job.append(remaining, 0., regular);
-    job
+}
+
+impl Table {
+    fn show(&self, ui: &mut Ui, t: Theme) {
+        let count = self.columns.len().max(1);
+        let width = ui.available_width();
+        // Widths depend on the viewport, never the active row or hover state.
+        let column = (width / count as f32).max(122.);
+        let total = count as f32 * column;
+        ScrollArea::horizontal()
+            .id_salt("table")
+            .min_scrolled_width(1.)
+            .max_width(width)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(total);
+                ui.spacing_mut().item_spacing = vec2(0., 1.);
+                for (i, row) in self.rows.iter().enumerate() {
+                    let fill = if i == 0 {
+                        t.high
+                    } else if i % 2 == 1 {
+                        t.container
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    Frame::new()
+                        .fill(fill)
+                        .corner_radius(if i == 0 { 10 } else { 4 })
+                        .show(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                for (job, align) in row.iter().zip(&self.columns) {
+                                    let align = match align {
+                                        Alignment::Center => Align::Center,
+                                        Alignment::Right => Align::Max,
+                                        _ => Align::Min,
+                                    };
+                                    ui.allocate_ui_with_layout(
+                                        vec2(column, 0.),
+                                        Layout::top_down(align),
+                                        |ui| {
+                                            ui.set_width(column);
+                                            Frame::new()
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(column - 20.);
+                                                    if !job.text.is_empty() {
+                                                        let mut cell = job.clone();
+                                                        cell.halign = align;
+                                                        label(ui, cell);
+                                                    } else {
+                                                        ui.add_space(23.);
+                                                    }
+                                                });
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                }
+                if total > width {
+                    ui.add_space(8.);
+                }
+            });
+    }
 }
 
 fn code(ui: &mut Ui, t: Theme, language: &str, source: &str) {
-    ui.add_space(6.);
     let width = (ui.available_width() - 32.).max(1.);
     Frame::new()
         .fill(t.container)
@@ -103,43 +174,26 @@ fn code(ui: &mut Ui, t: Theme, language: &str, source: &str) {
         .show(ui, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
-                let title = if language.is_empty() {
-                    "Code"
-                } else {
-                    language
-                };
-                let title = elide(ui.painter(), title, bold(13.), (width - 124.).max(1.));
-                ui.label(RichText::new(title).font(bold(13.)).color(t.muted));
+                if width > 152. {
+                    let title = if language.is_empty() {
+                        tr("Code")
+                    } else {
+                        language
+                    };
+                    let title = elide(ui.painter(), title, bold(13.), width - 124.);
+                    ui.label(RichText::new(title).font(bold(13.)).color(t.muted));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     copy(ui, t, source)
                 });
             });
             ui.add_space(4.);
-            ui.add(
-                Label::new(
-                    RichText::new(source.strip_suffix('\n').unwrap_or(source))
-                        .font(FontId::monospace(14.))
-                        .line_height(Some(21.))
-                        .color(t.text),
-                )
-                .wrap()
-                .selectable(true),
+            plain(
+                ui,
+                source.strip_suffix('\n').unwrap_or(source),
+                FontId::monospace(14.),
+                21.,
+                t.text,
             );
         });
-    ui.add_space(6.);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn inline_preserves_incomplete_stream_tokens_and_unicode() {
-        let t = Theme::new(egui::Color32::BLUE, false, false);
-        assert_eq!(
-            inline("**Hello** `💡.rs` · 3*4", t).text,
-            "Hello 💡.rs · 3*4"
-        );
-        assert_eq!(inline("Unclosed `one", t).text, "Unclosed `one");
-        assert_eq!(inline("`**literal**`", t).text, "**literal**");
-    }
 }

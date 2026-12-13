@@ -199,6 +199,16 @@ fn owned_daemon_lifecycle() {
     let reply = rpc(&b, "attach", json!({"session_id":sid})).unwrap();
     assert_eq!(&reply["session"]["session_id"], sid);
     assert!(reply["replay"].is_array());
+    assert_eq!(reply["connection_name"], "Default");
+    let changed = rpc(
+        &b,
+        "model",
+        json!({"session_id":sid,"model":"fixture-version-2"}),
+    )
+    .unwrap();
+    assert_eq!(changed["accepted"], true);
+    assert_eq!(changed["model"], "fixture-version-2");
+    assert_eq!(&changed["session_id"], sid);
     // A real accepted prompt gives this conversation a searchable title.
     // The local fixture has no provider, so no successful answer is expected.
     rpc(

@@ -23,19 +23,19 @@ impl Desktop {
             ui.add_space(5.);
             ui.label(RichText::new("Kepik").font(bold(29.)).color(t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon(ui, t, ic::SIDEBAR, "Collapse sidebar").clicked() {
+                if icon(ui, t, ic::SIDEBAR, tr("Collapse sidebar")).clicked() {
                     self.prefs.compact = true;
                     self.save(ui.ctx());
                 }
             });
         });
-        ui.add_space(23.);
+        ui.add_space(14.);
         ui.add_enabled_ui(!self.locked() && !self.session.is_empty(), |ui| {
             if control(
                 ui,
                 t,
                 ic::NOTE_PENCIL,
-                "New conversation",
+                tr("New conversation"),
                 Kind::Tonal,
                 vec2(ui.available_width(), 54.),
             )
@@ -65,7 +65,7 @@ impl Desktop {
                     ui,
                     t,
                     ic::GEAR,
-                    "Settings",
+                    tr("Settings"),
                     Kind::Plain,
                     vec2(ui.available_width(), 48.),
                 )
@@ -90,7 +90,7 @@ impl Desktop {
                         TextEdit::singleline(&mut self.filter)
                             .frame(false)
                             .vertical_align(Align::Center)
-                            .hint_text("Search conversations")
+                            .hint_text(tr("Search conversations"))
                             .font(FontId::proportional(14.))
                             .desired_width(ui.available_width()),
                     );
@@ -113,7 +113,7 @@ impl Desktop {
                     let title = v["title"]
                         .as_str()
                         .filter(|s| !s.trim().is_empty() && *s != sid)
-                        .unwrap_or("Untitled conversation");
+                        .unwrap_or(tr("Untitled conversation"));
                     if !title.to_lowercase().contains(&q) {
                         continue;
                     }
@@ -197,11 +197,11 @@ impl Desktop {
                         .inner_margin(Margin::symmetric(8, 0))
                         .show(ui, |ui| {
                             let msg = if !self.online {
-                                "Waiting for Kepik"
+                                tr("Waiting for Kepik")
                             } else if q.is_empty() {
-                                "No saved conversations in this folder."
+                                tr("No saved conversations in this folder.")
                             } else {
-                                "No conversations match."
+                                tr("No conversations match.")
                             };
                             ui.label(RichText::new(msg).size(14.).color(t.muted));
                         });
@@ -215,102 +215,28 @@ impl Desktop {
             }
         }
     }
-    pub fn workspace(&mut self, ui: &mut Ui, wide: bool) {
+    pub fn workspace(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let rect = ui.max_rect();
         let w = rect.width();
         let narrow = w < 605.;
-        let welcome = self.conversation.is_empty();
-        area(
-            ui,
-            "topbar",
-            Rect::from_min_size(rect.min, vec2(w, 50.)),
-            |ui| {
-                ui.horizontal_centered(|ui| {
-                    if !wide && (!self.sessions.is_empty() || !self.session.is_empty()) {
-                        if icon(ui, t, ic::SIDEBAR, "Show conversations").clicked() {
-                            if ui.ctx().screen_rect().width() >= 920. {
-                                self.prefs.compact = false;
-                                self.save(ui.ctx());
-                            } else {
-                                self.panel = Some(Panel::History);
-                            }
-                        }
-                        if !self.session.is_empty()
-                            && icon(ui, t, ic::NOTE_PENCIL, "New conversation").clicked()
-                        {
-                            self.fresh();
-                        }
-                    }
-                    let name = if welcome {
-                        "Open folder".to_owned()
-                    } else {
-                        self.project_name().to_owned()
-                    };
-                    let label = if w < 510. { "" } else { &name };
-                    let width = if label.is_empty() {
-                        42.
-                    } else {
-                        (w * 0.36).min(260.)
-                    };
-                    if control(ui, t, ic::FOLDER_OPEN, label, Kind::Plain, vec2(width, 44.))
-                        .on_hover_text(format!("Open folder   Ctrl+O\n{}", self.project.display()))
-                        .clicked()
-                    {
-                        self.change_project(ui.ctx());
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !wide && icon(ui, t, ic::GEAR, "Settings").clicked() {
-                            self.panel = Some(Panel::Settings);
-                        }
-                        let text = if !self.online {
-                            if self.offline {
-                                "Disconnected"
-                            } else {
-                                "Connecting"
-                            }
-                        } else if (!self.session.is_empty() || self.default_model().is_some())
-                            && self.tools.iter().any(|s| s == "edit")
-                            && self.route != "Gemini API (text)"
-                        {
-                            "Can edit files"
-                        } else {
-                            "Project access"
-                        };
-                        if control(
-                            ui,
-                            t,
-                            ic::SLIDERS_HORIZONTAL,
-                            text,
-                            Kind::Plain,
-                            vec2(171., 42.),
-                        )
-                        .on_hover_text("Review project access")
-                        .clicked()
-                        {
-                            self.panel = Some(Panel::Access);
-                        }
-                    });
-                });
-            },
-        );
-        let top = rect.top() + 56.;
-        let cw = (w - 10.).min(760.);
+        let expanded = self.editor.expanded;
+        let welcome = !expanded && self.conversation.is_empty();
+        let top = rect.top();
+        let cw = if expanded {
+            w - 10.
+        } else {
+            (w - 10.).min(760.)
+        };
         let cx = rect.center().x;
         let error_h = if self.error.is_empty() { 0. } else { 56. };
         let bottom = rect.bottom() - error_h;
-        let edit_h = if !welcome {
-            if narrow {
-                112.
-            } else {
-                122.
-            }
-        } else if narrow {
-            132.
-        } else {
-            152.
-        };
-        let edit_y = if welcome {
+        let edit_h = self
+            .editor
+            .height(bottom - top, welcome, narrow, self.draft.is_empty());
+        let edit_y = if expanded {
+            top + 6.
+        } else if welcome {
             let banner_h = if narrow { 124. } else { 178. };
             let y = top + banner_h + ((bottom - top - banner_h - edit_h - 35.) * 0.42).max(0.);
             let banner = Rect::from_min_size(pos2(cx - cw * 0.5, y - banner_h), vec2(cw, banner_h));
@@ -323,7 +249,7 @@ impl Desktop {
             ui.painter().text(
                 pos2(x, banner.bottom() - if narrow { 95. } else { 131. }),
                 Align2::LEFT_CENTER,
-                "Working in",
+                tr("Working in"),
                 bold(15.),
                 t.muted,
             );
@@ -367,7 +293,11 @@ impl Desktop {
             );
             area(ui, "notice", bounds, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let action = if self.offline { "Reconnect" } else { "Dismiss" };
+                    let action = if self.offline {
+                        tr("Reconnect")
+                    } else {
+                        tr("Dismiss")
+                    };
                     let text = design::elide(
                         ui.painter(),
                         &self.error,
@@ -403,14 +333,33 @@ impl Desktop {
             .rect_filled(r.translate(vec2(0., 4.)), 30, t.high);
         ui.painter()
             .rect(r, 30, t.paper, stroke, StrokeKind::Inside);
-        let text = Rect::from_min_max(r.min + vec2(21., 15.), r.max - vec2(20., 61.));
+        let keys = self.editor.bindings(self.prefs);
+        let toggle = Rect::from_min_size(r.right_top() + vec2(-50., 8.), Vec2::splat(40.));
+        let mut toggle_clicked = false;
+        area(ui, "expand", toggle, |ui| {
+            let (glyph, tip) = if self.editor.expanded {
+                (
+                    ic::ARROWS_IN_SIMPLE,
+                    format!("{}   {}", tr("Collapse editor"), tr("Esc")),
+                )
+            } else {
+                (
+                    ic::ARROWS_OUT_SIMPLE,
+                    format!("{}   Ctrl+Shift+E", tr("Expand editor")),
+                )
+            };
+            let button = icon(ui, t, glyph, &tip);
+            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &tip));
+            toggle_clicked = button.clicked();
+        });
+        let mut text = Rect::from_min_max(r.min + vec2(21., 15.), r.max - vec2(55., 61.));
+        if self.editor.expanded && text.width() > 900. {
+            text.set_width(900.);
+            text.set_center(r.center() - vec2(0., 23.));
+        }
         let mut send = false;
         area(ui, "input", text, |ui| {
-            if focused
-                && self.panel.is_none()
-                && !busy
-                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-            {
+            if focused && self.panel.is_none() && !busy && keys.consume_send(ui.ctx()) {
                 send = true;
             }
             ui.add_enabled_ui(self.submitting.is_none() && !self.send_on_attach, |ui| {
@@ -418,20 +367,16 @@ impl Desktop {
                     .max_height(text.height())
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        let response = ui.add(
-                            TextEdit::multiline(&mut self.draft)
-                                .id(id)
-                                .frame(false)
-                                .font(FontId::proportional(17.))
-                                .desired_rows(2)
-                                .desired_width(text.width())
-                                .hint_text(if busy {
-                                    "Write your next message…"
-                                } else {
-                                    "Ask a question or describe a change…"
-                                })
-                                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
-                        );
+                        let hint = if text.width() < 450. {
+                            tr("Message…")
+                        } else if busy {
+                            tr("Write your next message…")
+                        } else {
+                            tr("Ask a question or describe a change…")
+                        };
+                        let response =
+                            self.editor
+                                .edit(ui, id, &mut self.draft, keys.ctrl_enter, hint);
                         if self.focus && self.panel.is_none() {
                             response.request_focus();
                             self.focus = false;
@@ -450,99 +395,90 @@ impl Desktop {
                         ui,
                         t,
                         ic::PAPERCLIP,
-                        "Insert a file reference from this project",
+                        tr("Insert a file reference from this project"),
                     )
                     .clicked()
                     {
                         self.reference();
                     }
                 });
-                let model = if self.model.is_empty() {
-                    self.default_model()
-                } else {
-                    Some(self.model.as_str())
-                };
-                let title = if self.route == "Using ChatGPT plan" {
-                    format!("ChatGPT plan  /  {}", self.model)
-                } else {
-                    model.unwrap_or_default().to_owned()
-                };
-                let configured = model.is_some();
-                let font = FontId::proportional(14.);
-                if configured {
-                    let text = design::elide(
-                        ui.painter(),
-                        &title,
-                        font.clone(),
-                        (bottom.width() - 155.).min(320.),
-                    );
-                    ui.label(RichText::new(text).font(font).color(t.muted))
-                        .on_hover_text(format!("{}  {title}", self.route));
-                }
+                let configured = !self.model.is_empty() || self.default_model().is_some();
+                let room = bottom.width();
+                ui.add_enabled_ui(
+                    self.online && !self.locked() && self.accounts.request.is_none(),
+                    |ui| {
+                        self.model_button(
+                            ui,
+                            (room - 133.).min(if room > 620. { 270. } else { 315. }),
+                        );
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if busy {
                         ui.add_enabled_ui(!self.stopping && self.online, |ui| {
                             if control(ui, t, ic::STOP, "", Kind::Primary, vec2(48., 48.))
-                                .on_hover_text("Stop this turn")
+                                .on_hover_text(tr("Stop this turn"))
                                 .clicked()
                             {
                                 self.stop();
                             }
                         });
-                    } else if !configured && self.online && !self.draft.trim().is_empty() {
-                        if control(
-                            ui,
-                            t,
-                            ic::GEAR,
-                            "Open settings",
-                            Kind::Primary,
-                            vec2(176., 46.),
-                        )
-                        .clicked()
-                        {
-                            self.panel = Some(Panel::Settings);
-                        }
                     } else {
-                        let ready = self.online
+                        let ready = configured
+                            && self.online
                             && !self.locked()
                             && !self.conversation.blocked()
                             && !self.draft.trim().is_empty();
                         ui.add_enabled_ui(ready, |ui| {
                             if control(ui, t, ic::ARROW_UP, "", Kind::Primary, vec2(48., 48.))
-                                .on_hover_text("Send message   Enter")
+                                .on_hover_text(if keys.ctrl_enter {
+                                    tr("Ctrl + Enter to send")
+                                } else {
+                                    tr("Send message   Enter")
+                                })
                                 .clicked()
                             {
                                 send = true;
                             }
                         });
                     }
-                    if bottom.width() > 590. && title.chars().count() < 32 && configured {
+                    if (bottom.width() > 640. || (self.editor.expanded && bottom.width() > 500.))
+                        && configured
+                    {
                         let hint = if self.stopping {
-                            "Stopping…"
+                            tr("Stopping…")
                         } else if busy {
-                            "Working…"
+                            tr("Working…")
                         } else if self.locked() {
-                            "Connecting…"
+                            tr("Connecting…")
                         } else {
-                            "Shift + Enter for a new line"
+                            if keys.ctrl_enter {
+                                tr("Ctrl + Enter to send")
+                            } else {
+                                tr("Shift + Enter for a new line")
+                            }
                         };
                         ui.label(RichText::new(hint).size(12.5).color(t.muted));
                     }
                 });
             });
         });
-        if send {
+        if toggle_clicked {
+            self.editor.toggle();
+            self.focus = true;
+            ui.ctx().request_repaint();
+        } else if send {
             self.submit();
         }
     }
     fn reference(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Reference a project file")
+            .set_title(tr("Reference a project file"))
             .set_directory(&self.project)
             .pick_file()
         {
             let Ok(root) = self.project.canonicalize() else {
-                self.error = "Project unavailable.".into();
+                self.error = tr("Project unavailable.").into();
                 return;
             };
             let relative = path
@@ -554,7 +490,7 @@ impl Desktop {
                 .and_then(|p| p.to_str())
                 .filter(|s| !s.chars().any(char::is_control))
             else {
-                self.error = "Select a file inside the open folder.".into();
+                self.error = tr("Select a file inside the open folder.").into();
                 return;
             };
             if !self.draft.is_empty() {

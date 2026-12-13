@@ -1,4 +1,5 @@
 //! Project the daemon's transcript without opening local journals or calling providers.
+use crate::tr;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -108,13 +109,19 @@ impl Conversation {
 
     pub fn blocked_reason(&self) -> Option<&'static str> {
         if self.resync {
-            Some("Updates were lost. Reconnect to load the latest session state.")
+            Some(tr(
+                "Updates were lost. Reconnect to load the latest session state.",
+            ))
         } else if self.recovery {
-            Some("This session needs review. Open it in the terminal and run /recover before continuing.")
+            Some(tr("This session needs review. Open it in the terminal and run /recover before continuing."))
         } else if self.view_only {
-            Some("This session is view-only. Start a new conversation to send a message.")
+            Some(tr(
+                "This session is view-only. Start a new conversation to send a message.",
+            ))
         } else if !self.pending_gates.is_empty() {
-            Some("A decision is pending. Resolve it in the terminal or stop this turn.")
+            Some(tr(
+                "A decision is pending. Resolve it in the terminal or stop this turn.",
+            ))
         } else {
             None
         }
@@ -202,7 +209,7 @@ impl Conversation {
                 let detail = event["message"]
                     .as_str()
                     .or_else(|| event["error"].as_str())
-                    .unwrap_or("The daemon reported an error.");
+                    .unwrap_or(tr("The daemon reported an error."));
                 self.rows.push(Row::Error(detail.into()));
                 if event["terminal"] == true {
                     self.running = false;
@@ -220,13 +227,17 @@ impl Conversation {
                     let reason = field(event, "reason");
                     match reason {
                         "done" => {}
-                        "interrupted" | "cancelled" => self.rows.push(Row::Note("Stopped".into())),
-                        "budget" => self.rows.push(Row::Note("Turn limit reached".into())),
+                        "interrupted" | "cancelled" => {
+                            self.rows.push(Row::Note(tr("Stopped").into()))
+                        }
+                        "budget" => self.rows.push(Row::Note(tr("Turn limit reached").into())),
                         _ if matches!(self.rows.last(), Some(Row::Error(_))) => {}
                         "" => self
                             .rows
-                            .push(Row::Note("Turn ended without a reason".into())),
-                        other => self.rows.push(Row::Error(format!("Turn ended · {other}"))),
+                            .push(Row::Note(tr("Turn ended without a reason").into())),
+                        other => self
+                            .rows
+                            .push(Row::Error(format!("{} · {other}", tr("Turn ended")))),
                     }
                 }
             }
@@ -298,12 +309,12 @@ impl Conversation {
         let key = (agent, id.to_owned());
         let index = *self.activities.entry(key).or_insert_with(|| {
             let label = if agent {
-                "Sub-agent"
+                tr("Sub-agent")
             } else {
                 event["tool"]
                     .as_str()
                     .or_else(|| event["name"].as_str())
-                    .unwrap_or("Tool")
+                    .unwrap_or(tr("Tool"))
             };
             let index = self.rows.len();
             self.rows.push(Row::Activity(Activity {
