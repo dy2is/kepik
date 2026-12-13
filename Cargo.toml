@@ -20,7 +20,7 @@ edition = "2021"
 # authoring host, so this is the highest rust-version declared by the cached
 # dependency set (uuid 1.28.0 -> 1.89.0), not a verified workspace minimum.
 rust-version = "1.89"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 repository = "https://github.com/dy2is/kepik"
 authors = ["Dysis <marty@localhost>"]
 

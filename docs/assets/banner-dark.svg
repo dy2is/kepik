@@ -1,48 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
-  <!-- Kern banner: dark background, big friendly wordmark, the sprout mascot, one tagline. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Kepik — Rust personal agent harness">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#151b28"/>
-      <stop offset="100%" stop-color="#0b0e14"/>
+    <linearGradient id="bg-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#110F19"/>
+      <stop offset="100%" stop-color="#0B0A10"/>
     </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="42%" r="65%">
-      <stop offset="0%" stop-color="#3fae5a" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#3fae5a" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="leafB" cx="35%" cy="30%" r="90%">
-      <stop offset="0%" stop-color="#8ee08a"/>
-      <stop offset="100%" stop-color="#3fae5a"/>
-    </radialGradient>
-    <radialGradient id="seedB" cx="40%" cy="35%" r="85%">
-      <stop offset="0%" stop-color="#f2e2c4"/>
-      <stop offset="100%" stop-color="#d3a76c"/>
-    </radialGradient>
+    <linearGradient id="accent-bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
   </defs>
 
-  <rect width="1200" height="630" fill="url(#bg)"/>
-  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="20" fill="url(#bg-dark)" stroke="#262238" stroke-width="2"/>
 
-  <!-- sprout mascot, scaled up, left of the wordmark -->
-  <g transform="translate(180,150) scale(1.5)">
-    <path d="M100 118 C 96 100 96 88 100 72" fill="none" stroke="#3fae5a" stroke-width="9" stroke-linecap="round"/>
-    <path d="M100 84 C 74 82 58 66 56 44 C 80 46 96 60 100 84 Z" fill="url(#leafB)"/>
-    <path d="M100 74 C 116 52 138 44 160 50 C 152 74 128 84 100 74 Z" fill="url(#leafB)"/>
-    <ellipse cx="100" cy="140" rx="46" ry="40" fill="url(#seedB)"/>
-    <ellipse cx="100" cy="140" rx="46" ry="40" fill="none" stroke="#b98748" stroke-width="4"/>
-    <circle cx="86" cy="138" r="5" fill="#3a2c18"/>
-    <circle cx="114" cy="138" r="5" fill="#3a2c18"/>
-    <circle cx="87.5" cy="136.5" r="1.6" fill="#fff"/>
-    <circle cx="115.5" cy="136.5" r="1.6" fill="#fff"/>
-    <path d="M91 151 Q 100 158 109 151" fill="none" stroke="#3a2c18" stroke-width="4" stroke-linecap="round"/>
-    <ellipse cx="76" cy="148" rx="6" ry="3.6" fill="#f0a58a" opacity="0.75"/>
-    <ellipse cx="124" cy="148" rx="6" ry="3.6" fill="#f0a58a" opacity="0.75"/>
+  <!-- Geometric K-quill emblem -->
+  <g transform="translate(88, 96)">
+    <rect x="0" y="0" width="128" height="128" rx="28" fill="#181524" stroke="#312A4A" stroke-width="2"/>
+    <rect x="34" y="28" width="14" height="72" rx="7" fill="#F4F2FA"/>
+    <path d="M56 62 L88 30 C91 27 96 29 96 34 L96 42 C96 45 94 48 92 50 L68 70 Z" fill="#C084FC"/>
+    <path d="M56 66 L68 58 L92 78 C94 80 96 83 96 86 L96 94 C96 99 91 101 88 98 L56 66 Z" fill="#8B5CF6"/>
+    <circle cx="91" cy="64" r="5" fill="#DDD6FE"/>
   </g>
 
-  <!-- wordmark + tagline -->
-  <text x="470" y="300" font-family="ui-rounded, 'SF Pro Rounded', 'Segoe UI', system-ui, sans-serif"
-        font-size="150" font-weight="700" fill="#f5f7fa" letter-spacing="2">kern</text>
-  <text x="475" y="378" font-family="ui-rounded, 'SF Pro Rounded', 'Segoe UI', system-ui, sans-serif"
-        font-size="40" font-weight="500" fill="#9aa7bd">your agent's second brain</text>
-  <text x="475" y="430" font-family="ui-monospace, 'Cascadia Code', monospace"
-        font-size="26" fill="#3fae5a">memory · code graph · anti-loop</text>
+  <!-- Wordmark and concise technical subtitle -->
+  <text x="260" y="158" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif"
+        font-size="86" font-weight="700" fill="#F5F3FA" letter-spacing="-2.5">Kepik</text>
+  <rect x="262" y="176" width="64" height="4" rx="2" fill="url(#accent-bar)"/>
+  <text x="262" y="216" font-family="'JetBrains Mono', 'Cascadia Code', ui-monospace, monospace"
+        font-size="22" font-weight="500" fill="#A199B8" letter-spacing="0.4">rust · daemon-first · receipt-verified · anti-slop</text>
 </svg>

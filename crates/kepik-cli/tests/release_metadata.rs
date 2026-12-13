@@ -197,7 +197,7 @@ fn every_workspace_crate_inherits_the_single_version_edition_and_msrv() {
         "[workspace.package] must declare the MSRV"
     );
     assert!(workspace_line(&workspace, "repository").contains("github.com"));
-    assert!(workspace_line(&workspace, "license").contains("MIT"));
+    assert!(workspace_line(&workspace, "license").contains("AGPL-3.0-or-later"));
 
     for krate in CRATES {
         let path = repo_root().join("crates").join(krate).join("Cargo.toml");
