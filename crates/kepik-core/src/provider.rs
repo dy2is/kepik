@@ -15,6 +15,8 @@ use std::time::Duration;
 use tokio::time::{timeout, Instant};
 
 mod native_catalog;
+mod stateless;
+pub use stateless::ResponseHistory;
 
 #[cfg(test)]
 mod w134_chatgpt_preview_request_tests;
@@ -696,6 +698,7 @@ pub struct ProviderClient {
     api_key: String,
     protocol: Option<ProviderProtocol>,
     responses_storage_disabled: bool,
+    responses_history: Option<ResponseHistory>,
     /// Header deadline for streaming requests (D1). Production always uses
     /// [`STREAM_HEADERS_TIMEOUT`]; tests shorten it to prove the bound fires.
     headers_timeout: Duration,
@@ -709,6 +712,7 @@ impl ProviderClient {
             api_key: api_key.into(),
             protocol: None,
             responses_storage_disabled: false,
+            responses_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         }
     }
@@ -724,6 +728,7 @@ impl ProviderClient {
             api_key: api_key.into(),
             protocol: Some(protocol),
             responses_storage_disabled: false,
+            responses_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         }
     }
@@ -751,6 +756,7 @@ impl ProviderClient {
             api_key,
             protocol: Some(protocol),
             responses_storage_disabled: false,
+            responses_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         })
     }
@@ -791,7 +797,7 @@ impl ProviderClient {
         messages: Vec<ChatMessage>,
     ) -> Result<String, Box<dyn Error>> {
         validate_staged_message_fields(&messages)?;
-        let url = format!("{}/v1/chat/completions", self.base_url);
+        let url = self.chat_endpoint("chat/completions");
         let body = ChatRequest {
             model,
             messages: &messages,
@@ -821,6 +827,14 @@ impl ProviderClient {
             .ok_or_else(|| "provider response has no text content".into())
     }
 
+    fn chat_endpoint(&self, path: &str) -> String {
+        if self.base_url == "https://api.z.ai/api/coding/paas/v4" {
+            format!("{}/{path}", self.base_url)
+        } else {
+            format!("{}/v1/{path}", self.base_url)
+        }
+    }
+
     /// Read-only provider model catalog: `GET {base}/v1/models`.
     ///
     /// Entries with unsafe ids are skipped and the list is bounded to
@@ -833,7 +847,7 @@ impl ProviderClient {
         // also validates for its RPC-level `network_probed` classification,
         // but this protects every direct caller of the provider API.
         validate_endpoint(&self.base_url, &self.api_key)?;
-        let url = format!("{}/v1/models", self.base_url);
+        let url = self.chat_endpoint("models");
         let mut request = self.client.get(url).timeout(MODEL_CATALOG_TIMEOUT);
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
@@ -953,7 +967,7 @@ impl ProviderClient {
         options: &RequestOptions,
     ) -> Result<ProviderStream, ProviderError> {
         validate_staged_message_fields(&messages)?;
-        validate_request_options(protocol, options)?;
+        self.check_options(protocol, options)?;
         validate_endpoint(&self.base_url, &self.api_key)?;
         match protocol {
             ProviderProtocol::OpenAi => self.stream_openai(model, messages, options).await,
@@ -983,7 +997,7 @@ impl ProviderClient {
         options: &RequestOptions,
     ) -> Result<ProviderStream, ProviderError> {
         validate_staged_message_fields(&projected.messages)?;
-        validate_request_options(protocol, options)?;
+        self.check_options(protocol, options)?;
         validate_endpoint(&self.base_url, &self.api_key)?;
         match protocol {
             // OpenAI Chat and Responses are role-passthrough routes: the mapper
@@ -1024,7 +1038,7 @@ impl ProviderClient {
             return Err(reasoning_route_refusal(ProviderProtocol::OpenAi, reasoning)
                 .expect("OpenAI Chat refuses every reasoning variant"));
         }
-        let url = format!("{}/v1/chat/completions", self.base_url);
+        let url = self.chat_endpoint("chat/completions");
         let body = ChatRequest {
             model: &model,
             messages: &messages,
@@ -1198,12 +1212,17 @@ impl ProviderClient {
         messages: Vec<ChatMessage>,
         options: &RequestOptions,
     ) -> Result<ProviderStream, ProviderError> {
-        let body = Self::openai_responses_body(
-            &model,
-            &messages,
-            options,
-            self.responses_storage_disabled,
-        )?;
+        let replay = self.responses_history.clone();
+        let body = if let Some(history) = &replay {
+            Self::stateless_body(history, &model, &messages, options)?
+        } else {
+            Self::openai_responses_body(
+                &model,
+                &messages,
+                options,
+                self.responses_storage_disabled,
+            )?
+        };
         let url = format!("{}/v1/responses", self.base_url);
         let mut request = self.client.post(url).json(&body);
         if !self.api_key.is_empty() {
@@ -1231,7 +1250,7 @@ impl ProviderClient {
         }
         let mut body_stream = response.bytes_stream();
         let stream = try_stream! {
-            let mut decoder = ResponsesSseDecoder::default();
+            let mut decoder = ResponsesSseDecoder{replay,..Default::default()};
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
@@ -2590,6 +2609,7 @@ impl GeminiSseDecoder {
 
 #[derive(Default)]
 struct ResponsesSseDecoder {
+    replay: Option<ResponseHistory>,
     buffer: Vec<u8>,
     data_lines: Vec<String>,
     complete: bool,
@@ -2771,6 +2791,16 @@ impl ResponsesSseDecoder {
                     return Err("Responses completed with unfinished function arguments".into());
                 }
                 let had_tools = !self.tools.is_empty();
+                if let Some(history) = &self.replay {
+                    let items = &value["response"]["output"];
+                    if had_tools
+                        || items
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|i| i["type"] == "function_call"))
+                    {
+                        history.record(items, &self.tools)?;
+                    }
+                }
                 let mut tools = std::mem::take(&mut self.tools)
                     .into_values()
                     .collect::<Vec<_>>();

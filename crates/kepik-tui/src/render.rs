@@ -889,7 +889,7 @@ impl TerminalRenderer {
             let scrollbar =
                 Self::scrollbar_painted(view_state, cols, rows, self.gate_exit.is_some());
             let transcript_width = cols as usize - usize::from(scrollbar);
-            if view_state.help.is_some() {
+            if view_state.help.is_some() || view_state.settings.is_some() {
                 // The help island paints over the field as a modal surface; the
                 // field rows beneath it get a neutral fill so nothing bleeds
                 // through the transparent transcript area outside the island.
@@ -1052,7 +1052,7 @@ impl TerminalRenderer {
                 }
             }
 
-            let help_active = view_state.help.is_some();
+            let help_active = view_state.help.is_some() || view_state.settings.is_some();
             // While a modal owns the screen the composer is suspended:
             // the draft must not be visible and the caret must not move.
             if !help_active {
@@ -1150,6 +1150,18 @@ impl TerminalRenderer {
             // this row; the fact budget excludes the hint plus one separator
             // cell so facts never collide with it.
             let hint = crate::keys::key_hint(cols as usize, crate::keys::enhanced());
+            let expanded;
+            let hint = if view_state.connection_name == "Using ChatGPT plan" && cols >= 46 {
+                "Using ChatGPT plan"
+            } else if crate::settings::Settings::show_shortcut(
+                cols,
+                view_state.pending_new_content > 0,
+            ) {
+                expanded = format!("F2 settings   {hint}");
+                &expanded
+            } else {
+                hint
+            };
             let hint_runs = crate::chrome::key_hint_runs(hint, theme);
             let hint_width = hint_runs.iter().map(|run| run.text.width()).sum::<usize>();
             let hint_visible = hint_width > 0 && hint_width < cols as usize;
@@ -1253,6 +1265,10 @@ impl TerminalRenderer {
                 let mut surface =
                     Surface::new(&mut self.back_buffer, cols as usize, capability.glyph);
                 crate::picker::paint_picker(&mut surface, picker, theme, &self.row_motion);
+            } else if let Some(settings) = view_state.settings.as_ref() {
+                let mut surface =
+                    Surface::new(&mut self.back_buffer, cols as usize, capability.glyph);
+                crate::settings::paint(&mut surface, settings, theme);
             } else if let Some(help) = view_state.help.as_ref() {
                 let mut surface =
                     Surface::new(&mut self.back_buffer, cols as usize, capability.glyph);
@@ -1292,7 +1308,8 @@ impl TerminalRenderer {
                     &self.row_motion,
                 );
             }
-            if view_state.help.is_none()
+            if view_state.settings.is_none()
+                && view_state.help.is_none()
                 && view_state.model_picker.is_none()
                 && view_state.inspector.is_none()
             {
@@ -5747,7 +5764,7 @@ mod tests {
         view.palette = Some(palette);
         let text = live_screen(&view, &ComposerDraft::from("/m"), 80, 9).join("\n");
         assert!(text.contains("▸ /model"), "{text}");
-        assert!(text.contains("6/33"), "{text}");
+        assert!(text.contains("6/35"), "{text}");
 
         let mut palette = crate::palette::Palette::new();
         palette.sync("/und");
@@ -5813,7 +5830,7 @@ mod tests {
             });
         assert!(strip.contains("> /help"), "{strip}");
         let all = (1..5).map(|y| screen.row_text(y)).collect::<String>();
-        assert!(all.contains("33/33"), "{all}");
+        assert!(all.contains("35/35"), "{all}");
         assert!(strip.is_ascii(), "{strip}");
         assert!(UnicodeWidthStr::width(strip.as_str()) <= 40, "{strip}");
     }

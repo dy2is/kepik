@@ -59,6 +59,8 @@ pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
         ),
         ("/bell", "on|off terminal bell at turn end + gates (local)"),
         ("/verbosity", "quiet|normal|chatty tool-card detail (local)"),
+        ("/settings", "appearance, agent limits and accounts (F2)"),
+        ("/connect", "choose a provider for a fresh session"),
     ]
 }
 

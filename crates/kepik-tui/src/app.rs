@@ -1073,6 +1073,12 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         &mut stdout,
     )?;
     let mut prefs = prefs;
+    if prefs.thinking_shown {
+        view_state.toggle_thinking(&theme);
+    }
+    if prefs.details_shown {
+        view_state.toggle_activity_details(&theme);
+    }
     view_state.set_verbosity(prefs.verbosity, &theme);
     let mut prompt_history = PromptHistory::default();
     let mut edit_history = ComposerEditHistory::default();
@@ -1194,6 +1200,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     let mut pending_chat_request: Option<PendingSend> = None;
     let mut pending_interrupt_request: Option<Value> = None;
     let mut pending_gate_request: Option<PendingGateSend> = None;
+    let mut pending_settings: Option<Value> = None;
     let mut pending_models_request: Option<Value> = None;
     let mut pending_model_request: Option<Value> = None;
     let mut pending_context_request: Option<Value> = None;
@@ -1265,6 +1272,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         for frame in frames {
             match frame {
                 crate::daemon_client::ClientFrame::TransportNotice(notice) => {
+                    pending_settings = None;
+                    view_state.settings = None;
                     daemon_notice = Some(notice);
                     pending_interrupt_request = None;
                     mark_link_disconnected(&mut reducer);
@@ -1292,6 +1301,33 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         }
                     }
                     kepik_types::ServerFrame::Response { response } => {
+                        if pending_settings.as_ref().is_some_and(|id| {
+                            response.req_id.as_ref() == Some(id) || response.id.as_ref() == Some(id)
+                        }) {
+                            pending_settings = None;
+                            if let Some(settings) = view_state.settings.as_mut() {
+                                settings.waiting = false;
+                                if let Some(result) = response.result.as_ref() {
+                                    if let Some(steps) = result["steps"].as_u64() {
+                                        view_state.turn_steps = steps as u32;
+                                    }
+                                    if let Some(id) = settings.update(result) {
+                                        pending_switch = Some(
+                                            crate::session_switcher::SwitchTarget::Existing(id),
+                                        );
+                                        view_state.settings = None;
+                                    }
+                                } else {
+                                    settings.message = response
+                                        .error
+                                        .as_ref()
+                                        .map(|e| e.message.clone())
+                                        .unwrap_or_else(|| "Settings unavailable".into());
+                                }
+                                needs_render = true;
+                            }
+                            continue;
+                        }
                         if pending_interrupt_request.as_ref().is_some_and(|id| {
                             response.req_id.as_ref() == Some(id) || response.id.as_ref() == Some(id)
                         }) {
@@ -1585,6 +1621,10 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
             view_state.inspector = None;
             daemon_notice = Some("inspector closed: a gate is pending; resolve it first".into());
             needs_render = true;
+        }
+        if reducer.pending_gate.is_some() {
+            view_state.settings = None;
+            pending_settings = None;
         }
         if reducer.pending_gate.is_some() && view_state.help.is_some() {
             view_state.close_help();
@@ -2326,7 +2366,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     notice: daemon_notice.as_deref(),
                     cols,
                     rows,
-                    cursor_visible: view_state.help.is_none()
+                    cursor_visible: view_state.settings.is_none()
+                        && view_state.help.is_none()
                         && view_state.model_picker.is_none()
                         && view_state.gate_modal.is_none()
                         && view_state.session_switcher.is_none()
@@ -2440,6 +2481,84 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
             }
         }
         if let Some(event) = event_queue.pop_front() {
+            if let Some(mut settings) = view_state.settings.take() {
+                use crate::settings::Action;
+                let action = settings.event(
+                    &event,
+                    view_state.terminal_width,
+                    view_state.terminal_height,
+                );
+                needs_render = true;
+                match action {
+                    Action::Close => {
+                        pending_settings = None;
+                        continue;
+                    }
+                    Action::Save(next) => {
+                        if crate::prefs::save(&next).is_err() {
+                            settings.message =
+                                "Could not save preferences. Current values kept.".into();
+                        } else {
+                            if next.theme_mode != prefs.theme_mode {
+                                background_detection.cancel();
+                                pending_theme_reload = None;
+                                request_theme_reload(
+                                    &mut pending_theme_reload,
+                                    ThemeCommand::Detected(
+                                        crate::theme::ThemeMode::from_preference(next.theme_mode),
+                                    ),
+                                    theme.mode,
+                                );
+                            }
+                            if next.thinking_shown != view_state.show_thinking {
+                                view_state.toggle_thinking(&theme);
+                            }
+                            if next.details_shown != view_state.show_activity_details {
+                                view_state.toggle_activity_details(&theme);
+                            }
+                            view_state.set_verbosity(next.verbosity, &theme);
+                            motion = motion.with_reduced_motion_preference(next.reduced_motion);
+                            springs.set_policy(motion);
+                            frame_clock.set_policy(motion);
+                            view_state.spinner_phase = 0;
+                            animation_tick = std::time::Instant::now();
+                            prefs = next;
+                            settings.prefs = prefs.clone();
+                            settings.message = "Saved".into();
+                        }
+                    }
+                    Action::Request(request) => {
+                        if request["op"] == "start"
+                            && (can_interrupt_turn(view_state.generation)
+                                || pending_chat_request.is_some()
+                                || !input_buffer.is_empty())
+                        {
+                            settings.message =
+                                "Finish this turn and clear the draft before switching.".into();
+                        } else {
+                            pending_settings = settings.send(&mut client, request, &cwd_text);
+                        }
+                    }
+                    Action::None => {}
+                }
+                view_state.settings = Some(settings);
+                continue;
+            }
+            if (matches!(event,Event::Key(k) if k.code==KeyCode::F(2) && k.kind==KeyEventKind::Press)
+                || crate::settings::Settings::status_click(&event, &view_state))
+                && !view_state.modal_open()
+                && reducer.pending_gate.is_none()
+                && !find_input.is_active()
+            {
+                let mut settings = crate::settings::Settings::from_view(&prefs, &view_state, false);
+                if std::env::var_os("KEPIK_UI_CONTROL").is_some() {
+                    pending_settings =
+                        settings.send(&mut client, json!({"op":"status"}), &cwd_text);
+                }
+                view_state.settings = Some(settings);
+                needs_render = true;
+                continue;
+            }
             let action = match event {
                 Event::Key(key) => route_app_key(
                     key,
@@ -2704,7 +2823,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         &mut view_state.model_picker,
                         &mut pending_models_request,
                         view_state.model.as_deref(),
-                        || client.send_request("models", json!({})),
+                        || client.send_request("models", json!({"session_id":session_id})),
                     );
                     needs_render = true;
                 }
@@ -3300,6 +3419,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             break Ok(());
                         }
                         if let Some(command) = theme_command(input_buffer.as_str()) {
+                            if let ThemeCommand::Select(mode) = command {
+                                prefs.theme_mode = mode.to_preference();
+                            }
                             // An explicit local choice always wins over the
                             // in-flight startup background query.
                             background_detection.cancel();
@@ -3312,6 +3434,31 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                 .into(),
                             );
                             input_buffer.clear();
+                            needs_render = true;
+                            continue;
+                        }
+                        if matches!(input_buffer.as_str(), "/settings" | "/connect") {
+                            let accounts = input_buffer.as_str() == "/connect";
+                            input_buffer.clear();
+                            if reducer.pending_gate.is_none() {
+                                pending_models_request = None;
+                                let mut settings = crate::settings::Settings::from_view(
+                                    &prefs,
+                                    &view_state,
+                                    accounts,
+                                );
+                                if std::env::var_os("KEPIK_UI_CONTROL").is_some() {
+                                    pending_settings = settings.send(
+                                        &mut client,
+                                        json!({"op":"status"}),
+                                        &cwd_text,
+                                    );
+                                }
+                                view_state.settings = Some(settings);
+                                daemon_notice = None;
+                            } else {
+                                daemon_notice = Some("Resolve the pending gate first.".into());
+                            }
                             needs_render = true;
                             continue;
                         }
@@ -3654,7 +3801,12 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                     &mut view_state.model_picker,
                                     &mut pending_models_request,
                                     view_state.model.as_deref(),
-                                    || client.send_request("models", json!({})),
+                                    || {
+                                        client.send_request(
+                                            "models",
+                                            json!({"session_id":session_id}),
+                                        )
+                                    },
                                 );
                                 input_buffer.clear();
                                 needs_render = true;

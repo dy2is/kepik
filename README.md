@@ -55,6 +55,13 @@ Then inside any project directory, simply run:
 kepik
 ```
 
+## Settings and accounts
+
+Press **F2** or enter `/settings` to change appearance and agent limits.
+Use `/connect` to sign in, add a key, or choose a provider and model.
+See [Settings and provider accounts](docs/SETTINGS.md) for billing, supported
+providers, keyboard shortcuts and encrypted storage on Windows and WSL.
+
 ## Turn budgets
 
 A parent turn defaults to 120 model steps, including the final answer. A step

@@ -273,7 +273,7 @@ impl super::Engine {
         let mut child = Self::with_parts_spine(
             child_journal,
             files,
-            self.client.clone(),
+            self.client.child_client(),
             Box::new(child_host),
             self.model.clone(),
             child_spine,

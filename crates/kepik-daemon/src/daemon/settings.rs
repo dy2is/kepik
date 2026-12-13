@@ -1,0 +1,727 @@
+//! Connection authority belongs to the paired launcher. Selecting a model
+//! starts a fresh journal and never retargets a previous conversation.
+use super::*;
+use crate::{presets, vault};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use crate::provider_routes::resolve_first_party_route_os;
+use crate::sign_in::{self, Account};
+use kepik_core::provider::{ProviderProtocol, ResponseHistory};
+use std::sync::atomic::AtomicU32;
+use std::time::Instant;
+
+type Keys = BTreeMap<String, String>;
+
+#[derive(Default)]
+pub(super) struct Settings {
+    home: PathBuf,
+    keys: Mutex<Keys>,
+    memory_only: Arc<AtomicBool>,
+    pub control: Option<String>,
+    steps: AtomicU32,
+    router: Mutex<Option<(String, String)>>,
+    account: Arc<tokio::sync::Mutex<Option<Account>>>,
+    catalog: Mutex<Option<Catalog>>,
+    histories: Mutex<BTreeMap<String, ResponseHistory>>,
+    serial: tokio::sync::Mutex<()>,
+}
+struct Catalog {
+    provider: String,
+    models: Vec<Value>,
+    created: Instant,
+}
+
+fn name(id: &str) -> &'static str {
+    match id {
+        "chatgpt" => "Using ChatGPT plan",
+        "openai" => "OpenAI API",
+        "anthropic" => "Anthropic API",
+        "google" => "Gemini API (text)",
+        "zai" => "Z.ai Coding Plan",
+        "openrouter" => "OpenRouter credits",
+        "compatible" => "Compatible API",
+        _ => presets::find(id).map_or("Default", |p| p.label),
+    }
+}
+const RECONNECT: &str = "Open /connect and sign in to this session's ChatGPT account.";
+fn direct(
+    provider: &str,
+    saved: Option<String>,
+) -> io::Result<crate::provider_routes::FirstPartyRoute> {
+    resolve_first_party_route_os(&|key| match key {
+        "KEPIK_PROVIDER" => Some(provider.into()),
+        "KEPIK_MODEL" | "KEPIK_PROVIDER_ACCOUNT" => None,
+        // The account picker always selects first-party origins.
+        k if k.ends_with("_BASE_URL") => None,
+        k if Some(k) == presets::key_name(provider) && saved.is_some() => {
+            saved.clone().map(Into::into)
+        }
+        _ => std::env::var_os(key),
+    })
+    .ok()
+    .flatten()
+    .ok_or_else(|| {
+        invalid(match provider {
+            "openai" => "Set OPENAI_API_KEY before launching Kepik.",
+            "google" => "Set GEMINI_API_KEY before launching Kepik.",
+            "anthropic" => "Set ANTHROPIC_API_KEY before launching Kepik.",
+            _ => "Unsupported connection.",
+        })
+    })
+}
+impl Settings {
+    pub fn new(home: &Path, control: Option<String>) -> Self {
+        let mut settings = Self {
+            home: home.into(),
+            control,
+            ..Self::default()
+        };
+        if settings.control.as_deref().is_none_or(str::is_empty) {
+            return settings;
+        }
+        if vault::exists(home, "keys") {
+            match vault::load(home, "keys") {
+                Ok(keys) => settings.keys = Mutex::new(keys),
+                Err(_) => settings.memory_only.store(true, Ordering::Relaxed),
+            }
+        }
+        if vault::exists(home, "openrouter") {
+            match vault::load(home, "openrouter") {
+                Ok(data) => settings.router = Mutex::new(Some(data)),
+                Err(_) => settings.memory_only.store(true, Ordering::Relaxed),
+            }
+        }
+        if vault::exists(home, "chatgpt") {
+            match vault::load::<Account>(home, "chatgpt") {
+                Ok(a) => {
+                    settings.account = Arc::new(tokio::sync::Mutex::new(Some(a)));
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        settings.refresh();
+                    }
+                }
+                Err(_) => settings.memory_only.store(true, Ordering::Relaxed),
+            }
+        }
+        settings
+    }
+    fn saved(&self, id: &str) -> Option<String> {
+        self.keys.lock().unwrap().get(id).cloned()
+    }
+    fn key(&self, id: &str) -> Option<String> {
+        self.saved(id)
+            .or_else(|| std::env::var(presets::key_name(id)?).ok())
+            .or_else(|| {
+                if id == "google" {
+                    std::env::var("GOOGLE_API_KEY").ok()
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.trim().is_empty())
+    }
+    fn remember(&self, slot: &str, value: &impl serde::Serialize) {
+        if vault::save(&self.home, slot, value).is_err() {
+            self.memory_only.store(true, Ordering::Relaxed);
+        }
+    }
+    pub fn steps(&self) -> u32 {
+        let selected = self.steps.load(Ordering::Relaxed);
+        if selected > 0 {
+            selected
+        } else {
+            kepik_core::budget::TurnBudget::from_env()
+                .max_steps
+                .unwrap_or(120)
+        }
+    }
+    pub fn label(&self, meta: &Map<String, Value>) -> &'static str {
+        name(
+            meta.get("connection")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+    }
+    fn account_info(&self) -> Value {
+        let mut info = json!({"connected":false,"steps":self.steps()});
+        info["presets"] = json!(presets::PRESETS
+            .iter()
+            .map(|p| json!({"id":p.id,"label":p.label,"env":p.env,"origin":p.origin}))
+            .collect::<Vec<_>>());
+        info["keys"] = json!(presets::PRESETS
+            .iter()
+            .map(|p| p.id)
+            .chain(["openai", "google", "anthropic", "zai"])
+            .filter(|id| self.key(id).is_some())
+            .collect::<Vec<_>>());
+        info["saved"] = json!(self
+            .keys
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>());
+        info["registration"] =
+            json!(sign_in::has_registration(&self.home) || vault::exists(&self.home, "chatgpt"));
+        info["router_saved"] = json!(vault::exists(&self.home, "openrouter"));
+        if self.memory_only.load(Ordering::Relaxed) {
+            info["notice"] =
+                json!("Vault unavailable. Check saved accounts. New access may be temporary.");
+        }
+        info["router"] = json!(self.router.lock().unwrap().is_some());
+        if let Ok(guard) = self.account.try_lock() {
+            if let Some(account) = guard.as_ref().filter(|a| a.valid()) {
+                info["connected"] = json!(true);
+                info["account"] = json!(account.label);
+            }
+        }
+        info
+    }
+    fn refresh(&self) {
+        let account = Arc::downgrade(&self.account);
+        let home = self.home.clone();
+        let warning = self.memory_only.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(slot) = account.upgrade() else {
+                    return;
+                };
+                let delay = match slot.lock().await.as_ref() {
+                    Some(a) if !a.valid() => std::time::Duration::ZERO,
+                    Some(a) => a.wait(),
+                    None => return,
+                };
+                drop(slot);
+                tokio::time::sleep(delay).await;
+                let Some(slot) = account.upgrade() else {
+                    return;
+                };
+                let mut guard = slot.lock().await;
+                let Some(a) = guard.as_mut() else { return };
+                if a.wait() > std::time::Duration::from_secs(10) {
+                    continue;
+                }
+                if a.renew().await.is_err() {
+                    a.access.clear();
+                    return;
+                }
+                if vault::save(&home, "chatgpt", a).is_err() {
+                    warning.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+}
+impl Daemon {
+    // Prevent a resumed session from switching to a new endpoint or key.
+    fn binding(&self, id: &str) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        let (origin, key) = if id == "compatible" {
+            let endpoint = self.model_catalog.resolve_endpoint(&self.config);
+            (endpoint.base_url, endpoint.api_key)
+        } else {
+            (
+                id.into(),
+                self.settings
+                    .key(id)
+                    .ok_or_else(|| invalid("This key was removed. Use /connect."))?,
+            )
+        };
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(format!("kepik-v1\0{origin}\0{key}").as_bytes())
+        ))
+    }
+    fn router_client(&self, expected: Option<&str>) -> io::Result<ProviderClient> {
+        let guard = self.settings.router.lock().unwrap();
+        let (_, key) = guard
+            .as_ref()
+            .filter(|(binding, _)| expected.is_none_or(|id| id == binding))
+            .ok_or_else(|| invalid("This OpenRouter connection ended. Open /connect."))?;
+        ProviderClient::with_direct_protocol(
+            "https://openrouter.ai/api",
+            key,
+            ProviderProtocol::OpenAi,
+        )
+        .map_err(|_| invalid("OpenRouter connection unavailable."))
+    }
+
+    fn compatible_client(&self, id: &str) -> io::Result<ProviderClient> {
+        let (base, key) = if id == "zai" {
+            let key = self
+                .settings
+                .key(id)
+                .ok_or_else(|| invalid("Set ZAI_CODING_KEY before launching Kepik."))?;
+            ("https://api.z.ai/api/coding/paas/v4".to_owned(), key)
+        } else if let Some(preset) = presets::find(id) {
+            let key = self
+                .settings
+                .key(id)
+                .ok_or_else(|| invalid("Enter a key for this provider."))?;
+            (preset.origin.to_owned(), key)
+        } else {
+            if self.config.first_party_route().is_some() {
+                return Err(invalid(
+                    "Unset KEPIK_PROVIDER before selecting a compatible endpoint.",
+                ));
+            }
+            let endpoint = self.model_catalog.resolve_endpoint(&self.config);
+            (endpoint.base_url, endpoint.api_key)
+        };
+        ProviderClient::with_direct_protocol(base, key, ProviderProtocol::OpenAi)
+            .map_err(|_| invalid("Check KEPIK_BASE_URL and the compatible endpoint configuration."))
+    }
+
+    async fn connect_models(&self, id: &str) -> io::Result<Vec<Value>> {
+        let unavailable =
+            |_| invalid("Cannot load this provider's models. Check access and connectivity.");
+        match id {
+            "chatgpt" => {
+                let mut account = self.settings.account.lock().await;
+                if !account.as_ref().is_some_and(Account::valid) {
+                    let login = if let Some(mut old) = account.take() {
+                        if old.renew().await.is_ok() {
+                            old
+                        } else {
+                            sign_in::login(&self.config.kepik_home).await?
+                        }
+                    } else {
+                        sign_in::login(&self.config.kepik_home).await?
+                    };
+                    self.settings.remember("chatgpt", &login);
+                    *account = Some(login);
+                    self.settings.refresh();
+                }
+                let access = account.as_ref().unwrap().access.clone();
+                drop(account);
+                sign_in::models(&access).await
+            }
+            "openrouter" => {
+                let linked = self.settings.router.lock().unwrap().is_some();
+                if !linked {
+                    let key = sign_in::openrouter().await?;
+                    let data = (uuid::Uuid::new_v4().simple().to_string(), key);
+                    self.settings.remember("openrouter", &data);
+                    *self.settings.router.lock().unwrap() = Some(data);
+                }
+                let client = self.router_client(None)?;
+                let models = client.list_models().await.map_err(unavailable)?;
+                Ok(models.into_iter().map(|m| json!({"id":m.id})).collect())
+            }
+            "zai" => {
+                self.compatible_client(id)?;
+                let model = std::env::var("KEPIK_ZAI_MODEL").unwrap_or_else(|_| "glm-5.4".into());
+                require_real_model(Some(&model))?;
+                Ok(vec![json!({"id":model})])
+            }
+            _ if id == "compatible" || presets::find(id).is_some() => {
+                let list = self
+                    .compatible_client(id)?
+                    .list_models()
+                    .await
+                    .map_err(unavailable)?;
+                Ok(list.into_iter().map(|m| json!({"id":m.id})).collect())
+            }
+            "openai" | "anthropic" | "google" => {
+                let client = direct(id, self.settings.saved(id))?
+                    .build_client()
+                    .map_err(unavailable)?;
+                let list = client.list_native_models().await.map_err(unavailable)?;
+                Ok(list
+                    .into_iter()
+                    .map(|m| json!({"id":m.id,"label":m.label}))
+                    .collect())
+            }
+            _ => Err(invalid("Unknown provider.")),
+        }
+    }
+
+    pub(super) async fn settings_request(&self, p: &Value) -> io::Result<Value> {
+        let control = self.settings.control.as_deref().filter(|c| !c.is_empty());
+        if control.is_none() || control != p["control"].as_str() {
+            return Err(invalid("Use kepik launch to manage accounts and limits."));
+        }
+        let _guard = self
+            .settings
+            .serial
+            .try_lock()
+            .map_err(|_| invalid("A connection request is still in progress."))?;
+        let id = p["provider"].as_str().unwrap_or_default();
+        match p["op"].as_str() {
+            Some("save_key" | "forget_key") if presets::key_name(id).is_some() => {
+                let mut keys = self.settings.keys.lock().unwrap().clone();
+                if keys.is_empty()
+                    && vault::exists(&self.settings.home, "keys")
+                    && self.settings.memory_only.load(Ordering::Relaxed)
+                {
+                    return Err(invalid("Unlock your Windows profile to manage saved keys."));
+                }
+                let save = p["op"] == "save_key";
+                if save {
+                    let key = p["key"]
+                        .as_str()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 4096
+                                && s.bytes().all(|c| c.is_ascii_graphic())
+                        })
+                        .ok_or_else(|| invalid("Invalid key. Paste one line only."))?;
+                    keys.insert(id.to_owned(), key.to_owned());
+                    self.settings.remember("keys", &keys);
+                } else {
+                    keys.remove(id);
+                    if keys.is_empty() {
+                        vault::clear(&self.settings.home, "keys")?;
+                    } else {
+                        vault::save(&self.settings.home, "keys", &keys)?;
+                    }
+                }
+                *self.settings.keys.lock().unwrap() = keys;
+                *self.settings.catalog.lock().unwrap() = None;
+                let mut info = self.settings.account_info();
+                if info["notice"].is_null() {
+                    info["notice"] = json!(if save {
+                        "Key encrypted for your Windows account. Select Models to continue."
+                    } else {
+                        "Saved key removed. Environment keys are unchanged."
+                    });
+                }
+                Ok(info)
+            }
+            Some("status") => Ok(self.settings.account_info()),
+            Some("steps") => {
+                let steps = p["steps"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid("Choose a positive step limit."))?;
+                self.settings.steps.store(steps, Ordering::Relaxed);
+                let mut info = self.settings.account_info();
+                info["notice"] = json!("Saved for new turns until the daemon stops.");
+                Ok(info)
+            }
+            Some("connect") if id == "usage" => {
+                sign_in::browser("https://chatgpt.com/settings/usage")?;
+                Ok(self.settings.account_info())
+            }
+            Some("connect") if id == "forget_router" => {
+                vault::clear(&self.settings.home, "openrouter")?;
+                *self.settings.router.lock().unwrap() = None;
+                *self.settings.catalog.lock().unwrap() = None;
+                let mut info = self.settings.account_info();
+                info["notice"] =
+                    json!("Disconnected locally. Revoke the key at openrouter.ai/settings/keys.");
+                Ok(info)
+            }
+            Some("connect") if id == "logout" => {
+                let account = self.settings.account.lock().await.take();
+                vault::clear(&self.settings.home, "chatgpt")?;
+                sign_in::forget_registration(&self.config.kepik_home)?;
+                *self.settings.catalog.lock().unwrap() = None;
+                let mut info = self.settings.account_info();
+                info["notice"] = json!(if let Some(a) = account {
+                    if a.revoke().await.is_ok() {
+                        "Signed out of ChatGPT."
+                    } else {
+                        "Signed out locally. Revoke in ChatGPT settings."
+                    }
+                } else {
+                    "Already signed out."
+                });
+                Ok(info)
+            }
+            Some("connect") => {
+                *self.settings.catalog.lock().unwrap() = None;
+                let models = if let Some(model) = p["model"]
+                    .as_str()
+                    .filter(|_| presets::find(id).is_some() || matches!(id, "compatible" | "zai"))
+                {
+                    require_real_model(Some(model))?;
+                    self.compatible_client(id)?;
+                    vec![json!({"id":model})]
+                } else {
+                    self.connect_models(id).await?
+                };
+                if models.is_empty() {
+                    return Err(invalid("No models available for this account."));
+                }
+                let mut info = self.settings.account_info();
+                info["models"] = json!(models);
+                if info["notice"].is_null() {
+                    info["notice"] = json!(format!(
+                        "{}   Select a model to start a fresh session.",
+                        name(id)
+                    ));
+                }
+                *self.settings.catalog.lock().unwrap() = Some(Catalog {
+                    provider: id.into(),
+                    models,
+                    created: Instant::now(),
+                });
+                Ok(info)
+            }
+            Some("start") => {
+                if self.config.deepthink_controller_enabled() {
+                    return Err(invalid("Provider sessions require the standard chat loop."));
+                }
+                let model = p["model"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Choose a model."))?;
+                let valid = self
+                    .settings
+                    .catalog
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|c| {
+                        c.provider == id
+                            && c.created.elapsed() < std::time::Duration::from_secs(300)
+                            && c.models.iter().any(|entry| entry["id"] == model)
+                    });
+                if !valid {
+                    return Err(invalid("Select the provider again to refresh its models."));
+                }
+                let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
+                let path = Path::new(cwd);
+                let files = self.config.project_files_for(path)?;
+                let path = files.map_or(path, FsTool::workspace_root);
+                if !path.is_dir() {
+                    return Err(invalid("Workspace unavailable."));
+                }
+                require_real_model(Some(model))?;
+                let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
+                let mut meta = json!({"cwd":path,"parent":null,"model":model,"connection":id});
+                if presets::key_name(id).is_some() || id == "compatible" {
+                    meta["connection_identity"] = json!(self.binding(id)?);
+                }
+                if id == "openrouter" {
+                    let guard = self.settings.router.lock().unwrap();
+                    let (binding, _) = guard
+                        .as_ref()
+                        .ok_or_else(|| invalid("Connect to OpenRouter first."))?;
+                    meta["connection_identity"] = json!(binding);
+                }
+                if id == "chatgpt" {
+                    let guard = self.settings.account.lock().await;
+                    let a = guard
+                        .as_ref()
+                        .filter(|a| a.valid())
+                        .ok_or_else(|| invalid(RECONNECT))?;
+                    meta["connection_identity"] = json!(a.identity);
+                }
+                std::fs::create_dir(self.config.kepik_home.join("sessions").join(&sid))?;
+                let mut journal = Journal::new(&self.config.kepik_home, &sid)?;
+                journal.emit("meta", meta)?;
+                let summary = summary_from_journal(&sid, &journal, &journal.meta());
+                self.sessions.write().unwrap().insert(sid.clone(), summary);
+                Ok(json!({"session_id":sid}))
+            }
+            _ => Err(invalid("Unknown settings action.")),
+        }
+    }
+
+    pub(super) fn selected_client(
+        &self,
+        sid: &str,
+        meta: &Map<String, Value>,
+        model: &str,
+    ) -> io::Result<Option<ProviderClient>> {
+        let error = |_| invalid("Provider configuration is invalid.");
+        if let Some(id) = meta
+            .get("connection")
+            .and_then(Value::as_str)
+            .filter(|id| presets::key_name(id).is_some() || *id == "compatible")
+        {
+            if meta.get("connection_identity").and_then(Value::as_str)
+                != Some(self.binding(id)?.as_str())
+            {
+                return Err(invalid(
+                    "The provider or key changed. Start a fresh session with /connect.",
+                ));
+            }
+        }
+        let (client, responses) = match meta.get("connection") {
+            None => {
+                let Some(route) = self.config.first_party_route() else {
+                    return Ok(None);
+                };
+                route.admit_model(model)?;
+                (
+                    route.build_client().map_err(error)?,
+                    route.protocol() == ProviderProtocol::OpenAiResponses,
+                )
+            }
+            Some(value) => match value
+                .as_str()
+                .ok_or_else(|| invalid("Invalid connection."))?
+            {
+                "chatgpt" => {
+                    let guard = self
+                        .settings
+                        .account
+                        .try_lock()
+                        .map_err(|_| invalid("ChatGPT is connecting. Try again shortly."))?;
+                    let a = guard
+                        .as_ref()
+                        .filter(|a| a.valid())
+                        .ok_or_else(|| invalid(RECONNECT))?;
+                    if meta.get("connection_identity").and_then(Value::as_str)
+                        != Some(a.identity.as_str())
+                    {
+                        return Err(invalid(RECONNECT));
+                    }
+                    (
+                        ProviderClient::with_direct_protocol(
+                            "https://api.openai.com",
+                            a.access.clone(),
+                            ProviderProtocol::OpenAiResponses,
+                        )
+                        .map_err(error)?,
+                        true,
+                    )
+                }
+                id @ ("openai" | "google" | "anthropic") => {
+                    let route = direct(id, self.settings.saved(id))?;
+                    route.admit_model(model)?;
+                    (route.build_client().map_err(error)?, id == "openai")
+                }
+                "openrouter" => {
+                    let binding = meta
+                        .get("connection_identity")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid("Missing account binding."))?;
+                    (self.router_client(Some(binding))?, false)
+                }
+                id if matches!(id, "compatible" | "zai") || presets::find(id).is_some() => {
+                    (self.compatible_client(id)?, false)
+                }
+                _ => return Err(invalid("Unknown connection. Open /connect.")),
+            },
+        };
+        Ok(Some(if responses {
+            let history = self
+                .settings
+                .histories
+                .lock()
+                .unwrap()
+                .entry(sid.to_owned())
+                .or_default()
+                .clone();
+            client.with_stateless_tools(history)
+        } else {
+            client
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn paired(root: &Path) -> Daemon {
+        let mut daemon = Daemon::new(DaemonConfig::loopback(root)).unwrap();
+        daemon.settings = Arc::new(Settings::new(root, Some("test-ui".into())));
+        daemon
+    }
+    #[tokio::test]
+    async fn settings_requires_paired_client() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        assert!(d.settings_request(&json!({"op":"status"})).await.is_err());
+        assert!(d
+            .settings_request(&json!({"op":"steps","control":"wrong","steps":50}))
+            .await
+            .is_err());
+        assert!(d
+            .settings_request(&json!({"op":"steps","control":"test-ui","steps":0}))
+            .await
+            .is_err());
+        let reply = d
+            .settings_request(&json!({"op":"steps","control":"test-ui","steps":300}))
+            .await
+            .unwrap();
+        assert_eq!(reply["steps"], 300);
+    }
+    #[tokio::test]
+    async fn settings_never_follows_a_replaced_provider_key() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        d.settings
+            .keys
+            .lock()
+            .unwrap()
+            .insert("go".into(), "first-fixture".into());
+        d.settings_request(
+            &json!({"control":"test-ui","op":"connect","provider":"go","model":"fixture"}),
+        )
+        .await
+        .unwrap();
+        let reply=d.settings_request(&json!({"control":"test-ui","op":"start","provider":"go","model":"fixture","cwd":cwd.path()})).await.unwrap();
+        let sid = reply["session_id"].as_str().unwrap();
+        let meta = d.open_client_journal(sid).unwrap().meta();
+        assert!(d.selected_client(sid, &meta, "fixture").unwrap().is_some());
+        d.settings
+            .keys
+            .lock()
+            .unwrap()
+            .insert("go".into(), "second-fixture".into());
+        assert!(d.selected_client(sid, &meta, "fixture").is_err());
+    }
+    #[tokio::test]
+    async fn settings_pins_catalog_and_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        *d.settings.account.lock().await = Some(Account::fixture());
+        *d.settings.catalog.lock().unwrap() = Some(Catalog {
+            provider: "chatgpt".into(),
+            models: vec![json!({"id":"fixture-model"})],
+            created: Instant::now(),
+        });
+        let mut p = json!({"op":"start","control":"test-ui","provider":"chatgpt","model":"unlisted","cwd":cwd.path()});
+        assert!(d.settings_request(&p).await.is_err());
+        p["model"] = json!("fixture-model");
+        let reply = d.settings_request(&p).await.unwrap();
+        let sid = reply["session_id"].as_str().unwrap();
+        let meta = d.open_client_journal(sid).unwrap().meta();
+        assert_eq!(meta["connection"], "chatgpt");
+        assert!(!json!(meta).to_string().contains("fixture-access"));
+        assert!(d
+            .selected_client(sid, &meta, "fixture-model")
+            .unwrap()
+            .is_some());
+        d.settings.account.lock().await.as_mut().unwrap().identity = "different".into();
+        assert!(d.selected_client(sid, &meta, "fixture-model").is_err());
+        assert!(!d
+            .settings
+            .account_info()
+            .to_string()
+            .contains("fixture-access"));
+    }
+    #[tokio::test]
+    #[ignore = "requires Windows DPAPI or WSL interop"]
+    async fn settings_restore_and_forget_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let request = json!({"control":"test-ui","op":"save_key","provider":"go","key":"synthetic-fixture-key"});
+        let d = paired(root.path());
+        let result = d.settings_request(&request).await.unwrap();
+        assert!(!result.to_string().contains("synthetic-fixture-key"));
+        d.settings.remember("chatgpt", &Account::fixture());
+        d.settings
+            .remember("openrouter", &("binding", "fixture-router"));
+        drop(d);
+        let d = paired(root.path());
+        assert_eq!(
+            d.settings.saved("go").as_deref(),
+            Some("synthetic-fixture-key")
+        );
+        assert!(d.settings.account.lock().await.as_ref().unwrap().valid());
+        assert!(d.router_client(Some("binding")).is_ok());
+        assert!(d.router_client(Some("other")).is_err());
+        d.settings_request(&json!({"op":"forget_key","provider":"go","control":"test-ui"}))
+            .await
+            .unwrap();
+        drop(d);
+        assert!(paired(root.path()).settings.saved("go").is_none());
+    }
+}

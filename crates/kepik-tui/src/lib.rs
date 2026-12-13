@@ -29,6 +29,7 @@ pub mod capability;
 #[allow(dead_code)] // wired into render.rs after the help overlay lands
 pub(crate) mod chrome;
 pub mod commands;
+pub(crate) mod settings;
 // M3 Expressive ranks 5-6: state layers + Oklab LUT color animation.
 // Presentation-only; the deterministic/reduced-motion policy gates every
 // crossfade through the shared motion registry.

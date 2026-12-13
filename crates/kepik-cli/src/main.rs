@@ -628,7 +628,10 @@ fn launch(options: LaunchOptions) -> io::Result<()> {
     // Reliability preflight: report an occupied loopback address before either
     // child is spawned. Dry-run returned above and therefore never probes.
     preflight_launch_bind(options.bind)?;
+    // Only the paired terminal may initiate browser login or create paid routes.
+    let control = uuid::Uuid::new_v4().simple().to_string();
     let mut daemon = std::process::Command::new(&options.daemon_bin);
+    daemon.env("KEPIK_UI_CONTROL", &control);
     daemon
         .env("KEPIK_DAEMON_BIND", options.bind.to_string())
         .env("KEPIK_EFFECTS", effects)
@@ -658,7 +661,8 @@ fn launch(options: LaunchOptions) -> io::Result<()> {
         "kepik: daemon ready on {endpoint}; starting kepik-tui"
     );
     let mut tui = std::process::Command::new(&options.tui_bin);
-    tui.env("KEPIK_DAEMON_ENDPOINT", &endpoint)
+    tui.env("KEPIK_UI_CONTROL", &control)
+        .env("KEPIK_DAEMON_ENDPOINT", &endpoint)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());

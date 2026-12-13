@@ -105,8 +105,10 @@ const SWARM_RPC_METHODS: &[&str] = &[
 ];
 pub(crate) const READ_ONLY_SLICE_CODE: &str = "read_only_slice";
 
+mod settings;
 #[derive(Clone)]
 pub struct Daemon {
+    settings: Arc<settings::Settings>,
     pub(crate) config: DaemonConfig,
     pub(crate) sessions: Arc<RwLock<BTreeMap<String, SessionSummary>>>,
     session_actors: Arc<Mutex<BTreeMap<String, SessionActorHandle>>>,
@@ -641,6 +643,10 @@ impl Daemon {
         let mcp_hub = McpHttpHub::from_kepik_home(&config.kepik_home);
         let (event_tx, _) = broadcast::channel(256);
         Ok(Self {
+            settings: Arc::new(settings::Settings::new(
+                &config.kepik_home,
+                std::env::var("KEPIK_UI_CONTROL").ok(),
+            )),
             config,
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             session_actors: Arc::new(Mutex::new(BTreeMap::new())),
@@ -993,6 +999,10 @@ impl Daemon {
             return self.handle_swarm_request(&request).await;
         }
         match request.method.as_str() {
+            "settings" => match self.settings_request(&request.params).await {
+                Ok(result) => RpcResponse::ok(&request, result),
+                Err(error) => RpcResponse::failure(&request, "settings", error.to_string()),
+            },
             "ping" => RpcResponse::ok(&request, json!({"ok": true})),
             "version" => RpcResponse::ok(&request, serde_json::to_value(self.version()).unwrap()),
             "sessions" => {
@@ -1005,6 +1015,17 @@ impl Daemon {
                 RpcResponse::ok(&request, json!({"sessions": sessions}))
             }
             "models" => {
+                if let Some(session) = request.params.get("session_id").and_then(Value::as_str) {
+                    if let Ok(journal) = self.open_client_journal(session) {
+                        let meta = journal.meta();
+                        if meta.contains_key("connection") {
+                            return RpcResponse::ok(
+                                &request,
+                                json!({"models":[{"id":meta["model"]}],"source":"session_metadata","network_probed":false,"detail":"Use /connect to select a different connection or model."}),
+                            );
+                        }
+                    }
+                }
                 #[cfg(test)]
                 if let Some(fixture) = self.native_responses_fixture.as_deref() {
                     return match fixture.models_result().await {
@@ -1169,6 +1190,13 @@ impl Daemon {
     }
 
     fn configured_default_model(&self) -> String {
+        if let Some(model) = self
+            .config
+            .first_party_route()
+            .and_then(|route| route.model())
+        {
+            return model.into();
+        }
         let configured = std::env::var("KEPIK_MODEL").ok();
         self.default_model_from_settings(configured.as_deref())
     }
@@ -1717,6 +1745,8 @@ impl Daemon {
             self.composer_metadata(&snapshot.session.model, model_revision)
                 .as_ref(),
         );
+        result["connection_name"] = json!(self.settings.label(&meta));
+        result["turn_steps"] = json!(self.settings.steps());
         result["active_objective"] = serde_json::to_value(&active_objective).unwrap_or(Value::Null);
         result["objective_reconciliations"] =
             serde_json::to_value(&objective_reconciliations).unwrap_or_else(|_| json!([]));
@@ -1795,6 +1825,15 @@ impl Daemon {
             .ok_or_else(|| invalid("model requires non-empty model"))?
             .to_owned();
         require_real_model(Some(&model))?;
+        if self
+            .open_client_journal(&session_id)?
+            .meta()
+            .contains_key("connection")
+        {
+            return Err(invalid(
+                "This model is pinned. Use /connect for a fresh session.",
+            ));
+        }
         self.send_actor_set_model(&session_id, model).await
     }
 
@@ -2287,7 +2326,7 @@ impl Daemon {
                             // and gate requests on this socket keep flowing;
                             // req_id correlation makes out-of-order replies
                             // safe. This path never touches attach state.
-                            if request_method == "models" {
+                            if matches!(request_method.as_str(),"models"|"settings") {
                                 if model_requests.len() >= MAX_INFLIGHT_MODEL_REQUESTS {
                                     let response = RpcResponse::failure(
                                         &request,
@@ -3881,7 +3920,17 @@ impl Daemon {
             |fixture| fixture.endpoint(),
         );
         let mut staged_broker: Option<ApprovalBroker> = None;
-        let engine = if deepthink_controller_active {
+        let selected = self.selected_client(session_id, &meta, &model)?;
+        let text_only = selected.as_ref().is_some_and(|c| {
+            matches!(
+                c.resolved_protocol(&model),
+                Ok(kepik_core::provider::ProviderProtocol::Gemini)
+            )
+        });
+        if selected.is_some() && deepthink_controller_active {
+            return Err(invalid("Direct providers require the standard chat loop."));
+        }
+        let engine = if deepthink_controller_active || text_only {
             // The controller path never enters the workspace tool loop, so the
             // engine keeps the default rejecting host and EffectsScope::None.
             Engine::new_with_workspace_spine(
@@ -3982,6 +4031,11 @@ impl Daemon {
                 io::Error::other(error.to_string())
             }
         })?
+        .with_step_cap(self.settings.steps());
+        let engine = match selected {
+            Some(client) => engine.with_session_provider(client),
+            None => engine,
+        }
         // Wire the model's context window from the cached `/v1/models` catalog
         // (or conservative well-known fallback) so `provider_request` /
         // `provider_done` events and the TUI `ctx N%` meter report real values.
@@ -3991,7 +4045,7 @@ impl Daemon {
                 .or_else(|| kepik_core::context_budget::known_model_context_window(&model)),
         )
         // B4(b1): the same resolved subagent gate on every engine branch.
-        .with_subagents(self.config.subagents)
+        .with_subagents(self.config.subagents && !text_only)
         // Product-boundary completion review (default OFF).
         .with_completion_review(self.config.review_config(&model))
         // The actor is the engine's sole steering authority.

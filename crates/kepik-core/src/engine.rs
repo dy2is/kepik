@@ -1528,10 +1528,16 @@ impl Engine {
         self
     }
 
+    /// Bind the daemon-selected client before starting the turn.
+    pub fn with_session_provider(mut self, client: ProviderClient) -> Self {
+        self.client = client;
+        self
+    }
+
     /// B4(b3): install the child turn's step cap (the resolved spawn
     /// contract's `steps_cap`). It replaces only the steps axis of the turn
     /// budget. Request and wall-clock limits remain in force.
-    pub(crate) fn with_step_cap(mut self, steps: u32) -> Self {
+    pub fn with_step_cap(mut self, steps: u32) -> Self {
         self.turn_step_cap = Some(steps);
         self
     }
@@ -2969,6 +2975,7 @@ impl Engine {
                         arguments: call.arguments.clone(),
                     });
                 }
+                self.client.bind_response_calls(&self.model, &tool_calls);
                 let mut batch_assistant = serde_json::json!({
                     "text":iteration_text,"turn_id":turn_id,"request_id":request_id,
                     "thinking":thinking,"thinking_signature":thinking_signature,

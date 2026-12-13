@@ -12,7 +12,10 @@ mod connection;
 mod daemon;
 mod diagnostics;
 pub mod objective;
+mod presets;
 pub mod provider_routes;
+mod sign_in;
+mod vault;
 mod wire;
 
 pub use config::DaemonConfig;

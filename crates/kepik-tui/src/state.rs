@@ -961,6 +961,9 @@ pub struct ComposerMetadata {
 }
 
 pub struct ViewState {
+    pub(crate) settings: Option<crate::settings::Settings>,
+    pub(crate) connection_name: String,
+    pub(crate) turn_steps: u32,
     /// Local, bounded command help surface. It never contains daemon data.
     pub help: Option<HelpView>,
     /// Local model-catalog snapshot and picker cursor. The daemon owns the
@@ -1121,6 +1124,9 @@ pub enum GenerationState {
 impl ViewState {
     pub fn new(terminal_width: u16, terminal_height: u16) -> Self {
         let mut state = Self {
+            settings: None,
+            connection_name: "Default".into(),
+            turn_steps: 120,
             help: None,
             model_picker: None,
             gate_modal: None,
@@ -1197,7 +1203,8 @@ impl ViewState {
     /// While one is open the scrollbar is hidden and wheel and drag events are
     /// ignored, so a pointer can never scroll content underneath a gate.
     pub fn modal_open(&self) -> bool {
-        self.help.is_some()
+        self.settings.is_some()
+            || self.help.is_some()
             || self.gate_modal.is_some()
             || self.session_switcher.is_some()
             || self.inspector.is_some()

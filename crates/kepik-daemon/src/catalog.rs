@@ -312,6 +312,12 @@ impl ModelCatalog {
     }
 
     pub(crate) fn resolve_endpoint(&self, config: &DaemonConfig) -> ProviderEndpoint {
+        if let Some(route) = config.first_party_route() {
+            return ProviderEndpoint {
+                base_url: route.base_url().into(),
+                api_key: route.api_key().into(),
+            };
+        }
         let settings = if self.policy.read_settings {
             read_settings(&config.kepik_home)
         } else {
@@ -455,6 +461,17 @@ impl ModelCatalog {
     /// Build the `models` RPC result. `known` is the session/default
     /// fallback list.
     pub(crate) async fn models_result(&self, config: &DaemonConfig, known: Vec<String>) -> Value {
+        if let Some(route) = config.first_party_route() {
+            if let Some(id) = route.model() {
+                return json!({"models":[{"id":id}],"source":"session_metadata","network_probed":false});
+            }
+            if let Ok(client) = route.build_client() {
+                if let Ok(rows) = client.list_native_models().await {
+                    return json!({"models":rows.into_iter().map(|m|json!({"id":m.id,"label":m.label})).collect::<Vec<_>>(),"source":"provider","network_probed":true});
+                }
+            }
+            return json!({"models":[],"source":"session_metadata","network_probed":true,"detail":"Direct provider catalog unavailable."});
+        }
         let endpoint = self.resolve_endpoint(config);
         if endpoint.base_url.is_empty() {
             return json!({

@@ -53,7 +53,7 @@ pub struct Prefs {
     pub verbosity: Verbosity,
     #[serde(default)]
     pub thinking_shown: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub details_shown: bool,
     /// The designed reduced-motion preference. `KEPIK_TUI_REDUCED_MOTION=1`
     /// still forces it on for a launch; `/motion on|off` persists this value.
@@ -71,7 +71,7 @@ impl Default for Prefs {
             bell: true,
             verbosity: Verbosity::Normal,
             thinking_shown: false,
-            details_shown: true,
+            details_shown: false,
             reduced_motion: false,
             extra: serde_json::Map::new(),
         }
@@ -86,7 +86,7 @@ pub fn prefs_path() -> PathBuf {
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let mut p = PathBuf::from(xdg);
-        p.push("kern");
+        p.push("kepik");
         p.push("tui.json");
         return p;
     }
@@ -94,7 +94,7 @@ pub fn prefs_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.push(".config");
-    home.push("kern");
+    home.push("kepik");
     home.push("tui.json");
     home
 }

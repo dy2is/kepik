@@ -402,6 +402,11 @@ pub(crate) async fn attach_session(
         reducer.apply_attach_result(result, &mut view_state, theme)?;
         cursor
     };
+    view_state.connection_name = result["connection_name"]
+        .as_str()
+        .unwrap_or("Default")
+        .to_owned();
+    view_state.turn_steps = result["turn_steps"].as_u64().unwrap_or(120) as u32;
     Ok(Attached {
         reducer,
         view_state,

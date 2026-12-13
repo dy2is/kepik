@@ -433,6 +433,16 @@ pub(crate) fn command_entries() -> &'static [CommandEntry] {
             description: "cycle verbosity (normal/quiet/chatty)",
             availability: Availability::Local,
         },
+        CommandEntry {
+            name: "/settings",
+            description: "appearance, agent limits and accounts (F2)",
+            availability: Availability::Local,
+        },
+        CommandEntry {
+            name: "/connect",
+            description: "choose a provider for a fresh session",
+            availability: Availability::Daemon,
+        },
         // Kepik vNext operator commands. These are documented here before the
         // canonical parser registry (`commands::commands()`, owned by the
         // swarm-client lane) publishes them; the registry-parity test below
