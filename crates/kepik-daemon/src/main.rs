@@ -48,24 +48,65 @@ async fn main() -> io::Result<()> {
     if config.read_only_slice {
         diagnostics::stderr(format_args!("kepik-daemon read-only slice: enabled"));
     }
+    let desktop =
+        std::env::var_os("KEPIK_DESKTOP_PIPE").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if desktop && (config.bind != "127.0.0.1:0" || config.effects_posture() != "project") {
+        return Err(io::Error::other(
+            "Desktop launch requires a private loopback port and project workspace.",
+        ));
+    }
     let daemon = Daemon::new(config)?;
     daemon.warm_model_catalog_in_background();
+    let shutdown = async {
+        if interrupted {
+            return;
+        }
+        if let Err(error) = shutdown.await {
+            diagnostics::stderr(format_args!(
+                "kepik-daemon shutdown signal handler failed: {error}"
+            ));
+        }
+    };
+    let drain = std::time::Duration::from_secs(30);
+    if !desktop {
+        return daemon.serve_until(shutdown, drain).await;
+    }
+
+    // Only the owning desktop receives the bound port. It never has to
+    // release a probe socket and guess which process won a later bind.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let parent_closed = watch_desktop()?;
+    {
+        use io::Write;
+        let mut out = io::stdout().lock();
+        writeln!(out, "{}", listener.local_addr()?.port())?;
+        out.flush()?;
+    }
     daemon
-        .serve_until(
+        .serve_listener_until(
+            listener,
             async {
-                // A completed ctrl_c future must not be polled again. When the
-                // first poll already observed the interrupt, the shutdown
-                // future resolves immediately and the daemon still drains.
-                if interrupted {
-                    return;
-                }
-                if let Err(error) = shutdown.await {
-                    diagnostics::stderr(format_args!(
-                        "kepik-daemon shutdown signal handler failed: {error}"
-                    ));
+                tokio::select! {
+                    _ = shutdown => (),
+                    _ = parent_closed => (),
                 }
             },
-            std::time::Duration::from_secs(30),
+            drain,
         )
         .await
+}
+
+// The desktop keeps the write end open for its lifetime. A dedicated
+// thread avoids making runtime shutdown wait on an uncancellable stdin read.
+fn watch_desktop() -> io::Result<tokio::sync::oneshot::Receiver<()>> {
+    let (closed, parent_closed) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("desktop-lifetime".into())
+        .spawn(move || {
+            use io::Read;
+            // EOF, an invalid byte or a pipe error all end the lease.
+            let _ = io::stdin().read_exact(&mut [0]);
+            let _ = closed.send(());
+        })?;
+    Ok(parent_closed)
 }

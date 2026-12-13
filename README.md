@@ -12,6 +12,7 @@ A personal agent harness written in Rust — daemon-first, journaled, receipt-ve
 
 ## Highlights
 
+- **[Desktop preview](docs/DESKTOP.md)** for Windows and graphical Linux / WSL. Run `kepik-desktop .` to ask questions, edit files and inspect tool results in the same conversation.
 - **Root-confined tools (Linux & Windows):** `read`, `write`, `edit`, `glob`, `grep`, `list_dir` with native OS containment (Linux `openat2`/dir-fd + Windows NTFS reparse-point/verbatim/ADS/DOS-device guards), plus Bubblewrap-sandboxed `exec` on Linux.
 - **Anti-slop & honest completion:** Engine-owned `ChangeSet`, `CheckRunner`, deterministic receipt-bound `CompletionHonestyGate` (0 extra model tokens), mid-turn objective reconciliation, and calibrated advisory craft checks.
 - **Anti-bloat MCP Streamable HTTP:** Configure servers in `~/.kepik/mcp.json`; Kepik exposes only 2 compact meta-tools (`mcp_search` + `mcp_call`) so dozens of remote MCP tools never bloat the prompt.
@@ -26,6 +27,7 @@ crates/
   kepik-core/      Engine, providers, tools/sandbox/MCP/receipts, journal, memory spine, quality core
   kepik-daemon/    Local WebSocket server (127.0.0.1:8791) and session actors
   kepik-tui/       Daemon-only Material 3 Expressive terminal client
+  kepik-desktop/   Native graphical project client with its own local daemon
   kepik-cli/       `kepik` CLI launcher, doctor, quality reporting, and atomic local install/rollback
   kepik-devtools/  Non-product hygiene, offline R1 lab, PTY benchmark, and verification tooling
 docs/              Roadmap, verified status, architecture, ADRs, and anti-slop research corpus

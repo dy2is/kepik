@@ -8,7 +8,8 @@
 |---|---|
 | [`ROADMAP.md`](ROADMAP.md) | Active 3-block plan from current baseline to daily-usable anti-slop harness. |
 | [`STATUS.md`](STATUS.md) | Verified current snapshot: working capabilities, test counts, and open gaps. |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Accurate map of all 6 `kepik-*` crates, binaries, env vars, and protocol. |
+| [`DESKTOP.md`](DESKTOP.md) | Desktop setup, product decisions and design review. |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Map of `kepik-*` crates, binaries, env vars, and protocol. |
 
 ## Architectural Decisions (`decisions/`)
 

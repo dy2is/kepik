@@ -1,0 +1,176 @@
+use super::*;
+use serde_json::json;
+
+fn attached() -> Conversation {
+    let mut c = Conversation::default();
+    c.attach(&json!({"session":{"session_id":"project"},"running":false}));
+    c
+}
+
+fn send(c: &mut Conversation, kind: &str, mut fields: Value) {
+    fields["session"] = json!("project");
+    fields["event"] = json!(kind);
+    c.frame(&fields);
+}
+
+#[test]
+fn live_commit_preserves_segments_and_ignores_other_sessions() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    assert!(c.busy());
+    c.frame(&json!({"session":"other","event":"text","text":"Cross-session"}));
+    send(&mut c, "text", json!({"turn_id":"other","text":"Stale"}));
+    send(&mut c, "user", json!({"event_id":"u","text":"Read it"}));
+    send(&mut c, "user", json!({"event_id":"u","text":"Read it"}));
+    send(&mut c, "text", json!({"text":"First. "}));
+    send(
+        &mut c,
+        "tool",
+        json!({"tool":"read","call_id":"c","arguments":{"path":"a.rs"}}),
+    );
+    send(
+        &mut c,
+        "result",
+        json!({"call_id":"c","status":"succeeded","executed":true,"text":"data","receipt_id":"ev:8"}),
+    );
+    // A provider can omit intermediate request telemetry.
+    send(&mut c, "text", json!({"event_id":"s1","text":"a"}));
+    send(&mut c, "text", json!({"event_id":"s1","text":"a"}));
+    send(&mut c, "text", json!({"event_id":"s2","text":"a"}));
+    assert!(matches!(&c.rows[3],Row::Assistant(s) if s=="aa"));
+    send(
+        &mut c,
+        "assistant_committed",
+        json!({"text":"First. Second."}),
+    );
+    send(&mut c, "turn_end", json!({"reason":"done"}));
+    send(&mut c, "text", json!({"text":"late"}));
+    assert!(!c.busy());
+    assert_eq!(c.rows.len(), 4);
+    assert!(matches!(&c.rows[1],Row::Assistant(s) if s=="First. "));
+    assert!(
+        matches!(&c.rows[2],Row::Activity(a) if a.status==Status::Succeeded && a.target=="a.rs" && a.receipt.as_deref()==Some("ev:8"))
+    );
+    assert!(matches!(&c.rows[3],Row::Assistant(s) if s=="Second."));
+}
+
+#[test]
+fn attach_merges_live_tail_and_replay_without_doubling_text_or_tools() {
+    let mut c = Conversation::default();
+    let result = json!({
+        "session":{"session_id":"project"},"running":true,
+        "replay":[
+            {"session":"project","event":"turn_start","turn_id":"t","journal_n":1},
+            {"session":"project","event":"assistant","text":"Before","journal_n":4},
+            {"session":"project","event":"action","call_id":"c","tool":"edit","journal_n":5},
+            {"session":"project","event":"tool_result","call_id":"c","status":"uncertain","journal_n":6},
+            {"session":"project","event":"provider_request","journal_n":8}
+        ],
+        "live_tail":[
+            {"session":"project","event":"text","text":"Before","journal_n":2},
+            {"session":"project","event":"tool","call_id":"c","tool":"edit","journal_n":3},
+            {"session":"project","event":"result","call_id":"c","status":"succeeded","executed":true,"journal_n":7},
+            {"session":"project","event":"text","text":"After","event_id":"live-9","journal_n":9}
+        ]
+    });
+    c.attach(&result);
+    c.attach(&result);
+    c.frame(&result["live_tail"][3]);
+    assert!(c.busy());
+    assert_eq!(c.rows.len(), 3);
+    assert!(matches!(&c.rows[0],Row::Assistant(s) if s=="Before"));
+    assert!(matches!(&c.rows[1],Row::Activity(a) if a.status==Status::Unverified));
+    assert!(matches!(&c.rows[2],Row::Assistant(s) if s=="After"));
+}
+
+#[test]
+fn missing_receipts_and_refusals_never_turn_into_success() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({}));
+    send(&mut c, "tool", json!({"call_id":"unknown","tool":"edit"}));
+    send(
+        &mut c,
+        "result",
+        json!({"call_id":"denied","status":"refused","executed":false}),
+    );
+    send(
+        &mut c,
+        "result",
+        json!({"call_id":"denied","status":"succeeded","executed":true}),
+    );
+    send(
+        &mut c,
+        "result",
+        json!({"call_id":"none","status":"succeeded","executed":false}),
+    );
+    send(&mut c, "turn_end", json!({"reason":"done"}));
+    assert!(matches!(&c.rows[0],Row::Activity(a) if a.status==Status::Unverified));
+    assert!(matches!(&c.rows[1],Row::Activity(a) if a.status==Status::Refused));
+    assert!(matches!(&c.rows[2],Row::Activity(a) if a.status==Status::Skipped));
+}
+
+#[test]
+fn busy_and_recovery_follow_daemon_facts() {
+    let mut c = attached();
+    assert!(c.is_empty());
+    send(&mut c, "turn_start", json!({}));
+    send(&mut c, "error", json!({"terminal":false,"message":"Retry"}));
+    assert!(c.busy());
+    send(&mut c, "error", json!({"terminal":true,"message":"Failed"}));
+    assert!(!c.busy());
+    send(&mut c, "resync_required", json!({}));
+    assert!(c.blocked());
+    c.attach(&json!({"session":{"session_id":"project"},"recovery_required":true,"running":false}));
+    assert!(!c.busy() && c.blocked() && !c.is_empty());
+    c.attach(&json!({"session":{"session_id":"project"},"pending_gates":[{"gate_id":"g"}]}));
+    assert!(c.blocked());
+    send(&mut c, "approve_response", json!({"gate_id":"g"}));
+    assert!(!c.blocked());
+    send(&mut c, "turn_start", json!({}));
+    send(&mut c, "tool", json!({"call_id":"c","tool":"edit"}));
+    c.offline();
+    assert!(c.blocked() && !c.busy());
+    assert!(matches!(c.rows.last(),Some(Row::Activity(item)) if item.status==Status::Unverified));
+}
+
+#[test]
+fn long_paths_code_and_responses_stay_inside_the_reading_pane() {
+    let ctx = egui::Context::default();
+    crate::design::fonts(&ctx);
+    let mut c = attached();
+    let long = "test".repeat(150);
+    send(&mut c, "user", json!({"text":long}));
+    send(
+        &mut c,
+        "tool",
+        json!({"tool":"read","call_id":"c","arguments":{"path":long}}),
+    );
+    send(
+        &mut c,
+        "assistant",
+        json!({"text":format!("## Heading\n- **intro**\n```rust\n{long}\n```")}),
+    );
+    for width in [280., 640., 1120.] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 540.),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let max = ui.max_rect();
+                c.show(
+                    ui,
+                    &crate::design::Theme::new(egui::Color32::BLUE, false, false),
+                );
+                assert!(
+                    ui.min_rect().right() <= max.right() + 1.,
+                    "{width}: {:?}",
+                    ui.min_rect()
+                );
+            });
+        });
+    }
+}

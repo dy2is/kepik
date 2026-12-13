@@ -3,6 +3,57 @@
   "description": "Mechanisms that enforce Kepik invariants. Every entry has an owner, contract, tests, cost, and removal condition.",
   "entries": [
     {
+      "id": "desktop.project_bridge",
+      "owner": "kepik-desktop",
+      "contract": "Only the paired project window may request project previews. New provider conversations retain the previous binding or refuse the change. The child drains on parent loss.",
+      "paths": [
+        "crates/kepik-desktop/src/bridge.rs",
+        "crates/kepik-desktop/src/bridge/tests.rs",
+        "crates/kepik-daemon/src/main.rs",
+        "crates/kepik-daemon/src/daemon/settings.rs"
+      ],
+      "tests": [
+        "bridge::tests::owned_daemon_stops_on_parent_eof",
+        "daemon::settings::tests::project_history_only_previews_matching_paired_conversations",
+        "daemon::settings::tests::settings_never_follows_a_replaced_provider_key"
+      ],
+      "negative_control": "bridge::tests::desktop_control_is_private_and_workspace_owned",
+      "cost": "M",
+      "removal_condition": "Remove when an equivalent project-scoped transport owns window lifetime, account isolation and prompt projection."
+    },
+    {
+      "id": "desktop.conversation",
+      "owner": "kepik-desktop",
+      "contract": "Reconcile replay and live updates without inventing tool success, duplicating accepted text or carrying activity across sessions.",
+      "paths": [
+        "crates/kepik-desktop/src/conversation.rs",
+        "crates/kepik-desktop/src/conversation/tests.rs"
+      ],
+      "tests": [
+        "conversation::tests::attach_merges_live_tail_and_replay_without_doubling_text_or_tools",
+        "conversation::tests::busy_and_recovery_follow_daemon_facts"
+      ],
+      "negative_control": "conversation::tests::missing_receipts_and_refusals_never_turn_into_success",
+      "cost": "S",
+      "removal_condition": "Remove if a common reducer guarantees the same identity and receipt invariants on both clients."
+    },
+    {
+      "id": "tools.project_span",
+      "owner": "kepik-core",
+      "contract": "A single exact span is compared against a full snapshot before editing. A confirmed pre-publication refusal records no execution. Uncertain publication stays unresolved.",
+      "paths": [
+        "crates/kepik-core/src/tools/fs.rs",
+        "crates/kepik-core/src/tools/runtime.rs"
+      ],
+      "tests": [
+        "tools::runtime::tests::project_edit_replaces_one_exact_span_and_preserves_surrounding_bytes",
+        "tools::runtime::tests::read_offset_reaches_absolute_lines_in_single_and_prewarmed_calls"
+      ],
+      "negative_control": "tools::runtime::tests::edit_conflicts_settle_without_a_recovery_prompt_or_partial_write",
+      "cost": "M",
+      "removal_condition": "Remove only when the replacement tool proves equivalent snapshot and publication semantics."
+    },
+    {
       "id": "runtime.read_only_default",
       "owner": "kepik-daemon",
       "contract": "The default daemon exposes the read tool and no effect-capable tool; effects remain off unless explicitly staged.",

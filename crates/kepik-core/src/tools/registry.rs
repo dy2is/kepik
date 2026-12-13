@@ -228,11 +228,17 @@ pub fn builtin_descriptors_with(
     let mut descriptors = vec![
         descriptor(
             "read",
-            "Read a UTF-8 text file inside the workspace without modifying it.",
+            "Read numbered UTF-8 lines inside the workspace. Use offset and a small limit to inspect a region when long output is shortened.",
             object_schema(
                 &["path"],
                 json!({
                     "path": bounded_string(1, 4096, "Workspace-relative file path."),
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8388608,
+                        "description": "First line to return (1-based, default 1)."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -310,12 +316,12 @@ pub fn builtin_descriptors_with(
         ),
         descriptor(
             "edit",
-            "Apply an exact-precondition edit inside a granted capability root.",
+            "Replace one exact, unique text span in a workspace file. Include surrounding text if old_str is ambiguous.",
             object_schema(
                 &["path", "old_str", "new_str"],
                 json!({
                     "path": bounded_string(1, 4096, "Workspace-relative file path."),
-                    "old_str": bounded_string(1, 8 * 1024 * 1024, "Exact content precondition."),
+                    "old_str": bounded_string(1, 8 * 1024 * 1024, "Exact non-empty text to match once, including whitespace."),
                     "new_str": bounded_string(0, 8 * 1024 * 1024, "Replacement content.")
                 }),
             ),

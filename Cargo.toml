@@ -5,6 +5,7 @@ members = [
     "crates/kepik-core",
     "crates/kepik-daemon",
     "crates/kepik-tui",
+    "crates/kepik-desktop",
     "crates/kepik-cli",
     # Development and evidence tooling only. Not a product surface: nothing in
     # this crate is shipped in a release artifact or reachable from the daemon.

@@ -571,7 +571,73 @@ impl FsTool {
         })
     }
 
+    /// Locate a single exact span on a capability-bound snapshot. Re-read and
+    /// compare the entire snapshot under the normal publication lock so an
+    /// intervening change outside the matched span also refuses the edit.
+    pub(super) fn edit_span(
+        &self,
+        path: &str,
+        needle: &str,
+        replacement: &str,
+    ) -> io::Result<EditResult> {
+        if needle.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "old_str cannot be empty",
+            ));
+        }
+        let (mut file, _) = self.open_read_target(path)?;
+        let original = read_utf8(&mut file)?;
+        drop(file);
+        let start = original.find(needle).ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::AlreadyExists,
+                "edit precondition failed: old_str not found. Read the current lines and match them exactly.",
+            )
+        })?;
+        // A second occurrence may overlap the first ("aaa" contains "aa" twice).
+        if original.rfind(needle) != Some(start) {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "edit precondition failed: old_str matches multiple locations. Include more surrounding text.",
+            ));
+        }
+        let end = start + needle.len();
+        let size = (original.len() - needle.len()).saturating_add(replacement.len());
+        if size > MAX_READ_BYTES as usize {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "edited file would exceed the maximum file size",
+            ));
+        }
+        let mut updated = String::with_capacity(size);
+        updated.push_str(&original[..start]);
+        updated.push_str(replacement);
+        updated.push_str(&original[end..]);
+        self.edit_file(path, &original, &updated)
+    }
+
     pub fn read_file(&self, path: &str, max_lines: usize) -> io::Result<String> {
+        self.read_page(path, 1, max_lines)
+    }
+
+    pub(super) fn read_page(
+        &self,
+        path: &str,
+        offset: usize,
+        max_lines: usize,
+    ) -> io::Result<String> {
+        if offset == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "read offset starts at 1",
+            ));
+        }
+        let (file, display_path) = self.open_read_target(path)?;
+        format_read_output(file, &display_path, offset, max_lines)
+    }
+
+    fn open_read_target(&self, path: &str) -> io::Result<(fs::File, PathBuf)> {
         #[cfg(windows)]
         {
             let resolved = match resolve_windows_parent(&self.workspace_root, path) {
@@ -585,7 +651,7 @@ impl FsTool {
                 }
                 Err(error) => return Err(error),
             };
-            format_read_output(file, &resolved.display_path, max_lines)
+            Ok((file, resolved.display_path))
         }
         #[cfg(not(windows))]
         {
@@ -604,7 +670,7 @@ impl FsTool {
 
             // The opened descriptor is the authority. Parent and final-component
             // symlink swaps cannot redirect a read after this point.
-            format_read_output(file, &resolved.display_path, max_lines)
+            Ok((file, resolved.display_path))
         }
     }
 
@@ -617,7 +683,12 @@ impl FsTool {
     }
 }
 
-fn format_read_output(file: fs::File, display_path: &Path, max_lines: usize) -> io::Result<String> {
+fn format_read_output(
+    file: fs::File,
+    display_path: &Path,
+    offset: usize,
+    max_lines: usize,
+) -> io::Result<String> {
     let limit = max_lines.clamp(1, MAX_READ_LIMIT);
     let mut bytes = Vec::new();
     file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)?;
@@ -640,31 +711,43 @@ fn format_read_output(file: fs::File, display_path: &Path, max_lines: usize) -> 
         }
     };
     let total = content.lines().count();
-    let shown = total.min(limit);
+    if offset > 1 && offset > total {
+        let message = if capped {
+            format!("offset {offset} exceeds the readable prefix of {total} lines ({MAX_READ_BYTES} byte cap)")
+        } else {
+            format!("offset {offset} exceeds the file length of {total} lines")
+        };
+        return Err(io::Error::new(ErrorKind::InvalidInput, message));
+    }
+    let skip = offset - 1;
+    let shown = (total - skip).min(limit);
+    let last = skip + shown;
     let mut output = format!(
-        "{}  ({} lines, showing 1-{})",
-        display_path.display(),
-        total,
-        shown
+        "{}  ({total} lines, showing {offset}-{last})",
+        display_path.display()
     );
     if total == 0 {
         output.push_str("\n(empty file)");
     } else {
         output.push('\n');
-        for (index, line) in content.lines().take(shown).enumerate() {
+        for (index, line) in content.lines().skip(skip).take(shown).enumerate() {
             let _width = UnicodeWidthStr::width(line);
             if index > 0 {
                 output.push('\n');
             }
-            output.push_str(&format!("{:>5}\t{line}", index + 1));
+            output.push_str(&format!("{:>5}\t{line}", index + offset));
         }
     }
     if capped {
         output.push_str(&format!(
             "\n... (truncated: file larger than {MAX_READ_BYTES} bytes)"
         ));
-    } else if total > shown {
-        output.push_str(&format!("\n... (truncated after {limit} lines)"));
+    }
+    if total > last {
+        output.push_str(&format!(
+            "\n... (truncated after {limit} lines) Next offset: {}",
+            last + 1
+        ));
     }
     Ok(output)
 }

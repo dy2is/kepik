@@ -341,6 +341,53 @@ impl Daemon {
         if control.is_none() || control != p["control"].as_str() {
             return Err(invalid("Use kepik launch to manage accounts and limits."));
         }
+        // Only the paired client can request prompt previews, scoped to its folder.
+        // Never put prompt text in the shared session registry or journal metadata.
+        if p["op"] == "history" {
+            let cwd = p["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid("No workspace."))?;
+            let mut recent = Vec::new();
+            for mut session in self
+                .sessions()
+                .into_iter()
+                .filter(|s| session_cwd_matches(&s.cwd, cwd))
+            {
+                let Ok(events) = self
+                    .open_client_journal(&session.session_id)
+                    .and_then(|j| j.read_all())
+                else {
+                    continue;
+                };
+                let Some(prompt) = events
+                    .iter()
+                    .find(|e| e.kind() == Some("user"))
+                    .and_then(|e| e.get("text"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                if session.title.is_empty() || session.title == session.session_id {
+                    session.title = prompt
+                        .trim()
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(96)
+                        .collect();
+                }
+                let ts = events
+                    .last()
+                    .and_then(|e| e.get("ts"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or_default();
+                recent.push((ts, session));
+            }
+            recent.sort_by(|a, b| b.0.total_cmp(&a.0));
+            return Ok(json!({"sessions":recent.into_iter().map(|(_,s)|s).collect::<Vec<_>>()}));
+        }
         let _guard = self
             .settings
             .serial
@@ -388,7 +435,16 @@ impl Daemon {
                 }
                 Ok(info)
             }
-            Some("status") => Ok(self.settings.account_info()),
+            Some("status") => {
+                let mut status = self.settings.account_info();
+                status["default_model"] = json!(self.configured_default_model());
+                status["default_available"] = json!(!self
+                    .model_catalog
+                    .resolve_endpoint(&self.config)
+                    .base_url
+                    .is_empty());
+                Ok(status)
+            }
             Some("steps") => {
                 let steps = p["steps"]
                     .as_u64()
@@ -460,6 +516,33 @@ impl Daemon {
                 });
                 Ok(info)
             }
+            Some("repeat") => {
+                if self.config.deepthink_controller_enabled() {
+                    return Err(invalid("Provider sessions require the standard chat loop."));
+                }
+                let previous = p["session_id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Select a conversation."))?;
+                let prior = self.open_client_journal(previous)?.meta();
+                let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
+                self.config.project_files_for(Path::new(cwd))?;
+                if !prior
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| session_cwd_matches(s, cwd))
+                {
+                    return Err(invalid("Select a conversation in this folder."));
+                }
+                let model = require_real_model(prior.get("model").and_then(Value::as_str))?;
+                let id = prior
+                    .get("connection")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("Select a connection in Settings."))?;
+                self.selected_client(previous, &prior, model)?;
+                let meta = json!({"cwd":prior["cwd"],"parent":null,"model":model,"connection":id,
+                    "connection_identity":prior.get("connection_identity")});
+                self.start_paired_session(meta)
+            }
             Some("start") => {
                 if self.config.deepthink_controller_enabled() {
                     return Err(invalid("Provider sessions require the standard chat loop."));
@@ -489,7 +572,6 @@ impl Daemon {
                     return Err(invalid("Workspace unavailable."));
                 }
                 require_real_model(Some(model))?;
-                let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
                 let mut meta = json!({"cwd":path,"parent":null,"model":model,"connection":id});
                 if presets::key_name(id).is_some() || id == "compatible" {
                     meta["connection_identity"] = json!(self.binding(id)?);
@@ -509,15 +591,20 @@ impl Daemon {
                         .ok_or_else(|| invalid(RECONNECT))?;
                     meta["connection_identity"] = json!(a.identity);
                 }
-                std::fs::create_dir(self.config.kepik_home.join("sessions").join(&sid))?;
-                let mut journal = Journal::new(&self.config.kepik_home, &sid)?;
-                journal.emit("meta", meta)?;
-                let summary = summary_from_journal(&sid, &journal, &journal.meta());
-                self.sessions.write().unwrap().insert(sid.clone(), summary);
-                Ok(json!({"session_id":sid}))
+                self.start_paired_session(meta)
             }
             _ => Err(invalid("Unknown settings action.")),
         }
+    }
+
+    fn start_paired_session(&self, meta: Value) -> io::Result<Value> {
+        let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
+        std::fs::create_dir(self.config.kepik_home.join("sessions").join(&sid))?;
+        let mut journal = Journal::new(&self.config.kepik_home, &sid)?;
+        journal.emit("meta", meta)?;
+        let summary = summary_from_journal(&sid, &journal, &journal.meta());
+        self.sessions.write().unwrap().insert(sid.clone(), summary);
+        Ok(json!({"session_id":sid}))
     }
 
     pub(super) fn selected_client(
@@ -623,6 +710,29 @@ mod tests {
         daemon
     }
     #[tokio::test]
+    async fn project_history_only_previews_matching_paired_conversations() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        let mut j = Journal::new(root.path(), "s_preview").unwrap();
+        j.emit("meta", json!({"cwd":cwd.path(),"model":"fixture"}))
+            .unwrap();
+        let mut p = json!({"control":"test-ui","op":"history","cwd":cwd.path()});
+        assert_eq!(d.settings_request(&p).await.unwrap()["sessions"], json!([]));
+        j.emit("user", json!({"text":"First question\nSecond line"}))
+            .unwrap();
+        assert_eq!(
+            d.settings_request(&p).await.unwrap()["sessions"][0]["title"],
+            "First question"
+        );
+        assert_eq!(d.sessions()[0].title, "s_preview");
+        p["cwd"] = json!(root.path());
+        assert_eq!(d.settings_request(&p).await.unwrap()["sessions"], json!([]));
+        p["cwd"] = json!(cwd.path());
+        p["control"] = json!("unpaired");
+        assert!(d.settings_request(&p).await.is_err());
+    }
+    #[tokio::test]
     async fn settings_requires_paired_client() {
         let root = tempfile::tempdir().unwrap();
         let d = paired(root.path());
@@ -660,12 +770,27 @@ mod tests {
         let sid = reply["session_id"].as_str().unwrap();
         let meta = d.open_client_journal(sid).unwrap().meta();
         assert!(d.selected_client(sid, &meta, "fixture").unwrap().is_some());
+        let again = json!({"control":"test-ui","op":"repeat","session_id":sid,"cwd":cwd.path()});
+        let next = d.settings_request(&again).await.unwrap();
+        assert_ne!(next["session_id"], sid);
+        let fresh = d
+            .open_client_journal(next["session_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            fresh.meta()["connection_identity"],
+            meta["connection_identity"]
+        );
+        assert_eq!(fresh.read_all().unwrap().len(), 1);
+        let mut elsewhere = again.clone();
+        elsewhere["cwd"] = json!(root.path());
+        assert!(d.settings_request(&elsewhere).await.is_err());
         d.settings
             .keys
             .lock()
             .unwrap()
             .insert("go".into(), "second-fixture".into());
         assert!(d.selected_client(sid, &meta, "fixture").is_err());
+        assert!(d.settings_request(&again).await.is_err());
     }
     #[tokio::test]
     async fn settings_pins_catalog_and_identity() {

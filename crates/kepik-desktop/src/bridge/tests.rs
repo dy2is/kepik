@@ -1,0 +1,251 @@
+use super::*;
+
+fn send(pending: &mut Pending, id: u64, method: &str, params: Value) -> Value {
+    let request = Request {
+        id,
+        method: method.to_string(),
+        params,
+    };
+    let msg = encode(request, "/chosen", "pair", pending);
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+
+#[test]
+fn desktop_control_is_private_and_workspace_owned() {
+    let mut pending = Pending::new();
+    let data = send(
+        &mut pending,
+        1,
+        "settings",
+        json!({"op":"start","control":"stale","cwd":"/other"}),
+    );
+    assert_eq!(data["params"]["cwd"], "/chosen");
+    assert_eq!(data["params"]["control"], "pair");
+    let new = send(&mut pending, 2, "new", json!({"cwd":"/other"}));
+    assert_eq!(new["params"]["cwd"], "/chosen");
+    let chat = send(
+        &mut pending,
+        3,
+        "chat",
+        json!({"text":"test","session_id":"abc"}),
+    );
+    assert_eq!(chat["params"], json!({"text":"test","session_id":"abc"}));
+    let history = send(&mut pending, 4, "sessions", json!({"cwd":"/other"}));
+    assert_eq!(history["method"], "settings");
+    assert_eq!(
+        history["params"],
+        json!({"op":"history","cwd":"/chosen","control":"pair"})
+    );
+    assert_eq!(pending.len(), 4);
+}
+
+#[test]
+fn desktop_distinguishes_events_and_out_of_order_replies() {
+    let mut pending = Pending::new();
+    send(&mut pending, 1, "settings", json!({"op":"status"}));
+    send(&mut pending, 2, "chat", json!({"text":"test"}));
+    let event =
+        json!({"event":"tool_result","session":"abc","id":2,"journal_n":17,"status":"failed"});
+    let Notice::Frame(frame) = decode(&event.to_string(), &mut pending).unwrap() else {
+        panic!("missing live event")
+    };
+    assert_eq!(frame, event);
+    assert_eq!(pending.len(), 2);
+    let response = json!({"req_id":2,"id":2,"error":{"code":"chat","message":"Turn refused"}});
+    let Notice::Response { id, method, result } =
+        decode(&response.to_string(), &mut pending).unwrap()
+    else {
+        panic!("missing refusal")
+    };
+    assert_eq!(id, 2);
+    assert_eq!(method, "chat");
+    assert_eq!(result.unwrap_err(), "Turn refused");
+    assert!(decode(&response.to_string(), &mut pending).is_err());
+    let reply = json!({"req_id":1,"id":1,"result":{"connected":false}});
+    let Notice::Response { id, method, result } = decode(&reply.to_string(), &mut pending).unwrap()
+    else {
+        panic!("missing reply")
+    };
+    assert_eq!(id, 1);
+    assert_eq!(method, "settings");
+    assert_eq!(result.unwrap(), json!({"connected":false}));
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn desktop_conflicting_response_ids_are_not_accepted() {
+    let mut pending = Pending::new();
+    send(&mut pending, 1, "chat", json!({}));
+    let wrong = json!({"req_id":1,"id":2,"result":{"ok":true}});
+    assert!(decode(&wrong.to_string(), &mut pending).is_err());
+    assert!(pending.contains_key(&1));
+    let empty = json!({"req_id":1});
+    assert!(decode(&empty.to_string(), &mut pending).is_err());
+}
+
+#[test]
+fn desktop_refuses_inherited_network_and_workspace_overrides() {
+    let mut command = Command::new("unused");
+    command
+        .env("KEPIK_EXEC_NET", "full")
+        .env("KEPIK_EFFECTS_WORKSPACE", "other");
+    configure(&mut command, Path::new("project"), "test-ui");
+    let cmd = command.as_std();
+    assert_eq!(cmd.get_current_dir(), Some(Path::new("project")));
+    let env = |name: &str| {
+        cmd.get_envs()
+            .find_map(|(k, v)| if k == name { v } else { None })
+    };
+    assert_eq!(env("KEPIK_EXEC_NET").unwrap(), "isolated");
+    assert_eq!(env("KEPIK_EFFECTS").unwrap(), "project");
+    assert!(env("KEPIK_EFFECTS_WORKSPACE").is_none());
+    assert_eq!(env("KEPIK_DAEMON_BIND").unwrap(), "127.0.0.1:0");
+    assert_eq!(env("KEPIK_DESKTOP_PIPE").unwrap(), "1");
+}
+
+#[test]
+fn desktop_unavailable_folder_reports_offline_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = Bridge::start(temp.path().join("missing"), egui::Context::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(bridge.poll(), Some(Notice::Offline(_))) {
+        assert!(Instant::now() < deadline, "no startup error");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(bridge.poll().is_none());
+    assert!(bridge.request("chat", json!({"text":"test"})).is_err());
+}
+
+fn receive(bridge: &Bridge) -> Notice {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        match bridge.poll() {
+            Some(Notice::Offline(error)) => panic!("daemon disconnected: {error}"),
+            Some(notice) => return notice,
+            None => {
+                assert!(Instant::now() < deadline, "daemon timeout");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn rpc(bridge: &Bridge, method: &str, params: Value) -> Result<Value, String> {
+    let id = bridge.request(method, params).unwrap();
+    loop {
+        match receive(bridge) {
+            Notice::Response {
+                id: reply,
+                method: echo,
+                result,
+            } => {
+                assert_eq!(reply, id);
+                assert_eq!(echo, method);
+                return result;
+            }
+            Notice::Frame(_) => continue,
+            _ => panic!("unexpected connection event"),
+        }
+    }
+}
+
+fn test_command(home: &Path) -> Command {
+    let mut command =
+        Command::new(std::env::var_os("KEPIK_DESKTOP_TEST_DAEMON").expect("absolute daemon path"));
+    command.env_clear();
+    for var in ["PATH", "SystemRoot", "HOME", "TMP", "TEMP", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(var) {
+            command.env(var, value);
+        }
+    }
+    command
+        .env("KEPIK_HOME", home)
+        .env("KEPIK_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("KEPIK_MODEL", "offline-fixture");
+    command
+}
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+fn owned_daemon_lifecycle() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let start = || {
+        Bridge::launch(
+            project.path().to_owned(),
+            egui::Context::default(),
+            Ok(test_command(home.path())),
+        )
+    };
+    let b = start();
+    assert!(matches!(receive(&b), Notice::Ready));
+    let status = rpc(&b, "settings", json!({"op":"status"})).unwrap();
+    assert!(status["presets"].is_array());
+    assert_eq!(
+        rpc(&b, "capabilities", json!({})).unwrap()["effects_posture"],
+        "project"
+    );
+    let session = rpc(&b, "new", json!({"cwd":"other"})).unwrap();
+    let sid = &session["session"]["session_id"];
+    assert_eq!(
+        Path::new(session["session"]["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        project.path().canonicalize().unwrap()
+    );
+    assert!(rpc(&b, "chat", json!({"session_id":sid,"text":""})).is_err());
+    let another = rpc(&b, "new", json!({})).unwrap();
+    assert_ne!(&another["session"]["session_id"], sid);
+    let reply = rpc(&b, "attach", json!({"session_id":sid})).unwrap();
+    assert_eq!(&reply["session"]["session_id"], sid);
+    assert!(reply["replay"].is_array());
+    // A real accepted prompt gives this conversation a searchable title.
+    // The local fixture has no provider, so no successful answer is expected.
+    rpc(
+        &b,
+        "chat",
+        json!({"session_id":sid,"text":"Project preview"}),
+    )
+    .unwrap();
+    let before = Instant::now();
+    drop(b);
+    assert!(
+        before.elapsed() < Duration::from_secs(10),
+        "daemon did not drain normally"
+    );
+    let b = start();
+    assert!(matches!(receive(&b), Notice::Ready));
+    let result = rpc(&b, "sessions", json!({})).unwrap();
+    assert!(result["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| &session["session_id"] == sid && session["title"] == "Project preview"));
+    assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+async fn owned_daemon_stops_on_parent_eof() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let mut command = test_command(home.path());
+    configure(&mut command, project.path(), "test-ui");
+    let mut child = command.spawn().unwrap();
+    let lease = child.stdin.take().unwrap();
+    let socket = timeout(
+        Duration::from_secs(10),
+        handshake(child.stdout.take().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Simulate process loss without sending a shutdown RPC.
+    drop(socket);
+    drop(lease);
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("orphaned daemon")
+        .unwrap();
+    assert!(status.success());
+}

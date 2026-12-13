@@ -1,0 +1,63 @@
+# Kepik Desktop preview
+
+Open a project with `kepik-desktop .` or pass a folder path. Without an argument the application asks the system for a folder. Under WSLg, pass the path directly if the Linux desktop portal is unavailable. Build both siblings with `cargo build --locked --release -p kepik-daemon -p kepik-desktop`. Keep them together and update them together. The terminal launcher still opens the TUI.
+
+## Working in a project
+
+The selected directory is the boundary for automatic file changes. Inspect **Project access** before sending a request. One composer handles questions, file work and follow-ups. A file reference inserts a project-relative path into the draft. It does not upload the file. The model can ask the daemon to read it. Sending a request can transmit the prompt and tool results to the selected provider.
+
+Open **Settings** with F2. **Accounts & models** distinguishes subscription access from separately billed API connections. Provider availability depends on the daemon and the account. Choosing a model starts a separate conversation. A new conversation from a selected connection checks the previous account binding. If it changed, choose the connection again in Settings. Desktop preferences live in the Kepik config directory in `desktop.json`. The daemon handles connection storage separately. The step limit applies to subsequent turns for the current daemon lifetime. One step can issue multiple tool calls.
+
+| Interaction | Result |
+|---|---|
+| Enter / Shift+Enter | Send / insert a line break |
+| Ctrl+N | Start another conversation |
+| Ctrl+K | Search conversations within the project |
+| Ctrl+O | Choose another project after finishing work and clearing drafts |
+| Escape | Back out of a panel |
+| Stop | Request interruption and wait for the daemon's result |
+
+Unsent drafts stay in memory while switching conversations. Closing with drafts or active work requires confirmation. The history list uses an existing title or a short first-line preview of the first accepted prompt. It orders by recent activity and stays local to the paired project view. Avoid sharing screenshots of private projects. There is no model request to generate titles.
+
+This preview renders a subset of Markdown. Recovery of a write with an uncertain outcome still requires the TUI. A refused edit with evidence that nothing was published can be retried after reading the current lines. An older unresolved receipt remains unresolved until explicitly settled. See [settlement](decisions/002-in-doubt-settlement.md).
+
+## Design review
+
+For this project, *AI slop* describes work that looks plausible on initial inspection and costs the user time, clarity or trust in use. A particular font, hue or corner radius is weak evidence. Test a decision by removing it, replacing its content with real data or forcing it to fail. The [Microsoft Research analysis of homogenization](https://www.microsoft.com/en-us/research/publication/interrogating-design-homogenization-in-web-vibe-coding/) describes how defaults can persist throughout generation. It is a risk analysis of web design. The judgments below come from reviewing Kepik's own windows and workflows.
+
+| Failure pattern | How to expose it | Decision for Kepik |
+|---|---|---|
+| The product becomes a list of its features | Open an empty folder. Count the choices between intent and typing. Try removing prompts, the second mascot and provider navigation. | Start in the composer with the real project name. Defer the empty drawer. Show account controls inside Settings. Show a setup route when there is a draft and no model. |
+| Decorative hierarchy replaces task hierarchy | Look away from the words. Which action attracts attention? Does that action work right now? | Reserve the strongest action for the current state. Remove repeated signifiers of AI, keep one hand-drawn hedgehog on the empty canvas, retire the illustration when work starts. |
+| A theme name stands in for platform integration | Change the source hue, test dark and light, compare the raw swatch and the readable roles. | Use the Windows system accent as the seed. Display the source swatch in Settings. Use a tonal palette to keep long reading surfaces quiet. |
+| The demo only fits one frame | Try a narrow window, a long path, a large catalog, scaling and keyboard navigation. Count usable rows. | At 125% scaling the initial dialog exposed one provider at a time. Allocate the panel height before laying out its scroll area. Below 920 logical pixels, move history to a panel. |
+| A mock history looks useful until the second visit | Make several real sessions without assigned titles. Restart and try to find the smallest recent task. | Derive the preview from an accepted prompt. Sort by time, since a long old journal would dominate an event-count sort. Keep drafts accessible without writing them to journals. |
+| Successful-looking text substitutes for an outcome | Send duplicate events, an ambiguous edit, a missing receipt or an interrupt during streaming. Reopen the session. | Reconcile event identities, keep receipts inspectable and preserve unresolved outcomes. One failed precondition must not strand a project when the daemon can prove no publication. |
+| An agent's local improvement worsens the whole | Review adjacent surfaces together. A local account picker, another in the drawer and a third in the composer each seem convenient in isolation. | Assign one owner to each decision. Settings owns connections, the composer owns sending, the transcript owns results and the daemon owns execution. |
+
+### Applying Material 3 Expressive
+
+[Google's design research](https://design.google/library/expressive-material-design-google-research) ties expression to attention and comprehension. [Dynamic color](https://developer.android.com/develop/ui/compose/designsystems/material3) separates input colors from roles. Kepik implements these ideas in Rust with custom egui controls. It has no certification or equivalence claim to Google's native component library.
+
+* Use the 2025 Tonal Spot scheme for reading surfaces and Vibrant for primary actions. Keep the unmodified accent on the active history marker and the disk behind the hedgehog. Test foreground/background contrast for each role used for text across both appearances. A swatch matching the OS byte-for-byte can still be unreadable behind a label.
+* On Windows, observe [UISettings colors](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/ui/apply-windows-themes) off the paint thread. WSL samples Windows once at startup when interop works. Other environments fall back to the window appearance and Kepik seed.
+* Distinguish the user's prompt, a block of related tool calls and plain reading text by containment and shape. Keep code selectable and copyable. Pair status colors with words. Treat press feedback, switch movement and reduced motion as behaviors to verify.
+* Keep the folder and permission review reachable when space shrinks. Preserve one reading column. Review the minimum size separately from a resized screenshot of a wide window.
+
+### Review protocol for agents
+
+1. Before coding, state the user's next action, what information it needs, who owns that state and what would make the action unsafe or unavailable. For each new control, identify the existing interaction it would replace.
+2. Give the implementer a real project and the reviewer a task to complete without the implementer's narrative. Ask the reviewer to record the first wrong inference, the click that caused it and the resulting state. [Anthropic's harness experiments](https://www.anthropic.com/research/harness-design-long-running-apps) motivate separating generation from evaluation.
+3. Review at least the empty, populated, narrow, disconnected and interrupted states. Try long filenames, duplicate titles, large outputs and changing a provider with an unsent draft. Inspect both the window and the underlying outcome. [Microsoft HAX](https://www.microsoft.com/en-us/haxtoolkit/guideline/make-clear-what-the-system-can-do/) is useful for detecting misleading capability cues.
+4. Distinguish a visual fixture, an actual transport test and a provider-backed model run. For file work, inspect resulting bytes, compile the changed project and repeat after daemon restart. Remove a critical guard in an isolated copy and require its check to fail. [Agent evaluation guidance](https://www.anthropic.com/research/demystifying-evals-for-ai-agents) explains why the final environment matters.
+5. Keep evidence outside the checkout's tracked files. Report the exact commands, failures and unsupported scenarios. Do not convert a subjective style preference into a blocking CI rule without measuring it.
+
+## Focused checks
+
+```bash
+cargo test --locked -p kepik-desktop
+cargo build --locked -p kepik-daemon
+KEPIK_DESKTOP_TEST_DAEMON="$PWD/target/debug/kepik-daemon" cargo test --locked -p kepik-desktop -- --ignored bridge::tests::owned_daemon
+cargo test --locked -p kepik-daemon --lib daemon::settings::tests
+cargo test --locked -p kepik-core --lib -- tools::runtime::tests tools::fs::tests
+```

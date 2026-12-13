@@ -1,0 +1,29 @@
+[package]
+name = "kepik-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.32.3"
+egui-phosphor = "0.10"
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+uuid.workspace = true
+kepik-types = { path = "../kepik-types" }
+rfd = "0.15"
+material-colors = "0.5"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["UI_ViewManagement", "Win32_System_WinRT"] }

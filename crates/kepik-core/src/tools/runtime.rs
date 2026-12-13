@@ -778,12 +778,7 @@ impl RuntimeToolHost {
                         .get("path")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let limit = call
-                        .arguments
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(FsTool::default_read_limit() as u64)
-                        as usize;
+                    let (offset, limit) = read_window(&call.arguments);
                     let mut result = ToolResult::new(&call, ToolStatus::Slate, false, text.clone());
                     let coverage = read_coverage(&result.text);
                     result.meta = serde_json::json!({
@@ -816,7 +811,7 @@ impl RuntimeToolHost {
                     }
                     let revalidated = self
                         .fs
-                        .read_file(path, limit)
+                        .read_page(path, offset, limit)
                         .is_ok_and(|current| current == text);
                     if revalidated {
                         self.persist_result(&call, &mut result, &action_id, identity);
@@ -1213,13 +1208,8 @@ impl RuntimeToolHost {
                         return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
                     }
                 };
-                let limit = call
-                    .arguments
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(|| FsTool::default_read_limit() as u64)
-                    as usize;
-                match self.fs.read_file(path, limit) {
+                let (offset, limit) = read_window(&call.arguments);
+                match self.fs.read_page(path, offset, limit) {
                     Ok(text) => ToolResult::new(call, ToolStatus::Succeeded, true, text),
                     Err(error) => {
                         let mut result =
@@ -1249,7 +1239,7 @@ impl RuntimeToolHost {
                         return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
                     }
                 };
-                match self.fs.edit_file(path, expected, replacement) {
+                match self.fs.edit_span(path, expected, replacement) {
                     Ok(edit) => {
                         let mut result = ToolResult::new(
                             call,
@@ -1951,12 +1941,8 @@ impl ToolHost for RuntimeToolHost {
                 .get("path")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let limit = call
-                .arguments
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(FsTool::default_read_limit() as u64) as usize;
-            if let Ok(text) = self.fs.read_file(path, limit) {
+            let (offset, limit) = read_window(&call.arguments);
+            if let Ok(text) = self.fs.read_page(path, offset, limit) {
                 cache.insert(
                     call.id.clone(),
                     (
@@ -2007,6 +1993,15 @@ fn cancelled_result(call: &ToolCallEnvelope) -> ToolResult {
     result
 }
 
+fn read_window(args: &Value) -> (usize, usize) {
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(FsTool::default_read_limit() as u64) as usize;
+    (offset, limit)
+}
+
 fn read_coverage(text: &str) -> Option<String> {
     let header = text.lines().next()?;
     let (_, suffix) = header.rsplit_once("  (")?;
@@ -2037,6 +2032,9 @@ fn file_mutation_error(call: &ToolCallEnvelope, error: io::Error) -> ToolResult 
             ToolErrorKind::Constraint,
             format!("{tool} failed before publication; this operation did not change the target: {error}"),
         );
+        // The receipt verifier accepts a failed mutation as settled only
+        // with both this witness and an explicit no-effect execution flag.
+        result.executed = false;
         result.meta = serde_json::json!({
             "file_publication": super::receipt::FILE_NOT_PUBLISHED
         });
@@ -2263,6 +2261,7 @@ mod tests {
             let cause = || io::Error::other("synthetic I/O failure");
             let before = file_mutation_error(&call, cause());
             assert_eq!(before.status, ToolStatus::Failed);
+            assert!(!before.executed);
             assert_eq!(before.error_kind, Some(ToolErrorKind::Constraint));
             assert_eq!(before.meta["file_publication"], "not_published");
             assert!(before.text.contains("did not change the target"));
@@ -2918,6 +2917,103 @@ mod tests {
                 ..PolicyContext::default()
             });
         (host, journal, workspace)
+    }
+
+    #[tokio::test]
+    async fn project_edit_replaces_one_exact_span_and_preserves_surrounding_bytes() {
+        let (host, journal, workspace) = project_file_host();
+        let target = workspace.path().join("lib.rs");
+        std::fs::write(&target, "header\r\nimpl Example {\r\n}\r\n🦔\n").unwrap();
+        let result = host
+            .execute(&call(
+                "edit",
+                serde_json::json!({
+                    "path":"lib.rs","old_str":"impl Example {","new_str":"impl New {"
+                }),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
+        assert!(result.executed);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "header\r\nimpl New {\r\n}\r\n🦔\n"
+        );
+        assert_eq!(kinds(&journal), ["action", "effect_started", "tool_result"]);
+    }
+
+    #[tokio::test]
+    async fn edit_conflicts_settle_without_a_recovery_prompt_or_partial_write() {
+        use crate::quality::change_set::ChangeSet;
+        use serde_json::json;
+        for (name, args) in [
+            (
+                "edit",
+                json!({"path":"a","old_str":"missing","new_str":"value"}),
+            ),
+            ("edit", json!({"path":"a","old_str":"aa","new_str":"value"})),
+            ("edit", json!({"path":"a","old_str":"b","new_str":"value"})),
+            (
+                "write",
+                json!({"path":"a","expected":"aaa","content":"value"}),
+            ),
+        ] {
+            let (host, journal, workspace) = project_file_host();
+            let target = workspace.path().join("a");
+            std::fs::write(&target, "baaab").unwrap();
+            let result = host.execute(&call(name, args)).await;
+            assert_eq!(result.status, ToolStatus::Failed, "{}", result.text);
+            assert!(!result.executed);
+            assert_eq!(result.meta["file_publication"], "not_published");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "baaab");
+            let events = journal.lock().unwrap().read_all().unwrap();
+            assert_eq!(events.len(), 3);
+            assert!(!crate::recover_events(&events)
+                .unwrap()
+                .requires_operator_review());
+            assert!(ChangeSet::from_journal_events(&events).is_clean());
+        }
+    }
+
+    #[tokio::test]
+    async fn read_offset_reaches_absolute_lines_in_single_and_prewarmed_calls() {
+        use serde_json::json;
+        let (host, _, workspace) = project_file_host();
+        let target = workspace.path().join("a");
+        std::fs::write(&target, "first\nsecond\nthird\nfourth\nfifth\n").unwrap();
+        let page = call("read", json!({"path":"a","offset":3,"limit":2}));
+        let result = host.execute(&page).await;
+        assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
+        assert!(result.text.contains("5 lines, showing 3-4"));
+        assert!(result.text.contains("3\tthird\n    4\tfourth"));
+        assert!(result.text.contains("Next offset: 5"));
+        assert!(!result.text.contains("second"));
+        let calls = [
+            ToolCall {
+                id: "second".into(),
+                ..call("read", json!({"path":"a","offset":2,"limit":1}))
+            },
+            ToolCall {
+                id: "last".into(),
+                ..call("read", json!({"path":"a","offset":5,"limit":10}))
+            },
+        ];
+        host.prewarm_read_batch(&calls);
+        let last = host.execute(&calls[1]).await;
+        assert_eq!(last.status, ToolStatus::Slate, "{}", last.text);
+        assert!(last.text.contains("showing 5-5"));
+        assert!(last.text.lines().any(|line| line == "    5\tfifth"));
+        std::fs::write(&target, "first\nchanged\nthird\nfourth\nfifth\n").unwrap();
+        let changed = host.execute(&calls[0]).await;
+        assert_eq!(changed.status, ToolStatus::NotExecuted);
+        for (offset, expected) in [(0, ToolStatus::Rejected), (6, ToolStatus::Failed)] {
+            let invalid = ToolCall {
+                id: format!("invalid-{offset}"),
+                ..call("read", json!({"path":"a","offset":offset,"limit":1}))
+            };
+            let result = host.execute(&invalid).await;
+            assert_eq!(result.status, expected, "{}", result.text);
+            assert!(!result.text.contains("first"));
+        }
     }
 
     #[tokio::test]
