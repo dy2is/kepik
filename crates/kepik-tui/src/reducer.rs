@@ -4141,6 +4141,7 @@ impl ProjectionReducer {
                     let candidate = if executed == Some(false)
                         && crate::tool_grouping::classify_status(Some(source_status))
                             != crate::tool_grouping::Outcome::Refused
+                        && !matches!(source_status, "slate" | "cached")
                     {
                         "not executed".to_owned()
                     } else {

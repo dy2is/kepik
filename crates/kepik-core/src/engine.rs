@@ -2759,11 +2759,6 @@ impl Engine {
                     }
                     if let ProviderEvent::ToolCall(call) = &provider_event {
                         tool_calls.push(call.clone());
-                        emit(EngineEvent::ToolCall {
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                        });
                     }
                     if let ProviderEvent::Finish(reason) = &provider_event {
                         finished = true;
@@ -2970,6 +2965,11 @@ impl Engine {
                     let provider_id = call.id.clone();
                     call.id = format!("call_{call_base}_{call_index}");
                     call.provider_id = Some(provider_id);
+                    emit(EngineEvent::ToolCall {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    });
                 }
                 let mut batch_assistant = serde_json::json!({
                     "text":iteration_text,"turn_id":turn_id,"request_id":request_id,
