@@ -1,16 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Kepik mark">
   <defs>
     <linearGradient id="k-arm-grad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#D8B4FE"/>
+      <stop offset="0%" stop-color="#E9D5FF"/>
       <stop offset="50%" stop-color="#A855F7"/>
       <stop offset="100%" stop-color="#7C3AED"/>
     </linearGradient>
   </defs>
   <rect x="4" y="4" width="120" height="120" rx="28" fill="#13111C" stroke="#2D2742" stroke-width="2"/>
-  <!-- Vertical spine -->
-  <rect x="34" y="28" width="14" height="72" rx="7" fill="#F4F2FA"/>
-  <!-- Single seamless symmetric K chevron with smooth vertical gradient -->
-  <path d="M55 64 L87 30 C90 27 96 29 96 34 L96 42 C96 45 94 47 92 49 L73 64 L92 79 C94 81 96 83 96 86 L96 94 C96 99 90 101 87 98 Z" fill="url(#k-arm-grad)"/>
-  <!-- Subtle accent apex dot -->
-  <circle cx="91" cy="64" r="5" fill="#DDD6FE"/>
+  <!-- Vertical spine tinted in luminous pale lavender -->
+  <rect x="36" y="28" width="14" height="72" rx="7" fill="#E9D5FF"/>
+  <!-- Seamless precision K-chevron (terminal cursor + sharp anti-slop cut) -->
+  <path d="M56 64 L88 30 C91 27 97 29 97 34 L97 42 C97 45 95 47 93 49 L74 64 L93 79 C95 81 97 83 97 86 L97 94 C97 99 91 101 88 98 Z" fill="url(#k-arm-grad)"/>
 </svg>

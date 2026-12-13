@@ -17,12 +17,11 @@
 
   <rect x="1" y="1" width="1198" height="318" rx="20" fill="url(#bg-light)" stroke="#DFD9EE" stroke-width="2"/>
 
-  <!-- Geometric K-quill emblem -->
+  <!-- Geometric K-chevron emblem -->
   <g transform="translate(88, 96)">
     <rect x="0" y="0" width="128" height="128" rx="28" fill="#FFFFFF" stroke="#D8D0EB" stroke-width="2"/>
-    <rect x="34" y="28" width="14" height="72" rx="7" fill="#181426"/>
-    <path d="M55 64 L87 30 C90 27 96 29 96 34 L96 42 C96 45 94 47 92 49 L73 64 L92 79 C94 81 96 83 96 86 L96 94 C96 99 90 101 87 98 Z" fill="url(#k-arm-light)"/>
-    <circle cx="91" cy="64" r="5" fill="#A855F7"/>
+    <rect x="36" y="28" width="14" height="72" rx="7" fill="#2E1065"/>
+    <path d="M56 64 L88 30 C91 27 97 29 97 34 L97 42 C97 45 95 47 93 49 L74 64 L93 79 C95 81 97 83 97 86 L97 94 C97 99 91 101 88 98 Z" fill="url(#k-arm-light)"/>
   </g>
 
   <!-- Wordmark and concise technical subtitle -->
