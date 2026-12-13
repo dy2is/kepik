@@ -3,6 +3,7 @@ use super::approval::{
     ApprovalResolution, ApprovalWait,
 };
 use super::fs::publication_occurred;
+use super::mcp_http::McpHttpHub;
 use super::model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 use super::policy::{MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};
 use super::process::ProcessSupervisor;
@@ -47,6 +48,13 @@ pub trait ToolHost: Send + Sync {
     /// advertises effectful descriptors.
     fn advertises_effects(&self) -> EffectsScope {
         EffectsScope::None
+    }
+
+    /// Extra dynamic tool descriptors provided by this host (e.g., lazy MCP
+    /// meta-tools when `<KEPIK_HOME>/mcp.json` configures Streamable HTTP
+    /// servers). Empty by default so existing hosts and tests are unchanged.
+    fn extra_descriptors(&self) -> Vec<super::registry::ToolDescriptor> {
+        Vec::new()
     }
 
     /// The open project capability, if this host grants unleased,
@@ -149,6 +157,7 @@ pub struct RuntimeToolHost {
     call_states: Arc<Mutex<HashMap<String, CallState>>>,
     active_effects: Arc<Mutex<HashMap<String, EffectLease>>>,
     process_supervisor: Option<Arc<ProcessSupervisor>>,
+    mcp_hub: Option<Arc<McpHttpHub>>,
     prewarmed_reads: Arc<Mutex<HashMap<String, (String, String)>>>,
     #[cfg(test)]
     post_effect_gate: Option<Arc<PostEffectGate>>,
@@ -307,6 +316,7 @@ impl RuntimeToolHost {
             call_states: Arc::new(Mutex::new(HashMap::new())),
             active_effects: Arc::new(Mutex::new(HashMap::new())),
             process_supervisor: None,
+            mcp_hub: None,
             prewarmed_reads: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             post_effect_gate: None,
@@ -317,6 +327,18 @@ impl RuntimeToolHost {
     pub(crate) fn with_post_effect_gate(mut self, gate: Arc<PostEffectGate>) -> Self {
         self.post_effect_gate = Some(gate);
         self
+    }
+
+    /// Attach a Streamable HTTP MCP hub for lazy `mcp_search` + `mcp_call`
+    /// tool discovery and execution.
+    pub fn with_mcp_hub(mut self, hub: Arc<McpHttpHub>) -> Self {
+        self.mcp_hub = Some(hub);
+        self
+    }
+
+    /// Returns `true` when one or more Streamable HTTP MCP servers are attached.
+    pub fn has_mcp_hub(&self) -> bool {
+        self.mcp_hub.is_some()
     }
 
     /// Limit this host to the exact `read` tool name, independently of policy.
@@ -680,9 +702,12 @@ impl RuntimeToolHost {
             self.persist_non_effect(&call, &mut result, "refused", identity);
             return result;
         }
+        let is_configured_mcp =
+            self.mcp_hub.is_some() && matches!(call.tool.as_str(), "mcp_search" | "mcp_call");
         if self.read_only
             && call.tool != "read"
             && !matches!(call.tool.as_str(), "glob" | "grep" | "list_dir")
+            && !is_configured_mcp
         {
             let mut result = ToolResult::rejected(
                 &call,
@@ -702,7 +727,7 @@ impl RuntimeToolHost {
                 self.persist_non_effect(&call, &mut result, "refused", identity);
                 return result;
             }
-            if call.tool != "spawn" && !scope.admits_name(&call.tool) {
+            if call.tool != "spawn" && !is_configured_mcp && !scope.admits_name(&call.tool) {
                 let mut result = ToolResult::rejected(
                     &call,
                     ToolErrorKind::Constraint,
@@ -1011,6 +1036,7 @@ impl RuntimeToolHost {
             "read" | "edit" | "write" => "workspace:rw",
             "exec" | "py" => "workspace:rw+process",
             "fetch" | "search" | "scrape" => "web:public",
+            "mcp_search" | "mcp_call" => "mcp:http",
             _ => "unknown",
         };
         // Durable effect-start boundary BEFORE any external work. If it cannot
@@ -1364,6 +1390,8 @@ impl RuntimeToolHost {
             }
             "exec" => self.execute_process(call, cancellation).await,
             "proc" => self.execute_proc(call).await,
+            "mcp_search" => self.execute_mcp_search(call).await,
+            "mcp_call" => self.execute_mcp_call(call).await,
             _ => ToolResult::rejected(
                 call,
                 ToolErrorKind::Constraint,
@@ -1372,6 +1400,79 @@ impl RuntimeToolHost {
                     call.tool
                 ),
             ),
+        }
+    }
+
+    async fn execute_mcp_search(&self, call: &ToolCallEnvelope) -> ToolResult {
+        let Some(hub) = self.mcp_hub.as_ref() else {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Constraint,
+                "no MCP HTTP servers are configured; no effect was executed",
+            );
+        };
+        let query = call.arguments.get("query").and_then(Value::as_str);
+        let server = call.arguments.get("server").and_then(Value::as_str);
+        match hub.search_tools(query, server).await {
+            Ok(output) => {
+                let text = serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into());
+                let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+                result.meta = serde_json::json!({
+                    "configured_servers": output.configured_servers,
+                    "total_matched": output.total_matched,
+                    "returned": output.tools.len(),
+                    "truncated": output.truncated,
+                    "server_errors": output.server_errors,
+                });
+                result
+            }
+            Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error),
+        }
+    }
+
+    async fn execute_mcp_call(&self, call: &ToolCallEnvelope) -> ToolResult {
+        let Some(hub) = self.mcp_hub.as_ref() else {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Constraint,
+                "no MCP HTTP servers are configured; no effect was executed",
+            );
+        };
+        let server = match string_argument(call, "server") {
+            Ok(s) => s,
+            Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
+        };
+        let tool = match string_argument(call, "tool") {
+            Ok(t) => t,
+            Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
+        };
+        let arguments = call
+            .arguments
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        match hub.call_tool(server, tool, arguments).await {
+            Ok(output) => {
+                let status = if output.is_error {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Succeeded
+                };
+                let mut result = ToolResult::new(call, status, true, output.text);
+                if output.is_error {
+                    result.error_kind = Some(ToolErrorKind::Network);
+                }
+                result.meta = serde_json::json!({
+                    "server": server,
+                    "tool": tool,
+                    "truncated": output.truncated,
+                    "untrusted": true,
+                    "prompt_injection": output.prompt_injection,
+                    "redacted": output.redacted,
+                });
+                result
+            }
+            Err(error) => ToolResult::failed(call, ToolErrorKind::Network, error),
         }
     }
 
@@ -1743,6 +1844,13 @@ impl ToolHost for RuntimeToolHost {
         }
     }
 
+    fn extra_descriptors(&self) -> Vec<super::registry::ToolDescriptor> {
+        self.mcp_hub
+            .as_ref()
+            .map(|hub| hub.tool_descriptors())
+            .unwrap_or_default()
+    }
+
     fn project_workspace(&self) -> Option<&FsTool> {
         (self.advertises_effects() == EffectsScope::WriteEdit
             && self.context.workspace_read
@@ -2018,6 +2126,37 @@ fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> 
                     })
                 {
                     return Err("exec cited_paths must contain at most 32 bounded strings; no effect was executed".into());
+                }
+            }
+            Ok(())
+        }
+        "mcp_search" => {
+            if let Some(q) = call.arguments.get("query") {
+                if q.as_str().is_none_or(|s| s.len() > 256) {
+                    return Err("mcp_search 'query' must be a string up to 256 bytes; no effect was executed".into());
+                }
+            }
+            if let Some(s) = call.arguments.get("server") {
+                if s.as_str().is_none_or(|s| s.len() > 128) {
+                    return Err("mcp_search 'server' must be a string up to 128 bytes; no effect was executed".into());
+                }
+            }
+            Ok(())
+        }
+        "mcp_call" => {
+            let server = string_argument(call, "server")?;
+            if server.len() > 128 {
+                return Err("mcp_call 'server' exceeds 128 bytes; no effect was executed".into());
+            }
+            let tool = string_argument(call, "tool")?;
+            if tool.len() > 256 {
+                return Err("mcp_call 'tool' exceeds 256 bytes; no effect was executed".into());
+            }
+            if let Some(args) = call.arguments.get("arguments") {
+                if !args.is_object() {
+                    return Err(
+                        "mcp_call 'arguments' must be a JSON object; no effect was executed".into(),
+                    );
                 }
             }
             Ok(())

@@ -19,7 +19,7 @@ use kepik_core::tools::scratch_cas::{ScratchLimits, SessionScratch};
 use kepik_core::tools::{PolicyContext, ToolErrorKind, ToolHost};
 use kepik_core::{
     recover_events, ApprovalBroker, ApprovalDecision, Engine, EngineEvent, FsTool, Journal,
-    RuntimeToolHost, ToolCallEnvelope, ToolResult, ToolStatus, TurnCancellation,
+    McpHttpHub, RuntimeToolHost, ToolCallEnvelope, ToolResult, ToolStatus, TurnCancellation,
 };
 use kepik_types::{
     DaemonVersion, EvidenceKind, GateKind, PendingGate, RpcRequest, RpcResponse, ServerFrame,
@@ -137,6 +137,7 @@ pub struct Daemon {
     approval_brokers: Arc<Mutex<BTreeMap<String, ApprovalBroker>>>,
     connections: Arc<ConnectionMembership>,
     model_catalog: Arc<ModelCatalog>,
+    mcp_hub: Option<Arc<McpHttpHub>>,
     /// Session IDs currently locked in a DeepThink thinking / exploration phase
     /// (`EffectsScope::None` enforced).
     deepthink_thinking_locks: Arc<Mutex<BTreeMap<String, bool>>>,
@@ -637,6 +638,7 @@ impl Drop for ConnectionGuard {
 impl Daemon {
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
         std::fs::create_dir_all(config.kepik_home.join("sessions"))?;
+        let mcp_hub = McpHttpHub::from_kepik_home(&config.kepik_home);
         let (event_tx, _) = broadcast::channel(256);
         Ok(Self {
             config,
@@ -670,6 +672,7 @@ impl Daemon {
             model_catalog: Arc::new(ModelCatalog::test_daemon()),
             #[cfg(not(test))]
             model_catalog: Arc::new(ModelCatalog::default()),
+            mcp_hub,
             deepthink_thinking_locks: Arc::new(Mutex::new(BTreeMap::new())),
             deepthink_adapters: Arc::new(Mutex::new(None)),
             draining: Arc::new(AtomicBool::new(false)),
@@ -1455,6 +1458,13 @@ impl Daemon {
         if gates.subagents && (read_only || mutating) {
             enabled_tools.push("spawn");
         }
+        if let Some(hub) = &self.mcp_hub {
+            if read_only || mutating {
+                tools.extend(hub.tool_descriptors());
+                enabled_tools.push("mcp_search");
+                enabled_tools.push("mcp_call");
+            }
+        }
         let tools_posture = if mutating {
             capabilities.posture().as_str()
         } else if read_only {
@@ -1494,6 +1504,11 @@ impl Daemon {
             "mcp": {
                 "enabled": !self.config.mcp_disabled(),
                 "reason": crate::config::MCP_DISABLED_REASON,
+                "http_servers": self
+                    .mcp_hub
+                    .as_ref()
+                    .map(|hub| hub.server_names())
+                    .unwrap_or_default(),
             },
             "exec_network_default": self.config.sandbox_exec_net(),
             "deepthink": {
@@ -3863,6 +3878,7 @@ impl Daemon {
                 self.config.approval_timeout(),
                 &self.config.kepik_home,
             )?
+            .with_mcp_hub(self.mcp_hub.clone())
             .with_deepthink_guard(
                 self.config.deepthink_enabled(),
                 self.deepthink_thinking_locks.clone(),
@@ -3928,8 +3944,11 @@ impl Daemon {
                 &self.config.kepik_home,
                 session_id,
             )?));
-            let tool_host =
+            let mut tool_host =
                 RuntimeToolHost::new(tool_journal, &workspace, session_id)?.with_read_only_tools();
+            if let Some(hub) = &self.mcp_hub {
+                tool_host = tool_host.with_mcp_hub(hub.clone());
+            }
             Engine::new_with_tool_host_spine(
                 &self.config.kepik_home,
                 session_id,
@@ -4735,6 +4754,13 @@ struct ScopedEffectsToolHost {
 }
 
 impl ScopedEffectsToolHost {
+    fn with_mcp_hub(mut self, hub: Option<Arc<McpHttpHub>>) -> Self {
+        if let Some(hub) = hub {
+            self.inner = self.inner.with_mcp_hub(hub);
+        }
+        self
+    }
+
     fn with_deepthink_guard(
         mut self,
         read_only: bool,
@@ -4817,6 +4843,10 @@ impl ToolHost for ScopedEffectsToolHost {
         self.inner.project_workspace()
     }
 
+    fn extra_descriptors(&self) -> Vec<kepik_core::ToolDescriptor> {
+        self.inner.extra_descriptors()
+    }
+
     fn owns_receipts(&self) -> bool {
         self.inner.owns_receipts()
     }
@@ -4875,10 +4905,15 @@ impl ToolHost for ScopedEffectsToolHost {
         if call.name == "spawn" {
             return self.inner.execute(call);
         }
-        if !self.capabilities.allows(&call.name) {
+        let is_configured_mcp =
+            self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
+        if !is_configured_mcp && !self.capabilities.allows(&call.name) {
             return self.refuse(call);
         }
-        if self.is_deepthink_thinking_locked() && call.name != "read" {
+        if self.is_deepthink_thinking_locked()
+            && call.name != "read"
+            && !(self.inner.has_mcp_hub() && call.name == "mcp_search")
+        {
             return self.refuse_thinking_phase(call);
         }
         self.inner.execute(call)
@@ -4892,10 +4927,15 @@ impl ToolHost for ScopedEffectsToolHost {
         if call.name == "spawn" {
             return self.inner.execute_cancellable(call, cancellation);
         }
-        if !self.capabilities.allows(&call.name) {
+        let is_configured_mcp =
+            self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
+        if !is_configured_mcp && !self.capabilities.allows(&call.name) {
             return self.refuse(call);
         }
-        if self.is_deepthink_thinking_locked() && call.name != "read" {
+        if self.is_deepthink_thinking_locked()
+            && call.name != "read"
+            && !(self.inner.has_mcp_hub() && call.name == "mcp_search")
+        {
             return self.refuse_thinking_phase(call);
         }
         self.inner.execute_cancellable(call, cancellation)

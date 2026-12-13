@@ -449,7 +449,7 @@ fn bounded_string(min_length: usize, max_length: usize, description: &str) -> Va
 
 /// One result contract for every builtin tool: the same closed status and
 /// error vocabulary that the receipt/result protocol already enforces.
-fn tool_result_schema() -> Value {
+pub(crate) fn tool_result_schema() -> Value {
     json!({
         "type": "object",
         "required": ["protocol", "call_id", "tool", "status", "executed", "text", "meta"],

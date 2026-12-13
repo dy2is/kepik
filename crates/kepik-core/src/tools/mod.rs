@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod families;
 pub mod fs;
 pub mod mcp;
+pub mod mcp_http;
 pub mod model;
 pub mod policy;
 pub mod process;
@@ -21,6 +22,10 @@ pub use approval::{
 };
 pub use capability::{Access, CapabilitySource, PathCapability, PathPurpose, SymlinkMode};
 pub use fs::FsTool;
+pub use mcp_http::{
+    mcp_descriptors, McpCallOutput, McpConfigFile, McpHttpHub, McpSearchOutput, McpServerConfig,
+    McpToolInfo,
+};
 pub use model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 pub use policy::{ApprovalRule, MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};
 pub use process::{

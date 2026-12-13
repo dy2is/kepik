@@ -1627,14 +1627,22 @@ impl Engine {
     fn reasoning_request_options(&self) -> RequestOptions {
         let protocol = self.client.resolved_protocol(&self.model).ok();
         let effective_scope = self.effective_effects_scope();
+        let mut tools = advertised_tool_schemas_with_gates(
+            self.tool_host.advertises_read(),
+            effective_scope,
+            ToolGates {
+                subagents: self.subagents,
+            },
+        );
+        if self.tool_host.advertises_read() {
+            for desc in self.tool_host.extra_descriptors() {
+                if desc.available {
+                    tools.push(desc.provider_schema());
+                }
+            }
+        }
         RequestOptions {
-            tools: advertised_tool_schemas_with_gates(
-                self.tool_host.advertises_read(),
-                effective_scope,
-                ToolGates {
-                    subagents: self.subagents,
-                },
-            ),
+            tools,
             max_output_tokens: self.max_output_tokens_setting(protocol),
             reasoning: request_reasoning_from_env(&self.model, protocol),
         }

@@ -82,8 +82,9 @@ pub use steering_ledger::{
 };
 pub use tools::FsTool;
 pub use tools::{
-    builtin_descriptors, builtin_descriptors_with, Access, ApprovalBroker, ApprovalDecision,
-    ApprovalRequest, CapabilitySource, NetworkMode, PathCapability, PathPurpose, Postcondition,
+    builtin_descriptors, builtin_descriptors_with, mcp_descriptors, Access, ApprovalBroker,
+    ApprovalDecision, ApprovalRequest, CapabilitySource, McpConfigFile, McpHttpHub,
+    McpServerConfig, McpToolInfo, NetworkMode, PathCapability, PathPurpose, Postcondition,
     ProcessHandleSnapshot, ProcessLogs, ProcessOutcome, ProcessRun, ProcessSupervisor,
     RuntimeToolHost, SandboxConfig, SandboxPlan, SandboxStatus, SymlinkMode, ToolCallEnvelope,
     ToolDescriptor, ToolEffect, ToolGates, ToolResult, ToolStatus,
