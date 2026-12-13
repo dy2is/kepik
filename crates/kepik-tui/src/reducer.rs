@@ -4070,6 +4070,14 @@ impl ProjectionReducer {
                 view.set_generation(GenerationState::Error);
             }
             "action" | "tool" => {
+                // Seal any streaming assistant prose emitted before this tool
+                // call so post-tool prose opens a new bubble below the tool
+                // cards in chronological order instead of appending above them.
+                if self.assistant_open {
+                    self.assistant_open = false;
+                    self.assistant_entry_id = None;
+                    self.assistant_text.clear();
+                }
                 let call_id = event
                     .payload
                     .get("call_id")

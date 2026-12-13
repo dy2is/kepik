@@ -1000,7 +1000,7 @@ impl Daemon {
                 let sessions = self
                     .sessions()
                     .into_iter()
-                    .filter(|session| cwd.is_none_or(|cwd| session.cwd == cwd))
+                    .filter(|session| cwd.is_none_or(|cwd| session_cwd_matches(&session.cwd, cwd)))
                     .collect::<Vec<_>>();
                 RpcResponse::ok(&request, json!({"sessions": sessions}))
             }
@@ -5553,6 +5553,73 @@ mod effects_host_tests {
             off_daemon.capability_report_for(off)["enabled_tools"],
             json!([])
         );
+    }
+
+    #[test]
+    fn session_cwd_matches_normalizes_windows_verbatim_and_case() {
+        assert!(session_cwd_matches(
+            r"\\?\C:\Users\Dysis\Documents\Projects\kepik",
+            r"C:\Users\Dysis\Documents\Projects\kepik"
+        ));
+        assert!(session_cwd_matches(
+            r"\\?\C:\Users\Dysis\Documents\Projects\kepik\",
+            r"c:/users/dysis/documents/projects/kepik"
+        ));
+        assert!(session_cwd_matches(
+            "/home/marty/kepik",
+            "/home/marty/kepik/"
+        ));
+        assert!(!session_cwd_matches(
+            "/home/marty/kepik",
+            "/home/marty/other"
+        ));
+        assert!(!session_cwd_matches(
+            r"\\?\C:\Users\Dysis\kepik",
+            r"C:\Users\Dysis\other"
+        ));
+    }
+}
+
+/// Compare two session `cwd` strings tolerating Windows `\\?\` verbatim
+/// prefixes, separator style, trailing slashes, and Windows case-insensitivity
+/// while preserving exact case-sensitive matching for POSIX paths.
+fn session_cwd_matches(stored: &str, requested: &str) -> bool {
+    if stored == requested {
+        return true;
+    }
+    let norm_a = normalize_cwd_for_match(stored);
+    let norm_b = normalize_cwd_for_match(requested);
+    norm_a == norm_b
+}
+
+fn normalize_cwd_for_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let is_windows_path = stripped.starts_with(r"\\")
+        || (stripped.len() >= 2
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':');
+    if is_windows_path {
+        let mut s = stripped.replace('/', "\\").to_ascii_lowercase();
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        s
+    } else {
+        let mut s = stripped;
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
     }
 }
 
