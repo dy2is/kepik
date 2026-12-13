@@ -1827,16 +1827,27 @@ fn read_journal_snapshot(path: &Path) -> io::Result<Option<(Vec<u8>, FileSignatu
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let signature = FileSignature::from_file(&file)?;
+    // Another writer may append while a client opens a live transcript.
+    // Retry only growth on this same handle. Never replay a write or follow
+    // a replacement path. Each attempt must produce a stable snapshot.
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
-    #[cfg(test)]
-    tests::run_race_hook("snapshot_read", path);
-    if FileSignature::from_file(&file)? != signature || raw.len() as u64 != signature.len {
-        return Err(journal_changed());
+    for attempt in 0..3 {
+        let signature = FileSignature::from_file(&file)?;
+        file.read_to_end(&mut raw)?;
+        #[cfg(test)]
+        tests::run_race_hook("snapshot_read", path);
+        let after = FileSignature::from_file(&file)?;
+        if after == signature && raw.len() as u64 == signature.len {
+            ensure_signature(path, signature)?;
+            return Ok(Some((raw, signature)));
+        }
+        if after.len <= signature.len || attempt == 2 {
+            break;
+        }
+        file.rewind()?;
+        raw.clear();
     }
-    ensure_signature(path, signature)?;
-    Ok(Some((raw, signature)))
+    Err(journal_changed())
 }
 
 fn file_signature(path: &Path) -> io::Result<Option<FileSignature>> {
@@ -2256,6 +2267,31 @@ mod tests {
                 .unwrap();
             assert_eq!(fs::read(archive.path()).unwrap(), torn);
         }
+    }
+
+    #[test]
+    fn snapshot_reloads_a_concurrent_append_without_duplicating_rows() {
+        let root = tempdir().unwrap();
+        let mut original = Journal::new(root.path(), "live-read").unwrap();
+        original.emit("user", serde_json::json!({})).unwrap();
+        RACE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                "snapshot_read",
+                Box::new(|path| {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(path)
+                        .unwrap()
+                        .write_all(b"{\"n\":1,\"kind\":\"assistant\"}\n")
+                        .unwrap();
+                }),
+            ));
+        });
+        let snapshot = Journal::open_existing(root.path(), "live-read").unwrap();
+        let events = snapshot.read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind(), Some("user"));
+        assert_eq!(events[1].kind(), Some("assistant"));
     }
 
     #[test]
