@@ -396,7 +396,9 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
         view.attach(&original);
     }
     let ctx = egui::Context::default();
-    let mut app = crate::Desktop::with_bridge(&ctx, project.path().to_owned(), b);
+    // Do not load the operator’s preferences or change the language of parallel tests.
+    let mut app =
+        crate::Desktop::with_bridge(&ctx, project.path().to_owned(), b, Default::default());
     app.online = true;
     app.session = sid.as_str().unwrap().to_owned();
     app.conversation = view;

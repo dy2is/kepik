@@ -135,14 +135,14 @@ impl Desktop {
     fn open(ctx: &Context, project: PathBuf) -> Self {
         let project = std::path::absolute(&project).unwrap_or(project);
         let bridge = Bridge::start(project.clone(), ctx.clone());
-        Self::with_bridge(ctx, project, bridge)
-    }
-    fn with_bridge(ctx: &Context, project: PathBuf, bridge: Bridge) -> Self {
         let prefs: Preferences = prefs_path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         prefs.apply(ctx);
+        Self::with_bridge(ctx, project, bridge, prefs)
+    }
+    fn with_bridge(ctx: &Context, project: PathBuf, bridge: Bridge, prefs: Preferences) -> Self {
         let seed = Color32::from_rgb(112, 76, 185);
         let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
         let theme = Theme::new(
