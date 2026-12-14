@@ -165,7 +165,10 @@ fn actions(
         let (glyph, tip) = match (second, mine, copied) {
             (false, _, true) => (icon::CHECK, tr("Copied")),
             (false, _, false) => (icon::COPY, tr("Copy")),
-            (true, true, _) => (icon::PENCIL_SIMPLE, tr("Edit in a new branch")),
+            (true, true, _) => (
+                icon::PENCIL_SIMPLE,
+                tr("Edit message and remove later messages"),
+            ),
             (true, false, _) => (icon::GIT_BRANCH, tr("Continue in a new branch")),
         };
         let r = Rect::from_min_size(

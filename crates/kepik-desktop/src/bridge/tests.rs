@@ -393,5 +393,34 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
             .unwrap()
             .iter()
             .any(|e| e["event"] == "user" && e["text"] == "stream test"));
+        view.attach(&original);
     }
+    let ctx = egui::Context::default();
+    let mut app = crate::Desktop::with_bridge(&ctx, project.path().to_owned(), b);
+    app.online = true;
+    app.session = sid.as_str().unwrap().to_owned();
+    app.conversation = view;
+    let edit = || crate::conversation::Branch {
+        turn: turn.as_str().unwrap().into(),
+        draft: Some("stream test".into()),
+    };
+    app.draft = "unsent".into();
+    app.branch(edit());
+    assert_eq!(app.draft, "unsent");
+    assert!(app.opening.is_none());
+    app.draft.clear();
+    app.branch(edit());
+    for expected in ["edit_turn", "attach"] {
+        let Notice::Response { id, method, result } = receive(&app.bridge) else {
+            panic!("missing reply")
+        };
+        assert_eq!(method, expected);
+        assert!(result.is_ok(), "{result:?}");
+        app.response(id, &method, result);
+    }
+    assert_eq!(app.session, sid.as_str().unwrap());
+    assert_eq!(app.draft, "stream test");
+    assert!(app.conversation.is_empty() && app.focus);
+    assert!(!app.send_on_attach && app.submitting.is_none() && !app.locked());
+    assert!(app.error.is_empty());
 }

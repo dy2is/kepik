@@ -4,7 +4,9 @@
 2. Extract the entire ZIP into a new folder. Close any running Kepik instances.
 3. Run **KepikSetup.exe** next to the extracted **app** folder. Review the destination, then install, update or repair.
 
-Hover over a message to copy the original text. The pencil opens your prompt as an unsent draft in a new branch. The branch button continues from a completed answer. Both keep the original conversation and share the same project files. Update Desktop and the daemon together.
+The pencil moves a prompt back to the composer and archives that message and everything after it in the same conversation. Project files stay unchanged. Use the branch button on a reply to continue separately.
+
+After restarting Kepik, continue a Responses conversation that used tools. When the original provider items are missing, Kepik includes completed exchanges as quoted history. It does not rerun past actions or automatically resend failed messages. Restart Desktop and the daemon after updating.
 
 This preview has GitHub build provenance and SHA-256 checksums. The executables have **no Windows Authenticode publisher signature**. Windows may show a warning. Keep protection enabled and stop if a security alert appears. This manual preview is separate from signed Stable and Nightly updates.
 

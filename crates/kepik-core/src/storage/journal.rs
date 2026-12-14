@@ -1494,7 +1494,15 @@ impl Journal {
     ) -> io::Result<usize> {
         let lock = open_lock(&self.lock_path)?;
         lock.lock_exclusive()?;
+        // A different writer may have appended after the caller selected
+        // a turn. Never archive unseen messages under a stale cut index.
+        let expected = self.prefix_hash.clone().finalize();
         self.reload_full()?;
+        if self.prefix_hash.clone().finalize() != expected || self.valid_bytes != self.disk_bytes {
+            return Err(io::Error::other(
+                "Conversation changed before the history cut.",
+            ));
+        }
         if upto > self.events.len() {
             let _ = lock.unlock();
             return Err(io::Error::new(
@@ -2514,6 +2522,28 @@ mod tests {
         fs::write(dir.join("events.jsonl"), b"not-json\n").unwrap();
         let error = Journal::new(root.path(), "session-1").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn history_cut_refuses_a_foreign_append() {
+        let root = tempdir().unwrap();
+        let mut original = Journal::new(root.path(), "session-1").unwrap();
+        original
+            .emit("user", serde_json::json!({"text":"first"}))
+            .unwrap();
+        let mut second = Journal::open_existing(root.path(), "session-1").unwrap();
+        second
+            .emit("user", serde_json::json!({"text":"new"}))
+            .unwrap();
+        assert!(original.cut_and_archive(0, "edit", None).is_err());
+        assert_eq!(
+            Journal::open_existing(root.path(), "session-1")
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

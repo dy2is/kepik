@@ -2867,10 +2867,13 @@ impl ResponsesSseDecoder {
                         raw: Value::Object(usage.clone()),
                     }));
                 }
-                // Responses preserves the terminal's provider-native status and details
-                // in metadata. A completion with function calls is a tool continuation,
-                // not an ordinary stop.
-                output.push(ProviderEvent::FinishMetadata(value["response"].clone()));
+                // Finish metadata is journaled. Never clone the terminal
+                // output (including opaque reasoning) into a durable row.
+                // Usage has its own event. Only the live decoder retains
+                // the ordered items needed by the next tool iteration.
+                output.push(ProviderEvent::FinishMetadata(serde_json::json!({
+                    "status": value["response"]["status"]
+                })));
                 output.push(ProviderEvent::Finish(if had_tools {
                     FinishReason::ToolCalls
                 } else {

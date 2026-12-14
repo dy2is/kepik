@@ -85,6 +85,7 @@ pub(crate) const NOT_ATTACHED_CODE: &str = "not_attached";
 pub(crate) const SESSION_MUTATING_METHODS: &[&str] = &[
     "chat",
     "fork_at_turn",
+    "edit_turn",
     "queue",
     "queue_edit",
     "queue_cancel",
@@ -1105,6 +1106,10 @@ impl Daemon {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err((code, message)) => RpcResponse::failure(&request, code, message),
             },
+            "edit_turn" => match self.edit_turn(&request.params).await {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err((code, message)) => RpcResponse::failure(&request, code, message),
+            },
             "undo" => match self.undo_session(&request.params).await {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err((code, message)) => RpcResponse::failure(&request, code, message),
@@ -2007,11 +2012,27 @@ impl Daemon {
         }))
     }
 
+    async fn edit_turn(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+        let session_id =
+            session_id_from(params, "edit_turn").map_err(|err| ("edit_turn", err.to_string()))?;
+        let outcome = self
+            .truncate_turns(session_id, HistoryCut::Before(params), "edit")
+            .await?;
+        Ok(json!({
+            "session_id": session_id,
+            "turn_id": params["turn_id"],
+            "removed_turns": outcome.removed_turns,
+            "file_mutations_present": outcome.file_mutations_present,
+        }))
+    }
+
     async fn undo_session(&self, params: &Value) -> Result<Value, (&'static str, String)> {
         let session_id = session_id_from(params, "undo")
             .map_err(|err| ("undo", err.to_string()))?
             .to_owned();
-        let outcome = self.truncate_turns(&session_id, 1, "undo").await?;
+        let outcome = self
+            .truncate_turns(&session_id, HistoryCut::Last(1), "undo")
+            .await?;
         Ok(json!({
             "session_id": session_id,
             "undone_turns": outcome.removed_turns,
@@ -2035,7 +2056,9 @@ impl Daemon {
                     .map_err(|_| ("rewind", "rewind turns is too large".to_owned()))?
             }
         };
-        let outcome = self.truncate_turns(&session_id, turns, "rewind").await?;
+        let outcome = self
+            .truncate_turns(&session_id, HistoryCut::Last(turns), "rewind")
+            .await?;
         Ok(json!({
             "session_id": session_id,
             "rewound_turns": outcome.removed_turns,
@@ -2047,13 +2070,16 @@ impl Daemon {
     async fn truncate_turns(
         &self,
         session_id: &str,
-        turns: usize,
+        cut: HistoryCut<'_>,
         reason: &'static str,
     ) -> Result<TurnTruncateOutcome, (&'static str, String)> {
         self.shutdown_idle_session_actor(session_id).await?;
         let mut journal = self
             .open_client_journal(session_id)
             .map_err(|err| (reason, err.to_string()))?;
+        let _lease = journal
+            .try_acquire_turn_lease()
+            .map_err(|err| ("turn_in_progress", err.to_string()))?;
         journal.refresh().map_err(|err| (reason, err.to_string()))?;
         let events = journal
             .read_all()
@@ -2065,7 +2091,34 @@ impl Daemon {
                 format!("no turns to {reason} in session '{session_id}'"),
             ));
         }
-        let removed_turns = turns.min(turn_starts.len());
+        let removed_turns = match cut {
+            HistoryCut::Last(turns) => turns.min(turn_starts.len()),
+            HistoryCut::Before(params) => {
+                let latest = events[*turn_starts.last().unwrap()]
+                    .get("turn_id")
+                    .and_then(Value::as_str);
+                if journal.turn_is_open()
+                    || latest.is_none()
+                    || latest != params["latest_turn_id"].as_str()
+                {
+                    return Err((
+                        "stale_turn",
+                        "Conversation changed. Reopen it before editing.".into(),
+                    ));
+                }
+                let boundary = json!({"turn_id":params["turn_id"],"boundary":"before"});
+                let start =
+                    message_boundary(&events, &boundary).map_err(|(_, msg)| ("edit_turn", msg))?;
+                let index = turn_starts
+                    .binary_search(&start)
+                    .map_err(|_| ("edit_turn", "Unknown message.".to_owned()))?;
+                let end = turn_starts.get(index + 1).copied().unwrap_or(events.len());
+                if !events[start..end].iter().any(|e| e.kind() == Some("user")) {
+                    return Err(("edit_turn", "Select a user message.".into()));
+                }
+                turn_starts.len() - index
+            }
+        };
         let cut_idx = turn_starts[turn_starts.len() - removed_turns];
         let file_mutations_present = events_have_file_mutations(&events[cut_idx..]);
         journal
@@ -5011,6 +5064,11 @@ impl ToolHost for ScopedEffectsToolHost {
         }
         self.inner.execute_cancellable(call, cancellation)
     }
+}
+
+enum HistoryCut<'a> {
+    Last(usize),
+    Before(&'a Value),
 }
 
 struct TurnTruncateOutcome {

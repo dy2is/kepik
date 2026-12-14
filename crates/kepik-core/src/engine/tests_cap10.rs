@@ -336,3 +336,150 @@ fn session_effort_is_route_bound() {
         None
     );
 }
+
+fn responses_reads(labels: &[&str]) -> Response {
+    let mut body = String::new();
+    let mut output =
+        vec![json!({"type":"reasoning","id":"opaque-item","encrypted_content":"opaque-test-only"})];
+    for label in labels {
+        let args = json!({"path":format!("{label}.txt")}).to_string();
+        let id = format!("fc_{label}");
+        let item = json!({"type":"function_call","id":id,"call_id":format!("private-wire-{label}"),"name":"read","namespace":"kepik","arguments":args});
+        let index = output.len();
+        body +=
+            &frame(json!({"type":"response.output_item.added","output_index":index,"item":item}));
+        body += &frame(
+            json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":id,"arguments":args}),
+        );
+        output.push(item);
+    }
+    body += &frame(
+        json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+    );
+    Response::sse(body)
+}
+
+#[tokio::test]
+async fn restarted_responses_session_continues_after_parallel_tools_and_failed_turn() {
+    for projected in [false, true] {
+        let provider = ScriptedProvider::start(vec![
+            responses_reads(&["a", "b"]),
+            responses_reads(&["c"]),
+            responses_answer("Three labels."),
+        ])
+        .await;
+        let mut h = Harness::with_model_and_protocol(
+            &provider,
+            ProviderProtocol::OpenAiResponses,
+            "gpt-5.4",
+        );
+        for label in ["a", "b", "c"] {
+            std::fs::write(
+                h.workspace.path().join(format!("{label}.txt")),
+                format!("label-{label}"),
+            )
+            .unwrap();
+        }
+        let home = h
+            .engine
+            .journal
+            .session_dir()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        h.engine.context_spine =
+            build_context_spine_with(projected, &home, h.workspace.path(), "engine-test").unwrap();
+        h.engine.client = h
+            .engine
+            .client
+            .clone()
+            .with_stateless_tools(Default::default());
+        h.run().await.0.unwrap();
+        let live = provider.finish().await;
+        assert_eq!(live.len(), 3);
+        assert!(live[1]["input"].to_string().contains("opaque-test-only"));
+        assert_eq!(
+            live[2]["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["type"] == "function_call_output")
+                .count(),
+            3
+        );
+        let mut journal = Journal::open_existing(&home, "engine-test").unwrap();
+        assert!(
+            !std::fs::read_to_string(journal.session_dir().join("events.jsonl"))
+                .unwrap()
+                .contains("opaque-test-only")
+        );
+        journal
+            .emit("turn_start", json!({"turn_id":"failed"}))
+            .unwrap();
+        journal
+            .emit("user", json!({"text":"Previous attempt."}))
+            .unwrap();
+        journal
+            .emit("error", json!({"text":"fixture failure"}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"turn_id":"failed","reason":"error"}))
+            .unwrap();
+        journal.fork("branch", None).unwrap();
+        drop(h.engine);
+        for sid in ["engine-test", "branch"] {
+            let provider = ScriptedProvider::start(vec![responses_answer("Continued")]).await;
+            let client = ProviderClient::with_protocol(
+                provider.url(),
+                "",
+                ProviderProtocol::OpenAiResponses,
+            )
+            .with_stateless_tools(Default::default());
+            let mut reopened = Engine::new_with_workspace_and_provider_spine(
+                &home,
+                sid,
+                h.workspace.path(),
+                client,
+                "gpt-5.4",
+                projected,
+            )
+            .unwrap();
+            assert_eq!(
+                reopened.chat("Continue from the labels.").await.unwrap(),
+                "Continued"
+            );
+            let requests = provider.finish().await;
+            assert_eq!(requests.len(), 1);
+            let input = &requests[0]["input"];
+            let body = input.to_string();
+            for text in [
+                "label-a",
+                "label-b",
+                "label-c",
+                "Three labels.",
+                "Continue from the labels.",
+            ] {
+                assert!(body.contains(text), "missing {text}, projected={projected}");
+            }
+            assert!(!body.contains("private-wire-") && !body.contains("opaque-test-only"));
+            assert!(!input
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "function_call"
+                    || item["type"] == "function_call_output"));
+            assert_eq!(
+                reopened
+                    .journal
+                    .read_all()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.kind() == Some("action"))
+                    .count(),
+                3
+            );
+        }
+    }
+}

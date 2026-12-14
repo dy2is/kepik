@@ -8660,4 +8660,42 @@ async fn fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end() {
         .result
         .unwrap();
     assert_eq!(after_rewind["total_turns"], 0);
+
+    // Editing removes the selected prompt and everything after it, in place.
+    let mut journal = Journal::open_existing(root.path(), &session_id).unwrap();
+    for id in ["t3", "t4"] {
+        journal.emit("turn_start", json!({"turn_id":id})).unwrap();
+        journal
+            .emit("user", json!({"turn_id":id,"text":"draft"}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"turn_id":id,"reason":"error"}))
+            .unwrap();
+    }
+    let edit = |id: &str, latest: &str| json!({"session_id":session_id,"turn_id":id,"latest_turn_id":latest});
+    for params in [edit("unknown", "t4"), edit("t3", "t3"), edit("t3", "")] {
+        assert!(rpc(&daemon, "edit_turn", params).await.error.is_some());
+    }
+    let lease = journal.try_acquire_turn_lease().unwrap();
+    assert!(rpc(&daemon, "edit_turn", edit("t3", "t4"))
+        .await
+        .error
+        .is_some());
+    drop(lease);
+    let result = rpc(&daemon, "edit_turn", edit("t3", "t4"))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(result["removed_turns"], 2);
+    assert_eq!(result["session_id"], session_id);
+    let remaining = rpc(&daemon, "history", json!({"session_id":session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(remaining["total_turns"], 1);
+    assert_eq!(remaining["turns"][0]["user_preview"], "first prompt");
+    assert!(rpc(&daemon, "edit_turn", edit("t3", "t4"))
+        .await
+        .error
+        .is_some());
 }

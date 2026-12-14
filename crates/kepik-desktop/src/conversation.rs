@@ -144,6 +144,10 @@ impl Conversation {
                 .all(|row| matches!(row, Row::Summary { .. }) && !self.options.reasoning)
     }
 
+    pub fn latest_turn(&self) -> Option<&str> {
+        self.turn.as_deref()
+    }
+
     pub fn busy(&self) -> bool {
         self.running
     }

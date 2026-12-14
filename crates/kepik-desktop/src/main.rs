@@ -127,13 +127,17 @@ struct Desktop {
     opening: Option<u64>,
     submitting: Option<u64>,
     send_on_attach: bool,
-    branch_draft: Option<String>,
+    edit_draft: Option<String>,
     stopping: bool,
     close: bool,
 }
 impl Desktop {
     fn open(ctx: &Context, project: PathBuf) -> Self {
         let project = std::path::absolute(&project).unwrap_or(project);
+        let bridge = Bridge::start(project.clone(), ctx.clone());
+        Self::with_bridge(ctx, project, bridge)
+    }
+    fn with_bridge(ctx: &Context, project: PathBuf, bridge: Bridge) -> Self {
         let prefs: Preferences = prefs_path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -147,7 +151,6 @@ impl Desktop {
             !prefs.reduce_motion,
         );
         theme.apply(ctx);
-        let bridge = Bridge::start(project.clone(), ctx.clone());
         Self {
             updates: updates::Updates::for_installation(),
             project,
@@ -182,7 +185,7 @@ impl Desktop {
             opening: None,
             submitting: None,
             send_on_attach: false,
-            branch_draft: None,
+            edit_draft: None,
             stopping: false,
             close: false,
         }
@@ -276,22 +279,32 @@ impl Desktop {
         if self.locked() || !self.online || self.conversation.blocked() || self.session.is_empty() {
             return;
         }
-        let boundary = if action.draft.is_some() {
-            "before"
+        self.error.clear();
+        if let Some(text) = action.draft {
+            if !self.draft.is_empty() {
+                self.error = tr("Save or clear your draft before editing a message.").into();
+                return;
+            }
+            self.opening = self.request(
+                "edit_turn",
+                json!({
+                    "session_id": self.session, "turn_id": action.turn,
+                    "latest_turn_id": self.conversation.latest_turn(),
+                }),
+            );
+            if self.opening.is_some() {
+                self.edit_draft = Some(text);
+            }
         } else {
-            "after"
-        };
-        self.opening = self.request(
-            "fork_at_turn",
-            json!({
-                "session_id": self.session, "turn_id": action.turn, "boundary": boundary,
-            }),
-        );
-        if self.opening.is_some() {
-            self.branch_draft = action.draft;
-            self.send_on_attach = false;
-            self.carry_draft = false;
+            self.opening = self.request(
+                "fork_at_turn",
+                json!({
+                    "session_id": self.session, "turn_id": action.turn, "boundary":"after",
+                }),
+            );
         }
+        self.send_on_attach = false;
+        self.carry_draft = false;
     }
 
     fn submit(&mut self) {
@@ -441,14 +454,34 @@ impl Desktop {
             self.handle_settings(id, result);
             return;
         }
-        if matches!(method, "attach" | "new" | "fork_at_turn") {
+        if matches!(method, "attach" | "new" | "fork_at_turn" | "edit_turn") {
             if self.opening != Some(id) {
                 return;
             }
             self.opening = None;
         }
+        if method == "edit_turn" {
+            let Some(text) = self.edit_draft.take() else {
+                return;
+            };
+            match result {
+                Ok(v)
+                    if v["session_id"] == self.session
+                        && v["removed_turns"].as_u64().unwrap_or_default() > 0 =>
+                {
+                    self.draft = text;
+                    self.editor = editor::Editor::for_edit();
+                    self.focus = true;
+                    // Do not allow submission against the old replay if attach fails.
+                    self.conversation.offline();
+                    self.attach(&self.session.clone());
+                }
+                Ok(_) => self.error = tr("Could not edit this message.").into(),
+                Err(e) => self.error = e,
+            }
+            return;
+        }
         if method == "fork_at_turn" {
-            let draft = self.branch_draft.take();
             match result {
                 Ok(v) => {
                     let Some(child) = v["session_id"].as_str().filter(|id| {
@@ -459,11 +492,6 @@ impl Desktop {
                         self.error = tr("Could not open this branch.").into();
                         return;
                     };
-                    if let Some(text) = draft {
-                        // Only the child receives the edit. The original draft
-                        // stays in the composer until attach succeeds.
-                        self.drafts.insert(child.to_owned(), text);
-                    }
                     self.attach(child);
                     self.refresh_sessions();
                 }
@@ -602,7 +630,7 @@ impl Desktop {
                     self.online = false;
                     self.offline = true;
                     self.opening = None;
-                    self.branch_draft = None;
+                    self.edit_draft = None;
                     self.submitting = None;
                     self.send_on_attach = false;
                     self.accounts = Accounts::default();

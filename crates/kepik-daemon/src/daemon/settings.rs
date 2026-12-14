@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::provider_routes::resolve_first_party_route_os;
 use crate::sign_in::{self, Account};
-use kepik_core::provider::{ProviderProtocol, ResponseHistory};
+use kepik_core::provider::ProviderProtocol;
 use std::sync::atomic::AtomicU32;
 use std::time::Instant;
 
@@ -23,7 +23,6 @@ pub(super) struct Settings {
     router: Mutex<Option<(String, String)>>,
     account: Arc<tokio::sync::Mutex<Option<Account>>>,
     catalog: Mutex<Option<Catalog>>,
-    histories: Mutex<BTreeMap<String, ResponseHistory>>,
     serial: tokio::sync::Mutex<()>,
 }
 struct Catalog {
@@ -718,15 +717,9 @@ impl Daemon {
             },
         };
         Ok(Some(if responses {
-            let history = self
-                .settings
-                .histories
-                .lock()
-                .unwrap()
-                .entry(sid.to_owned())
-                .or_default()
-                .clone();
-            client.with_stateless_tools(history)
+            // The engine owns one live Responses exchange. A daemon-wide
+            // cache would survive rewinds and reuse journal positions.
+            client.with_stateless_tools(Default::default())
         } else {
             client
         }))

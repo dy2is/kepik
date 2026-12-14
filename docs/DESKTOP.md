@@ -16,9 +16,14 @@ Desktop preferences live in the Kepik config directory in `desktop.json`. The da
 
 ## Message actions
 
-Hover over a message or tab to its controls. **Copy** keeps the original Markdown. The pencil under your prompt opens the text as an unsent draft in a new branch just before that turn. The branch icon under a final reply starts a separate conversation including that reply. The original conversation and its draft stay available. Branches share the same project files. Branching does not undo file changes.
+Hover over a message or tab to its controls. **Copy** keeps the original Markdown.
 
-During a turn or while disconnected, you can still copy text. Branching requires a completed turn and a matching daemon.
+- **Edit** moves your prompt back into the composer in the same conversation. Kepik archives that turn and all later turns locally. Edit the text and send it when ready. Save or clear any existing draft first.
+- **Branch** under a final reply starts a separate conversation including that reply. The original conversation and its draft stay available.
+
+Both actions leave project files as they are. Neither rolls back commands or file changes. After restarting Desktop, completed tool exchanges in Responses conversations are carried forward as quoted context. Kepik never resubmits a failed message automatically.
+
+During a turn or while disconnected, you can still copy text. Editing and branching require a completed turn and a matching daemon.
 
 ## Settings, shortcuts and reasoning
 

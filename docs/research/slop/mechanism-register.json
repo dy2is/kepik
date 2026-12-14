@@ -205,7 +205,7 @@
     {
       "id": "desktop.message_actions",
       "owner": "kepik-desktop",
-      "contract": "Reveal copy and branch controls without moving text. Create an independent conversation at a completed turn boundary and never submit an edited draft automatically.",
+      "contract": "Edit a prompt in the same conversation. Archive its suffix only on a matching idle session, preserve existing drafts and never auto-submit. Branch separately from assistant replies.",
       "paths": [
         "crates/kepik-desktop/src/conversation.rs",
         "crates/kepik-desktop/src/conversation/render.rs",
@@ -213,15 +213,19 @@
         "crates/kepik-desktop/src/main.rs",
         "crates/kepik-desktop/src/workspace.rs",
         "crates/kepik-daemon/src/daemon.rs",
-        "crates/kepik-daemon/src/daemon/tests.rs"
+        "crates/kepik-daemon/src/daemon/tests.rs",
+        "crates/kepik-desktop/src/bridge/tests.rs",
+        "crates/kepik-desktop/src/editor.rs",
+        "crates/kepik-core/src/storage/journal.rs"
       ],
       "tests": [
         "conversation::tests::interaction::message_actions_follow_hover_without_reflow_and_copy_original_markdown",
         "conversation::tests::interaction::only_closed_turns_expose_their_prompt_and_last_reply_as_branch_points",
         "bridge::tests::owned_daemon_streams_before_the_provider_can_finish",
-        "daemon::tests::fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end"
+        "daemon::tests::fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end",
+        "storage::journal::tests::history_cut_refuses_a_foreign_append"
       ],
-      "negative_control": "An unknown turn or side must fail without falling back to the full transcript. Suspended turns and intermediate segments cannot offer branches.",
+      "negative_control": "Removing the latest-turn check accepts a stale edit. Removing the locked prefix comparison drops a concurrent append. Unknown branch boundaries and suspended turns must be rejected.",
       "cost": "S",
       "removal_condition": "Replace when shared conversation controls support equally precise, non-destructive history selection."
     },
@@ -629,6 +633,27 @@
       "negative_control": "daemon::tests::mid_turn_refused_chat_negative_control_never_mutates_active_objective proves a refused mid-turn chat leaves the active objective verbatim and emits no reconciliation mutation.",
       "cost": "S",
       "removal_condition": "Remove only when a successor daemon coordination contract preserves explicit mid-turn objective preservation, durable reconciliation history across restarts, and the refused-chat negative control."
+    },
+    {
+      "id": "provider.responses_history",
+      "owner": "kepik-core",
+      "contract": "Keep native Responses replay and its size limit local to one turn. Carry only complete, correlated public exchanges across turns, restarts and branches. Never journal opaque terminal output.",
+      "paths": [
+        "crates/kepik-core/src/provider/stateless.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/tests_cap10.rs",
+        "crates/kepik-core/src/provider.rs",
+        "crates/kepik-daemon/src/daemon/settings.rs"
+      ],
+      "tests": [
+        "engine::tests_cap10::restarted_responses_session_continues_after_parallel_tools_and_failed_turn",
+        "provider::stateless::tests::archived_exchanges_require_closed_matching_pairs_and_never_mask_live_errors",
+        "provider::stateless::tests::stateless_replays_only_bound_calls_in_order",
+        "provider::stateless::tests::archived_parallel_results_follow_ids_not_completion_order"
+      ],
+      "negative_control": "Removing fresh-turn enrollment blocks continuation. Removing the closed-call match admits unbound calls. Copying terminal output to finish metadata leaks the synthetic artifact into the journal.",
+      "cost": "S",
+      "removal_condition": "Remove when provider-supported durable continuation can restore completed tool exchanges without private replay items or duplicate actions."
     }
   ]
 }

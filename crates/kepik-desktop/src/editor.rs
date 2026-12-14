@@ -6,9 +6,18 @@ pub(super) struct Editor {
     pub expanded: bool,
     measured: Vec2,
     reveal: bool,
+    reset_cursor: bool,
 }
 
 impl Editor {
+    pub fn for_edit() -> Self {
+        Self {
+            reveal: true,
+            reset_cursor: true,
+            ..Default::default()
+        }
+    }
+
     pub fn bindings(&self, mut prefs: Preferences) -> Preferences {
         // Expanded editing always reserves Enter for a line break.
         prefs.ctrl_enter |= self.expanded;
@@ -57,6 +66,10 @@ impl Editor {
         ctrl_enter: bool,
         hint: &str,
     ) -> Response {
+        if std::mem::take(&mut self.reset_cursor) {
+            // Clear the undo stack and selection of the previous draft.
+            egui::text_edit::TextEditState::default().store(ui.ctx(), id);
+        }
         let size = ui.available_size();
         let out = emoji::text_edit(ui, draft, |edit| {
             edit.id(id)

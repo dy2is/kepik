@@ -373,27 +373,30 @@ impl Desktop {
             if focused && self.panel.is_none() && !busy && keys.consume_send(ui.ctx()) {
                 send = true;
             }
-            ui.add_enabled_ui(self.submitting.is_none() && !self.send_on_attach, |ui| {
-                ScrollArea::vertical()
-                    .max_height(text.height())
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let hint = if text.width() < 450. {
-                            tr("Message…")
-                        } else if busy {
-                            tr("Write your next message…")
-                        } else {
-                            tr("Ask a question or describe a change…")
-                        };
-                        let response =
-                            self.editor
-                                .edit(ui, id, &mut self.draft, keys.ctrl_enter, hint);
-                        if self.focus && self.panel.is_none() {
-                            response.request_focus();
-                            self.focus = false;
-                        }
-                    });
-            });
+            ui.add_enabled_ui(
+                self.edit_draft.is_none() && self.submitting.is_none() && !self.send_on_attach,
+                |ui| {
+                    ScrollArea::vertical()
+                        .max_height(text.height())
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let hint = if text.width() < 450. {
+                                tr("Message…")
+                            } else if busy {
+                                tr("Write your next message…")
+                            } else {
+                                tr("Ask a question or describe a change…")
+                            };
+                            let response =
+                                self.editor
+                                    .edit(ui, id, &mut self.draft, keys.ctrl_enter, hint);
+                            if self.focus && self.panel.is_none() {
+                                response.request_focus();
+                                self.focus = false;
+                            }
+                        });
+                },
+            );
         });
         let bottom = Rect::from_min_max(
             pos2(r.left() + 14., r.bottom() - 58.),
@@ -401,18 +404,21 @@ impl Desktop {
         );
         area(ui, "actions", bottom, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.add_enabled_ui(!self.send_on_attach && self.submitting.is_none(), |ui| {
-                    if icon(
-                        ui,
-                        t,
-                        ic::PAPERCLIP,
-                        tr("Insert a file reference from this project"),
-                    )
-                    .clicked()
-                    {
-                        self.reference();
-                    }
-                });
+                ui.add_enabled_ui(
+                    self.edit_draft.is_none() && !self.send_on_attach && self.submitting.is_none(),
+                    |ui| {
+                        if icon(
+                            ui,
+                            t,
+                            ic::PAPERCLIP,
+                            tr("Insert a file reference from this project"),
+                        )
+                        .clicked()
+                        {
+                            self.reference();
+                        }
+                    },
+                );
                 let configured = !self.model.is_empty() || self.default_model().is_some();
                 let room = bottom.width();
                 ui.add_enabled_ui(

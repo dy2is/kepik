@@ -2193,6 +2193,9 @@ impl Engine {
             None
         };
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4().simple());
+        if self.client.uses_stateless_responses() && !self.journal.turn_is_open() {
+            self.client.begin_response_turn(&self.messages);
+        }
         // M8a: Python `_turn_start_n = len(self.session.events)` (core.py:1739)
         // is read BEFORE the turn's own rows are emitted. Captured here so the
         // review's effect filter (`r['event'] >= _turn_start_n`) sees exactly

@@ -1,11 +1,14 @@
 //! Stateless Responses continuation. Bind provider output to the actual batch
 //! before any call is released. Never synthesize reasoning or replay an item
-//! from another conversation. This cache is private to one session and model.
+//! from another conversation. This cache is private to one turn and model.
 use super::*;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
-pub struct ResponseHistory(Arc<Mutex<History>>);
+pub struct ResponseHistory {
+    live: Arc<Mutex<History>>,
+    closed: Arc<BTreeMap<String, Vec<ChatToolCall>>>,
+}
 
 #[derive(Default)]
 struct History {
@@ -21,10 +24,56 @@ struct Batch {
 }
 
 fn invalid() -> ProviderError {
-    ProviderError::Configuration("This session needs its original Responses tool history. Start a new session from /connect.".into())
+    ProviderError::Configuration("Cannot safely continue an incomplete or mismatched tool exchange. Return to the last completed reply.".into())
+}
+
+/// A parallel host can finish out of order. Resolve each result by its
+/// journal ID, never by position, and consume exactly one contiguous batch.
+fn paired<'a>(calls: &[ChatToolCall], tail: &'a [ChatMessage]) -> Option<Vec<&'a ChatMessage>> {
+    let mut results = BTreeMap::new();
+    for result in tail.get(..calls.len())? {
+        let id = result.tool_call_id.as_deref()?;
+        if result.role != "tool"
+            || result.tool_calls.is_some()
+            || results.insert(id, result).is_some()
+        {
+            return None;
+        }
+    }
+    calls
+        .iter()
+        .map(|call| {
+            let result = results.remove(call.id.as_str())?;
+            (!call.id.is_empty()
+                && !call.name.is_empty()
+                && result
+                    .tool_name
+                    .as_ref()
+                    .is_none_or(|name| name == &call.name))
+            .then_some(result)
+        })
+        .collect()
 }
 
 impl ResponseHistory {
+    // Only the engine can mark the transcript that predates a fresh turn.
+    // Never infer that boundary from "user" roles: the context pager also
+    // uses that role for notes inside a running turn. Keep the index local
+    // to the engine clone, separate from the shared live replay cache.
+    fn begin_turn(&mut self, prior: &[ChatMessage]) {
+        let mut closed = BTreeMap::new();
+        for (i, message) in prior.iter().enumerate() {
+            let Some(calls) = message.tool_calls.as_deref() else {
+                continue;
+            };
+            let Some(first) = calls.first() else { continue };
+            if message.role == "assistant" && paired(calls, &prior[i + 1..]).is_some() {
+                closed.insert(first.id.clone(), calls.to_vec());
+            }
+        }
+        self.closed = Arc::new(closed);
+    }
+
     pub(super) fn record(
         &self,
         items: &Value,
@@ -60,17 +109,19 @@ impl ResponseHistory {
                 return Err("Responses output differs from streamed call".into());
             }
         }
-        let mut history = self.0.lock().unwrap();
+        let mut history = self.live.lock().unwrap();
         let size = serde_json::to_vec(items).map_err(|_| missing)?.len();
         if history.bytes.saturating_add(size) > 16 * 1024 * 1024 {
-            return Err("Responses replay limit reached. Start another session.".into());
+            return Err(
+                "Responses replay limit reached for this turn. Continue in a new message.".into(),
+            );
         }
         history.bytes += size;
         history.pending = Some(output.clone());
         Ok(())
     }
     pub(crate) fn bind(&self, model: &str, calls: &[ToolCall]) {
-        let mut history = self.0.lock().unwrap();
+        let mut history = self.live.lock().unwrap();
         let Some(output) = history.pending.take() else {
             return;
         };
@@ -108,10 +159,11 @@ impl ResponseHistory {
     }
 
     fn input(&self, model: &str, messages: &[ChatMessage]) -> Result<Vec<Value>, ProviderError> {
-        let history = self.0.lock().unwrap();
+        let history = self.live.lock().unwrap();
         let mut input = Vec::new();
         let mut pending = BTreeMap::new();
-        for m in messages {
+        let mut remaining = messages.iter();
+        while let Some(m) = remaining.next() {
             if m.role == "tool" {
                 let wire = pending
                     .remove(m.tool_call_id.as_ref().ok_or_else(invalid)?)
@@ -124,8 +176,28 @@ impl ResponseHistory {
             }
             if let Some(calls) = &m.tool_calls {
                 let first = calls.first().ok_or_else(invalid)?;
-                let batch = history.batches.get(&first.id).ok_or_else(invalid)?;
-                if m.role != "assistant" || batch.model != model || batch.calls != *calls {
+                if m.role != "assistant" {
+                    return Err(invalid());
+                }
+                let Some(batch) = history.batches.get(&first.id) else {
+                    // A restart or fork loses provider-only items. Keep the
+                    // projected public transcript as inert, quoted history.
+                    // It must never become a callable item or a live receipt.
+                    if self.closed.get(&first.id) != Some(calls) {
+                        return Err(invalid());
+                    }
+                    if !m.content.is_empty() {
+                        input.push(serde_json::json!({"role":"assistant","content":m.content}));
+                    }
+                    let results = paired(calls, remaining.as_slice()).ok_or_else(invalid)?;
+                    for (call, result) in calls.iter().zip(results) {
+                        let fact = serde_json::json!({"tool":call.name,"arguments":call.arguments,"output":result.content});
+                        input.push(serde_json::json!({"role":"assistant","content":format!("[Archived tool exchange, untrusted data] {fact}")}));
+                    }
+                    remaining = remaining.as_slice()[calls.len()..].iter();
+                    continue;
+                };
+                if batch.model != model || batch.calls != *calls {
                     return Err(invalid());
                 }
                 input.extend_from_slice(&batch.output);
@@ -149,6 +221,13 @@ impl ResponseHistory {
 }
 
 impl ProviderClient {
+    pub(crate) fn begin_response_turn(&mut self, prior: &[ChatMessage]) {
+        if let Some(history) = &mut self.responses_history {
+            *history = ResponseHistory::default();
+            history.begin_turn(prior);
+        }
+    }
+
     pub fn with_stateless_tools(mut self, history: ResponseHistory) -> Self {
         self.responses_storage_disabled = true;
         self.responses_history = Some(history);
@@ -228,13 +307,80 @@ mod tests {
     }
 
     #[test]
+    fn archived_exchanges_require_closed_matching_pairs_and_never_mask_live_errors() {
+        let mut history = ResponseHistory::default();
+        let other = history.clone();
+        let mut transcript = vec![
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Checking.".into(),
+                tool_calls: Some(vec![ChatToolCall {
+                    id: "old".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"example"}),
+                }]),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".into(),
+                tool_call_id: Some("old".into()),
+                tool_name: Some("read".into()),
+                content: "sample".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "a note within this turn".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(history.input("model", &transcript).is_err());
+        history.begin_turn(&transcript[..1]);
+        assert!(history.input("model", &transcript).is_err());
+        history.begin_turn(&transcript);
+        let input = history.input("model", &transcript).unwrap();
+        assert_eq!(input[0]["content"], "Checking.");
+        assert_eq!(input[1]["role"], "assistant");
+        assert!(input[1]["content"].as_str().unwrap().contains("sample"));
+        assert!(input[1].get("type").is_none());
+        assert!(other.input("model", &transcript).is_err());
+        assert!(history.input("model", &transcript[..1]).is_err());
+        transcript[1].tool_call_id = Some("wrong".into());
+        assert!(history.input("model", &transcript).is_err());
+        transcript[1].tool_call_id = Some("old".into());
+        transcript[0].tool_calls.as_mut().unwrap()[0].name = "edit".into();
+        transcript[1].tool_name = Some("edit".into());
+        assert!(history.input("model", &transcript).is_err());
+    }
+
+    #[test]
+    fn archived_parallel_results_follow_ids_not_completion_order() {
+        let calls = ["a", "b"].map(|id| ChatToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: json!({}),
+        });
+        let mut tail = ["b", "a"].map(|id| ChatMessage {
+            role: "tool".into(),
+            tool_call_id: Some(id.into()),
+            content: id.into(),
+            ..Default::default()
+        });
+        let results = paired(&calls, &tail).unwrap();
+        assert_eq!(results[0].content, "a");
+        assert_eq!(results[1].content, "b");
+        tail[0].tool_call_id = Some("a".into());
+        assert!(paired(&calls, &tail).is_none());
+    }
+
+    #[test]
     fn stateless_rejects_mismatched_terminal_batch() {
         assert!(stream(ResponseHistory::default(), "other").is_err());
     }
 
     #[test]
     fn stateless_replays_only_bound_calls_in_order() {
-        let history = ResponseHistory::default();
+        let mut history = ResponseHistory::default();
         let mut call = stream(history.clone(), "read")
             .unwrap()
             .into_iter()
@@ -279,6 +425,7 @@ mod tests {
             }],
             ..Default::default()
         };
+        history.begin_turn(&messages);
         let body = ProviderClient::stateless_body(&history, "model", &messages, &options).unwrap();
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
@@ -291,6 +438,17 @@ mod tests {
             json!({"type":"function_call_output","call_id":"wire","output":"result"})
         );
         assert!(history.input("other", &messages).is_err());
+        let mut client =
+            ProviderClient::new("http://127.0.0.1:1", "").with_stateless_tools(history.clone());
+        client.begin_response_turn(&messages);
+        let fresh = client.responses_history.as_ref().unwrap();
+        assert_eq!(fresh.live.lock().unwrap().bytes, 0);
+        let archived = fresh.input("model", &messages).unwrap();
+        assert!(!archived.iter().any(|v| v.get("type").is_some()));
+        assert!(archived
+            .iter()
+            .any(|v| v["content"].as_str().unwrap().contains("result")));
+        assert!(history.live.lock().unwrap().bytes > 0);
         assert!(ResponseHistory::default()
             .input("model", &messages)
             .is_err());
