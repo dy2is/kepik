@@ -88,7 +88,20 @@ mod platform {
                     .GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
                     .map_err(io::Error::other)?;
                 let end = buf.iter().position(|&n| n == 0).unwrap_or(buf.len());
-                if PathBuf::from(OsString::from_wide(&buf[..end])) == destination {
+                let stored = PathBuf::from(OsString::from_wide(&buf[..end]));
+                if stored == destination {
+                    return Ok(());
+                }
+                // Shell may expand an 8.3 component (e.g. RUNNER~1). Only
+                // expand our known local target. Never follow a stored path.
+                let count = windows::Win32::Storage::FileSystem::GetLongPathNameW(
+                    PCWSTR(target.as_ptr()),
+                    Some(&mut buf),
+                ) as usize;
+                if count > 0
+                    && count < buf.len()
+                    && stored == PathBuf::from(OsString::from_wide(&buf[..count]))
+                {
                     return Ok(());
                 }
                 Err(io::ErrorKind::AlreadyExists.into())
@@ -109,6 +122,19 @@ mod platform {
         let _apartment = Apartment;
         create_link(&target, &link).unwrap();
         create_link(&target, &link).unwrap();
+        // Exercise an alias on volumes where short names are enabled.
+        let mut alias = vec![0u16; 32768];
+        let input = wide(&target);
+        // SAFETY: input and output buffers remain live for this call.
+        let n = unsafe {
+            windows::Win32::Storage::FileSystem::GetShortPathNameW(
+                PCWSTR(input.as_ptr()),
+                Some(&mut alias),
+            )
+        } as usize;
+        if n > 0 && n < alias.len() {
+            create_link(&PathBuf::from(OsString::from_wide(&alias[..n])), &link).unwrap();
+        }
         let previous = std::fs::read(&link).unwrap();
         assert_eq!(
             create_link(&temp.path().join("other.txt"), &link)

@@ -20,15 +20,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate version and build with the pinned Rust toolchain
-        shell: pwsh
-        run: |
-          try {
-            ./release/New-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview"
-          } catch {
-            Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
-            throw
-          }
       - name: Enable and update Defender on the temporary runner
         shell: powershell
         run: |
@@ -45,13 +36,26 @@ jobs:
             if ($preferences.ExclusionPath -or $preferences.ExclusionExtension -or $preferences.ExclusionProcess -or $preferences.DisableArchiveScanning) {
               throw 'Runner still has antivirus exclusions or archive scanning is unavailable.'
             }
-            Update-MpSignature -UpdateSource MMPC
+            try { Update-MpSignature -UpdateSource MMPC }
+            catch { Update-MpSignature -UpdateSource MicrosoftUpdateServer }
+            for ($i = 0; $i -lt 12 -and !(Get-MpComputerStatus).RealTimeProtectionEnabled; $i++) {
+              Start-Sleep -Seconds 5
+            }
             $s = Get-MpComputerStatus
             if (!$s.RealTimeProtectionEnabled -or !$s.AntivirusEnabled -or $s.DefenderSignaturesOutOfDate) {
               throw "Defender not ready. AV=$($s.AntivirusEnabled) RTP=$($s.RealTimeProtectionEnabled) outdated=$($s.DefenderSignaturesOutOfDate)"
             }
           } catch {
             Write-Host "::error::$($_.Exception.Message)"
+            throw
+          }
+      - name: Validate version and build with the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          try {
+            ./release/New-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview"
+          } catch {
+            Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
             throw
           }
       - name: Check archive contents and scan each binary and the ZIP

@@ -4,7 +4,7 @@
 2. Extract the entire ZIP into a new folder. Close any running Kepik instances.
 3. Run **KepikSetup.exe** next to the extracted **app** folder. Review the destination, then install, update or repair.
 
-Settings now keep the controls still when switching pages. Setup guides you back to the full ZIP if the bundled files cannot be verified.
+Settings now keep the controls still when switching pages. Windows shortcuts now recognize short folder names on repeat installations. Setup guides you back to the full ZIP if the bundled files cannot be verified.
 
 This preview has GitHub build provenance and SHA-256 checksums. The executables have **no Windows Authenticode publisher signature**. Windows may show a warning. Keep protection enabled and stop if a security alert appears. This manual preview is separate from signed Stable and Nightly updates.
 

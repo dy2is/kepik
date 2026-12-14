@@ -152,6 +152,7 @@
         "crates/kepik-setup/src/ui.rs"
       ],
       "tests": [
+        "native::platform::shortcut_creation_is_repeatable_and_keeps_other_links",
         "install::tests::fresh_current_update_repair_preserves_unrelated_files",
         "install::tests::failed_publish_restores_existing_files_and_removes_new_ones",
         "discovery_tests::discovery_prefers_the_last_valid_custom_install_then_the_local_install",
