@@ -272,10 +272,13 @@ fn real_bwrap_refuses_live_loopback_and_has_no_private_network_route() {
 command -v timeout >/dev/null
 test "$(readlink /proc/self/ns/net)" != {host_net}
 test "$(readlink /proc/self/ns/pid)" != {host_pid}
-# There must be no IPv4 route (only the header) or IPv6 default route.
+# IPv4 must contain only the header. IPv6 may contain loopback routes.
 test "$(wc -l < /proc/net/route)" -eq 1
-# Loopback's built-in IPv6 rows are expected; no route may use another interface.
-awk 'NR > 0 && $NF != "lo" {{ bad = 1 }} END {{ exit bad }}' /proc/net/ipv6_route
+# Ubuntu's awk can point through /etc/alternatives, which is intentionally
+# absent here. Use the existing Bash interpreter and fail on a missing table.
+while read -r -a fields; do
+  [[ "${{fields[-1]}}" == lo ]] || {{ echo "non-loopback IPv6 route" >&2; exit 41; }}
+done < /proc/net/ipv6_route
 for host in 127.0.0.1 ::1 10.0.0.1 172.16.0.1 192.168.1.1 169.254.169.254 100.64.0.1 fc00::1 fe80::1; do
   if timeout 2 /bin/bash -c 'exec 3<>/dev/tcp/$1/$2' -- "$host" {port} 2>/dev/null; then
     exit 42

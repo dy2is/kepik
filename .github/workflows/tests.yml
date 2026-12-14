@@ -9,7 +9,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install sandbox test dependencies
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap gawk
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - name: Install the pinned Rust toolchain
         # rustup reads rust-toolchain.toml (channel + rustfmt/clippy) so CI
         # cannot drift to an unpinned stable channel.
@@ -23,7 +23,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace --locked --no-fail-fast 2>&1 | awk '
-            { print }
+            { print; fflush() }
             /^     Running / { suite = $2 == "unittests" ? $3 : $2 }
             /^test [[:alnum:]_:.-]+ \.\.\. FAILED$/ {
               print "::error title=Rust test failed::" suite " " $2
