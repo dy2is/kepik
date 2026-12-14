@@ -269,7 +269,10 @@ impl Desktop {
             let y = bottom - edit_h - 6.;
             let history = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), y - 8.));
             area(ui, "transcript", history, |ui| {
-                self.conversation.show(ui, &t)
+                let available = self.online && !self.locked() && self.panel.is_none();
+                if let Some(action) = self.conversation.show(ui, &t, available) {
+                    self.branch(action);
+                }
             });
             y
         };

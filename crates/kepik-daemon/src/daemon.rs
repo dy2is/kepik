@@ -84,6 +84,7 @@ pub(crate) const NOT_ATTACHED_CODE: &str = "not_attached";
 /// attached to the target session.
 pub(crate) const SESSION_MUTATING_METHODS: &[&str] = &[
     "chat",
+    "fork_at_turn",
     "queue",
     "queue_edit",
     "queue_cancel",
@@ -1097,7 +1098,10 @@ impl Daemon {
                     request.method
                 ),
             ),
-            "fork" => match self.fork_session(&request.params).await {
+            "fork" | "fork_at_turn" => match self
+                .fork_session(&request.params, request.method == "fork_at_turn")
+                .await
+            {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err((code, message)) => RpcResponse::failure(&request, code, message),
             },
@@ -1956,7 +1960,11 @@ impl Daemon {
         Ok(())
     }
 
-    async fn fork_session(&self, params: &Value) -> Result<Value, (&'static str, String)> {
+    async fn fork_session(
+        &self,
+        params: &Value,
+        at_turn: bool,
+    ) -> Result<Value, (&'static str, String)> {
         let source_session_id = session_id_from(params, "fork")
             .map_err(|err| ("fork", err.to_string()))?
             .to_owned();
@@ -1970,9 +1978,18 @@ impl Daemon {
             .open_client_journal(&source_session_id)
             .map_err(|err| ("fork", err.to_string()))?;
         source.refresh().map_err(|err| ("fork", err.to_string()))?;
+        let boundary = if at_turn {
+            if source.turn_is_open() {
+                return Err(("fork", "Finish the current turn before branching.".into()));
+            }
+            let events = source.read_all().map_err(|e| ("fork", e.to_string()))?;
+            Some(message_boundary(&events, params)?)
+        } else {
+            None
+        };
         let new_session_id = format!("sess_{}", uuid::Uuid::new_v4().simple());
         let child = source
-            .fork(&new_session_id, None)
+            .fork(&new_session_id, boundary)
             .map_err(|err| ("fork", err.to_string()))?;
         let copied_events = child
             .read_all()
@@ -5000,6 +5017,50 @@ struct TurnTruncateOutcome {
     removed_turns: usize,
     remaining_events: usize,
     file_mutations_present: bool,
+}
+
+// A branch is always a prefix of completed turns, even when a client
+// selected a reply containing several tool calls or streamed segments.
+fn message_boundary(
+    events: &[kepik_core::journal::JournalEvent],
+    params: &Value,
+) -> Result<usize, (&'static str, String)> {
+    let invalid = || {
+        (
+            "fork",
+            "Select a completed turn in this conversation.".to_owned(),
+        )
+    };
+    let turn = params["turn_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?;
+    let mut starts = events.iter().enumerate().filter(|(_, event)| {
+        event.kind() == Some("turn_start")
+            && event.get("turn_id").and_then(Value::as_str) == Some(turn)
+    });
+    let (start, _) = starts.next().ok_or_else(invalid)?;
+    if starts.next().is_some() {
+        return Err(invalid());
+    }
+    let (offset, end) = events[start + 1..]
+        .iter()
+        .enumerate()
+        .find(|(_, e)| matches!(e.kind(), Some("turn_start" | "turn_end" | "turn_suspend")))
+        .ok_or_else(invalid)?;
+    if end.kind() != Some("turn_end")
+        || end
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != turn)
+    {
+        return Err(invalid());
+    }
+    match params["boundary"].as_str() {
+        Some("before") => Ok(start),
+        Some("after") => Ok(start + offset + 2),
+        _ => Err(invalid()),
+    }
 }
 
 fn turn_start_indices(events: &[kepik_core::journal::JournalEvent]) -> Vec<usize> {

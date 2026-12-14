@@ -127,6 +127,7 @@ struct Desktop {
     opening: Option<u64>,
     submitting: Option<u64>,
     send_on_attach: bool,
+    branch_draft: Option<String>,
     stopping: bool,
     close: bool,
 }
@@ -181,6 +182,7 @@ impl Desktop {
             opening: None,
             submitting: None,
             send_on_attach: false,
+            branch_draft: None,
             stopping: false,
             close: false,
         }
@@ -270,6 +272,28 @@ impl Desktop {
         self.opening = self.request("attach", json!({"session_id":id}));
         self.panel = None;
     }
+    fn branch(&mut self, action: conversation::Branch) {
+        if self.locked() || !self.online || self.conversation.blocked() || self.session.is_empty() {
+            return;
+        }
+        let boundary = if action.draft.is_some() {
+            "before"
+        } else {
+            "after"
+        };
+        self.opening = self.request(
+            "fork_at_turn",
+            json!({
+                "session_id": self.session, "turn_id": action.turn, "boundary": boundary,
+            }),
+        );
+        if self.opening.is_some() {
+            self.branch_draft = action.draft;
+            self.send_on_attach = false;
+            self.carry_draft = false;
+        }
+    }
+
     fn submit(&mut self) {
         if !self.online
             || self.locked()
@@ -417,7 +441,34 @@ impl Desktop {
             self.handle_settings(id, result);
             return;
         }
-        if matches!(method, "attach" | "new") && self.opening.take() != Some(id) {
+        if matches!(method, "attach" | "new" | "fork_at_turn") {
+            if self.opening != Some(id) {
+                return;
+            }
+            self.opening = None;
+        }
+        if method == "fork_at_turn" {
+            let draft = self.branch_draft.take();
+            match result {
+                Ok(v) => {
+                    let Some(child) = v["session_id"].as_str().filter(|id| {
+                        !id.is_empty()
+                            && *id != self.session
+                            && v["source_session_id"] == self.session
+                    }) else {
+                        self.error = tr("Could not open this branch.").into();
+                        return;
+                    };
+                    if let Some(text) = draft {
+                        // Only the child receives the edit. The original draft
+                        // stays in the composer until attach succeeds.
+                        self.drafts.insert(child.to_owned(), text);
+                    }
+                    self.attach(child);
+                    self.refresh_sessions();
+                }
+                Err(e) => self.error = e,
+            }
             return;
         }
         if method == "chat" && self.submitting.take() != Some(id) {
@@ -448,6 +499,13 @@ impl Desktop {
             }
             "sessions" => {
                 self.sessions = v["sessions"].as_array().cloned().unwrap_or_default();
+                for session in &mut self.sessions {
+                    if session["branched"] == true {
+                        if let Some(title) = session["title"].as_str() {
+                            session["title"] = json!(format!("{} · {title}", tr("Branch")));
+                        }
+                    }
+                }
                 // Unsent drafts have no journal prompt. Keep them reachable until sent or cleared.
                 for (id, text) in &self.drafts {
                     if !self.sessions.iter().any(|entry| entry["session_id"] == *id) {
@@ -544,6 +602,7 @@ impl Desktop {
                     self.online = false;
                     self.offline = true;
                     self.opening = None;
+                    self.branch_draft = None;
                     self.submitting = None;
                     self.send_on_attach = false;
                     self.accounts = Accounts::default();

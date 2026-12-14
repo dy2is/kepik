@@ -337,6 +337,7 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
         .request("chat", json!({"session_id":sid,"text":"stream test"}))
         .unwrap();
     let mut text = String::new();
+    let mut turn = Value::Null;
     loop {
         match receive(&b) {
             Notice::Response { id, result, .. } if id == req => {
@@ -344,6 +345,9 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
             }
             Notice::Frame(v) => {
                 view.frame(&v);
+                if v["event"] == "turn_start" {
+                    turn = v["turn_id"].clone();
+                }
                 if v["event"] == "text" {
                     text.push_str(v["text"].as_str().unwrap());
                     if text == "First" {
@@ -361,4 +365,33 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
     assert_eq!(text, "First second");
     assert!(!view.busy());
     peer.join().unwrap();
+    assert!(turn.is_string());
+    assert_eq!(view.branch_count(), 2);
+    for (boundary, expected) in [("before", 0), ("after", 1)] {
+        let child = rpc(
+            &b,
+            "fork_at_turn",
+            json!({"session_id":sid,"turn_id":turn,"boundary":boundary}),
+        )
+        .unwrap();
+        assert_ne!(&child["session_id"], sid);
+        let snap = rpc(&b, "attach", json!({"session_id":child["session_id"]})).unwrap();
+        view.attach(&snap);
+        assert_eq!(view.branch_count(), expected * 2);
+        let events = snap["replay"].as_array().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e["event"] == "user").count(),
+            expected
+        );
+        assert_eq!(
+            events.iter().filter(|e| e["event"] == "turn_end").count(),
+            expected
+        );
+        let original = rpc(&b, "attach", json!({"session_id":sid})).unwrap();
+        assert!(original["replay"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "user" && e["text"] == "stream test"));
+    }
 }

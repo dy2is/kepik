@@ -8550,6 +8550,64 @@ async fn fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end() {
     assert_eq!(agent["subagents_enabled"], true);
     assert_eq!(agent["protocol"], kepik_types::PROTOCOL);
 
+    // Message actions must never copy the next turn or change the source.
+    for (turn, boundary, expected) in [
+        ("t1", "before", 0),
+        ("t1", "after", 1),
+        ("t2", "before", 1),
+        ("t2", "after", 2),
+    ] {
+        let branch = rpc(
+            &daemon,
+            "fork_at_turn",
+            json!({"session_id":session_id,"turn_id":turn,"boundary":boundary}),
+        )
+        .await
+        .result
+        .unwrap();
+        let id = branch["session_id"].as_str().unwrap();
+        assert_ne!(id, session_id);
+        let history = rpc(&daemon, "history", json!({"session_id":id}))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(history["total_turns"], expected);
+        let events = Journal::open_existing(root.path(), id)
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind() == Some("turn_end"))
+                .count(),
+            expected as usize
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| e.get("text") == Some(&json!("second reply"))),
+            expected == 2
+        );
+    }
+    for (turn, boundary) in [("missing", "after"), ("t1", "unknown")] {
+        assert!(rpc(
+            &daemon,
+            "fork_at_turn",
+            json!({"session_id":session_id,"turn_id":turn,"boundary":boundary})
+        )
+        .await
+        .error
+        .is_some());
+    }
+    assert_eq!(
+        rpc(&daemon, "history", json!({"session_id":session_id}))
+            .await
+            .result
+            .unwrap()["total_turns"],
+        2
+    );
+
     // 4. fork copies all events into a new sess_* session and attach works on it.
     let forked = rpc(&daemon, "fork", json!({"session_id": session_id}))
         .await

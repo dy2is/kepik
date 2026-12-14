@@ -7,6 +7,12 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, PartialEq)]
+pub struct Branch {
+    pub turn: String,
+    pub draft: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Conversation {
     session: String,
@@ -20,6 +26,7 @@ pub struct Conversation {
     pending_gates: HashSet<String>,
     seen: HashSet<String>,
     rows: Vec<Row>,
+    branch_points: HashMap<usize, String>,
     activities: HashMap<(bool, String), usize>,
     streaming: Option<usize>,
     jump: bool,
@@ -108,6 +115,11 @@ fn gate_id(event: &Value) -> &str {
 }
 
 impl Conversation {
+    #[cfg(test)]
+    pub(crate) fn branch_count(&self) -> usize {
+        self.branch_points.len()
+    }
+
     pub fn configure(&mut self, smooth_streaming: bool, show_reasoning: bool, expand_tools: bool) {
         if self.options.expand_tools != expand_tools {
             for row in &mut self.rows {
@@ -272,6 +284,18 @@ impl Conversation {
                 }
             }
             "turn_end" | "turn_suspend" => {
+                if kind == "turn_end" {
+                    if let Some(id) = self.turn.as_ref().filter(|s| !s.is_empty()) {
+                        let rows = &self.rows[self.turn_start..];
+                        let prompt = rows.iter().position(|row| matches!(row, Row::User(_)));
+                        let reply = rows
+                            .iter()
+                            .rposition(|row| matches!(row,Row::Assistant(s) if !s.is_empty()));
+                        for i in [prompt, reply].into_iter().flatten() {
+                            self.branch_points.insert(self.turn_start + i, id.clone());
+                        }
+                    }
+                }
                 self.running = false;
                 self.ended = true;
                 self.finish_pending();

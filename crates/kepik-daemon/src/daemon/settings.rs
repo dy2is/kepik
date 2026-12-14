@@ -393,7 +393,14 @@ impl Daemon {
                     .and_then(|e| e.get("ts"))
                     .and_then(Value::as_f64)
                     .unwrap_or_default();
-                recent.push((ts, session));
+                let branched = events.iter().any(|e| {
+                    e.kind() == Some("meta") && e.get("parent").is_some_and(Value::is_string)
+                });
+                let mut entry = json!(session);
+                if branched {
+                    entry["branched"] = json!(true);
+                }
+                recent.push((ts, entry));
             }
             recent.sort_by(|a, b| b.0.total_cmp(&a.0));
             return Ok(json!({"sessions":recent.into_iter().map(|(_,s)|s).collect::<Vec<_>>()}));

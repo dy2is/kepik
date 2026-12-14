@@ -16,7 +16,9 @@ mod prose;
 pub(super) use motion::Ink;
 
 impl Conversation {
-    pub fn show(&mut self, ui: &mut Ui, theme: &Theme) {
+    pub fn show(&mut self, ui: &mut Ui, theme: &Theme, can_branch: bool) -> Option<super::Branch> {
+        let mut branch = None;
+        let can_branch = can_branch && !self.running && !self.blocked();
         let t = *theme;
         let animate = self.options.smooth && t.motion && self.running && !self.blocked();
         self.ink
@@ -44,15 +46,28 @@ impl Conversation {
                                 }
                                 let first = i == 0 || !matches!(self.rows[i - 1], Row::Activity(_));
                                 let last = !matches!(self.rows.get(i + 1), Some(Row::Activity(_)));
+                                let point = self.branch_points.get(&i).filter(|_| can_branch);
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
-                                    Row::User(s) => user(ui, t, s),
+                                    Row::User(s) => {
+                                        let bubble = user(ui, t, s);
+                                        if let Some(b) = actions(ui, t, bubble, s, true, point) {
+                                            branch = Some(b);
+                                        }
+                                    }
                                     Row::Assistant(s) if !s.is_empty() => {
+                                        let top = ui.cursor().top();
                                         if self.streaming == Some(i) && animate {
                                             prose::live_answer(ui, t, s, &self.ink);
                                         } else {
                                             prose::answer(ui, t, s);
                                         }
-                                        ui.add_space(10.);
+                                        let message = Rect::from_min_max(
+                                            pos2(ui.max_rect().left(), top),
+                                            pos2(ui.max_rect().right(), ui.cursor().top()),
+                                        );
+                                        if let Some(b) = actions(ui, t, message, s, false, point) {
+                                            branch = Some(b);
+                                        }
                                     }
                                     Row::Assistant(_) => {}
                                     Row::Summary { text, open } => summary(ui, t, text, open),
@@ -103,7 +118,99 @@ impl Conversation {
                 });
             }
         }
+        branch
     }
+}
+
+// Reserve the same space at rest and on hover. The message and the
+// buttons share a single hit region, including the small gap between them.
+fn actions(
+    ui: &mut Ui,
+    t: Theme,
+    message: Rect,
+    text: &str,
+    mine: bool,
+    turn: Option<&String>,
+) -> Option<super::Branch> {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+    let width = if turn.is_some() { 68. } else { 34. };
+    let left = if mine {
+        row.right() - width
+    } else {
+        row.left()
+    };
+    let bar = Rect::from_min_size(pos2(left, row.top()), vec2(width, row.height()));
+    let bounds = message.union(bar);
+    if !ui.is_rect_visible(bounds) {
+        return None;
+    }
+    let hover = ui.rect_contains_pointer(bounds);
+    let id = ui.id().with("message-actions");
+    let now = ui.input(|i| i.time);
+    let copied = ui
+        .data(|d| d.get_temp::<f64>(id))
+        .is_some_and(|until| now < until);
+    let alpha = if t.motion {
+        ui.ctx()
+            .animate_bool_with_time(id.with("hover"), hover, 0.1)
+    } else if hover {
+        1.
+    } else {
+        0.
+    };
+    for second in [false, true] {
+        if second && turn.is_none() {
+            break;
+        }
+        let (glyph, tip) = match (second, mine, copied) {
+            (false, _, true) => (icon::CHECK, tr("Copied")),
+            (false, _, false) => (icon::COPY, tr("Copy")),
+            (true, true, _) => (icon::PENCIL_SIMPLE, tr("Edit in a new branch")),
+            (true, false, _) => (icon::GIT_BRANCH, tr("Continue in a new branch")),
+        };
+        let r = Rect::from_min_size(
+            bar.min + vec2(if second { 34. } else { 0. }, 0.),
+            vec2(34., 34.),
+        );
+        let button = ui
+            .interact(r, id.with(second), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
+        // Tab focus is the keyboard equivalent of hovering the message.
+        let focus = button.has_focus();
+        let opacity = if focus { 1. } else { alpha };
+        if opacity > 0. {
+            let hot = button.hovered() || focus;
+            let p = ui.painter();
+            if hot {
+                p.rect_filled(r.shrink(1.), 16, t.high.gamma_multiply(opacity));
+            }
+            let ink = if hot || (!second && copied) {
+                t.primary
+            } else {
+                t.muted
+            };
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                symbol(18.),
+                ink.gamma_multiply(opacity),
+            );
+        }
+        if button.on_hover_text(tip).clicked() {
+            if second {
+                return Some(super::Branch {
+                    turn: turn?.clone(),
+                    draft: mine.then(|| text.to_owned()),
+                });
+            }
+            ui.ctx().copy_text(text.to_owned());
+            ui.data_mut(|d| d.insert_temp(id, now + 1.4));
+            ui.ctx().request_repaint_after(Duration::from_millis(1410));
+        }
+    }
+    None
 }
 
 fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
@@ -196,7 +303,7 @@ fn plain(ui: &mut Ui, text: &str, font_id: FontId, height: f32, color: Color32) 
     );
 }
 
-fn user(ui: &mut Ui, t: Theme, prompt: &str) {
+fn user(ui: &mut Ui, t: Theme, prompt: &str) -> Rect {
     let narrow = ui.available_width() < 500.;
     ui.add_space(if narrow { 0. } else { 10. });
     let width = (ui.available_width() * 0.84 - 36.).max(1.);
@@ -213,9 +320,11 @@ fn user(ui: &mut Ui, t: Theme, prompt: &str) {
             .show(ui, |ui| {
                 ui.set_max_width(width);
                 plain(ui, prompt, FontId::proportional(16.), 24., t.on_accent);
-            });
-    });
-    ui.add_space(if narrow { 8. } else { 16. });
+            })
+            .response
+            .rect
+    })
+    .inner
 }
 
 fn notice(ui: &mut Ui, color: Color32, glyph: &str, text: &str) {

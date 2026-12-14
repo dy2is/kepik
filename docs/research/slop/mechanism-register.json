@@ -203,6 +203,29 @@
       "removal_condition": "Remove when an equivalent project-scoped transport owns window lifetime, account isolation and prompt projection."
     },
     {
+      "id": "desktop.message_actions",
+      "owner": "kepik-desktop",
+      "contract": "Reveal copy and branch controls without moving text. Create an independent conversation at a completed turn boundary and never submit an edited draft automatically.",
+      "paths": [
+        "crates/kepik-desktop/src/conversation.rs",
+        "crates/kepik-desktop/src/conversation/render.rs",
+        "crates/kepik-desktop/src/conversation/tests/interaction.rs",
+        "crates/kepik-desktop/src/main.rs",
+        "crates/kepik-desktop/src/workspace.rs",
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs"
+      ],
+      "tests": [
+        "conversation::tests::interaction::message_actions_follow_hover_without_reflow_and_copy_original_markdown",
+        "conversation::tests::interaction::only_closed_turns_expose_their_prompt_and_last_reply_as_branch_points",
+        "bridge::tests::owned_daemon_streams_before_the_provider_can_finish",
+        "daemon::tests::fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end"
+      ],
+      "negative_control": "An unknown turn or side must fail without falling back to the full transcript. Suspended turns and intermediate segments cannot offer branches.",
+      "cost": "S",
+      "removal_condition": "Replace when shared conversation controls support equally precise, non-destructive history selection."
+    },
+    {
       "id": "desktop.conversation",
       "owner": "kepik-desktop",
       "contract": "Reconcile replay and live updates without inventing tool success, duplicating accepted text or carrying activity across sessions.",

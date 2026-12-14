@@ -178,6 +178,7 @@ fn long_paths_code_and_responses_stay_inside_the_reading_pane() {
                 c.show(
                     ui,
                     &crate::design::Theme::new(egui::Color32::BLUE, false, false),
+                    true,
                 );
                 assert!(
                     ui.min_rect().right() <= max.right() + 1.,

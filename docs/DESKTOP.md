@@ -14,6 +14,12 @@ Choose system language, French or English, select light or dark appearance, redu
 
 Desktop preferences live in the Kepik config directory in `desktop.json`. The daemon handles connection storage separately. The step limit applies to subsequent turns for the current daemon lifetime. One step can issue multiple tool calls.
 
+## Message actions
+
+Hover over a message or tab to its controls. **Copy** keeps the original Markdown. The pencil under your prompt opens the text as an unsent draft in a new branch just before that turn. The branch icon under a final reply starts a separate conversation including that reply. The original conversation and its draft stay available. Branches share the same project files. Branching does not undo file changes.
+
+During a turn or while disconnected, you can still copy text. Branching requires a completed turn and a matching daemon.
+
 ## Settings, shortcuts and reasoning
 
 Open the question mark in the title strip or press **F1** for a searchable reference. **Edit shortcuts** opens the same editor as Settings. Each of the six configurable actions accepts Ctrl with a letter, optionally Shift, or F2 through F9. Editing keys, F1, Escape, zoom and Enter behavior remain separate. Press Escape to cancel recording. Duplicate assignments leave the old mapping intact. Reset shortcuts affects only those six actions. The design separates discovery as in [Slack](https://slack.com/help/articles/201374536-Slack-keyboard-shortcuts1) from remapping as in [VS Code](https://code.visualstudio.com/docs/configure/keybindings).
