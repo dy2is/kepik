@@ -27,45 +27,32 @@ pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
     .clicked()
 }
 
-// Panels at the same origin share a frame. Only incoming content moves.
+// Keep the navigation targets still. Rapid backtracking should not pulse.
 #[derive(Clone, Copy)]
-struct Slide {
+struct PageFade {
     page: Id,
-    depth: u8,
-    at: f64,
-    direction: f32,
+    start: Option<f64>,
 }
 
-fn transition(ctx: &Context, page: Id, depth: u8, enabled: bool) -> (f32, f32) {
-    let id = Id::new("settings-slide");
+fn transition(ctx: &Context, page: Id, enabled: bool) -> f32 {
+    let id = Id::new("settings-fade");
     let now = ctx.input(|i| i.time);
-    let slide = ctx.data_mut(|d| {
-        let old = d.get_temp::<Slide>(id);
-        let current = match old {
-            Some(prev) if prev.page == page => prev,
-            Some(prev) => Slide {
-                page,
-                depth,
-                at: now,
-                direction: if depth < prev.depth { -1. } else { 1. },
-            },
-            None => Slide {
-                page,
-                depth,
-                at: now - 1.,
-                direction: 1.,
-            },
+    let elapsed = ctx.data_mut(|d| {
+        let start = match d.get_temp::<PageFade>(id) {
+            None => None,
+            Some(_) if !enabled => None,
+            Some(old) if old.page == page => old.start,
+            Some(old) if old.start.is_some_and(|t| now - t < 0.14) => None,
+            Some(_) => Some(now),
         };
-        d.insert_temp(id, current);
-        current
+        d.insert_temp(id, PageFade { page, start });
+        start.map(|t| now - t)
     });
-    let x = ((now - slide.at) / 0.22).clamp(0., 1.) as f32;
-    if !enabled || x >= 1. {
-        return (0., 1.);
-    }
+    let Some(elapsed) = elapsed.filter(|&t| t < 0.14) else {
+        return 1.;
+    };
     ctx.request_repaint();
-    let remaining = (1. - x).powi(3);
-    (slide.direction * 32. * remaining, 1. - 0.85 * remaining)
+    1. - 0.25 * (1. - (elapsed / 0.14).max(0.) as f32).powi(2)
 }
 
 impl Desktop {
@@ -125,7 +112,7 @@ impl Desktop {
         }
         if k <= 0.001 && self.panel.is_none() {
             self.closing_panel = None;
-            ctx.data_mut(|d| d.remove::<Slide>(Id::new("settings-slide")));
+            ctx.data_mut(|d| d.remove::<PageFade>(Id::new("settings-fade")));
         }
         let Some(panel) = self.panel.or(self.closing_panel) else {
             return;
@@ -139,7 +126,7 @@ impl Desktop {
             .fill(t.surface.gamma_multiply(k))
             .inner_margin(22);
         let id = Id::new("preferences");
-        let offset = vec2(0., (1. - k) * 34.);
+        let offset = vec2(0., (1. - k) * 9.);
         let depth = match panel {
             Panel::Settings | Panel::Help | Panel::History | Panel::Exit | Panel::Effort => 0,
             Panel::Models => u8::from(self.picker.source.is_some()),
@@ -149,7 +136,7 @@ impl Desktop {
             _ => 1,
         };
         let page = Id::new((panel, depth, self.accounts.entry.is_some()));
-        let (shift, alpha) = transition(ctx, page, depth, t.motion);
+        let alpha = transition(ctx, page, t.motion);
         let before = self.prefs;
         let modal = Modal::new(id)
             .area(Modal::default_area(id).fade_in(false).anchor(Align2::CENTER_CENTER,offset))
@@ -163,9 +150,8 @@ impl Desktop {
                     ui.set_height(h + 64.);
                 }
                 let bounds=ui.max_rect();
-                ui.scope_builder(UiBuilder::new().id_salt(page).max_rect(bounds.translate(vec2(shift,0.))),|ui|{
+                ui.scope_builder(UiBuilder::new().id_salt(page).max_rect(bounds),|ui|{
                 ui.set_clip_rect(ui.clip_rect().intersect(bounds.expand(3.)));
-                ui.set_opacity(k*alpha);
                 let name = match panel {
                     Panel::Models => tr("Choose a model"),
                     Panel::Settings => tr("Settings"),
@@ -194,6 +180,7 @@ impl Desktop {
                     });
                 });
                 ui.add_space(12.);
+                ui.set_opacity(k * alpha);
                 match panel {
                     Panel::Settings|Panel::Display|Panel::Chat|Panel::Project|Panel::Help|Panel::Keys|Panel::Effort => {
                         ScrollArea::vertical().id_salt(page).max_height(h).auto_shrink([false,true]).show(ui,|ui|{
@@ -655,5 +642,32 @@ mod tests {
         assert!(!rows.iter().any(|p| p.id == "forget_router"));
         assert!(rows.iter().any(|p| p.id == "go" && p.manual && p.key));
         assert!(!rows.iter().any(|p| p.id == "chatgpt" && p.key));
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    #[test]
+    fn page_fade_is_brief_and_stops_on_back_or_reduced_motion() {
+        let ctx = Context::default();
+        let frame = |time, page, enabled| {
+            let mut alpha = 0.;
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| alpha = transition(ctx, Id::new(page), enabled));
+            alpha
+        };
+        assert_eq!(frame(0., "settings", true), 1.);
+        assert_eq!(frame(1., "display", true), 0.75);
+        assert!((0.93..0.95).contains(&frame(1.07, "display", true)));
+        assert_eq!(frame(1.15, "display", true), 1.);
+        assert_eq!(frame(2., "settings", true), 0.75);
+        assert_eq!(frame(2.04, "display", true), 1.);
+        assert_eq!(frame(3., "settings", false), 1.);
+        assert_eq!(frame(3.01, "settings", true), 1.);
     }
 }

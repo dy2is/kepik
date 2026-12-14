@@ -148,7 +148,7 @@ impl Desktop {
         theme.apply(ctx);
         let bridge = Bridge::start(project.clone(), ctx.clone());
         Self {
-            updates: Default::default(),
+            updates: updates::Updates::for_installation(),
             project,
             prefs,
             theme,

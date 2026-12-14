@@ -1,5 +1,13 @@
 # Windows x64 releases
 
+## Manual previews
+
+The [preview workflow](../.github/workflows/preview.yml) publishes only **Pre-release** entries, separate from the signed update channels. Change `release/preview.txt` on main to a fresh `preview-X.Y.Z.N` matching the workspace version to request one. The Windows job tests setup, verifies the ZIP and scans all binaries with Defender. An isolated job signs provenance through GitHub. Publication requires independent workspace checks, verified attestations bound to this workflow and commit, and matching GitHub asset digests. A failure can leave an unpublished draft. Never promote it manually.
+
+See [installation and verification](preview.md). Windows may warn about an unknown publisher. The GitHub signature verifies where the files came from. It does not confer Windows publisher trust.
+
+## Signed releases
+
 Choose **Stable** for everyday use or **Nightly** to try a preview. The [Latest release](https://github.com/dy2is/kepik/releases/latest) points to Stable. Find Nightly builds marked **Pre-release** in [all releases](https://github.com/dy2is/kepik/releases). Both channels use the same signing and review process.
 
 Download `Kepik-windows-x64.zip`, extract it, and run `KepikSetup.exe` beside the extracted `app/` directory. Setup checks the four bundled executables against the lengths and SHA-256 hashes recorded at build time. Keep them together.
@@ -8,7 +16,7 @@ GitHub Releases also offers `kepik.exe`, `kepik-tui.exe`, `kepik-daemon.exe`, `k
 
 ## Configure publication once
 
-[Windows release](../.github/workflows/release.yml) is opt-in. A new `v*` tag without the opt-in fails on a GitHub-hosted runner before requesting a signing machine. No workflow in this directory creates or pushes tags.
+[Windows release](../.github/workflows/release.yml) is opt-in. A new `v*` tag without the opt-in fails on a GitHub-hosted runner before requesting a signing machine. The signed workflow does not create or push tags.
 
 1. Restrict creation of `v*` tags to release maintainers. Block updates and deletions. Enable immutable releases where available. Configure the [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) `windows-release` with selected **tags** matching `v*`, required reviewers and self-review disabled. Confirm the plan supports these protections and the release job can request `contents: write`.
 2. Provide an isolated, single-job Windows x64 runner with labels `self-hosted`, `Windows`, `X64`, `kepik-signing`. Restrict access outside the workflow to reviewed releases only. Labels alone provide no isolation. GitHub [recommends private repositories for self-hosted runners](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access). Never expose a signing host to pull requests, forks or arbitrary workflows. Leave publication disabled if this isolation is unavailable. Destroy the runner after each attempt.

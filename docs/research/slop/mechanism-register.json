@@ -86,14 +86,16 @@
         "crates/kepik-desktop/src/keys.rs",
         "crates/kepik-desktop/src/preferences/typography.rs",
         "crates/kepik-desktop/src/models.rs",
-        "crates/kepik-desktop/src/chrome.rs"
+        "crates/kepik-desktop/src/chrome.rs",
+        "crates/kepik-desktop/src/panels.rs"
       ],
       "tests": [
         "preferences::tests::changes_survive_restart_and_reset_replaces_the_whole_file",
         "keys::tests::exact_shortcuts_persist_and_reject_duplicates_and_clipboard_keys",
         "preferences::tests::font_changes_keep_accents_icons_and_bold_text",
         "models::tests::presentation_keeps_the_wire_id_distinct",
-        "chrome::tests::edges_leave_the_middle_for_dragging"
+        "chrome::tests::edges_leave_the_middle_for_dragging",
+        "panels::motion_tests::page_fade_is_brief_and_stops_on_back_or_reduced_motion"
       ],
       "negative_control": "preferences::tests::send_requires_an_exact_chord_and_preserves_multiline_input",
       "cost": "S",
@@ -121,6 +123,24 @@
       "removal_condition": "Remove when the distribution service independently enforces the same checks and records final hashes."
     },
     {
+      "id": "release.preview",
+      "owner": "release",
+      "contract": "Publish only isolated manual GitHub prereleases with a verified GitHub workflow signature for this commit, active Defender scans and matching archive and asset digests. Never use these files for automatic updates.",
+      "paths": [
+        ".github/workflows/preview.yml",
+        "release/New-WindowsPreview.ps1",
+        "release/Test-WindowsPreview.ps1",
+        "release/Publish-WindowsPreview.sh"
+      ],
+      "tests": [
+        "release/Test-WindowsPreview.ps1",
+        "tests::channels_do_not_mix_even_with_inconsistent_metadata"
+      ],
+      "negative_control": "An altered ZIP member with a recomputed outer digest must still fail before upload. A preview tag must never be selected for Nightly.",
+      "cost": "M",
+      "removal_condition": "Retire manual previews when the signed release runner is available."
+    },
+    {
       "id": "setup.windows",
       "owner": "kepik-setup",
       "contract": "Pin the offline executable set to this build. Detect existing installations, refuse known downgrades and restore previous files after a failed replacement.",
@@ -134,7 +154,8 @@
       "tests": [
         "install::tests::fresh_current_update_repair_preserves_unrelated_files",
         "install::tests::failed_publish_restores_existing_files_and_removes_new_ones",
-        "discovery_tests::discovery_prefers_the_last_valid_custom_install_then_the_local_install"
+        "discovery_tests::discovery_prefers_the_last_valid_custom_install_then_the_local_install",
+        "ui::tests::incomplete_package_cannot_apply_or_change_destination"
       ],
       "negative_control": "install::tests::same_length_tampering_in_last_file_never_replaces_any_executable",
       "cost": "M",
@@ -154,7 +175,8 @@
       "tests": [
         "tests::channels_do_not_mix_even_with_inconsistent_metadata",
         "package::tests::exact_asset_bytes_and_metadata_are_required",
-        "updates::tests::idle_checks_and_errors_do_not_create_title_bar_noise"
+        "updates::tests::idle_checks_and_errors_do_not_create_title_bar_noise",
+        "updates::tests::managed_package_never_starts_a_github_check"
       ],
       "negative_control": "Removing the digest check must fail the equal-length modified download fixture. Removing the draft filter must expose the draft fixture.",
       "cost": "M",

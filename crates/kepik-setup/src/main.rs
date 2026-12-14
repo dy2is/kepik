@@ -31,6 +31,7 @@ pub enum Stage {
     Working(f32),
     Downloading(f32),
     Finished,
+    Incomplete,
     Error,
 }
 
@@ -95,8 +96,8 @@ impl Problem {
         let (en,french)=match self {
             Self::Recovery=>("Recovery needed. Keep the .kepik-setup- folder and restore its previous files before retrying.", "Restauration incomplète. Conservez le dossier .kepik-setup- et récupérez les fichiers de previous."),
             Self::Download=>("Could not verify the download. Your installation is unchanged.","Téléchargement non vérifié. Votre installation reste inchangée."),
-            Self::Package=>("Extract the entire ZIP. The app folder must be intact and next to KepikSetup.exe.",
-            "Extrayez tout le ZIP. Le dossier app doit être intact et placé à côté de KepikSetup.exe."),
+            Self::Package=>("Files are missing or could not be verified. Extract Kepik-windows-x64.zip in a new folder. Keep app next to KepikSetup.exe.",
+            "Fichiers absents ou non vérifiés. Extrayez Kepik-windows-x64.zip dans un nouveau dossier. Gardez app à côté de KepikSetup.exe."),
             Self::Folder=>("Select a writable local folder without links.","Choisissez un dossier local accessible en écriture, sans lien."),
             Self::Newer=>("A newer version is installed. Use a more recent installer.","Une version plus récente est installée. Utilisez un installeur plus récent."),
             Self::Locked=>("Close Kepik and any other installer, then try again.","Fermez Kepik et tout autre installeur, puis réessayez."),
@@ -376,7 +377,11 @@ impl Setup {
                 }
                 Event::Failed(problem) => {
                     self.problem = Some(problem);
-                    self.view.stage = Stage::Error;
+                    self.view.stage = if matches!(problem, Problem::Package) {
+                        Stage::Incomplete
+                    } else {
+                        Stage::Error
+                    };
                 }
                 Event::Finished(warning) => {
                     self.problem = warning;

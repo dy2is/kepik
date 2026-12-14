@@ -192,6 +192,8 @@ mod tests {
             ("v0.7.0", false, true),
             ("v0.7.0-nightly.20260230.1", true, true),
             ("v0.7.0-beta.3", true, true),
+            ("preview-0.7.0.1", true, true),
+            ("preview-0.7.0.1", true, false),
             ("v0.7.0+build", false, false),
             ("v0.7.0/other", false, false),
         ] {

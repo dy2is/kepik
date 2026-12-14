@@ -210,6 +210,7 @@ fn heading(ui: &mut Ui, v: &View) {
                 &v.info
             },
         ),
+        Incomplete => (tr(fr,"Check the installation files","Vérifiez les fichiers"), &v.info),
         Error => (
             tr(fr, "Setup interrupted", "Installation interrompue"),
             &v.info,
@@ -218,7 +219,7 @@ fn heading(ui: &mut Ui, v: &View) {
     let t = v.theme;
     let (glyph, ink) = match v.stage {
         Current | Finished if v.info.is_empty() => (ic::CHECK_CIRCLE, t.success),
-        Error | Finished => (ic::WARNING_CIRCLE, t.error),
+        Incomplete | Error | Finished => (ic::WARNING_CIRCLE, t.error),
         _ => (ic::WINDOWS_LOGO, t.primary),
     };
     ui.horizontal(|ui| {
@@ -548,6 +549,34 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
     let busy = matches!(v.stage, Checking | Working(_) | Downloading(_));
     ui.add_space(if busy { height * 0.15 } else { 6. });
     heading(ui, v);
+    if v.stage == Incomplete {
+        // Changing the destination cannot repair missing or modified inputs.
+        gap(ui, height * 0.39);
+        if control(
+            ui,
+            t,
+            ic::ARROW_SQUARE_OUT,
+            tr(fr, "Find the ZIP on GitHub", "Voir le ZIP sur GitHub"),
+            Kind::Tonal,
+            vec2(ui.available_width(), 48.),
+        )
+        .clicked()
+        {
+            ui.ctx()
+                .open_url(OpenUrl::new_tab("https://github.com/dy2is/kepik/releases"));
+        }
+        gap(ui, height - 92.);
+        return control(
+            ui,
+            t,
+            ic::ARROW_CLOCKWISE,
+            tr(fr, "Check files again", "Revérifier les fichiers"),
+            Kind::Primary,
+            vec2(ui.available_width(), 56.),
+        )
+        .clicked()
+        .then_some(Action::Retry);
+    }
     if busy {
         gap(ui, height * 0.56);
     } else {
@@ -574,7 +603,7 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
             progress(ui, v, fraction);
             return None;
         }
-        Error | Finished => {}
+        Incomplete | Error | Finished => {}
         _ => {
             toggle(
                 ui,
@@ -611,7 +640,7 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
             tr(fr, "Try again", "Réessayer"),
             Action::Retry,
         ),
-        Checking | Working(_) | Downloading(_) => unreachable!(),
+        Incomplete | Checking | Working(_) | Downloading(_) => unreachable!(),
     };
     let label = if matches!(v.stage, Install | Update | Repair) {
         format!("{label} v{}", env!("CARGO_PKG_VERSION"))

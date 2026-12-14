@@ -34,7 +34,8 @@ fn edge(bounds: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
 
 pub fn progress(ctx: &Context, key: &str, show: bool, motion: bool) -> f32 {
     let id = Id::new(key);
-    let value = ctx.animate_bool_with_time(id, show, if motion { 0.24 } else { 0. });
+    let duration = if key == "dialog-motion" { 0.16 } else { 0.24 };
+    let value = ctx.animate_bool_with_time(id, show, if motion { duration } else { 0. });
     if !motion {
         return if show { 1. } else { 0. };
     }

@@ -288,3 +288,15 @@ fn french_nightly_download_is_visible_before_the_folder() {
     assert!(download.top() > bounds("Nightly").bottom());
     assert!(download.bottom() < bounds("Dossier d’installation").top());
 }
+
+#[test]
+fn incomplete_package_cannot_apply_or_change_destination() {
+    let mut screen = Screen::new(Stage::Incomplete);
+    screen.view.online = Online::Newer("v9.0.0".into());
+    for fr in [true, false] {
+        screen.view.fr = fr;
+        screen.view.info = crate::Problem::Package.describe(fr).into();
+        assert!(screen.click(610., 364.).is_none());
+        assert!(matches!(screen.click(610., 531.), Some(Action::Retry)));
+    }
+}

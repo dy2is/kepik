@@ -42,6 +42,7 @@ fn french(label: &'static str) -> &'static str {
         "Off" => "Désactivé",
         "Install on close · Click to close now" => "Installation à la fermeture · Cliquer pour fermer maintenant",
         "Cancel update" => "Annuler la mise à jour",
+        "Windows manages updates for this package." => "Windows gère les mises à jour de ce paquet.",
         "Kepik updates" => "Mises à jour de Kepik",
         "Automatic checks are off" => "Vérifications automatiques désactivées",
         "Checking GitHub…" => "Vérification sur GitHub…",

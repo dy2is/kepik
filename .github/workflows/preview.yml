@@ -1,0 +1,114 @@
+name: Windows preview
+on:
+  push:
+    branches: [main]
+    paths: ['release/preview.txt']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-preview
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'dy2is/kepik' && !github.event.deleted
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate version and build with the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          try {
+            ./release/New-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview"
+          } catch {
+            Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+            throw
+          }
+      - name: Enable and update Defender on the temporary runner
+        shell: powershell
+        run: |
+          try {
+            $ErrorActionPreference = 'Stop'
+            if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable GitHub runner.' }
+            # The hosted image can exclude entire drives. Remove its exclusions before scanning.
+            $preferences = Get-MpPreference
+            if ($preferences.ExclusionPath) { Remove-MpPreference -ExclusionPath $preferences.ExclusionPath }
+            if ($preferences.ExclusionExtension) { Remove-MpPreference -ExclusionExtension $preferences.ExclusionExtension }
+            if ($preferences.ExclusionProcess) { Remove-MpPreference -ExclusionProcess $preferences.ExclusionProcess }
+            Set-MpPreference -DisableRealtimeMonitoring $false -DisableArchiveScanning $false
+            $preferences = Get-MpPreference
+            if ($preferences.ExclusionPath -or $preferences.ExclusionExtension -or $preferences.ExclusionProcess -or $preferences.DisableArchiveScanning) {
+              throw 'Runner still has antivirus exclusions or archive scanning is unavailable.'
+            }
+            Update-MpSignature -UpdateSource MMPC
+            $s = Get-MpComputerStatus
+            if (!$s.RealTimeProtectionEnabled -or !$s.AntivirusEnabled -or $s.DefenderSignaturesOutOfDate) {
+              throw "Defender not ready. AV=$($s.AntivirusEnabled) RTP=$($s.RealTimeProtectionEnabled) outdated=$($s.DefenderSignaturesOutOfDate)"
+            }
+          } catch {
+            Write-Host "::error::$($_.Exception.Message)"
+            throw
+          }
+      - name: Check archive contents and scan each binary and the ZIP
+        shell: powershell
+        run: |
+          try {
+            ./release/Test-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview"
+          } catch {
+            Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+            throw
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-preview
+          path: ${{ runner.temp }}/preview/*
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-preview
+          path: preview
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: preview/*
+          create-storage-record: false
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      attestations: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-preview
+          path: preview
+      - name: Verify the attested files and publish a prerelease after workspace checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash release/Publish-WindowsPreview.sh

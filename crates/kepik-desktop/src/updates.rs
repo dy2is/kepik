@@ -51,6 +51,7 @@ enum Status {
 
 #[derive(Default)]
 pub(super) struct Updates {
+    managed: bool,
     channel: Option<Channel>,
     next: Option<Instant>,
     rx: Option<Receiver<Message>>,
@@ -60,6 +61,26 @@ pub(super) struct Updates {
 }
 
 impl Updates {
+    pub fn for_installation() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::{
+                Foundation::APPMODEL_ERROR_NO_PACKAGE,
+                Storage::Packaging::Appx::GetCurrentPackageFullName,
+            };
+            let mut size = 0;
+            // SAFETY: null buffer with length zero requests only the required size.
+            // Only a definite absence of package identity permits in-place updates.
+            let status = unsafe { GetCurrentPackageFullName(&mut size, None) };
+            Self {
+                managed: status != APPMODEL_ERROR_NO_PACKAGE,
+                ..Default::default()
+            }
+        }
+        #[cfg(not(windows))]
+        Self::default()
+    }
+
     fn check(&mut self, ctx: &Context, channel: Channel) {
         self.channel = Some(channel);
         self.rx = None;
@@ -85,6 +106,9 @@ impl Updates {
     }
 
     pub fn poll(&mut self, ctx: &Context, channel: Channel) {
+        if self.managed {
+            return;
+        }
         // A preference reset must not discard an approved update. The user
         // can still cancel it explicitly from Settings.
         if self.pending.is_none()
@@ -236,6 +260,10 @@ impl Updates {
     }
 
     pub fn settings(&mut self, ui: &mut Ui, t: Theme, channel: &mut Channel) {
+        if self.managed {
+            ui.label(tr("Windows manages updates for this package."));
+            return;
+        }
         ui.add_enabled_ui(
             self.pending.is_none() && !matches!(self.status, Status::Download(_)),
             |ui| {
@@ -297,6 +325,20 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_package_never_starts_a_github_check() {
+        let mut updates = Updates {
+            managed: true,
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        for channel in [Channel::Stable, Channel::Nightly, Channel::Off] {
+            updates.poll(&ctx, channel);
+            assert!(updates.channel.is_none() && updates.rx.is_none());
+            assert_eq!(updates.width(), 0.);
+        }
+    }
+
     #[test]
     fn download_progress_keeps_the_same_hit_target_and_never_steals_focus() {
         let ctx = Context::default();
