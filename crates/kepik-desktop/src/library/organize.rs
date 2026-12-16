@@ -38,7 +38,11 @@ impl Desktop {
     pub(super) fn more_actions(&mut self, ui: &mut Ui, row: &Row, target: Rect, body: &Response) {
         let t = self.theme;
         let r = ui.interact(target, body.id.with("more"), Sense::click());
-        let label = format!("{} · {}", tr("Conversation options"), row.title);
+        let options = tr("Conversation options");
+        let label = match &row.time_hint {
+            Some(hint) => format!("{options} · {hint} · {}", row.title),
+            None => format!("{options} · {}", row.title),
+        };
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), &label));
         let menu = Popup::menu(&r).frame(
             Frame::popup(ui.style())

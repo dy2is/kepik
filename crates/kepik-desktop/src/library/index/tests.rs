@@ -20,6 +20,76 @@ fn ids(rows: &[Row]) -> Vec<&str> {
 }
 
 #[test]
+fn every_dated_conversation_has_a_local_cue_without_changing_titles_or_search_targets() {
+    let today = Local::now().date_naive();
+    let stamp = |hour| {
+        today
+            .and_hms_opt(hour, 5, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis()
+    };
+    let repeated = |id, hour, path: Option<&str>, ending| {
+        let mut row = session(id, stamp(hour), path);
+        row["title"] = json!(format!("Prepare the exhibition in {ending}"));
+        row
+    };
+    let mut index = Index::default();
+    let prefs = tempfile::tempdir().unwrap();
+    let mut marks = Marks::load(Some(prefs.path().join("desktop.json"))).unwrap();
+    let first = repeated("a", 16, Some("C:/Atlas"), "Paris");
+    let second = repeated("b", 13, Some("c:\\atlas"), "Rome");
+    let other = repeated("elsewhere", 14, Some("/other"), "London");
+    let chat = repeated("chat", 12, None, "Paris");
+    index.merge(&json!({"sessions":[&second,other,chat,&first]}), "", false);
+    let visible = index.rows(&marks, &Filter::default());
+    assert_eq!(ids(&visible), ["a", "elsewhere", "b", "chat"]);
+    assert_eq!(visible[0].title, "Prepare the exhibition in Paris");
+    assert_eq!(visible[0].time_hint.as_deref(), Some("16:05"));
+    assert_eq!(visible[2].time_hint.as_deref(), Some("13:05"));
+    assert_eq!(visible[1].time_hint.as_deref(), Some("14:05"));
+    assert_eq!(visible[3].time_hint.as_deref(), Some("12:05"));
+    let mut hit = second.clone();
+    hit["turn_id"] = json!("arrival");
+    hit["match_journal_n"] = json!(22);
+    index.merge(&json!({"sessions":[hit]}), "Rome", false);
+    let single = index.rows(&marks, &query("Rome"));
+    assert_eq!(ids(&single), ["b"]);
+    assert_eq!(single[0].time_hint.as_deref(), Some("13:05"));
+    assert_eq!(single[0].turn_id.as_deref(), Some("arrival"));
+    assert_eq!(single[0].match_journal_n, Some(22));
+    marks.apply("b", Change::Pin(true)).unwrap();
+    let split = index.rows(&marks, &Filter::default());
+    assert!(split.iter().all(|row| row.time_hint.is_some()));
+}
+
+#[test]
+fn equal_local_minutes_and_missing_times_use_stable_positions() {
+    let mut index = Index::default();
+    let marks = Marks::default();
+    let make = |id, stamp| {
+        let mut item = session(id, stamp, None);
+        item["title"] = json!("Review");
+        item
+    };
+    let page = json!({"sessions":[make("b", 15), make("unknown", 0), make("a", 15)]});
+    index.merge(&page, "", false);
+    let visible = index.rows(&marks, &Filter::default());
+    assert_eq!(ids(&visible), ["a", "b", "unknown"]);
+    let a = visible[0].time_hint.as_deref().unwrap();
+    let b = visible[1].time_hint.as_deref().unwrap();
+    assert!(a.starts_with("1/3  ·  ") && b.starts_with("2/3  ·  "));
+    assert_eq!(&a[1..], &b[1..]);
+    assert_eq!(visible[2].time_hint.as_deref(), Some("3/3"));
+    index.merge(&json!({"sessions":[make("a", 15)]}), "", false);
+    let rows = index.rows(&marks, &Filter::default());
+    let time = rows[0].time_hint.as_deref().unwrap();
+    assert!(time.contains("19") && time.contains(':') && !time.contains('·'));
+}
+
+#[test]
 fn current_message_hits_survive_a_rewind_but_cannot_change_project_scope() {
     let mut index = Index::default();
     let marks = Marks::default();

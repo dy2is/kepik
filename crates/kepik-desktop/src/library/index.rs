@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod distinguish;
 #[cfg(test)]
 mod tests;
 
@@ -75,6 +76,7 @@ pub(crate) struct Row {
     pub title: String,
     pub cwd: Option<PathBuf>,
     pub project_hint: Option<String>,
+    pub time_hint: Option<String>,
     pub updated_at_ms: i64,
     pub snippet: Option<String>,
     pub turn_id: Option<String>,
@@ -382,6 +384,7 @@ impl Index {
                 .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 .then_with(|| a.id.cmp(&b.id))
         });
+        distinguish::mark(&mut rows, today);
         rows
     }
 

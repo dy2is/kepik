@@ -19,6 +19,9 @@ fn name(row: &Row) -> &str {
 
 fn details(row: &Row, full: bool) -> String {
     let mut parts = Vec::new();
+    if let Some(hint) = &row.time_hint {
+        parts.push(hint.clone());
+    }
     if full && row.snippet.is_some() {
         match row.match_role.as_deref() {
             Some("user") => parts.push(tr("You").to_owned()),
@@ -50,7 +53,7 @@ fn details(row: &Row, full: bool) -> String {
     if row.archived && row.group != index::Group::Archived {
         parts.push(tr("Archived").to_owned());
     }
-    if full && row.updated_at_ms > 0 {
+    if full && row.time_hint.is_none() && row.updated_at_ms > 0 {
         if let Some(time) = DateTime::from_timestamp_millis(row.updated_at_ms) {
             let time = time.with_timezone(&Local);
             let fmt = if time.date_naive() == Local::now().date_naive() {
@@ -86,6 +89,7 @@ fn height(row: &Row, full: bool) -> f32 {
     if full && row.snippet.is_some() {
         88.
     } else if full
+        || row.time_hint.is_some()
         || row.cwd.is_some()
         || row.branched
         || row.original

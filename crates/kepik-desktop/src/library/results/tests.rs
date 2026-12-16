@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn short_and_full_duplicate_rows_keep_one_visible_and_accessible_time_cue() {
+    let mut row = Row {
+        time_hint: Some("18:12".into()),
+        title: "Exhibition".into(),
+        updated_at_ms: 123,
+        ..Row::default()
+    };
+    assert_eq!(height(&row, false), 64.);
+    assert_eq!(details(&row, false), "18:12");
+    row.cwd = Some(PathBuf::from("Almanach"));
+    for full in [false, true] {
+        let data = details(&row, full);
+        assert_eq!(data, "18:12  ·  Almanach");
+        let label = tooltip(&row, &data);
+        assert!(label.starts_with("Exhibition\n18:12"));
+        assert_eq!(label.matches("18:12").count(), 1);
+    }
+}
+
+#[test]
 fn only_known_message_hits_name_the_speaker_in_search() {
     let mut row = Row {
         match_role: Some("user".into()),
