@@ -1,6 +1,6 @@
 //! Native viewport commands with a single app-colored title strip.
 use super::*;
-use design::{bold, icon};
+use design::{bold, icon, motion::Spring};
 use egui_phosphor::regular as ic;
 
 fn edge(bounds: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
@@ -32,14 +32,29 @@ fn edge(bounds: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     })
 }
 
-pub fn progress(ctx: &Context, key: &str, show: bool, motion: bool) -> f32 {
+pub(super) struct Reveal {
+    pub position: f32,
+    pub opacity: f32,
+}
+
+pub(super) fn reveal(ctx: &Context, key: &str, show: bool, motion: bool) -> Reveal {
     let id = Id::new(key);
-    let duration = if key == "dialog-motion" { 0.16 } else { 0.24 };
-    let value = ctx.animate_bool_with_time(id, show, if motion { duration } else { 0. });
-    if !motion {
-        return if show { 1. } else { 0. };
+    // Let incoming surfaces settle into place. A dismissed surface should
+    // leave quickly, without a second bounce back into view.
+    let travel = if show {
+        Spring::Spatial
+    } else {
+        Spring::FastEffects
+    };
+    let fade = if show {
+        Spring::Effects
+    } else {
+        Spring::FastEffects
+    };
+    Reveal {
+        position: travel.sample(ctx, id.with("position"), show, motion),
+        opacity: fade.sample(ctx, id.with("opacity"), show, motion),
     }
-    value * value * (3. - 2. * value)
 }
 
 impl Desktop {
@@ -87,39 +102,40 @@ impl Desktop {
                     let available = ui.available_width()
                         - self.updates.width()
                         - if wide { 207. } else { 253. };
-                    let label = if available < 146. {
-                        ""
-                    } else if self.conversation.is_empty() {
-                        tr("Open folder")
-                    } else {
-                        folder
-                    };
+                    let welcome = self.conversation.is_empty();
+                    let label = if welcome { tr("Open folder") } else { folder };
                     let natural = ui
                         .painter()
                         .layout_no_wrap(label.to_string(), FontId::proportional(15.), t.text)
                         .size()
                         .x;
-                    let width = if label.is_empty() {
-                        40.
-                    } else {
-                        (natural + 58.).min(available - 20.).min(300.)
-                    };
-                    if design::control(
-                        ui,
-                        t,
-                        ic::FOLDER_OPEN,
-                        label,
-                        design::Kind::Plain,
-                        vec2(width, 40.),
-                    )
-                    .on_hover_text(format!(
+                    let tip = format!(
                         "{}   {}\n{}",
                         tr("Open folder"),
                         self.prefs.keys.label(keys::Action::Open),
                         self.project.display()
-                    ))
-                    .clicked()
+                    );
+                    // The title strip already reserves space for dragging. Use
+                    // the remaining width for the localized action, or show
+                    // its named icon when only a partial label would fit.
+                    let width = (natural + 58.).min(available).min(300.);
+                    let open = if label.is_empty()
+                        || available < 146.
+                        || (welcome && width < natural + 48.)
                     {
+                        icon(ui, t, ic::FOLDER_OPEN, &tip)
+                    } else {
+                        design::control(
+                            ui,
+                            t,
+                            ic::FOLDER_OPEN,
+                            label,
+                            design::Kind::Plain,
+                            vec2(width, 40.),
+                        )
+                        .on_hover_text(tip)
+                    };
+                    if open.clicked() {
                         self.change_project(ctx);
                     }
                     let drag_w = (ui.available_width()
@@ -236,11 +252,13 @@ impl Desktop {
         }
     }
 
-    pub fn drawer(&mut self, ctx: &Context, wide: bool) {
+    pub fn drawer(&mut self, ctx: &Context, wide: bool) -> f32 {
         let t = self.theme;
-        let k = progress(ctx, "drawer-motion", wide, t.motion);
+        let slide = reveal(ctx, "drawer-motion", wide, t.motion);
+        // Avoid rewrapping the whole transcript for a few pixels of overshoot.
+        let k = slide.position.clamp(0., 1.);
         if k <= 0.001 {
-            return;
+            return 0.;
         }
         let width = 264. * k;
         SidePanel::left("drawer")
@@ -254,20 +272,50 @@ impl Desktop {
                     pos2(bounds.right() - 248., bounds.top() + 10.),
                     bounds.right_bottom() - vec2(16., 16.),
                 );
-                ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-                    ui.set_clip_rect(bounds);
-                    ui.set_opacity(k);
-                    if !wide {
-                        ui.disable();
-                    }
-                    self.sidebar(ui)
-                });
+                // A fixed-width child slides behind the clip without enlarging
+                // the parent's measured width or resizing the contents.
+                let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+                child.set_clip_rect(bounds);
+                if !wide {
+                    child.disable();
+                }
+                child.set_opacity(slide.opacity);
+                self.sidebar(&mut child);
             });
+        k
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reveal_separates_fade_from_travel_and_dismisses_quickly() {
+        let ctx = Context::default();
+        let frame = |time, open, enabled| {
+            let mut result = None;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    result = Some(reveal(ctx, "drawer-motion", open, enabled));
+                },
+            );
+            result.unwrap()
+        };
+        assert_eq!(frame(0., false, true).position, 0.);
+        frame(1., true, true);
+        let opening = frame(1.08, true, true);
+        assert!(0.3 < opening.position && opening.position < opening.opacity);
+        assert!(opening.opacity < 1.);
+        let closing = frame(1.08, false, true);
+        assert!((closing.position - opening.position).abs() < 1e-5);
+        assert!(frame(1.19, false, true).opacity < 0.02);
+        let instant = frame(1.2, true, false);
+        assert_eq!((instant.position, instant.opacity), (1., 1.));
+    }
+
     #[test]
     fn edges_leave_the_middle_for_dragging() {
         let r = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));

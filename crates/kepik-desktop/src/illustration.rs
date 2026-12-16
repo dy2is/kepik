@@ -1,5 +1,5 @@
 //! The night watch. The eye follows the pointer, and the quills lift on hover.
-use crate::design::{hex, Theme};
+use crate::design::{hex, motion::Spring, Theme};
 use egui::*;
 use std::f32::consts::TAU;
 
@@ -10,13 +10,21 @@ pub fn hedgehog(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool) {
 pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bool) {
     let p = ui.painter();
     let at = |x: f32, y: f32| center + vec2(x - 100., y - 64.) * s;
-    let pointer = ui.input(|i| i.pointer.hover_pos());
-    let active = scene && t.motion && pointer.is_some_and(|pt| pt.distance(center) < 105. * s);
-    let lift = ui.ctx().animate_bool_with_time(
-        ui.id().with(("quills", scene)),
-        active,
-        if t.motion { 0.25 } else { 0. },
-    );
+    // Keep the empty canvas quiet behind a dialog. Only the welcome
+    // illustration reacts, never the small app mark or a reduced-motion view.
+    let pointer = (scene && t.motion && ui.ui_contains_pointer())
+        .then(|| ui.input(|i| i.pointer.hover_pos()))
+        .flatten();
+    let lift = if scene {
+        Spring::Spatial.sample(
+            ui.ctx(),
+            ui.id().with("quills"),
+            pointer.is_some_and(|pt| pt.distance(center) < 100. * s),
+            t.motion,
+        )
+    } else {
+        0.
+    };
     let dot = |x, y, r: f32, c| {
         p.circle_filled(at(x, y), r * s, c);
     };
@@ -77,7 +85,9 @@ pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bo
     for i in 0..12 {
         let a = 3.0 + (i as f32) * 0.285;
         let tip = |theta: f32, w: f32, h: f32| (92. + theta.cos() * w, 72. + theta.sin() * h);
-        let b = tip(a, 65. + lift * 3., 59. + lift * 4.);
+        // The middle quills rise furthest. Keep both ends rooted in the body.
+        let reach = lift * (1. - a.sin() * 0.45);
+        let b = tip(a - 0.06 * reach, 65. + reach * 5., 59. + reach * 7.);
         poly(
             &[tip(a - 0.31, 50., 43.), b, tip(a + 0.21, 52., 45.)],
             ember,
@@ -112,11 +122,7 @@ pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bo
     );
     dot(162., 75., 6.5, brown);
     dot(134., 67., 4.7, brown);
-    let gaze = if scene && t.motion {
-        pointer.map_or(Vec2::ZERO, |m| (m - at(134., 67.)).normalized())
-    } else {
-        Vec2::ZERO
-    };
+    let gaze = pointer.map_or(Vec2::ZERO, |m| (m - at(134., 67.)).normalized());
     dot(135. + gaze.x, 65.6 + gaze.y, 1.45, Color32::WHITE);
     oval(122., 78., 6., 3.8, hex("#FA9775"));
     line(

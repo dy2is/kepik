@@ -91,6 +91,44 @@ fn summary_is_opt_in_to_read_and_collapsible_even_while_streaming() {
 }
 
 #[test]
+fn disclosure_turns_without_delaying_or_shifting_the_content() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({}));
+    send(
+        &mut c,
+        "thinking",
+        json!({"summary":true,"response_id":"r","text":"Read the dates"}),
+    );
+    let mark = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Path(p) if p.points.len() == 3 => {
+                    Some(p.points[1] - p.points[0].lerp(p.points[2], 0.5))
+                }
+                _ => None,
+            })
+            .expect("disclosure chevron")
+    };
+    let first = show(&ctx, &mut c, 0., true, None);
+    assert!(mark(&first).x > 3.9);
+    show(&ctx, &mut c, 0.1, true, Some(true));
+    let opened = show(&ctx, &mut c, 0.12, true, Some(false));
+    let anchor = center(&opened, "Read the dates").expect("visible on release");
+    let midway = show(&ctx, &mut c, 0.17, true, None);
+    assert!(mark(&midway).x > 1. && mark(&midway).y > 1.);
+    assert_eq!(center(&midway, "Read the dates"), Some(anchor));
+    let instant = show(&ctx, &mut c, 0.18, false, None);
+    assert!(mark(&instant).y > 3.9);
+    assert_eq!(center(&instant, "Read the dates"), Some(anchor));
+    show(&ctx, &mut c, 0.2, false, Some(true));
+    let closed = show(&ctx, &mut c, 0.22, false, Some(false));
+    assert!(mark(&closed).x > 3.9);
+    assert!(center(&closed, "Read the dates").is_none());
+}
+
+#[test]
 fn progress_tracks_only_live_work_and_respects_reduced_motion() {
     let ctx = context();
     let mut c = attached();

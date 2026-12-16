@@ -318,7 +318,7 @@ impl Desktop {
         self.error.clear();
         if self.session.is_empty() {
             if self.default_model().is_none() {
-                self.panel = Some(Panel::Settings);
+                self.start_picker();
                 return;
             }
             self.opening = self.request("new", json!({}));
@@ -720,10 +720,10 @@ impl eframe::App for Desktop {
             && !self.sessions.is_empty();
         let t = self.theme;
         self.title_strip(ctx, wide);
-        self.drawer(ctx, wide);
+        let drawer = self.drawer(ctx, wide);
         CentralPanel::default()
             .frame(Frame::NONE.fill(t.base).inner_margin(Margin {
-                left: if wide { 0 } else { 10 },
+                left: (10. * (1. - drawer)).round() as i8,
                 right: 10,
                 top: 0,
                 bottom: 10,

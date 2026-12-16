@@ -171,6 +171,7 @@ fn french(label: &'static str) -> &'static str {
         "Running" => "En cours",
         "Save key" => "Enregistrer la clé",
         "Saved conversations stay on this device." => "Les conversations enregistrées restent sur cet appareil.",
+        "Search" => "Rechercher",
         "Search conversations" => "Rechercher une conversation",
         "Search models" => "Rechercher un modèle",
         "Search providers" => "Rechercher un fournisseur",

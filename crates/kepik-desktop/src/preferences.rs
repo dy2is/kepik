@@ -5,7 +5,7 @@ mod tests;
 mod typography;
 
 use super::*;
-use design::{bold, control, icon, toggle, Kind};
+use design::{bold, control, icon, motion::Spring, toggle, Interaction, Kind};
 use egui_phosphor::regular as ic;
 use locale::Language;
 use panels::{action, group, subtitle};
@@ -201,22 +201,27 @@ impl Desktop {
                 tr("Choose your own key combinations"),
             ),
         ];
+        let spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 2.;
         for (index, (panel, glyph, name, desc)) in items.into_iter().enumerate() {
             let width = ui.available_width();
-            let (r, response) = ui.allocate_exact_size(vec2(width, 76.), Sense::click());
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+            let measure = (width - 92.).max(40.);
+            let title = ui.painter().layout(name.into(), bold(16.), t.text, measure);
+            let detail =
+                ui.painter()
+                    .layout(desc.into(), FontId::proportional(14.), t.muted, measure);
+            let detail_y = title.size().y + 2.;
+            let text_height = detail_y + detail.size().y;
+            let size = vec2(width, (text_height + 12.).max(72.));
+            let (r, response) = ui.allocate_exact_size(size, Sense::click());
+            response
+                .widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), name));
             let p = ui.painter();
-            let top = if index == 0 { 24 } else { 6 };
-            let bottom = if index == items.len() - 1 { 24 } else { 6 };
-            let corner = CornerRadius {
-                nw: top,
-                ne: top,
-                sw: bottom,
-                se: bottom,
-            };
-            let hot = response.has_focus() || response.hovered();
-            p.rect_filled(r, corner, if hot { t.high } else { t.container });
-            let center = r.left_center() + vec2(34., 0.);
+            let state = Interaction::sample(&response, t);
+            let corner = state.list_radius(index == 0, index == items.len() - 1);
+            p.rect_filled(r, corner, t.container);
+            state.paint(p, r, corner, t.text, t.primary);
+            let center = r.left_center() + vec2(28., 0.);
             p.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -224,18 +229,9 @@ impl Desktop {
                 design::symbol(24.),
                 t.primary,
             );
-            for (s, font, dy, color) in [
-                (name, bold(17.), -11., t.text),
-                (desc, FontId::proportional(14.), 12., t.muted),
-            ] {
-                p.text(
-                    r.left_center() + vec2(62., dy),
-                    Align2::LEFT_CENTER,
-                    design::elide(p, s, font.clone(), width - 104.),
-                    font,
-                    color,
-                );
-            }
+            let start = r.left_center() + vec2(52., -0.5 * text_height);
+            p.galley(start, title, t.text);
+            p.galley(start + vec2(0., detail_y), detail, t.muted);
             p.text(
                 r.right_center() - vec2(23., 0.),
                 Align2::CENTER_CENTER,
@@ -256,6 +252,7 @@ impl Desktop {
                 }
             }
         }
+        ui.spacing_mut().item_spacing.y = spacing;
         ui.add_space(16.);
         heading(ui, t, ic::SLIDERS_HORIZONTAL, tr("Quick settings"));
         group(ui, t, |ui| {
@@ -536,27 +533,77 @@ pub(super) fn segments<T: Copy + PartialEq>(
     value: &mut T,
     choices: [(T, &str); 3],
 ) {
-    let width = (ui.available_width() - 8.) / 3.;
+    // Measure all labels in the selected state. Changing a preference must
+    // never move the next target or hide the check mark in a narrow dialog.
+    let available = ui.available_width() - 4.;
+    let font = bold(14.);
+    let natural = choices.map(|(_, label)| {
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), t.text)
+            .size()
+            .x
+    });
+    let widths = if natural.iter().all(|w| w + 40. <= available / 3.) {
+        [available / 3.; 3]
+    } else {
+        let extra = (available - natural.iter().sum::<f32>()) / 3.;
+        natural.map(|w| w + extra)
+    };
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.;
-        for (choice, label) in choices {
+        ui.spacing_mut().item_spacing.x = 2.;
+        let buttons = widths.map(|w| ui.allocate_exact_size(vec2(w, 40.), Sense::click()));
+        // Resolve clicks first so a frame never shows two selected options.
+        if let Some(i) = buttons.iter().position(|(_, r)| r.clicked()) {
+            *value = choices[i].0;
+        }
+        for (i, (rect, response)) in buttons.into_iter().enumerate() {
+            let (choice, label) = choices[i];
             let selected = *value == choice;
-            let kind = if selected {
-                Kind::Primary
-            } else {
-                Kind::Outline
-            };
-            let glyph = if selected && width >= 132. {
-                ic::CHECK
-            } else {
-                ""
-            };
-            let response = control(ui, t, glyph, label, kind, vec2(width, 42.));
             response.widget_info(|| {
                 WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), selected, label)
             });
-            if response.clicked() {
-                *value = choice;
+            let state = Interaction::sample(&response, t);
+            let k = Spring::FastEffects.sample(
+                ui.ctx(),
+                response.id.with("checked"),
+                selected,
+                t.motion,
+            );
+            let inner = lerp((8. + 12. * k)..=4., state.press).round() as u8;
+            let left = if i == 0 { 20 } else { inner };
+            let right = if i == 2 { 20 } else { inner };
+            let radius = CornerRadius {
+                nw: left,
+                sw: left,
+                ne: right,
+                se: right,
+            };
+            // Swap each foreground with its matching surface. Interpolating
+            // both colors through gray would make the label vanish mid-flight.
+            let (fill, ink, focus) = if selected {
+                (t.primary, t.on_primary, t.on_primary)
+            } else {
+                (t.high, t.text, t.primary)
+            };
+            let p = ui.painter();
+            p.rect_filled(rect, radius, fill);
+            state.paint(p, rect, radius, ink, focus);
+            let text = design::elide(p, label, font.clone(), rect.width() - 32.);
+            let galley = p.layout_no_wrap(text, font.clone(), ink);
+            let start = rect.center() - galley.size() * 0.5;
+            if selected {
+                p.text(
+                    pos2(start.x - 10., rect.center().y),
+                    Align2::CENTER_CENTER,
+                    ic::CHECK,
+                    design::symbol(16.),
+                    ink,
+                );
+            }
+            p.galley(start + vec2(10. * k, 0.), galley, ink);
+            let response = response.on_hover_cursor(CursorIcon::PointingHand);
+            if natural[i] > rect.width() - 32. {
+                response.on_hover_text(label);
             }
         }
     });

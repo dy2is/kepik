@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn narrow_french_choices_keep_labels_check_and_hit_targets() {
+    let ctx = Context::default();
+    let t = Theme::new(Color32::from_rgb(112, 76, 185), false, false);
+    t.apply(&ctx);
+    Typeface::DmSans.install(&ctx);
+    let choices = [(0, "Tous"), (1, "Forfaits"), (2, "Connectés")];
+    let mut previous = None;
+    for mut selected in 0..3 {
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(262.);
+                segments(ui, t, &mut selected, choices);
+            });
+        });
+        let mut targets = Vec::new();
+        let mut labels = Vec::new();
+        for s in &out.shapes {
+            match &s.shape {
+                Shape::Rect(r) if r.fill == t.high || r.fill == t.primary => {
+                    if r.fill == t.primary {
+                        assert_eq!(targets.len(), selected);
+                        assert_eq!(r.corner_radius, CornerRadius::same(20));
+                    }
+                    targets.push(r.rect);
+                }
+                Shape::Text(text) => labels.push(text.galley.job.text.as_str()),
+                _ => {}
+            }
+        }
+        assert_eq!(targets.len(), 3);
+        assert_eq!(labels.iter().filter(|&&s| s == ic::CHECK).count(), 1);
+        for (_, label) in choices {
+            assert!(labels.contains(&label), "{labels:?}");
+        }
+        if let Some(first) = previous.as_ref() {
+            assert_eq!(&targets, first);
+        }
+        previous = Some(targets);
+    }
+}
+
+#[test]
 fn existing_preferences_preserve_the_old_controls() {
     let prefs: Preferences =
         serde_json::from_str(r#"{"dark":false,"reduce_motion":true,"compact":true}"#).unwrap();

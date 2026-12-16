@@ -220,16 +220,10 @@ impl Desktop {
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), &title));
         let p = ui.painter();
-        let active = response.hovered() || response.has_focus();
-        p.rect_filled(
-            r,
-            if response.is_pointer_button_down_on() {
-                12
-            } else {
-                21
-            },
-            if active { t.high } else { t.surface },
-        );
+        let state = design::Interaction::sample(&response, t);
+        let radius = CornerRadius::same((21. - 13. * state.press).round() as u8);
+        p.rect_filled(r, radius, t.surface);
+        state.paint(p, r, radius, t.text, t.primary);
         let start = r.left_center();
         mark(ui, t, id, start + vec2(21., 0.));
         p.text(
@@ -268,10 +262,7 @@ impl Desktop {
             || self.accounts.request.is_some()
             || self.picker.switching.is_some()
         {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(tr("Waiting for Kepik…"));
-            });
+            design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
             return;
         }
         if !self.accounts.message.is_empty() {
@@ -380,9 +371,8 @@ impl Desktop {
                                 WidgetInfo::labeled(WidgetType::Button, true, &name)
                             });
                             let p = ui.painter();
-                            if response.hovered() || response.has_focus() {
-                                p.rect_filled(r, 15, t.container);
-                            }
+                            let state = design::Interaction::sample(&response, t);
+                            state.paint(p, r, 16.into(), t.text, t.primary);
                             mark(ui, t, id, r.left_center() + vec2(21., 0.));
                             for (text, font, y, ink) in [
                                 (&*name, bold(15.), 16., t.text),

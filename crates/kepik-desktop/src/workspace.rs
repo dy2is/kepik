@@ -1,5 +1,5 @@
 use super::*;
-use design::{bold, control, icon, Kind};
+use design::{bold, control, icon, icon_button, motion::Spring, Interaction, Kind};
 use egui_phosphor::regular as ic;
 
 fn area(ui: &mut Ui, name: &str, r: Rect, add: impl FnOnce(&mut Ui)) {
@@ -13,6 +13,48 @@ fn area(ui: &mut Ui, name: &str, r: Rect, add: impl FnOnce(&mut Ui)) {
             add(child);
         },
     );
+}
+
+fn paint_history_selection(
+    response: &Response,
+    rect: Rect,
+    painter: &Painter,
+    t: Theme,
+    selected: bool,
+) {
+    let state = Interaction::sample(response, t);
+    let fill = Spring::FastEffects.sample(
+        &response.ctx,
+        response.id.with("selection"),
+        selected,
+        t.motion,
+    );
+    let shape = Spring::FastSpatial.sample(
+        &response.ctx,
+        response.id.with("marker"),
+        selected,
+        t.motion,
+    );
+    let radius = CornerRadius::same((22. - 7. * shape - 5. * state.press).round() as u8);
+    if fill > 0. {
+        painter.rect_filled(rect, radius, t.accent.gamma_multiply(fill));
+    }
+    let ink = if selected { t.on_accent } else { t.primary };
+    state.paint(painter, rect, radius, ink, ink);
+    if selected {
+        let marker = Rect::from_center_size(
+            rect.left_center() + vec2(9., 0.),
+            vec2(4., lerp(6.0..=rect.height() * 0.52, shape)),
+        );
+        painter.rect_filled(marker, 2, t.tint);
+    }
+}
+
+/// Move the same editor between the welcome illustration and the reading
+/// column. Resizing, large pastes and notices must still take effect at once.
+fn dock_position(ctx: &Context, welcome: bool, enabled: bool, start: Vec2, end: Vec2) -> Vec2 {
+    let k = Spring::Spatial.sample(ctx, Id::new("composer-dock"), !welcome, enabled);
+    lerp(start..=end, k.clamp(0., 1.))
 }
 
 impl Desktop {
@@ -79,7 +121,7 @@ impl Desktop {
     }
     pub fn search(&mut self, ui: &mut Ui) {
         let t = self.theme;
-        Frame::NONE
+        let field = Frame::NONE
             .fill(t.surface)
             .corner_radius(22)
             .inner_margin(Margin::symmetric(13, 5))
@@ -90,16 +132,37 @@ impl Desktop {
                             .font(design::symbol(19.))
                             .color(t.muted),
                     );
+                    let width = ui.available_width();
+                    let font = FontId::proportional(14.);
+                    let title = tr("Search conversations");
+                    let label = ui
+                        .painter()
+                        .layout_no_wrap(title.into(), font.clone(), t.muted);
+                    let hint = if label.size().x + 12. > width {
+                        tr("Search")
+                    } else {
+                        title
+                    };
                     ui.add(
                         TextEdit::singleline(&mut self.filter)
                             .frame(false)
                             .vertical_align(Align::Center)
-                            .hint_text(tr("Search conversations"))
-                            .font(FontId::proportional(14.))
-                            .desired_width(ui.available_width()),
-                    );
-                });
+                            .hint_text(RichText::new(hint).font(font.clone()).color(t.muted))
+                            .font(font)
+                            .desired_width(width),
+                    )
+                    .on_hover_text(title)
+                })
+                .inner
             });
+        if field.inner.has_focus() {
+            ui.painter().rect_stroke(
+                field.response.rect,
+                22,
+                Stroke::new(2.0_f32, t.primary),
+                StrokeKind::Inside,
+            );
+        }
     }
     pub fn history(&mut self, ui: &mut Ui, h: f32) {
         let t = self.theme;
@@ -127,15 +190,11 @@ impl Desktop {
                         ui.add_enabled_ui(!self.locked(), |ui| {
                             let active = sid == self.session;
                             let width = ui.available_width();
-                            let font = if active {
-                                bold(14.5)
-                            } else {
-                                FontId::proportional(15.)
-                            };
-                            let ink = if active { t.text } else { t.muted };
+                            // Keep wrapping and row positions stable when selection moves.
+                            let ink = if active { t.on_accent } else { t.muted };
                             let mut job = egui::text::LayoutJob::simple(
                                 title.to_owned(),
-                                font,
+                                FontId::proportional(15.),
                                 ink,
                                 width - 36.,
                             );
@@ -153,32 +212,8 @@ impl Desktop {
                                 )
                             });
                             let p = ui.painter();
-                            let radius = if active { 16 } else { 21 };
-                            if active || response.hovered() {
-                                p.rect_filled(
-                                    rect,
-                                    radius,
-                                    if response.hovered() {
-                                        t.high
-                                    } else {
-                                        t.surface
-                                    },
-                                );
-                            }
-                            if active {
-                                let marker = Rect::from_center_size(
-                                    rect.left_center() + vec2(6., 0.),
-                                    vec2(4., height * 0.52),
-                                );
-                                p.rect_filled(marker, 2, t.tint);
-                            }
-                            if response.has_focus() {
-                                p.rect_stroke(
-                                    rect,
-                                    radius,
-                                    Stroke::new(1.5_f32, t.primary),
-                                    StrokeKind::Inside,
-                                );
+                            if ui.is_rect_visible(rect) {
+                                paint_history_selection(&response, rect, p, t, active);
                             }
                             p.galley(
                                 rect.left_center() + vec2(18., -galley.size().y / 2.),
@@ -235,14 +270,28 @@ impl Desktop {
         let cx = rect.center().x;
         let error_h = if self.error.is_empty() { 0. } else { 56. };
         let bottom = rect.bottom() - error_h;
-        let edit_h = self
+        let docked_h = self
             .editor
-            .height(bottom - top, welcome, narrow, self.draft.is_empty());
+            .height(bottom - top, false, narrow, self.draft.is_empty());
+        let banner_h = if narrow { 124. } else { 178. };
+        let welcome_h = self
+            .editor
+            .height(bottom - top, true, narrow, self.draft.is_empty());
+        let start = top + banner_h + ((bottom - top - banner_h - welcome_h - 35.) * 0.42).max(0.);
+        // Move top and height together so the action row never jumps up on
+        // the first frame after sending. Keep the editor at its full width.
+        let dock = dock_position(
+            ui.ctx(),
+            self.conversation.is_empty(),
+            t.motion && !expanded && error_h == 0.,
+            vec2(start, welcome_h),
+            vec2(bottom - docked_h - 6., docked_h),
+        );
+        let edit_h = dock.y;
         let edit_y = if expanded {
             top + 6.
         } else if welcome {
-            let banner_h = if narrow { 124. } else { 178. };
-            let y = top + banner_h + ((bottom - top - banner_h - edit_h - 35.) * 0.42).max(0.);
+            let y = dock.x;
             let banner = Rect::from_min_size(pos2(cx - cw * 0.5, y - banner_h), vec2(cw, banner_h));
             illustration::landscape(ui, banner, t);
             let name = self.project_name();
@@ -266,7 +315,7 @@ impl Desktop {
             );
             y
         } else {
-            let y = bottom - edit_h - 6.;
+            let y = dock.x;
             let history = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), y - 8.));
             area(ui, "transcript", history, |ui| {
                 let available = self.online && !self.locked() && self.panel.is_none();
@@ -305,16 +354,30 @@ impl Desktop {
                     } else {
                         tr("Dismiss")
                     };
-                    let text = design::elide(
-                        ui.painter(),
-                        &self.error,
+                    let button_w = ui
+                        .painter()
+                        .layout_no_wrap(action.into(), bold(14.), t.text)
+                        .size()
+                        .x
+                        .ceil()
+                        + 38.;
+                    let width = (cw - button_w - 16.).max(1.);
+                    let mut job = egui::text::LayoutJob::simple(
+                        self.error.chars().take(360).collect(),
                         FontId::proportional(14.),
-                        cw - 132.,
+                        t.error,
+                        width,
                     );
-                    ui.label(RichText::new(text).size(14.).color(t.error))
-                        .on_hover_text(&self.error);
+                    job.wrap.max_rows = 2;
+                    let text = ui.painter().layout_job(job);
+                    let (rect, message) =
+                        ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
+                    message
+                        .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &self.error));
+                    message.on_hover_text(&self.error);
+                    ui.painter().galley(rect.min, text, t.error);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if control(ui, t, "", action, Kind::Soft, vec2(112., 38.)).clicked() {
+                        if control(ui, t, "", action, Kind::Soft, vec2(button_w, 38.)).clicked() {
                             if self.offline {
                                 self.bridge = Bridge::start(self.project.clone(), ui.ctx().clone());
                                 self.offline = false;
@@ -326,20 +389,21 @@ impl Desktop {
             });
         }
     }
+
     fn composer(&mut self, ui: &mut Ui, r: Rect) {
         let t = self.theme;
         let busy = self.conversation.busy();
         let id = Id::new(("prompt", &self.session));
         let focused = ui.memory(|m| m.has_focus(id));
-        let stroke = if focused {
-            Stroke::new(1.5_f32, t.primary.gamma_multiply(0.75))
-        } else {
-            Stroke::new(1.0_f32, t.outline)
-        };
+        let active = (focused || self.focus) && self.panel.is_none();
+        let color = Spring::FastEffects.sample(ui.ctx(), id.with("focus-color"), active, t.motion);
+        let lift = Spring::FastSpatial.sample(ui.ctx(), id.with("focus-shape"), active, t.motion);
+        let radius = (30. - 8. * lift).round() as u8;
+        let stroke = Stroke::new(1. + color, t.outline.lerp_to_gamma(t.primary, color));
         ui.painter()
-            .rect_filled(r.translate(vec2(0., 4.)), 30, t.high);
+            .rect_filled(r.translate(vec2(0., 2. + lift * 2.)), radius, t.high);
         ui.painter()
-            .rect(r, 30, t.paper, stroke, StrokeKind::Inside);
+            .rect(r, radius, t.paper, stroke, StrokeKind::Inside);
         let keys = self.editor.bindings(self.prefs);
         let toggle = Rect::from_min_size(r.right_top() + vec2(-50., 8.), Vec2::splat(40.));
         let mut toggle_clicked = false;
@@ -359,9 +423,7 @@ impl Desktop {
                     ),
                 )
             };
-            let button = icon(ui, t, glyph, &tip);
-            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &tip));
-            toggle_clicked = button.clicked();
+            toggle_clicked = icon(ui, t, glyph, &tip).clicked();
         });
         let mut text = Rect::from_min_max(r.min + vec2(21., 15.), r.max - vec2(55., 61.));
         if self.editor.expanded && text.width() > 900. {
@@ -421,77 +483,108 @@ impl Desktop {
                 );
                 let configured = !self.model.is_empty() || self.default_model().is_some();
                 let room = bottom.width();
-                ui.add_enabled_ui(
-                    self.online && !self.locked() && self.accounts.request.is_none(),
-                    |ui| {
-                        let compact = room < 620.;
-                        let reserve = if self.has_effort() {
-                            if compact {
-                                48.
-                            } else {
-                                132.
+                let can_choose = self.online && !self.locked() && self.accounts.request.is_none();
+                if !configured && !busy {
+                    // The picker is the only next action. Keep the draft intact.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(can_choose, |ui| {
+                            let title = tr("Choose a model");
+                            let width = ui
+                                .painter()
+                                .layout_no_wrap(title.into(), bold(14.), t.text)
+                                .size()
+                                .x
+                                + 68.;
+                            let size = vec2(width.min(ui.available_width()), 48.);
+                            if control(ui, t, ic::PLUGS_CONNECTED, title, Kind::Primary, size)
+                                .on_hover_text(self.prefs.keys.label(keys::Action::Models))
+                                .clicked()
+                            {
+                                self.start_picker();
                             }
+                        });
+                    });
+                    return;
+                }
+                ui.add_enabled_ui(can_choose, |ui| {
+                    let compact = room < 620.;
+                    let reserve = if self.has_effort() {
+                        if compact {
+                            48.
                         } else {
-                            0.
-                        };
-                        self.model_button(
-                            ui,
-                            (room - 133. - reserve).min(if room > 620. { 246. } else { 315. }),
-                        );
-                        if self.has_effort() {
-                            self.effort_button(ui, compact);
+                            132.
                         }
-                    },
-                );
+                    } else {
+                        0.
+                    };
+                    self.model_button(
+                        ui,
+                        (room - 133. - reserve).min(if room > 620. { 246. } else { 315. }),
+                    );
+                    if self.has_effort() {
+                        self.effort_button(ui, compact);
+                    }
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if busy {
                         ui.add_enabled_ui(!self.stopping && self.online, |ui| {
-                            if control(ui, t, ic::STOP, "", Kind::Primary, vec2(48., 48.))
-                                .on_hover_text(tr("Stop this turn"))
+                            let tip = if self.stopping {
+                                tr("Stopping…")
+                            } else {
+                                tr("Stop this turn")
+                            };
+                            if icon_button(ui, t, ic::STOP, tip, Kind::Stop, Vec2::splat(48.))
                                 .clicked()
                             {
                                 self.stop();
                             }
                         });
                     } else {
-                        let ready = configured
-                            && self.online
+                        let ready = self.online
                             && !self.locked()
                             && !self.conversation.blocked()
                             && !self.draft.trim().is_empty();
                         ui.add_enabled_ui(ready, |ui| {
-                            if control(ui, t, ic::ARROW_UP, "", Kind::Primary, vec2(48., 48.))
-                                .on_hover_text(if keys.ctrl_enter {
-                                    tr("Ctrl + Enter to send")
-                                } else {
-                                    tr("Send message   Enter")
-                                })
-                                .clicked()
+                            let tip = if keys.ctrl_enter {
+                                tr("Ctrl + Enter to send")
+                            } else {
+                                tr("Send message   Enter")
+                            };
+                            if icon_button(
+                                ui,
+                                t,
+                                ic::ARROW_UP,
+                                tip,
+                                Kind::Primary,
+                                Vec2::splat(48.),
+                            )
+                            .clicked()
                             {
                                 send = true;
                             }
                         });
                     }
-                    if self.prefs.hints
-                        && ui.available_width() > 224.
-                        && (bottom.width() > 640.
-                            || (self.editor.expanded && bottom.width() > 500.))
-                        && configured
-                    {
-                        let hint = if self.stopping {
-                            tr("Stopping…")
-                        } else if busy {
-                            tr("Working…")
-                        } else if self.locked() {
-                            tr("Connecting…")
-                        } else {
-                            if keys.ctrl_enter {
-                                tr("Ctrl + Enter to send")
-                            } else {
-                                tr("Shift + Enter for a new line")
-                            }
-                        };
-                        ui.label(RichText::new(hint).size(12.5).color(t.muted));
+                    let hint = if self.stopping {
+                        tr("Stopping…")
+                    } else if busy || !self.online || self.conversation.blocked() {
+                        return;
+                    } else if self.locked() {
+                        tr("Waiting for Kepik…")
+                    } else if !self.prefs.hints {
+                        return;
+                    } else if keys.ctrl_enter {
+                        tr("Ctrl + Enter to send")
+                    } else {
+                        tr("Shift + Enter for a new line")
+                    };
+                    let font = FontId::proportional(12.5);
+                    let width = ui
+                        .painter()
+                        .layout_no_wrap(hint.into(), font.clone(), t.muted)
+                        .size()
+                        .x;
+                    if ui.available_width() >= width + 16. {
+                        ui.label(RichText::new(hint).font(font).color(t.muted));
                     }
                 });
             });
@@ -536,4 +629,74 @@ impl Desktop {
             self.focus = true;
         }
     }
+}
+
+#[test]
+fn dock_moves_only_between_views_and_never_overshoots_the_window() {
+    let ctx = Context::default();
+    let frame = |time, welcome, motion, bottom| {
+        let mut geometry = Vec2::ZERO;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                geometry =
+                    dock_position(ctx, welcome, motion, vec2(300., 152.), vec2(bottom, 122.));
+            },
+        );
+        geometry
+    };
+    assert_eq!(frame(0., true, true, 600.), vec2(300., 152.));
+    assert_eq!(frame(1., false, true, 600.), vec2(300., 152.));
+    let moving = frame(1.09, false, true, 600.);
+    assert!((400.0..560.).contains(&moving.x));
+    assert!((122.0..152.).contains(&moving.y));
+    assert_eq!(frame(1.27, false, true, 600.), vec2(600., 122.));
+    assert_eq!(frame(1.5, false, true, 430.), vec2(430., 122.));
+    assert_eq!(frame(1.6, true, false, 430.), vec2(300., 152.));
+    assert_eq!(frame(1.7, false, false, 430.), vec2(430., 122.));
+}
+
+#[test]
+fn selected_history_keeps_its_fill_on_hover_and_motion_can_snap() {
+    let ctx = Context::default();
+    let theme = Theme::new(Color32::BLUE, false, true);
+    let render = |time: f64, selected: bool, motion: bool| {
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                events: vec![Event::PointerMoved(pos2(80., 30.))],
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let (rect, response) = ui.allocate_exact_size(vec2(228., 48.), Sense::click());
+                    if time > 0. {
+                        assert!(response.hovered());
+                    }
+                    let mut themed = theme;
+                    themed.motion = motion;
+                    paint_history_selection(&response, rect, ui.painter(), themed, selected);
+                });
+            },
+        );
+        let rects = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Rect(r) => Some(r),
+            _ => None,
+        });
+        let fill = rects.clone().any(|r| r.fill == theme.accent);
+        let marker = rects
+            .filter(|r| r.fill == theme.tint)
+            .map(|r| r.rect.height())
+            .next();
+        (fill, marker)
+    };
+    assert_eq!(render(0., false, true).1, None);
+    let first = render(0.10, true, true).1.unwrap();
+    let moving = render(0.14, true, true).1.unwrap();
+    let (fill, settled) = render(0.15, true, false);
+    assert!(fill && first < moving && moving < settled.unwrap());
+    assert_eq!(render(0.16, false, false), (false, None));
 }

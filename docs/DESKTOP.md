@@ -86,6 +86,14 @@ For this project, *AI slop* describes work that looks plausible on initial inspe
 * Distinguish the user's prompt, a block of related tool calls and plain reading text by containment and shape. Keep code selectable and copyable. Pair status colors with words. Treat press feedback, switch movement and reduced motion as behaviors to verify.
 * Keep the folder and permission review reachable when space shrinks. Preserve one reading column. Review the minimum size separately from a resized screenshot of a wide window.
 
+### Motion and feedback
+
+The desktop shares a small set of springs in `design/motion.rs`. The [Material motion guide](https://m3.material.io/blog/m3-expressive-motion-theming) distinguishes movement from effects. The parameters follow [AndroidX ExpressiveMotionTokens](https://github.com/androidx/androidx/blob/androidx-main/compose/material3/material3/src/commonMain/kotlin/androidx/compose/material3/tokens/ExpressiveMotionTokens.kt). On reversal the spring keeps its velocity. A missed frame advances the same trajectory. A hidden control returns in its current state.
+
+* The composer moves from the welcome screen to the bottom on the first exchange. Expanding the editor, resizing and pasting take effect immediately. In the transcript, the chevron turns while the full result is already available.
+* The sidebar slides at a fixed internal width. Settings pages move toward or away from the previous level under a stationary header. The selected label and its color roles change together. Button shape, hover and focus stay inside the original hit target.
+* **Reduce motion** snaps these changes to their destination and clears their velocity. The waiting shape and progress wave remain visible and still. The separate incoming text preference only controls a brief color change on new text. Neither setting delays, rewrites or hides received text.
+
 ### Review protocol for agents
 
 1. Before coding, state the user's next action, what information it needs, who owns that state and what would make the action unsafe or unavailable. For each new control, identify the existing interaction it would replace.

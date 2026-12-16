@@ -1,12 +1,16 @@
 //! Material transcript. Reserve tonal containment for the prompt, code and
 //! related tool calls. Keep the answer itself on the reading surface.
 use super::{Activity, Conversation, Row, Status};
-use crate::design::{bold, control, elide, symbol, Kind, Theme};
+use crate::design::{
+    bold, control, elide,
+    motion::{chevron, Spring},
+    symbol, Interaction, Kind, Theme,
+};
 use crate::{emoji::label, tr};
 use egui::{
     pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
-    Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Ui,
-    WidgetInfo, WidgetType,
+    Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, WidgetInfo,
+    WidgetType,
 };
 use egui_phosphor::regular as icon;
 use std::time::Duration;
@@ -150,14 +154,7 @@ fn actions(
     let copied = ui
         .data(|d| d.get_temp::<f64>(id))
         .is_some_and(|until| now < until);
-    let alpha = if t.motion {
-        ui.ctx()
-            .animate_bool_with_time(id.with("hover"), hover, 0.1)
-    } else if hover {
-        1.
-    } else {
-        0.
-    };
+    let alpha = Spring::FastEffects.sample(ui.ctx(), id.with("hover"), hover, t.motion);
     for second in [false, true] {
         if second && turn.is_none() {
             break;
@@ -185,9 +182,7 @@ fn actions(
         if opacity > 0. {
             let hot = button.hovered() || focus;
             let p = ui.painter();
-            if hot {
-                p.rect_filled(r.shrink(1.), 16, t.high.gamma_multiply(opacity));
-            }
+            action_background(p, &button, false, opacity, t);
             let ink = if hot || (!second && copied) {
                 t.primary
             } else {
@@ -216,6 +211,22 @@ fn actions(
     None
 }
 
+fn action_background(
+    p: &egui::Painter,
+    button: &egui::Response,
+    selected: bool,
+    alpha: f32,
+    t: Theme,
+) {
+    let state = Interaction::sample(button, t);
+    let rect = button.rect.shrink(1.);
+    let radius = CornerRadius::same((16. - 8. * state.press).round() as u8);
+    if selected {
+        p.rect_filled(rect, radius, t.high);
+    }
+    state.paint(p, rect, radius, t.primary.gamma_multiply(alpha), t.primary);
+}
+
 fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
     let title = tr("Reasoning summary");
     let font = bold(14.);
@@ -234,14 +245,8 @@ fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
         .widget_info(|| WidgetInfo::selected(WidgetType::Button, response.enabled(), *open, title));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
-    if response.hovered() || response.has_focus() {
-        let stroke = if response.has_focus() {
-            Stroke::new(2_f32, t.primary)
-        } else {
-            Stroke::NONE
-        };
-        p.rect(rect, 20, t.container, stroke, StrokeKind::Inside);
-    }
+    let state = Interaction::sample(&response, t);
+    state.paint(p, rect, 20.into(), t.primary, t.primary);
     let y = rect.center().y;
     p.text(
         pos2(rect.left() + 18., y),
@@ -258,18 +263,9 @@ fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
         font,
         t.muted,
     );
-    let caret = if *open {
-        icon::CARET_DOWN
-    } else {
-        icon::CARET_RIGHT
-    };
-    p.text(
-        pos2(rect.right() - 18., y),
-        Align2::CENTER_CENTER,
-        caret,
-        symbol(16.),
-        t.muted,
-    );
+    let angle =
+        Spring::FastSpatial.sample(ui.ctx(), response.id.with("disclosure"), *open, t.motion);
+    chevron(p, pos2(rect.right() - 18., y), angle, t.muted);
     if *open {
         let body = Frame::new()
             .inner_margin(Margin {
@@ -377,11 +373,14 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
         ui.add_space(4.);
     }
     let width = ui.available_width();
-    let compact = width < 360.;
+    let compact = width < 420.;
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, if compact { 68. } else { 48. }), Sense::click());
     let (status, glyph, tone) = item.status.style(t);
     let title = format!("{}   {}", item.label, item.target);
+    if response.clicked() {
+        item.open = !item.open;
+    }
     response.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::Button,
@@ -391,30 +390,22 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
         )
     });
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if response.clicked() {
-        item.open = !item.open;
-    }
-    let top = if first { 18 } else { 4 };
-    let bottom = if last && !item.open { 18 } else { 4 };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if response.hovered() || item.open {
-            t.high
-        } else {
-            t.container
-        };
-        let shape = CornerRadius {
-            nw: top,
-            ne: top,
-            sw: bottom,
-            se: bottom,
-        };
-        let stroke = if response.has_focus() {
-            Stroke::new(2_f32, t.primary)
-        } else {
-            Stroke::NONE
-        };
-        painter.rect(rect, shape, fill, stroke, StrokeKind::Inside);
+        let state = Interaction::sample(&response, t);
+        // The layout and the receipt follow the click immediately. Only the
+        // surface and the affordance settle, even for long, scrollable output.
+        let angle = Spring::FastSpatial.sample(
+            ui.ctx(),
+            response.id.with("disclosure"),
+            item.open,
+            t.motion,
+        );
+        let fill =
+            Spring::Effects.sample(ui.ctx(), response.id.with("surface"), item.open, t.motion);
+        let shape = state.list_radius(first, last && !item.open);
+        painter.rect_filled(rect, shape, t.container.lerp_to_gamma(t.high, fill));
+        state.paint(painter, rect, shape, t.text, t.primary);
         let y = rect.center().y;
         let title_y = if compact { y - 11. } else { y };
         let status_y = if compact { y + 12. } else { y };
@@ -447,20 +438,10 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
             bold(13.),
             tone,
         );
-        painter.text(
-            pos2(rect.right() - 23., y),
-            Align2::CENTER_CENTER,
-            if item.open {
-                icon::CARET_DOWN
-            } else {
-                icon::CARET_RIGHT
-            },
-            symbol(18.),
-            t.muted,
-        );
+        chevron(painter, pos2(rect.right() - 23., y), angle, t.muted);
     }
     if item.open {
-        let bottom = if last { 18 } else { 4 };
+        let bottom = if last { 16 } else { 4 };
         Frame::new()
             .fill(t.container)
             .inner_margin(Margin::symmetric(16, 12))

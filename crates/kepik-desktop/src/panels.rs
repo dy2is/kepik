@@ -27,32 +27,67 @@ pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
     .clicked()
 }
 
-// Keep the navigation targets still. Rapid backtracking should not pulse.
+// The header stays put on page changes. Rapid backtracking should not pulse.
 #[derive(Clone, Copy)]
-struct PageFade {
+struct PageChange {
     page: Id,
-    start: Option<f64>,
+    depth: u8,
+    start: Option<(f64, f32)>,
 }
 
-fn transition(ctx: &Context, page: Id, enabled: bool) -> f32 {
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PageMotion {
+    alpha: f32,
+    shift: f32,
+}
+
+impl PageMotion {
+    const STILL: Self = Self {
+        alpha: 1.,
+        shift: 0.,
+    };
+
+    fn body(self, ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+        // Move paint and hit targets together. Measure the unshifted bounds so
+        // the dialog does not expand or drift relative to its center anchor.
+        let delta = vec2(self.shift, 0.);
+        let bounds = ui.available_rect_before_wrap().translate(delta);
+        let mut body = ui.new_child(UiBuilder::new().max_rect(bounds));
+        body.multiply_opacity(self.alpha);
+        show(&mut body);
+        ui.advance_cursor_after_rect(body.min_rect().translate(-delta));
+    }
+}
+
+fn transition(ctx: &Context, page: Id, depth: u8, enabled: bool) -> PageMotion {
     let id = Id::new("settings-fade");
     let now = ctx.input(|i| i.time);
-    let elapsed = ctx.data_mut(|d| {
-        let start = match d.get_temp::<PageFade>(id) {
+    let start = ctx.data_mut(|d| {
+        let start = match d.get_temp::<PageChange>(id) {
             None => None,
             Some(_) if !enabled => None,
             Some(old) if old.page == page => old.start,
-            Some(old) if old.start.is_some_and(|t| now - t < 0.14) => None,
-            Some(_) => Some(now),
+            Some(old) if old.start.is_some_and(|(t, _)| now - t < 0.14) => None,
+            Some(old) => Some((
+                now,
+                (f32::from(depth) - f32::from(old.depth)).clamp(-1., 1.),
+            )),
         };
-        d.insert_temp(id, PageFade { page, start });
-        start.map(|t| now - t)
+        d.insert_temp(id, PageChange { page, depth, start });
+        start
     });
-    let Some(elapsed) = elapsed.filter(|&t| t < 0.14) else {
-        return 1.;
+    let Some((at, direction)) = start else {
+        return PageMotion::STILL;
     };
+    let elapsed = (now - at).max(0.) as f32;
+    if elapsed >= 0.32 || (direction == 0. && elapsed >= 0.14) {
+        return PageMotion::STILL;
+    }
     ctx.request_repaint();
-    1. - 0.25 * (1. - (elapsed / 0.14).max(0.) as f32).powi(2)
+    PageMotion {
+        alpha: 1. - 0.25 * (1. - elapsed / 0.14).max(0.).powi(2),
+        shift: 20. * direction * design::motion::Spring::Spatial.remaining(elapsed),
+    }
 }
 
 impl Desktop {
@@ -101,18 +136,19 @@ impl Desktop {
         self.focus = true;
     }
     pub fn modal(&mut self, ctx: &Context) {
-        let k = chrome::progress(
+        let reveal = chrome::reveal(
             ctx,
             "dialog-motion",
             self.panel.is_some(),
             self.theme.motion,
         );
+        let k = reveal.opacity;
         if self.panel.is_some() {
             self.closing_panel = self.panel;
         }
         if k <= 0.001 && self.panel.is_none() {
             self.closing_panel = None;
-            ctx.data_mut(|d| d.remove::<PageFade>(Id::new("settings-fade")));
+            ctx.data_mut(|d| d.remove::<PageChange>(Id::new("settings-fade")));
         }
         let Some(panel) = self.panel.or(self.closing_panel) else {
             return;
@@ -122,11 +158,11 @@ impl Desktop {
         let w = (width - 90.).clamp(340., 520.).min((width - 60.).max(260.));
         let h = (ctx.screen_rect().height() - 162.).clamp(236., 620.);
         let frame = Frame::NONE
-            .corner_radius(30)
+            .corner_radius((16. + 12. * reveal.position).round() as u8)
             .fill(t.surface.gamma_multiply(k))
             .inner_margin(22);
         let id = Id::new("preferences");
-        let offset = vec2(0., (1. - k) * 9.);
+        let offset = vec2(0., (1. - reveal.position) * 24.);
         let depth = match panel {
             Panel::Settings | Panel::Help | Panel::History | Panel::Exit | Panel::Effort => 0,
             Panel::Models => u8::from(self.picker.source.is_some()),
@@ -136,88 +172,30 @@ impl Desktop {
             _ => 1,
         };
         let page = Id::new((panel, depth, self.accounts.entry.is_some()));
-        let alpha = transition(ctx, page, t.motion);
+        let motion = transition(ctx, page, depth, t.motion);
         let before = self.prefs;
         let modal = Modal::new(id)
-            .area(Modal::default_area(id).fade_in(false).anchor(Align2::CENTER_CENTER,offset))
-            .backdrop_color(Color32::from_black_alpha((125.*k) as u8))
+            .area(
+                Modal::default_area(id)
+                    .fade_in(false)
+                    .anchor(Align2::CENTER_CENTER, offset),
+            )
+            .backdrop_color(Color32::from_black_alpha((125. * k) as u8))
             .frame(frame)
             .show(ctx, |ui| {
+                if self.panel.is_none() {
+                    ui.disable();
+                }
                 ui.set_opacity(k);
-                if self.panel.is_none(){ui.disable();}
                 ui.set_width(w);
-                if panel!=Panel::Exit {
+                if panel != Panel::Exit {
                     ui.set_height(h + 64.);
                 }
-                let bounds=ui.max_rect();
-                ui.scope_builder(UiBuilder::new().id_salt(page).max_rect(bounds),|ui|{
-                ui.set_clip_rect(ui.clip_rect().intersect(bounds.expand(3.)));
-                let name = match panel {
-                    Panel::Models => tr("Choose a model"),
-                    Panel::Settings => tr("Settings"),
-                    Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
-                    Panel::Accounts if self.accounts.models.is_empty() => tr("Accounts & models"),
-                    Panel::Accounts => tr("Choose a model"),
-                    Panel::Display=>tr("Appearance"),
-                    Panel::Chat=>tr("Conversation"),
-                    Panel::Project=>tr("Project and tools"),
-                    Panel::Help=>tr("Keyboard shortcuts"),
-                    Panel::Keys=>tr("Edit shortcuts"),
-                    Panel::Effort=>tr("Reasoning effort"),
-                    Panel::History => tr("Conversations"),
-                    Panel::Exit => tr("Close Kepik?"),
-                };
-                ui.horizontal(|ui| {
-                    if (matches!(panel,Panel::Accounts|Panel::Display|Panel::Chat|Panel::Keys|Panel::Project) || (panel==Panel::Models && self.picker.source.is_some())) && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
-                        self.back();
-                    }
-                    ui.label(RichText::new(name).font(bold(if w<405. {19.}else{24.})));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon(ui, t, ic::X, tr("Close")).clicked() {
-                            self.panel = None;
-                            self.focus = true;
-                        }
-                    });
-                });
-                ui.add_space(12.);
-                ui.set_opacity(k * alpha);
-                match panel {
-                    Panel::Settings|Panel::Display|Panel::Chat|Panel::Project|Panel::Help|Panel::Keys|Panel::Effort => {
-                        ScrollArea::vertical().id_salt(page).max_height(h).auto_shrink([false,true]).show(ui,|ui|{
-                            match panel {
-                                Panel::Settings=>self.preferences(ui),
-                                Panel::Chat=>self.chat_preferences(ui),
-                                Panel::Project=>self.project_preferences(ui),
-                                Panel::Display=>self.display_preferences(ui),
-                                Panel::Effort=>self.effort_options(ui),
-                                _=>self.shortcuts(ui,panel==Panel::Keys),
-                            }
-                        });
-                    }
-                    Panel::Models => self.model_picker(ui),
-                    Panel::Accounts => self.connections(ui, h),
-
-                    Panel::History => {
-                        self.search(ui);
-                        self.history(ui, h - 78.);
-                    }
-                    Panel::Exit => {
-                        ui.label(tr("Closing stops active work and discards unsent drafts. Saved conversations stay on this device."));
-                        ui.add_space(16.);
-                        ui.horizontal(|ui| {
-                            if control(ui, t, "", tr("Keep open"), Kind::Tonal, vec2(134., 46.))
-                                .clicked()
-                            {
-                                self.panel = None;
-                            }
-                            if control(ui, t, "", tr("Close"), Kind::Primary, vec2(110., 46.)).clicked()
-                            {
-                                self.close = true;
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-                        });
-                    }
-                }
+                let bounds = ui.max_rect();
+                ui.scope_builder(UiBuilder::new().id_salt(page).max_rect(bounds), |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(bounds.expand(3.)));
+                    self.panel_header(ui, panel, w);
+                    motion.body(ui, |ui| self.panel_body(ui, panel, page, h));
                 });
             });
         if before != self.prefs {
@@ -230,6 +208,97 @@ impl Desktop {
             self.accounts.entry = None;
         }
     }
+    fn panel_header(&mut self, ui: &mut Ui, panel: Panel, w: f32) {
+        let t = self.theme;
+        let name = match panel {
+            Panel::Models => tr("Choose a model"),
+            Panel::Settings => tr("Settings"),
+            Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
+            Panel::Accounts if self.accounts.models.is_empty() => tr("Accounts & models"),
+            Panel::Accounts => tr("Choose a model"),
+            Panel::Display => tr("Appearance"),
+            Panel::Chat => tr("Conversation"),
+            Panel::Project => tr("Project and tools"),
+            Panel::Help => tr("Keyboard shortcuts"),
+            Panel::Keys => tr("Edit shortcuts"),
+            Panel::Effort => tr("Reasoning effort"),
+            Panel::History => tr("Conversations"),
+            Panel::Exit => tr("Close Kepik?"),
+        };
+        ui.horizontal(|ui| {
+            let nested = matches!(
+                panel,
+                Panel::Accounts | Panel::Display | Panel::Chat | Panel::Keys | Panel::Project
+            ) || (panel == Panel::Models && self.picker.source.is_some());
+            if nested && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
+                self.back();
+            }
+            let font = bold(if w < 405. { 19. } else { 24. });
+            let title = design::elide(ui.painter(), name, font.clone(), ui.available_width() - 48.);
+            let truncated = title != name;
+            let heading = ui.label(RichText::new(title).font(font));
+            if truncated {
+                heading.on_hover_text(name);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon(ui, t, ic::X, tr("Close")).clicked() {
+                    self.panel = None;
+                    self.focus = true;
+                }
+            });
+        });
+        ui.add_space(12.);
+    }
+
+    fn panel_body(&mut self, ui: &mut Ui, panel: Panel, page: Id, h: f32) {
+        let t = self.theme;
+        match panel {
+            Panel::Settings
+            | Panel::Display
+            | Panel::Chat
+            | Panel::Project
+            | Panel::Help
+            | Panel::Keys
+            | Panel::Effort => {
+                // Keep overflow discoverable at rest, including with keyboard navigation.
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                ScrollArea::vertical()
+                    .id_salt(page)
+                    .max_height(h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match panel {
+                        Panel::Settings => self.preferences(ui),
+                        Panel::Chat => self.chat_preferences(ui),
+                        Panel::Project => self.project_preferences(ui),
+                        Panel::Display => self.display_preferences(ui),
+                        Panel::Effort => self.effort_options(ui),
+                        _ => self.shortcuts(ui, panel == Panel::Keys),
+                    });
+            }
+            Panel::Models => self.model_picker(ui),
+            Panel::Accounts => self.connections(ui, h),
+
+            Panel::History => {
+                self.search(ui);
+                self.history(ui, h - 78.);
+            }
+            Panel::Exit => {
+                ui.label(tr("Closing stops active work and discards unsent drafts. Saved conversations stay on this device."));
+                ui.add_space(16.);
+                ui.horizontal(|ui| {
+                    if control(ui, t, "", tr("Keep open"), Kind::Primary, vec2(156., 46.)).clicked()
+                    {
+                        self.panel = None;
+                    }
+                    if control(ui, t, "", tr("Close"), Kind::Plain, vec2(110., 46.)).clicked() {
+                        self.close = true;
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
+            }
+        }
+    }
+
     fn connections(&mut self, ui: &mut Ui, h: f32) {
         let t = self.theme;
         if !self.online {
@@ -241,18 +310,14 @@ impl Desktop {
             return;
         }
         if let Some((_, op)) = &self.accounts.request {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    if op == "connect"
-                        && matches!(self.accounts.provider.as_str(), "chatgpt" | "openrouter")
-                    {
-                        tr("Check your browser for consent. Waiting for the provider…")
-                    } else {
-                        tr("Waiting for Kepik…")
-                    },
-                );
-            });
+            let label = if op == "connect"
+                && matches!(self.accounts.provider.as_str(), "chatgpt" | "openrouter")
+            {
+                tr("Check your browser for consent. Waiting for the provider…")
+            } else {
+                tr("Waiting for Kepik…")
+            };
+            design::motion::waiting(ui, t, label);
             return;
         }
         if !self.accounts.message.is_empty() {
@@ -650,6 +715,42 @@ mod motion_tests {
     use super::*;
 
     #[test]
+    fn page_body_follows_depth_without_changing_parent_bounds() {
+        let ctx = Context::default();
+        let frame = |time, depth, enabled| {
+            let mut motion = PageMotion::STILL;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    motion = transition(ctx, Id::new(depth), depth, enabled);
+                    CentralPanel::default().show(ctx, |ui| {
+                        let mut area = ui.new_child(UiBuilder::new());
+                        let left = area.max_rect().left();
+                        motion.body(&mut area, |body| {
+                            let (rect, hit) =
+                                body.allocate_exact_size(vec2(120., 40.), Sense::click());
+                            assert_eq!(rect, hit.rect);
+                            assert!((rect.left() - left - motion.shift).abs() < 0.1);
+                        });
+                        assert!((area.min_rect().width() - 120.).abs() < 0.1);
+                    });
+                },
+            );
+            motion
+        };
+        assert_eq!(frame(0., 0, true), PageMotion::STILL);
+        assert_eq!(frame(1., 1, true).shift, 20.);
+        assert!((1.0..18.0).contains(&frame(1.1, 1, true).shift));
+        assert_eq!(frame(1.4, 1, true), PageMotion::STILL);
+        assert_eq!(frame(2., 0, true).shift, -20.);
+        assert_eq!(frame(2.01, 1, true), PageMotion::STILL);
+        assert_eq!(frame(3., 0, false), PageMotion::STILL);
+    }
+
+    #[test]
     fn page_fade_is_brief_and_stops_on_back_or_reduced_motion() {
         let ctx = Context::default();
         let frame = |time, page, enabled| {
@@ -658,7 +759,9 @@ mod motion_tests {
                 time: Some(time),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| alpha = transition(ctx, Id::new(page), enabled));
+            let _ = ctx.run(input, |ctx| {
+                alpha = transition(ctx, Id::new(page), 0, enabled).alpha
+            });
             alpha
         };
         assert_eq!(frame(0., "settings", true), 1.);

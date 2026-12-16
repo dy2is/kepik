@@ -64,18 +64,21 @@ impl Desktop {
     }
     pub fn effort_button(&mut self, ui: &mut Ui, compact: bool) {
         let level = label(self.effort.state["effort"].as_str().unwrap_or_default());
-        let title = if compact { "" } else { level };
-        if control(
-            ui,
-            self.theme,
-            ic::BRAIN,
-            title,
-            Kind::Plain,
-            vec2(if compact { 40. } else { 124. }, 42.),
-        )
-        .on_hover_text(format!("{} · {level}", tr("Reasoning effort")))
-        .clicked()
-        {
+        let tip = format!("{} · {level}", tr("Reasoning effort"));
+        let button = if compact {
+            design::icon_button(ui, self.theme, ic::BRAIN, &tip, Kind::Plain, vec2(40., 42.))
+        } else {
+            control(
+                ui,
+                self.theme,
+                ic::BRAIN,
+                level,
+                Kind::Plain,
+                vec2(124., 42.),
+            )
+            .on_hover_text(tip)
+        };
+        if button.clicked() {
             self.panel = Some(Panel::Effort);
         }
     }
@@ -85,7 +88,7 @@ impl Desktop {
             ui.colored_label(t.error, &self.effort.error);
         }
         if self.effort.pending.is_some() {
-            ui.spinner();
+            design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
             return;
         }
         if !self.has_effort() {

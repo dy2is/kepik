@@ -1,5 +1,10 @@
 //! Material color roles and controls, shared by every desktop surface.
+// Setup also includes this module by path, outside Desktop's module tree.
+#[path = "design/motion.rs"]
+pub mod motion;
+
 use egui::*;
+use motion::Spring;
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -13,6 +18,7 @@ pub struct Theme {
     pub container: Color32,
     pub high: Color32,
     pub outline: Color32,
+    control_outline: Color32,
     pub error: Color32,
     pub success: Color32,
     pub base: Color32,
@@ -57,6 +63,7 @@ impl Theme {
             container: rgb(s.surface_container),
             high: rgb(s.surface_container_highest),
             outline: rgb(s.outline_variant),
+            control_outline: rgb(s.outline),
             error: rgb(s.error),
             success: if dark { hex("#92DEBC") } else { hex("#196449") },
             base: rgb(s.surface_container_low),
@@ -91,7 +98,7 @@ impl Theme {
         v.widgets.inactive.bg_stroke = Stroke::NONE;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0f32, self.primary);
         v.widgets.active.bg_stroke = Stroke::new(1.0f32, self.primary);
-        v.window_corner_radius = CornerRadius::same(24);
+        v.window_corner_radius = CornerRadius::same(28);
         ctx.set_visuals(v);
         ctx.style_mut(|s| {
             s.animation_time = if self.motion { 0.19 } else { 0. };
@@ -147,11 +154,88 @@ pub fn font_definitions() -> FontDefinitions {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Primary,
+    Stop,
     Tonal,
     Plain,
     Soft,
-    Outline,
 }
+
+/// One state layer per target. Press and focus supersede hover.
+pub struct Interaction {
+    pub hover: f32,
+    pub press: f32,
+    pub focused: bool,
+}
+
+impl Interaction {
+    pub fn sample(r: &Response, t: Theme) -> Self {
+        Self {
+            hover: Spring::FastEffects.sample(&r.ctx, r.id.with("hover"), r.hovered(), t.motion),
+            press: motion::press(r, t.motion),
+            focused: r.has_focus(),
+        }
+    }
+
+    fn opacity(&self) -> f32 {
+        if self.focused {
+            0.10
+        } else {
+            (0.08 * self.hover).max(0.10 * self.press)
+        }
+    }
+
+    /// Round the outside of a list as a unit. Its inner seams soften as a row
+    /// gains emphasis, without moving any of the neighboring targets.
+    pub fn list_radius(&self, first: bool, last: bool) -> CornerRadius {
+        let seam = if self.focused {
+            16
+        } else {
+            lerp((4. + 8. * self.hover)..=16., self.press).round() as u8
+        };
+        let top = if first { 16 } else { seam };
+        let bottom = if last { 16 } else { seam };
+        CornerRadius {
+            nw: top,
+            ne: top,
+            sw: bottom,
+            se: bottom,
+        }
+    }
+
+    pub fn paint(
+        &self,
+        p: &Painter,
+        rect: Rect,
+        radius: CornerRadius,
+        ink: Color32,
+        focus: Color32,
+    ) {
+        let alpha = self.opacity();
+        if alpha > 0. {
+            p.rect_filled(rect, radius, ink.gamma_multiply(alpha));
+        }
+        if self.focused {
+            // Inside the hit box so a narrow parent clip cannot cut off the ring.
+            p.rect_stroke(
+                rect.shrink(1.),
+                radius - 1,
+                Stroke::new(2.5_f32, focus),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn button_radius(kind: Kind, height: f32, press: f32) -> CornerRadius {
+    let full = height * 0.5;
+    let (rest, down) = match kind {
+        Kind::Stop => (16., full),
+        _ if height >= 48. => (full, 12.),
+        _ => (full, 8.),
+    };
+    CornerRadius::same(lerp(rest..=down, press).round() as u8)
+}
+
 pub fn control(
     ui: &mut Ui,
     t: Theme,
@@ -161,58 +245,42 @@ pub fn control(
     size: Vec2,
 ) -> Response {
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), label));
+    if !label.is_empty() {
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), label));
+    }
     let p = ui.painter();
-    let (fill, ink) = match kind {
-        Kind::Primary => (t.primary, t.on_primary),
-        Kind::Tonal => (t.accent, t.on_accent),
-        Kind::Plain => (Color32::TRANSPARENT, t.text),
-        Kind::Soft => (t.container, t.text),
-        Kind::Outline => (t.surface, t.text),
+    let (fill, ink, focus) = match kind {
+        Kind::Plain => (Color32::TRANSPARENT, t.text, t.primary),
+        _ if !r.enabled() => (t.high, t.muted, t.primary),
+        Kind::Primary => (t.primary, t.on_primary, t.on_primary),
+        Kind::Tonal | Kind::Stop => (t.accent, t.on_accent, t.on_accent),
+        Kind::Soft => (t.container, t.text, t.primary),
     };
-    let pressed = r.is_pointer_button_down_on();
-    let duration = if t.motion { 0.14 } else { 0. };
-    let hover = ui
-        .ctx()
-        .animate_bool_with_time(r.id.with("over"), r.hovered(), duration);
-    let force = ui
-        .ctx()
-        .animate_bool_with_time(r.id.with("press"), pressed, duration);
-    let radius = (size.y * 0.5 - force * 9.) as u8;
-    let rect = rect.shrink(force);
-    let stroke = if r.has_focus() {
-        Stroke::new(2.0f32, t.primary)
-    } else if kind == Kind::Outline {
-        Stroke::new(1.0f32, t.outline)
-    } else {
-        Stroke::NONE
-    };
-    p.rect(rect, radius, fill, stroke, StrokeKind::Inside);
-    p.rect_filled(
-        rect,
-        radius,
-        ink.gamma_multiply(0.08 * hover + 0.07 * force),
-    );
+    let state = Interaction::sample(&r, t);
+    let radius = button_radius(kind, size.y, state.press);
+    p.rect_filled(rect, radius, fill);
+    state.paint(p, rect, radius, ink, focus);
     if label.is_empty() {
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
-            symbol(if size.x >= 46. { 24. } else { 21. }),
+            symbol(if size.x >= 40. { 24. } else { 20. }),
             ink,
         );
     } else {
-        let font = if kind == Kind::Plain {
-            FontId::proportional(15.)
-        } else {
-            bold(14.5)
+        let font = match kind {
+            Kind::Plain => FontId::proportional(15.),
+            _ if size.y >= 52. => bold(16.),
+            _ => bold(14.),
         };
-        let pad = if size.x < 100. { 10. } else { 15. };
         let icon = if glyph.is_empty() { 0. } else { 27. };
-        let text = elide(p, label, font.clone(), (size.x - pad * 2. - icon).max(0.));
+        // Let localized actions use the space down to an 8 pt inset before
+        // truncating. Keep the hit box and the type scale unchanged.
+        let text = elide(p, label, font.clone(), (size.x - 16. - icon).max(0.));
         let w = p.layout_no_wrap(text.clone(), font.clone(), ink).size().x;
         let x = if kind == Kind::Plain {
-            rect.left() + pad
+            rect.left() + ((size.x - w - icon) * 0.5).clamp(8., 15.)
         } else {
             rect.center().x - (w + icon) / 2.
         };
@@ -262,44 +330,70 @@ pub fn elide(p: &Painter, s: &str, f: FontId, w: f32) -> String {
     s.chars().take(lo).collect::<String>() + "…"
 }
 pub fn icon(ui: &mut Ui, t: Theme, glyph: &str, tip: &str) -> Response {
-    control(ui, t, glyph, "", Kind::Plain, vec2(40., 40.)).on_hover_text(tip)
+    icon_button(ui, t, glyph, tip, Kind::Plain, vec2(40., 40.))
 }
+
+pub fn icon_button(
+    ui: &mut Ui,
+    t: Theme,
+    glyph: &str,
+    tip: &str,
+    kind: Kind,
+    size: Vec2,
+) -> Response {
+    let response = control(ui, t, glyph, "", kind, size);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), tip));
+    response.on_hover_text(tip)
+}
+
 pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
     let text = ui.painter().layout(
         label.to_owned(),
         FontId::proportional(16.),
         t.text,
-        (ui.available_width() - 66.).max(40.),
+        (ui.available_width() - 72.).max(40.),
     );
     let (rect, r) = ui.allocate_exact_size(
         vec2(ui.available_width(), (text.size().y + 14.).max(48.)),
         Sense::click(),
     );
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, r.enabled(), *on, label));
     let r = r.on_hover_cursor(CursorIcon::PointingHand);
     let click = r.clicked();
     if click {
         *on = !*on;
     }
-    let k = ui.ctx().animate_bool(r.id, *on);
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, r.enabled(), *on, label));
+    let state = Interaction::sample(&r, t);
+    let k = Spring::FastSpatial.sample(ui.ctx(), r.id.with("thumb"), *on, t.motion);
     let p = ui.painter();
     let y = rect.center().y;
     p.galley(pos2(rect.left(), y - text.size().y * 0.5), text, t.text);
-    let track = Rect::from_center_size(pos2(rect.right() - 27., y), vec2(52., 32.));
-    let fill = if *on { t.primary } else { t.high };
-    p.rect(
-        track,
-        16,
-        fill,
-        Stroke::new(1.5f32, if *on { t.primary } else { t.muted }),
-        StrokeKind::Inside,
-    );
-    let center = pos2(track.left() + 16. + 20. * k, y);
-    p.circle_filled(
-        center,
-        8. + 4. * k,
-        if *on { t.on_primary } else { t.muted },
-    );
+    let track = Rect::from_center_size(pos2(rect.right() - 32., y), vec2(52., 32.));
+    let (fill, stroke, thumb) = if *on {
+        (t.primary, Stroke::NONE, t.on_primary)
+    } else {
+        (
+            t.high,
+            Stroke::new(2_f32, t.control_outline),
+            t.control_outline,
+        )
+    };
+    p.rect(track, 16, fill, stroke, StrokeKind::Inside);
+    if state.focused {
+        p.rect_stroke(
+            track.expand(5.),
+            21,
+            Stroke::new(2.5_f32, t.primary),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Keep the thumb inside the outline even if a press interrupts the spring.
+    let radius = lerp((8. + 4. * k.clamp(0., 1.))..=14., state.press);
+    let x = (16. + 20. * k).clamp(radius + 2., track.width() - radius - 2.);
+    let center = pos2(track.left() + x, y);
+    p.circle_filled(center, 20., t.text.gamma_multiply(state.opacity()));
+    p.circle_filled(center, radius, thumb);
     if *on {
         p.text(
             center,
@@ -315,6 +409,149 @@ pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn french_folder_and_drawer_labels_fit_their_smallest_targets() {
+        let ctx = Context::default();
+        fonts(&ctx);
+        let t = Theme::new(hex("#0470D1"), true, false);
+        t.apply(&ctx);
+        let buttons = [
+            (
+                egui_phosphor::regular::FOLDER_OPEN,
+                "Ouvrir un dossier",
+                Kind::Plain,
+                vec2(460. - 20. - 253., 40.),
+            ),
+            (
+                egui_phosphor::regular::NOTE_PENCIL,
+                "Nouvelle conversation",
+                Kind::Tonal,
+                vec2(232., 54.),
+            ),
+        ];
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                for (glyph, name, kind, size) in buttons {
+                    control(ui, t, glyph, name, kind, size);
+                }
+            });
+        });
+        for (_, name, _, _) in buttons {
+            assert!(
+                out.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Text(text) if text.galley.job.text == name)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn focused_send_has_a_contrasting_ring_and_a_single_named_action() {
+        let ctx = Context::default();
+        fonts(&ctx);
+        let t = Theme::new(hex("#0470D1"), true, false);
+        t.apply(&ctx);
+        let draw = |ui: &mut Ui| {
+            icon_button(
+                ui,
+                t,
+                egui_phosphor::regular::ARROW_UP,
+                "Send",
+                Kind::Primary,
+                Vec2::splat(48.),
+            )
+        };
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| draw(ui).request_focus());
+        });
+        let input = RawInput {
+            events: vec![Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| assert!(draw(ui).clicked()));
+        });
+        assert!(out
+            .shapes
+            .iter()
+            .any(|entry| matches!(&entry.shape, Shape::Rect(r)
+            if r.stroke.width >= 2. && r.stroke.color == t.on_primary)));
+        let labels: Vec<_> = out
+            .platform_output
+            .events
+            .iter()
+            .map(|e| e.widget_info())
+            .filter(|info| info.typ == WidgetType::Button)
+            .map(|info| info.label.as_deref())
+            .collect();
+        assert_eq!(labels, [Some("Send")]);
+    }
+
+    #[test]
+    fn switch_commits_before_the_thumb_arrives_and_respects_reduced_motion() {
+        for motion in [true, false] {
+            let ctx = Context::default();
+            fonts(&ctx);
+            let t = Theme::new(hex("#0470D1"), false, motion);
+            t.apply(&ctx);
+            let mut on = false;
+            let mut frame = |time: f64, click: Option<Pos2>| {
+                let mut input = RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                };
+                if let Some(pos) = click {
+                    input.events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        input.events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let out = ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(300.);
+                        toggle(ui, t, &mut on, "Switch");
+                    });
+                });
+                if click.is_some() {
+                    assert!(on);
+                    assert!(out.platform_output.events.iter().any(|event| {
+                        let info = event.widget_info();
+                        info.typ == WidgetType::Checkbox && info.selected == Some(true)
+                    }));
+                }
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Circle(c) if c.radius <= 14. => Some(c.center),
+                        _ => None,
+                    })
+                    .expect("switch thumb")
+            };
+            let off = frame(0., None);
+            let start = frame(0.1, Some(off));
+            let mid = frame(0.15, None);
+            let end = frame(1., None);
+            assert_eq!(end, off + vec2(20., 0.));
+            if motion {
+                assert!(start.x < mid.x && mid.x < end.x);
+            } else {
+                assert_eq!((start, mid), (end, end));
+            }
+        }
+    }
+
     fn luminance(c: Color32) -> f32 {
         let c = Rgba::from(c);
         0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
