@@ -1,0 +1,320 @@
+//! List-detail navigation. The options target is separate from row activation.
+use super::*;
+use chrono::{DateTime, Local};
+use design::{icons as ic, shape, type_scale, Interaction};
+use kepik_types::search::Query;
+use std::path::Path;
+
+mod excerpt;
+#[cfg(test)]
+mod tests;
+
+fn name(row: &Row) -> &str {
+    if row.title.trim().is_empty() {
+        tr("Untitled conversation")
+    } else {
+        row.title.trim()
+    }
+}
+
+fn details(row: &Row, full: bool) -> String {
+    let mut parts = Vec::new();
+    if full && row.snippet.is_some() {
+        match row.match_role.as_deref() {
+            Some("user") => parts.push(tr("You").to_owned()),
+            Some("assistant") => parts.push("Kepik".to_owned()),
+            _ => {}
+        }
+    }
+    if let Some(path) = row.cwd.as_deref() {
+        parts.push(
+            row.project_hint
+                .clone()
+                .unwrap_or_else(|| scope::folder_name(path).to_owned()),
+        );
+    }
+    if row.original {
+        parts.push(tr("Before adding a folder").to_owned());
+    } else if row.continued_from.is_some() && full {
+        parts.push(tr("Continued here").to_owned());
+    }
+    if row.branched {
+        parts.push(tr("Branch").to_owned());
+    }
+    if row.has_subagents && full {
+        parts.push(tr("With subagents").to_owned());
+    }
+    if row.draft && row.archived {
+        parts.push(tr("Draft").to_owned());
+    }
+    if row.archived && row.group != index::Group::Archived {
+        parts.push(tr("Archived").to_owned());
+    }
+    if full && row.updated_at_ms > 0 {
+        if let Some(time) = DateTime::from_timestamp_millis(row.updated_at_ms) {
+            let time = time.with_timezone(&Local);
+            let fmt = if time.date_naive() == Local::now().date_naive() {
+                "%H:%M"
+            } else if tr("Today") == "Today" {
+                "%b %d, %Y"
+            } else {
+                "%d/%m/%Y"
+            };
+            parts.push(time.format(fmt).to_string());
+        }
+    }
+    parts.join("  ·  ")
+}
+
+fn glyph(row: &Row) -> &'static str {
+    if row.draft {
+        ic::DRAFT
+    } else if row.pinned {
+        ic::PIN
+    } else if row.archived {
+        ic::ARCHIVE
+    } else if row.branched {
+        ic::GIT_BRANCH
+    } else if row.cwd.is_some() {
+        ic::FOLDER
+    } else {
+        ic::CHAT
+    }
+}
+
+fn height(row: &Row, full: bool) -> f32 {
+    if full && row.snippet.is_some() {
+        88.
+    } else if full
+        || row.cwd.is_some()
+        || row.branched
+        || row.original
+        || (row.draft && row.archived)
+    {
+        64.
+    } else {
+        48.
+    }
+}
+
+fn tooltip(row: &Row, metadata: &str) -> String {
+    let mut parts = vec![name(row).to_owned()];
+    if !metadata.is_empty() {
+        parts.push(metadata.to_owned())
+    }
+    if let Some(snippet) = &row.snippet {
+        parts.push(snippet.clone());
+    }
+    if let Some(path) = &row.cwd {
+        parts.push(scope::display_path(Path::new(path)));
+    }
+    parts.join("\n")
+}
+
+impl Desktop {
+    pub(super) fn rows(&mut self, ui: &mut Ui, full: bool, max_height: f32) {
+        let t = self.theme;
+        let entries = if full {
+            self.library.results.clone()
+        } else {
+            self.library.recent.clone()
+        };
+        if entries.is_empty() {
+            if full {
+                self.empty_results(ui, max_height);
+            }
+            return;
+        }
+        let mut pick = None;
+        let can_open = self.can_navigate();
+        let mut previous = None;
+        let plain = Query::default();
+        let query = if full {
+            Query::new(self.library.filter.query.trim())
+        } else {
+            Query::default()
+        };
+        let mut scroll = ScrollArea::vertical()
+            .id_salt(("conversations", full))
+            .animated(t.motion)
+            .max_height(max_height.max(1.))
+            .auto_shrink([false, true]);
+        if full && self.library.scroll_to_cursor && self.library.cursor.unwrap_or(0) == 0 {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+        scroll.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = shape::GAP;
+            let width = (ui.available_width() - 6.).max(60.);
+            for (i, row) in entries.iter().enumerate() {
+                let first = previous != Some(row.group);
+                let last = entries
+                    .get(i + 1)
+                    .is_none_or(|next| next.group != row.group);
+                if first {
+                    let (r, header) = ui.allocate_exact_size(
+                        vec2(width, if i == 0 { 32. } else { 40. }),
+                        Sense::hover(),
+                    );
+                    if ui.is_rect_visible(r) {
+                        let group = tr(row.group.label());
+                        header.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, group));
+                        ui.painter().text(
+                            r.left_bottom() + vec2(16., -16.),
+                            Align2::LEFT_CENTER,
+                            group,
+                            type_scale::emphasized(type_scale::label_medium()),
+                            t.muted,
+                        );
+                    }
+                    previous = Some(row.group);
+                }
+                let (_, r) = ui.allocate_space(vec2(width, height(row, full)));
+                let cursor = full && self.library.cursor == Some(i);
+                if cursor && self.library.scroll_to_cursor && i > 0 {
+                    ui.scroll_to_rect(r, None);
+                }
+                // Visible rows and one neighbor on each side get hit targets.
+                if !ui.is_rect_visible(r.expand2(vec2(0., r.height() + 42.))) {
+                    continue;
+                }
+                let id = ui.id().with(("row", &row.id));
+                let options = !row.id.starts_with('@');
+                let mut hit = r;
+                if options {
+                    hit.max.x -= 48.;
+                }
+                let response = ui.interact(hit, id, Sense::click());
+                let chosen = row.id == self.session;
+                let data = details(row, full);
+                let mut label = tooltip(row, &data);
+                if !can_open {
+                    label.push('\n');
+                    label.push_str(self.navigation_hint());
+                }
+                let selected = if full { cursor } else { chosen };
+                response.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        response.enabled() && can_open,
+                        selected,
+                        &label,
+                    )
+                });
+                if !can_open {
+                    ui.ctx()
+                        .accesskit_node_builder(id, |node| node.set_disabled());
+                }
+                let p = ui.painter();
+                if full {
+                    let state = Interaction::sample(&response, t);
+                    let radius = if selected {
+                        CornerRadius::same(shape::LARGE)
+                    } else {
+                        state.list_radius(first, last)
+                    };
+                    let ink = if selected { t.on_accent } else { t.text };
+                    p.rect_filled(r, radius, if selected { t.accent } else { t.container });
+                    state.paint(p, r, radius, ink, if selected { ink } else { t.primary });
+                } else {
+                    workspace::paint_history_selection(&response, r, p, t, selected);
+                }
+                let text = if selected { t.on_accent } else { t.text };
+                let supporting = if selected { t.on_accent } else { t.muted };
+                let icon = if selected {
+                    design::filled_symbol(24.)
+                } else {
+                    design::symbol(20.)
+                };
+                let line = if r.height() >= 88. {
+                    24.
+                } else {
+                    r.height() / 2.
+                };
+                p.text(
+                    r.min + vec2(28., line),
+                    Align2::CENTER_CENTER,
+                    glyph(row),
+                    icon,
+                    if selected {
+                        text
+                    } else if row.pinned {
+                        t.primary
+                    } else {
+                        t.muted
+                    },
+                );
+                let content = Rect::from_min_max(r.min + vec2(50., 0.), hit.max - vec2(4., 0.));
+                let snippet = row.snippet.as_deref().filter(|_| full);
+                let mut y = match (data.is_empty(), snippet) {
+                    (false, Some(_)) => 22.,
+                    (false, None) | (true, Some(_)) => r.height() * 0.5 - 10.,
+                    _ => r.height() * 0.5,
+                };
+                let face = if full {
+                    type_scale::title_medium()
+                } else if selected || row.draft {
+                    type_scale::emphasized(type_scale::title_small())
+                } else {
+                    type_scale::body_medium()
+                };
+                let draw = |y: f32, raw: &str, face: FontId, color: Color32, terms: &Query| {
+                    if !ui.is_rect_visible(content) {
+                        return;
+                    }
+                    if let Some(line) = excerpt::fit(
+                        p,
+                        raw,
+                        terms,
+                        content.width(),
+                        face,
+                        color,
+                        t.match_colors(selected),
+                    ) {
+                        let at = pos2(content.left(), content.top() + y - line.size().y * 0.5);
+                        p.galley(at, line, color);
+                    }
+                };
+                draw(y, name(row), face, text, &query);
+                if let Some(snippet) = snippet {
+                    y += 22.;
+                    draw(y, snippet, type_scale::body_medium(), supporting, &query);
+                }
+                draw(
+                    y + 20.,
+                    &data,
+                    if row.cwd.is_some() {
+                        type_scale::label_large()
+                    } else {
+                        type_scale::label_medium()
+                    },
+                    supporting,
+                    &plain,
+                );
+                if can_open && response.clicked() {
+                    pick = Some(i);
+                }
+                if options {
+                    let more = Rect::from_min_max(pos2(hit.right(), r.top()), r.max);
+                    self.more_actions(ui, row, more, &response);
+                }
+                response
+                    .on_hover_cursor(if can_open {
+                        CursorIcon::PointingHand
+                    } else {
+                        CursorIcon::NotAllowed
+                    })
+                    .on_hover_text(label);
+            }
+        });
+        if full {
+            self.library.scroll_to_cursor = false;
+        }
+        if let Some(i) = pick {
+            if full {
+                self.library.cursor = Some(i);
+            }
+            self.select_result(ui.ctx(), &entries[i]);
+        }
+    }
+}

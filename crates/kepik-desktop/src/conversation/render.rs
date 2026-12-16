@@ -1,27 +1,29 @@
 //! Material transcript. Reserve tonal containment for the prompt, code and
 //! related tool calls. Keep the answer itself on the reading surface.
 use super::{Activity, Conversation, Row, Status};
+use crate::design::icons as icon;
 use crate::design::{
-    bold, control, elide,
+    control, elide,
     motion::{chevron, Spring},
-    symbol, Interaction, Kind, Theme,
+    shape, symbol, type_scale as ty, Interaction, Kind, Theme,
 };
 use crate::{emoji::label, tr};
 use egui::{
     pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
-    Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, WidgetInfo,
-    WidgetType,
+    Layout, Margin, Rect, RichText, ScrollArea, Sense, TextFormat, Ui, WidgetInfo, WidgetType,
 };
-use egui_phosphor::regular as icon;
 use std::time::Duration;
 
 mod motion;
 mod prose;
+mod reveal;
 pub(super) use motion::Ink;
+pub(super) use reveal::Reveal;
 
 impl Conversation {
     pub fn show(&mut self, ui: &mut Ui, theme: &Theme, can_branch: bool) -> Option<super::Branch> {
         let mut branch = None;
+        let can_review = can_branch && self.can_review_reply();
         let can_branch = can_branch && !self.running && !self.blocked();
         let t = *theme;
         let animate = self.options.smooth && t.motion && self.running && !self.blocked();
@@ -29,7 +31,9 @@ impl Conversation {
             .advance(ui.input(|i| i.time), animate && self.streaming.is_some());
         let scroll = ScrollArea::vertical()
             .id_salt(("transcript", self.session.clone()))
-            .stick_to_bottom(true)
+            // egui's sticky end otherwise overrides a search target when an
+            // old transcript first opens, or when moving away from Latest.
+            .stick_to_bottom(self.reveal.is_none())
             .animated(t.motion)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -40,7 +44,7 @@ impl Conversation {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(width);
-                            ui.spacing_mut().item_spacing.y = 2.;
+                            ui.spacing_mut().item_spacing.y = shape::GAP;
                             ui.add_space(if width < 500. { 3. } else { 16. });
                             for i in 0..self.rows.len() {
                                 if !self.options.reasoning
@@ -54,6 +58,7 @@ impl Conversation {
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
                                     Row::User(s) => {
                                         let bubble = user(ui, t, s);
+                                        Reveal::mark(&mut self.reveal, ui, t, i, bubble);
                                         if let Some(b) = actions(ui, t, bubble, s, true, point) {
                                             branch = Some(b);
                                         }
@@ -69,6 +74,7 @@ impl Conversation {
                                             pos2(ui.max_rect().left(), top),
                                             pos2(ui.max_rect().right(), ui.cursor().top()),
                                         );
+                                        Reveal::mark(&mut self.reveal, ui, t, i, message);
                                         if let Some(b) = actions(ui, t, message, s, false, point) {
                                             branch = Some(b);
                                         }
@@ -80,9 +86,19 @@ impl Conversation {
                                     Row::Note(s) => notice(ui, t.muted, icon::INFO, s),
                                 });
                             }
-                            if let Some(reason) = self.blocked_reason() {
+                            if self.can_review_reply() {
+                                self.recovery_ui.show(ui, t, can_review);
+                            } else if let Some(reason) = self.blocked_reason() {
                                 notice(ui, t.error, icon::WARNING, reason);
-                            } else if self.running {
+                            } else if self.running
+                                && !matches!(
+                                    self.rows.last(),
+                                    Some(Row::Activity(Activity {
+                                        status: Status::Pending,
+                                        ..
+                                    }))
+                                )
+                            {
                                 motion::working(ui, t);
                             }
                             ui.add_space(if width < 500. { 2. } else { 18. });
@@ -96,7 +112,11 @@ impl Conversation {
         if scroll.content_size.y - scroll.inner_rect.height() - scroll.state.offset.y > 88. {
             let latest_width = ui
                 .painter()
-                .layout_no_wrap(tr("Latest").into(), bold(14.5), t.text)
+                .layout_no_wrap(
+                    tr("Latest").into(),
+                    ty::emphasized(ty::label_large()),
+                    t.text,
+                )
                 .size()
                 .x
                 + 64.;
@@ -116,6 +136,7 @@ impl Conversation {
                     )
                     .clicked()
                     {
+                        self.reveal = None;
                         self.jump = true;
                         ui.ctx().request_repaint();
                     }
@@ -178,7 +199,11 @@ fn actions(
         button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
         // Tab focus is the keyboard equivalent of hovering the message.
         let focus = button.has_focus();
-        let opacity = if focus { 1. } else { alpha };
+        let opacity = if focus || (!second && copied) {
+            1.
+        } else {
+            alpha
+        };
         if opacity > 0. {
             let hot = button.hovered() || focus;
             let p = ui.painter();
@@ -220,7 +245,7 @@ fn action_background(
 ) {
     let state = Interaction::sample(button, t);
     let rect = button.rect.shrink(1.);
-    let radius = CornerRadius::same((16. - 8. * state.press).round() as u8);
+    let radius = shape::button(Kind::Plain, rect.height(), state.press);
     if selected {
         p.rect_filled(rect, radius, t.high);
     }
@@ -229,7 +254,7 @@ fn action_background(
 
 fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
     let title = tr("Reasoning summary");
-    let font = bold(14.);
+    let font = ty::emphasized(ty::label_large());
     let width = (ui
         .painter()
         .layout_no_wrap(title.into(), font.clone(), t.muted)
@@ -246,14 +271,17 @@ fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
     let state = Interaction::sample(&response, t);
-    state.paint(p, rect, 20.into(), t.primary, t.primary);
+    let radius = shape::button(Kind::Plain, rect.height(), state.press);
+    let emphasis = Spring::Effects.sample(ui.ctx(), response.id.with("summary"), *open, t.motion);
+    p.rect_filled(rect, radius, t.container.gamma_multiply(emphasis));
+    state.paint(p, rect, radius, t.text, t.primary);
     let y = rect.center().y;
     p.text(
         pos2(rect.left() + 18., y),
         Align2::CENTER_CENTER,
         icon::PATH,
-        symbol(19.),
-        t.primary,
+        symbol(20.),
+        t.tertiary,
     );
     let title = elide(p, title, font.clone(), (width - 69.).max(1.));
     p.text(
@@ -261,7 +289,7 @@ fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
         Align2::LEFT_CENTER,
         title,
         font,
-        t.muted,
+        t.muted.lerp_to_gamma(t.text, emphasis),
     );
     let angle =
         Spring::FastSpatial.sample(ui.ctx(), response.id.with("disclosure"), *open, t.motion);
@@ -278,13 +306,15 @@ fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
                 prose::answer(ui, t, text);
             });
         let rect = body.response.rect;
-        ui.painter().vline(
-            rect.left() + 9.,
-            rect.y_range(),
-            Stroke::new(2_f32, t.outline),
-        );
+        rail(ui, rect, rect.left() + 9., t.outline);
         ui.add_space(6.);
     }
+}
+
+fn rail(ui: &Ui, rect: Rect, x: f32, color: Color32) {
+    let bar = Rect::from_min_max(pos2(x - 1.5, rect.top()), pos2(x + 1.5, rect.bottom()));
+    ui.painter()
+        .rect_filled(bar, shape::full(bar.width()), color);
 }
 
 fn plain(ui: &mut Ui, text: &str, font_id: FontId, height: f32, color: Color32) {
@@ -310,15 +340,17 @@ fn user(ui: &mut Ui, t: Theme, prompt: &str) -> Rect {
         Frame::new()
             .fill(t.accent)
             .corner_radius(CornerRadius {
-                nw: 24,
-                ne: 24,
-                sw: 24,
-                se: 6,
+                nw: shape::LARGE_PLUS,
+                ne: shape::LARGE_PLUS,
+                sw: shape::LARGE_PLUS,
+                se: shape::XS,
             })
             .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
                 ui.set_max_width(width);
-                plain(ui, prompt, FontId::proportional(16.), 24., t.on_accent);
+                // The normal selection fill is also the bubble's background.
+                ui.visuals_mut().selection.bg_fill = t.on_accent.gamma_multiply(0.16);
+                plain(ui, prompt, ty::body_large(), 24., t.on_accent);
             })
             .response
             .rect
@@ -328,8 +360,8 @@ fn user(ui: &mut Ui, t: Theme, prompt: &str) -> Rect {
 
 fn notice(ui: &mut Ui, color: Color32, glyph: &str, text: &str) {
     ui.horizontal_top(|ui| {
-        ui.label(RichText::new(glyph).font(symbol(19.)).color(color));
-        plain(ui, text, FontId::proportional(14.), 20., color);
+        ui.label(RichText::new(glyph).font(symbol(20.)).color(color));
+        plain(ui, text, ty::body_medium(), 20., color);
     });
 }
 
@@ -344,7 +376,12 @@ fn copy(ui: &mut Ui, t: Theme, content: &str) {
     } else {
         (icon::COPY, tr("Copy"))
     };
-    if control(ui, t, glyph, title, Kind::Plain, vec2(112., 36.)).clicked() {
+    let response = if ui.available_width() < 112. {
+        crate::design::icon_button(ui, t, glyph, title, Kind::Plain, vec2(36., 36.))
+    } else {
+        control(ui, t, glyph, title, Kind::Plain, vec2(112., 36.))
+    };
+    if response.clicked() {
         ui.ctx().copy_text(content.to_owned());
         ui.data_mut(|d| d.insert_temp(id, now + 1.6));
         ui.ctx().request_repaint_after(Duration::from_millis(1610));
@@ -377,7 +414,16 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, if compact { 68. } else { 48. }), Sense::click());
     let (status, glyph, tone) = item.status.style(t);
-    let title = format!("{}   {}", item.label, item.target);
+    let action = match item.label.as_str() {
+        "read" => tr("Read"),
+        "write" => tr("Write"),
+        "edit" => tr("Edit"),
+        "list" | "list_dir" => tr("List files"),
+        "glob" => tr("Find files"),
+        "search" | "grep" => tr("Search"),
+        other => other,
+    };
+    let title = format!("{action}   {}", item.target);
     if response.clicked() {
         item.open = !item.open;
     }
@@ -404,7 +450,7 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
         let fill =
             Spring::Effects.sample(ui.ctx(), response.id.with("surface"), item.open, t.motion);
         let shape = state.list_radius(first, last && !item.open);
-        painter.rect_filled(rect, shape, t.container.lerp_to_gamma(t.high, fill));
+        painter.rect_filled(rect, shape, t.container.lerp_to_gamma(t.raised, fill));
         state.paint(painter, rect, shape, t.text, t.primary);
         let y = rect.center().y;
         let title_y = if compact { y - 11. } else { y };
@@ -414,71 +460,93 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
         } else {
             rect.right() - 143.
         };
-        let limit = if compact { width - 80. } else { width - 200. };
-        let font = FontId::proportional(15.);
-        let title = elide(painter, &title, font.clone(), limit.max(1.));
-        painter.text(
-            pos2(rect.left() + 22., title_y),
-            Align2::CENTER_CENTER,
-            glyph,
-            symbol(19.),
-            tone,
-        );
-        painter.text(
-            pos2(rect.left() + 42., title_y),
+        let limit = if compact {
+            rect.right() - 40.
+        } else {
+            status_x - 12.
+        };
+        let start = rect.left() + 42.;
+        let font = ty::title_small();
+        let label = elide(painter, action, font.clone(), (limit - start).max(1.));
+        let complete = label == action;
+        if item.status == Status::Pending && t.motion {
+            motion::wave(ui, t, rect.left() + 10., title_y, 24.);
+        } else {
+            painter.text(
+                pos2(rect.left() + 22., title_y),
+                Align2::CENTER_CENTER,
+                glyph,
+                symbol(20.),
+                tone,
+            );
+        }
+        let label_rect = painter.text(
+            pos2(start, title_y),
             Align2::LEFT_CENTER,
-            title,
+            label,
             font,
             t.text,
         );
+        let target_x = label_rect.right() + 12.;
+        if complete && !item.target.is_empty() && limit - target_x > 24. {
+            let font = ty::body_medium();
+            let target = if matches!(item.label.as_str(), "read" | "write" | "edit") {
+                crate::workspace::middle_elide(
+                    painter,
+                    &item.target,
+                    font.clone(),
+                    limit - target_x,
+                )
+            } else {
+                elide(painter, &item.target, font.clone(), limit - target_x)
+            };
+            painter.text(
+                pos2(target_x, title_y),
+                Align2::LEFT_CENTER,
+                target,
+                font,
+                t.muted,
+            );
+        }
         painter.text(
             pos2(status_x, status_y),
             Align2::LEFT_CENTER,
             status,
-            bold(13.),
+            ty::label_large(),
             tone,
         );
         chevron(painter, pos2(rect.right() - 23., y), angle, t.muted);
     }
     if item.open {
-        let bottom = if last { 16 } else { 4 };
         Frame::new()
-            .fill(t.container)
+            .fill(t.base)
             .inner_margin(Margin::symmetric(16, 12))
-            .corner_radius(CornerRadius {
-                nw: 4,
-                ne: 4,
-                sw: bottom,
-                se: bottom,
-            })
+            .corner_radius(shape::list(false, last, 0., 0.))
             .show(ui, |ui| {
                 ui.set_width((width - 32.).max(1.));
                 if !item.target.is_empty() {
-                    plain(ui, &item.target, bold(14.), 20., t.text);
+                    plain(ui, &item.target, ty::title_small(), 20., t.text);
                 }
                 if let Some(receipt) = &item.receipt {
-                    ui.label(
-                        RichText::new(format!("{} {receipt}", tr("Receipt")))
-                            .size(13.)
-                            .color(t.muted),
+                    plain(
+                        ui,
+                        &format!("{} {receipt}", tr("Receipt")),
+                        ty::body_medium(),
+                        20.,
+                        t.muted,
                     );
                 }
                 if !item.output.is_empty() {
                     ui.add_space(6.);
-                    plain(ui, &item.output, FontId::monospace(13.), 19., t.text);
+                    plain(ui, &item.output, FontId::monospace(14.), 20., t.text);
                     copy(ui, t, &item.output);
-                } else if item.status == Status::Pending {
-                    ui.label(
-                        RichText::new(tr("Waiting for a result"))
-                            .size(14.)
-                            .color(t.muted),
-                    );
                 } else {
-                    ui.label(
-                        RichText::new(tr("No output was supplied."))
-                            .size(14.)
-                            .color(t.muted),
-                    );
+                    let message = if item.status == Status::Pending {
+                        tr("Waiting for a result")
+                    } else {
+                        tr("No output was supplied.")
+                    };
+                    plain(ui, message, ty::body_medium(), 20., t.muted);
                 }
             });
     }

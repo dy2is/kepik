@@ -3,10 +3,6 @@ use crate::design::{hex, motion::Spring, Theme};
 use egui::*;
 use std::f32::consts::TAU;
 
-pub fn hedgehog(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool) {
-    mascot(ui, center, s, t, scene, scene);
-}
-
 pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bool) {
     let p = ui.painter();
     let at = |x: f32, y: f32| center + vec2(x - 100., y - 64.) * s;
@@ -49,9 +45,9 @@ pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bo
     let mango = hex("#FFAA58");
     let peach = hex("#FFD8AA");
     if backdrop {
-        let straw = t.tint;
+        let straw = t.primary_container;
         let sage = t.primary;
-        let mist = t.tertiary;
+        let mist = t.tertiary_container;
         dot(99., 65., 61., straw);
         oval(101., 108., 102., 6., mist);
         for (x, y, dir, r) in [
@@ -131,39 +127,36 @@ pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bo
         1.7,
     );
 }
-/// Two low ridgelines join the empty project canvas to the composer.
-pub fn landscape(ui: &Ui, r: Rect, t: Theme) {
+/// The local mascot sits in a single fluted shape. Use a triangle fan so
+/// inward curves stay smooth. Only the pointer response changes the silhouette.
+pub fn welcome(ui: &Ui, center: Pos2, s: f32, t: Theme) {
     let p = ui.painter();
-    let w = r.width();
-    let s = (w / 760.).clamp(0.60, 1.);
-    let foot = r.bottom() + 16.;
-    for layer in [0, 1] {
-        let mut mesh = Mesh::default();
-        for j in 0..=96 {
-            let u = j as f32 / 96.;
-            let x = r.left() + 8. + u * (w - 16.);
-            let hill = if layer == 0 {
-                16. + 33. * (u * 7.7 + 0.9).sin().powi(2) + u * 35.
-            } else {
-                13. + 22. * (u * 8.6 + 2.4).sin().powi(2) + u * 25.
-            };
-            let height = hill * (u * 5.).min(1.) * ((1. - u) * 10.).min(1.) * s;
-            let c = if layer == 0 { t.container } else { t.accent };
-            mesh.colored_vertex(pos2(x, foot - height), c);
-            mesh.colored_vertex(pos2(x, foot), c);
-            if j > 0 {
-                let a = j * 2;
-                mesh.add_triangle(a - 2, a - 1, a);
-                mesh.add_triangle(a - 1, a + 1, a);
-            }
+    let hot = ui.ui_contains_pointer()
+        && ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|point| point.distance(center) < 96. * s);
+    let lift = Spring::Spatial.sample(ui.ctx(), ui.id().with("welcome-shape"), hot, t.motion);
+    let mut mesh = Mesh::default();
+    let tint = t.tertiary_container;
+    let origin = center - vec2(4., 2.) * s;
+    mesh.colored_vertex(origin, tint);
+    for j in 0..=192 {
+        let angle = TAU * (j as f32) / 192.;
+        let direction = Vec2::angled(angle);
+        let lobes = (8. * angle - 0.42 - lift * 0.52).cos();
+        let k = 1. + (0.064 + 0.026 * lift) * lobes;
+        let pt = origin + direction * vec2(94., 72.) * s * k;
+        mesh.colored_vertex(pt, tint);
+        if j > 0 {
+            mesh.add_triangle(0, j, j + 1);
         }
-        p.add(mesh);
     }
-    hedgehog(
-        ui,
-        pos2(r.right() - 122. * s, r.bottom() - 58. * s),
-        s * 1.10,
-        t,
-        true,
-    );
+    p.add(mesh);
+    let foot = center + vec2(0., 49.) * s;
+    p.add(Shape::ellipse_filled(
+        foot,
+        vec2(67., 5.) * s,
+        t.on_tertiary_container.gamma_multiply(0.16),
+    ));
+    mascot(ui, center + vec2(2., 2.) * s, s * 1.03, t, true, false);
 }

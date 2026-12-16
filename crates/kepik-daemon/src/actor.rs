@@ -88,6 +88,7 @@ pub(crate) enum SessionActorCommand {
     Recover {
         reason: String,
         settlements: BTreeMap<String, kepik_core::tools::receipt::SettlementDecision>,
+        expected: Option<(String, u64)>,
         response: oneshot::Sender<io::Result<Value>>,
     },
     TurnFinished {
@@ -940,9 +941,10 @@ impl SessionActor {
                 SessionActorCommand::Recover {
                     reason,
                     settlements,
+                    expected,
                     response,
                 } => {
-                    let result = self.acknowledge_recovery(reason, settlements);
+                    let result = self.acknowledge_recovery(reason, settlements, expected);
                     let _ = response.send(result);
                 }
                 SessionActorCommand::TurnFinished { run_id } => {
@@ -1251,7 +1253,7 @@ impl SessionActor {
                 "turn already running; queue this text with method \"queue\" to deliver it after the current turn, or interrupt first",
             ));
         }
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         // Refuse a placeholder before recovery/provider work so every attempt
         // to use a malformed session gives the actionable model guidance.
         require_real_model(journal.meta().get("model").and_then(Value::as_str))?;
@@ -1284,7 +1286,7 @@ impl SessionActor {
             return Err(invalid("Cannot change effort during a turn."));
         }
         self.running_turn = None;
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         if journal.turn_is_open() || journal.pending_restore_intent()?.is_some() {
             return Err(invalid("Finish session recovery before changing effort."));
         }
@@ -1317,7 +1319,7 @@ impl SessionActor {
             return Err(invalid("cannot change model while a turn is running"));
         }
         self.running_turn = None;
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         let mut update = json!({"model":model});
         if journal.meta().contains_key("reasoning_effort") {
             update["reasoning_effort"] = json!("default");
@@ -1361,6 +1363,7 @@ impl SessionActor {
         &mut self,
         reason: String,
         settlements: BTreeMap<String, kepik_core::tools::receipt::SettlementDecision>,
+        expected: Option<(String, u64)>,
     ) -> io::Result<Value> {
         use kepik_core::tools::receipt::{is_workspace_mutation, settlement_row};
 
@@ -1370,7 +1373,10 @@ impl SessionActor {
             ));
         }
         self.running_turn = None;
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
+        // Another process may still own the foreground turn. Take its lock
+        // before refreshing the evidence and hold it through the durable ACK.
+        let lease = journal.try_acquire_turn_lease()?;
         if journal.pending_restore_intent()?.is_some() {
             return Err(invalid(
                 "a checkpoint restore intent is pending; resolve the restore before acknowledging recovery",
@@ -1378,6 +1384,27 @@ impl SessionActor {
         }
         let before = kepik_core::recover_journal(&mut journal)?;
         let was_open = journal.turn_is_open();
+        let folderless = self.daemon.config.folderless;
+        if journal.is_folderless()? != folderless {
+            return Err(invalid("The conversation scope changed."));
+        }
+        if folderless {
+            let Some((turn, last)) = expected else {
+                return Err(invalid("Reload the conversation before recovery."));
+            };
+            if !was_open
+                || before.turn_id.as_deref() != Some(&turn)
+                || before.last_event_n != Some(last)
+                || before.terminal_event_n.is_some()
+                || !before.in_flight_effects.is_empty()
+                || !before.steering_facts.is_empty()
+                || !settlements.is_empty()
+            {
+                return Err(invalid(
+                    "The unfinished reply changed or requires additional review.",
+                ));
+            }
+        }
         if !was_open && !before.requires_operator_review() {
             if !settlements.is_empty() {
                 return Err(invalid(
@@ -1490,16 +1517,24 @@ impl SessionActor {
             }),
         )?;
         let after = kepik_core::recover_journal(&mut journal)?;
-        self.promotion_suppressed = false;
-        let _ = self.promote_next_queued();
-        Ok(json!({
+        drop(lease);
+        // Marking an unfinished chat reply never submits another message.
+        if !folderless {
+            self.promotion_suppressed = false;
+            let _ = self.promote_next_queued();
+        }
+        let mut reply = json!({
             "acknowledged": true,
             "session_id": self.session_id,
             "through_n": through_n,
             "closed_open_turn": was_open,
             "settlements": decided,
             "recovery_required": journal.turn_is_open() || after.requires_operator_review(),
-        }))
+        });
+        if folderless {
+            reply["turn_id"] = json!(before.turn_id);
+        }
+        Ok(reply)
     }
 
     fn interrupt(&mut self) -> io::Result<Value> {
@@ -1602,7 +1637,7 @@ impl SessionActor {
             .expect("turn id lock poisoned")
             .clone()
             .unwrap_or_else(|| format!("turn_{}", uuid::Uuid::new_v4().simple()));
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         journal.refresh()?;
         let already_terminated = journal.read_all()?.iter().any(|event| {
             event.kind() == Some("turn_end")
@@ -1679,7 +1714,7 @@ impl SessionActor {
             return Err(invalid("queue mode must be seam, message, or now"));
         }
         let decision = resolve_queue_reconciliation_decision(&mode, reconciliation.as_deref())?;
-        let journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let journal = self.daemon.open_client_journal(&self.session_id)?;
         let rows = journal.read_all()?;
         // Cancelled items disappear from the restarted actor's snapshot, but
         // their acceptance still owns the client submission ID.
@@ -2013,7 +2048,7 @@ impl SessionActor {
         if !self.queue.iter().any(|item| item.state == "queued") {
             return Ok(());
         }
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         journal.refresh()?;
         let events = journal.read_all()?;
         // The engine's `SteeringInjected` notification is best effort. A
@@ -2144,7 +2179,7 @@ impl SessionActor {
         if let Some(fault) = self.daemon.queue_fault_for_test(kind) {
             return Err(fault);
         }
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         journal.emit(kind, row)?;
         Ok(())
     }
@@ -2196,7 +2231,7 @@ impl SessionActor {
     }
 
     fn persist_subagent_row(&self, kind: &str, payload: Value) -> io::Result<u64> {
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         let row = journal.emit(kind, payload)?;
         Ok(row.n().unwrap_or_default())
     }
@@ -2479,7 +2514,7 @@ impl SessionActor {
     }
 
     fn persist_deepthink_row(&self, kind: &str, payload: Value) -> io::Result<u64> {
-        let mut journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         let row = journal.emit(kind, payload)?;
         Ok(row.n().unwrap_or_default())
     }
@@ -2515,7 +2550,7 @@ impl SessionActor {
         // the core journal sink, so this actor's in-memory projection may not
         // have observed their terminal score. Consult the durable journal too:
         // a caller must not reopen a completed run by injecting another phase.
-        let journal = Journal::open_existing(&self.daemon.config.kepik_home, &self.session_id)?;
+        let journal = self.daemon.open_client_journal(&self.session_id)?;
         let already_closed = journal.read_all()?.iter().any(|row| {
             row.kind() == Some("dt_score")
                 && row.fields.get("run").and_then(Value::as_str) == Some(payload.run.as_str())

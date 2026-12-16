@@ -1,81 +1,60 @@
 //! Material color roles and controls, shared by every desktop surface.
 // Setup also includes this module by path, outside Desktop's module tree.
+#[path = "design/color.rs"]
+pub mod color;
 #[path = "design/motion.rs"]
 pub mod motion;
+#[path = "design/shape.rs"]
+pub mod shape;
+pub use color::Theme;
 
 use egui::*;
 use motion::Spring;
 
-#[derive(Clone, Copy)]
-pub struct Theme {
-    pub text: Color32,
-    pub muted: Color32,
-    pub primary: Color32,
-    pub on_primary: Color32,
-    pub accent: Color32,
-    pub on_accent: Color32,
-    pub surface: Color32,
-    pub container: Color32,
-    pub high: Color32,
-    pub outline: Color32,
-    control_outline: Color32,
-    pub error: Color32,
-    pub success: Color32,
-    pub base: Color32,
-    pub paper: Color32,
-    pub tint: Color32,
-    pub tertiary: Color32,
-    pub dark: bool,
-    pub motion: bool,
+/// Keep attribution and license texts readable offline even when a standalone
+/// executable is copied without the source tree or accompanying documents.
+pub fn notices(ui: &mut Ui, theme: Theme, heading: &str, desktop: bool) {
+    let licenses = [
+        (
+            "Google Sans Flex · SIL OFL 1.1",
+            include_str!("../assets/GoogleSansFlex-OFL.txt"),
+        ),
+        (
+            "Material Symbols Rounded · Apache 2.0",
+            include_str!("../assets/MaterialSymbols-LICENSE.txt"),
+        ),
+        ("DM Sans · SIL OFL 1.1", include_str!("../assets/OFL.txt")),
+        ("Lobe Icons · MIT", include_str!("../assets/marks/LICENSE")),
+    ];
+    ui.add_space(8.);
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 40.;
+        let label = RichText::new(heading)
+            .font(type_scale::label_large())
+            .color(theme.muted);
+        CollapsingHeader::new(label)
+            .id_salt("asset-credits")
+            .show(ui, |ui| {
+                for &(name, body) in &licenses[..if desktop { 4 } else { 2 }] {
+                    ui.collapsing(name, |ui| {
+                        if name.starts_with("Material Symbols") {
+                            ui.label("Google LLC · Subset and static optical instances for Kepik.");
+                        }
+                        ui.add(
+                            Label::new(RichText::new(body).font(type_scale::body_medium()))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+                }
+            });
+    });
 }
+
+const HOVER_ALPHA: f32 = 0.08;
+const PRESS_ALPHA: f32 = 0.10;
+
 impl Theme {
-    pub fn new(seed: Color32, dark: bool, motion: bool) -> Self {
-        use material_colors::{
-            color::Rgb,
-            dynamic_color::{SpecVersion, Variant},
-            theme::ThemeBuilder,
-        };
-        let source = Rgb::new(seed.r(), seed.g(), seed.b());
-        // Keep the system hue while limiting chroma on large reading surfaces.
-        let pair = ThemeBuilder::with_source(source)
-            .spec_version(SpecVersion::Spec2025)
-            .variant(Variant::TonalSpot)
-            .build()
-            .schemes;
-        let s = if dark { pair.dark } else { pair.light };
-        let emphasis = ThemeBuilder::with_source(source)
-            .spec_version(SpecVersion::Spec2025)
-            .variant(Variant::Vibrant)
-            .build()
-            .schemes;
-        let emphasis = if dark { emphasis.dark } else { emphasis.light };
-        let rgb = |v: Rgb| Color32::from_rgb(v.red, v.green, v.blue);
-        Self {
-            dark,
-            motion,
-            text: rgb(s.on_surface),
-            muted: rgb(s.on_surface_variant),
-            primary: rgb(emphasis.primary),
-            on_primary: rgb(emphasis.on_primary),
-            accent: rgb(s.secondary_container),
-            on_accent: rgb(s.on_secondary_container),
-            surface: rgb(s.surface),
-            container: rgb(s.surface_container),
-            high: rgb(s.surface_container_highest),
-            outline: rgb(s.outline_variant),
-            control_outline: rgb(s.outline),
-            error: rgb(s.error),
-            success: if dark { hex("#92DEBC") } else { hex("#196449") },
-            base: rgb(s.surface_container_low),
-            paper: if dark {
-                rgb(s.surface_container_high)
-            } else {
-                rgb(s.surface_container_lowest)
-            },
-            tint: seed,
-            tertiary: rgb(s.tertiary_container),
-        }
-    }
     pub fn apply(&self, ctx: &Context) {
         let mut v = if self.dark {
             Visuals::dark()
@@ -98,7 +77,8 @@ impl Theme {
         v.widgets.inactive.bg_stroke = Stroke::NONE;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0f32, self.primary);
         v.widgets.active.bg_stroke = Stroke::new(1.0f32, self.primary);
-        v.window_corner_radius = CornerRadius::same(28);
+        v.window_corner_radius = CornerRadius::same(shape::XL);
+        v.error_fg_color = self.error;
         ctx.set_visuals(v);
         ctx.style_mut(|s| {
             s.animation_time = if self.motion { 0.19 } else { 0. };
@@ -106,50 +86,19 @@ impl Theme {
             s.spacing.button_padding = vec2(12., 8.);
             s.spacing.interact_size.y = 36.;
             s.spacing.scroll.floating = true;
-            s.text_styles
-                .insert(TextStyle::Body, FontId::proportional(16.));
-            s.text_styles.insert(TextStyle::Button, bold(14.));
-            s.text_styles.insert(TextStyle::Heading, bold(24.));
         });
+        typography(ctx);
     }
 }
 pub fn hex(s: &str) -> Color32 {
     Color32::from_hex(s).expect("known palette")
 }
-pub fn bold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("DM Bold".into()))
-}
-pub fn symbol(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("Kepik Icons".into()))
-}
-pub fn fonts(ctx: &Context) {
-    ctx.set_fonts(font_definitions());
-}
-pub fn font_definitions() -> FontDefinitions {
-    let mut defs = FontDefinitions::default();
-    for (name, bytes) in [
-        (
-            "DM Sans",
-            &include_bytes!("../assets/DM-Sans-Regular.ttf")[..],
-        ),
-        ("DM Bold", &include_bytes!("../assets/DM-Sans-Bold.ttf")[..]),
-    ] {
-        defs.font_data
-            .insert(name.into(), FontData::from_static(bytes).into());
-    }
-    defs.families
-        .get_mut(&FontFamily::Proportional)
-        .unwrap()
-        .insert(0, "DM Sans".into());
-    egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
-    defs.families
-        .insert(symbol(16.).family, vec!["phosphor".into()]);
-    let mut bold = defs.families[&FontFamily::Proportional].clone();
-    bold.insert(0, "DM Bold".into());
-    defs.families
-        .insert(FontFamily::Name("DM Bold".into()), bold);
-    defs
-}
+#[path = "design/type.rs"]
+mod typefaces;
+use typefaces::typography;
+pub use typefaces::{bold, filled_symbol, font_definitions, fonts, medium, symbol, type_scale};
+#[path = "design/icons.rs"]
+pub mod icons;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -178,28 +127,21 @@ impl Interaction {
 
     fn opacity(&self) -> f32 {
         if self.focused {
-            0.10
+            PRESS_ALPHA
         } else {
-            (0.08 * self.hover).max(0.10 * self.press)
+            (HOVER_ALPHA * self.hover).max(PRESS_ALPHA * self.press)
         }
     }
 
     /// Round the outside of a list as a unit. Its inner seams soften as a row
     /// gains emphasis, without moving any of the neighboring targets.
     pub fn list_radius(&self, first: bool, last: bool) -> CornerRadius {
-        let seam = if self.focused {
-            16
-        } else {
-            lerp((4. + 8. * self.hover)..=16., self.press).round() as u8
-        };
-        let top = if first { 16 } else { seam };
-        let bottom = if last { 16 } else { seam };
-        CornerRadius {
-            nw: top,
-            ne: top,
-            sw: bottom,
-            se: bottom,
-        }
+        shape::list(
+            first,
+            last,
+            self.hover,
+            if self.focused { 1. } else { self.press },
+        )
     }
 
     pub fn paint(
@@ -226,16 +168,6 @@ impl Interaction {
     }
 }
 
-fn button_radius(kind: Kind, height: f32, press: f32) -> CornerRadius {
-    let full = height * 0.5;
-    let (rest, down) = match kind {
-        Kind::Stop => (16., full),
-        _ if height >= 48. => (full, 12.),
-        _ => (full, 8.),
-    };
-    CornerRadius::same(lerp(rest..=down, press).round() as u8)
-}
-
 pub fn control(
     ui: &mut Ui,
     t: Theme,
@@ -257,7 +189,7 @@ pub fn control(
         Kind::Soft => (t.container, t.text, t.primary),
     };
     let state = Interaction::sample(&r, t);
-    let radius = button_radius(kind, size.y, state.press);
+    let radius = shape::button(kind, size.y, state.press);
     p.rect_filled(rect, radius, fill);
     state.paint(p, rect, radius, ink, focus);
     if label.is_empty() {
@@ -265,14 +197,18 @@ pub fn control(
             rect.center(),
             Align2::CENTER_CENTER,
             glyph,
-            symbol(if size.x >= 40. { 24. } else { 20. }),
+            if kind == Kind::Stop {
+                filled_symbol(28.)
+            } else {
+                symbol(if size.x >= 40. { 24. } else { 20. })
+            },
             ink,
         );
     } else {
         let font = match kind {
             Kind::Plain => FontId::proportional(15.),
-            _ if size.y >= 52. => bold(16.),
-            _ => bold(14.),
+            _ if size.y >= 52. => type_scale::emphasized(type_scale::title_medium()),
+            _ => type_scale::emphasized(type_scale::label_large()),
         };
         let icon = if glyph.is_empty() { 0. } else { 27. };
         // Let localized actions use the space down to an 8 pt inset before
@@ -349,7 +285,7 @@ pub fn icon_button(
 pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
     let text = ui.painter().layout(
         label.to_owned(),
-        FontId::proportional(16.),
+        type_scale::body_large(),
         t.text,
         (ui.available_width() - 72.).max(40.),
     );
@@ -378,7 +314,13 @@ pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
             t.control_outline,
         )
     };
-    p.rect(track, 16, fill, stroke, StrokeKind::Inside);
+    p.rect(
+        track,
+        shape::full(track.height()),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
     if state.focused {
         p.rect_stroke(
             track.expand(5.),
@@ -398,7 +340,7 @@ pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
         p.text(
             center,
             Align2::CENTER_CENTER,
-            egui_phosphor::regular::CHECK,
+            crate::design::icons::CHECK,
             symbol(16.),
             t.primary,
         );
@@ -418,13 +360,13 @@ mod tests {
         t.apply(&ctx);
         let buttons = [
             (
-                egui_phosphor::regular::FOLDER_OPEN,
+                crate::design::icons::FOLDER_OPEN,
                 "Ouvrir un dossier",
                 Kind::Plain,
                 vec2(460. - 20. - 253., 40.),
             ),
             (
-                egui_phosphor::regular::NOTE_PENCIL,
+                crate::design::icons::NOTE_PENCIL,
                 "Nouvelle conversation",
                 Kind::Tonal,
                 vec2(232., 54.),
@@ -456,7 +398,7 @@ mod tests {
             icon_button(
                 ui,
                 t,
-                egui_phosphor::regular::ARROW_UP,
+                crate::design::icons::ARROW_UP,
                 "Send",
                 Kind::Primary,
                 Vec2::splat(48.),

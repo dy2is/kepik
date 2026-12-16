@@ -4,7 +4,12 @@
 use egui::{Color32, Context, Theme};
 use std::sync::mpsc::{self, Receiver};
 
-type Sample = (Color32, bool);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sample {
+    accent: Color32,
+    dark: bool,
+    animations: Option<bool>,
+}
 const FALLBACK: Color32 = Color32::from_rgb(112, 76, 185);
 
 #[derive(Default)]
@@ -19,7 +24,7 @@ pub struct SystemTheme {
 
 impl SystemTheme {
     /// Returns only the first resolved appearance and subsequent changes.
-    pub fn poll(&mut self, ctx: &Context) -> Option<Sample> {
+    pub fn poll(&mut self, ctx: &Context) -> Option<(Color32, bool)> {
         if !self.started {
             self.started = true;
             self.listen(ctx.clone());
@@ -37,10 +42,16 @@ impl SystemTheme {
                 }
             }
         }
-        let current = self
-            .native
-            .unwrap_or_else(|| (FALLBACK, ctx.system_theme() != Some(Theme::Light)));
-        (self.last.replace(current) != Some(current)).then_some(current)
+        let current = self.native.unwrap_or_else(|| Sample {
+            accent: FALLBACK,
+            dark: ctx.system_theme() != Some(Theme::Light),
+            animations: None,
+        });
+        (self.last.replace(current) != Some(current)).then_some((current.accent, current.dark))
+    }
+
+    pub fn animations(&self) -> Option<bool> {
+        self.last.and_then(|sample| sample.animations)
     }
 
     fn listen(&mut self, ctx: Context) {
@@ -74,9 +85,13 @@ impl SystemTheme {
 // and background may be tinted by a user's theme.
 // https://learn.microsoft.com/windows/apps/desktop/modernize/ui/apply-windows-themes
 #[cfg(any(windows, target_os = "linux", test))]
-fn appearance([r, g, b, fr, fg, fb]: [u8; 6]) -> Sample {
+fn appearance([r, g, b, fr, fg, fb]: [u8; 6], animations: Option<bool>) -> Sample {
     let light_ink = 2 * u16::from(fr) + 5 * u16::from(fg) + u16::from(fb) > 8 * 128;
-    (Color32::from_rgb(r, g, b), light_ink)
+    Sample {
+        accent: Color32::from_rgb(r, g, b),
+        dark: light_ink,
+        animations,
+    }
 }
 
 #[cfg(windows)]
@@ -100,10 +115,14 @@ fn windows_colors(
     signals: mpsc::Sender<Signal>,
     wake: Receiver<Signal>,
 ) {
-    use windows::core::IInspectable;
+    use windows::core::{IInspectable, Interface, RuntimeName, HSTRING};
     use windows::Foundation::TypedEventHandler;
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-    use windows::UI::ViewManagement::{UIColorType, UISettings};
+    use windows::Win32::System::WinRT::{
+        RoActivateInstance, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
+    };
+    use windows::UI::ViewManagement::{
+        UIColorType, UISettings, UISettingsAnimationsEnabledChangedEventArgs,
+    };
 
     struct Apartment;
     impl Drop for Apartment {
@@ -119,17 +138,34 @@ fn windows_colors(
         return;
     }
     let _apartment = Apartment;
-    let Ok(settings) = UISettings::new() else {
+    // UISettings::new caches a process-wide activation factory. After the
+    // last apartment closes that pointer can be stale on a later window.
+    // SAFETY: this apartment is initialized. The class name is supplied by
+    // the projection and both interfaces drop before RoUninitialize.
+    let instance = unsafe { RoActivateInstance(&HSTRING::from(UISettings::NAME)) };
+    let Ok(settings) = instance.and_then(|object| object.cast::<UISettings>()) else {
         publish(None);
         return;
     };
     let read = || {
         let a = settings.GetColorValue(UIColorType::Accent).ok()?;
         let f = settings.GetColorValue(UIColorType::Foreground).ok()?;
-        Some(appearance([a.R, a.G, a.B, f.R, f.G, f.B]))
+        Some(appearance(
+            [a.R, a.G, a.B, f.R, f.G, f.B],
+            settings.AnimationsEnabled().ok(),
+        ))
     };
     // Subscribe before sampling. The callback never invokes GUI code or
     // captures UISettings, even if Windows signals from another apartment.
+    let motion = signals.clone();
+    let motion_handler =
+        TypedEventHandler::<UISettings, UISettingsAnimationsEnabledChangedEventArgs>::new(
+            move |_, _| {
+                let _ = motion.send(Signal::Changed);
+                Ok(())
+            },
+        );
+    let animation_events = settings.AnimationsEnabledChanged(&motion_handler);
     let callback = TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
         let _ = signals.send(Signal::Changed);
         Ok(())
@@ -137,8 +173,7 @@ fn windows_colors(
     let subscription = settings.ColorValuesChanged(&callback);
     let mut previous = read();
     publish(previous);
-    let Ok(cookie) = subscription else { return };
-    if previous.is_some() {
+    if previous.is_some() && (subscription.is_ok() || animation_events.is_ok()) {
         while let Ok(Signal::Changed) = wake.recv() {
             let current = read();
             if current.is_some() && current != previous {
@@ -147,7 +182,12 @@ fn windows_colors(
             }
         }
     }
-    let _ = settings.RemoveColorValuesChanged(cookie);
+    if let Ok(cookie) = subscription {
+        let _ = settings.RemoveColorValuesChanged(cookie);
+    }
+    if let Ok(cookie) = animation_events {
+        let _ = settings.RemoveAnimationsEnabledChanged(cookie);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -168,7 +208,7 @@ $null = [Windows.UI.ViewManagement.UIColorType,Windows.UI.ViewManagement,Content
 $settings = [Windows.UI.ViewManagement.UISettings]::new()
 $accent = $settings.GetColorValue([Windows.UI.ViewManagement.UIColorType]::Accent)
 $foreground = $settings.GetColorValue([Windows.UI.ViewManagement.UIColorType]::Foreground)
-[Console]::WriteLine(('{0},{1},{2},{3},{4},{5}' -f $accent.R,$accent.G,$accent.B,$foreground.R,$foreground.G,$foreground.B))"#;
+[Console]::WriteLine(('{0},{1},{2},{3},{4},{5},{6}' -f $accent.R,$accent.G,$accent.B,$foreground.R,$foreground.G,$foreground.B,[int]$settings.AnimationsEnabled))"#;
     let output = Command::new("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
         .args([
             "-NoLogo",
@@ -197,7 +237,11 @@ fn parse_colors(raw: &str) -> Option<Sample> {
         .map(str::parse::<u8>)
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    Some(appearance(channels.try_into().ok()?))
+    let (&enabled, colors) = channels.split_last()?;
+    if enabled > 1 {
+        return None;
+    }
+    Some(appearance(colors.try_into().ok()?, Some(enabled == 1)))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -210,18 +254,58 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
+    fn windows_color_listener_can_reopen_after_the_last_apartment_exits() {
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel();
+            let (stop, wake) = mpsc::channel();
+            let owner = stop.clone();
+            let thread = std::thread::spawn(move || {
+                windows_colors(
+                    |sample| {
+                        let _ = tx.send(sample);
+                    },
+                    owner,
+                    wake,
+                );
+            });
+            // A machine without personalization may legitimately report
+            // None. Both paths must publish a result and release the thread.
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let _ = stop.send(Signal::Stop);
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
     fn system_theme_uses_foreground_and_preserves_accent_channels() {
         let seed = Color32::from_rgb(23, 100, 189);
         assert_eq!(
-            parse_colors("23,100,189,233,238,240\r\n"),
-            Some((seed, true))
+            parse_colors("23,100,189,233,238,240,0\r\n"),
+            Some(Sample {
+                accent: seed,
+                dark: true,
+                animations: Some(false)
+            })
         );
-        assert_eq!(parse_colors("23,100,189,12,24,52"), Some((seed, false)));
-        assert_eq!(parse_colors("23,100,189,128,128,128"), Some((seed, false)));
-        assert_eq!(parse_colors("23,100,189,0,255,0"), Some((seed, true)));
+        let light = Sample {
+            accent: seed,
+            dark: false,
+            animations: Some(true),
+        };
+        assert_eq!(parse_colors("23,100,189,12,24,52,1"), Some(light));
+        assert_eq!(parse_colors("23,100,189,128,128,128,1"), Some(light));
+        assert_eq!(
+            parse_colors("23,100,189,0,255,0,1"),
+            Some(Sample {
+                dark: true,
+                ..light
+            })
+        );
         assert!(parse_colors("23,100,189,0,0").is_none());
-        assert!(parse_colors("23,256,189,0,0,0").is_none());
-        assert!(parse_colors("23,100,189,0,0,0,0").is_none());
+        assert!(parse_colors("23,256,189,0,0,0,1").is_none());
+        assert!(parse_colors("23,100,189,0,0,0,0,1").is_none());
+        assert!(parse_colors("23,100,189,0,0,0,2").is_none());
     }
 
     fn mock() -> (SystemTheme, mpsc::Sender<Option<Sample>>) {
@@ -237,16 +321,41 @@ mod tests {
         let ctx = Context::default();
         let (mut source, tx) = mock();
         assert_eq!(source.poll(&ctx), None);
-        let first = (Color32::RED, true);
-        let next = (Color32::RED, false);
+        let first = Sample {
+            accent: Color32::RED,
+            dark: true,
+            animations: Some(true),
+        };
+        let next = Sample {
+            dark: false,
+            ..first
+        };
         tx.send(Some(first)).unwrap();
-        assert_eq!(source.poll(&ctx), Some(first));
+        assert_eq!(source.poll(&ctx), Some((first.accent, first.dark)));
         tx.send(Some(first)).unwrap();
         assert_eq!(source.poll(&ctx), None);
         tx.send(Some(next)).unwrap();
         drop(tx);
-        assert_eq!(source.poll(&ctx), Some(next));
+        assert_eq!(source.poll(&ctx), Some((next.accent, next.dark)));
         assert_eq!(source.poll(&ctx), None);
+    }
+
+    #[test]
+    fn animation_changes_reapply_an_unchanged_color_scheme() {
+        let ctx = Context::default();
+        let (mut source, tx) = mock();
+        assert_eq!(source.animations(), None);
+        for enabled in [true, false, true] {
+            let sample = Sample {
+                accent: Color32::BLUE,
+                dark: true,
+                animations: Some(enabled),
+            };
+            tx.send(Some(sample)).unwrap();
+            assert_eq!(source.poll(&ctx), Some((sample.accent, sample.dark)));
+            assert_eq!(source.animations(), Some(enabled));
+            assert_eq!(source.poll(&ctx), None);
+        }
     }
 
     #[test]

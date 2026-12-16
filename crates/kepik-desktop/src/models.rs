@@ -1,7 +1,8 @@
 //! Model names and marks are display hints only. Requests always use the exact catalog ID.
 use super::*;
-use design::{bold, control, elide, Kind};
-use egui_phosphor::regular as ic;
+use design::{shape, type_scale, Kind};
+mod catalog;
+use crate::design::icons as ic;
 
 fn pretty(id: &str) -> String {
     let leaf = id.rsplit('/').next().unwrap_or(id);
@@ -131,7 +132,7 @@ pub(super) struct Picker {
     focus: bool,
 }
 impl Desktop {
-    fn model_sources(&self) -> Vec<(String, String)> {
+    pub(super) fn model_sources(&self) -> Vec<(String, String)> {
         let info = &self.accounts.info;
         let mut sources = Vec::new();
         if self.default_model().is_some() {
@@ -160,7 +161,12 @@ impl Desktop {
         self.accounts.query.clear();
         self.picker = Picker::default();
         let sources = self.model_sources();
-        if sources.len() == 1 {
+        if sources.is_empty() {
+            // A first conversation needs a connection, not a detour through
+            // an empty catalog. A status refresh never starts a sign-in.
+            self.accounts.filter = 0;
+            self.open_accounts();
+        } else if sources.len() == 1 {
             self.fetch_models(&sources[0].0);
         }
     }
@@ -187,8 +193,8 @@ impl Desktop {
         if !source.is_empty() {
             self.settings(json!({"op":"start","provider":source,"model":model}));
         } else if self.session.is_empty() || self.route != "Default" {
-            self.carry_draft = true;
             self.opening = self.request("new", json!({"model":model}));
+            self.carry_draft = self.opening.is_some();
             self.panel = None;
         } else {
             self.picker.switching =
@@ -207,39 +213,55 @@ impl Desktop {
         } else {
             pretty(id)
         };
-        let font = bold(14.);
-        let w = (ui
+        let font = type_scale::emphasized(type_scale::label_large());
+        let natural = ui
             .painter()
             .layout_no_wrap(title.clone(), font.clone(), t.text)
             .size()
-            .x
-            + 84.)
-            .min(width)
-            .max(85.);
-        let (r, response) = ui.allocate_exact_size(vec2(w, 42.), Sense::click());
+            .x;
+        let w = (natural + 76.).min(width).max(48.);
+        let (r, response) = ui.allocate_exact_size(vec2(w, 48.), Sense::click());
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), &title));
         let p = ui.painter();
         let state = design::Interaction::sample(&response, t);
-        let radius = CornerRadius::same((21. - 13. * state.press).round() as u8);
+        let radius = shape::button(Kind::Plain, r.height(), state.press);
         p.rect_filled(r, radius, t.surface);
         state.paint(p, r, radius, t.text, t.primary);
         let start = r.left_center();
-        mark(ui, t, id, start + vec2(21., 0.));
-        p.text(
-            start + vec2(39., 0.),
-            Align2::LEFT_CENTER,
-            elide(p, &title, font.clone(), w - 72.),
-            font,
-            t.text,
-        );
-        p.text(
-            r.right_center() - vec2(17., 0.),
-            Align2::CENTER_CENTER,
-            ic::CARET_DOWN,
-            design::symbol(15.),
-            t.muted,
-        );
+        // On very small windows, preserve a useful name before the logo.
+        // Two short lines let adjacent versions remain distinguishable.
+        let show_label = w >= 88.;
+        let show_mark = !show_label || natural + 68. <= w;
+        let arrow = w >= 56.;
+        if show_mark {
+            mark(
+                ui,
+                t,
+                id,
+                if arrow {
+                    start + vec2(21., 0.)
+                } else {
+                    r.center()
+                },
+            );
+        }
+        if show_label {
+            let inset = if show_mark { 37. } else { 14. };
+            let mut job = egui::text::LayoutJob::simple(title, font, t.text, w - inset - 29.);
+            job.wrap.max_rows = 2;
+            let text = p.layout_job(job);
+            p.galley(start + vec2(inset, -text.size().y * 0.5), text, t.text);
+        }
+        if arrow {
+            p.text(
+                r.right_center() - vec2(16., 0.),
+                Align2::CENTER_CENTER,
+                ic::CARET_DOWN,
+                design::symbol(16.),
+                t.muted,
+            );
+        }
         let tip = format!(
             "{}   {}\n{}  {}",
             tr("Change model"),
@@ -255,6 +277,22 @@ impl Desktop {
             self.start_picker();
         }
     }
+    pub(super) fn model_catalog(
+        &self,
+        ui: &mut Ui,
+        source: &str,
+        query: &str,
+        recent: &[&str],
+    ) -> Option<String> {
+        let active = if self.session.is_empty() && source.is_empty() {
+            self.default_model()
+        } else {
+            catalog::same_route(&self.accounts.info, &self.route, source)
+                .then_some(self.model.as_str())
+        };
+        catalog::show(ui, self.theme, &self.accounts.models, query, recent, active)
+    }
+
     pub(super) fn model_picker(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let sources = self.model_sources();
@@ -274,24 +312,54 @@ impl Desktop {
             } else {
                 panels::subtitle(ui, t, tr("Choose a connection"));
             }
-            ScrollArea::vertical()
-                .max_height((ui.available_height() - 65.).max(60.))
-                .show(ui, |ui| {
-                    for (id, name) in &sources {
-                        if control(
-                            ui,
-                            t,
-                            ic::PLUGS_CONNECTED,
-                            name,
-                            Kind::Plain,
-                            vec2(ui.available_width(), 45.),
-                        )
-                        .clicked()
-                        {
-                            self.fetch_models(id);
+            if !sources.is_empty() {
+                ScrollArea::vertical()
+                    .id_salt("connections")
+                    .animated(t.motion)
+                    .auto_shrink([false, true])
+                    .max_height((ui.available_height() - 60.).max(56.))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = shape::GAP;
+                        for (i, (id, name)) in sources.iter().enumerate() {
+                            let detail = if id.is_empty() {
+                                self.default_model().unwrap_or_default()
+                            } else {
+                                ""
+                            };
+                            let item = preferences::Item {
+                                title: name,
+                                detail,
+                                selected: None,
+                            };
+                            let response = item.show(
+                                ui,
+                                t,
+                                (i == 0, i + 1 == sources.len()),
+                                |ui, center, active| {
+                                    if id.is_empty() {
+                                        let font = if active {
+                                            design::filled_symbol(24.)
+                                        } else {
+                                            design::symbol(24.)
+                                        };
+                                        ui.painter().text(
+                                            center,
+                                            Align2::CENTER_CENTER,
+                                            ic::PLUGS_CONNECTED,
+                                            font,
+                                            t.primary,
+                                        );
+                                    } else {
+                                        mark(ui, t, id, center);
+                                    }
+                                },
+                            );
+                            if response.clicked() {
+                                self.fetch_models(id);
+                            }
                         }
-                    }
-                });
+                    });
+            }
             if panels::action(ui, t, ic::PLUS, tr("Add connection")) {
                 self.open_accounts();
             }
@@ -304,21 +372,31 @@ impl Desktop {
             panels::subtitle(ui, t, tr("Starts a new conversation and keeps your draft."));
         }
         ui.horizontal(|ui| {
-            let search = ui.add(
-                TextEdit::singleline(&mut self.accounts.query)
-                    .hint_text(tr("Search models"))
-                    .desired_width((ui.available_width() - 90.).max(68.))
-                    .margin(Margin::symmetric(12, 9)),
-            );
+            let width = (ui.available_width() - 48. - ui.spacing().item_spacing.x).max(100.);
+            let search = ui
+                .allocate_ui(vec2(width, 56.), |ui| {
+                    ui.set_width(width);
+                    preferences::search(ui, t, &mut self.accounts.query, tr("Search models"))
+                })
+                .inner;
             if std::mem::take(&mut self.picker.focus) {
                 search.request_focus();
             }
-            if design::icon(ui, t, ic::ARROW_CLOCKWISE, tr("Reload")).clicked() {
+            if design::icon_button(
+                ui,
+                t,
+                ic::ARROW_CLOCKWISE,
+                tr("Reload"),
+                Kind::Plain,
+                Vec2::splat(48.),
+            )
+            .clicked()
+            {
                 self.fetch_models(&source);
             }
         });
         let q = self.accounts.query.trim().to_lowercase();
-        let mut picked = None;
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
         let mut recent = Vec::new();
         for session in &self.sessions {
             if let Some(id) = session["model"].as_str() {
@@ -330,80 +408,13 @@ impl Desktop {
                 }
             }
         }
-        let mut count = 0;
-        ScrollArea::vertical()
+        let picked = ScrollArea::vertical()
             .id_salt(("catalog", &source, &q))
-            .max_height(ui.available_height())
-            .show(ui, |ui| {
-                for section in [true, false] {
-                    if section && (!q.is_empty() || recent.is_empty()) {
-                        continue;
-                    }
-                    if !self.accounts.models.is_empty() {
-                        panels::subtitle(
-                            ui,
-                            t,
-                            if section {
-                                tr("Recent")
-                            } else {
-                                tr("All models")
-                            },
-                        );
-                    }
-                    for m in &self.accounts.models {
-                        let Some(id) = m["id"].as_str() else { continue };
-                        if section && !recent.contains(&id) {
-                            continue;
-                        }
-                        let name = m["label"]
-                            .as_str()
-                            .filter(|s| !s.is_empty() && *s != id)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| pretty(id));
-                        if !q.is_empty() && !format!("{name} {id}").to_lowercase().contains(&q) {
-                            continue;
-                        }
-                        count += 1;
-                        let (r, response) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 55.), Sense::click());
-                        if ui.is_rect_visible(r) {
-                            response.widget_info(|| {
-                                WidgetInfo::labeled(WidgetType::Button, true, &name)
-                            });
-                            let p = ui.painter();
-                            let state = design::Interaction::sample(&response, t);
-                            state.paint(p, r, 16.into(), t.text, t.primary);
-                            mark(ui, t, id, r.left_center() + vec2(21., 0.));
-                            for (text, font, y, ink) in [
-                                (&*name, bold(15.), 16., t.text),
-                                (id, FontId::proportional(13.), 37., t.muted),
-                            ] {
-                                p.text(
-                                    r.min + vec2(44., y),
-                                    Align2::LEFT_CENTER,
-                                    elide(p, text, font.clone(), r.width() - 60.),
-                                    font,
-                                    ink,
-                                );
-                            }
-                        }
-                        if response
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(id)
-                            .clicked()
-                        {
-                            picked = Some(id.to_owned());
-                        }
-                    }
-                }
-                if count == 0 {
-                    ui.label(if self.accounts.models.is_empty() {
-                        tr("No models available.")
-                    } else {
-                        tr("No matches. Try a shorter name.")
-                    });
-                }
-            });
+            .animated(t.motion)
+            .max_height(ui.available_height().max(64.))
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.model_catalog(ui, &source, &q, &recent))
+            .inner;
         if let Some(model) = picked {
             self.select_model(&model);
         }
@@ -412,6 +423,43 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_model_creation_never_moves_the_draft_to_a_history_result() {
+        for connected in [true, false] {
+            let (bridge, peer) = bridge::fixture::pair();
+            let ctx = Context::default();
+            let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+            app.online = true;
+            app.draft = "unpublished".into();
+            let scratch = app.scratch.clone();
+            app.accounts.models.push(json!({"id":"chosen"}));
+            app.picker.source = Some(String::new());
+            let peer = connected.then_some(peer);
+            app.select_model("chosen");
+            let Some(mut peer) = peer else {
+                assert!(app.opening.is_none() && !app.carry_draft);
+                continue;
+            };
+            let (id, method, _) = peer.next().unwrap();
+            assert_eq!(method, "new");
+            peer.reply(id, &method, Ok(json!({})));
+            app.receive(&ctx);
+            assert!(!app.carry_draft && !app.send_on_attach);
+            app.resume(&ctx, "somewhere", None);
+            let (id, method, _) = peer.next().unwrap();
+            assert_eq!(method, "attach");
+            peer.reply(id,&method,Ok(json!({
+                "session":{"session_id":"somewhere","folderless":true,"cwd":"","model":"fixture"},
+                "attached":true,"running":false,"live_tail":[],"recovery_required":false,"replay":[]
+            })));
+            app.receive(&ctx);
+            assert_eq!(app.session, "somewhere");
+            assert!(app.draft.is_empty());
+            assert_eq!(app.drafts[&scratch], "unpublished");
+        }
+    }
+
     #[test]
     fn presentation_keeps_the_wire_id_distinct() {
         let id = "openai/gpt-5.2-codex";

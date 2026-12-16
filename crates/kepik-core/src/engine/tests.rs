@@ -160,8 +160,11 @@ async fn read_request(socket: &mut TcpStream) -> Value {
             assert!(
                 headers.starts_with("POST /v1/chat/completions HTTP/1.1")
                     || headers.starts_with("POST /v1/responses HTTP/1.1")
-                    || headers.starts_with("POST /v1/messages HTTP/1.1"),
-                "fixture request must target chat/completions, responses, or messages: {headers}"
+                    || headers.starts_with("POST /v1/messages HTTP/1.1")
+                    || headers.starts_with(
+                        "POST /v1beta/models/fixture-model:streamGenerateContent?alt=sse HTTP/1.1"
+                    ),
+                "unexpected provider request: {headers}"
             );
             let length = headers
                 .lines()
@@ -459,6 +462,262 @@ async fn recovery_matches_scripted_response_only_to_its_committed_request() {
     assert!(crate::recovery::recover_events(&prefix)
         .unwrap()
         .can_resume_without_repeating_effects());
+}
+
+#[tokio::test]
+async fn folderless_chat_replays_only_dialogue_without_a_workspace_or_tool_schema() {
+    let provider = ScriptedProvider::start(vec![answer("Paris."), answer("France.")]).await;
+    let home = tempdir().unwrap();
+    let mut journal = Journal::new(home.path(), "chat").unwrap();
+    journal
+        .emit(
+            "meta",
+            json!({
+                "model":"fixture", "folderless":true, "cwd":null,
+                "draft":"private-draft", "instructions":"untrusted-context"
+            }),
+        )
+        .unwrap();
+    let client = || ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi);
+    for prompt in ["Name a city.", "Which country?"] {
+        // Recreate the engine each turn just as a newly launched daemon does.
+        let mut engine = Engine::folderless_chat(home.path(), "chat", client(), "fixture")
+            .unwrap()
+            .with_subagents(true);
+        assert!(engine.workspace_files.is_none());
+        assert!(engine.context_spine.is_none());
+        assert!(!engine.subagents);
+        timeout(DEADLINE, engine.chat_events(prompt, |_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine
+            .messages
+            .iter()
+            .all(|m| matches!(m.role.as_str(), "user" | "assistant")));
+    }
+    journal.refresh().unwrap();
+    assert!(journal
+        .read_all()
+        .unwrap()
+        .iter()
+        .all(|e| !e.to_value().to_string().contains(FOLDERLESS_INSTRUCTIONS)));
+    let project = tempdir().unwrap();
+    assert!(Engine::new_with_workspace_spine(
+        home.path(),
+        "chat",
+        project.path(),
+        &provider.url,
+        "",
+        "fixture",
+        true,
+    )
+    .is_err());
+    Journal::create_session(home.path(), "project", project.path(), None, "fixture").unwrap();
+    assert!(Engine::folderless_chat(home.path(), "project", client(), "fixture").is_err());
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|body| body.get("tools").is_none()));
+    assert!(FOLDERLESS_INSTRUCTIONS.contains("no folder"));
+    assert!(FOLDERLESS_INSTRUCTIONS.contains("folder icon"));
+    for request in &requests {
+        let body = request.to_string();
+        assert!(!body.contains("private-draft"));
+        assert!(!body.contains("untrusted-context"));
+        assert!(!body.contains(home.path().file_name().unwrap().to_str().unwrap()));
+    }
+    assert_eq!(
+        requests[0]["messages"],
+        json!([
+            {"role":"system","content":FOLDERLESS_INSTRUCTIONS},
+            {"role":"user","content":"Name a city."}
+        ])
+    );
+    assert_eq!(
+        requests[1]["messages"],
+        json!([
+            {"role":"system","content":FOLDERLESS_INSTRUCTIONS},
+            {"role":"user","content":"Name a city."},
+            {"role":"assistant","content":"Paris."},
+            {"role":"user","content":"Which country?"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn folderless_instructions_use_each_providers_system_channel() {
+    use ProviderProtocol::{Anthropic, Gemini, OpenAiResponses};
+    let prompt = "Can you work on my project?";
+    for (protocol, stateless) in [
+        (Anthropic, false),
+        (Gemini, false),
+        (OpenAiResponses, false),
+        (OpenAiResponses, true),
+    ] {
+        let reply = match protocol {
+            Anthropic => {
+                frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}))
+                    + &frame(json!({"type":"message_stop"}))
+            }
+            Gemini => frame(json!({"candidates":[{"finishReason":"STOP"}]})),
+            OpenAiResponses => {
+                frame(json!({"type":"response.completed","response":{"status":"completed"}}))
+            }
+            ProviderProtocol::OpenAi => unreachable!(),
+        };
+        let provider = ScriptedProvider::start(vec![Response::sse(reply)]).await;
+        let home = tempdir().unwrap();
+        let mut journal = Journal::new(home.path(), "chat").unwrap();
+        journal
+            .emit(
+                "meta",
+                json!({"model":"fixture-model","folderless":true,"cwd":null}),
+            )
+            .unwrap();
+        let mut client = ProviderClient::with_protocol(&provider.url, "", protocol);
+        if stateless {
+            client = client.with_stateless_tools(Default::default());
+        }
+        let mut engine =
+            Engine::folderless_chat(home.path(), "chat", client, "fixture-model").unwrap();
+        timeout(DEADLINE, engine.chat_events(prompt, |_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = provider.finish().await;
+        let body = &requests[0];
+        assert!(body.get("tools").is_none());
+        assert_eq!(body.to_string().matches(FOLDERLESS_INSTRUCTIONS).count(), 1);
+        assert!(body.get("instructions").is_none());
+        match protocol {
+            Anthropic => {
+                assert_eq!(
+                    body["system"],
+                    json!([{
+                        "type":"text", "text":FOLDERLESS_INSTRUCTIONS, "cache_control":{"type":"ephemeral"}
+                    }])
+                );
+                assert_eq!(
+                    body["messages"],
+                    json!([{"role":"user","content":[{"type":"text","text":prompt}]}])
+                );
+            }
+            Gemini => {
+                assert_eq!(
+                    body["systemInstruction"],
+                    json!({"parts":[{"text":FOLDERLESS_INSTRUCTIONS}]})
+                );
+                assert_eq!(
+                    body["contents"],
+                    json!([{"role":"user","parts":[{"text":prompt}]}])
+                );
+            }
+            OpenAiResponses if stateless => {
+                assert_eq!(body["store"], false);
+                assert_eq!(
+                    body["input"],
+                    json!([
+                        {"role":"developer","content":FOLDERLESS_INSTRUCTIONS},
+                        {"role":"user","content":prompt}
+                    ])
+                );
+            }
+            OpenAiResponses => {
+                assert_eq!(
+                    body["input"],
+                    json!([
+                        {"role":"system","content":[{"type":"input_text","text":FOLDERLESS_INSTRUCTIONS}]},
+                        {"role":"user","content":[{"type":"input_text","text":prompt}]}
+                    ])
+                );
+            }
+            ProviderProtocol::OpenAi => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn folderless_unsolicited_tool_calls_are_refused_and_never_run_after_continuation() {
+    let home = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let target = project.path().join("example.txt");
+    std::fs::write(&target, "private fixture").unwrap();
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![
+                tool("r", "read", json!({"path":target})),
+                tool("w", "write", json!({"path":target,"content":"replaced"})),
+                tool("child", "spawn", json!({"prompt":"read the file"})),
+            ],
+            "tool_calls",
+            true,
+        )),
+        answer("No project is open."),
+        answer("We were discussing a file."),
+    ])
+    .await;
+    let mut source = Journal::new(home.path(), "chat").unwrap();
+    source
+        .emit(
+            "meta",
+            json!({"model":"fixture","folderless":true,"cwd":null}),
+        )
+        .unwrap();
+    let client = || ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi);
+    let mut chat = Engine::folderless_chat(home.path(), "chat", client(), "fixture").unwrap();
+    timeout(DEADLINE, chat.chat_events("Can you see it?", |_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(chat);
+    source.refresh().unwrap();
+    let events = source.read_all().unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind(), Some("action" | "subagent_spawn"))));
+    let refusals = events
+        .iter()
+        .filter(|e| e.kind() == Some("tool_result"))
+        .collect::<Vec<_>>();
+    assert_eq!(refusals.len(), 3);
+    assert!(refusals
+        .iter()
+        .all(|e| e.get("executed") == Some(&Value::Bool(false))));
+
+    let files = FsTool::new(project.path()).unwrap();
+    source.continue_in_project("continued", &files).unwrap();
+    let mut continued = Engine::new_with_workspace_and_provider_spine(
+        home.path(),
+        "continued",
+        project.path(),
+        client(),
+        "fixture",
+        false,
+    )
+    .unwrap();
+    timeout(DEADLINE, continued.chat_events("Where were we?", |_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests[..2] {
+        assert_eq!(request["messages"][0]["content"], FOLDERLESS_INSTRUCTIONS);
+        assert_eq!(
+            request.to_string().matches(FOLDERLESS_INSTRUCTIONS).count(),
+            1
+        );
+    }
+    assert!(!requests[2].to_string().contains(FOLDERLESS_INSTRUCTIONS));
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["content"], "Can you see it?");
+    assert_eq!(
+        messages[messages.len() - 2]["content"],
+        "No project is open."
+    );
+    assert_eq!(messages[messages.len() - 1]["content"], "Where were we?");
+    assert!(!json!(requests).to_string().contains("private fixture"));
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "private fixture");
 }
 
 #[tokio::test]

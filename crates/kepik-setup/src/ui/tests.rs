@@ -28,6 +28,17 @@ impl Screen {
         }
     }
 
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(860., 600.))),
+            events,
+            ..Default::default()
+        };
+        self.ctx.run(input, |ctx| {
+            assert!(show(ctx, &mut self.view).is_none());
+        })
+    }
+
     fn click(&mut self, x: f32, y: f32) -> Option<Action> {
         let pos = pos2(x, y);
         let mut action = None;
@@ -52,6 +63,198 @@ impl Screen {
             });
         }
         action
+    }
+}
+
+#[test]
+fn setup_radios_link_their_peers_and_report_selection_in_the_activation_frame() {
+    use egui::accesskit::{Action as Assist, ActionRequest, Role, Toggled};
+    let mut screen = Screen::new(Stage::Install);
+    screen.ctx.enable_accesskit();
+    screen.view.online = Online::Newer("v9.0.0".into());
+    let request = |target, action| {
+        Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target,
+            data: None,
+        })
+    };
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let initial = screen
+        .frame(vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    let [en, fr, stable, nightly] = ["EN", "FR", "Stable", "Nightly"].map(|label| {
+        let (id, node) = initial
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap();
+        assert_eq!(node.role(), Role::RadioButton);
+        assert!(node.supports_action(Assist::Click));
+        assert!(node.supports_action(Assist::Focus));
+        *id
+    });
+    let output = screen.frame(vec![request(fr, Assist::Click)]);
+    assert!(screen.view.fr);
+    let tree = output.platform_output.accesskit_update.unwrap();
+    for (a, b, first) in [(en, fr, false), (stable, nightly, true)] {
+        for (id, checked) in [(a, first), (b, !first)] {
+            let (_, node) = tree.nodes.iter().find(|(k, _)| *k == id).unwrap();
+            assert_eq!(node.radio_group(), &[a, b]);
+            assert_eq!(
+                node.toggled(),
+                Some(if checked {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            );
+        }
+    }
+    screen.frame(vec![request(stable, Assist::Focus)]);
+    screen.frame(vec![]);
+    let changed = screen.frame(vec![key(Key::ArrowRight)]);
+    assert!(screen.view.nightly);
+    let tree = changed.platform_output.accesskit_update.unwrap();
+    assert_eq!(tree.focus, nightly);
+    let node = &tree.nodes.iter().find(|(id, _)| *id == nightly).unwrap().1;
+    assert_eq!(node.toggled(), Some(Toggled::True));
+    assert_eq!(node.description(), Some("Versions de développement"));
+    let bounds = node.bounds().unwrap();
+    // Reduced motion paints the selected shape and mark immediately.
+    assert!(changed
+        .shapes
+        .iter()
+        .any(|entry| matches!(&entry.shape, Shape::Text(t)
+        if t.galley.text() == ic::CHECK && t.visual_bounding_rect().left() >= bounds.x0 as f32
+        && t.visual_bounding_rect().right() <= bounds.x1 as f32
+        && t.visual_bounding_rect().top() >= bounds.y0 as f32
+        && t.visual_bounding_rect().bottom() <= bounds.y1 as f32)));
+    assert!(!changed
+        .shapes
+        .iter()
+        .any(|entry| matches!(&entry.shape, Shape::Text(t)
+        if t.galley.text().contains("v9.0.0"))));
+    screen.frame(vec![]);
+    let tree = screen
+        .frame(vec![key(Key::ArrowUp)])
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert_eq!(tree.focus, stable);
+    assert!(!screen.view.nightly);
+}
+
+#[test]
+fn narrow_french_channel_title_moves_above_both_choices() {
+    let mut screen = Screen::new(Stage::Install);
+    screen.view.fr = true;
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(226., 240.))),
+        ..Default::default()
+    };
+    let output = screen.ctx.run(input, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            assert_eq!(ui.available_width(), 226.);
+            assert!(!releases(ui, &mut screen.view));
+        });
+    });
+    let bounds = |label| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let title = bounds("Versions GitHub");
+    let stable = bounds("Stable");
+    let nightly = bounds("Nightly");
+    assert!(title.bottom() < stable.top() && title.bottom() < nightly.top());
+    assert!(bounds(ic::CHECK).right() < stable.left() && stable.right() < nightly.left());
+}
+
+#[test]
+fn progress_geometry_and_accessibility_follow_each_report_without_interpolation() {
+    let mut screen = Screen::new(Stage::Working(0.));
+    screen.ctx.enable_accesskit();
+    screen.view.theme.motion = true;
+    let t = screen.view.theme;
+    let mut full = 0.;
+    for (value, label) in [
+        (0., "0%"),
+        (0.25, "25%"),
+        (0.875, "87%"),
+        (0.999, "99%"),
+        (1., "100%"),
+    ] {
+        screen.view.fr = value >= 0.5;
+        if screen.view.fr {
+            screen.view.stage = Stage::Downloading(value);
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 160.))),
+            ..Default::default()
+        };
+        let output = screen.ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                assert_eq!(ui.available_width(), 300.);
+                progress(ui, &screen.view, value);
+            });
+        });
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let node = &tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == accesskit::Role::ProgressIndicator)
+            .unwrap()
+            .1;
+        assert_eq!(
+            node.label(),
+            Some(tr(
+                screen.view.fr,
+                "Installation progress",
+                "Progression du téléchargement"
+            ))
+        );
+        assert_eq!(node.min_numeric_value(), Some(0.));
+        assert_eq!(node.max_numeric_value(), Some(100.));
+        assert_eq!(node.numeric_value(), Some(f64::from(value * 100.)));
+        assert_eq!(node.value(), Some(label));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label)));
+        let bar = |fill| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == fill && r.rect.height() == 4. => Some(r.rect),
+                _ => None,
+            })
+        };
+        if value == 0. {
+            full = bar(t.accent).unwrap().width();
+            assert!(bar(t.primary).is_none());
+        } else {
+            let active = bar(t.primary).unwrap();
+            assert!((active.width() - full * value).abs() < 0.01);
+            if value <= 0.875 {
+                let track = bar(t.accent).unwrap();
+                assert_eq!(track.left() - active.right(), 4.);
+                assert_eq!(track.right() - active.left(), full);
+            } else {
+                assert!(bar(t.accent).is_none());
+            }
+        }
     }
 }
 

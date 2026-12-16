@@ -3,6 +3,7 @@ use crate::tr;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+mod delivery;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -22,11 +23,15 @@ pub struct Conversation {
     ended: bool,
     view_only: bool,
     recovery: bool,
+    pub(crate) recovery_ui: crate::recovery::Recovery,
     resync: bool,
     pending_gates: HashSet<String>,
     seen: HashSet<String>,
     rows: Vec<Row>,
     branch_points: HashMap<usize, String>,
+    turn_starts: Vec<(String, usize)>,
+    message_rows: HashMap<u64, usize>,
+    reveal: Option<render::Reveal>,
     activities: HashMap<(bool, String), usize>,
     streaming: Option<usize>,
     jump: bool,
@@ -148,6 +153,67 @@ impl Conversation {
         self.turn.as_deref()
     }
 
+    /// Schedule one scroll after attaching the session. Journal turn IDs are
+    /// opaque. Search can locate a prompt even if branching isn't available.
+    pub fn reveal_turn(
+        &mut self,
+        turn_id: &str,
+        role: Option<&str>,
+        journal_n: Option<u64>,
+    ) -> bool {
+        self.reveal = None;
+        if turn_id.is_empty() {
+            return false;
+        }
+        let Some(index) = self.turn_starts.iter().position(|(id, _)| id == turn_id) else {
+            return false;
+        };
+        let start = self.turn_starts[index].1;
+        let end = self
+            .turn_starts
+            .get(index + 1)
+            .map_or(self.rows.len(), |(_, n)| *n);
+        let rows = &self.rows[start..end];
+        // Never substitute a nearby prompt for a missing or stale replay row.
+        // Positions are local to the attached session and must also agree
+        // with the requested turn and role.
+        let exact = match journal_n {
+            Some(n) => {
+                let Some(&row) = self.message_rows.get(&n) else {
+                    return false;
+                };
+                if !(start..end).contains(&row) {
+                    return false;
+                }
+                Some(row - start)
+            }
+            None => None,
+        };
+        let prompt = |row: &Row| matches!(row, Row::User(s) if !s.trim().is_empty());
+        // The daemon indexes only the final answer, never interim reasoning.
+        let answer = || {
+            rows.iter()
+                .rposition(|r| matches!(r, Row::Assistant(s) if !s.trim().is_empty()))
+        };
+        let found = match (role, exact) {
+            (Some("assistant"), _) => answer().filter(|&i| exact.is_none_or(|n| n == i)),
+            (Some("user"), Some(i)) => prompt(&rows[i]).then_some(i),
+            (Some("user"), None) => {
+                // Older search replies supply only a role. Do not guess
+                // which of several prompts matched.
+                let mut prompts = rows.iter().enumerate().filter(|(_, row)| prompt(row));
+                let first = prompts.next().map(|(i, _)| i);
+                first.filter(|_| prompts.next().is_none())
+            }
+            (None, None) => rows.iter().position(prompt).or_else(answer),
+            _ => None,
+        };
+        let Some(row) = found else { return false };
+        self.jump = false;
+        self.reveal = Some(render::Reveal::new(start + row));
+        true
+    }
+
     pub fn busy(&self) -> bool {
         self.running
     }
@@ -156,6 +222,7 @@ impl Conversation {
     /// A fresh attach will reconcile outcomes from the daemon.
     pub fn offline(&mut self) {
         self.running = false;
+        self.recovery_ui = Default::default();
         self.resync = !self.session.is_empty();
         self.finish_pending();
     }
@@ -164,17 +231,30 @@ impl Conversation {
         self.blocked_reason().is_some()
     }
 
+    pub(crate) fn can_review_reply(&self) -> bool {
+        self.recovery
+            && self.recovery_ui.folderless
+            && self.recovery_ui.attached
+            && !self.session.is_empty()
+            && !self.resync
+            && !self.view_only
+            && !self.running
+            && self.pending_gates.is_empty()
+    }
+
     pub fn blocked_reason(&self) -> Option<&'static str> {
         if self.resync {
             Some(tr(
                 "Updates were lost. Reconnect to load the latest session state.",
             ))
-        } else if self.recovery {
+        } else if self.recovery && !self.recovery_ui.folderless {
             Some(tr("This session needs review. Open it in the terminal and run /recover before continuing."))
         } else if self.view_only {
             Some(tr(
                 "This session is view-only. Start a new conversation to send a message.",
             ))
+        } else if self.recovery && !self.running {
+            Some(self.recovery_ui.reason())
         } else if !self.pending_gates.is_empty() {
             Some(tr(
                 "A decision is pending. Resolve it in the terminal or stop this turn.",
@@ -214,10 +294,13 @@ impl Conversation {
         }
         self.ink = render::Ink::default();
         // A historical suspension may have been settled since it occurred.
-        self.recovery = result["recovery_required"] == true;
+        self.recovery_ui = crate::recovery::Recovery::from_snapshot(result, self.latest_turn());
         self.running = result["running"]
             .as_bool()
             .unwrap_or(result["session"]["running"] == true);
+        // A live provider request on a running chat is not an interruption.
+        self.recovery =
+            result["recovery_required"] == true && !(self.recovery_ui.folderless && self.running);
         if !self.running {
             self.finish_pending();
         }
@@ -266,6 +349,10 @@ impl Conversation {
                 self.summaries.clear();
                 self.turn = turn.map(str::to_owned);
                 self.turn_start = self.rows.len();
+                // Keep anonymous boundaries too, so no search can land in a
+                // neighboring turn. Rows retain their positions across commits.
+                self.turn_starts
+                    .push((turn.unwrap_or_default().into(), self.turn_start));
                 self.ended = false;
                 self.running = true;
             }
@@ -326,7 +413,10 @@ impl Conversation {
                 }
             }
             _ if self.ended => {}
-            "user" | "user_accepted" => self.rows.push(Row::User(text.into())),
+            "user" | "user_accepted" => {
+                self.record_message(event, self.rows.len());
+                self.rows.push(Row::User(text.into()));
+            }
             "provider_request" => self.streaming = None,
             "thinking" | "stream_thinking" => self.summary(event),
             "assistant_delta" | "text" if !text.is_empty() => {
@@ -350,11 +440,14 @@ impl Conversation {
             }
             "assistant" if !text.is_empty() => {
                 // Journal commits contain only one provider iteration.
-                if let Some(i) = self.streaming.take() {
+                let row = if let Some(i) = self.streaming.take() {
                     self.rows[i] = Row::Assistant(text.into());
+                    i
                 } else {
                     self.rows.push(Row::Assistant(text.into()));
-                }
+                    self.rows.len() - 1
+                };
+                self.record_message(event, row);
             }
             "assistant_committed" if !text.is_empty() => self.commit_turn(text),
             "action" | "tool" | "tool_result" | "result" => self.activity(event, false),
@@ -363,6 +456,14 @@ impl Conversation {
             }
             "note" if !text.is_empty() => self.rows.push(Row::Note(text.into())),
             _ => {}
+        }
+    }
+
+    fn record_message(&mut self, event: &Value, row: usize) {
+        if let (Some(n), Some(turn)) = (event["journal_n"].as_u64(), event["turn_id"].as_str()) {
+            if self.turn.as_deref() == Some(turn) {
+                self.message_rows.insert(n, row);
+            }
         }
     }
 

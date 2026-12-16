@@ -1,7 +1,7 @@
 //! Shared shortcuts for the help sheet, remapping and dispatch.
 use super::*;
-use design::{control, Kind};
-use egui_phosphor::regular as ic;
+use crate::design::icons as ic;
+use design::{shape, type_scale, Interaction};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -195,61 +195,15 @@ impl Desktop {
                 ),
             );
         } else {
-            ui.add(
-                TextEdit::singleline(&mut self.sheet.query)
-                    .hint_text(tr("Find a shortcut"))
-                    .margin(Margin::symmetric(12, 10))
-                    .desired_width(ui.available_width()),
-            );
+            preferences::search(ui, t, &mut self.sheet.query, tr("Find a shortcut"));
         }
         if !self.sheet.problem.is_empty() {
             ui.colored_label(t.error, &self.sheet.problem);
         }
         let query = self.sheet.query.trim().to_lowercase();
-        let mut found = false;
-        let mut row = |ui: &mut Ui, name: &str, keys: &str, action: Option<Action>| {
-            if !format!("{name} {keys}").to_lowercase().contains(&query) {
-                return;
-            }
-            found = true;
-            ui.horizontal(|ui| {
-                let width = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    vec2((width - 150.).max(60.), 40.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.add(Label::new(RichText::new(name).size(15.)).wrap());
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(a) = action.filter(|_| edit) {
-                        let capturing = self.sheet.capture == Some(a);
-                        if control(
-                            ui,
-                            t,
-                            "",
-                            if capturing { "…" } else { keys },
-                            if capturing {
-                                Kind::Primary
-                            } else {
-                                Kind::Tonal
-                            },
-                            vec2(136., 36.),
-                        )
-                        .clicked()
-                        {
-                            self.sheet.problem.clear();
-                            self.sheet.capture = if capturing { None } else { Some(a) };
-                        }
-                    } else {
-                        ui.label(RichText::new(keys).font(design::bold(14.)).color(t.primary));
-                    }
-                });
-            });
-        };
-        ui.add_space(6.);
+        let mut rows = Vec::new();
         for a in ACTIONS {
-            row(ui, a.title(), &self.prefs.keys.label(a), Some(a));
+            rows.push((a.title(), self.prefs.keys.label(a), Some(a)));
         }
         if !edit {
             let explicit = self.editor.expanded || self.prefs.ctrl_enter;
@@ -276,12 +230,29 @@ impl Desktop {
                 (tr("Zoom out"), "Ctrl + -"),
                 (tr("Reset zoom"), "Ctrl + 0"),
             ] {
-                row(ui, name, keys, None);
+                rows.push((name, keys.to_owned(), None));
             }
         }
-        if !found {
+        rows.retain(|(title, keys, _)| format!("{title} {keys}").to_lowercase().contains(&query));
+        if rows.is_empty() {
             panels::subtitle(ui, t, tr("No matches. Try a shorter name."));
         }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = shape::GAP;
+            let len = rows.len();
+            for (i, (name, keys, action)) in rows.into_iter().enumerate() {
+                ui.push_id(name, |ui| {
+                    let capture = action
+                        .filter(|_| edit)
+                        .map(|a| self.sheet.capture == Some(a));
+                    let edges = (i == 0, i + 1 == len);
+                    if shortcut_row(ui, t, name, &keys, capture, edges).clicked() {
+                        self.sheet.problem.clear();
+                        self.sheet.capture = if capture == Some(true) { None } else { action };
+                    }
+                });
+            }
+        });
         ui.add_space(10.);
         if edit {
             panels::subtitle(ui,t,tr("Select a shortcut to change it. Use Ctrl with a letter, optionally Shift, or F2 to F9."));
@@ -299,6 +270,90 @@ impl Desktop {
             };
             self.panel = Some(Panel::Keys);
         }
+    }
+}
+
+fn shortcut_row(
+    ui: &mut Ui,
+    t: Theme,
+    name: &str,
+    keys: &str,
+    capture: Option<bool>,
+    edges: (bool, bool),
+) -> Response {
+    let active = capture == Some(true);
+    let label = if active { "…" } else { keys };
+    let font = type_scale::label_large();
+    let width = ui.available_width();
+    let chip = (ui
+        .painter()
+        .layout_no_wrap(keys.into(), font.clone(), t.text)
+        .size()
+        .x
+        + 24.)
+        .max(56.);
+    let title = ui.painter().layout(
+        name.into(),
+        type_scale::body_large(),
+        t.text,
+        (width - chip - 40.).max(40.),
+    );
+    let sense = if capture.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, (title.size().y + 20.).max(52.)), sense);
+    response.widget_info(|| {
+        let label = format!(
+            "{name}, {}",
+            if active {
+                tr("Press a shortcut or Esc to cancel.")
+            } else {
+                keys
+            }
+        );
+        if capture.is_some() {
+            WidgetInfo::selected(WidgetType::Button, response.enabled(), active, label)
+        } else {
+            WidgetInfo::labeled(WidgetType::Label, response.enabled(), label)
+        }
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let p = ui.painter();
+    let state = Interaction::sample(&response, t);
+    let radius = if capture.is_some() {
+        state.list_radius(edges.0, edges.1)
+    } else {
+        shape::list(edges.0, edges.1, 0., 0.)
+    };
+    p.rect_filled(rect, radius, t.container);
+    if capture.is_some() {
+        state.paint(p, rect, radius, t.text, t.primary);
+    }
+    p.galley(
+        rect.left_center() + vec2(16., -title.size().y * 0.5),
+        title,
+        t.text,
+    );
+    let key = Rect::from_center_size(
+        rect.right_center() - vec2(chip * 0.5 + 12., 0.),
+        vec2(chip, 32.),
+    );
+    let (fill, ink) = match capture {
+        Some(true) => (t.primary, t.on_primary),
+        Some(false) => (t.accent, t.on_accent),
+        None => (t.high, t.text),
+    };
+    p.rect_filled(key, shape::SMALL, fill);
+    p.text(key.center(), Align2::CENTER_CENTER, label, font, ink);
+    if capture.is_some() {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
     }
 }
 

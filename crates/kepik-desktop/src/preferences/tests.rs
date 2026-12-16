@@ -1,4 +1,260 @@
 use super::*;
+use design::bold;
+
+#[test]
+fn system_motion_and_local_preference_are_independent() {
+    for reduced in [false, true] {
+        let prefs = Preferences {
+            reduce_motion: reduced,
+            ..Default::default()
+        };
+        for system in [None, Some(true), Some(false), Some(true)] {
+            let theme = prefs.resolved_theme(Color32::BLUE, false, system);
+            assert_eq!(theme.motion, !reduced && system != Some(false));
+            assert_eq!(prefs.reduce_motion, reduced);
+        }
+    }
+}
+
+#[test]
+fn assistive_click_selects_the_announced_radio_and_updates_the_switch() {
+    use egui::accesskit::{Action, ActionRequest, Role, Toggled};
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    design::fonts(&ctx);
+    let t = Theme::new(Color32::BLUE, false, false);
+    t.apply(&ctx);
+    let mut choice = 0;
+    let mut on = false;
+    let mut action = None;
+    for frame in 0..3 {
+        let mut input = RawInput::default();
+        if let Some(target) = action {
+            input
+                .events
+                .push(Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                }));
+        }
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                segments(
+                    ui,
+                    t,
+                    &mut choice,
+                    [(0, "Système"), (1, "Clair"), (2, "Sombre")],
+                );
+                toggle(ui, t, &mut on, "Réduire les animations");
+            });
+        });
+        let tree = out.platform_output.accesskit_update.unwrap();
+        for (name, role, selected) in [
+            ("Système", Role::RadioButton, frame == 0),
+            ("Clair", Role::RadioButton, false),
+            ("Sombre", Role::RadioButton, frame > 0),
+            ("Réduire les animations", Role::CheckBox, frame == 2),
+        ] {
+            let (id, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(name))
+                .unwrap();
+            assert_eq!(node.role(), role);
+            assert_eq!(
+                node.toggled(),
+                Some(if selected {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            );
+            assert!(node.supports_action(Action::Focus));
+            assert!(node.supports_action(Action::Click));
+            if (frame == 0 && name == "Sombre") || (frame == 1 && role == Role::CheckBox) {
+                action = Some(*id);
+            }
+        }
+    }
+    assert_eq!(choice, 2);
+    assert!(on);
+}
+
+#[test]
+fn arrow_keys_select_and_focus_the_wrapped_choice_without_moving_the_list() {
+    let ctx = Context::default();
+    let mut selected = None;
+    for (frame, key) in [
+        None,
+        None,
+        Some(Key::ArrowDown),
+        None,
+        Some(Key::ArrowRight),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = RawInput::default();
+        if let Some(key) = key {
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let cells = [(); 4].map(|_| ui.allocate_exact_size(vec2(92., 40.), Sense::click()));
+                if frame == 0 {
+                    cells[0].1.request_focus();
+                }
+                if let Some(i) = controls::choice(ui, &cells, 2) {
+                    selected = Some(i);
+                    assert!(cells[i].1.has_focus());
+                }
+            });
+        });
+        if frame == 2 {
+            assert_eq!(selected, Some(2));
+        }
+    }
+    assert_eq!(selected, Some(3));
+}
+
+#[test]
+fn search_clear_stays_in_bounds_and_returns_typing_to_the_field() {
+    let ctx = Context::default();
+    let t = Theme::new(Color32::BLUE, false, false);
+    t.apply(&ctx);
+    design::fonts(&ctx);
+    let mut query = "Kepik".to_owned();
+    let mut clear = Pos2::ZERO;
+    for frame in 0..3 {
+        let mut input = RawInput::default();
+        if frame == 1 {
+            input.events.push(Event::PointerMoved(clear));
+            for pressed in [true, false] {
+                input.events.push(Event::PointerButton {
+                    pos: clear,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        } else if frame == 2 {
+            input.events.push(Event::Text("Après".into()));
+        }
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let size = ui
+                    .scope(|ui| {
+                        ui.set_width(344.);
+                        search(ui, t, &mut query, "Rechercher un modèle");
+                    })
+                    .response
+                    .rect
+                    .size();
+                assert!(size.x <= 344.5, "{size:?}");
+                assert!((size.y - 56.).abs() <= 0.5, "{size:?}");
+            });
+        });
+        if frame == 0 {
+            clear = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(txt) if txt.galley.job.text == ic::X => {
+                        Some(txt.pos + txt.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("visible clear button");
+        } else if frame == 1 {
+            assert!(query.is_empty());
+        }
+    }
+    assert_eq!(query, "Après");
+}
+
+#[test]
+fn color_preferences_follow_only_the_selected_system_values() {
+    let mut prefs: Preferences = serde_json::from_str(r#"{"typeface":"dm_sans"}"#).unwrap();
+    assert_eq!(prefs.typeface, Typeface::DmSans);
+    let default = prefs.theme(Color32::BLUE, false);
+    assert_eq!(default.tint, Color32::BLUE);
+    assert_eq!(
+        default.primary,
+        Theme::new(Color32::BLUE, false, true).primary
+    );
+    assert_eq!(prefs.theme(Color32::RED, true).tint, Color32::RED);
+    prefs.accent = Accent::Lagoon;
+    prefs.dark = Some(false);
+    let fixed = prefs.theme(Color32::BLUE, true);
+    assert!(!fixed.dark);
+    assert_ne!(default.primary, fixed.primary);
+    assert_eq!(fixed.primary, prefs.theme(Color32::RED, false).primary);
+    prefs.color_style = ColorStyle::Vibrant;
+    let vivid = prefs.theme(Color32::RED, false);
+    assert_ne!(fixed.accent, vivid.accent);
+    prefs.contrast = Contrast::High;
+    assert_ne!(vivid.muted, prefs.theme(Color32::RED, false).muted);
+}
+
+#[test]
+fn all_font_choices_and_color_sources_remain_reachable_in_a_narrow_dialog() {
+    let ctx = Context::default();
+    let t = Theme::new(Color32::BLACK, true, false);
+    t.apply(&ctx);
+    Typeface::GoogleSans.install(&ctx);
+    let mut face = Typeface::GoogleSans;
+    let mut accent = Accent::System;
+    let faces = [
+        (Typeface::GoogleSans, "Google Sans"),
+        (Typeface::DmSans, "DM Sans"),
+        (Typeface::System, Typeface::System.name()),
+        (Typeface::Serif, Typeface::Serif.name()),
+    ];
+    let mut click = None;
+    for (i, choice) in Accent::ALL.into_iter().enumerate() {
+        let mut input = RawInput::default();
+        if let Some(pos) = click {
+            input.events.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(262.);
+                accent_picker(ui, t, Color32::BLACK, &mut accent, "Accent color");
+                segments(ui, t, &mut face, faces);
+            });
+        });
+        for (_, name) in faces {
+            assert!(
+                out.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Text(text) if text.galley.job.text == name)),
+                "{name}"
+            );
+        }
+        assert_eq!(accent, choice);
+        if let Some(next) = Accent::ALL.get(i + 1) {
+            click = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == next.seed(Color32::BLACK) => Some(r.rect.center()),
+                _ => None,
+            });
+            assert!(click.is_some());
+        }
+    }
+}
 
 #[test]
 fn narrow_french_choices_keep_labels_check_and_hit_targets() {
@@ -56,7 +312,10 @@ fn existing_preferences_preserve_the_old_controls() {
         }
     );
     assert_eq!(prefs.language, Language::Auto);
-    assert_eq!(prefs.typeface, Typeface::DmSans);
+    assert_eq!(prefs.typeface, Typeface::GoogleSans);
+    assert_eq!(prefs.accent, Accent::System);
+    assert_eq!(prefs.color_style, ColorStyle::Expressive);
+    assert_eq!(prefs.contrast, Contrast::Standard);
     assert_eq!(prefs.zoom, 100);
     assert!(!prefs.ctrl_enter);
 }
@@ -72,6 +331,9 @@ fn changes_survive_restart_and_reset_replaces_the_whole_file() {
         ctrl_enter: true,
         language: Language::French,
         typeface: Typeface::System,
+        accent: Accent::Lagoon,
+        color_style: ColorStyle::Vibrant,
+        contrast: Contrast::High,
         zoom: 115,
         ..Preferences::default()
     };
@@ -113,7 +375,12 @@ fn zoom_cannot_shrink_or_enlarge_past_the_supported_range() {
 #[test]
 fn font_changes_keep_accents_icons_and_bold_text() {
     let ctx = Context::default();
-    for face in [Typeface::System, Typeface::Serif, Typeface::DmSans] {
+    for face in [
+        Typeface::System,
+        Typeface::Serif,
+        Typeface::DmSans,
+        Typeface::GoogleSans,
+    ] {
         face.install(&ctx);
         let _ = ctx.run(RawInput::default(), |ctx| {
             ctx.fonts(|fonts| {

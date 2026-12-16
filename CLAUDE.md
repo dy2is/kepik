@@ -32,6 +32,10 @@ Build **the best personal agent harness in Rust**, with first-class provider API
 - `crates/kepik-cli` — product CLI (`kepik [launch]`, `status`, `doctor`, `install`, `version`, `quality`).
 - `crates/kepik-devtools` — non-product development/evidence tooling (`fixture-scan`, `model-evidence`, `pty-bench`, `chat-check`, `no-false-success`). Never a shipped product surface or gate authority.
 
+## Material 3 Expressive reference
+
+For interface work or after a context handoff, start with the [local Material 3 Expressive field guide](docs/design/material-3/README.md). Its decision tables, component recipes, worked examples and verification steps are portable across tools. Check the linked primary source when the platform, version or implementation detail matters.
+
 ## TUI Design Requirement (Non-Negotiable)
 
 `kepik-tui` must remain **Material 3 Expressive (M3E)**: semantic M3 roles, Matugen/theme-role palettes, tonal surfaces, and expressive motion that reinforces state without distracting from reading. The canonical spec is [`docs/tui/TUI-DESIGN-SPEC.md`](docs/tui/TUI-DESIGN-SPEC.md); never remove or weaken the existing M3 Expressive rank checks in `kepik-tui` tests.

@@ -649,8 +649,8 @@ async fn native_responses_preview_keeps_same_route_and_model_bound_to_separate_a
         assert_eq!(b.attached_clients(a_id), 0);
         assert_eq!(b.attached_clients(b_id), 1);
         assert!(b.session_actors.lock().unwrap().is_empty());
-        // Bypass both dispatchers and ask the real actor to accept A's
-        // prompt. Its turn admission must still refuse without a user row.
+        // Bypass both dispatchers. Loading A's journal must fail before B
+        // publishes an actor for a session it did not admit.
         assert_eq!(
             b.send_actor_chat(a_id, "internal mismatch".into())
                 .await
@@ -658,7 +658,24 @@ async fn native_responses_preview_keeps_same_route_and_model_bound_to_separate_a
                 .to_string(),
             SESSION_REFUSED,
         );
-        b.shutdown_actor_for_test(a_id).await.unwrap();
+        assert!(b.session_actors.lock().unwrap().is_empty());
+        assert_eq!(journals(), before);
+
+        // A cached actor skips the initial journal load. Revoke its run-local
+        // admission and require the actor itself to refuse before writing.
+        let generation = b.ensure_session_actor(b_id).unwrap().generation;
+        let admitted = &b.account_preview().unwrap().created;
+        let model = admitted.lock().unwrap().remove(b_id).unwrap();
+        assert_eq!(
+            b.send_actor_chat(b_id, "revoked admission".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+            SESSION_REFUSED,
+        );
+        assert_eq!(b.actor_generation_for_test(b_id), Some(generation));
+        admitted.lock().unwrap().insert(b_id.to_owned(), model);
+        b.shutdown_actor_for_test(b_id).await.unwrap();
         assert_eq!(journals(), before);
         assert_eq!(
             std::fs::read_dir(state.join("sessions")).unwrap().count(),

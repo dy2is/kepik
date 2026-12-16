@@ -1,6 +1,7 @@
 //! CommonMark + GFM, projected into inert text and bounded layout primitives.
 //! No HTML interpretation, resource requests, clickable URIs or executable tasks.
-use super::{bold, Block, Body, Palette, Table};
+use super::{ty, Block, Body, Palette, Table};
+use crate::design::bold;
 use egui::{text::LayoutJob, FontId, Stroke, TextFormat};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::mem::take;
@@ -42,14 +43,16 @@ impl Reader {
     }
 
     fn append(&mut self, p: Palette, text: &str, mono: bool) {
-        let size = match self.heading {
-            1 => 26.,
-            2 => 22.,
-            3 => 19.,
-            4 => 18.,
-            5 | 6 => 17.,
-            _ if !self.table.rows.is_empty() => 15.,
-            _ => 16.,
+        let (font, height) = match self.heading {
+            1 => (ty::emphasized(ty::headline_medium()), 36.),
+            2 => (ty::emphasized(ty::headline_small()), 32.),
+            3 => (ty::emphasized(ty::title_large()), 28.),
+            4 => (ty::emphasized(ty::title_medium()), 24.),
+            5 => (ty::title_medium(), 24.),
+            6 => (ty::emphasized(ty::title_small()), 20.),
+            _ if self.header => (ty::title_small(), 20.),
+            _ if !self.table.rows.is_empty() => (ty::body_medium(), 20.),
+            _ => (ty::body_large(), 24.),
         };
         let color = if self.links.is_empty() {
             p.text
@@ -58,18 +61,18 @@ impl Reader {
         };
         let format = TextFormat {
             font_id: if mono {
-                FontId::monospace(size - 1.)
-            } else if self.heading > 0 || self.header || self.strong > 0 {
-                bold(size)
+                FontId::monospace((font.size - 1.).max(14.))
+            } else if self.strong > 0 {
+                bold(font.size)
             } else {
-                FontId::proportional(size)
+                font
             },
             background: if mono {
                 p.container
             } else {
                 egui::Color32::TRANSPARENT
             },
-            line_height: Some(size + 8.),
+            line_height: Some(height),
             color,
             italics: self.emphasis > 0,
             strikethrough: if self.strike > 0 {
@@ -144,9 +147,9 @@ impl Reader {
                             &dest,
                             0.,
                             TextFormat {
-                                font_id: FontId::proportional(14.),
+                                font_id: ty::body_medium(),
                                 color: p.muted,
-                                line_height: Some(22.),
+                                line_height: Some(20.),
                                 ..Default::default()
                             },
                         );
@@ -219,7 +222,7 @@ pub(super) fn parse(text: &str, p: Palette) -> Vec<Block> {
                     &marker,
                     0.,
                     TextFormat {
-                        font_id: bold(15.),
+                        font_id: ty::title_medium(),
                         color: p.primary,
                         line_height: Some(24.),
                         ..Default::default()

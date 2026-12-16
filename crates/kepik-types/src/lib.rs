@@ -15,6 +15,7 @@ mod contract {
     include!(concat!(env!("OUT_DIR"), "/contract.rs"));
 }
 
+pub mod search;
 pub mod subagents;
 
 /// The one prefix that registers every quality journal kind. The journal,

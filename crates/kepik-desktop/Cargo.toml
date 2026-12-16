@@ -7,9 +7,9 @@ license.workspace = true
 
 [dependencies]
 kepik-updates = { path = "../kepik-updates" }
-eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.32.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
 egui = "0.32.3"
-egui-phosphor = "0.10"
+chrono.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true

@@ -10,6 +10,10 @@
 - **Architecture:** `kepik-tui` is strictly daemon-only (no `kepik-core`, no local engine/journal/provider). Default daemon endpoint is `ws://127.0.0.1:8791`; default state root is `~/.kepik` (`KEPIK_HOME`).
 - **Effects posture:** `kepik launch` defaults to `KEPIK_EFFECTS=project` (approval-free `read`/`write`/`edit` inside the launch directory, sub-agent parity, journaled, no `exec`/network/outside-root). Raw `kepik-daemon` defaults to `off`.
 
+## Interface work
+
+For a new design task or a context handoff, use the [Material 3 Expressive field guide](docs/design/material-3/README.md). Read the short entry point and the chapters relevant to the task.
+
 ## Workspace Crates
 
 `kepik-types` · `kepik-core` · `kepik-daemon` · `kepik-tui` · `kepik-cli` (`kepik`) · `kepik-devtools` (non-product tooling). See `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`.

@@ -11,6 +11,9 @@ use kepik_core::provider::ProviderProtocol;
 use std::sync::atomic::AtomicU32;
 use std::time::Instant;
 
+mod library;
+use library::is_child;
+
 type Keys = BTreeMap<String, String>;
 
 #[derive(Default)]
@@ -24,6 +27,7 @@ pub(super) struct Settings {
     account: Arc<tokio::sync::Mutex<Option<Account>>>,
     catalog: Mutex<Option<Catalog>>,
     serial: tokio::sync::Mutex<()>,
+    library: Arc<Mutex<library::Cache>>,
 }
 struct Catalog {
     provider: String,
@@ -350,13 +354,30 @@ impl Daemon {
         if control.is_none() || control != p["control"].as_str() {
             return Err(invalid("Use kepik launch to manage accounts and limits."));
         }
+        if p["op"] == "library" {
+            return self.library(p).await;
+        }
+        if p["op"] == "project_scope" {
+            // Only the paired launcher can inspect the opened project path.
+            // The public capabilities RPC keeps its staged-workspace contract.
+            let files = self.selected_project(p)?;
+            return Ok(json!({"effects_workspace": files.workspace_root()}));
+        }
+        if self.config.folderless && (p.get("cwd") != Some(&Value::Null) || p["op"] == "reference")
+        {
+            return Err(invalid("No folder is attached to this chat."));
+        }
         // Only the paired client can request prompt previews, scoped to its folder.
         // Never put prompt text in the shared session registry or journal metadata.
         if p["op"] == "history" {
-            let cwd = p["cwd"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| invalid("No workspace."))?;
+            let cwd = if self.config.folderless {
+                ""
+            } else {
+                p["cwd"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("No workspace."))?
+            };
             let mut recent = Vec::new();
             for mut session in self
                 .sessions()
@@ -396,6 +417,7 @@ impl Daemon {
                     e.kind() == Some("meta") && e.get("parent").is_some_and(Value::is_string)
                 });
                 let mut entry = json!(session);
+                entry["folderless"] = json!(self.config.folderless);
                 if branched {
                     entry["branched"] = json!(true);
                 }
@@ -411,6 +433,7 @@ impl Daemon {
             .map_err(|_| invalid("A connection request is still in progress."))?;
         let id = p["provider"].as_str().unwrap_or_default();
         match p["op"].as_str() {
+            Some("continue_in_project") => self.continue_in_project(p),
             Some("save_key" | "connect" | "start") if id == "zai" => {
                 Err(invalid(presets::RETIRED_ZAI))
             }
@@ -548,14 +571,16 @@ impl Daemon {
                     .as_str()
                     .ok_or_else(|| invalid("Select a conversation."))?;
                 let prior = self.open_client_journal(previous)?.meta();
-                let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
-                self.config.project_files_for(Path::new(cwd))?;
-                if !prior
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| session_cwd_matches(s, cwd))
-                {
-                    return Err(invalid("Select a conversation in this folder."));
+                if !self.config.folderless {
+                    let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
+                    self.config.project_files_for(Path::new(cwd))?;
+                    if !prior
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| session_cwd_matches(s, cwd))
+                    {
+                        return Err(invalid("Select a conversation in this folder."));
+                    }
                 }
                 let model = require_real_model(prior.get("model").and_then(Value::as_str))?;
                 let id = prior
@@ -588,13 +613,18 @@ impl Daemon {
                 if !valid {
                     return Err(invalid("Select the provider again to refresh its models."));
                 }
-                let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
-                let path = Path::new(cwd);
-                let files = self.config.project_files_for(path)?;
-                let path = files.map_or(path, FsTool::workspace_root);
-                if !path.is_dir() {
-                    return Err(invalid("Workspace unavailable."));
-                }
+                let path = if self.config.folderless {
+                    None
+                } else {
+                    let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
+                    let path = Path::new(cwd);
+                    let files = self.config.project_files_for(path)?;
+                    let path = files.map_or(path, FsTool::workspace_root);
+                    if !path.is_dir() {
+                        return Err(invalid("Workspace unavailable."));
+                    }
+                    Some(path)
+                };
                 require_real_model(Some(model))?;
                 let mut meta = json!({"cwd":path,"parent":null,"model":model,"connection":id});
                 if presets::key_name(id).is_some() || id == "compatible" {
@@ -621,7 +651,60 @@ impl Daemon {
         }
     }
 
-    fn start_paired_session(&self, meta: Value) -> io::Result<Value> {
+    fn selected_project(&self, p: &Value) -> io::Result<&FsTool> {
+        let cwd = p["cwd"]
+            .as_str()
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| invalid("Choose a project folder."))?;
+        let files = self
+            .config
+            .project_files_for(cwd)?
+            .ok_or_else(|| invalid("Choose a project folder."))?;
+        if files.workspace_root().as_os_str() != cwd.as_os_str() {
+            return Err(invalid("The selected folder changed. Choose it again."));
+        }
+        Ok(files)
+    }
+
+    fn continue_in_project(&self, p: &Value) -> io::Result<Value> {
+        let files = self.selected_project(p)?;
+        let id = p["session_id"]
+            .as_str()
+            .ok_or_else(|| invalid("Choose a conversation."))?;
+        // This is the only cross-scope open for continuing a chat. Never
+        // retarget the original journal or trust a client-supplied root.
+        let mut source = Journal::open_existing(&self.config.kepik_home, id)?;
+        let _lease = source.try_acquire_turn_lease()?;
+        source.refresh()?;
+        let meta = source.meta();
+        if !source.is_folderless()? || is_child(id, &meta) {
+            return Err(invalid("Select a conversation without a project."));
+        }
+        let model = require_real_model(meta.get("model").and_then(Value::as_str))?;
+        // A new daemon cannot inherit an in-memory credential. Check the
+        // binding before publishing a continuation or retiring the old bridge.
+        // This only builds a client. No provider request is made.
+        self.selected_client(id, &meta, model)?;
+        if source.turn_is_open()
+            || source.pending_restore_intent()?.is_some()
+            || !source.warnings().is_empty()
+            || recover_events(&source.read_all()?)?.requires_operator_review()
+        {
+            return Err(invalid("Finish or review the current turn first."));
+        }
+        let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
+        let child = source.continue_in_project(&sid, files)?;
+        let summary = summary_from_journal(&sid, &child, &child.meta());
+        self.sessions.write().unwrap().insert(sid.clone(), summary);
+        Ok(json!({"session_id":sid,"source_session_id":id}))
+    }
+
+    fn start_paired_session(&self, mut meta: Value) -> io::Result<Value> {
+        if self.config.folderless {
+            meta["folderless"] = json!(true);
+            meta["cwd"] = Value::Null;
+        }
         let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
         std::fs::create_dir(self.config.kepik_home.join("sessions").join(&sid))?;
         let mut journal = Journal::new(&self.config.kepik_home, &sid)?;
@@ -726,6 +809,8 @@ impl Daemon {
     }
 }
 
+#[cfg(test)]
+mod folderless_tests;
 #[cfg(test)]
 mod plan_tests;
 #[cfg(test)]

@@ -1,0 +1,550 @@
+use super::*;
+use bridge::fixture::{pair, Peer};
+
+mod window;
+
+#[test]
+fn a_hit_in_the_open_thread_reloads_a_newer_turn_and_keeps_the_local_draft() {
+    let (ctx, mut app, mut peer) = desktop();
+    let mut snap = json!({"session":{"session_id":"same","folderless":true,"cwd":"","model":"fixture"},"attached":true,"live_tail":[],"recovery_required":false,"running":false,"replay":[]});
+    app.accept_snapshot(&snap, None, false);
+    app.draft = "unsent here".into();
+    app.select_result(
+        &ctx,
+        &Row {
+            id: "same".into(),
+            turn_id: Some("newer".into()),
+            match_role: Some("assistant".into()),
+            ..Default::default()
+        },
+    );
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params["session_id"], "same");
+    snap["replay"] = json!([
+        {"session":"same","event":"turn_start","turn_id":"newer"},
+        {"session":"same","event":"user","text":"query","turn_id":"newer"},
+        {"session":"same","event":"assistant","text":"answered elsewhere","turn_id":"newer"},
+        {"session":"same","event":"turn_end","reason":"done","turn_id":"newer"}
+    ]);
+    peer.reply(id, "attach", Ok(snap));
+    app.receive(&ctx);
+    assert_eq!(app.draft, "unsent here");
+    assert_eq!(app.conversation.latest_turn(), Some("newer"));
+    assert!(app.library.reveal.is_none() && app.error.is_empty());
+    while let Some((_, method, _)) = peer.next() {
+        assert_eq!(method, "library");
+    }
+}
+
+fn desktop() -> (Context, Desktop, Peer) {
+    let (bridge, peer) = pair();
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    (ctx, app, peer)
+}
+
+fn page(offset: usize, total: usize) -> Value {
+    let end = (offset + PAGE).min(total);
+    let entries = (offset..end)
+        .map(|i| {
+            json!({
+                "session_id":format!("s{i:04}"),
+                "title":format!("Revision {i}"),
+                "cwd":(i%2==1).then_some("/fixtures/Atlas"),
+                "updated_at_ms":1_762_350_000_000_i64-(i as i64)*1_000,
+                "branched":i%13==1,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"sessions":entries,"next_offset":(end<total).then_some(end),"total":total,"snapshot":"fixture"})
+}
+
+#[test]
+fn one_thousand_conversations_keep_old_pins_search_hits_and_unsent_drafts_reachable() {
+    let (ctx, mut app, mut peer) = desktop();
+    let prefs = tempfile::tempdir().unwrap();
+    app.library
+        .load_marks(Some(prefs.path().join("desktop.json")));
+    app.library.marks.apply("s0999", Change::Pin(true)).unwrap();
+    app.library
+        .marks
+        .apply("s0998", Change::Archive(true))
+        .unwrap();
+    app.library
+        .marks
+        .apply("s0500", Change::Rename("Café de quartier".into()))
+        .unwrap();
+    app.open_library();
+    for start in (0..1000).step_by(PAGE) {
+        let (id, method, params) = peer.next().unwrap();
+        assert_eq!(method, "library");
+        assert_eq!(params["offset"], start);
+        if start > 0 {
+            assert_eq!(params["snapshot"], "fixture");
+        }
+        assert!(peer.next().is_none());
+        peer.reply(id, "library", Ok(page(start, 1000)));
+        app.receive(&ctx);
+    }
+    assert!(peer.next().is_none());
+    assert_eq!(app.library.recent.len(), 999);
+    assert_eq!(app.library.recent[0].id, "s0999");
+    app.draft = "unpublished phrase".into();
+    app.activate_blank("", None, false);
+    app.panel = Some(Panel::History);
+    assert_eq!(app.library.recent.len(), 1000);
+    assert!(app.library.recent[0].draft);
+    app.library.filter.query = "\"cafe de quartier\"".into();
+    app.library.changed(0.);
+    assert_eq!(app.library.results.len(), 1);
+    assert_eq!(app.library.results[0].id, "s0500");
+    app.library.filter.query = "unpublished".into();
+    app.library.changed(0.);
+    assert_eq!(app.library.results.len(), 1);
+    assert!(app.library.results[0].draft);
+    app.library.filter.query = "phase II".into();
+    app.library.changed(0.);
+    app.library.due = Some(0.);
+    app.poll_library(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "library");
+    assert_eq!(params["query"], "phase II");
+    assert!(params.get("draft").is_none());
+    let mut hit = page(998, 999);
+    hit["total"] = json!(1);
+    hit["sessions"][0]["snippet"] = json!("The phase II acceptance check");
+    hit["sessions"][0]["turn_id"] = json!("t43");
+    hit["sessions"][0]["match_role"] = json!("assistant");
+    peer.reply(id, &method, Ok(hit));
+    app.receive(&ctx);
+    let results = app.library.results.clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, "s0998");
+    assert!(results[0].archived);
+    app.select_result(&ctx, &results[0]);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params["session_id"], "s0998");
+    peer.reply(id,&method,Ok(json!({
+        "session":{"session_id":"s0998","folderless":true,"cwd":"","model":"fixture"},
+        "attached":true,"live_tail":[],"recovery_required":false,"running":false,
+        "replay":[{"session":"s0998","event":"turn_start","turn_id":"t43","journal_n":1},
+                  {"session":"s0998","event":"user","text":"phase II","turn_id":"t43","journal_n":2},
+                  {"session":"s0998","event":"assistant","text":"The phase II acceptance check","turn_id":"t43","journal_n":3},
+                  {"session":"s0998","event":"turn_end","reason":"done","turn_id":"t43","journal_n":4}]
+    })));
+    app.receive(&ctx);
+    assert_eq!(app.session, "s0998");
+    assert!(app.library.reveal.is_none());
+    assert!(app.error.is_empty(), "{}", app.error);
+    assert!(!app.conversation.is_empty());
+    assert_eq!(app.drafts.len(), 1);
+}
+
+#[test]
+fn result_opens_the_exact_user_message_or_reports_a_changed_replay() {
+    for complete in [true, false] {
+        let (ctx, mut app, mut peer) = desktop();
+        app.library.filter.query = "revised".into();
+        let mut results = page(0, 1);
+        let hit = &mut results["sessions"][0];
+        hit["snippet"] = json!("Revised plan");
+        hit["turn_id"] = json!("t");
+        hit["match_role"] = json!("user");
+        hit["match_journal_n"] = json!(12);
+        app.library.publish(
+            &Request {
+                query: "revised".into(),
+                ..Default::default()
+            },
+            &results,
+        );
+        let row = app.library.results[0].clone();
+        assert_eq!(row.match_journal_n, Some(12));
+        app.panel = Some(Panel::History);
+        app.select_result(&ctx, &row);
+        assert!(!app.can_return_to_results());
+        let (id, method, params) = peer.next().unwrap();
+        assert_eq!(method, "attach");
+        assert_eq!(params, json!({"session_id":"s0000"}));
+        let mut replay = vec![
+            json!({"session":"s0000","event":"turn_start","turn_id":"t","journal_n":1}),
+            json!({"session":"s0000","event":"user","turn_id":"t","journal_n":2,"text":"First question"}),
+        ];
+        if complete {
+            replay.push(json!({"session":"s0000","event":"user","turn_id":"t","journal_n":12,"text":"Revised plan"}));
+        }
+        replay.push(json!({"session":"s0000","event":"turn_end","turn_id":"t","journal_n":13,"reason":"done"}));
+        peer.reply(
+            id,
+            "attach",
+            Ok(json!({
+                "session":{"session_id":"s0000","folderless":true,"cwd":"","model":"fixture"},
+                "attached":true,"live_tail":[],"recovery_required":false,"running":false, "replay":replay
+            })),
+        );
+        app.receive(&ctx);
+        assert_eq!(app.session, "s0000");
+        assert!(app.library.reveal.is_none());
+        assert_eq!(app.error.is_empty(), complete);
+        assert!(app.can_return_to_results());
+        while let Some((_, method, _)) = peer.next() {
+            assert_eq!(method, "library");
+        }
+    }
+}
+
+#[test]
+fn changing_a_query_rejects_late_pages_and_the_previous_daemons_responses() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.panel = Some(Panel::History);
+    app.library.filter.query = "old".into();
+    app.library.changed(0.);
+    app.poll_library(&ctx);
+    assert!(peer.next().is_none());
+    app.library.due = Some(0.);
+    app.poll_library(&ctx);
+    let (old, method, _) = peer.next().unwrap();
+    app.library.filter.query = "edited".into();
+    app.library.changed(1.);
+    peer.reply(old, &method, Ok(page(0, 1000)));
+    app.receive(&ctx);
+    assert!(peer.next().is_none());
+    assert!(app.library.results.is_empty());
+    app.library_reply(199, Ok(page(0, 1000)));
+    assert!(app.library.recent.is_empty());
+    app.library.due = Some(0.);
+    app.poll_library(&ctx);
+    let (new, method, params) = peer.next().unwrap();
+    assert_eq!(params["query"], "edited");
+    app.library.reset_requests();
+    peer.reply(new, &method, Ok(page(0, 1000)));
+    app.receive(&ctx);
+    assert!(app.library.results.is_empty());
+    assert!(peer.next().is_none());
+}
+
+#[test]
+fn metadata_refresh_bursts_coalesce_and_broken_pagination_stops() {
+    let (ctx, mut app, mut peer) = desktop();
+    for _ in 0..24 {
+        app.refresh_sessions()
+    }
+    let (id, method, _) = peer.next().unwrap();
+    assert!(peer.next().is_none());
+    peer.reply(id, &method, Ok(page(0, 1000)));
+    app.receive(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(params["offset"], 0);
+    let mut response = page(0, 1000);
+    response["next_offset"] = json!(0);
+    peer.reply(id, &method, Ok(response));
+    app.receive(&ctx);
+    assert!(!app.library.notice.is_empty());
+    assert!(peer.next().is_none());
+}
+
+#[test]
+fn refresh_publishes_all_pages_together_and_keeps_cursor_identity() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.open_library();
+    let (id, method, _) = peer.next().unwrap();
+    peer.reply(id, &method, Ok(page(0, 3)));
+    app.receive(&ctx);
+    app.library.cursor = Some(1);
+    let selected = app.library.results[1].id.clone();
+    app.refresh_sessions();
+    let (id, method, _) = peer.next().unwrap();
+    peer.reply(id, &method, Ok(page(0, 201)));
+    app.receive(&ctx);
+    assert_eq!(app.library.recent.len(), 3);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(params["offset"], 200);
+    assert_eq!(params["snapshot"], "fixture");
+    let mut last = page(200, 201);
+    last["sessions"][0]["updated_at_ms"] = json!(2_000_000_000_000_i64);
+    peer.reply(id, &method, Ok(last));
+    app.receive(&ctx);
+    assert_eq!(app.library.recent.len(), 201);
+    assert_eq!(app.library.cursor, Some(2));
+    assert_eq!(
+        app.library.results[app.library.cursor.unwrap()].id,
+        selected
+    );
+}
+
+#[test]
+fn retyping_a_query_does_not_resurrect_stale_matches() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.panel = Some(Panel::History);
+    app.library.filter.query = "memo".into();
+    app.library.changed(0.);
+    app.library.due = Some(0.);
+    app.poll_library(&ctx);
+    let (id, method, _) = peer.next().unwrap();
+    for q in ["other", "memo"] {
+        app.library.filter.query = q.into();
+        app.library.changed(0.);
+    }
+    peer.reply(id, &method, Ok(page(0, 3)));
+    app.receive(&ctx);
+    assert!(app.library.results.is_empty());
+    app.library.due = Some(0.);
+    app.poll_library(&ctx);
+    let (id, method, _) = peer.next().unwrap();
+    peer.reply(id, &method, Ok(page(0, 3)));
+    app.receive(&ctx);
+    assert_eq!(app.library.results.len(), 3);
+    app.library.disconnected();
+    assert!(app.library.results.is_empty());
+    assert!(app.library.index.projects().is_empty());
+}
+
+#[test]
+fn incomplete_and_expired_pages_never_claim_complete_results() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.open_library();
+    let (id, method, _) = peer.next().unwrap();
+    let mut partial = page(0, 0);
+    partial["partial"] = json!(true);
+    peer.reply(id, &method, Ok(partial));
+    app.receive(&ctx);
+    assert!(app.library.incomplete());
+    app.refresh_sessions();
+    let (id, method, _) = peer.next().unwrap();
+    peer.reply(id, &method, Ok(page(0, 201)));
+    app.receive(&ctx);
+    let (id, method, _) = peer.next().unwrap();
+    peer.reply(id, &method, Ok(json!({"stale":true})));
+    app.receive(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(params["offset"], 0);
+    assert!(params["snapshot"].is_null());
+    peer.reply(id, &method, Ok(json!({"stale":true})));
+    app.receive(&ctx);
+    assert!(!app.library.notice.is_empty());
+    assert!(peer.next().is_none());
+    assert!(app.library.recent.is_empty());
+    app.refresh_sessions();
+    let (id, method, _) = peer.next().unwrap();
+    peer.reply(id, &method, Ok(page(0, 3)));
+    app.receive(&ctx);
+    assert!(!app.library.incomplete());
+    assert_eq!(app.library.recent.len(), 3);
+}
+
+#[test]
+fn retry_keeps_the_query_scope_draft_and_selection_and_never_queues_a_second_retry() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.panel = Some(Panel::History);
+    app.draft = "unsent here".into();
+    app.library.filter.query = "Revision".into();
+    app.library.filter.scope = Scope::Chats;
+    let filter = app.library.filter.clone();
+    app.library.changed(0.);
+    app.library.due = Some(0.);
+    app.poll_library(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "library");
+    assert_eq!(params["query"], "Revision");
+    let mut partial = page(0, 4);
+    partial["partial"] = json!(true);
+    peer.reply(id, &method, Ok(partial));
+    app.receive(&ctx);
+    app.library.cursor = Some(1);
+    assert_eq!(app.library.results[1].id, "s0002");
+    assert!(app.can_retry_library());
+
+    app.retry_library();
+    app.retry_library();
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "library");
+    assert_eq!(params["query"], "");
+    assert_eq!(params["offset"], 0);
+    assert!(!app.can_retry_library() && peer.next().is_none());
+    peer.reply(id, &method, Ok(page(0, 4)));
+    app.receive(&ctx);
+    assert!(!app.can_retry_library());
+    app.poll_library(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "library");
+    assert_eq!(params["query"], "Revision");
+    app.retry_library();
+    assert!(!app.can_retry_library() && peer.next().is_none());
+    peer.reply(id, &method, Ok(page(0, 4)));
+    app.receive(&ctx);
+    assert!(!app.library.incomplete() && !app.can_retry_library());
+    assert_eq!(app.library.filter, filter);
+    assert_eq!(app.library.results[app.library.cursor.unwrap()].id, "s0002");
+    assert_eq!(app.draft, "unsent here");
+    assert!(app.library.focus);
+    app.retry_library();
+    assert!(peer.next().is_none());
+}
+
+#[test]
+fn compact_search_offers_an_accessible_retry_only_for_read_failures_while_online() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.open_library();
+    let (id, method, _) = peer.next().unwrap();
+    peer.reply(id, &method, Err(bridge::SLOW_LIBRARY.into()));
+    app.receive(&ctx);
+    app.online = false;
+    app.retry_library();
+    assert!(!app.can_retry_library() && peer.next().is_none());
+    app.online = true;
+    app.library.unavailable = true;
+    app.retry_library();
+    assert!(!app.can_retry_library() && peer.next().is_none());
+    app.library.unavailable = false;
+
+    ctx.enable_accesskit();
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 380.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let h = ui.available_height();
+                    app.search_view(ui, h);
+                });
+            },
+        )
+    };
+    frame(vec![]);
+    let out = frame(vec![]);
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    let rect = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.role() == accesskit::Role::Button && node.label() == Some(tr("Try again")))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("missing retry button");
+    assert!(rect.x0 >= 0. && rect.x1 <= 320. && rect.y1 <= 380.);
+    let pos = pos2(
+        (rect.x0 + rect.x1) as f32 * 0.5,
+        (rect.y0 + rect.y1) as f32 * 0.5,
+    );
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    let (_, method, params) = peer.next().unwrap();
+    assert_eq!(method, "library");
+    assert_eq!(params["offset"], 0);
+    assert!(app.library.notice.is_empty() && peer.next().is_none());
+}
+
+#[test]
+fn back_to_results_restores_the_opened_message_hit_after_a_metadata_only_refresh() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.session = "s0002".into();
+    app.draft = "local text".into();
+    app.panel = Some(Panel::History);
+    app.library.filter.query = "needle".into();
+    app.library.filter.scope = Scope::Chats;
+    let filter = app.library.filter.clone();
+    let request = Request {
+        query: filter.query.clone(),
+        ..Default::default()
+    };
+    let mut hits = page(0, 4);
+    for row in hits["sessions"].as_array_mut().unwrap() {
+        row["snippet"] = json!("needle in a reply");
+    }
+    app.library.publish(&request, &hits);
+    let row = app.library.results[1].clone();
+    assert_eq!(row.id, "s0002");
+    app.library.cursor = Some(1);
+    app.select_result(&ctx, &row);
+    assert!(app.can_return_to_results() && peer.next().is_none());
+    app.session = "another".into();
+    app.return_to_results();
+    assert!(app.panel.is_none() && peer.next().is_none());
+    app.session.clone_from(&row.id);
+
+    // Replacing a project connection discards excerpts before fetching the new list.
+    app.library.reset_requests();
+    assert!(app.library.results.is_empty());
+    app.return_to_results();
+    assert!(app.panel == Some(Panel::History) && app.library.focus);
+    assert!(!app.can_return_to_results());
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "library");
+    assert_eq!(params["query"], "");
+    let mut reordered = page(0, 5);
+    reordered["sessions"][4]["updated_at_ms"] = json!(2_000_000_000_000_i64);
+    peer.reply(id, &method, Ok(reordered.clone()));
+    app.receive(&ctx);
+    assert!(app.library.results.is_empty());
+    app.poll_library(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "library");
+    assert_eq!(params["query"], "needle");
+    for hit in reordered["sessions"].as_array_mut().unwrap() {
+        hit["snippet"] = json!("needle in a reply");
+    }
+    app.library.scroll_to_cursor = false;
+    peer.reply(id, &method, Ok(reordered));
+    app.receive(&ctx);
+    assert_eq!(app.library.filter, filter);
+    assert_eq!(app.library.cursor, Some(2));
+    assert_eq!(app.library.results[2].id, row.id);
+    assert!(app.library.scroll_to_cursor);
+    assert_eq!(app.draft, "local text");
+    app.library.filter.query = "another query".into();
+    app.library.changed(0.);
+    app.panel = None;
+    app.return_to_results();
+    assert!(app.panel.is_none() && peer.next().is_none());
+}
+
+#[test]
+fn changed_snapshot_or_inconsistent_total_cannot_be_published() {
+    for key in ["snapshot", "total"] {
+        let mut request = Request::default();
+        assert!(request.stage(page(0, 201)).unwrap().is_none());
+        let mut last = page(200, 201);
+        last[key] = if key == "snapshot" {
+            json!("changed")
+        } else {
+            json!(300)
+        };
+        assert!(request.stage(last).is_err());
+    }
+}
+
+#[test]
+fn a_history_result_with_a_project_only_proposes_access() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.draft = "not sent".into();
+    app.panel = Some(Panel::History);
+    let row = Row {
+        id: "project".into(),
+        cwd: Some("unavailable".into()),
+        ..Row::default()
+    };
+    app.select_result(&ctx, &row);
+    assert!(app.panel == Some(Panel::Grant));
+    assert!(app.project.is_none() && app.scope.pending.is_none());
+    assert_eq!(app.draft, "not sent");
+    app.cancel_grant();
+    assert!(app.panel == Some(Panel::History));
+    assert!(peer.next().is_none());
+}

@@ -1,8 +1,127 @@
 use super::*;
-use design::{bold, control, icon, icon_button, motion::Spring, Interaction, Kind};
-use egui_phosphor::regular as ic;
+use crate::design::icons as ic;
+use design::{bold, control, icon_button, motion::Spring, shape, type_scale, Interaction, Kind};
 
-fn area(ui: &mut Ui, name: &str, r: Rect, add: impl FnOnce(&mut Ui)) {
+/// Paths and project names are often distinguished by their suffix.
+pub(super) fn middle_elide(painter: &Painter, value: &str, face: FontId, width: f32) -> String {
+    shorten_middle(value, |s| {
+        painter
+            .layout_no_wrap(s.to_owned(), face.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= width
+    })
+}
+
+fn shorten_middle(value: &str, fits: impl Fn(&str) -> bool) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let clean = value.replace(char::is_control, " ");
+    if clean.len() <= 512 && fits(&clean) {
+        return clean;
+    }
+    let pieces = clean.graphemes(true).collect::<Vec<_>>();
+    let candidate = |len: usize| {
+        let head = len * 2 / 5;
+        let tail = pieces.len() - (len - head);
+        format!(
+            "{}…{}",
+            pieces[..head].concat().trim_end(),
+            pieces[tail..].concat().trim_start()
+        )
+    };
+    let mut low = 0;
+    let mut high = pieces.len().saturating_sub(1).min(256);
+    while low < high {
+        let n = (low + high).div_ceil(2);
+        if fits(&candidate(n)) {
+            low = n;
+        } else {
+            high = n - 1;
+        }
+    }
+    candidate(low)
+}
+
+/// Keep the folder name recognizable at large text sizes. A decorative
+/// illustration gives way before we abbreviate the actual working folder.
+fn project_heading(
+    p: &Painter,
+    name: &str,
+    beside: f32,
+    entire: f32,
+    color: Color32,
+) -> (std::sync::Arc<Galley>, bool) {
+    let name = name.replace(char::is_control, " ");
+    let wrap = |text: &str, width, face, lines| {
+        let mut job =
+            egui::text::LayoutJob::simple(text.into(), type_scale::emphasized(face), color, width);
+        job.wrap.max_rows = lines;
+        p.layout_job(job)
+    };
+    let first = wrap(&name, beside, type_scale::headline_small(), 2);
+    if !first.elided {
+        return (first, true);
+    }
+    let wide = wrap(&name, entire, type_scale::headline_small(), 2);
+    if !wide.elided {
+        return (wide, false);
+    }
+    let fit = |s: &str| wrap(s, entire, type_scale::title_large(), 3);
+    let short = shorten_middle(&name, |s| !fit(s).elided);
+    (fit(&short), false)
+}
+
+#[test]
+fn narrow_heading_gives_long_projects_the_full_width_before_shortening() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        let p = ctx.debug_painter();
+        let folder = |s| project_heading(&p, s, 144., 273., Color32::WHITE);
+        assert!(folder("Almanach").1);
+        let name = "Planification de la maintenance et de la disponibilité des équipes";
+        let (long, mascot) = folder(name);
+        assert!(!mascot && !long.elided && long.size().x <= 273.);
+        assert!(long.job.text.ends_with("des équipes"));
+        let (very_long, mascot) = folder(&format!("{} Équipe Sud", name.repeat(3)));
+        assert!(!mascot && !very_long.elided && very_long.size().y <= 90.);
+        assert!(
+            very_long.job.text.starts_with("Planification")
+                && very_long.job.text.ends_with("Équipe Sud")
+        );
+    });
+}
+
+#[test]
+fn narrow_paths_keep_the_distinguishing_suffix_and_combining_marks() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        let p = ctx.debug_painter();
+        let s = middle_elide(
+            &p,
+            "C:/Projects/Long folder/Calendar e\u{301} 2026",
+            type_scale::body_medium(),
+            124.,
+        );
+        assert!(
+            s.starts_with("C:/") && s.ends_with("e\u{301} 2026") && s.contains('…'),
+            "{s}"
+        );
+        assert!(
+            p.layout_no_wrap(s, type_scale::body_medium(), Color32::WHITE)
+                .size()
+                .x
+                <= 124.
+        );
+        assert_eq!(
+            middle_elide(&p, "Almanach", type_scale::body_medium(), 124.),
+            "Almanach"
+        );
+    });
+}
+
+pub(super) fn area(ui: &mut Ui, name: &str, r: Rect, add: impl FnOnce(&mut Ui)) {
     ui.scope_builder(
         UiBuilder::new()
             .id_salt(name)
@@ -15,7 +134,7 @@ fn area(ui: &mut Ui, name: &str, r: Rect, add: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn paint_history_selection(
+pub(super) fn paint_history_selection(
     response: &Response,
     rect: Rect,
     painter: &Painter,
@@ -35,7 +154,7 @@ fn paint_history_selection(
         selected,
         t.motion,
     );
-    let radius = CornerRadius::same((22. - 7. * shape - 5. * state.press).round() as u8);
+    let radius = CornerRadius::same((20. - 4. * shape - 5. * state.press).round() as u8);
     if fill > 0. {
         painter.rect_filled(rect, radius, t.accent.gamma_multiply(fill));
     }
@@ -46,7 +165,7 @@ fn paint_history_selection(
             rect.left_center() + vec2(9., 0.),
             vec2(4., lerp(6.0..=rect.height() * 0.52, shape)),
         );
-        painter.rect_filled(marker, 2, t.tint);
+        painter.rect_filled(marker, 2, t.on_accent);
     }
 }
 
@@ -57,203 +176,22 @@ fn dock_position(ctx: &Context, welcome: bool, enabled: bool, start: Vec2, end: 
     lerp(start..=end, k.clamp(0., 1.))
 }
 
+/// Let the welcome illustration leave before drawing a message in its place.
+/// On the way back never retain or re-paint a previous conversation.
+fn reading_opacity(ctx: &Context, id: Id, empty: bool, motion: bool) -> (f32, f32) {
+    let k = Spring::Effects.sample(ctx, id, !empty, motion);
+    if empty {
+        return (1. - k, 0.);
+    }
+    // At 60 Hz the effects spring crosses this point after about three frames.
+    const THROUGH: f32 = 0.6;
+    (
+        (1. - k / THROUGH).max(0.),
+        ((k - THROUGH) / (1. - THROUGH)).max(0.),
+    )
+}
+
 impl Desktop {
-    pub fn sidebar(&mut self, ui: &mut Ui) {
-        let t = self.theme;
-        let outer = ui.max_rect();
-        ui.horizontal(|ui| {
-            ui.add_space(5.);
-            ui.label(RichText::new("Kepik").font(bold(29.)).color(t.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon(ui, t, ic::SIDEBAR, tr("Collapse sidebar")).clicked() {
-                    self.prefs.compact = true;
-                    self.save(ui.ctx());
-                }
-            });
-        });
-        ui.add_space(14.);
-        ui.add_enabled_ui(!self.locked() && !self.session.is_empty(), |ui| {
-            if control(
-                ui,
-                t,
-                ic::NOTE_PENCIL,
-                tr("New conversation"),
-                Kind::Tonal,
-                vec2(ui.available_width(), 54.),
-            )
-            .on_hover_text(self.prefs.keys.label(keys::Action::New))
-            .clicked()
-            {
-                self.fresh();
-            }
-        });
-        ui.add_space(14.);
-        if self.sessions.len() > 4 || !self.filter.is_empty() {
-            self.search(ui);
-            ui.add_space(12.);
-        }
-        let (top, bottom) = (ui.cursor().min.y, outer.bottom());
-        let history =
-            Rect::from_min_max(pos2(outer.left(), top), pos2(outer.right(), bottom - 75.));
-        area(ui, "history", history, |ui| {
-            self.history(ui, history.height())
-        });
-        area(
-            ui,
-            "preferences",
-            Rect::from_min_max(pos2(outer.left(), bottom - 52.), outer.max),
-            |ui| {
-                if control(
-                    ui,
-                    t,
-                    ic::GEAR,
-                    tr("Settings"),
-                    Kind::Plain,
-                    vec2(ui.available_width(), 48.),
-                )
-                .on_hover_text(self.prefs.keys.label(keys::Action::Settings))
-                .clicked()
-                {
-                    self.panel = Some(Panel::Settings);
-                }
-            },
-        );
-    }
-    pub fn search(&mut self, ui: &mut Ui) {
-        let t = self.theme;
-        let field = Frame::NONE
-            .fill(t.surface)
-            .corner_radius(22)
-            .inner_margin(Margin::symmetric(13, 5))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(ic::MAGNIFYING_GLASS)
-                            .font(design::symbol(19.))
-                            .color(t.muted),
-                    );
-                    let width = ui.available_width();
-                    let font = FontId::proportional(14.);
-                    let title = tr("Search conversations");
-                    let label = ui
-                        .painter()
-                        .layout_no_wrap(title.into(), font.clone(), t.muted);
-                    let hint = if label.size().x + 12. > width {
-                        tr("Search")
-                    } else {
-                        title
-                    };
-                    ui.add(
-                        TextEdit::singleline(&mut self.filter)
-                            .frame(false)
-                            .vertical_align(Align::Center)
-                            .hint_text(RichText::new(hint).font(font.clone()).color(t.muted))
-                            .font(font)
-                            .desired_width(width),
-                    )
-                    .on_hover_text(title)
-                })
-                .inner
-            });
-        if field.inner.has_focus() {
-            ui.painter().rect_stroke(
-                field.response.rect,
-                22,
-                Stroke::new(2.0_f32, t.primary),
-                StrokeKind::Inside,
-            );
-        }
-    }
-    pub fn history(&mut self, ui: &mut Ui, h: f32) {
-        let t = self.theme;
-        let q = self.filter.trim().to_lowercase();
-        let mut selected = None;
-        ScrollArea::vertical()
-            .max_height(h.max(40.))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let mut shown = 0;
-                for v in &self.sessions {
-                    let Some(sid) = v["session_id"].as_str() else {
-                        continue;
-                    };
-                    let title = v["title"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty() && *s != sid)
-                        .unwrap_or(tr("Untitled conversation"));
-                    if !title.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let model = v["model"].as_str().unwrap_or("");
-                    shown += 1;
-                    ui.push_id(sid, |ui| {
-                        ui.add_enabled_ui(!self.locked(), |ui| {
-                            let active = sid == self.session;
-                            let width = ui.available_width();
-                            // Keep wrapping and row positions stable when selection moves.
-                            let ink = if active { t.on_accent } else { t.muted };
-                            let mut job = egui::text::LayoutJob::simple(
-                                title.to_owned(),
-                                FontId::proportional(15.),
-                                ink,
-                                width - 36.,
-                            );
-                            job.wrap.max_rows = 2;
-                            let galley = ui.painter().layout_job(job);
-                            let height = (galley.size().y + 16.).max(42.);
-                            let (rect, response) =
-                                ui.allocate_exact_size(vec2(width, height), Sense::click());
-                            response.widget_info(|| {
-                                WidgetInfo::selected(
-                                    WidgetType::Button,
-                                    response.enabled(),
-                                    active,
-                                    title,
-                                )
-                            });
-                            let p = ui.painter();
-                            if ui.is_rect_visible(rect) {
-                                paint_history_selection(&response, rect, p, t, active);
-                            }
-                            p.galley(
-                                rect.left_center() + vec2(18., -galley.size().y / 2.),
-                                galley,
-                                ink,
-                            );
-                            if response
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(format!("{title}\n{model}"))
-                                .clicked()
-                            {
-                                selected = Some(sid.to_string());
-                            }
-                        });
-                    });
-                }
-                if shown == 0 {
-                    ui.add_space(6.);
-                    Frame::NONE
-                        .inner_margin(Margin::symmetric(8, 0))
-                        .show(ui, |ui| {
-                            let msg = if !self.online {
-                                tr("Waiting for Kepik")
-                            } else if q.is_empty() {
-                                tr("No saved conversations in this folder.")
-                            } else {
-                                tr("No conversations match.")
-                            };
-                            ui.label(RichText::new(msg).size(14.).color(t.muted));
-                        });
-                }
-            });
-        if let Some(id) = selected {
-            if id.is_empty() {
-                self.blank();
-            } else {
-                self.attach(&id);
-            }
-        }
-    }
     pub fn workspace(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let rect = ui.max_rect();
@@ -265,7 +203,7 @@ impl Desktop {
         let cw = if expanded {
             w - 10.
         } else {
-            (w - 10.).min(760.)
+            (w - 10.).min(792.)
         };
         let cx = rect.center().x;
         let error_h = if self.error.is_empty() { 0. } else { 56. };
@@ -273,51 +211,57 @@ impl Desktop {
         let docked_h = self
             .editor
             .height(bottom - top, false, narrow, self.draft.is_empty());
-        let banner_h = if narrow { 124. } else { 178. };
         let welcome_h = self
             .editor
             .height(bottom - top, true, narrow, self.draft.is_empty());
+        // An offline notice and an undo action can coexist, even at the
+        // minimum window size. The editor always owns its full action row.
+        let banner_h = (bottom - top - welcome_h - 8.).clamp(0., if narrow { 116. } else { 164. });
         let start = top + banner_h + ((bottom - top - banner_h - welcome_h - 35.) * 0.42).max(0.);
         // Move top and height together so the action row never jumps up on
         // the first frame after sending. Keep the editor at its full width.
+        let animate = t.motion && !expanded && error_h == 0.;
         let dock = dock_position(
             ui.ctx(),
             self.conversation.is_empty(),
-            t.motion && !expanded && error_h == 0.,
+            animate,
             vec2(start, welcome_h),
             vec2(bottom - docked_h - 6., docked_h),
         );
+        let (intro, reading) = reading_opacity(
+            ui.ctx(),
+            ui.id().with(("reading", self.project.as_deref())),
+            self.conversation.is_empty(),
+            animate,
+        );
+        if !expanded && intro > 0. {
+            let y = if welcome { dock.x } else { start };
+            let banner = Rect::from_min_size(pos2(cx - cw * 0.5, y - banner_h), vec2(cw, banner_h));
+            self.welcome(ui, banner, narrow, welcome);
+            // Fade the completed illustration as a unit. Reducing the opacity
+            // of each primitive would expose the quills through the face.
+            if intro < 1. {
+                ui.painter().rect_filled(
+                    banner.expand(2.),
+                    0,
+                    t.surface.gamma_multiply(1. - intro),
+                );
+            }
+        }
         let edit_h = dock.y;
         let edit_y = if expanded {
             top + 6.
         } else if welcome {
-            let y = dock.x;
-            let banner = Rect::from_min_size(pos2(cx - cw * 0.5, y - banner_h), vec2(cw, banner_h));
-            illustration::landscape(ui, banner, t);
-            let name = self.project_name();
-            let font = bold(if narrow { 35. } else { 56. });
-            let max_title = cw * 0.60;
-            let name = design::elide(ui.painter(), name, font.clone(), max_title);
-            let x = banner.left() + if narrow { 12. } else { 19. };
-            ui.painter().text(
-                pos2(x, banner.bottom() - if narrow { 95. } else { 131. }),
-                Align2::LEFT_CENTER,
-                tr("Working in"),
-                bold(15.),
-                t.muted,
-            );
-            ui.painter().text(
-                pos2(x, banner.bottom() - if narrow { 63. } else { 89. }),
-                Align2::LEFT_CENTER,
-                name,
-                font,
-                t.primary,
-            );
-            y
+            dock.x
         } else {
             let y = dock.x;
             let history = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), y - 8.));
             area(ui, "transcript", history, |ui| {
+                let opacity = ui.opacity() * reading;
+                if reading < 0.5 {
+                    ui.disable();
+                }
+                ui.set_opacity(opacity);
                 let available = self.online && !self.locked() && self.panel.is_none();
                 if let Some(action) = self.conversation.show(ui, &t, available) {
                     self.branch(action);
@@ -327,18 +271,23 @@ impl Desktop {
         };
         let edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
         self.composer(ui, edit);
-        if self.prefs.show_path && welcome && edit.bottom() + 30. < bottom {
-            let path = design::elide(
+        if self.prefs.show_path && self.project.is_some() && welcome && edit.bottom() + 30. < bottom
+        {
+            let path = middle_elide(
                 ui.painter(),
-                &self.project.display().to_string(),
-                FontId::proportional(13.),
+                &self
+                    .project
+                    .as_deref()
+                    .map(scope::display_path)
+                    .unwrap_or_default(),
+                type_scale::body_medium(),
                 cw - 42.,
             );
             ui.painter().text(
                 pos2(edit.left() + 20., edit.bottom() + 22.),
                 Align2::LEFT_CENTER,
                 path,
-                FontId::proportional(13.),
+                type_scale::body_medium(),
                 t.muted,
             );
         }
@@ -354,13 +303,17 @@ impl Desktop {
                     } else {
                         tr("Dismiss")
                     };
-                    let button_w = ui
-                        .painter()
-                        .layout_no_wrap(action.into(), bold(14.), t.text)
-                        .size()
-                        .x
-                        .ceil()
-                        + 38.;
+                    let compact = cw < 376.;
+                    let button_w = if compact {
+                        48.
+                    } else {
+                        ui.painter()
+                            .layout_no_wrap(action.into(), bold(14.), t.text)
+                            .size()
+                            .x
+                            .ceil()
+                            + 38.
+                    };
                     let width = (cw - button_w - 16.).max(1.);
                     let mut job = egui::text::LayoutJob::simple(
                         self.error.chars().take(360).collect(),
@@ -377,9 +330,20 @@ impl Desktop {
                     message.on_hover_text(&self.error);
                     ui.painter().galley(rect.min, text, t.error);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if control(ui, t, "", action, Kind::Soft, vec2(button_w, 38.)).clicked() {
+                        let button = if compact {
+                            let glyph = if self.offline {
+                                ic::ARROW_CLOCKWISE
+                            } else {
+                                ic::X
+                            };
+                            icon_button(ui, t, glyph, action, Kind::Soft, Vec2::splat(48.))
+                        } else {
+                            control(ui, t, "", action, Kind::Soft, vec2(button_w, 44.))
+                        };
+                        if button.clicked() {
                             if self.offline {
-                                self.bridge = Bridge::start(self.project.clone(), ui.ctx().clone());
+                                let next = Bridge::open(self.project.clone(), ui.ctx().clone());
+                                std::mem::replace(&mut self.bridge, next).retire();
                                 self.offline = false;
                             }
                             self.error.clear();
@@ -390,22 +354,270 @@ impl Desktop {
         }
     }
 
+    fn welcome(&self, ui: &mut Ui, r: Rect, narrow: bool, live: bool) {
+        let t = self.theme;
+        if r.height() < 108. {
+            if r.height() < 32. {
+                return;
+            }
+            let title = if self.project.is_some() {
+                self.project_name()
+            } else {
+                tr("What’s on your mind?")
+            };
+            let p = ui.painter();
+            let wrap = |text: &str| {
+                let mut job = egui::text::LayoutJob::simple(
+                    text.into(),
+                    type_scale::emphasized(type_scale::title_large()),
+                    t.primary,
+                    r.width() - 16.,
+                );
+                job.wrap.max_rows = if r.height() >= 60. { 2 } else { 1 };
+                p.layout_job(job)
+            };
+            let short = shorten_middle(title, |s| !wrap(s).elided);
+            let galley = wrap(&short);
+            let bounds = Rect::from_min_size(
+                r.left_center() + vec2(8., -galley.size().y * 0.5),
+                galley.size(),
+            );
+            p.galley(bounds.min, galley, t.primary);
+            if !live {
+                return;
+            }
+            let header = ui.interact(bounds, ui.id().with("welcome-title"), Sense::hover());
+            header.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, title));
+            if let Some(project) = &self.project {
+                header.on_hover_text(scope::display_path(project));
+            }
+            return;
+        }
+        let size = if narrow {
+            (r.width() / 600.).clamp(0.52, 0.68)
+        } else {
+            0.96
+        };
+        let spare = if narrow { 8. } else { 16. };
+        let center = pos2(r.right() - size * 105., r.center().y);
+        let x = r.left() + spare;
+        let width = (center.x - size * 112. - x).max(64.);
+        let y = r.center().y;
+        let (heading, subtitle) = if self.project.is_some() {
+            (self.project_name(), tr("Working in"))
+        } else {
+            (tr("What’s on your mind?"), "")
+        };
+        let fits = [
+            type_scale::display_large(),
+            type_scale::display_medium(),
+            type_scale::display_small(),
+            type_scale::headline_large(),
+            type_scale::headline_medium(),
+            type_scale::headline_small(),
+        ]
+        .into_iter()
+        .map(type_scale::emphasized)
+        .find(|f| {
+            (narrow && f.size <= 36. || !narrow)
+                && ui
+                    .painter()
+                    .layout_no_wrap(heading.into(), f.clone(), t.text)
+                    .size()
+                    .x
+                    <= width
+        });
+        let mut font = fits
+            .clone()
+            .unwrap_or_else(|| type_scale::emphasized(type_scale::headline_small()));
+        let displayed = if self.project.is_none() && fits.is_none() {
+            let short = tr("What’s on\nyour mind?");
+            font = [
+                type_scale::display_small(),
+                type_scale::headline_large(),
+                type_scale::headline_medium(),
+                type_scale::headline_small(),
+            ]
+            .into_iter()
+            .map(type_scale::emphasized)
+            .find(|f| {
+                ui.painter()
+                    .layout_no_wrap(short.into(), f.clone(), t.text)
+                    .size()
+                    .x
+                    <= width
+            })
+            .unwrap_or_else(|| type_scale::emphasized(type_scale::title_large()));
+            short.to_owned()
+        } else {
+            heading.to_owned()
+        };
+        let p = ui.painter();
+        let (title, mascot) = if self.project.is_some() && fits.is_none() {
+            project_heading(p, &displayed, width, r.width() - 2. * spare, t.primary)
+        } else {
+            (p.layout_no_wrap(displayed, font, t.primary), true)
+        };
+        if mascot {
+            illustration::welcome(ui, center, size, t);
+        }
+        let mut offset = 0.;
+        if !subtitle.is_empty() {
+            offset = if narrow { 12. } else { 14. };
+            p.text(
+                pos2(x + 2., y - title.size().y * 0.5),
+                Align2::LEFT_CENTER,
+                subtitle,
+                type_scale::title_medium(),
+                t.muted,
+            );
+        }
+        let bounds = Rect::from_min_size(pos2(x, y + offset - title.size().y * 0.5), title.size());
+        p.galley(bounds.min, title, t.primary);
+        if !live {
+            return;
+        }
+        let header = ui.interact(bounds, ui.id().with("welcome-title"), Sense::hover());
+        header.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Label, true, format!("{subtitle} {heading}"))
+        });
+        if let Some(project) = &self.project {
+            header.on_hover_text(scope::display_path(project));
+        }
+    }
+
+    fn folder_button(&mut self, ui: &mut Ui, configured: bool) {
+        let t = self.theme;
+        let attached = self.project.is_some();
+        let label = if attached {
+            self.project_name()
+        } else {
+            tr("Add folder")
+        };
+        let shortcut = self.prefs.keys.label(keys::Action::Open);
+        let tip = if let Some(path) = &self.project {
+            format!(
+                "{}\n{}\n{}  {shortcut}",
+                scope::display_path(path),
+                self.folder_capability(),
+                tr("Open another folder")
+            )
+        } else {
+            format!("{}   {shortcut}", tr("Add a folder to this conversation"))
+        };
+        // Prefer a complete model label. A folder still has a recognizable
+        // icon and a full path in its details when its name cannot fit.
+        let mut reserve = if configured { 196. } else { 220. };
+        if self.has_effort() {
+            reserve += 54.;
+        }
+        let show_reference = attached && !self.text_only_connection();
+        if show_reference {
+            reserve += 54.;
+        }
+        let width = (ui.available_width() - reserve).clamp(48., 196.);
+        let icon = if attached { ic::FOLDER } else { ic::ADD_FOLDER };
+        let kind = if attached { Kind::Tonal } else { Kind::Plain };
+        let face = if attached {
+            type_scale::emphasized(type_scale::label_large())
+        } else {
+            FontId::proportional(15.)
+        };
+        let measure = |s: &str| {
+            ui.painter()
+                .layout_no_wrap(s.to_owned(), face.clone(), t.text)
+                .size()
+                .x
+                + 50.
+        };
+        // The folder-plus symbol can carry the verb when a translated label
+        // would crowd the model picker. Keep the full accessible action.
+        let visible = if !attached && width < measure(label) - 7. {
+            tr("Folder")
+        } else {
+            label
+        };
+        let natural = measure(visible);
+        let clicked = ui
+            .add_enabled_ui(self.can_navigate(), |ui| {
+                if width < 100. || !attached && width < natural - 7. {
+                    icon_button(ui, t, icon, &tip, kind, Vec2::splat(48.))
+                } else {
+                    let short = middle_elide(ui.painter(), visible, face, width - 43.);
+                    let action = control(ui, t, icon, &short, kind, vec2(width.min(natural), 48.));
+                    ui.ctx()
+                        .accesskit_node_builder(action.id, |node| node.set_label(label));
+                    action.on_hover_text(&tip)
+                }
+            })
+            .inner
+            .clicked();
+        if clicked {
+            if attached {
+                self.panel = Some(Panel::Folder);
+            } else {
+                self.change_project(ui.ctx());
+            }
+        }
+        if show_reference
+            && ui
+                .add_enabled_ui(
+                    self.scope.pending.is_none()
+                        && self.edit_draft.is_none()
+                        && !self.send_on_attach
+                        && self.submitting.is_none(),
+                    |ui| {
+                        icon_button(
+                            ui,
+                            t,
+                            ic::PAPERCLIP,
+                            tr("Insert a file reference from this project"),
+                            Kind::Plain,
+                            Vec2::splat(48.),
+                        )
+                    },
+                )
+                .inner
+                .clicked()
+        {
+            self.reference();
+        }
+    }
+
     fn composer(&mut self, ui: &mut Ui, r: Rect) {
         let t = self.theme;
         let busy = self.conversation.busy();
-        let id = Id::new(("prompt", &self.session));
+        let draft_id = if self.session.is_empty() {
+            &self.scratch
+        } else {
+            &self.session
+        };
+        let id = Id::new(("prompt", draft_id));
         let focused = ui.memory(|m| m.has_focus(id));
         let active = (focused || self.focus) && self.panel.is_none();
         let color = Spring::FastEffects.sample(ui.ctx(), id.with("focus-color"), active, t.motion);
         let lift = Spring::FastSpatial.sample(ui.ctx(), id.with("focus-shape"), active, t.motion);
-        let radius = (30. - 8. * lift).round() as u8;
-        let stroke = Stroke::new(1. + color, t.outline.lerp_to_gamma(t.primary, color));
+        let outer = lerp(
+            f32::from(shape::XL_PLUS)..=f32::from(shape::LARGE_PLUS),
+            lift,
+        )
+        .round() as u8;
+        let radius = CornerRadius {
+            nw: outer,
+            ne: outer,
+            sw: shape::XL,
+            se: shape::XL_PLUS,
+        };
+        let stroke = Stroke::new(
+            1. + color,
+            t.control_outline.lerp_to_gamma(t.primary, color),
+        );
         ui.painter()
             .rect_filled(r.translate(vec2(0., 2. + lift * 2.)), radius, t.high);
         ui.painter()
             .rect(r, radius, t.paper, stroke, StrokeKind::Inside);
         let keys = self.editor.bindings(self.prefs);
-        let toggle = Rect::from_min_size(r.right_top() + vec2(-50., 8.), Vec2::splat(40.));
+        let toggle = Rect::from_min_size(r.right_top() + vec2(-53., 5.), Vec2::splat(48.));
         let mut toggle_clicked = false;
         area(ui, "expand", toggle, |ui| {
             let (glyph, tip) = if self.editor.expanded {
@@ -423,7 +635,8 @@ impl Desktop {
                     ),
                 )
             };
-            toggle_clicked = icon(ui, t, glyph, &tip).clicked();
+            toggle_clicked =
+                icon_button(ui, t, glyph, &tip, Kind::Plain, Vec2::splat(48.)).clicked();
         });
         let mut text = Rect::from_min_max(r.min + vec2(21., 15.), r.max - vec2(55., 61.));
         if self.editor.expanded && text.width() > 900. {
@@ -436,7 +649,10 @@ impl Desktop {
                 send = true;
             }
             ui.add_enabled_ui(
-                self.edit_draft.is_none() && self.submitting.is_none() && !self.send_on_attach,
+                self.scope.pending.is_none()
+                    && self.edit_draft.is_none()
+                    && self.submitting.is_none()
+                    && !self.send_on_attach,
                 |ui| {
                     ScrollArea::vertical()
                         .max_height(text.height())
@@ -447,12 +663,17 @@ impl Desktop {
                             } else if busy {
                                 tr("Write your next message…")
                             } else {
-                                tr("Ask a question or describe a change…")
+                                tr("Message Kepik…")
                             };
                             let response =
                                 self.editor
                                     .edit(ui, id, &mut self.draft, keys.ctrl_enter, hint);
-                            if self.focus && self.panel.is_none() {
+                            ui.ctx().accesskit_node_builder(id, |node| {
+                                node.set_label(tr("Message Kepik"))
+                            });
+                            if self.focus && self.panel.is_none() && ui.is_enabled() {
+                                // egui remembers the modal layer from the preceding pass.
+                                // Queue focus now so the first keystroke reaches the editor.
                                 response.request_focus();
                                 self.focus = false;
                             }
@@ -466,23 +687,10 @@ impl Desktop {
         );
         area(ui, "actions", bottom, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.add_enabled_ui(
-                    self.edit_draft.is_none() && !self.send_on_attach && self.submitting.is_none(),
-                    |ui| {
-                        if icon(
-                            ui,
-                            t,
-                            ic::PAPERCLIP,
-                            tr("Insert a file reference from this project"),
-                        )
-                        .clicked()
-                        {
-                            self.reference();
-                        }
-                    },
-                );
+                ui.spacing_mut().item_spacing.x = 6.;
                 let configured = !self.model.is_empty() || self.default_model().is_some();
-                let room = bottom.width();
+                self.folder_button(ui, configured);
+                let room = ui.available_width();
                 let can_choose = self.online && !self.locked() && self.accounts.request.is_none();
                 if !configured && !busy {
                     // The picker is the only next action. Keep the draft intact.
@@ -496,7 +704,12 @@ impl Desktop {
                                 .x
                                 + 68.;
                             let size = vec2(width.min(ui.available_width()), 48.);
-                            if control(ui, t, ic::PLUGS_CONNECTED, title, Kind::Primary, size)
+                            let glyph = if size.x < width - 18. {
+                                ""
+                            } else {
+                                ic::PLUGS_CONNECTED
+                            };
+                            if control(ui, t, glyph, title, Kind::Primary, size)
                                 .on_hover_text(self.prefs.keys.label(keys::Action::Models))
                                 .clicked()
                             {
@@ -507,20 +720,17 @@ impl Desktop {
                     return;
                 }
                 ui.add_enabled_ui(can_choose, |ui| {
-                    let compact = room < 620.;
+                    let compact = room < 484.;
                     let reserve = if self.has_effort() {
                         if compact {
-                            48.
+                            54.
                         } else {
                             132.
                         }
                     } else {
                         0.
                     };
-                    self.model_button(
-                        ui,
-                        (room - 133. - reserve).min(if room > 620. { 246. } else { 315. }),
-                    );
+                    self.model_button(ui, (room - 60. - reserve).min(246.));
                     if self.has_effort() {
                         self.effort_button(ui, compact);
                     }
@@ -598,12 +808,15 @@ impl Desktop {
         }
     }
     fn reference(&mut self) {
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
         if let Some(path) = rfd::FileDialog::new()
             .set_title(tr("Reference a project file"))
-            .set_directory(&self.project)
+            .set_directory(project)
             .pick_file()
         {
-            let Ok(root) = self.project.canonicalize() else {
+            let Ok(root) = project.canonicalize() else {
                 self.error = tr("Project unavailable.").into();
                 return;
             };
@@ -629,6 +842,32 @@ impl Desktop {
             self.focus = true;
         }
     }
+}
+
+#[test]
+fn welcome_fades_through_without_ghost_text_across_scopes_or_after_reversal() {
+    let ctx = Context::default();
+    let frame = |time, scope, empty, motion| {
+        let mut opacity = (0., 0.);
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| opacity = reading_opacity(ctx, Id::new(scope), empty, motion),
+        );
+        opacity
+    };
+    assert_eq!(frame(0., 1, true, true), (1., 0.));
+    assert_eq!(frame(1., 1, false, true), (1., 0.));
+    let departing = frame(1.025, 1, false, true);
+    assert!(departing.0 > 0.2 && departing.0 < 0.9 && departing.1 == 0.);
+    let arriving = frame(1.08, 1, false, true);
+    assert!(arriving.0 == 0. && arriving.1 > 0.4 && arriving.1 < 0.9);
+    assert_eq!(frame(1.10, 1, true, true).1, 0.);
+    assert_eq!(frame(1.12, 2, false, true), (0., 1.));
+    assert_eq!(frame(1.14, 2, true, false), (1., 0.));
+    assert_eq!(frame(1.16, 2, false, false), (0., 1.));
 }
 
 #[test]
@@ -688,7 +927,7 @@ fn selected_history_keeps_its_fill_on_hover_and_motion_can_snap() {
         });
         let fill = rects.clone().any(|r| r.fill == theme.accent);
         let marker = rects
-            .filter(|r| r.fill == theme.tint)
+            .filter(|r| r.fill == theme.on_accent)
             .map(|r| r.rect.height())
             .next();
         (fill, marker)

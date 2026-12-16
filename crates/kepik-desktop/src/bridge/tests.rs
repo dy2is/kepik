@@ -1,12 +1,14 @@
 use super::*;
 
+mod folderless;
+
 fn send(pending: &mut Pending, id: u64, method: &str, params: Value) -> Value {
     let request = Request {
         id,
         method: method.to_string(),
         params,
     };
-    let msg = encode(request, "/chosen", "pair", pending);
+    let msg = encode(request, Some("/chosen"), "pair", pending);
     serde_json::from_str(msg.to_text().unwrap()).unwrap()
 }
 
@@ -46,14 +48,15 @@ fn desktop_distinguishes_events_and_out_of_order_replies() {
     send(&mut pending, 2, "chat", json!({"text":"test"}));
     let event =
         json!({"event":"tool_result","session":"abc","id":2,"journal_n":17,"status":"failed"});
-    let Notice::Frame(frame) = decode(&event.to_string(), &mut pending).unwrap() else {
+    let Notice::Frame(frame) = decode(&event.to_string(), &mut pending).unwrap().unwrap() else {
         panic!("missing live event")
     };
     assert_eq!(frame, event);
     assert_eq!(pending.len(), 2);
     let response = json!({"req_id":2,"id":2,"error":{"code":"chat","message":"Turn refused"}});
-    let Notice::Response { id, method, result } =
-        decode(&response.to_string(), &mut pending).unwrap()
+    let Notice::Response { id, method, result } = decode(&response.to_string(), &mut pending)
+        .unwrap()
+        .unwrap()
     else {
         panic!("missing refusal")
     };
@@ -62,7 +65,8 @@ fn desktop_distinguishes_events_and_out_of_order_replies() {
     assert_eq!(result.unwrap_err(), "Turn refused");
     assert!(decode(&response.to_string(), &mut pending).is_err());
     let reply = json!({"req_id":1,"id":1,"result":{"connected":false}});
-    let Notice::Response { id, method, result } = decode(&reply.to_string(), &mut pending).unwrap()
+    let Notice::Response { id, method, result } =
+        decode(&reply.to_string(), &mut pending).unwrap().unwrap()
     else {
         panic!("missing reply")
     };
@@ -70,6 +74,51 @@ fn desktop_distinguishes_events_and_out_of_order_replies() {
     assert_eq!(method, "settings");
     assert_eq!(result.unwrap(), json!({"connected":false}));
     assert!(pending.is_empty());
+}
+
+#[test]
+fn slow_library_reads_never_cancel_a_turn_or_deliver_late_hits() {
+    let mut pending = Pending::new();
+    send(&mut pending, 1, "library", json!({"query":"hello"}));
+    send(&mut pending, 2, "library", json!({}));
+    send(&mut pending, 3, "chat", json!({"text":"test"}));
+    let now = Instant::now();
+    pending.get_mut(&1).unwrap().1 = Some(now);
+    pending.get_mut(&2).unwrap().1 = Some(now);
+    let mut timeouts = vec![];
+    for _ in 0..2 {
+        expire(&mut pending, now, |notice| {
+            let Notice::Response {
+                id,
+                method,
+                result: Err(message),
+            } = notice
+            else {
+                panic!("missing timeout")
+            };
+            assert_eq!(method, "library");
+            assert_eq!(message, SLOW_LIBRARY);
+            timeouts.push(id);
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(timeouts, [1, 2]);
+    assert!(library_full(&pending));
+    let late = json!({"req_id":2,"result":{"sessions":[]}}).to_string();
+    assert!(decode(&late, &mut pending).unwrap().is_none());
+    assert!(!library_full(&pending));
+    assert!(decode(&late, &mut pending).is_err());
+    assert!(matches!(
+        decode(r#"{"req_id":3,"result":{"ok":true}}"#, &mut pending),
+        Ok(Some(Notice::Response {
+            id: 3,
+            result: Ok(_),
+            ..
+        }))
+    ));
+    send(&mut pending, 4, "chat", json!({}));
+    assert!(expire(&mut pending, now + Duration::from_secs(60), |_| Ok(())).is_err());
 }
 
 #[test]
@@ -89,7 +138,7 @@ fn desktop_refuses_inherited_network_and_workspace_overrides() {
     command
         .env("KEPIK_EXEC_NET", "full")
         .env("KEPIK_EFFECTS_WORKSPACE", "other");
-    configure(&mut command, Path::new("project"), "test-ui");
+    configure(&mut command, Some(Path::new("project")), "test-ui");
     let cmd = command.as_std();
     assert_eq!(cmd.get_current_dir(), Some(Path::new("project")));
     let env = |name: &str| {
@@ -172,7 +221,7 @@ fn owned_daemon_lifecycle() {
     let project = tempfile::tempdir().unwrap();
     let start = || {
         Bridge::launch(
-            project.path().to_owned(),
+            project.path().canonicalize().unwrap(),
             egui::Context::default(),
             Ok(test_command(home.path())),
         )
@@ -240,12 +289,17 @@ async fn owned_daemon_stops_on_parent_eof() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let mut command = test_command(home.path());
-    configure(&mut command, project.path(), "test-ui");
+    let root = project.path().canonicalize().unwrap();
+    configure(&mut command, Some(&root), "test-ui");
     let mut child = command.spawn().unwrap();
     let lease = child.stdin.take().unwrap();
     let socket = timeout(
         Duration::from_secs(10),
-        handshake(child.stdout.take().unwrap()),
+        handshake(
+            child.stdout.take().unwrap(),
+            Some(root.to_str().unwrap()),
+            "test-ui",
+        ),
     )
     .await
     .unwrap()
@@ -323,7 +377,7 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
         }
     });
     let b = Bridge::launch(
-        project.path().to_owned(),
+        project.path().canonicalize().unwrap(),
         egui::Context::default(),
         Ok(command),
     );
@@ -397,8 +451,12 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
     }
     let ctx = egui::Context::default();
     // Do not load the operator’s preferences or change the language of parallel tests.
-    let mut app =
-        crate::Desktop::with_bridge(&ctx, project.path().to_owned(), b, Default::default());
+    let mut app = crate::Desktop::with_bridge(
+        &ctx,
+        project.path().canonicalize().unwrap(),
+        b,
+        Default::default(),
+    );
     app.online = true;
     app.session = sid.as_str().unwrap().to_owned();
     app.conversation = view;

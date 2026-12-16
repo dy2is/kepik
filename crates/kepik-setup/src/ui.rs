@@ -4,11 +4,13 @@ mod poster;
 mod tests;
 
 use crate::{
-    design::{bold, control, elide, symbol, toggle, Kind},
+    design::{
+        bold, control, elide, icons as ic, motion::Spring, shape, symbol, toggle, type_scale,
+        Interaction, Kind, Theme,
+    },
     Action, Online, Stage, View,
 };
 use egui::*;
-use egui_phosphor::regular as ic;
 
 fn tr(fr: bool, english: &'static str, french: &'static str) -> &'static str {
     if fr {
@@ -51,7 +53,17 @@ pub fn show(ctx: &Context, v: &mut View) -> Option<Action> {
                 .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                     ScrollArea::vertical()
                         .auto_shrink([false, true])
-                        .show(ui, |ui| body(ui, v, rect.height()))
+                        .show(ui, |ui| {
+                            let t = v.theme;
+                            let action = body(ui, v, rect.height());
+                            crate::design::notices(
+                                ui,
+                                t,
+                                tr(v.fr, "Fonts and icons", "Polices et icônes"),
+                                false,
+                            );
+                            action
+                        })
                         .inner
                 })
                 .inner;
@@ -64,51 +76,107 @@ pub fn show(ctx: &Context, v: &mut View) -> Option<Action> {
         .inner
 }
 
-// Both the language and release channel use the same keyboard-accessible selector.
+// Both choices always reserve space for a check, including the inactive one.
+fn pair_width(ui: &Ui, labels: [(&str, &str); 2]) -> f32 {
+    let font = type_scale::emphasized(type_scale::label_large());
+    let widest = labels
+        .into_iter()
+        .map(|(label, _)| {
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0., f32::max);
+    2. * (widest.ceil() + 40.).max(60.) + shape::GAP
+}
+
 fn segments(
     ui: &Ui,
-    t: crate::design::Theme,
+    t: Theme,
     track: Rect,
     labels: [(&str, &str); 2],
     selected: &mut bool,
 ) -> bool {
-    let p = ui.painter();
-    let radius = (track.height() * 0.5) as u8;
-    let width = track.width() * 0.5;
+    let width = (track.width() - shape::GAP) * 0.5;
     let id = ui.id().with(labels[0].0);
-    p.rect_filled(track, radius, t.container);
-    let offset = ui.ctx().animate_bool(id, *selected);
-    let size = vec2(width, track.height());
-    let active = Rect::from_min_size(track.min + vec2(offset * width, 0.), size).shrink(2.);
-    p.rect_filled(active, radius - 2, t.accent);
+    let buttons = [0, 1].map(|i| {
+        let start = track.min + vec2(i as f32 * (width + shape::GAP), 0.);
+        let rect = Rect::from_min_size(start, vec2(width, track.height()));
+        ui.interact(rect, id.with(i), Sense::click())
+    });
+    // Resolve the group before painting either choice or sending its state to AccessKit.
     let prior = *selected;
-    for (index, (label, tip)) in labels.into_iter().enumerate() {
-        let r = Rect::from_min_size(track.min + vec2(index as f32 * width, 0.), size);
-        let b = ui
-            .interact(r, id.with(index), Sense::click())
-            .on_hover_text(tip)
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let on = prior == (index == 1);
-        b.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, tip));
-        if b.has_focus() || b.hovered() {
-            p.rect_stroke(
-                r,
-                radius,
-                Stroke::new(1.5f32, t.primary),
-                StrokeKind::Inside,
+    if let Some(i) = buttons.iter().position(Response::clicked) {
+        *selected = i == 1;
+    } else if let Some(i) = buttons.iter().position(Response::has_focus) {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                buttons[i].id,
+                EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+        // A two-choice radio group wraps to its neighbor in either direction.
+        if ui.input_mut(|input| {
+            [
+                Key::ArrowRight,
+                Key::ArrowDown,
+                Key::ArrowLeft,
+                Key::ArrowUp,
+            ]
+            .into_iter()
+            .any(|key| input.consume_key(Modifiers::NONE, key))
+        }) {
+            *selected = i == 0;
+            buttons[1 - i].request_focus();
+        }
+    }
+
+    let p = ui.painter();
+    let font = type_scale::emphasized(type_scale::label_large());
+    for (i, b) in buttons.iter().enumerate() {
+        let (label, tip) = labels[i];
+        let on = *selected == (i == 1);
+        b.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, b.enabled(), on, label));
+        ui.ctx().accesskit_node_builder(b.id, |node| {
+            node.set_description(tip);
+            node.set_radio_group(vec![
+                buttons[0].id.value().into(),
+                buttons[1].id.value().into(),
+            ]);
+        });
+        if b.gained_focus() {
+            b.scroll_to_me(None);
+        }
+        let state = Interaction::sample(b, t);
+        let k = Spring::FastEffects.sample(ui.ctx(), b.id.with("checked"), on, t.motion);
+        let radius = shape::connected(i == 0, i == 1, track.height(), k, state.press);
+        let (fill, ink, focus) = if on {
+            (t.primary, t.on_primary, t.on_primary)
+        } else {
+            (t.high, t.text, t.primary)
+        };
+        p.rect_filled(b.rect, radius, fill);
+        state.paint(p, b.rect, radius, ink, focus);
+        let galley = p.layout_no_wrap(label.into(), font.clone(), ink);
+        let start = b.rect.center() - galley.size() * 0.5;
+        if on {
+            p.text(
+                pos2(start.x - 10., b.rect.center().y),
+                Align2::CENTER_CENTER,
+                ic::CHECK,
+                symbol(16.),
+                ink.gamma_multiply(k),
             );
         }
-        let font = bold(if width > 50. { 14. } else { 13. });
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            label,
-            font,
-            if on { t.on_accent } else { t.muted },
-        );
-        if b.clicked() {
-            *selected = index == 1;
-        }
+        p.galley(start + vec2(10. * k, 0.), galley, ink);
+        b.clone()
+            .on_hover_text(tip)
+            .on_hover_cursor(CursorIcon::PointingHand);
     }
     prior != *selected
 }
@@ -116,7 +184,13 @@ fn segments(
 fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
     let t = v.theme;
     let bar = Rect::from_min_size(bounds.min, vec2(bounds.width(), 56.));
-    let drag = Rect::from_min_max(bar.min, bar.right_bottom() - vec2(218., 0.));
+    let languages = [("EN", "English"), ("FR", "Français")];
+    let width = pair_width(ui, languages);
+    let track = Rect::from_center_size(
+        bar.right_center() - vec2(116. + width * 0.5, 0.),
+        vec2(width, 40.),
+    );
+    let drag = Rect::from_min_max(bar.min, pos2(track.left() - 12., bar.bottom()));
     let title = ui.interact(drag, ui.id().with("drag"), Sense::drag());
     if title.dragged_by(PointerButton::Primary) {
         // Only consume new motion events. A redraw after moving the window
@@ -137,14 +211,7 @@ fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
             ui.ctx().send_viewport_cmd(command);
         }
     }
-    let track = Rect::from_center_size(bar.right_center() - vec2(162., 0.), vec2(90., 34.));
-    segments(
-        ui,
-        t,
-        track,
-        [("EN", "English"), ("FR", "Français")],
-        &mut v.fr,
-    );
+    segments(ui, t, track, languages, &mut v.fr);
     let busy = matches!(v.stage, Stage::Working(_) | Stage::Downloading(_));
     let controls = Rect::from_center_size(bar.right_center() - vec2(54., 0.), vec2(88., 40.));
     ui.scope_builder(
@@ -365,27 +432,65 @@ fn folder(ui: &mut Ui, v: &View) -> bool {
 
 fn progress(ui: &mut Ui, v: &View, fraction: f32) {
     let t = v.theme;
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-    let width = r.width() - 64.;
-    let start = r.left_center() + vec2(5., 0.);
-    let progress = ui.ctx().animate_value_with_time(
-        ui.id().with("progress"),
-        fraction.clamp(0., 1.),
-        if t.motion { 0.15 } else { 0. },
-    );
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
+    // The transfer or install worker already reports progress. Never trail its
+    // latest value with an animation or round an unfinished operation to 100%.
+    let value = if fraction.is_finite() {
+        fraction.clamp(0., 1.)
+    } else {
+        0.
+    };
+    let percent = value * 100.;
+    let text = format!("{}%", percent.floor() as u32);
+    let label = if matches!(v.stage, Stage::Downloading(_)) {
+        tr(v.fr, "Download progress", "Progression du téléchargement")
+    } else {
+        tr(
+            v.fr,
+            "Installation progress",
+            "Progression de l’installation",
+        )
+    };
+    response.widget_info(|| {
+        let mut info =
+            WidgetInfo::labeled(WidgetType::ProgressIndicator, response.enabled(), label);
+        info.value = Some(f64::from(percent));
+        info
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_min_numeric_value(0.);
+        node.set_max_numeric_value(100.);
+        node.set_value(text.as_str());
+    });
+
     let p = ui.painter();
-    let end = start + vec2(width, 0.);
-    let done = start + vec2(width * progress, 0.);
-    p.line_segment([start, end], Stroke::new(9.0f32, t.accent));
-    p.circle_filled(end, 2., t.primary);
-    if progress > 0. {
-        p.line_segment([start, done], Stroke::new(9.0f32, t.primary));
+    let font = type_scale::emphasized(type_scale::title_medium());
+    let reserved = p
+        .layout_no_wrap("100%".into(), font.clone(), t.primary)
+        .size()
+        .x
+        .ceil()
+        + 16.;
+    let width = (r.width() - reserved).max(0.);
+    let active = width * value;
+    let gap = active.min(4.);
+    let segment = |start: f32, end: f32, color| {
+        if end > start {
+            let rect =
+                Rect::from_min_size(r.left_center() + vec2(start, -2.), vec2(end - start, 4.));
+            p.rect_filled(rect, 2, color);
+        }
+    };
+    segment(0., active, t.primary);
+    segment(active + gap, width, t.accent);
+    if width - active - gap >= 4. {
+        p.circle_filled(r.left_center() + vec2(width - 2., 0.), 2., t.primary);
     }
     p.text(
         r.right_center(),
         Align2::RIGHT_CENTER,
-        format!("{:.0}%", fraction * 100.),
-        bold(15.),
+        text,
+        font,
         t.primary,
     );
 }
@@ -393,29 +498,41 @@ fn progress(ui: &mut Ui, v: &View, fraction: f32) {
 fn releases(ui: &mut Ui, v: &mut View) -> bool {
     let fr = v.fr;
     let t = v.theme;
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
     let channel = tr(fr, "GitHub releases", "Versions GitHub");
-    ui.painter().text(
-        row.left_center(),
-        Align2::LEFT_CENTER,
-        channel,
-        bold(16.),
-        t.text,
+    let labels = [
+        ("Stable", tr(fr, "Stable releases", "Versions stables")),
+        (
+            "Nightly",
+            tr(fr, "Nightly builds", "Versions de développement"),
+        ),
+    ];
+    let width = ui.available_width();
+    let pair = pair_width(ui, labels);
+    let title = ui
+        .painter()
+        .layout(channel.into(), type_scale::title_medium(), t.text, width);
+    let stacked = title.size().x + 16. + pair > width;
+    let extra = if stacked { title.size().y + 8. } else { 0. };
+    let (row, response) = ui.allocate_exact_size(vec2(width, 40. + extra), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, channel));
+    let start = if stacked {
+        row.min
+    } else {
+        row.left_center() - vec2(0., title.size().y * 0.5)
+    };
+    ui.painter().galley(start, title, t.text);
+    let track = Rect::from_min_max(
+        pos2(
+            if stacked {
+                row.left()
+            } else {
+                row.right() - pair
+            },
+            row.top() + extra,
+        ),
+        row.max,
     );
-    let track = Rect::from_center_size(row.right_center() - vec2(88., 0.), vec2(176., 40.));
-    let changed = segments(
-        ui,
-        t,
-        track,
-        [
-            ("Stable", tr(fr, "Stable releases", "Versions stables")),
-            (
-                "Nightly",
-                tr(fr, "Nightly builds", "Versions de développement"),
-            ),
-        ],
-        &mut v.nightly,
-    );
+    let changed = segments(ui, t, track, labels, &mut v.nightly);
     ui.add_space(6.);
     // The parent starts the new query after this frame. Never offer the previous
     // channel's download against a newly selected channel.

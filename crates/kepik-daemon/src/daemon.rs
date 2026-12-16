@@ -74,6 +74,9 @@ const RESYNC_MARKER_DEADLINE: std::time::Duration = std::time::Duration::from_mi
 /// Maximum concurrent off-loop `models` requests per connection. Further
 /// requests are refused instead of queueing unbounded provider fetches.
 pub(crate) const MAX_INFLIGHT_MODEL_REQUESTS: usize = 2;
+// One metadata scan and one phrase lookup can overlap without occupying
+// the connection's catalog and account management slots.
+const MAX_INFLIGHT_LIBRARY_REQUESTS: usize = 2;
 /// Budget for closing connected sockets after the actor drain. The turn
 /// deadline may already have elapsed when the drain ends, so socket closure
 /// gets its own window.
@@ -643,8 +646,13 @@ impl Drop for ConnectionGuard {
 
 impl Daemon {
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
+        config.validate_chat_scope()?;
         std::fs::create_dir_all(config.kepik_home.join("sessions"))?;
-        let mcp_hub = McpHttpHub::from_kepik_home(&config.kepik_home);
+        let mcp_hub = if config.folderless {
+            None
+        } else {
+            McpHttpHub::from_kepik_home(&config.kepik_home)
+        };
         let (event_tx, _) = broadcast::channel(256);
         Ok(Self {
             settings: Arc::new(settings::Settings::new(
@@ -703,9 +711,10 @@ impl Daemon {
     pub fn warm_model_catalog_in_background(&self) {
         let catalog = self.model_catalog.clone();
         let config = self.config.clone();
-        let known = self.known_models();
         tokio::spawn(async move {
-            let _ = catalog.models_result(&config, known).await;
+            // Only provider entries enter the cache. Local names enrich the
+            // discarded reply and would scan every journal before startup.
+            let _ = catalog.models_result(&config, Vec::new()).await;
         });
     }
 
@@ -984,6 +993,9 @@ impl Daemon {
                 "synthetic replay refusal",
             );
         }
+        if self.config.folderless && SWARM_RPC_METHODS.contains(&request.method.as_str()) {
+            return RpcResponse::failure(&request, "no_project", "Subagents require a project.");
+        }
         if SWARM_RPC_METHODS.contains(&request.method.as_str()) {
             let attached = session_id_from(&request.params, &request.method)
                 .ok()
@@ -1049,14 +1061,12 @@ impl Daemon {
                 )
             }
             "new" => match self.new_session(&request.params) {
-                Ok(session) => RpcResponse::ok(
-                    &request,
-                    json!({
-                        "session": session,
-                        "attached": true,
-                        "model": session.model,
-                    }),
-                ),
+                Ok(session) => {
+                    let mut result =
+                        json!({"session":session,"attached":true,"model":session.model});
+                    result["session"]["folderless"] = json!(self.config.folderless);
+                    RpcResponse::ok(&request, result)
+                }
                 Err(error) => RpcResponse::failure(&request, "new_session", error.to_string()),
             },
             "attach" => match self.attach(&request.params) {
@@ -1471,7 +1481,9 @@ impl Daemon {
             subagents: self.config.subagents,
         };
         let mut tools = builtin_descriptors_with(capabilities.scope(), gates);
-        if mutating {
+        if self.config.folderless {
+            tools.clear();
+        } else if mutating {
             tools.retain(|descriptor| {
                 capabilities.allows(&descriptor.name) || descriptor.name == "spawn"
             });
@@ -1499,6 +1511,7 @@ impl Daemon {
             "off"
         };
         json!({
+            "folderless": self.config.folderless,
             "tools": tools,
             "approval_timeout_s": self.config.approval_timeout_secs(),
             "effects_posture": capabilities.posture().as_str(),
@@ -1546,7 +1559,9 @@ impl Daemon {
                     .map(|path| path.to_string_lossy().into_owned()),
                 "thinking_effects_scope": "none",
             },
-            "reason": if project && !capabilities.allows("exec") {
+            "reason": if self.config.folderless {
+                "Chat without a project. No file or tool access."
+            } else if project && !capabilities.allows("exec") {
                 "project effects: rooted discovery, read, edit and write without per-command approval. Shell execution requires an isolated backend."
             } else if project {
                 "project effects: rooted discovery, read, edit, write, and bounded bubblewrap-confined exec without per-command approval; network and outside paths are refused"
@@ -1594,7 +1609,9 @@ impl Daemon {
         sessions
     }
 
-    fn open_client_journal(&self, session_id: &str) -> io::Result<Journal> {
+    // Actors may outlive an attachment. Revalidate each durable operation
+    // against the daemon scope, including queue promotion after reconnect.
+    pub(crate) fn open_client_journal(&self, session_id: &str) -> io::Result<Journal> {
         #[cfg(test)]
         if let Some(preview) = self.account_preview() {
             use native_route_fixture_tests::SESSION_REFUSED;
@@ -1606,10 +1623,44 @@ impl Daemon {
             preview.require_pin(session_id, &journal)?;
             return Ok(journal);
         }
-        Journal::open_existing(&self.config.kepik_home, session_id)
+        let journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
+        if journal.is_folderless()? != self.config.folderless {
+            return Err(invalid("Open the conversation in its original scope."));
+        }
+        Ok(journal)
     }
 
     fn new_session(&self, params: &Value) -> io::Result<SessionSummary> {
+        if self.config.folderless {
+            let control = self.settings.control.as_deref().filter(|s| !s.is_empty());
+            if control.is_none()
+                || control != params["control"].as_str()
+                || params.get("cwd") != Some(&Value::Null)
+            {
+                return Err(invalid("A paired chat requires a null workspace."));
+            }
+            if params
+                .get("model")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            {
+                return Err(invalid("new model must be a string"));
+            }
+            let model = requested_model_or_default(
+                params["model"].as_str(),
+                self.configured_default_model(),
+            );
+            require_real_model(Some(&model))?;
+            let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
+            std::fs::create_dir(self.config.kepik_home.join("sessions").join(&sid))?;
+            let mut journal = Journal::new(&self.config.kepik_home, &sid)?;
+            journal.emit(
+                "meta",
+                json!({"cwd":null,"folderless":true,"parent":null,"model":model}),
+            )?;
+            let summary = summary_from_journal(&sid, &journal, &journal.meta());
+            self.sessions.write().unwrap().insert(sid, summary.clone());
+            return Ok(summary);
+        }
         let cwd = params
             .get("cwd")
             .and_then(Value::as_str)
@@ -1646,6 +1697,9 @@ impl Daemon {
             .unwrap_or_else(|| format!("s_{}", uuid::Uuid::new_v4().simple()));
         let journal =
             Journal::create_session(&self.config.kepik_home, &session_id, cwd_path, None, &model)?;
+        if journal.is_folderless()? {
+            return Err(invalid("This conversation has no project."));
+        }
         let summary = summary_from_journal(&session_id, &journal, &journal.meta());
         self.sessions
             .write()
@@ -1768,6 +1822,7 @@ impl Daemon {
             }
         }
         result["reasoning"] = reasoning;
+        result["session"]["folderless"] = json!(self.config.folderless);
         result["connection_name"] = json!(self.settings.label(&meta));
         result["turn_steps"] = json!(self.settings.steps());
         result["active_objective"] = serde_json::to_value(&active_objective).unwrap_or(Value::Null);
@@ -2357,6 +2412,7 @@ impl Daemon {
         // Off-loop `models` requests (provider catalog fetches). Aborted when
         // the connection ends so they cannot hold the writer open.
         let mut model_requests = tokio::task::JoinSet::new();
+        let mut library_requests = tokio::task::JoinSet::new();
         let mut heartbeat = tokio::time::interval(PING_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
@@ -2411,12 +2467,19 @@ impl Daemon {
                             // req_id correlation makes out-of-order replies
                             // safe. This path never touches attach state.
                             if matches!(request_method.as_str(),"models"|"settings") {
-                                if model_requests.len() >= MAX_INFLIGHT_MODEL_REQUESTS {
-                                    let response = RpcResponse::failure(
-                                        &request,
-                                        "models_busy",
-                                        "too many model catalog requests are in flight on this connection",
-                                    );
+                                let (requests, limit, code, message) =
+                                    if request_method == "settings" && request.params["op"] == "library" {
+                                        (&mut library_requests, MAX_INFLIGHT_LIBRARY_REQUESTS,
+                                         "library_busy", "Conversation search is busy. Try again.")
+                                    } else {
+                                        (&mut model_requests, MAX_INFLIGHT_MODEL_REQUESTS,
+                                         "models_busy", "too many model catalog requests are in flight on this connection")
+                                    };
+                                // Retire finished tasks even when the biased select loop
+                                // receives the next page before its join arm can run.
+                                while requests.try_join_next().is_some() {}
+                                if requests.len() >= limit {
+                                    let response = RpcResponse::failure(&request, code, message);
                                     let frame = serde_json::to_string(&ServerFrame::response(response))
                                         .map_err(|error| io::Error::other(error.to_string()))?;
                                     enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
@@ -2424,7 +2487,7 @@ impl Daemon {
                                 }
                                 let daemon = self.clone();
                                 let outgoing = outgoing_tx.clone();
-                                model_requests.spawn(async move {
+                                requests.spawn(async move {
                                     let response = daemon.handle_request(request).await;
                                     if let Ok(frame) = serde_json::to_string(&ServerFrame::response(response)) {
                                         // A closed or stalled client is handled
@@ -2653,6 +2716,7 @@ impl Daemon {
                     enqueue_socket_message(&outgoing_tx, Message::Ping(Vec::new())).await?;
                 }
                 Some(_) = model_requests.join_next(), if !model_requests.is_empty() => {}
+                Some(_) = library_requests.join_next(), if !library_requests.is_empty() => {}
             }
         } }.await;
         connection_guard.registration.detach();
@@ -2661,6 +2725,8 @@ impl Daemon {
                 .await;
         }
         model_requests.abort_all();
+        library_requests.abort_all();
+        while library_requests.join_next().await.is_some() {}
         while model_requests.join_next().await.is_some() {}
         result?;
         drop(outgoing_tx);
@@ -3223,6 +3289,29 @@ impl Daemon {
 
     async fn recover(&self, params: &Value) -> io::Result<Value> {
         let session_id = session_id_from(params, "recover")?.to_owned();
+        // A paired chat can close only the exact reply the user reviewed.
+        // Project recovery has its own existing operator settlement contract.
+        let expected = if self.config.folderless {
+            let control = self.settings.control.as_deref().filter(|s| !s.is_empty());
+            if control.is_none()
+                || control != params["control"].as_str()
+                || params.get("settlements").is_some()
+            {
+                return Err(invalid(
+                    "Chat recovery requires the paired desktop without settlements.",
+                ));
+            }
+            let turn = params["expected_turn_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid("Reload the conversation before recovery."))?;
+            let event = params["expected_event_n"]
+                .as_u64()
+                .ok_or_else(|| invalid("Reload the conversation before recovery."))?;
+            Some((turn.to_owned(), event))
+        } else {
+            None
+        };
         let reason = params
             .get("reason")
             .and_then(Value::as_str)
@@ -3233,7 +3322,7 @@ impl Daemon {
             return Err(invalid("recover reason must not be empty"));
         }
         let settlements = parse_recovery_settlements(params)?;
-        self.send_actor_recover(&session_id, reason, settlements)
+        self.send_actor_recover(&session_id, reason, settlements, expected)
             .await
     }
 
@@ -3580,6 +3669,7 @@ impl Daemon {
         session_id: &str,
         reason: String,
         settlements: BTreeMap<String, kepik_core::tools::receipt::SettlementDecision>,
+        expected: Option<(String, u64)>,
     ) -> io::Result<Value> {
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
@@ -3589,6 +3679,7 @@ impl Daemon {
                 .send(SessionActorCommand::Recover {
                     reason: reason.clone(),
                     settlements: settlements.clone(),
+                    expected: expected.clone(),
                     response: response_tx,
                 })
                 .await
@@ -3727,7 +3818,7 @@ impl Daemon {
         &self,
         session_id: &str,
     ) -> io::Result<(Vec<QueueItem>, Vec<ObjectiveReconciliationRecord>)> {
-        let mut journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
+        let mut journal = self.open_client_journal(session_id)?;
         journal.refresh()?;
         let events = journal.read_all()?;
         Ok((
@@ -3861,11 +3952,18 @@ impl Daemon {
             ));
         }
         let meta = journal.meta();
-        let workspace = meta
-            .get("cwd")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("session has no workspace"))?
-            .to_owned();
+        // A missing root is never a path. Every route that would touch a
+        // workspace must explicitly require one, including delayed queue runs.
+        let workspace = || {
+            meta.get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(Path::new)
+                .ok_or_else(|| invalid("session has no workspace"))
+        };
+        if !self.config.folderless {
+            workspace()?;
+        }
         let model = require_real_model(meta.get("model").and_then(Value::as_str))?.to_owned();
         #[cfg(test)]
         if let Some(preview) = self.account_preview() {
@@ -3880,7 +3978,7 @@ impl Daemon {
             .config
             .read_only_slice
             .then(|| {
-                let workspace = std::fs::canonicalize(&workspace).ok()?;
+                let workspace = std::fs::canonicalize(workspace().ok()?).ok()?;
                 let home = std::fs::canonicalize(&self.config.kepik_home).ok()?;
                 (!workspace.starts_with(&home) && !home.starts_with(&workspace)).then_some(())
             })
@@ -3909,14 +4007,13 @@ impl Daemon {
         };
         let evidence_reader = controller_scratch
             .filter(|_| configured_adapters.is_none())
-            .map(|root| {
-                self.config
-                    .admit_deepthink_evidence(Path::new(&workspace), root)
-            })
+            .map(|root| self.config.admit_deepthink_evidence(workspace()?, root))
             .transpose()?;
-        let turn_workspace = evidence_reader
-            .as_deref()
-            .map_or(Path::new(&workspace), FsTool::workspace_root);
+        let turn_workspace = || {
+            evidence_reader
+                .as_deref()
+                .map_or_else(workspace, |files| Ok(files.workspace_root()))
+        };
 
         // The mutating workspace boundary also applies to read-only controller
         // turns, even though those turns install no scoped host or broker.
@@ -3928,7 +4025,7 @@ impl Daemon {
                     .ok_or_else(|| invalid("staged effects require a verified effects workspace"))?
                     .canonicalize()
                     .map_err(|_| invalid("staged effects workspace cannot be resolved"))?;
-                let session_workspace = turn_workspace
+                let session_workspace = turn_workspace()?
                     .canonicalize()
                     .map_err(|_| invalid("session workspace cannot be resolved"))?;
                 if !session_workspace.starts_with(&root) {
@@ -3940,7 +4037,7 @@ impl Daemon {
             }
             EffectsPosture::Project => self
                 .config
-                .project_files_for(Path::new(&workspace))?
+                .project_files_for(workspace()?)?
                 .map(ScopedEffectsRoot::Project),
             EffectsPosture::Off | EffectsPosture::On => None,
         };
@@ -3953,7 +4050,7 @@ impl Daemon {
             if resolved.as_path() != root {
                 return Err(invalid_scratch());
             }
-            let mut forbidden = vec![turn_workspace, self.config.kepik_home.as_path()];
+            let mut forbidden = vec![turn_workspace()?, self.config.kepik_home.as_path()];
             forbidden.extend(effects_root.as_ref().map(ScopedEffectsRoot::path));
             // Validate without opening a run. Core opens its turn-owned CAS
             // later, with the engine workspace as a forbidden root.
@@ -4014,13 +4111,20 @@ impl Daemon {
         if selected.is_some() && deepthink_controller_active {
             return Err(invalid("Direct providers require the standard chat loop."));
         }
-        let engine = if deepthink_controller_active || text_only {
+        let engine = if self.config.folderless {
+            Engine::folderless_chat(
+                &self.config.kepik_home,
+                session_id,
+                ProviderClient::new(&endpoint.base_url, &endpoint.api_key),
+                &model,
+            )
+        } else if deepthink_controller_active || text_only {
             // The controller path never enters the workspace tool loop, so the
             // engine keeps the default rejecting host and EffectsScope::None.
             Engine::new_with_workspace_spine(
                 &self.config.kepik_home,
                 session_id,
-                turn_workspace,
+                turn_workspace()?,
                 &endpoint.base_url,
                 &endpoint.api_key,
                 &model,
@@ -4058,15 +4162,15 @@ impl Daemon {
                 &self.config.kepik_home,
                 session_id,
             )?));
-            let mut tool_host =
-                RuntimeToolHost::new(tool_journal, &workspace, session_id)?.with_read_only_tools();
+            let mut tool_host = RuntimeToolHost::new(tool_journal, workspace()?, session_id)?
+                .with_read_only_tools();
             if let Some(hub) = &self.mcp_hub {
                 tool_host = tool_host.with_mcp_hub(hub.clone());
             }
             Engine::new_with_tool_host_spine(
                 &self.config.kepik_home,
                 session_id,
-                &workspace,
+                workspace()?,
                 &endpoint.base_url,
                 &endpoint.api_key,
                 &model,
@@ -4075,11 +4179,12 @@ impl Daemon {
                 self.config.context_spine,
             )
         } else {
+            let workspace = workspace()?;
             let plain_chat = || {
                 Engine::new_with_workspace_spine(
                     &self.config.kepik_home,
                     session_id,
-                    &workspace,
+                    workspace,
                     &endpoint.base_url,
                     &endpoint.api_key,
                     &model,
@@ -4098,7 +4203,7 @@ impl Daemon {
                     Engine::new_with_workspace_and_provider_spine(
                         &self.config.kepik_home,
                         session_id,
-                        &workspace,
+                        workspace,
                         client.with_responses_storage_disabled(),
                         &model,
                         self.config.context_spine,
@@ -4148,7 +4253,7 @@ impl Daemon {
                 Some(adapters) => adapters,
                 None => (
                     Arc::new(SelectedEvidenceDeepThinkCaller::new(
-                        evidence_reader.ok_or_else(|| {
+                        evidence_reader.clone().ok_or_else(|| {
                             invalid("DeepThink evidence workspace was not admitted")
                         })?,
                         self.config.deepthink_evidence_files().to_vec(),
@@ -4189,7 +4294,7 @@ impl Daemon {
         };
 
         let mut deepthink = if self.config.deepthink_enabled() && !deepthink_controller_active {
-            let mut forbidden = vec![Path::new(&workspace), self.config.kepik_home.as_path()];
+            let mut forbidden = vec![workspace()?, self.config.kepik_home.as_path()];
             if let Some(root) = self.config.effects_workspace() {
                 forbidden.push(root);
             }

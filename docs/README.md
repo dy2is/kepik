@@ -9,6 +9,7 @@
 | [`ROADMAP.md`](ROADMAP.md) | Active 3-block plan from current baseline to daily-usable anti-slop harness. |
 | [`STATUS.md`](STATUS.md) | Verified current snapshot: working capabilities, test counts, and open gaps. |
 | [`DESKTOP.md`](DESKTOP.md) | Desktop setup, product decisions and design review. |
+| [Material 3 Expressive field guide](design/material-3/README.md) | Start here for interface decisions, all ten color schemes, component recipes, worked examples and verification. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Map of `kepik-*` crates, binaries, env vars, and protocol. |
 
 ## Architectural Decisions (`decisions/`)

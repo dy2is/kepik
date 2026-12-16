@@ -206,7 +206,7 @@ fn center(output: &FullOutput, text: &str) -> Option<Pos2> {
 
 #[test]
 fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
-    use egui_phosphor::regular as icon;
+    use crate::design::icons as icon;
     let ctx = context();
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"t1"}));

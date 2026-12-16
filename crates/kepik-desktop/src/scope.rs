@@ -1,0 +1,467 @@
+//! A project is an explicit grant on a conversation, never a global chat mode.
+//! Stage another daemon and validate its replay before retiring the current one.
+use super::*;
+use std::path::Path;
+
+mod dialog;
+#[cfg(test)]
+mod tests;
+
+pub(super) fn scratch_id() -> String {
+    format!("@{}", uuid::Uuid::new_v4().simple())
+}
+
+pub(super) fn folder_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .or_else(|| path.to_str())
+        .unwrap_or(tr("Project"))
+}
+
+pub(super) fn display_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(drive) = path
+            .strip_prefix(r"\\?\")
+            .filter(|p| p.as_bytes().get(1) == Some(&b':'))
+        {
+            return drive.to_owned();
+        }
+    }
+    path.into_owned()
+}
+
+#[derive(Default)]
+pub(super) struct Transition {
+    proposal: Option<Proposal>,
+    pub(super) pending: Option<Pending>,
+    pub(super) expected: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct Proposal {
+    root: Option<PathBuf>,
+    destination: Destination,
+    back: Option<Panel>,
+}
+
+#[derive(Clone)]
+enum Destination {
+    /// Keep a typed question when adding the first folder.
+    Blank { carry: bool },
+    /// Selected from the library, including an unsent local draft.
+    Resume(String),
+    /// Copy the completed prefix of a folderless conversation once.
+    Continue(String),
+}
+
+pub(super) struct Pending {
+    bridge: Bridge,
+    plan: Proposal,
+    stage: Stage,
+}
+
+enum Stage {
+    Starting,
+    Forking(u64),
+    Attaching(u64, String),
+}
+
+enum Progress {
+    Waiting,
+    Activate(Option<Value>),
+}
+
+fn incomplete() -> String {
+    tr("Incomplete session snapshot.").into()
+}
+
+// Creation and attachment are separate RPCs. A successful attach may be a
+// valid *existing* conversation. Never auto-send a first draft into one.
+pub(super) fn fresh_conversation(snapshot: &Value) -> bool {
+    snapshot["running"] == false
+        && snapshot["recovery_required"] == false
+        && snapshot["view_only"] != true
+        && snapshot["session"]["view_only"] != true
+        && snapshot["session"]["running"] != true
+        && snapshot["live_tail"].as_array().is_some_and(Vec::is_empty)
+        && snapshot["replay"]
+            .as_array()
+            .is_some_and(|events| events.iter().all(|e| e["event"] == "meta"))
+        && ["pending_gates", "queue"].iter().all(|key| {
+            snapshot
+                .get(*key)
+                .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty))
+        })
+}
+
+pub(super) fn valid_snapshot(
+    snapshot: &Value,
+    expected: Option<&str>,
+    root: Option<&Path>,
+) -> bool {
+    let session = &snapshot["session"];
+    let Some(sid) = expected.filter(|s| !s.is_empty() && !s.starts_with('@')) else {
+        return false;
+    };
+    session["session_id"] == sid
+        && session["model"].is_string()
+        && snapshot["attached"] == true
+        && snapshot["running"].is_boolean()
+        && snapshot["recovery_required"].is_boolean()
+        && snapshot["replay"].is_array()
+        && snapshot["live_tail"].is_array()
+        && session["folderless"] == root.is_none()
+        && session["cwd"].as_str().is_some_and(|cwd| match root {
+            None => cwd.is_empty(),
+            Some(path) => Path::new(cwd) == path,
+        })
+}
+
+impl Pending {
+    fn attach(&mut self, sid: String) -> Result<Progress, String> {
+        let id = self.bridge.request("attach", json!({"session_id":sid}))?;
+        self.stage = Stage::Attaching(id, sid);
+        Ok(Progress::Waiting)
+    }
+
+    fn advance(&mut self, notice: Notice) -> Result<Progress, String> {
+        match (&self.stage, notice) {
+            (_, Notice::Offline(message)) => Err(message),
+            (_, Notice::Frame(_)) => Ok(Progress::Waiting),
+            (Stage::Starting, Notice::Ready) => {
+                // Ready is emitted only after the paired scope handshake.
+                match &self.plan.destination {
+                    Destination::Continue(source) => {
+                        self.stage = Stage::Forking(
+                            self.bridge
+                                .request("continue_in_project", json!({"session_id":source}))?,
+                        );
+                        Ok(Progress::Waiting)
+                    }
+                    Destination::Resume(sid) if !sid.starts_with('@') => self.attach(sid.clone()),
+                    _ => Ok(Progress::Activate(None)),
+                }
+            }
+            (Stage::Forking(expected), Notice::Response { id, method, result })
+                if id == *expected && method == "continue_in_project" =>
+            {
+                let Destination::Continue(source) = &self.plan.destination else {
+                    return Err(incomplete());
+                };
+                let reply = result?;
+                let child = reply["session_id"]
+                    .as_str()
+                    .filter(|sid| {
+                        !sid.is_empty()
+                            && *sid != source
+                            && !sid.starts_with('@')
+                            && reply["source_session_id"] == *source
+                    })
+                    .ok_or_else(incomplete)?;
+                self.attach(child.to_owned())
+            }
+            (Stage::Attaching(expected, sid), Notice::Response { id, method, result })
+                if id == *expected && method == "attach" =>
+            {
+                let snapshot = result?;
+                if !valid_snapshot(&snapshot, Some(sid), self.plan.root.as_deref()) {
+                    return Err(incomplete());
+                }
+                Ok(Progress::Activate(Some(snapshot)))
+            }
+            _ => Err(incomplete()),
+        }
+    }
+}
+
+impl Desktop {
+    // This is the daemon's explicit connection label. A model name alone
+    // never determines whether its route supports workspace tools.
+    pub(super) fn text_only_connection(&self) -> bool {
+        self.route == "Gemini API (text)"
+    }
+
+    pub(super) fn folder_capability(&self) -> &'static str {
+        if self.text_only_connection() {
+            tr("The selected connection only supports text.")
+        } else if self.online && self.project.is_some() && self.tools.iter().any(|a| a == "edit") {
+            tr("Kepik can read and change files inside this folder without asking for each edit.")
+        } else {
+            tr("File editing is unavailable.")
+        }
+    }
+
+    pub(super) fn can_navigate(&self) -> bool {
+        self.online && !self.locked() && self.accounts.request.is_none()
+    }
+
+    fn switch_draft(&mut self, id: &str, project: Option<PathBuf>, carry: bool) {
+        let key = if self.session.is_empty() {
+            &self.scratch
+        } else {
+            &self.session
+        };
+        if id == key && project == self.project {
+            return;
+        }
+        self.edit_warning = None;
+        if !carry || self.drafts.contains_key(id) {
+            if !self.draft.is_empty() {
+                self.draft_scopes.insert(key.clone(), self.project.clone());
+                self.drafts
+                    .insert(key.clone(), std::mem::take(&mut self.draft));
+            }
+            self.draft = self.drafts.remove(id).unwrap_or_default();
+            self.draft_scopes.remove(id);
+            self.editor = Default::default();
+        }
+        if id.is_empty() || id.starts_with('@') {
+            self.session.clear();
+            self.scratch = if id.is_empty() {
+                scratch_id()
+            } else {
+                id.to_owned()
+            };
+        } else {
+            self.session = id.to_owned();
+        }
+        self.project = project;
+        self.library.sync_drafts(&self.drafts, &self.draft_scopes);
+    }
+
+    pub(super) fn accept_snapshot(
+        &mut self,
+        snapshot: &Value,
+        project: Option<PathBuf>,
+        carry: bool,
+    ) {
+        let session = &snapshot["session"];
+        self.switch_draft(session["session_id"].as_str().unwrap(), project, carry);
+        self.model = session["model"].as_str().unwrap_or_default().into();
+        self.route = snapshot["connection_name"]
+            .as_str()
+            .unwrap_or_default()
+            .into();
+        self.effort = effort::Effort::from_snapshot(&snapshot["reasoning"]);
+        self.conversation.attach(snapshot);
+        self.stopping = false;
+        self.focus = true;
+        self.error = self
+            .edit_warning
+            .take()
+            .filter(|(sid, _)| sid == &self.session)
+            .map(|(_, warning)| warning)
+            .unwrap_or_default();
+        self.reveal_match();
+    }
+
+    pub(super) fn new_conversation(&mut self, ctx: &Context) {
+        if !self.can_navigate() {
+            return;
+        }
+        if self.project.is_none() {
+            self.fresh();
+        } else {
+            self.begin_scope(
+                ctx,
+                Proposal {
+                    root: None,
+                    destination: Destination::Blank { carry: false },
+                    back: self.panel,
+                },
+            );
+        }
+    }
+
+    pub(super) fn change_project(&mut self, ctx: &Context) {
+        if !self.can_navigate() {
+            return;
+        }
+        let mut picker = rfd::FileDialog::new().set_title(tr("Open a folder for Kepik"));
+        if let Some(path) = self.project.as_ref() {
+            picker = picker.set_directory(path);
+        }
+        if let Some(path) = picker.pick_folder() {
+            self.propose_folder(path);
+            ctx.request_repaint();
+        }
+    }
+
+    fn propose_folder(&mut self, path: PathBuf) {
+        if !self.can_navigate() {
+            return;
+        }
+        let Some(path) = path
+            .canonicalize()
+            .ok()
+            .filter(|p| p.is_dir() && p.to_str().is_some())
+        else {
+            self.error = tr("Project unavailable.").into();
+            self.panel = None;
+            return;
+        };
+        if self.project.as_ref() == Some(&path) {
+            self.panel = None;
+            self.focus = true;
+            return;
+        }
+        let carry = self.project.is_none();
+        let destination = if carry && !self.session.is_empty() {
+            if let Some(reason) = self.conversation.blocked_reason() {
+                self.error = reason.into();
+                self.panel = None;
+                return;
+            }
+            Destination::Continue(self.session.clone())
+        } else {
+            Destination::Blank { carry }
+        };
+        self.scope.proposal = Some(Proposal {
+            root: Some(path),
+            destination,
+            back: self.panel,
+        });
+        self.panel = Some(Panel::Grant);
+    }
+
+    pub(super) fn resume(&mut self, ctx: &Context, id: &str, root: Option<PathBuf>) {
+        if !self.can_navigate() || id.is_empty() {
+            self.library.reveal = None;
+            return;
+        }
+        if root == self.project {
+            self.panel = None;
+            if id == self.session {
+                // Another window may have completed or edited the selected
+                // turn since this window attached. Keep the local draft and
+                // reveal against the new snapshot exactly once.
+                if self.library.reveal.is_some() || self.conversation.blocked() {
+                    self.attach(id);
+                } else {
+                    self.focus = true;
+                }
+            } else if id.starts_with('@') {
+                self.activate_blank(id, root, false);
+            } else {
+                self.attach(id);
+            }
+            return;
+        }
+        let plan = Proposal {
+            root,
+            destination: Destination::Resume(id.to_owned()),
+            back: self.panel,
+        };
+        if plan.root.is_some() {
+            // Search metadata only proposes a scope. Never access a journal's cwd
+            // merely to draw search results, including UNC or removable drives.
+            self.scope.proposal = Some(plan);
+            self.panel = Some(Panel::Grant);
+        } else {
+            self.begin_scope(ctx, plan);
+        }
+    }
+
+    fn begin_scope(&mut self, ctx: &Context, plan: Proposal) {
+        if !self.can_navigate() {
+            return;
+        }
+        self.panel = None;
+        self.error.clear();
+        self.scope.pending = Some(Pending {
+            bridge: Bridge::open(plan.root.clone(), ctx.clone()),
+            plan,
+            stage: Stage::Starting,
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn activate_blank(&mut self, id: &str, root: Option<PathBuf>, carry: bool) {
+        self.switch_draft(id, root, carry);
+        self.model.clear();
+        self.route.clear();
+        self.effort = Default::default();
+        self.conversation = Default::default();
+        self.library.reveal = None;
+        self.focus = true;
+        self.error.clear();
+        self.panel = None;
+    }
+
+    fn activate_scope(&mut self, pending: Pending, snapshot: Option<Value>) {
+        let Proposal {
+            root, destination, ..
+        } = pending.plan;
+        std::mem::replace(&mut self.bridge, pending.bridge).retire();
+        // Request IDs belong to one worker. Do not associate a late reply with
+        // a request made to the previous daemon, even when both use ID 1.
+        self.scope = Transition::default();
+        self.accounts = Default::default();
+        self.picker = Default::default();
+        self.from_picker = false;
+        self.tools.clear();
+        self.sessions.clear();
+        self.effort = Default::default();
+        self.submitting = None;
+        self.opening = None;
+        self.send_on_attach = false;
+        self.carry_draft = false;
+        self.edit_draft = None;
+        self.stopping = false;
+        self.online = true;
+        self.offline = false;
+        self.library.reset_requests();
+        if let Some(snapshot) = snapshot {
+            let carry = matches!(destination, Destination::Continue(_));
+            self.accept_snapshot(&snapshot, root, carry);
+        } else {
+            match destination {
+                Destination::Blank { carry } => self.activate_blank("", root, carry),
+                Destination::Resume(id) => self.activate_blank(&id, root, false),
+                Destination::Continue(_) => unreachable!("a continuation always needs a snapshot"),
+            }
+        }
+        self.settings(json!({"op":"status"}));
+        self.request("capabilities", json!({}));
+        self.refresh_sessions();
+    }
+
+    pub(super) fn poll_scope(&mut self, ctx: &Context) {
+        let Some(mut pending) = self.scope.pending.take() else {
+            return;
+        };
+        for _ in 0..64 {
+            let Some(notice) = pending.bridge.poll() else {
+                self.scope.pending = Some(pending);
+                return;
+            };
+            match pending.advance(notice) {
+                Ok(Progress::Waiting) => {}
+                Ok(Progress::Activate(snapshot)) => {
+                    panels::clear_key_field(ctx);
+                    self.activate_scope(pending, snapshot);
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(message) => {
+                    pending.bridge.retire();
+                    self.library.reveal = None;
+                    self.error = message;
+                    self.focus = true;
+                    // If the continuation succeeded before a lost reply,
+                    // make that new journal discoverable. Never retry a fork.
+                    if self.online {
+                        self.refresh_sessions();
+                    }
+                    return;
+                }
+            }
+        }
+        self.scope.pending = Some(pending);
+        ctx.request_repaint();
+    }
+}

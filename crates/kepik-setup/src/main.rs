@@ -396,7 +396,8 @@ impl Setup {
 impl eframe::App for Setup {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         if let Some((accent, dark)) = self.appearance.poll(ctx) {
-            self.view.theme = design::Theme::new(accent, dark, self.view.theme.motion);
+            let motion = self.appearance.animations().unwrap_or_else(native::motion);
+            self.view.theme = design::Theme::new(accent, dark, motion);
             self.view.theme.apply(ctx);
         }
         self.poll(ctx);

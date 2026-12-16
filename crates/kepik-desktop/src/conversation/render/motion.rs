@@ -1,5 +1,5 @@
 //! Live feedback only. Never queue text for playback or alter what can be copied.
-use super::{bold, tr, Theme};
+use super::{tr, ty, Theme};
 use egui::{pos2, text::LayoutJob, vec2, Align2, Color32, Sense, Stroke, Ui};
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
@@ -88,28 +88,38 @@ pub(super) fn working(ui: &mut Ui, t: Theme) {
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let y = rect.center().y;
+    let x = rect.left() + 2.;
+    wave(ui, t, x, y, 42.);
+    ui.painter().text(
+        pos2(x + 55., y),
+        Align2::LEFT_CENTER,
+        label,
+        ty::label_large(),
+        t.muted,
+    );
+}
+
+pub(super) fn wave(ui: &Ui, t: Theme, x: f32, y: f32, width: f32) {
     let phase = if t.motion {
         ui.ctx().request_repaint_after(Duration::from_millis(32));
         ui.input(|input| (input.time * 4.2).rem_euclid(std::f64::consts::TAU) as f32)
     } else {
         0.
     };
-    let y = rect.center().y;
-    let x = rect.left() + 2.;
     let points = (0..=48)
         .map(|i| {
             let u = i as f32 / 48.;
             let envelope = (u * std::f32::consts::PI).sin();
             let wave = (u * std::f32::consts::TAU * 3. - phase).sin();
-            pos2(x + u * 42., y + wave * (2. + 4. * envelope))
+            pos2(
+                x + u * width,
+                y + wave * (2. + 4. * envelope) * (width / 42.).sqrt(),
+            )
         })
         .collect();
-    ui.painter().line(points, Stroke::new(2.6_f32, t.primary));
-    ui.painter().text(
-        pos2(x + 55., y),
-        Align2::LEFT_CENTER,
-        label,
-        bold(14.),
-        t.muted,
+    ui.painter().line(
+        points,
+        Stroke::new(if width >= 40. { 2.6_f32 } else { 2. }, t.primary),
     );
 }

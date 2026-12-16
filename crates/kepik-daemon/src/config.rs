@@ -1365,6 +1365,8 @@ pub(crate) fn known_models_from_sessions(
 /// The Rust TUI and Python compatibility expect pagination in 200-event pages.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
+    /// Dedicated paired Desktop dialogue, with no workspace capability.
+    pub(crate) folderless: bool,
     pub bind: String,
     pub kepik_home: PathBuf,
     pub version: String,
@@ -1472,6 +1474,22 @@ impl DaemonConfig {
     /// Resolve and validate binary startup settings before any daemon effects.
     /// Programmatic fixtures can continue to use [`Self::loopback`].
     pub fn from_environment() -> io::Result<Self> {
+        let folderless = match std::env::var_os("KEPIK_DESKTOP_CHAT") {
+            None => false,
+            Some(value) => parse_bool_flag("KEPIK_DESKTOP_CHAT", value)?,
+        };
+        if folderless
+            && (std::env::var("KEPIK_DESKTOP_PIPE").as_deref() != Ok("1")
+                || std::env::var("KEPIK_UI_CONTROL")
+                    .ok()
+                    .is_none_or(|s| s.is_empty())
+                || std::env::var("KEPIK_EFFECTS").as_deref() != Ok("off")
+                || std::env::var("KEPIK_TOOLS").as_deref() != Ok("off")
+                || std::env::var_os("KEPIK_DEEPTHINK").is_some()
+                || std::env::var_os("KEPIK_DEEPTHINK_CONTROLLER").is_some())
+        {
+            return Err(invalid_startup("Desktop chat requires a paired launcher with tools, effects and DeepThink disabled."));
+        }
         let startup = StartupConfig::from_environment_with_deepthink(
             std::env::var_os("KEPIK_HOME"),
             env_home_os(),
@@ -1502,6 +1520,7 @@ impl DaemonConfig {
             None => Self::loopback(startup.kepik_home),
         };
         config.bind = startup.bind;
+        config.folderless = folderless;
         config.read_only_slice = startup.read_only_slice;
         // The ONE `KEPIK_SUBAGENTS` read. `var_os` keeps "present but not
         // Unicode" distinct from "unset"; the parser refuses the former.
@@ -1603,6 +1622,7 @@ impl DaemonConfig {
             provider_base_url: String::new(),
             provider_api_key: String::new(),
             first_party_route: None,
+            folderless: false,
             read_only_slice: false,
             // Programmatic fixtures default the B4(b1) gate OFF; only the
             // production constructor resolves it from `KEPIK_SUBAGENTS`.
@@ -1654,6 +1674,39 @@ impl DaemonConfig {
     /// Whether MCP stdio mounts are disabled in this build (always true).
     pub fn mcp_disabled(&self) -> bool {
         self.mcp_disabled
+    }
+
+    /// The private desktop transport may own a verified project or an
+    /// explicitly paired dialogue. A raw effects-off daemon is neither.
+    pub fn validate_desktop_launch(&self) -> io::Result<()> {
+        self.validate_chat_scope()?;
+        if self.bind != "127.0.0.1:0"
+            || (!self.folderless && self.effects != EffectsPosture::Project)
+        {
+            return Err(invalid_startup(
+                "Desktop requires a private port and a project or a paired chat.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_chat_scope(&self) -> io::Result<()> {
+        if self.folderless
+            && (self.effects != EffectsPosture::Off
+                || self.project_files.is_some()
+                || self.effects_workspace.is_some()
+                || self.read_only_slice
+                || self.subagents
+                || self.context_spine
+                || self.deepthink_enabled
+                || self.deepthink_controller
+                || self.sandbox_exec_net != kepik_core::NetworkMode::Isolated)
+        {
+            return Err(invalid_startup(
+                "Desktop chat cannot use a project, tools or project context.",
+            ));
+        }
+        Ok(())
     }
 
     /// Explicit first-party direct provider route, if configured.

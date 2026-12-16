@@ -7855,6 +7855,23 @@ async fn models_requests_are_bounded_per_connection() {
         .expect("the over-limit request must be refused");
     assert_eq!(error.code, "models_busy");
     assert!(refused.result.is_none());
+    // Both catalog slots are still occupied. A conversation read should get
+    // to the pairing check, without borrowing an account slot or a grant.
+    socket
+        .send(Message::Text(
+            serde_json::to_string(&RpcRequest::new(
+                "read-history",
+                "settings",
+                json!({"op":"library"}),
+            ))
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let reply = next_rpc_response(&mut socket).await;
+    assert_eq!(reply.req_id, Some(json!("read-history")));
+    assert!(reply.result.is_none());
+    assert!(reply.error.unwrap().message.contains("kepik launch"));
     assert_eq!(
         provider.hits.load(Ordering::SeqCst),
         1,

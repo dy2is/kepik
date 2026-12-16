@@ -23,6 +23,22 @@ pub struct JournalEvent {
 }
 
 impl JournalEvent {
+    fn for_write(n: usize, kind: &str, mut fields: Map<String, Value>) -> Self {
+        // Journal-boundary redaction parity with the Python oracle
+        // (kern/journal.py:222 redact_event): scrub every emitted event.
+        super::redaction::redact_event_fields(kind, &mut fields);
+        let mut event = Map::new();
+        event.insert("n".into(), Value::from(n as u64));
+        event.insert("ts".into(), Value::from(unix_seconds()));
+        event.insert("kind".into(), Value::String(kind.to_owned()));
+        for (key, value) in fields {
+            if key != "n" && key != "ts" && key != "kind" {
+                event.insert(key, value);
+            }
+        }
+        Self { fields: event }
+    }
+
     pub fn kind(&self) -> Option<&str> {
         self.fields.get("kind").and_then(Value::as_str)
     }
@@ -331,7 +347,7 @@ impl Journal {
             self.repair_torn_tail()?;
         }
 
-        let mut fields = match fields {
+        let fields = match fields {
             Value::Object(fields) => fields,
             value => {
                 let mut fields = Map::new();
@@ -339,19 +355,7 @@ impl Journal {
                 fields
             }
         };
-        // Journal-boundary redaction parity with the Python oracle
-        // (kern/journal.py:222 redact_event): scrub every emitted event.
-        super::redaction::redact_event_fields(kind, &mut fields);
-        let mut event = Map::new();
-        event.insert("n".into(), Value::from(self.events.len() as u64));
-        event.insert("ts".into(), Value::from(unix_seconds()));
-        event.insert("kind".into(), Value::String(kind.to_owned()));
-        for (key, value) in fields {
-            if key != "n" && key != "ts" && key != "kind" {
-                event.insert(key, value);
-            }
-        }
-        let event = JournalEvent { fields: event };
+        let event = JournalEvent::for_write(self.events.len(), kind, fields);
 
         #[cfg(test)]
         tests::run_race_hook("append_open", &self.events_path);
@@ -419,6 +423,12 @@ impl Journal {
         Ok(self.events.clone())
     }
 
+    /// Consume the loaded projection without deep-cloning its events during
+    /// a read-only scan. This performs no disk I/O or implicit refresh.
+    pub fn into_events(self) -> Vec<JournalEvent> {
+        self.events
+    }
+
     /// Refresh the in-memory projection before serving a read. This is the
     /// public read-side counterpart to the writer's foreign-append absorption.
     pub fn refresh(&mut self) -> io::Result<()> {
@@ -484,6 +494,37 @@ impl Journal {
             }
         }
         meta
+    }
+
+    /// Only the first durable record can declare dialogue without a project.
+    /// A later model change may never rebind it to a directory.
+    pub fn is_folderless(&self) -> io::Result<bool> {
+        let mut folderless = false;
+        for (index, event) in self.events.iter().enumerate() {
+            if event.kind() != Some("meta") {
+                continue;
+            }
+            if event.get("folderless").is_some() {
+                if index != 0
+                    || event.get("folderless") != Some(&Value::Bool(true))
+                    || event.get("cwd") != Some(&Value::Null)
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Invalid chat scope.",
+                    ));
+                }
+                folderless = true;
+            } else if event.get("cwd") == Some(&Value::Null)
+                || (folderless && event.get("cwd").is_some())
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Chat scope changed.",
+                ));
+            }
+        }
+        Ok(folderless)
     }
 
     pub fn turn_is_open(&self) -> bool {
@@ -1541,6 +1582,138 @@ impl Journal {
         Ok(tail.len())
     }
 
+    /// Continue a closed dialogue under an already-open project capability.
+    /// Preserve the source and publish a complete child in one rename. Only
+    /// dialogue and its receipts cross this boundary, never pending commands,
+    /// mounts, queue claims, approvals or workspace configuration.
+    pub fn continue_in_project(
+        &self,
+        child_id: &str,
+        files: &crate::tools::FsTool,
+    ) -> io::Result<Self> {
+        validate_session_id(child_id)?;
+        if !self.is_folderless()? || self.turn_is_open() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Expected a closed chat without a project.",
+            ));
+        }
+        let sessions = self
+            .session_dir
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing sessions directory."))?;
+        let source = self
+            .session_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("Invalid source id."))?;
+        let destination = sessions.join(child_id);
+        if destination.try_exists()? {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "Session already exists.",
+            ));
+        }
+        let mut meta = self.meta();
+        meta.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "model" | "title" | "connection" | "connection_identity" | "reasoning_effort"
+            )
+        });
+        meta.insert("parent".into(), Value::from(source));
+        meta.insert("continued_from".into(), Value::from(source));
+        meta.insert(
+            "continued_event_count".into(),
+            Value::from(self.event_count()),
+        );
+        meta.insert(
+            "cwd".into(),
+            Value::from(
+                files
+                    .workspace_root()
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("Invalid project name."))?,
+            ),
+        );
+        // A leading dot keeps the unpublished directory out of all session lists.
+        let stage_name = format!(".continue-{child_id}");
+        let staging = sessions.join(&stage_name);
+        let path = staging.join("events.jsonl");
+        #[cfg(target_os = "linux")]
+        let target = crate::tools::capability::RootedDir::new(sessions.to_owned())?
+            .resolve_parent(child_id)?;
+        fs::create_dir(&staging)?;
+        let mut owned = None;
+        let publish = (|| {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            let file = options.open(&path)?;
+            let write = self
+                .write_continuation(&file, meta)
+                .and_then(|_| file.sync_all());
+            let signature = FileSignature::from_file(&file)?;
+            owned = Some(signature);
+            write?;
+            sync_parent(&path)?;
+            #[cfg(test)]
+            tests::run_race_hook("continue_publish", &destination);
+            ensure_signature(&path, signature)?;
+            drop(file);
+            // Do not replace even an empty session reserved during the copy.
+            #[cfg(target_os = "linux")]
+            {
+                target.rename_from_sibling(stage_name.as_ref(), true)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if destination.try_exists()? {
+                    return Err(io::Error::from(ErrorKind::AlreadyExists));
+                }
+                fs::rename(&staging, &destination)
+            }
+        })();
+        if let Err(error) = publish {
+            // Never recurse into foreign contents or clean up after publication.
+            if owned.is_some_and(|s| ensure_signature(&path, s).is_ok()) {
+                let _ = fs::remove_file(&path);
+            }
+            let _ = fs::remove_dir(&staging);
+            return Err(error);
+        }
+        sync_parent(&destination)?;
+        Self::load(destination)
+    }
+
+    // Only the private staging file may batch records. Live appends still sync
+    // every receipt before returning to the caller.
+    fn write_continuation(&self, file: &File, meta: Map<String, Value>) -> io::Result<()> {
+        let dialogue = self.events.iter().filter_map(|event| {
+            let kind @ ("turn_start" | "user" | "assistant" | "action" | "tool_result" | "turn_end"
+            | "error" | "note") = event.kind()?
+            else {
+                return None;
+            };
+            let mut fields = event.fields.clone();
+            if kind == "user" {
+                // A delivered steering message stays in the conversation.
+                // Its queue owner, revision and claim belong to the source.
+                fields.retain(|key, _| matches!(key.as_str(), "text" | "turn_id"));
+            }
+            Some((kind, fields))
+        });
+        let mut writer = io::BufWriter::new(file);
+        let rows = std::iter::once(("meta", meta)).chain(dialogue);
+        for (n, (kind, fields)) in rows.enumerate() {
+            let event = JournalEvent::for_write(n, kind, fields);
+            serde_json::to_writer(&mut writer, &event.fields)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()
+    }
+
     /// Create a child journal by replaying a selected conversation prefix.
     /// Live queue/attachment state is omitted; event sequence numbers are
     /// freshly assigned in the child.
@@ -1580,15 +1753,18 @@ impl Journal {
                 }
             }
         }
-        let cwd = metadata
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        metadata.insert(
-            "cwd".into(),
-            Value::String(cwd.to_string_lossy().into_owned()),
-        );
+        metadata.remove("continued_from");
+        metadata.remove("continued_event_count");
+        if self.is_folderless()? {
+            if metadata.get("folderless") != Some(&Value::Bool(true)) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "Fork omitted chat scope.",
+                ));
+            }
+        } else if !metadata.get("cwd").is_some_and(Value::is_string) {
+            metadata.insert("cwd".into(), Value::from("."));
+        }
         metadata.insert("parent".into(), Value::String(parent_id.to_owned()));
         // Never append a copy into an existing child (or into the parent).
         // Reserve the directory atomically before writing its first event.
@@ -3298,6 +3474,122 @@ mod tests {
             (0..events.len() as u64).collect::<Vec<_>>()
         );
         assert!(parent.turn_is_open(), "fork must not change the parent");
+    }
+
+    fn continuation_source(home: &Path) -> Journal {
+        use serde_json::json;
+
+        // A legacy row still needs boundary redaction. Include a message larger
+        // than the write buffer and a queued draft that must never transfer.
+        let source = Journal::new(home, "chat").unwrap();
+        let rows = [
+            json!({"kind":"meta","cwd":null,"folderless":true,"model":"fixture","connection":"go"}),
+            json!({"kind":"turn_start","turn_id":"t1"}),
+            json!({"kind":"queue_add","text":"unsent"}),
+            json!({"kind":"user","turn_id":"t1","text":"hello","cqid":"private-claim"}),
+            json!({"kind":"assistant","turn_id":"t1",
+                "text":format!("{} [SECRET]legacy-hidden[/SECRET]", "answer ".repeat(2048))}),
+            json!({"kind":"turn_end","turn_id":"t1","reason":"done"}),
+        ];
+        let mut bytes = Vec::new();
+        for (n, mut row) in rows.into_iter().enumerate() {
+            row["n"] = Value::from(n);
+            serde_json::to_writer(&mut bytes, &row).unwrap();
+            bytes.push(b'\n');
+        }
+        fs::write(source.events_path(), bytes).unwrap();
+        Journal::open_existing(home, "chat").unwrap()
+    }
+
+    #[test]
+    fn continuation_publishes_a_complete_sanitized_appendable_journal() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let files = crate::tools::FsTool::new(workspace.path()).unwrap();
+        let source = continuation_source(home.path());
+        let original = fs::read(source.events_path()).unwrap();
+        let child = source.continue_in_project("child", &files).unwrap();
+        assert!(!home.path().join("sessions/.continue-child").exists());
+        assert_eq!(fs::read(source.events_path()).unwrap(), original);
+        let mut reopened = Journal::open_existing(home.path(), "child").unwrap();
+        assert!(reopened.warnings().is_empty());
+        assert!(!reopened.is_folderless().unwrap());
+        assert!(!reopened.turn_is_open());
+        let rows = reopened.read_all().unwrap();
+        assert_eq!(rows, child.read_all().unwrap());
+        assert_eq!(
+            rows.iter()
+                .filter_map(JournalEvent::kind)
+                .collect::<Vec<_>>(),
+            ["meta", "turn_start", "user", "assistant", "turn_end"]
+        );
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(row.n(), Some(n as u64));
+            assert!(row.get("ts").is_some_and(Value::is_number));
+        }
+        assert_eq!(rows[0].get("continued_from").unwrap(), "chat");
+        assert_eq!(rows[0].get("continued_event_count").unwrap(), 6);
+        assert_eq!(rows[0].get("model").unwrap(), "fixture");
+        assert_eq!(rows[0].get("connection").unwrap(), "go");
+        assert_eq!(
+            rows[0].get("cwd").unwrap(),
+            files.workspace_root().to_str().unwrap()
+        );
+        assert_eq!(rows[2].get("text").unwrap(), "hello");
+        assert_eq!(rows[2].get("turn_id").unwrap(), "t1");
+        assert!(rows[2].get("cqid").is_none());
+        let answer = rows[3].get("text").unwrap().as_str().unwrap();
+        assert!(answer.starts_with(&"answer ".repeat(2048)));
+        assert!(!answer.contains("legacy-hidden"));
+        let next = reopened.emit("note", serde_json::json!({})).unwrap();
+        assert_eq!(next.n(), Some(5));
+    }
+
+    #[test]
+    fn continuation_cleans_its_stage_when_another_writer_reserves_the_destination() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let files = crate::tools::FsTool::new(workspace.path()).unwrap();
+        let source = continuation_source(home.path());
+        let original = fs::read(source.events_path()).unwrap();
+        RACE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                "continue_publish",
+                Box::new(|destination| {
+                    let path = destination
+                        .with_file_name(".continue-child")
+                        .join("events.jsonl");
+                    let text = fs::read_to_string(path).unwrap();
+                    assert_eq!(text.lines().count(), 5);
+                    assert!(text.ends_with('\n'));
+                    assert!(!text.contains("legacy-hidden"));
+                    fs::create_dir(destination).unwrap();
+                }),
+            ));
+        });
+        let error = source.continue_in_project("child", &files).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(source.events_path()).unwrap(), original);
+        let sessions = home.path().join("sessions");
+        assert!(!sessions.join(".continue-child").exists());
+        assert_eq!(sessions.join("child").read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn continuation_never_cleans_a_preexisting_stage() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let files = crate::tools::FsTool::new(workspace.path()).unwrap();
+        let source = continuation_source(home.path());
+        let sessions = home.path().join("sessions");
+        let staging = sessions.join(".continue-child");
+        fs::create_dir(&staging).unwrap();
+        let previous = staging.join("events.jsonl");
+        fs::write(&previous, b"prior attempt").unwrap();
+        let error = source.continue_in_project("child", &files).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(previous).unwrap(), b"prior attempt");
+        assert!(!sessions.join("child").exists());
     }
 
     #[test]

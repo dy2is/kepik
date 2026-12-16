@@ -1,7 +1,7 @@
 //! Native viewport commands with a single app-colored title strip.
 use super::*;
-use design::{bold, icon, motion::Spring};
-use egui_phosphor::regular as ic;
+use crate::design::icons as ic;
+use design::{icon, motion::Spring, type_scale};
 
 fn edge(bounds: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     use ResizeDirection::*;
@@ -57,12 +57,61 @@ pub(super) fn reveal(ctx: &Context, key: &str, show: bool, motion: bool) -> Reve
     }
 }
 
+// The rail's search icon and the list's shortcut occupy the same space.
+// Fade through when resizing or toggling the drawer, including mid-reversal.
+fn navigation_opacity(list: f32) -> (f32, f32) {
+    ((1. - 2. * list).max(0.), (2. * list - 1.).max(0.))
+}
+
 impl Desktop {
+    fn title_search(&mut self, ui: &mut Ui, back: bool, show_label: bool) {
+        let t = self.theme;
+        if back {
+            let name = tr("Back to results");
+            let action = if show_label {
+                let font = type_scale::emphasized(type_scale::label_large());
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(name.into(), font, t.text)
+                    .size()
+                    .x
+                    + 59.;
+                design::control(
+                    ui,
+                    t,
+                    ic::ARROW_LEFT,
+                    name,
+                    design::Kind::Soft,
+                    vec2(width.min(284.), 40.),
+                )
+                .on_hover_text(name)
+            } else {
+                icon(ui, t, ic::ARROW_LEFT, name)
+            };
+            if action.clicked() {
+                self.return_to_results();
+            }
+        } else if show_label {
+            self.search_button(ui, vec2(324., 40.));
+        } else {
+            let label = format!(
+                "{}   {}",
+                tr("Search conversations"),
+                self.prefs.keys.label(keys::Action::History)
+            );
+            if icon(ui, t, ic::SEARCH, &label).clicked() {
+                self.open_library();
+            }
+        }
+    }
+
     pub fn title_strip(&mut self, ctx: &Context, wide: bool) {
         let t = self.theme;
         let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let restore = ViewportCommand::Maximized(!max);
         let size = ctx.screen_rect();
+        let rail = self.rail_visible(ctx);
+        let compact = size.width() < 600.;
         let resize = if max || self.panel.is_some() {
             None
         } else {
@@ -70,78 +119,71 @@ impl Desktop {
                 .and_then(|p| edge(size, p))
         };
         TopBottomPanel::top("title")
-            .exact_height(48.)
+            .exact_height(if compact { 52. } else { 60. })
             .show_separator_line(false)
             .frame(
                 Frame::NONE
                     .fill(t.base)
-                    .inner_margin(Margin::symmetric(10, 4)),
+                    .inner_margin(Margin::symmetric(if compact { 8 } else { 16 }, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.;
-                    if !wide
-                        && !self.editor.expanded
-                        && (!self.sessions.is_empty() || !self.session.is_empty())
-                    {
-                        if icon(ui, t, ic::SIDEBAR, tr("Show conversations")).clicked() {
-                            if size.width() >= 920. && !self.sessions.is_empty() {
-                                self.prefs.compact = false;
-                                self.save(ctx);
-                            } else {
-                                self.panel = Some(Panel::History);
-                            }
+                    let collapsible =
+                        size.width() >= 840. && self.library.has_history() && !self.editor.expanded;
+                    if collapsible {
+                        let (glyph, name) = if wide {
+                            (ic::SIDEBAR, tr("Collapse sidebar"))
+                        } else {
+                            (ic::MENU, tr("Show conversations"))
+                        };
+                        if icon(ui, t, glyph, name).clicked() {
+                            self.prefs.compact = wide;
+                            self.save(ctx);
                         }
-                        if !self.session.is_empty()
-                            && icon(ui, t, ic::NOTE_PENCIL, tr("New conversation")).clicked()
-                        {
-                            self.fresh();
-                        }
+                        ui.add_space(6.);
                     }
-                    let folder = self.project_name();
-                    let available = ui.available_width()
-                        - self.updates.width()
-                        - if wide { 207. } else { 253. };
-                    let welcome = self.conversation.is_empty();
-                    let label = if welcome { tr("Open folder") } else { folder };
-                    let natural = ui
-                        .painter()
-                        .layout_no_wrap(label.to_string(), FontId::proportional(15.), t.text)
-                        .size()
-                        .x;
-                    let tip = format!(
-                        "{}   {}\n{}",
-                        tr("Open folder"),
-                        self.prefs.keys.label(keys::Action::Open),
-                        self.project.display()
-                    );
-                    // The title strip already reserves space for dragging. Use
-                    // the remaining width for the localized action, or show
-                    // its named icon when only a partial label would fit.
-                    let width = (natural + 58.).min(available).min(300.);
-                    let open = if label.is_empty()
-                        || available < 146.
-                        || (welcome && width < natural + 48.)
-                    {
-                        icon(ui, t, ic::FOLDER_OPEN, &tip)
-                    } else {
-                        design::control(
-                            ui,
-                            t,
-                            ic::FOLDER_OPEN,
-                            label,
-                            design::Kind::Plain,
-                            vec2(width, 40.),
-                        )
-                        .on_hover_text(tip)
+                    let leading_brand = size.width() >= 840.;
+                    let brand = || {
+                        RichText::new("Kepik")
+                            .font(type_scale::emphasized(type_scale::headline_small()))
+                            .color(t.text)
                     };
-                    if open.clicked() {
-                        self.change_project(ctx);
+                    if leading_brand {
+                        ui.label(brand());
+                        if !rail || self.can_return_to_results() {
+                            ui.add_space(16.);
+                        }
                     }
-                    let drag_w = (ui.available_width()
-                        - self.updates.width()
-                        - if wide { 176. } else { 219. })
-                    .max(8.);
+                    let back = self.can_return_to_results();
+                    if !rail || back {
+                        self.title_search(ui, back, size.width() >= 840.);
+                    }
+                    if !rail {
+                        // Keep the title and controls still as the first letter
+                        // changes a blank conversation into an unsent draft.
+                        let can_start = !self.session.is_empty()
+                            || !self.draft.is_empty()
+                            || self.project.is_some();
+                        if ui
+                            .add_enabled_ui(can_start && self.can_navigate(), |ui| {
+                                icon(ui, t, ic::NOTE_PENCIL, tr("New conversation"))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.new_conversation(ctx);
+                        }
+                        ui.add_space(4.);
+                    }
+                    let right = (3 + usize::from(!compact) + usize::from(!rail)) as f32 * 43.
+                        + self.updates.width();
+                    if !leading_brand
+                        && ui.available_width() - right > if compact { 206. } else { 118. }
+                    {
+                        ui.label(brand());
+                    }
+                    let drag_w = (ui.available_width() - right).max(4.);
                     let (rect, drag) =
                         ui.allocate_exact_size(vec2(drag_w, 40.), Sense::click_and_drag());
                     if resize.is_none() {
@@ -151,50 +193,92 @@ impl Desktop {
                             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                         }
                     }
-                    if rect.contains_rect(Rect::from_center_size(
-                        pos2(size.center().x, rect.center().y),
-                        vec2(134., 38.),
-                    )) {
-                        let title = if self.offline {
+                    if rect.width() > 24. {
+                        // On a narrow window the folder control may shrink to
+                        // its symbol. Keep the active grant visible by name.
+                        let show_folder = compact
+                            && self.project.is_some()
+                            && self.online
+                            && self.scope.pending.is_none();
+                        let title = if show_opening(ctx, self.scope.pending.is_some()) {
+                            tr("Opening conversation…")
+                        } else if self.offline {
                             tr("Disconnected")
                         } else if !self.online {
-                            tr("Connecting")
+                            tr("Connecting…")
+                        } else if show_folder {
+                            self.project_name()
                         } else {
-                            self.sessions
-                                .iter()
-                                .find(|session| session["session_id"] == self.session)
-                                .and_then(|session| session["title"].as_str())
-                                .unwrap_or(if wide { "" } else { "Kepik" })
+                            self.library
+                                .title(&self.session)
+                                .or_else(|| {
+                                    self.sessions
+                                        .iter()
+                                        .find(|item| item["session_id"] == self.session)
+                                        .and_then(|item| item["title"].as_str())
+                                })
+                                .unwrap_or("")
                         };
-                        let room =
-                            (size.center().x - rect.left()).min(rect.right() - size.center().x);
-                        let title = design::elide(
-                            ui.painter(),
-                            title,
-                            bold(15.),
-                            (2. * room - 20.).min(480.),
-                        );
+                        let centered = size.center().x
+                            + if wide && rail {
+                                expanded_width(size.width()) * 0.5
+                            } else {
+                                0.
+                            };
+                        let midpoint = if rect.width() < 220. {
+                            rect.center().x
+                        } else {
+                            centered.clamp(rect.left() + 106., rect.right() - 106.)
+                        };
+                        let room = (midpoint - rect.left()).min(rect.right() - midpoint);
+                        let font = if compact {
+                            type_scale::label_large()
+                        } else {
+                            type_scale::title_small()
+                        };
+                        let span = (2. * room - if compact { 6. } else { 20. }).min(520.);
+                        let displayed = if show_folder {
+                            workspace::middle_elide(ui.painter(), title, font.clone(), span)
+                        } else {
+                            design::elide(ui.painter(), title, font.clone(), span)
+                        };
+                        if !title.is_empty() {
+                            let hint = if let Some(path) =
+                                self.project.as_deref().filter(|_| show_folder)
+                            {
+                                format!("{} · {}", tr("Working in"), scope::display_path(path))
+                            } else {
+                                title.to_owned()
+                            };
+                            drag.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Label, true, &hint)
+                            });
+                            if show_folder || displayed != title {
+                                drag.on_hover_text(hint);
+                            }
+                        }
                         ui.painter().text(
-                            pos2(size.center().x, rect.center().y),
+                            pos2(midpoint, rect.center().y),
                             Align2::CENTER_CENTER,
-                            title,
-                            bold(15.),
-                            t.muted,
+                            displayed,
+                            font,
+                            if show_folder { t.primary } else { t.muted },
                         );
                     }
                     self.updates.badge(ui, t);
-                    if icon(
-                        ui,
-                        t,
-                        ic::QUESTION,
-                        &format!("{}   F1", tr("Keyboard shortcuts")),
-                    )
-                    .clicked()
+                    if !compact
+                        && icon(
+                            ui,
+                            t,
+                            ic::QUESTION,
+                            &format!("{}   F1", tr("Keyboard shortcuts")),
+                        )
+                        .clicked()
                     {
                         self.sheet = Default::default();
                         self.panel = Some(Panel::Help);
                     }
-                    if !wide && icon(ui, t, ic::GEAR, tr("Settings")).clicked() {
+                    if !rail && icon(ui, t, ic::GEAR, tr("Settings")).clicked() {
                         self.panel = Some(Panel::Settings);
                     }
                     for (idx, tip, cmd) in [
@@ -208,17 +292,9 @@ impl Desktop {
                         let hot = response.hovered() || response.has_focus();
                         let red = idx == 2 && hot;
                         if hot {
-                            p.rect_filled(
-                                r,
-                                13,
-                                if red {
-                                    Color32::from_rgb(181, 32, 55)
-                                } else {
-                                    t.high
-                                },
-                            );
+                            p.rect_filled(r, 13, if red { t.error } else { t.high });
                         }
-                        let line = Stroke::new(1.3_f32, if red { Color32::WHITE } else { t.text });
+                        let line = Stroke::new(1.3_f32, if red { t.on_error } else { t.text });
                         let sq = Rect::from_center_size(r.center(), Vec2::splat(11.));
                         let outline = |b| p.rect_stroke(b, 1, line, StrokeKind::Inside);
                         match idx {
@@ -252,15 +328,22 @@ impl Desktop {
         }
     }
 
+    fn rail_visible(&self, ctx: &Context) -> bool {
+        ctx.screen_rect().width() >= 600. && self.library.has_history() && !self.editor.expanded
+    }
+
     pub fn drawer(&mut self, ctx: &Context, wide: bool) -> f32 {
         let t = self.theme;
+        let rail = self.rail_visible(ctx);
+        let presence = reveal(ctx, "navigation-present", rail, t.motion);
         let slide = reveal(ctx, "drawer-motion", wide, t.motion);
-        // Avoid rewrapping the whole transcript for a few pixels of overshoot.
         let k = slide.position.clamp(0., 1.);
-        if k <= 0.001 {
+        let visible = presence.position.clamp(0., 1.);
+        if visible <= 0.001 {
             return 0.;
         }
-        let width = 264. * k;
+        let expanded = expanded_width(ctx.screen_rect().width());
+        let width = lerp(80. ..=expanded, k) * visible;
         SidePanel::left("drawer")
             .resizable(false)
             .exact_width(width)
@@ -268,26 +351,75 @@ impl Desktop {
             .frame(Frame::NONE.fill(t.base))
             .show(ctx, |ui| {
                 let bounds = ui.max_rect();
-                let inner = Rect::from_min_max(
-                    pos2(bounds.right() - 248., bounds.top() + 10.),
-                    bounds.right_bottom() - vec2(16., 16.),
-                );
-                // A fixed-width child slides behind the clip without enlarging
-                // the parent's measured width or resizing the contents.
-                let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
-                child.set_clip_rect(bounds);
-                if !wide {
-                    child.disable();
-                }
-                child.set_opacity(slide.opacity);
-                self.sidebar(&mut child);
+                let mut pane = |w: f32, padding: f32, alpha: f32, draw_list: bool| {
+                    if alpha <= 0.001 {
+                        return;
+                    }
+                    let inner = Rect::from_min_max(
+                        pos2(bounds.right() - w + padding, bounds.top() + 8.),
+                        bounds.right_bottom() - vec2(padding, 16.),
+                    );
+                    let mut child = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("navigation", draw_list))
+                            .max_rect(inner),
+                    );
+                    child.set_clip_rect(bounds);
+                    if !rail || draw_list != wide || alpha < 0.7 {
+                        child.disable();
+                    }
+                    child.set_opacity(alpha * presence.opacity);
+                    if draw_list {
+                        self.sidebar(&mut child);
+                    } else {
+                        self.navigation_rail(&mut child);
+                    }
+                };
+                let (icons, list) = navigation_opacity(slide.opacity);
+                pane(80., 12., icons, false);
+                pane(expanded, 16., list, true);
             });
-        k
+        visible
     }
+}
+
+// Keep the previous title during quick local handoffs. Work starts at once.
+fn show_opening(ctx: &Context, pending: bool) -> bool {
+    let id = Id::new("scope-progress");
+    let now = ctx.input(|i| i.time);
+    if !pending {
+        ctx.data_mut(|d| d.remove::<f64>(id));
+        return false;
+    }
+    let start = ctx.data_mut(|d| *d.get_temp_mut_or(id, now));
+    let wait = 0.18 - (now - start);
+    if wait <= 0. {
+        return true;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    false
+}
+
+// One navigation surface combines actions and recent conversations.
+// Reserve a readable editor width at the narrow end of the expanded range.
+fn expanded_width(width: f32) -> f32 {
+    let standard = if width >= 1200. { 412_f32 } else { 360_f32 };
+    standard.min((width - 516.).max(288.))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resizing_navigation_never_overprints_the_search_shortcut() {
+        assert_eq!(navigation_opacity(0.), (1., 0.));
+        assert_eq!(navigation_opacity(1.), (0., 1.));
+        for i in 0..=100 {
+            let (rail, list) = navigation_opacity(i as f32 / 100.);
+            assert!(rail == 0. || list == 0.);
+            assert!((0. ..=1.).contains(&rail) && (0. ..=1.).contains(&list));
+        }
+    }
+
     #[test]
     fn reveal_separates_fade_from_travel_and_dismisses_quickly() {
         let ctx = Context::default();

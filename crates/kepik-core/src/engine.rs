@@ -38,6 +38,11 @@ pub mod budget;
 
 // Static, provider-neutral instructions. Keep user and tool content in their own roles.
 const PROJECT_INSTRUCTIONS: &str = include_str!("engine/project_instructions.md");
+const FOLDERLESS_INSTRUCTIONS: &str = "You are Kepik. Answer directly in the user's language. \
+    This conversation has no folder, workspace tools or local file access. \
+    Never claim to have opened or changed files. Only if the request needs local project access, \
+    explain how to use the folder icon (Add folder) in the message composer, choose a folder, \
+    confirm access and send another message here.";
 
 /// F6a2/F6a3: the provider-boundary role mapper + the context spine
 /// (`KEPIK_CONTEXT_SPINE`). Physically `engine/context_pipeline.rs`; declared
@@ -875,7 +880,8 @@ fn terminal_assistant_fields(
 pub struct Engine {
     client: ProviderClient,
     journal: SessionJournal,
-    _fs: FsTool,
+    // Absent for dialogue without a project. No fallback to the process cwd.
+    workspace_files: Option<FsTool>,
     tool_host: Box<dyn ToolHost>,
     model: String,
     messages: Vec<ChatMessage>,
@@ -1128,21 +1134,68 @@ impl Engine {
         steering: SteeringQueue,
         use_spine: bool,
     ) -> Result<Self, EngineError> {
-        let journal = SessionJournal::Flat(Journal::new(&kepik_home, session_id)?);
+        Self::build_chat(
+            kepik_home.as_ref(),
+            session_id,
+            Some(workspace.as_ref()),
+            make_client,
+            model,
+            steering,
+            use_spine,
+        )
+    }
+
+    /// Resume a conversation with journal history but no workspace capability,
+    /// project context assembly, tool host or child file access.
+    pub fn folderless_chat(
+        kepik_home: &Path,
+        session_id: &str,
+        client: ProviderClient,
+        model: &str,
+    ) -> Result<Self, EngineError> {
+        Self::build_chat(
+            kepik_home,
+            session_id,
+            None,
+            || client,
+            model,
+            SteeringQueue::default(),
+            false,
+        )
+    }
+
+    fn build_chat(
+        kepik_home: &Path,
+        session_id: &str,
+        workspace: Option<&Path>,
+        make_client: impl FnOnce() -> ProviderClient,
+        model: &str,
+        steering: SteeringQueue,
+        use_spine: bool,
+    ) -> Result<Self, EngineError> {
+        let journal = if workspace.is_some() {
+            Journal::new(kepik_home, session_id)?
+        } else {
+            Journal::open_existing(kepik_home, session_id)?
+        };
+        if journal.is_folderless()? != workspace.is_none() {
+            return Err(io::Error::other("Session workspace does not match this chat.").into());
+        }
+        let journal = SessionJournal::Flat(journal);
         // Keep legacy provider construction after the fallible journal open.
         let client = make_client();
-        let fs = FsTool::new(&workspace)?;
+        let fs = workspace.map(FsTool::new).transpose()?;
         // F6a3: the spine decision was resolved ONCE by the product boundary
         // (`DaemonConfig`) and arrives as `use_spine`; construction never
         // re-reads KEPIK_CONTEXT_SPINE, so a mid-process env change cannot
         // diverge from the operator's config. OFF yields `None` (the legacy
         // route keeps today's bytes and the engine does no extra IO).
-        let context_spine = build_context_spine_with(
-            use_spine,
-            kepik_home.as_ref(),
-            fs.workspace_root(),
-            session_id,
-        )?;
+        let context_spine = match &fs {
+            Some(files) => {
+                build_context_spine_with(use_spine, kepik_home, files.workspace_root(), session_id)?
+            }
+            None => None,
+        };
 
         // Reload existing messages from journal if any
         let messages = project_messages(&journal.read_all()?);
@@ -1150,14 +1203,14 @@ impl Engine {
         Ok(Self {
             client,
             journal,
-            _fs: fs,
+            workspace_files: fs,
             tool_host: Box::new(RejectingToolHost),
             model: model.to_string(),
             messages,
             steering_port: std::sync::Arc::new(steering.clone()),
             steering,
             test_budget: None,
-            settings_home: Some(kepik_home.as_ref().to_path_buf()),
+            settings_home: Some(kepik_home.to_path_buf()),
             context_spine,
             caps: None,
             #[cfg(test)]
@@ -1275,7 +1328,13 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let effective_scope =
             intersect_effects_scope(effects_scope, tool_host.advertises_effects());
-        let journal = SessionJournal::Flat(Journal::new(&kepik_home, session_id)?);
+        let journal = Journal::new(&kepik_home, session_id)?;
+        if journal.is_folderless()? {
+            return Err(
+                io::Error::other("A chat without a project cannot use a workspace host.").into(),
+            );
+        }
+        let journal = SessionJournal::Flat(journal);
         let client = ProviderClient::new(base_url, api_key);
         let fs = match tool_host.project_workspace() {
             Some(files) => files.clone(),
@@ -1293,7 +1352,7 @@ impl Engine {
         Ok(Self {
             client,
             journal,
-            _fs: fs,
+            workspace_files: Some(fs),
             tool_host,
             model: model.to_string(),
             messages,
@@ -1423,7 +1482,7 @@ impl Engine {
         Ok(Self {
             client,
             journal: SessionJournal::Native(journal),
-            _fs: fs,
+            workspace_files: Some(fs),
             tool_host: Box::new(RejectingToolHost),
             model: model.to_string(),
             messages,
@@ -1477,7 +1536,7 @@ impl Engine {
         Self {
             client,
             journal: SessionJournal::Flat(journal),
-            _fs: fs,
+            workspace_files: Some(fs),
             tool_host,
             model: model.into(),
             messages: Vec::new(),
@@ -1518,7 +1577,7 @@ impl Engine {
         Self {
             client,
             journal: SessionJournal::Flat(journal),
-            _fs: fs,
+            workspace_files: Some(fs),
             tool_host,
             model: model.into(),
             messages: Vec::new(),
@@ -1571,7 +1630,7 @@ impl Engine {
     /// advertises and executes `spawn`. `kepik-core` never reads the environment
     /// for this decision — only the trusted daemon boundary calls this.
     pub fn with_subagents(mut self, enabled: bool) -> Self {
-        self.subagents = enabled;
+        self.subagents = enabled && self.workspace_files.is_some();
         self
     }
 
@@ -2005,6 +2064,10 @@ impl Engine {
     ) -> Result<(), EngineError> {
         use crate::tools::scratch_cas::{ScratchLimits, SessionScratch};
 
+        let files = self
+            .workspace_files
+            .as_ref()
+            .ok_or_else(|| io::Error::other("DeepThink requires a project."))?;
         let opt_in = self.deepthink.as_ref().expect("DeepThink opt-in checked");
         let scratch = opt_in
             .scratch_root
@@ -2014,7 +2077,7 @@ impl Engine {
                     root,
                     turn_id,
                     &[
-                        self._fs.workspace_root(),
+                        files.workspace_root(),
                         self.journal
                             .events_path()
                             .parent()
@@ -2389,8 +2452,8 @@ impl Engine {
             // boundary observation and the assembled view stays a faithful
             // projection of the durable prefix at request time). The mutex
             // guard lives inside `assemble` and is dropped before this block's
-            // next `.await`. `None` keeps the exact legacy route and performs
-            // no extra IO. An assembly/projection fault fails the turn with ONE
+            // next `.await`. A project with the spine off keeps the legacy
+            // route. An assembly/projection fault fails the turn with ONE
             // `context_spine` error row: no fallback, no retry, and no
             // provider request is ever issued for the failed iteration.
             let prepared = if let Some(spine) = self.context_spine.clone() {
@@ -2530,11 +2593,6 @@ impl Engine {
                         // failure keeps the existing setup error path (journal
                         // + retry classification), exactly as stream_chat did.
                         let protocol = self.client.resolved_protocol(&self.model)?;
-                        // F6a3 two-arm selection: spine ON sends the
-                        // projected view (mapped once per iteration); OFF
-                        // sends the legacy raw projected messages. Both arms
-                        // clone into the same await — the engine keeps the
-                        // legacy bytes bit-for-bit when the spine is off.
                         let stream = match &prepared {
                             Some(view) => {
                                 // Completed prior assistant turns recorded in the
@@ -2550,6 +2608,23 @@ impl Engine {
                                         message.reasoning_signature = None;
                                     }
                                 }
+                                self.client
+                                    .stream_chat_projected(
+                                        protocol,
+                                        self.model.clone(),
+                                        &projection,
+                                        &request_options,
+                                    )
+                                    .await?
+                            }
+                            None if self.workspace_files.is_none() => {
+                                // Request-only scope guidance. Keep the durable dialogue
+                                // reusable when the user later grants project access.
+                                let projection = crate::provider::ProjectedRequest {
+                                    system: FOLDERLESS_INSTRUCTIONS.into(),
+                                    messages: self.messages.clone(),
+                                    ..Default::default()
+                                };
                                 self.client
                                     .stream_chat_projected(
                                         protocol,

@@ -74,7 +74,7 @@ impl Editor {
         let out = emoji::text_edit(ui, draft, |edit| {
             edit.id(id)
                 .frame(false)
-                .font(FontId::proportional(17.))
+                .font(design::type_scale::body_large())
                 .desired_rows(1)
                 .min_size(size)
                 .desired_width(size.x)

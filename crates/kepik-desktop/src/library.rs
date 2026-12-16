@@ -1,0 +1,459 @@
+//! Device-only conversation organization and paired, cross-project lookup.
+//! Searching never subscribes to a session or opens a folder.
+use super::*;
+use index::{Filter, Index, Row, Scope};
+use marks::{Change, Marks};
+use std::sync::Arc;
+use std::time::Duration;
+
+mod index;
+mod marks;
+mod organize;
+mod results;
+mod search;
+mod sidebar;
+#[cfg(test)]
+mod tests;
+
+const PAGE: usize = 200;
+const DEBOUNCE: f64 = 0.175;
+
+// Stage pages under one request generation. The old list stays usable while
+// a refresh is in flight, including pins found only on a later page.
+#[derive(Default)]
+struct Request {
+    id: u64,
+    generation: u64,
+    query: String,
+    snapshot: Option<String>,
+    total: Option<usize>,
+    rows: Vec<Value>,
+    partial: bool,
+    retried: bool,
+}
+
+impl Request {
+    fn stage(&mut self, mut page: Value) -> Result<Option<Value>, String> {
+        let invalid = || tr("Could not load conversations.").to_owned();
+        let rows = page
+            .get_mut("sessions")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .ok_or_else(invalid)?;
+        let end = self
+            .rows
+            .len()
+            .checked_add(rows.len())
+            .ok_or_else(invalid)?;
+        let total = page["total"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        let snapshot = page["snapshot"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if rows.len() > PAGE
+            || total > 65_536
+            || self.total.is_some_and(|n| n != total)
+            || (self.snapshot.is_some() && self.snapshot != snapshot)
+        {
+            return Err(invalid());
+        }
+        let more = match page.get("next_offset") {
+            Some(Value::Null) if end == total => false,
+            Some(n)
+                if snapshot.is_some()
+                    && !rows.is_empty()
+                    && end < total
+                    && n.as_u64() == Some(end as u64) =>
+            {
+                true
+            }
+            _ => return Err(invalid()),
+        };
+        self.snapshot = snapshot;
+        self.total = Some(total);
+        self.partial |= page["partial"] == true;
+        self.rows.extend(rows);
+        if more {
+            Ok(None)
+        } else {
+            page["sessions"] = Value::Array(std::mem::take(&mut self.rows));
+            Ok(Some(page))
+        }
+    }
+}
+
+struct Selection {
+    row: Row,
+    from_search: bool,
+    name: String,
+    focus: bool,
+}
+
+pub(super) struct Reveal {
+    session: String,
+    turn: String,
+    role: Option<String>,
+    journal_n: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Library {
+    marks: Marks,
+    index: Index,
+    filter: Filter,
+    recent: Arc<[Row]>,
+    results: Arc<[Row]>,
+    generation: u64,
+    partial_history: bool,
+    partial_search: bool,
+    metadata: Option<Request>,
+    matches: Option<Request>,
+    refresh: bool,
+    due: Option<f64>,
+    focus: bool,
+    cursor: Option<usize>,
+    // Retain a selected search result by identity across a daemon handoff.
+    // The full-text page can arrive after the refreshed title-only list.
+    inspected: Option<String>,
+    scroll_to_cursor: bool,
+    selection: Option<Selection>,
+    notice: String,
+    unavailable: bool,
+    pub(super) reveal: Option<Reveal>,
+}
+
+impl Library {
+    pub(super) fn focus_search(&mut self) {
+        self.focus = true;
+    }
+
+    pub(super) fn load_marks(&mut self, prefs: Option<PathBuf>) {
+        match Marks::load(prefs) {
+            Ok(marks) => self.marks = marks,
+            Err(_) => self.unavailable = true,
+        }
+    }
+
+    pub(super) fn has_history(&self) -> bool {
+        !self.recent.is_empty()
+    }
+
+    pub(super) fn title(&self, sid: &str) -> Option<&str> {
+        self.marks.get(sid).title.as_deref().or_else(|| {
+            self.recent
+                .iter()
+                .find(|r| r.id == sid)
+                .map(|row| row.title.as_str())
+        })
+    }
+
+    pub(super) fn sync_drafts(
+        &mut self,
+        drafts: &BTreeMap<String, String>,
+        scopes: &BTreeMap<String, Option<PathBuf>>,
+    ) {
+        self.index.set_drafts(drafts, scopes);
+        self.rebuild();
+    }
+
+    /// Keep sorting and accent normalization off the per-frame drawing path.
+    fn rebuild(&mut self) {
+        self.recent = self.index.rows(&self.marks, &Filter::default()).into();
+        self.update_results();
+    }
+
+    fn update_results(&mut self) {
+        let selected = self.cursor.and_then(|i| self.results.get(i));
+        let next: Arc<[Row]> = if self.filter == Filter::default() {
+            self.recent.clone()
+        } else {
+            self.index.rows(&self.marks, &self.filter).into()
+        };
+        if let Some(at) = self
+            .inspected
+            .as_ref()
+            .and_then(|id| next.iter().position(|row| row.id == *id))
+        {
+            self.scroll_to_cursor |= self.cursor != Some(at);
+            self.cursor = Some(at);
+        } else if let Some(cursor) = &mut self.cursor {
+            let at = selected
+                .and_then(|item| next.iter().position(|row| row.id == item.id))
+                .unwrap_or_else(|| (*cursor).min(next.len().saturating_sub(1)));
+            self.scroll_to_cursor |= at != *cursor;
+            *cursor = at;
+        }
+        self.results = next;
+    }
+
+    fn changed(&mut self, now: f64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.index.clear_hits();
+        self.partial_search = false;
+        self.notice.clear();
+        self.inspected = None;
+        self.cursor = None;
+        self.scroll_to_cursor = true;
+        self.due = (!self.filter.query.trim().is_empty()).then_some(now + DEBOUNCE);
+        self.update_results();
+        self.cursor = self.due.map(|_| 0);
+    }
+
+    fn loading(&self) -> bool {
+        self.metadata.is_some() || self.matches.is_some() || self.due.is_some()
+    }
+
+    fn incomplete(&self) -> bool {
+        self.partial_history || self.partial_search
+    }
+
+    pub(super) fn reset_requests(&mut self) {
+        self.metadata = None;
+        self.matches = None;
+        self.refresh = false;
+        self.notice.clear();
+        self.due = None;
+        self.index.clear_hits();
+        self.partial_search = false;
+        self.update_results();
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.reset_requests();
+        self.reveal = None;
+    }
+
+    fn publish(&mut self, request: &Request, page: &Value) {
+        if request.query.is_empty() {
+            self.partial_history = request.partial;
+        } else {
+            self.partial_search = request.partial;
+        }
+        let links = page["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| Some((row["session_id"].as_str()?, row["continued_from"].as_str()?)));
+        if self.marks.inherit_all(links).is_err() {
+            self.unavailable = true;
+        }
+        self.index.merge(page, &request.query, false);
+        if request.query.is_empty() {
+            self.rebuild();
+        } else {
+            self.update_results();
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn can_return_to_results(&self) -> bool {
+        let current = if self.session.is_empty() {
+            &self.scratch
+        } else {
+            &self.session
+        };
+        self.panel.is_none()
+            && self.scope.pending.is_none()
+            && self.opening.is_none()
+            && !self.library.filter.query.trim().is_empty()
+            && self.library.inspected.as_ref() == Some(current)
+    }
+
+    pub(super) fn return_to_results(&mut self) {
+        if self.can_return_to_results() {
+            self.open_library();
+        }
+    }
+
+    fn can_retry_library(&self) -> bool {
+        self.panel == Some(Panel::History)
+            && self.online
+            && !self.library.unavailable
+            && !self.library.loading()
+            && (self.library.incomplete() || !self.library.notice.is_empty())
+    }
+
+    fn retry_library(&mut self) {
+        if self.can_retry_library() {
+            self.library.focus_search();
+            self.refresh_sessions();
+        }
+    }
+
+    pub(super) fn open_library(&mut self) {
+        if self.library.filter.query.is_empty() {
+            self.library.cursor = None;
+        }
+        self.library.scroll_to_cursor = true;
+        self.panel = Some(Panel::History);
+        self.library.focus = true;
+        self.library.selection = None;
+        self.refresh_sessions();
+    }
+
+    /// One metadata and one search request at most. A burst of completed
+    /// turns invalidates the first page once rather than queuing an RPC per row.
+    pub(super) fn refresh_sessions(&mut self) {
+        if !self.online {
+            return;
+        }
+        if self.library.metadata.is_some() {
+            self.library.refresh = true;
+            return;
+        }
+        self.library.refresh = false;
+        if self.library.marks.reload().is_err() {
+            self.library.unavailable = true;
+        }
+        self.library.notice.clear();
+        self.library.generation = self.library.generation.wrapping_add(1);
+        self.fetch_page(Request::default());
+        if !self.library.filter.query.trim().is_empty() {
+            self.library.due = Some(0.);
+        }
+    }
+
+    fn fetch_page(&mut self, mut request: Request) {
+        let params = json!({"query":request.query, "offset":request.rows.len(),
+            "limit":PAGE, "snapshot":request.snapshot});
+        match self.bridge.request("library", params) {
+            Ok(id) => {
+                request.id = id;
+                let slot = if request.query.is_empty() {
+                    &mut self.library.metadata
+                } else {
+                    &mut self.library.matches
+                };
+                *slot = Some(request);
+            }
+            Err(message) => self.library.notice = message,
+        }
+    }
+
+    pub(super) fn poll_library(&mut self, ctx: &Context) {
+        if !self.online
+            || self.panel != Some(Panel::History)
+            || self.library.matches.is_some()
+            || self.library.metadata.is_some()
+        {
+            return;
+        }
+        if let Some(at) = self.library.due {
+            let time = ctx.input(|i| i.time);
+            if time < at {
+                ctx.request_repaint_after(Duration::from_secs_f64(at - time));
+                return;
+            }
+            self.library.due = None;
+            let query = self.library.filter.query.trim().to_owned();
+            if !query.is_empty() {
+                self.fetch_page(Request {
+                    query,
+                    generation: self.library.generation,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    pub(super) fn library_reply(&mut self, id: u64, result: Result<Value, String>) {
+        let lib = &mut self.library;
+        let meta = lib.metadata.as_ref().is_some_and(|p| p.id == id);
+        let mut request = if meta {
+            let request = lib.metadata.take().unwrap();
+            if lib.refresh {
+                self.refresh_sessions();
+                return;
+            }
+            request
+        } else if lib.matches.as_ref().is_some_and(|p| p.id == id) {
+            let request = lib.matches.take().unwrap();
+            if request.generation != lib.generation || request.query != lib.filter.query.trim() {
+                return;
+            }
+            request
+        } else {
+            return;
+        };
+        let page = match result {
+            Ok(page) => page,
+            Err(message) => {
+                lib.notice = message;
+                return;
+            }
+        };
+        if page["stale"] == true {
+            if request.retried {
+                lib.notice = tr("Some conversations could not be loaded.").to_owned();
+            } else {
+                self.fetch_page(Request {
+                    query: request.query,
+                    generation: request.generation,
+                    retried: true,
+                    ..Default::default()
+                });
+            }
+            return;
+        }
+        let page = match request.stage(page) {
+            Ok(Some(page)) => page,
+            Ok(None) => {
+                self.fetch_page(request);
+                return;
+            }
+            Err(message) => {
+                lib.notice = message;
+                return;
+            }
+        };
+        lib.publish(&request, &page);
+        if meta {
+            let cwd = json!(self.project);
+            self.sessions = page["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["cwd"] == cwd)
+                .take(PAGE)
+                .cloned()
+                .collect();
+        }
+    }
+
+    fn select_result(&mut self, ctx: &Context, row: &Row) {
+        if !self.can_navigate() {
+            return;
+        }
+        self.library.inspected = (self.panel == Some(Panel::History)
+            && !self.library.filter.query.trim().is_empty())
+        .then(|| row.id.clone());
+        self.library.reveal = row.turn_id.as_ref().map(|turn| Reveal {
+            session: row.id.clone(),
+            turn: turn.clone(),
+            role: row.match_role.clone(),
+            journal_n: row.match_journal_n,
+        });
+        self.resume(ctx, &row.id, row.cwd.clone());
+    }
+
+    pub(super) fn reveal_match(&mut self) {
+        if let Some(hit) = self
+            .library
+            .reveal
+            .take()
+            .filter(|hit| hit.session == self.session)
+        {
+            if !self
+                .conversation
+                .reveal_turn(&hit.turn, hit.role.as_deref(), hit.journal_n)
+            {
+                self.error =
+                    tr("This conversation changed. Search again to find the message.").into();
+            }
+        }
+    }
+}

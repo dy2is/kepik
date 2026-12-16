@@ -245,7 +245,9 @@ impl super::Engine {
 
         // Both children share the parent's open directory, never a new lookup
         // of a path. A read-only child gets a narrower tool host, not a new root.
-        let files = project_files.unwrap_or_else(|| self._fs.clone());
+        let files = project_files
+            .or_else(|| self.workspace_files.clone())
+            .ok_or_else(|| std::io::Error::other("Subagents require a project."))?;
         let workspace = files.workspace_root();
         let child_sid = child_session_id(&parent_sid, turn_id, spawned_handles + 1);
         let child_journal = Journal::create_session(

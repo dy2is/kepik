@@ -1,19 +1,50 @@
 use super::*;
-use design::{bold, control, icon, Kind};
-use egui_phosphor::regular as ic;
+use crate::design::icons as ic;
+use design::{control, icon, Kind};
+
+mod outgoing;
+pub(super) use outgoing::Outgoing;
+
+#[cfg(test)]
+mod key_entry;
+
+const KEY_FIELD: &str = "settings-api-key";
+
+pub(super) fn clear_key_field(ctx: &Context) {
+    // Removing the backing string alone leaves the undo history in egui.
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(Id::new(KEY_FIELD)));
+}
+
+fn begin_entry(ctx: &Context, secret: bool) -> bool {
+    let opening = ctx
+        .data_mut(|d| d.remove_temp::<bool>(Id::new("account-entry-focus")))
+        .is_some();
+    if opening && secret {
+        // Reset before constructing the field, including after an interruption.
+        clear_key_field(ctx);
+    }
+    opening
+}
 
 pub(super) fn group(ui: &mut Ui, t: Theme, f: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(t.container)
-        .inner_margin(Margin::symmetric(16, 10))
-        .corner_radius(22)
+        .inner_margin(Margin::symmetric(16, 12))
+        .corner_radius(design::shape::LARGE_PLUS)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             f(ui);
         });
 }
 pub(super) fn subtitle(ui: &mut Ui, t: Theme, text: &str) {
-    ui.label(RichText::new(text).size(14.).color(t.muted));
+    ui.add(
+        Label::new(
+            RichText::new(text)
+                .font(design::type_scale::body_medium())
+                .color(t.muted),
+        )
+        .wrap(),
+    );
 }
 pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
     control(
@@ -22,7 +53,7 @@ pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
         icon,
         label,
         Kind::Plain,
-        vec2(ui.available_width(), 46.),
+        vec2(ui.available_width(), 48.),
     )
     .clicked()
 }
@@ -92,6 +123,14 @@ fn transition(ctx: &Context, page: Id, depth: u8, enabled: bool) -> PageMotion {
 
 impl Desktop {
     fn back(&mut self) {
+        if self.panel == Some(Panel::Grant) {
+            self.cancel_grant();
+            return;
+        }
+        if self.panel == Some(Panel::Rename) {
+            self.cancel_rename();
+            return;
+        }
         if self.panel == Some(Panel::Models)
             && self.picker.source.is_some()
             && self.accounts.request.is_none()
@@ -112,11 +151,16 @@ impl Desktop {
                 self.accounts.message.clear();
                 return;
             }
-            self.panel = Some(if self.from_picker {
-                Panel::Models
+            self.panel = if self.from_picker {
+                if self.model_sources().is_empty() {
+                    self.focus = true;
+                    None
+                } else {
+                    Some(Panel::Models)
+                }
             } else {
-                Panel::Settings
-            });
+                Some(Panel::Settings)
+            };
             self.from_picker = false;
             return;
         }
@@ -136,6 +180,7 @@ impl Desktop {
         self.focus = true;
     }
     pub fn modal(&mut self, ctx: &Context) {
+        let editing_key = matches!(self.accounts.entry, Some(Entry::Key(_)));
         let reveal = chrome::reveal(
             ctx,
             "dialog-motion",
@@ -143,25 +188,72 @@ impl Desktop {
             self.theme.motion,
         );
         let k = reveal.opacity;
-        if self.panel.is_some() {
-            self.closing_panel = self.panel;
+        if self.panel != Some(Panel::Rename) {
+            self.finish_rename();
         }
-        if k <= 0.001 && self.panel.is_none() {
-            self.closing_panel = None;
-            ctx.data_mut(|d| d.remove::<PageChange>(Id::new("settings-fade")));
-        }
-        let Some(panel) = self.panel.or(self.closing_panel) else {
+        let Some(panel) = self.panel else {
+            if editing_key {
+                self.accounts.entry = None;
+                clear_key_field(ctx);
+            }
+            if k <= 0.001 || !self.theme.motion {
+                self.outgoing = None;
+                ctx.data_mut(|d| d.remove::<PageChange>(Id::new("settings-fade")));
+            } else if let Some(last) = &self.outgoing {
+                last.paint(ctx, reveal);
+            }
             return;
         };
         let t = self.theme;
-        let width = ctx.screen_rect().width();
-        let w = (width - 90.).clamp(340., 520.).min((width - 60.).max(260.));
-        let h = (ctx.screen_rect().height() - 162.).clamp(236., 620.);
+        let view = ctx.screen_rect();
+        let short = matches!(
+            panel,
+            Panel::Exit | Panel::Rename | Panel::Grant | Panel::Folder
+        );
+        let full = !short && view.width() < 600.;
+        let padding = if full {
+            16
+        } else if view.width() < 600. {
+            18
+        } else {
+            24
+        };
+        let limit = match panel {
+            Panel::History => 720.,
+            Panel::Grant | Panel::Exit | Panel::Folder | Panel::Rename => 448.,
+            _ => 540.,
+        };
+        let margin = if full {
+            0.
+        } else if view.width() < 600. {
+            12.
+        } else {
+            24.
+        };
+        let w = (view.width() - 2. * (padding as f32 + margin))
+            .clamp(240., if full { 600. } else { limit });
+        let h = (view.height() - 2. * (padding as f32 + margin) - 64.)
+            .clamp(188., if full { view.height().max(188.) } else { 658. });
         let frame = Frame::NONE
-            .corner_radius((16. + 12. * reveal.position).round() as u8)
+            .corner_radius(if full {
+                0
+            } else {
+                (16. + 12. * reveal.position).round() as u8
+            })
             .fill(t.surface.gamma_multiply(k))
-            .inner_margin(22);
-        let id = Id::new("preferences");
+            .stroke(if t.dark && !full {
+                Stroke::new(1_f32, t.outline.gamma_multiply(k))
+            } else {
+                Stroke::NONE
+            })
+            .inner_margin(padding - i8::from(t.dark && !full));
+        // A geometry change is still the same task. Keep text selection,
+        // scroll memory and keyboard focus at the compact breakpoint.
+        let id = Id::new((
+            "preferences",
+            short.then_some(panel),
+            panel == Panel::History,
+        ));
         let offset = vec2(0., (1. - reveal.position) * 24.);
         let depth = match panel {
             Panel::Settings | Panel::Help | Panel::History | Panel::Exit | Panel::Effort => 0,
@@ -180,15 +272,12 @@ impl Desktop {
                     .fade_in(false)
                     .anchor(Align2::CENTER_CENTER, offset),
             )
-            .backdrop_color(Color32::from_black_alpha((125. * k) as u8))
+            .backdrop_color(t.scrim.gamma_multiply(0.32 * k))
             .frame(frame)
             .show(ctx, |ui| {
-                if self.panel.is_none() {
-                    ui.disable();
-                }
                 ui.set_opacity(k);
                 ui.set_width(w);
-                if panel != Panel::Exit {
+                if !short {
                     ui.set_height(h + 64.);
                 }
                 let bounds = ui.max_rect();
@@ -204,8 +293,21 @@ impl Desktop {
         if modal.should_close() && self.panel == Some(panel) {
             self.back();
         }
+        self.outgoing = self.theme.motion.then(|| {
+            Outgoing::record(
+                ctx,
+                panel,
+                modal.response.layer_id,
+                offset,
+                k,
+                self.outgoing.take(),
+            )
+        });
         if self.panel != Some(Panel::Accounts) {
             self.accounts.entry = None;
+        }
+        if editing_key && !matches!(self.accounts.entry, Some(Entry::Key(_))) {
+            clear_key_field(ctx);
         }
     }
     fn panel_header(&mut self, ui: &mut Ui, panel: Panel, w: f32) {
@@ -224,6 +326,9 @@ impl Desktop {
             Panel::Effort => tr("Reasoning effort"),
             Panel::History => tr("Conversations"),
             Panel::Exit => tr("Close Kepik?"),
+            Panel::Grant => self.grant_title(),
+            Panel::Rename => tr("Rename conversation"),
+            Panel::Folder => tr("Current folder"),
         };
         ui.horizontal(|ui| {
             let nested = matches!(
@@ -233,17 +338,39 @@ impl Desktop {
             if nested && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
                 self.back();
             }
-            let font = bold(if w < 405. { 19. } else { 24. });
-            let title = design::elide(ui.painter(), name, font.clone(), ui.available_width() - 48.);
+            let mut font = design::type_scale::emphasized(if w < 395. {
+                design::type_scale::title_large()
+            } else {
+                design::type_scale::headline_small()
+            });
+            let available = (ui.available_width() - 48.).max(1.);
+            if w < 395.
+                && font.size > design::type_scale::title_medium().size
+                && ui
+                    .painter()
+                    .layout_no_wrap(name.into(), font.clone(), t.text)
+                    .size()
+                    .x
+                    > available
+            {
+                font = design::type_scale::emphasized(design::type_scale::title_medium());
+            }
+            let title = design::elide(ui.painter(), name, font.clone(), available);
             let truncated = title != name;
             let heading = ui.label(RichText::new(title).font(font));
             if truncated {
+                ui.ctx()
+                    .accesskit_node_builder(heading.id, |node| node.set_value(name));
                 heading.on_hover_text(name);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon(ui, t, ic::X, tr("Close")).clicked() {
-                    self.panel = None;
-                    self.focus = true;
+                    if matches!(panel, Panel::Grant | Panel::Rename) {
+                        self.back();
+                    } else {
+                        self.panel = None;
+                        self.focus = true;
+                    }
                 }
             });
         });
@@ -264,6 +391,7 @@ impl Desktop {
                 ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
                 ScrollArea::vertical()
                     .id_salt(page)
+                    .animated(t.motion)
                     .max_height(h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| match panel {
@@ -278,9 +406,27 @@ impl Desktop {
             Panel::Models => self.model_picker(ui),
             Panel::Accounts => self.connections(ui, h),
 
-            Panel::History => {
-                self.search(ui);
-                self.history(ui, h - 78.);
+            Panel::History if self.archive_height(ui.ctx()) >= 0.5 => {
+                let height = self.archive_height(ui.ctx());
+                let mut results = ui.available_rect_before_wrap();
+                let mut footer = results;
+                results.max.y -= height;
+                footer.min.y = results.bottom() + 8.;
+                ui.scope_builder(UiBuilder::new().max_rect(results), |ui| {
+                    self.search_view(ui, results.height())
+                });
+                self.archive_bar(ui, footer, height);
+            }
+            Panel::History => self.search_view(ui, h),
+            Panel::Grant => self.grant(ui, h),
+            Panel::Rename => self.rename(ui),
+            Panel::Folder => {
+                ScrollArea::vertical()
+                    .id_salt(page)
+                    .animated(t.motion)
+                    .max_height(h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.folder_actions(ui));
             }
             Panel::Exit => {
                 ui.label(tr("Closing stops active work and discards unsent drafts. Saved conversations stay on this device."));
@@ -302,11 +448,7 @@ impl Desktop {
     fn connections(&mut self, ui: &mut Ui, h: f32) {
         let t = self.theme;
         if !self.online {
-            subtitle(
-                ui,
-                t,
-                tr("Reconnect to the project before managing accounts."),
-            );
+            subtitle(ui, t, tr("Reconnect to Kepik before managing accounts."));
             return;
         }
         if let Some((_, op)) = &self.accounts.request {
@@ -334,7 +476,13 @@ impl Desktop {
                 .find(|p| p.id == self.accounts.provider)
                 .map(|p| p.label)
                 .unwrap_or_default();
-            ui.label(RichText::new(provider_label).font(bold(18.)));
+            let submit = ScrollArea::vertical()
+                .id_salt(("credentials", &self.accounts.provider, secret))
+                .animated(t.motion)
+                .max_height(h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+            ui.label(RichText::new(provider_label).font(design::type_scale::emphasized(design::type_scale::title_medium())));
             if let Some(metadata) = plan {
                 subtitle(ui,t,tr("Use the dedicated plan key. Check your plan’s overage settings before use."));
                 if self.accounts.provider == "minimax-plan" {
@@ -354,26 +502,38 @@ impl Desktop {
                     ui.hyperlink_to(tr("Manage plan"), link);
                 }
             }
+            let label = if !secret {
+                tr("Exact model ID")
+            } else if plan.is_some() {
+                tr("Plan key")
+            } else {
+                tr("API key")
+            };
+            ui.add_space(6.);
+            let caption = ui.label(RichText::new(label).font(design::type_scale::label_large()).color(t.primary));
+            let opening = begin_entry(ui.ctx(), secret);
             let field = ui.add(
                 TextEdit::singleline(value)
-                    .password(secret)
-                    .hint_text(if secret {
-                        if plan.is_some() {
-                            tr("Plan key")
-                        } else {
-                            tr("API key")
-                        }
+                    .id(if secret {
+                        Id::new(KEY_FIELD)
                     } else {
-                        tr("Exact model ID")
+                        Id::new(("manual-model", &self.accounts.provider))
                     })
+                    .password(secret)
+                    .font(design::type_scale::body_large())
+                    .margin(Margin::symmetric(14, 14))
                     .desired_width(ui.available_width()),
-            );
+            ).labelled_by(caption.id);
+            if opening {
+                field.request_focus();
+                field.scroll_to_me(None);
+            }
             if secret {
                 subtitle(ui,t,tr("Your Windows profile protects saved keys. If encryption is unavailable, the key stays in memory for this session."));
             }
             let valid = !value.trim().is_empty();
-            let submit = ui
-                .add_enabled_ui(valid, |ui| {
+            ui.add_space(6.);
+            ui.add_enabled_ui(valid, |ui| {
                     control(
                         ui,
                         t,
@@ -384,12 +544,13 @@ impl Desktop {
                             tr("Select model")
                         },
                         Kind::Primary,
-                        vec2(165., 46.),
+                        vec2(ui.available_width(), 48.),
                     )
                 })
                 .inner
                 .clicked()
-                || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+            }).inner;
             if submit {
                 let v = value.trim().to_owned();
                 self.accounts.entry = None;
@@ -415,148 +576,36 @@ impl Desktop {
         } else {
             tr("Search providers")
         };
-        ui.add(
-            TextEdit::singleline(&mut self.accounts.query)
-                .hint_text(hint)
-                .desired_width(ui.available_width())
-                .margin(Margin::symmetric(14, 11)),
-        );
+        preferences::search(ui, t, &mut self.accounts.query, hint);
         let query = self.accounts.query.trim().to_lowercase();
         let mut choice = None;
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
         ScrollArea::vertical()
-            .id_salt(("list", choosing))
+            .id_salt(("list", choosing, self.accounts.filter, &query))
+            .animated(t.motion)
             .max_height((ui.available_height() - 4.).min(h - 52.).max(96.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut count = 0;
                 if choosing {
-                    for model in &self.accounts.models {
-                        let Some(id) = model["id"].as_str() else {
-                            continue;
-                        };
-                        let name = model["label"].as_str().unwrap_or(id);
-                        if !format!("{id} {name}").to_lowercase().contains(&query) {
-                            continue;
-                        }
-                        count += 1;
-                        if control(
-                            ui,
-                            t,
-                            ic::CPU,
-                            name,
-                            Kind::Plain,
-                            vec2(ui.available_width(), 44.),
-                        )
-                        .on_hover_text(id)
-                        .clicked()
-                        {
-                            choice = Some(
-                                json!({"op":"start","provider":self.accounts.provider,"model":id}),
-                            );
-                        }
+                    if let Some(id) = self.model_catalog(ui, &self.accounts.provider, &query, &[]) {
+                        choice = Some(
+                            json!({"op":"start","provider":self.accounts.provider,"model":id}),
+                        );
                     }
-                } else {
-                    for p in providers(&self.accounts.info) {
-                        let plan =
-                            p.id == "chatgpt" || plan_info(&self.accounts.info, &p.id).is_some();
-                        let connected = has(&self.accounts.info, "keys", &p.id)
-                            || has(&self.accounts.info, "saved", &p.id)
-                            || matches!(p.id.as_str(), "usage" | "logout" | "forget_router")
-                            || (p.id == "chatgpt" && self.accounts.info["connected"] == true)
-                            || (p.id == "openrouter" && self.accounts.info["router"] == true);
-                        if (self.accounts.filter == 1 && !plan)
-                            || (self.accounts.filter == 2 && !connected)
-                        {
-                            continue;
-                        }
-                        if !format!("{} {}", p.id, p.label)
-                            .to_lowercase()
-                            .contains(&query)
-                        {
-                            continue;
-                        }
-                        count += 1;
-                        let id = p.id;
-                        let saved = has(&self.accounts.info, "saved", &id);
-                        let keyed = p.key && !has(&self.accounts.info, "keys", &id);
-                        let right = usize::from(saved)
-                            + usize::from(p.key && !keyed)
-                            + usize::from(p.manual && !keyed);
-                        let w = ui.available_width() - 48. * right as f32;
-                        ui.push_id(&id, |ui| {
-                            ui.horizontal(|ui| {
-                                let (rect, response) =
-                                    ui.allocate_exact_size(vec2(w, 60.), Sense::click());
-                                let painter = ui.painter();
-                                let hover = response.hovered() || response.has_focus();
-                                painter.rect_filled(
-                                    rect,
-                                    14,
-                                    if hover { t.high } else { t.container },
-                                );
-                                models::mark(ui, t, &id, rect.left_center() + vec2(23., 0.));
-                                let width = w - 59.;
-                                painter.text(
-                                    rect.left_top() + vec2(45., 9.),
-                                    Align2::LEFT_TOP,
-                                    design::elide(painter, &p.label, bold(16.), width),
-                                    bold(16.),
-                                    t.text,
-                                );
-                                let detail = if keyed {
-                                    format!("{}   ·   {}", tr("Add key"), p.detail)
-                                } else {
-                                    p.detail
-                                };
-                                painter.text(
-                                    rect.left_top() + vec2(45., 32.),
-                                    Align2::LEFT_TOP,
-                                    design::elide(
-                                        painter,
-                                        &detail,
-                                        FontId::proportional(13.5),
-                                        width,
-                                    ),
-                                    FontId::proportional(13.5),
-                                    t.muted,
-                                );
-                                if id != "zai"
-                                    && response
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(detail)
-                                        .clicked()
-                                {
-                                    self.accounts.provider = id.clone();
-                                    if keyed {
-                                        self.accounts.entry = Some(Entry::Key(String::new()));
-                                    } else {
-                                        choice = Some(json!({"op":"connect","provider":id}));
-                                    }
-                                }
-                                if p.key
-                                    && !keyed
-                                    && icon(ui, t, ic::KEY, tr("Change key")).clicked()
-                                {
-                                    self.accounts.provider = id.clone();
-                                    self.accounts.entry = Some(Entry::Key(String::new()));
-                                }
-                                if p.manual
-                                    && !keyed
-                                    && icon(ui, t, ic::PENCIL, tr("Enter a model ID")).clicked()
-                                {
-                                    self.accounts.provider = id.clone();
-                                    self.accounts.entry = Some(Entry::Model(String::new()));
-                                }
-                                if saved && icon(ui, t, ic::TRASH, tr("Forget saved key")).clicked()
-                                {
-                                    choice = Some(json!({"op":"forget_key","provider":id}));
-                                }
-                            });
-                        });
-                    }
+                    return;
                 }
-                if count == 0 {
+                let rows = visible_providers(&self.accounts.info, self.accounts.filter, &query);
+                if rows.is_empty() {
                     subtitle(ui, t, tr("No matches. Try a shorter name."));
+                }
+                ui.spacing_mut().item_spacing.y = design::shape::GAP;
+                for (i, provider) in rows.iter().enumerate() {
+                    let edges = (i == 0, i + 1 == rows.len());
+                    ui.push_id(&provider.id, |ui| {
+                        if let Some(op) = provider_row(ui, t, &mut self.accounts, provider, edges) {
+                            choice = Some(op);
+                        }
+                    });
                 }
             });
         if let Some(request) = choice {
@@ -567,6 +616,148 @@ impl Desktop {
             }
         }
     }
+}
+
+fn visible_providers(info: &Value, filter: u8, query: &str) -> Vec<Provider> {
+    providers(info)
+        .into_iter()
+        .filter(|p| {
+            let plan = p.id == "chatgpt" || plan_info(info, &p.id).is_some();
+            let connected = has(info, "keys", &p.id)
+                || has(info, "saved", &p.id)
+                || matches!(p.id.as_str(), "usage" | "logout" | "forget_router")
+                || (p.id == "chatgpt" && info["connected"] == true)
+                || (p.id == "openrouter" && info["router"] == true);
+            (filter != 1 || plan)
+                && (filter != 2 || connected)
+                && format!("{} {}", p.id, p.label)
+                    .to_lowercase()
+                    .contains(query)
+        })
+        .collect()
+}
+
+fn provider_row(
+    ui: &mut Ui,
+    t: Theme,
+    accounts: &mut Accounts,
+    p: &Provider,
+    edges: (bool, bool),
+) -> Option<Value> {
+    let id = p.id.as_str();
+    let saved = has(&accounts.info, "saved", id);
+    let keyed = p.key && !has(&accounts.info, "keys", id);
+    enum Secondary {
+        Key,
+        Model,
+        Forget,
+    }
+    let actions = [
+        (p.key && !keyed, Secondary::Key, ic::KEY, tr("Change key")),
+        (
+            p.manual && !keyed,
+            Secondary::Model,
+            ic::PENCIL,
+            tr("Enter a model ID"),
+        ),
+        (saved, Secondary::Forget, ic::TRASH, tr("Forget saved key")),
+    ];
+    let count = actions.iter().filter(|(show, ..)| *show).count();
+    let ctx = ui.ctx().clone();
+    let edit = |accounts: &mut Accounts, entry| {
+        accounts.provider = p.id.clone();
+        accounts.entry = Some(entry);
+        ctx.data_mut(|d| d.insert_temp(Id::new("account-entry-focus"), true));
+    };
+    if id == "zai" {
+        // A discontinued provider can only be removed.
+        subtitle(ui, t, &format!("{} · {}", p.label, p.detail));
+    } else {
+        let detail = if keyed {
+            format!("{} · {}", tr("Add key"), p.detail)
+        } else if p.key {
+            format!("{} · {}", tr("Key available"), p.detail)
+        } else {
+            p.detail.clone()
+        };
+        let item = preferences::Item {
+            title: &p.label,
+            detail: &detail,
+            selected: None,
+        };
+        let response = item.show(
+            ui,
+            t,
+            (edges.0, edges.1 && count == 0),
+            |ui, center, active| {
+                let glyph = match id {
+                    "usage" => Some(ic::ARROW_SQUARE_OUT),
+                    "logout" | "forget_router" => Some(ic::TRASH),
+                    _ => None,
+                };
+                if let Some(glyph) = glyph {
+                    let font = if active {
+                        design::filled_symbol(24.)
+                    } else {
+                        design::symbol(24.)
+                    };
+                    ui.painter()
+                        .text(center, Align2::CENTER_CENTER, glyph, font, t.muted);
+                } else {
+                    models::mark(ui, t, id, center);
+                }
+            },
+        );
+        if response.clicked() {
+            if keyed {
+                edit(accounts, Entry::Key(String::new()));
+            } else {
+                accounts.provider = p.id.clone();
+                return Some(json!({"op":"connect","provider":id}));
+            }
+        }
+    }
+    let mut op = None;
+    if count > 0 {
+        // Keep secondary actions outside the navigation hit target. A narrow
+        // dialog still leaves the entire provider name and key source legible.
+        Frame::NONE
+            .fill(t.base)
+            .corner_radius(design::shape::list(false, edges.1, 0., 0.))
+            .inner_margin(4)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = design::shape::GAP;
+                    let width = (ui.available_width() - design::shape::GAP * (count - 1) as f32)
+                        / count as f32;
+                    for (_, action, glyph, name) in actions.into_iter().filter(|(show, ..)| *show) {
+                        let label = format!("{name} · {}", p.label);
+                        let size = vec2(width, 40.);
+                        let w = ui
+                            .painter()
+                            .layout_no_wrap(name.into(), FontId::proportional(15.), t.text)
+                            .size()
+                            .x;
+                        let response = if w + 44. <= width {
+                            control(ui, t, glyph, name, Kind::Plain, size).on_hover_text(label)
+                        } else {
+                            design::icon_button(ui, t, glyph, &label, Kind::Plain, size)
+                        };
+                        if response.clicked() {
+                            match action {
+                                Secondary::Key => edit(accounts, Entry::Key(String::new())),
+                                Secondary::Model => edit(accounts, Entry::Model(String::new())),
+                                Secondary::Forget => {
+                                    op = Some(json!({"op":"forget_key","provider":id}))
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+    }
+    op
 }
 
 fn plan_info<'a>(info: &'a Value, id: &str) -> Option<&'a Value> {
@@ -707,6 +898,81 @@ mod tests {
         assert!(!rows.iter().any(|p| p.id == "forget_router"));
         assert!(rows.iter().any(|p| p.id == "go" && p.manual && p.key));
         assert!(!rows.iter().any(|p| p.id == "chatgpt" && p.key));
+    }
+
+    #[test]
+    fn account_filters_retain_only_available_actions_and_search_provider_ids() {
+        let info = json!({"connected":false,"keys":["openai","work"],"saved":["work"],
+            "presets":[{"id":"work","label":"A coding plan","origin":"fixture","plan":true}]});
+        let ids = |filter, query: &str| {
+            visible_providers(&info, filter, query)
+                .into_iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(1, ""), ["chatgpt", "work"]);
+        assert_eq!(ids(2, ""), ["openai", "work"]);
+        assert_eq!(ids(2, "work"), ["work"]);
+        assert!(ids(1, "openai").is_empty());
+        assert!(ids(0, "logout").is_empty());
+    }
+
+    #[test]
+    fn a_saved_provider_keeps_three_secondary_actions_off_the_main_click_target() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let t = Theme::new(Color32::BLUE, false, false);
+        t.apply(&ctx);
+        let mut accounts = Accounts {
+            info: json!({"keys":["work"], "saved":["work"],
+                "presets":[{"id":"work","label":"Un fournisseur de modèles","origin":"https://example.test/api"}]}),
+            ..Default::default()
+        };
+        let provider = visible_providers(&accounts.info, 2, "work").pop().unwrap();
+        let mut point = Pos2::ZERO;
+        for click in [false, true] {
+            let mut input = RawInput::default();
+            if click {
+                input.events.push(Event::PointerMoved(point));
+                for pressed in [true, false] {
+                    input.events.push(Event::PointerButton {
+                        pos: point,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            let output = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut body = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(Rect::from_min_size(ui.max_rect().min, vec2(344., 260.))),
+                    );
+                    let ui = &mut body;
+                    let op = provider_row(ui, t, &mut accounts, &provider, (true, true));
+                    assert!(op.is_none());
+                    assert!(ui.min_rect().width() <= 344.5, "{:?}", ui.min_rect());
+                });
+            });
+            let center = |icon: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(txt) if txt.galley.job.text == icon => {
+                            Some(txt.pos + txt.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .expect("visible account action")
+            };
+            point = center(ic::KEY);
+            assert!(point.x + 40. < center(ic::PENCIL).x);
+            assert!(center(ic::PENCIL).x + 40. < center(ic::TRASH).x);
+        }
+        assert_eq!(accounts.provider, "work");
+        assert!(matches!(accounts.entry, Some(Entry::Key(_))));
     }
 }
 

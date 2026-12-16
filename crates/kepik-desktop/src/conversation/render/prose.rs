@@ -1,9 +1,9 @@
 //! Render selectable Markdown. Keep tool output and user input literal.
-use super::{bold, copy, elide, label, tr, Ink, Theme};
+use super::{copy, elide, label, rail, shape, tr, ty, Ink, Theme};
 use egui::{
     cache::{ComputerMut, FrameCache},
     text::LayoutJob,
-    vec2, Align, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui,
+    vec2, Align, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea, Ui,
 };
 use pulldown_cmark::Alignment;
 use std::sync::Arc;
@@ -45,7 +45,7 @@ impl From<Theme> for Palette {
             text: t.text,
             primary: t.primary,
             muted: t.muted,
-            container: t.container,
+            container: t.raised,
         }
     }
 }
@@ -111,8 +111,7 @@ fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {
             .rect;
         if block.quotes > 0 && inset > 6 {
             let x = rect.left() + inset as f32 - 10.;
-            ui.painter()
-                .vline(x, rect.y_range(), Stroke::new(3_f32, t.primary));
+            rail(ui, rect, x, t.secondary);
         }
     }
 }
@@ -131,18 +130,18 @@ impl Table {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_width(total);
-                ui.spacing_mut().item_spacing = vec2(0., 1.);
+                ui.spacing_mut().item_spacing = vec2(0., shape::GAP);
                 for (i, row) in self.rows.iter().enumerate() {
                     let fill = if i == 0 {
-                        t.high
+                        t.raised
                     } else if i % 2 == 1 {
-                        t.container
+                        t.base
                     } else {
-                        Color32::TRANSPARENT
+                        t.container
                     };
                     Frame::new()
                         .fill(fill)
-                        .corner_radius(if i == 0 { 10 } else { 4 })
+                        .corner_radius(shape::list(i == 0, i + 1 == self.rows.len(), 0., 0.))
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
                                 for (job, align) in row.iter().zip(&self.columns) {
@@ -165,7 +164,7 @@ impl Table {
                                                         cell.halign = align;
                                                         label(ui, cell);
                                                     } else {
-                                                        ui.add_space(23.);
+                                                        ui.add_space(20.);
                                                     }
                                                 });
                                         },
@@ -182,33 +181,49 @@ impl Table {
 }
 
 fn code(ui: &mut Ui, t: Theme, language: &str, source: &str, ink: Option<&Ink>) {
-    let width = (ui.available_width() - 32.).max(1.);
+    let width = ui.available_width();
     Frame::new()
-        .fill(t.container)
-        .corner_radius(18)
-        .inner_margin(Margin::symmetric(16, 12))
+        .fill(t.raised)
+        .corner_radius(shape::list(true, false, 0., 0.))
+        .inner_margin(Margin {
+            left: 16,
+            right: 4,
+            top: 4,
+            bottom: 4,
+        })
         .show(ui, |ui| {
-            ui.set_width(width);
+            ui.set_width((width - 20.).max(1.));
             ui.horizontal(|ui| {
-                if width > 152. {
-                    let title = if language.is_empty() {
-                        tr("Code")
-                    } else {
-                        language
-                    };
-                    let title = elide(ui.painter(), title, bold(13.), width - 124.);
-                    ui.label(RichText::new(title).font(bold(13.)).color(t.muted));
-                }
+                let title = if language.is_empty() {
+                    tr("Code")
+                } else {
+                    language
+                };
+                let action = if width >= 216. { 112. } else { 36. };
+                let limit = (ui.available_width() - action - 12.).max(1.);
+                let title = elide(ui.painter(), title, ty::label_large(), limit);
+                ui.label(
+                    RichText::new(title)
+                        .font(ty::label_large())
+                        .color(t.secondary),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_max_width(action);
                     copy(ui, t, source)
                 });
             });
-            ui.add_space(4.);
+        });
+    Frame::new()
+        .fill(t.container)
+        .corner_radius(shape::list(false, true, 0., 0.))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width((width - 32.).max(1.));
             let job = LayoutJob::simple_format(
                 source.strip_suffix('\n').unwrap_or(source).to_owned(),
                 egui::TextFormat {
                     font_id: FontId::monospace(14.),
-                    line_height: Some(21.),
+                    line_height: Some(20.),
                     color: t.text,
                     ..Default::default()
                 },

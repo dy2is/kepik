@@ -1,7 +1,7 @@
 //! A model name alone never enables controls. The session reports its own levels.
 use super::*;
+use crate::design::icons as ic;
 use design::{control, Kind};
-use egui_phosphor::regular as ic;
 
 #[derive(Default)]
 pub struct Effort {
@@ -66,7 +66,14 @@ impl Desktop {
         let level = label(self.effort.state["effort"].as_str().unwrap_or_default());
         let tip = format!("{} · {level}", tr("Reasoning effort"));
         let button = if compact {
-            design::icon_button(ui, self.theme, ic::BRAIN, &tip, Kind::Plain, vec2(40., 42.))
+            design::icon_button(
+                ui,
+                self.theme,
+                ic::BRAIN,
+                &tip,
+                Kind::Plain,
+                Vec2::splat(48.),
+            )
         } else {
             control(
                 ui,
@@ -74,7 +81,7 @@ impl Desktop {
                 ic::BRAIN,
                 level,
                 Kind::Plain,
-                vec2(124., 42.),
+                vec2(124., 48.),
             )
             .on_hover_text(tip)
         };
@@ -111,31 +118,12 @@ impl Desktop {
         let current = self.effort.state["override"].as_str().unwrap_or("default");
         let mut next = None;
         ui.add_enabled_ui(self.online && !self.locked(), |ui| {
-            for id in ["default", "off", "low", "medium", "high", "xhigh", "max"] {
-                if !matches!(id, "default" | "off")
-                    && !self.effort.state["levels"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|v| v == id)
-                {
-                    continue;
-                }
-                let chosen = current == id;
-                if control(
-                    ui,
-                    t,
-                    if chosen { ic::CHECK } else { "" },
-                    label(id),
-                    if chosen { Kind::Tonal } else { Kind::Plain },
-                    vec2(ui.available_width(), 42.),
-                )
-                .clicked()
-                    && !chosen
-                {
-                    next = Some(id);
-                }
-            }
+            let levels = self.effort.state["levels"].as_array().unwrap();
+            let choices = ["default", "off", "low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .filter(|id| matches!(*id, "default" | "off") || levels.iter().any(|v| v == *id))
+                .collect::<Vec<_>>();
+            next = effort_choices(ui, t, &choices, current);
         });
         if let Some(id) = next {
             self.effort.pending =
@@ -143,6 +131,71 @@ impl Desktop {
         }
     }
 }
+fn effort_choices<'a>(
+    ui: &mut Ui,
+    t: Theme,
+    choices: &[&'a str],
+    current: &str,
+) -> Option<&'a str> {
+    let mut next = None;
+    ui.spacing_mut().item_spacing.y = design::shape::GAP;
+    for (i, &id) in choices.iter().enumerate() {
+        let selected = id == current;
+        let (surface, ink) = if selected {
+            (t.accent, t.on_accent)
+        } else {
+            (t.base, t.text)
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::selected(
+                WidgetType::RadioButton,
+                response.enabled(),
+                selected,
+                label(id),
+            )
+        });
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        let state = design::Interaction::sample(&response, t);
+        let radius = if selected {
+            CornerRadius::same(design::shape::LARGE)
+        } else {
+            state.list_radius(i == 0, i + 1 == choices.len())
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, radius, surface);
+        state.paint(p, rect, radius, ink, if selected { ink } else { t.primary });
+        let font = if selected {
+            design::type_scale::title_medium()
+        } else {
+            design::type_scale::body_large()
+        };
+        p.text(
+            rect.left_center() + vec2(16., 0.),
+            Align2::LEFT_CENTER,
+            label(id),
+            font,
+            ink,
+        );
+        if selected {
+            p.text(
+                rect.right_center() - vec2(24., 0.),
+                Align2::CENTER_CENTER,
+                ic::CHECK,
+                design::symbol(20.),
+                ink,
+            );
+        }
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+            next = Some(id);
+        }
+    }
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

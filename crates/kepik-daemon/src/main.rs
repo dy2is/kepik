@@ -50,10 +50,8 @@ async fn main() -> io::Result<()> {
     }
     let desktop =
         std::env::var_os("KEPIK_DESKTOP_PIPE").as_deref() == Some(std::ffi::OsStr::new("1"));
-    if desktop && (config.bind != "127.0.0.1:0" || config.effects_posture() != "project") {
-        return Err(io::Error::other(
-            "Desktop launch requires a private loopback port and project workspace.",
-        ));
+    if desktop {
+        config.validate_desktop_launch()?;
     }
     let daemon = Daemon::new(config)?;
     daemon.warm_model_catalog_in_background();

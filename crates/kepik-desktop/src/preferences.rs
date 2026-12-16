@@ -1,13 +1,17 @@
 //! Device preferences are separate from daemon and account settings.
+mod controls;
 mod locale;
+mod palette;
+pub(super) use controls::{search, Item};
 #[cfg(test)]
 mod tests;
 mod typography;
 
 use super::*;
-use design::{bold, control, icon, motion::Spring, toggle, Interaction, Kind};
-use egui_phosphor::regular as ic;
+use crate::design::icons as ic;
+use design::{control, icon, motion::Spring, shape, toggle, type_scale, Interaction, Kind};
 use locale::Language;
+use material_colors::dynamic_color::Variant;
 use panels::{action, group, subtitle};
 use serde::{Deserialize, Serialize};
 use typography::Typeface;
@@ -31,6 +35,84 @@ const MIN_ZOOM: u8 = 85;
 const MAX_ZOOM: u8 = 130;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Accent {
+    System,
+    Iris,
+    Lagoon,
+    Moss,
+    Ember,
+    Rose,
+}
+
+impl Accent {
+    const ALL: [Self; 6] = [
+        Self::System,
+        Self::Iris,
+        Self::Lagoon,
+        Self::Moss,
+        Self::Ember,
+        Self::Rose,
+    ];
+
+    fn label(self) -> &'static str {
+        tr(match self {
+            Self::System => "System accent",
+            Self::Iris => "Iris",
+            Self::Lagoon => "Lagoon",
+            Self::Moss => "Moss",
+            Self::Ember => "Ember",
+            Self::Rose => "Rose",
+        })
+    }
+
+    fn seed(self, system: Color32) -> Color32 {
+        match self {
+            Self::System => system,
+            Self::Iris => Color32::from_rgb(77, 95, 205),
+            Self::Lagoon => Color32::from_rgb(0, 137, 147),
+            Self::Moss => Color32::from_rgb(104, 141, 57),
+            Self::Ember => Color32::from_rgb(208, 90, 23),
+            Self::Rose => Color32::from_rgb(188, 60, 110),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ColorStyle {
+    Expressive,
+    #[serde(alias = "tonal_spot")]
+    Tonal,
+    Vibrant,
+    Neutral,
+    Monochrome,
+    Fidelity,
+    Content,
+    Rainbow,
+    FruitSalad,
+    Cmf,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Contrast {
+    Standard,
+    Medium,
+    High,
+}
+
+impl Contrast {
+    fn level(self) -> f64 {
+        match self {
+            Self::Standard => 0.,
+            Self::Medium => 0.5,
+            Self::High => 1.,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub(super) dark: Option<bool>,
@@ -44,6 +126,10 @@ pub(super) struct Preferences {
     pub hints: bool,
     pub show_path: bool,
     pub channel: updates::Channel,
+    accent: Accent,
+    cmf_accent: Option<Accent>,
+    color_style: ColorStyle,
+    contrast: Contrast,
     language: Language,
     typeface: Typeface,
     zoom: u8,
@@ -63,14 +149,29 @@ impl Default for Preferences {
             hints: true,
             show_path: true,
             channel: Default::default(),
+            accent: Accent::System,
+            cmf_accent: None,
+            color_style: ColorStyle::Expressive,
+            contrast: Contrast::Standard,
             language: Language::Auto,
-            typeface: Typeface::DmSans,
+            typeface: Typeface::GoogleSans,
             zoom: 100,
         }
     }
 }
 
 impl Preferences {
+    pub(super) fn theme(&self, seed: Color32, system_dark: bool) -> Theme {
+        self.palette(seed, system_dark)
+            .theme(self.color_style, !self.reduce_motion)
+    }
+
+    fn resolved_theme(&self, seed: Color32, dark: bool, animations: Option<bool>) -> Theme {
+        let mut theme = self.theme(seed, dark);
+        theme.motion &= animations.unwrap_or(true);
+        theme
+    }
+
     pub(super) fn apply(&self, ctx: &Context) {
         self.language.activate();
         self.typeface.install(ctx);
@@ -129,14 +230,30 @@ impl Preferences {
 }
 
 impl Desktop {
+    pub(super) fn refresh_theme(&mut self, ctx: &Context) {
+        self.theme =
+            self.prefs
+                .resolved_theme(self.seed, self.system_dark, self.system.animations());
+        self.theme.apply(ctx);
+    }
+
+    fn motion_preference(&mut self, ui: &mut Ui) {
+        let t = self.theme;
+        if self.system.animations() == Some(false) {
+            // Reflect the effective setting without changing the saved choice.
+            let mut reduced = true;
+            ui.add_enabled_ui(false, |ui| {
+                toggle(ui, t, &mut reduced, tr("Reduce motion"));
+            });
+            subtitle(ui, t, tr("Windows has turned off animations."));
+        } else {
+            toggle(ui, t, &mut self.prefs.reduce_motion, tr("Reduce motion"));
+        }
+    }
+
     pub(super) fn save(&mut self, ctx: &Context) {
         self.prefs.apply(ctx);
-        self.theme = Theme::new(
-            self.seed,
-            self.prefs.dark.unwrap_or(self.system_dark),
-            !self.prefs.reduce_motion,
-        );
-        self.theme.apply(ctx);
+        self.refresh_theme(ctx);
         if prefs_path().is_none_or(|p| self.prefs.write(&p).is_err()) {
             self.error = tr("Could not save your desktop preferences.").into();
         }
@@ -202,48 +319,28 @@ impl Desktop {
             ),
         ];
         let spacing = ui.spacing().item_spacing.y;
-        ui.spacing_mut().item_spacing.y = 2.;
+        ui.spacing_mut().item_spacing.y = shape::GAP;
         for (index, (panel, glyph, name, desc)) in items.into_iter().enumerate() {
-            let width = ui.available_width();
-            let measure = (width - 92.).max(40.);
-            let title = ui.painter().layout(name.into(), bold(16.), t.text, measure);
-            let detail =
-                ui.painter()
-                    .layout(desc.into(), FontId::proportional(14.), t.muted, measure);
-            let detail_y = title.size().y + 2.;
-            let text_height = detail_y + detail.size().y;
-            let size = vec2(width, (text_height + 12.).max(72.));
-            let (r, response) = ui.allocate_exact_size(size, Sense::click());
-            response
-                .widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), name));
-            let p = ui.painter();
-            let state = Interaction::sample(&response, t);
-            let corner = state.list_radius(index == 0, index == items.len() - 1);
-            p.rect_filled(r, corner, t.container);
-            state.paint(p, r, corner, t.text, t.primary);
-            let center = r.left_center() + vec2(28., 0.);
-            p.text(
-                center,
-                Align2::CENTER_CENTER,
-                glyph,
-                design::symbol(24.),
-                t.primary,
+            let row = Item {
+                title: name,
+                detail: desc,
+                selected: None,
+            };
+            let response = row.show(
+                ui,
+                t,
+                (index == 0, index + 1 == items.len()),
+                |ui, center, active| {
+                    let font = if active {
+                        design::filled_symbol(24.)
+                    } else {
+                        design::symbol(24.)
+                    };
+                    ui.painter()
+                        .text(center, Align2::CENTER_CENTER, glyph, font, t.primary);
+                },
             );
-            let start = r.left_center() + vec2(52., -0.5 * text_height);
-            p.galley(start, title, t.text);
-            p.galley(start + vec2(0., detail_y), detail, t.muted);
-            p.text(
-                r.right_center() - vec2(23., 0.),
-                Align2::CENTER_CENTER,
-                ic::CARET_RIGHT,
-                design::symbol(16.),
-                t.muted,
-            );
-            if response
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(desc)
-                .clicked()
-            {
+            if response.clicked() {
                 if panel == Panel::Accounts {
                     self.open_accounts();
                 } else {
@@ -262,7 +359,7 @@ impl Desktop {
                 &mut self.prefs.ctrl_enter,
                 tr("Ctrl + Enter to send"),
             );
-            toggle(ui, t, &mut self.prefs.reduce_motion, tr("Reduce motion"));
+            self.motion_preference(ui);
         });
         ui.add_space(10.);
         if cfg!(windows) {
@@ -299,6 +396,7 @@ impl Desktop {
             t,
             tr("Keeps your accounts, conversations and step limit."),
         );
+        design::notices(ui, t, tr("Fonts and icons"), true);
     }
 
     pub(super) fn chat_preferences(&mut self, ui: &mut Ui) {
@@ -321,10 +419,10 @@ impl Desktop {
         ui.add_space(6.);
         group(ui, t, |ui| {
             heading(ui, t, ic::CHAT_CIRCLE_TEXT, tr("Replies"));
-            ui.add_enabled_ui(!self.prefs.reduce_motion, |ui| {
+            ui.add_enabled_ui(t.motion, |ui| {
                 toggle(ui, t, &mut self.prefs.smooth, tr("Animate incoming text"));
             });
-            if self.prefs.reduce_motion {
+            if !t.motion {
                 subtitle(ui, t, tr("Disabled while reduced motion is on."));
             }
             toggle(
@@ -346,14 +444,28 @@ impl Desktop {
         let t = self.theme;
         group(ui, t, |ui| {
             heading(ui, t, ic::FOLDER_OPEN, tr("Project"));
-            ui.add(Label::new(self.project.display().to_string()).wrap());
-            toggle(
-                ui,
-                t,
-                &mut self.prefs.show_path,
-                tr("Show path on welcome screen"),
-            );
-            if action(ui, t, ic::FOLDER_OPEN, tr("Open another folder")) {
+            let open_label = if let Some(project) = &self.project {
+                ui.add(
+                    Label::new(
+                        RichText::new(scope::display_path(project))
+                            .font(type_scale::body_medium())
+                            .color(t.muted),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+                toggle(
+                    ui,
+                    t,
+                    &mut self.prefs.show_path,
+                    tr("Show path on welcome screen"),
+                );
+                tr("Open another folder")
+            } else {
+                subtitle(ui, t, tr("No folder attached"));
+                tr("Open folder")
+            };
+            if action(ui, t, ic::FOLDER_OPEN, open_label) {
                 self.change_project(ui.ctx());
             }
         });
@@ -368,19 +480,9 @@ impl Desktop {
             );
             if !self.online {
                 subtitle(ui, t, tr("Waiting for Kepik…"));
-            } else if self.route == "Gemini API (text)" {
-                subtitle(ui, t, tr("The selected connection only supports text."));
             } else {
-                subtitle(
-                    ui,
-                    t,
-                    if self.tools.iter().any(|a| a == "edit") {
-                        tr("Kepik can read and change files inside this folder without asking for each edit.")
-                    } else {
-                        tr("File editing is unavailable.")
-                    },
-                );
-                if !self.tools.is_empty() {
+                subtitle(ui, t, self.folder_capability());
+                if !self.tools.is_empty() && !self.text_only_connection() {
                     ui.collapsing(tr("Tools reported by the daemon"), |ui| {
                         subtitle(ui, t, &self.tools.join(", "))
                     });
@@ -420,12 +522,23 @@ impl Desktop {
                 ],
             );
             ui.add_space(6.);
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(22., 20.), Sense::hover());
-                ui.painter().circle_filled(r.center(), 9., self.seed);
-                subtitle(ui, t, tr("System accent"));
-            });
-            toggle(ui, t, &mut self.prefs.reduce_motion, tr("Reduce motion"));
+            accent_picker(ui, t, self.seed, &mut self.prefs.accent, tr("Accent color"));
+            ui.add_space(6.);
+            self.prefs.color_picker(ui, t, self.seed, self.system_dark);
+            ui.add_space(6.);
+            ui.label(RichText::new(tr("Contrast")).font(type_scale::title_small()));
+            segments(
+                ui,
+                t,
+                &mut self.prefs.contrast,
+                [
+                    (Contrast::Standard, tr("Standard")),
+                    (Contrast::Medium, tr("Medium")),
+                    (Contrast::High, tr("High")),
+                ],
+            );
+            ui.add_space(6.);
+            self.motion_preference(ui);
             toggle(ui, t, &mut self.prefs.compact, tr("Collapse sidebar"));
         });
         ui.add_space(6.);
@@ -436,13 +549,14 @@ impl Desktop {
                 t,
                 &mut self.prefs.typeface,
                 [
+                    (Typeface::GoogleSans, "Google Sans"),
                     (Typeface::DmSans, "DM Sans"),
                     (Typeface::System, Typeface::System.name()),
                     (Typeface::Serif, Typeface::Serif.name()),
                 ],
             );
             if !self.prefs.typeface.available() {
-                subtitle(ui, t, tr("Font unavailable. Using DM Sans."));
+                subtitle(ui, t, tr("Font unavailable. Using Google Sans."));
             }
             ui.add_space(8.);
             ui.horizontal(|ui| {
@@ -471,8 +585,23 @@ impl Desktop {
         ui.add_space(6.);
         group(ui, t, |ui| {
             heading(ui, t, ic::EYE, tr("Preview"));
-            ui.label(RichText::new(tr("The quick brown fox jumps over the lazy dog.")).size(17.));
-            ui.label(RichText::new("Kepik   0123456789").font(bold(17.)));
+            Frame::NONE
+                .fill(t.surface)
+                .corner_radius(shape::LARGE)
+                .inner_margin(14)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Kepik   0123456789")
+                            .font(type_scale::title_large())
+                            .color(t.primary),
+                    );
+                    ui.label(
+                        RichText::new(tr("The quick brown fox jumps over the lazy dog."))
+                            .font(type_scale::body_large())
+                            .color(t.text),
+                    );
+                });
         });
     }
 
@@ -517,43 +646,129 @@ impl Desktop {
 
 fn heading(ui: &mut Ui, t: Theme, glyph: &str, title: &str) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(glyph)
-                .font(design::symbol(21.))
-                .color(t.primary),
+        let (icon, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
+        ui.painter().text(
+            icon.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            design::symbol(24.),
+            t.primary,
         );
-        ui.label(RichText::new(title).font(bold(17.)));
+        ui.label(RichText::new(title).font(type_scale::emphasized(type_scale::title_medium())));
     });
     ui.add_space(4.);
 }
 
-pub(super) fn segments<T: Copy + PartialEq>(
+fn accent_picker(ui: &mut Ui, t: Theme, system: Color32, selected: &mut Accent, title: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(title).font(type_scale::title_small()));
+        ui.label(
+            RichText::new(selected.label())
+                .font(type_scale::body_medium())
+                .color(t.muted),
+        );
+    });
+    let columns = Accent::ALL.len() as f32;
+    let spacing = 4.;
+    let width = (ui.available_width() - (columns - 1.) * spacing) / columns;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = spacing;
+        let cells = Accent::ALL.map(|_| ui.allocate_exact_size(vec2(width, 44.), Sense::click()));
+        if let Some(i) = controls::choice(ui, &cells, cells.len()) {
+            *selected = Accent::ALL[i];
+        }
+        for (color, (rect, response)) in Accent::ALL.into_iter().zip(cells) {
+            let checked = *selected == color;
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::RadioButton,
+                    response.enabled(),
+                    checked,
+                    format!("{title}, {}", color.label()),
+                )
+            });
+            let state = Interaction::sample(&response, t);
+            let active =
+                Spring::FastEffects.sample(ui.ctx(), response.id.with("swatch"), checked, t.motion);
+            let r = rect.shrink2(vec2(3., 5.));
+            let radius = CornerRadius::from(lerp(
+                (r.height() / 2.)..=f32::from(shape::MEDIUM),
+                active.max(state.press),
+            ));
+            let fill = color.seed(system);
+            let ink = design::color::swatch_ink(fill);
+            let p = ui.painter();
+            p.rect(
+                r,
+                radius,
+                fill,
+                Stroke::new(1_f32, ink.gamma_multiply(0.22)),
+                StrokeKind::Inside,
+            );
+            state.paint(p, r, radius, ink, ink);
+            if checked {
+                p.rect_stroke(
+                    r.expand(3.),
+                    radius + 3,
+                    Stroke::new(2_f32, t.text),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    ic::CHECK,
+                    design::filled_symbol(20.),
+                    ink,
+                );
+            }
+            response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(color.label());
+        }
+    });
+}
+
+pub(super) fn segments<T: Copy + PartialEq, const N: usize>(
     ui: &mut Ui,
     t: Theme,
     value: &mut T,
-    choices: [(T, &str); 3],
+    choices: [(T, &str); N],
 ) {
     // Measure all labels in the selected state. Changing a preference must
     // never move the next target or hide the check mark in a narrow dialog.
-    let available = ui.available_width() - 4.;
-    let font = bold(14.);
+    let available = ui.available_width();
+    let font = type_scale::emphasized(type_scale::label_large());
     let natural = choices.map(|(_, label)| {
         ui.painter()
             .layout_no_wrap(label.to_owned(), font.clone(), t.text)
             .size()
             .x
     });
-    let widths = if natural.iter().all(|w| w + 40. <= available / 3.) {
-        [available / 3.; 3]
-    } else {
-        let extra = (available - natural.iter().sum::<f32>()) / 3.;
-        natural.map(|w| w + extra)
-    };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.;
-        let buttons = widths.map(|w| ui.allocate_exact_size(vec2(w, 40.), Sense::click()));
+    let columns =
+        if natural.iter().sum::<f32>() + (32. + shape::GAP) * N as f32 - shape::GAP <= available {
+            N
+        } else if N == 4 {
+            2
+        } else {
+            1
+        };
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(shape::GAP);
+        let mut buttons = Vec::with_capacity(N);
+        for row in natural.chunks(columns) {
+            let n = row.len() as f32;
+            let room = available - shape::GAP * (n - 1.);
+            let equal = row.iter().all(|w| w + 40. <= room / n);
+            let extra = (room - row.iter().sum::<f32>()) / n;
+            ui.horizontal(|ui| {
+                for &width in row {
+                    let width = if equal { room / n } else { width + extra };
+                    buttons.push(ui.allocate_exact_size(vec2(width, 40.), Sense::click()));
+                }
+            });
+        }
         // Resolve clicks first so a frame never shows two selected options.
-        if let Some(i) = buttons.iter().position(|(_, r)| r.clicked()) {
+        if let Some(i) = controls::choice(ui, &buttons, columns) {
             *value = choices[i].0;
         }
         for (i, (rect, response)) in buttons.into_iter().enumerate() {
@@ -569,15 +784,13 @@ pub(super) fn segments<T: Copy + PartialEq>(
                 selected,
                 t.motion,
             );
-            let inner = lerp((8. + 12. * k)..=4., state.press).round() as u8;
-            let left = if i == 0 { 20 } else { inner };
-            let right = if i == 2 { 20 } else { inner };
-            let radius = CornerRadius {
-                nw: left,
-                sw: left,
-                ne: right,
-                se: right,
-            };
+            let radius = shape::connected(
+                i.is_multiple_of(columns),
+                (i + 1).is_multiple_of(columns),
+                rect.height(),
+                k,
+                state.press,
+            );
             // Swap each foreground with its matching surface. Interpolating
             // both colors through gray would make the label vanish mid-flight.
             let (fill, ink, focus) = if selected {

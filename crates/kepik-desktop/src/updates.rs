@@ -1,10 +1,10 @@
 //! Quiet, opt-out Windows release notifications. No automatic download.
+use crate::design::icons as ic;
 use crate::{
     design::{self, Theme},
     tr,
 };
 use egui::{vec2, Context, Ui};
-use egui_phosphor::regular as ic;
 use kepik_updates::{Prepared, Release};
 use serde::{Deserialize, Serialize};
 use std::{

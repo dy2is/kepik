@@ -1,18 +1,22 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-//! One project, one conversation, one source of truth: the local Kepik daemon.
+//! Conversations run on the local daemon. Projects are optional, explicit grants.
 mod bridge;
 mod chrome;
 mod preferences;
 use preferences::{prefs_path, tr, Preferences};
 mod conversation;
-mod design;
+pub mod design;
+mod edit_recovery;
 mod editor;
 mod effort;
 mod emoji;
 mod illustration;
 mod keys;
+mod library;
 mod models;
 mod panels;
+mod recovery;
+mod scope;
 mod system_theme;
 mod updates;
 mod workspace;
@@ -26,9 +30,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    let Some(project) = initial_project() else {
-        return Ok(());
-    };
+    let project = initial_project(std::env::args_os().nth(1));
     let icon = IconData {
         rgba: include_bytes!(concat!(env!("OUT_DIR"), "/mark.rgba")).to_vec(),
         width: 128,
@@ -53,14 +55,14 @@ fn main() -> eframe::Result {
     )
 }
 
-fn initial_project() -> Option<PathBuf> {
-    let project = std::env::args_os().nth(1).map(PathBuf::from);
-    if let Some(path) = project.filter(|p| p.is_dir()) {
-        return Some(path);
-    }
-    rfd::FileDialog::new()
-        .set_title(tr("Open a folder for Kepik"))
-        .pick_folder()
+/// Only an explicit directory argument can grant file access on launch.
+/// In particular, ignore the installer/shortcut's inherited working directory.
+fn initial_project(argument: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    argument
+        .filter(|arg| !arg.is_empty())
+        .map(PathBuf::from)
+        .and_then(|path| path.canonicalize().ok())
+        .filter(|path| path.is_dir())
 }
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 enum Panel {
@@ -74,6 +76,9 @@ enum Panel {
     Help,
     Effort,
     History,
+    Folder,
+    Grant,
+    Rename,
     Exit,
 }
 #[derive(Default)]
@@ -94,7 +99,9 @@ enum Entry {
 
 struct Desktop {
     updates: updates::Updates,
-    project: PathBuf,
+    project: Option<PathBuf>,
+    scope: scope::Transition,
+    library: library::Library,
     prefs: Preferences,
     theme: Theme,
     system: system_theme::SystemTheme,
@@ -114,46 +121,53 @@ struct Desktop {
     editor: editor::Editor,
     draft: String,
     drafts: BTreeMap<String, String>,
+    draft_scopes: BTreeMap<String, Option<PathBuf>>,
+    scratch: String,
     focus: bool,
     panel: Option<Panel>,
-    closing_panel: Option<Panel>,
+    outgoing: Option<panels::Outgoing>,
+    archived: Option<String>,
     accounts: Accounts,
     picker: models::Picker,
     from_picker: bool,
     sheet: keys::Sheet,
     effort: effort::Effort,
-    filter: String,
     error: String,
     opening: Option<u64>,
     submitting: Option<u64>,
     send_on_attach: bool,
-    edit_draft: Option<String>,
+    edit_draft: Option<edit_recovery::PendingEdit>,
+    edit_warning: Option<(String, String)>,
     stopping: bool,
     close: bool,
 }
 impl Desktop {
-    fn open(ctx: &Context, project: PathBuf) -> Self {
-        let project = std::path::absolute(&project).unwrap_or(project);
-        let bridge = Bridge::start(project.clone(), ctx.clone());
+    fn open(ctx: &Context, project: Option<PathBuf>) -> Self {
+        let bridge = Bridge::open(project.clone(), ctx.clone());
         let prefs: Preferences = prefs_path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         prefs.apply(ctx);
-        Self::with_bridge(ctx, project, bridge, prefs)
+        let mut app = Self::with_bridge(ctx, project, bridge, prefs);
+        app.library.load_marks(prefs_path());
+        app
     }
-    fn with_bridge(ctx: &Context, project: PathBuf, bridge: Bridge, prefs: Preferences) -> Self {
+    fn with_bridge(
+        ctx: &Context,
+        project: impl Into<Option<PathBuf>>,
+        bridge: Bridge,
+        prefs: Preferences,
+    ) -> Self {
         let seed = Color32::from_rgb(112, 76, 185);
         let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
-        let theme = Theme::new(
-            seed,
-            prefs.dark.unwrap_or(system_dark),
-            !prefs.reduce_motion,
-        );
+        let theme = prefs.theme(seed, system_dark);
         theme.apply(ctx);
         Self {
             updates: updates::Updates::for_installation(),
-            project,
+            project: project.into(),
+            scope: Default::default(),
+            library: Default::default(),
             prefs,
             theme,
             bridge,
@@ -172,29 +186,32 @@ impl Desktop {
             editor: Default::default(),
             draft: String::new(),
             drafts: BTreeMap::new(),
+            draft_scopes: BTreeMap::new(),
+            scratch: scope::scratch_id(),
             focus: true,
             panel: None,
-            closing_panel: None,
+            outgoing: None,
+            archived: None,
             accounts: Accounts::default(),
             picker: models::Picker::default(),
             from_picker: false,
             sheet: Default::default(),
             effort: Default::default(),
-            filter: String::new(),
             error: String::new(),
             opening: None,
             submitting: None,
             send_on_attach: false,
             edit_draft: None,
+            edit_warning: None,
             stopping: false,
             close: false,
         }
     }
     fn project_name(&self) -> &str {
         self.project
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(tr("Project"))
+            .as_deref()
+            .map(scope::folder_name)
+            .unwrap_or(tr("No folder attached"))
     }
     fn request(&mut self, method: &str, params: Value) -> Option<u64> {
         match self.bridge.request(method, params) {
@@ -204,9 +221,6 @@ impl Desktop {
                 None
             }
         }
-    }
-    fn refresh_sessions(&mut self) {
-        self.request("sessions", json!({"cwd":self.project}));
     }
     fn settings(&mut self, params: Value) {
         if self.accounts.request.is_some() {
@@ -224,7 +238,9 @@ impl Desktop {
             .flatten()
     }
     fn locked(&self) -> bool {
-        self.opening.is_some()
+        self.scope.pending.is_some()
+            || self.conversation.recovery_ui.pending()
+            || self.opening.is_some()
             || self.effort.pending.is_some()
             || self.picker.switching.is_some()
             || self.submitting.is_some()
@@ -246,33 +262,28 @@ impl Desktop {
         self.blank();
     }
     fn blank(&mut self) {
-        self.swap_draft("");
-        self.model.clear();
-        self.route.clear();
-        self.effort = Default::default();
-        self.conversation = Conversation::default();
-        self.focus = true;
-        self.error.clear();
-        self.panel = None;
+        self.activate_blank("", self.project.clone(), false);
         self.refresh_sessions();
     }
-    fn swap_draft(&mut self, id: &str) {
-        if id == self.session {
-            return;
-        }
-        if !self.draft.is_empty() {
-            self.drafts
-                .insert(self.session.clone(), std::mem::take(&mut self.draft));
-        }
-        self.editor = Default::default();
-        self.session = id.to_owned();
-        self.draft = self.drafts.remove(id).unwrap_or_default();
+    fn unused_session_id(&self, id: &str) -> bool {
+        !id.is_empty()
+            && !id.starts_with('@')
+            && id != self.session
+            && !self.drafts.contains_key(id)
     }
+
     fn attach(&mut self, id: &str) {
         if self.opening.is_some() {
             return;
         }
         self.opening = self.request("attach", json!({"session_id":id}));
+        self.scope.expected = self.opening.map(|_| id.to_owned());
+        if self.opening.is_none() {
+            self.send_on_attach = false;
+            self.carry_draft = false;
+            self.library.reveal = None;
+            return;
+        }
         self.panel = None;
     }
     fn branch(&mut self, action: conversation::Branch) {
@@ -293,7 +304,10 @@ impl Desktop {
                 }),
             );
             if self.opening.is_some() {
-                self.edit_draft = Some(text);
+                self.edit_draft = Some(edit_recovery::PendingEdit {
+                    turn: action.turn,
+                    text,
+                });
             }
         } else {
             self.opening = self.request(
@@ -345,22 +359,6 @@ impl Desktop {
             self.settings(json!({"op":"status"}));
         }
     }
-    fn change_project(&mut self, ctx: &Context) {
-        if self.locked() || !self.draft.is_empty() || !self.drafts.is_empty() {
-            self.error =
-                tr("Finish the current turn and clear drafts before changing folders.").into();
-            return;
-        }
-        if let Some(path) = rfd::FileDialog::new()
-            .set_directory(&self.project)
-            .set_title(tr("Open a folder for Kepik"))
-            .pick_folder()
-        {
-            if path != self.project {
-                *self = Self::open(ctx, path);
-            }
-        }
-    }
     fn handle_settings(&mut self, id: u64, result: Result<Value, String>) {
         let Some((expected, op)) = self.accounts.request.take() else {
             return;
@@ -381,7 +379,10 @@ impl Desktop {
             }
         };
         if matches!(op.as_str(), "start" | "repeat") {
-            if let Some(sid) = value["session_id"].as_str() {
+            if let Some(sid) = value["session_id"]
+                .as_str()
+                .filter(|id| self.unused_session_id(id))
+            {
                 self.accounts.models.clear();
                 self.accounts.query.clear();
                 self.carry_draft = op == "start";
@@ -408,6 +409,23 @@ impl Desktop {
         }
     }
     fn response(&mut self, id: u64, method: &str, result: Result<Value, String>) {
+        if method == "recover" {
+            self.recovery_reply(id, result);
+            return;
+        }
+        if method == "library" {
+            self.library_reply(
+                id,
+                result.map_err(|message| {
+                    if message == bridge::SLOW_LIBRARY {
+                        tr("The search is taking too long. Try again.").to_owned()
+                    } else {
+                        message
+                    }
+                }),
+            );
+            return;
+        }
         if method == "reasoning" {
             self.effort_reply(id, result);
             return;
@@ -461,24 +479,7 @@ impl Desktop {
             self.opening = None;
         }
         if method == "edit_turn" {
-            let Some(text) = self.edit_draft.take() else {
-                return;
-            };
-            match result {
-                Ok(v)
-                    if v["session_id"] == self.session
-                        && v["removed_turns"].as_u64().unwrap_or_default() > 0 =>
-                {
-                    self.draft = text;
-                    self.editor = editor::Editor::for_edit();
-                    self.focus = true;
-                    // Do not allow submission against the old replay if attach fails.
-                    self.conversation.offline();
-                    self.attach(&self.session.clone());
-                }
-                Ok(_) => self.error = tr("Could not edit this message.").into(),
-                Err(e) => self.error = e,
-            }
+            self.finish_edit(result);
             return;
         }
         if method == "fork_at_turn" {
@@ -499,8 +500,11 @@ impl Desktop {
             }
             return;
         }
-        if method == "chat" && self.submitting.take() != Some(id) {
-            return;
+        if method == "chat" {
+            if self.submitting != Some(id) {
+                return;
+            }
+            self.submitting = None;
         }
         let v = match result {
             Ok(v) => v,
@@ -509,6 +513,8 @@ impl Desktop {
                     self.stopping = false;
                 }
                 if matches!(method, "attach" | "new") {
+                    self.scope.expected = None;
+                    self.library.reveal = None;
                     self.send_on_attach = false;
                     self.carry_draft = false;
                 }
@@ -525,63 +531,49 @@ impl Desktop {
                     .filter_map(|s| s.as_str().map(str::to_owned))
                     .collect()
             }
-            "sessions" => {
-                self.sessions = v["sessions"].as_array().cloned().unwrap_or_default();
-                for session in &mut self.sessions {
-                    if session["branched"] == true {
-                        if let Some(title) = session["title"].as_str() {
-                            session["title"] = json!(format!("{} · {title}", tr("Branch")));
-                        }
-                    }
-                }
-                // Unsent drafts have no journal prompt. Keep them reachable until sent or cleared.
-                for (id, text) in &self.drafts {
-                    if !self.sessions.iter().any(|entry| entry["session_id"] == *id) {
-                        let preview = text.trim().chars().take(72).collect::<String>();
-                        self.sessions.insert(
-                            0,
-                            json!({"session_id":id,"title":format!("{}  {preview}",tr("Draft"))}),
-                        );
-                    }
-                }
-            }
             "new" => {
-                if let Some(sid) = v["session"]["session_id"].as_str() {
+                if let Some(sid) = v["session"]["session_id"]
+                    .as_str()
+                    .filter(|id| self.unused_session_id(id))
+                {
                     self.attach(sid)
                 } else {
                     self.send_on_attach = false;
+                    self.carry_draft = false;
                     self.error = tr("Did not receive a new session.").into();
                 }
             }
             "attach" => {
                 let send = std::mem::take(&mut self.send_on_attach);
-                let Some(sid) = v["session"]["session_id"].as_str() else {
+                let carry = std::mem::take(&mut self.carry_draft);
+                let expected = self.scope.expected.take();
+                if !scope::valid_snapshot(&v, expected.as_deref(), self.project.as_deref())
+                    || (send && !scope::fresh_conversation(&v))
+                    || !self.conversation.recovery_ui.valid_reload(id, &v)
+                {
+                    self.library.reveal = None;
                     self.error = tr("Incomplete session snapshot.").into();
                     return;
-                };
-                let carry = std::mem::take(&mut self.carry_draft);
-                if carry || (send && self.session.is_empty()) {
-                    self.session = sid.to_owned();
-                    if self.draft.is_empty() {
-                        self.draft = self.drafts.remove(sid).unwrap_or_default();
-                    }
-                } else {
-                    self.swap_draft(sid);
                 }
-                self.model = v["session"]["model"].as_str().unwrap_or_default().into();
-
-                self.route = v["connection_name"].as_str().unwrap_or_default().into();
-                self.effort = effort::Effort::from_snapshot(&v["reasoning"]);
-                self.conversation.attach(&v);
-                self.stopping = false;
-                self.focus = true;
-                self.error.clear();
+                self.accept_snapshot(
+                    &v,
+                    self.project.clone(),
+                    (carry && scope::fresh_conversation(&v)) || (send && self.session.is_empty()),
+                );
                 self.refresh_sessions();
                 if send {
                     self.submit();
                 }
             }
             "chat" => {
+                if !self.conversation.accept_delivery(&self.session, &v) {
+                    // A timed-out acknowledgement is a successful RPC with
+                    // indeterminate delivery. Never erase or retry its text.
+                    self.error =
+                        tr("Delivery is unconfirmed. Check the conversation before sending again.")
+                            .into();
+                    return;
+                }
                 self.editor = Default::default();
                 self.draft.clear();
                 self.focus = true;
@@ -617,6 +609,16 @@ impl Desktop {
                     }
                     let busy = self.conversation.busy();
                     self.conversation.frame(&value);
+                    if value["event"] == "resync_required"
+                        && value["session"] == self.session
+                        && !self.session.is_empty()
+                        && self.opening.is_none()
+                    {
+                        // The live feed may have lost the end of an accepted
+                        // turn. Reconcile from the same session, never resend.
+                        self.conversation.offline();
+                        self.attach(&self.session.clone());
+                    }
                     if busy && !self.conversation.busy() {
                         self.stopping = false;
                         self.refresh_sessions();
@@ -626,14 +628,20 @@ impl Desktop {
                     self.conversation.offline();
                     self.stopping = false;
                     self.carry_draft = false;
-                    self.error = reason;
                     self.online = false;
                     self.offline = true;
                     self.opening = None;
-                    self.edit_draft = None;
+                    if self.edit_draft.is_some() {
+                        self.finish_edit(Err(reason));
+                    } else {
+                        self.error = reason;
+                    }
                     self.submitting = None;
                     self.send_on_attach = false;
+                    panels::clear_key_field(ctx);
                     self.accounts = Accounts::default();
+                    self.scope.expected = None;
+                    self.library.disconnected();
                     self.picker = models::Picker::default();
                     self.effort = Default::default();
                 }
@@ -669,14 +677,11 @@ impl eframe::App for Desktop {
         if let Some((seed, dark)) = self.system.poll(ctx) {
             self.seed = seed;
             self.system_dark = dark;
-            self.theme = Theme::new(
-                seed,
-                self.prefs.dark.unwrap_or(dark),
-                !self.prefs.reduce_motion,
-            );
-            self.theme.apply(ctx);
+            self.refresh_theme(ctx);
         }
         self.receive(ctx);
+        self.poll_scope(ctx);
+        self.poll_library(ctx);
         self.updates.poll(ctx, self.prefs.channel);
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close
@@ -692,9 +697,9 @@ impl eframe::App for Desktop {
                 self.panel = Some(Panel::Help);
             } else {
                 match self.prefs.keys.take(ctx) {
-                    Some(Action::New) => self.fresh(),
+                    Some(Action::New) => self.new_conversation(ctx),
                     Some(Action::Open) => self.change_project(ctx),
-                    Some(Action::History) => self.panel = Some(Panel::History),
+                    Some(Action::History) => self.open_library(),
                     Some(Action::Models) if self.online => self.start_picker(),
                     Some(Action::Settings) => self.panel = Some(Panel::Settings),
                     Some(Action::Expand) => {
@@ -714,13 +719,13 @@ impl eframe::App for Desktop {
             self.prefs.summaries,
             self.prefs.expand_tools,
         );
-        let wide = !self.editor.expanded
-            && ctx.screen_rect().width() >= 920.
-            && !self.prefs.compact
-            && !self.sessions.is_empty();
+        // The layout is known even before history arrives. Slide in just that
+        // layout instead of also animating from the rail on the first turn.
+        let wide = ctx.screen_rect().width() >= 840. && !self.prefs.compact;
         let t = self.theme;
         self.title_strip(ctx, wide);
         let drawer = self.drawer(ctx, wide);
+        self.archive_notice(ctx);
         CentralPanel::default()
             .frame(Frame::NONE.fill(t.base).inner_margin(Margin {
                 left: (10. * (1. - drawer)).round() as i8,
@@ -731,13 +736,14 @@ impl eframe::App for Desktop {
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(t.surface)
-                    .corner_radius(30)
+                    .corner_radius(design::shape::XL_PLUS)
                     .inner_margin(Margin::symmetric(18, 14))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         self.workspace(ui);
                     });
             });
+        self.process_recovery();
         self.modal(ctx);
     }
 }

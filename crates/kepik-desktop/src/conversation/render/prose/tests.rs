@@ -13,6 +13,29 @@ fn text(block: &Block) -> &LayoutJob {
 }
 
 #[test]
+fn headings_body_and_inline_code_share_typography_and_surface_roles() {
+    let theme = Theme::new(Color32::BLUE, true, false);
+    let blocks = parse(
+        "# Title\n\n## Section\n\n### Topic\n\nRead `input`.",
+        theme.into(),
+    );
+    for (block, (font, height)) in blocks.iter().zip([
+        (ty::emphasized(ty::headline_medium()), 36.),
+        (ty::emphasized(ty::headline_small()), 32.),
+        (ty::emphasized(ty::title_large()), 28.),
+        (ty::body_large(), 24.),
+    ]) {
+        let format = &text(block).sections[0].format;
+        assert_eq!(format.font_id, font);
+        assert_eq!(format.line_height, Some(height));
+    }
+    let code = &text(&blocks[3]).sections[1].format;
+    assert_eq!(code.font_id, FontId::monospace(15.));
+    assert_eq!(code.background, theme.raised);
+    assert_eq!(code.color, theme.text);
+}
+
+#[test]
 fn inline_preserves_incomplete_stream_tokens_and_unicode() {
     let blocks = parse_answer("**Hello** `💡.rs` · 3*4\n\nUnclosed `one\n\n`**literal**`");
     assert_eq!(text(&blocks[0]).text, "Hello 💡.rs · 3*4");
@@ -73,7 +96,13 @@ fn table_keeps_alignment_inline_styles_and_escaped_pipes() {
     assert_eq!(table.rows[0][0].text, "File");
     assert_eq!(table.rows[1][0].text, "a|b");
     assert_eq!(table.rows[1][1].text, "ok");
-    assert_eq!(table.rows[1][1].sections[0].format.font_id, bold(15.));
+    let strong = &table.rows[1][1].sections[0].format;
+    assert_eq!(strong.font_id, crate::design::bold(14.));
+    assert_eq!(strong.line_height, Some(20.));
+    assert_eq!(
+        table.rows[0][0].sections[0].format.font_id,
+        ty::title_small()
+    );
     assert_eq!(text(&blocks[1]).text, "next");
 }
 
