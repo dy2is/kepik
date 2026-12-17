@@ -2,11 +2,11 @@
 
 Start `kepik-desktop` to ask a question without granting access to a folder. You can type immediately. If no model is connected, **Choose a model** opens the connection flow and keeps your draft. There is one composer for questions, project work and follow-ups.
 
-A window starts its own paired local daemon. With no folder, the daemon exposes no workspace, file tools, execution, MCP tools or subagents to the model. The selected provider still receives messages when you send them. The local conversation history remains available to the paired client. A provider request can involve network traffic even when the model has no network tool.
+Each window pairs with a local daemon. A new chat gets a unique directory under `%LOCALAPPDATA%\Kepik\Conversations` on Windows or `$XDG_DATA_HOME/Kepik/Conversations` on Linux (default `~/.local/share`). The daemon can offer project tools and subagents from the first message. The selected connection, configured integrations and existing permission rules still apply. The model may receive file contents through tools. Text-only connections cannot inspect files. A storage error falls back to chat without file access.
 
-**Add folder** in the composer or **Ctrl+O** opens the system picker. Review the full path and permission before confirming. Cancelling leaves the conversation unchanged. For an existing folderless thread the daemon copies the eligible completed conversation into a project continuation. The original remains in history. If the copies would be redundant, the recent list favors the continuation. Use search or the folderless filter to find the original. The unsent draft stays local and is never submitted by accepting a folder.
+Use **+ → Attach files** or **Attach folders** to copy multiple local items of any format. Paths are added to the draft for review before sending. Copies persist independently of the originals. In an explicit project, copies are saved inside the project, where version control can see them. Check for sensitive or hidden files before adding a folder. Each batch accepts up to 128 selections, 10,000 entries and 1 GiB. Linked paths and Kepik state are excluded. Copying a file does not guarantee its format can be decoded. Use **+ → Copy conversation folder path** to locate private files.
 
-**Ctrl+N** starts a conversation without a folder. To stay in the current folder, use its button in the composer and choose **New conversation in this folder**. Switching from one project to a different project starts a separate thread. Existing drafts stay in the window. Opening a result from another project shows a permission decision before it grants access. Wait for active work to finish or stop it before switching.
+**Ctrl+N** starts a separate chat. In an explicit project, **+ → New conversation in this folder** keeps using that project. **Ctrl+O** offers access to an existing project after confirmation. A legacy chat with no workspace can use **+ → Continue with tools** to continue its eligible history in a local copy. The original remains in history. Automatic chat directories are omitted from project filters and reopen with the conversation. Other projects require a grant when switching.
 
 An explicit directory argument such as `kepik-desktop .` opens that project directly. The process working directory alone grants nothing. Under WSLg you may need an explicit argument if the Linux desktop portal is unavailable. Build both siblings with `cargo build --locked --release -p kepik-daemon -p kepik-desktop`. Keep them together and update them together. The terminal launcher still opens the TUI. See the [Windows release review](../release/README.md) before sharing binaries.
 
@@ -76,7 +76,7 @@ Wrapped lines grow the composer up to 46% of usable height or 310 logical pixels
 | Ctrl+M | Change model |
 | F1 / F2 | Shortcut reference / Settings |
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom in, zoom out or restore 100% |
-| Ctrl+N | Start a conversation without a folder |
+| Ctrl+N | Start a chat with a fresh local workspace |
 | Ctrl+K | Search local conversations across projects and folderless chats |
 | Ctrl+O | Choose a folder and review its permissions |
 | Escape | Back out of a panel or collapse the expanded editor |

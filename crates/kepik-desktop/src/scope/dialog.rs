@@ -37,30 +37,82 @@ fn location(ui: &mut Ui, t: Theme, path: &Path, detail: &str) {
 impl Desktop {
     pub(crate) fn folder_actions(&mut self, ui: &mut Ui) {
         let t = self.theme;
-        let Some(path) = self.project.as_deref() else {
-            return;
-        };
-        location(ui, t, path, self.folder_capability());
-        ui.add_space(14.);
-        ui.add_enabled_ui(self.can_navigate(), |ui| {
-            if panels::action(
-                ui,
-                t,
-                ic::NOTE_PENCIL,
-                tr("New conversation in this folder"),
-            ) {
-                self.fresh();
+        if self.importing.is_some() {
+            if t.motion {
+                ui.spinner();
             }
-            if panels::action(ui, t, ic::FOLDER_OPEN, tr("Open another folder")) {
+            ui.label(tr("Copying attachments…"));
+            return;
+        }
+        let project = self.explicit_project().is_some();
+        let text_only = self.text_only_connection();
+        ui.add_enabled_ui(self.can_navigate(), |ui| {
+            if self.project.is_none() {
+                panels::subtitle(
+                    ui,
+                    t,
+                    tr("Keep the original chat and continue with tools in a local copy."),
+                );
+                if panels::action(ui, t, ic::PLUS, tr("Continue with tools")) {
+                    self.local_space(ui.ctx(), true);
+                }
+            } else {
+                panels::group(ui, t, |ui| {
+                    if panels::action(ui, t, ic::PAPERCLIP, tr("Attach files")) {
+                        self.choose_attachments(ui.ctx(), false);
+                    }
+                    if panels::action(ui, t, ic::ADD_FOLDER, tr("Attach folders")) {
+                        self.choose_attachments(ui.ctx(), true);
+                    }
+                    if project
+                        && !text_only
+                        && panels::action(ui, t, ic::FOLDER, tr("Insert a file reference"))
+                    {
+                        self.panel = None;
+                        self.reference();
+                    }
+                });
+                ui.add_space(8.);
+                panels::subtitle(
+                    ui,
+                    t,
+                    if project {
+                        tr("Copies are saved in the current project.")
+                    } else {
+                        tr("Copies stay in this conversation. Originals are unchanged.")
+                    },
+                );
+                panels::subtitle(
+                    ui,
+                    t,
+                    if text_only {
+                        self.folder_capability()
+                    } else {
+                        tr("Tools may not be able to read every format.")
+                    },
+                );
+                ui.add_space(12.);
+                if project
+                    && panels::action(
+                        ui,
+                        t,
+                        ic::NOTE_PENCIL,
+                        tr("New conversation in this folder"),
+                    )
+                {
+                    self.fresh();
+                }
+            }
+            if panels::action(ui, t, ic::FOLDER_OPEN, tr("Open a project")) {
                 self.change_project(ui.ctx());
             }
-            if panels::action(
-                ui,
-                t,
-                ic::FOLDER_OFF,
-                tr("New conversation without a folder"),
-            ) {
-                self.new_conversation(ui.ctx());
+            if let Some(path) = self.project.as_deref() {
+                if project {
+                    location(ui, t, path, self.folder_capability());
+                } else if panels::action(ui, t, ic::COPY, tr("Copy conversation folder path")) {
+                    ui.ctx().copy_text(display_path(path));
+                    self.panel = None;
+                }
             }
         });
     }

@@ -484,3 +484,37 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
     assert!(!app.send_on_attach && app.submitting.is_none() && !app.locked());
     assert!(app.error.is_empty());
 }
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON and a disposable local data directory"]
+fn managed_conversation_offers_tools_on_first_connection_and_reopens() {
+    let home = tempfile::tempdir().unwrap();
+    let root = crate::spaces::create().unwrap();
+    let b = Bridge::launch(
+        root.clone(),
+        egui::Context::default(),
+        Ok(test_command(home.path())),
+    );
+    assert!(matches!(receive(&b), Notice::Ready));
+    let caps = rpc(&b, "capabilities", json!({})).unwrap();
+    for tool in ["read", "edit", "spawn"] {
+        assert!(caps["enabled_tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(tool)));
+    }
+    let session = rpc(&b, "new", json!({})).unwrap();
+    let saved = Path::new(session["session"]["cwd"].as_str().unwrap());
+    assert_eq!(saved, root);
+    assert!(crate::spaces::verified(saved));
+    let id = &session["session"]["session_id"];
+    drop(b);
+    let next = Bridge::launch(
+        root,
+        egui::Context::default(),
+        Ok(test_command(home.path())),
+    );
+    assert!(matches!(receive(&next), Notice::Ready));
+    let snapshot = rpc(&next, "attach", json!({"session_id":id})).unwrap();
+    assert_eq!(&snapshot["session"]["session_id"], id);
+}

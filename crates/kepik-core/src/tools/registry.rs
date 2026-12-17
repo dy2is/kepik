@@ -407,7 +407,7 @@ pub fn builtin_descriptors_with(
     if gates.subagents {
         descriptors.push(descriptor(
             "spawn",
-            "Delegate one bounded objective to a child agent turn. The parent's effect scope caps the child: a read-only parent may request mode=ro only.",
+            "Delegate one bounded objective to a child agent turn. The parent's effect scope caps the child: a read-only parent may request mode=ro only. For a short answer, specify its length in deliverable. Limit work with steps_cap.",
             object_schema(
                 &["objective"],
                 json!({
@@ -425,8 +425,7 @@ pub fn builtin_descriptors_with(
                         "maxItems": 64
                     },
                     "steps_cap": {"type": "integer", "minimum": 1, "maximum": 1000},
-                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
-                    "max_tokens": {"type": "integer", "minimum": 1}
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000}
                 }),
             ),
             tool_result_schema(),

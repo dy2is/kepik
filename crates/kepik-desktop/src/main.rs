@@ -11,12 +11,14 @@ mod editor;
 mod effort;
 mod emoji;
 mod illustration;
+mod imports;
 mod keys;
 mod library;
 mod models;
 mod panels;
 mod recovery;
 mod scope;
+mod spaces;
 mod system_theme;
 mod updates;
 mod workspace;
@@ -132,6 +134,7 @@ struct Desktop {
     from_picker: bool,
     sheet: keys::Sheet,
     effort: effort::Effort,
+    importing: Option<spaces::Import>,
     error: String,
     opening: Option<u64>,
     submitting: Option<u64>,
@@ -143,6 +146,7 @@ struct Desktop {
 }
 impl Desktop {
     fn open(ctx: &Context, project: Option<PathBuf>) -> Self {
+        let project = project.or_else(|| spaces::create().ok());
         let bridge = Bridge::open(project.clone(), ctx.clone());
         let prefs: Preferences = prefs_path()
             .and_then(|p| std::fs::read(p).ok())
@@ -150,6 +154,9 @@ impl Desktop {
             .unwrap_or_default();
         prefs.apply(ctx);
         let mut app = Self::with_bridge(ctx, project, bridge, prefs);
+        if app.project.is_none() {
+            app.error = tr("Conversation storage unavailable.").into();
+        }
         app.library.load_marks(prefs_path());
         app
     }
@@ -197,6 +204,7 @@ impl Desktop {
             from_picker: false,
             sheet: Default::default(),
             effort: Default::default(),
+            importing: None,
             error: String::new(),
             opening: None,
             submitting: None,
@@ -208,6 +216,9 @@ impl Desktop {
         }
     }
     fn project_name(&self) -> &str {
+        if self.project.as_deref().is_some_and(spaces::managed) {
+            return tr("Conversation files");
+        }
         self.project
             .as_deref()
             .map(scope::folder_name)
@@ -245,7 +256,8 @@ impl Desktop {
             .flatten()
     }
     fn locked(&self) -> bool {
-        self.scope.pending.is_some()
+        self.importing.is_some()
+            || self.scope.pending.is_some()
             || self.conversation.recovery_ui.pending()
             || self.opening.is_some()
             || self.effort.pending.is_some()
@@ -718,6 +730,7 @@ impl eframe::App for Desktop {
         }
         self.receive(ctx);
         self.poll_scope(ctx);
+        self.poll_import();
         self.poll_library(ctx);
         self.updates.poll(ctx, self.prefs.channel);
         if ctx.input(|i| i.viewport().close_requested())

@@ -198,6 +198,9 @@ fn configure(command: &mut Command, project: Option<&Path>, control: &str) {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     if let Some(path) = project {
+        if crate::spaces::managed(path) {
+            command.env("KEPIK_EXEC_NET", "isolated");
+        }
         command
             .current_dir(path)
             .env_remove("KEPIK_DESKTOP_CHAT")

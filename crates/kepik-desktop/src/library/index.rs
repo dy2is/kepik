@@ -248,6 +248,7 @@ impl Index {
             .chain(self.hits.values())
             .filter_map(|e| e.row.cwd.as_ref())
             .chain(self.drafts.values().filter_map(|d| d.cwd.as_ref()))
+            .filter(|p| !crate::spaces::managed(p))
         {
             projects
                 .entry(project_key(path))
@@ -319,7 +320,7 @@ impl Index {
                 Some(e) => e.row.cwd.as_ref(),
                 None => draft.and_then(|d| d.cwd.as_ref()),
             };
-            if (filter.scope == Scope::Chats && cwd.is_some())
+            if (filter.scope == Scope::Chats && cwd.is_some_and(|p| !crate::spaces::managed(p)))
                 || project
                     .as_ref()
                     .is_some_and(|key| cwd.is_none_or(|p| project_key(p) != *key))

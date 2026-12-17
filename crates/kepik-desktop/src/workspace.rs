@@ -271,7 +271,10 @@ impl Desktop {
         };
         let edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
         self.composer(ui, edit);
-        if self.prefs.show_path && self.project.is_some() && welcome && edit.bottom() + 30. < bottom
+        if self.prefs.show_path
+            && self.explicit_project().is_some()
+            && welcome
+            && edit.bottom() + 30. < bottom
         {
             let path = middle_elide(
                 ui.painter(),
@@ -360,7 +363,7 @@ impl Desktop {
             if r.height() < 32. {
                 return;
             }
-            let title = if self.project.is_some() {
+            let title = if self.explicit_project().is_some() {
                 self.project_name()
             } else {
                 tr("What’s on your mind?")
@@ -388,7 +391,7 @@ impl Desktop {
             }
             let header = ui.interact(bounds, ui.id().with("welcome-title"), Sense::hover());
             header.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, title));
-            if let Some(project) = &self.project {
+            if let Some(project) = self.explicit_project() {
                 header.on_hover_text(scope::display_path(project));
             }
             return;
@@ -403,7 +406,7 @@ impl Desktop {
         let x = r.left() + spare;
         let width = (center.x - size * 112. - x).max(64.);
         let y = r.center().y;
-        let (heading, subtitle) = if self.project.is_some() {
+        let (heading, subtitle) = if self.explicit_project().is_some() {
             (self.project_name(), tr("Working in"))
         } else {
             (tr("What’s on your mind?"), "")
@@ -430,7 +433,7 @@ impl Desktop {
         let mut font = fits
             .clone()
             .unwrap_or_else(|| type_scale::emphasized(type_scale::headline_small()));
-        let displayed = if self.project.is_none() && fits.is_none() {
+        let displayed = if self.explicit_project().is_none() && fits.is_none() {
             let short = tr("What’s on\nyour mind?");
             font = [
                 type_scale::display_small(),
@@ -453,7 +456,7 @@ impl Desktop {
             heading.to_owned()
         };
         let p = ui.painter();
-        let (title, mascot) = if self.project.is_some() && fits.is_none() {
+        let (title, mascot) = if self.explicit_project().is_some() && fits.is_none() {
             project_heading(p, &displayed, width, r.width() - 2. * spare, t.primary)
         } else {
             (p.layout_no_wrap(displayed, font, t.primary), true)
@@ -481,106 +484,37 @@ impl Desktop {
         header.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Label, true, format!("{subtitle} {heading}"))
         });
-        if let Some(project) = &self.project {
+        if let Some(project) = self.explicit_project() {
             header.on_hover_text(scope::display_path(project));
         }
     }
 
     fn folder_button(&mut self, ui: &mut Ui, configured: bool) {
         let t = self.theme;
-        let attached = self.project.is_some();
-        let label = if attached {
-            self.project_name()
-        } else {
-            tr("Add folder")
-        };
-        let shortcut = self.prefs.keys.label(keys::Action::Open);
-        let tip = if let Some(path) = &self.project {
-            format!(
-                "{}\n{}\n{}  {shortcut}",
-                scope::display_path(path),
-                self.folder_capability(),
-                tr("Open another folder")
-            )
-        } else {
-            format!("{}   {shortcut}", tr("Add a folder to this conversation"))
-        };
-        // Prefer a complete model label. A folder still has a recognizable
-        // icon and a full path in its details when its name cannot fit.
-        let mut reserve = if configured { 196. } else { 220. };
-        if self.has_effort() {
-            reserve += 54.;
-        }
-        let show_reference = attached && !self.text_only_connection();
-        if show_reference {
-            reserve += 54.;
-        }
+        let label = tr("Attach files or folders");
+        let reserve =
+            if configured { 196. } else { 220. } + if self.has_effort() { 54. } else { 0. };
         let width = (ui.available_width() - reserve).clamp(48., 196.);
-        let icon = if attached { ic::FOLDER } else { ic::ADD_FOLDER };
-        let kind = if attached { Kind::Tonal } else { Kind::Plain };
-        let face = if attached {
-            type_scale::emphasized(type_scale::label_large())
-        } else {
-            FontId::proportional(15.)
-        };
-        let measure = |s: &str| {
-            ui.painter()
-                .layout_no_wrap(s.to_owned(), face.clone(), t.text)
-                .size()
-                .x
-                + 50.
-        };
-        // The folder-plus symbol can carry the verb when a translated label
-        // would crowd the model picker. Keep the full accessible action.
-        let visible = if !attached && width < measure(label) - 7. {
-            tr("Folder")
-        } else {
-            label
-        };
-        let natural = measure(visible);
-        let clicked = ui
+        let action = ui
             .add_enabled_ui(self.can_navigate(), |ui| {
-                if width < 100. || !attached && width < natural - 7. {
-                    icon_button(ui, t, icon, &tip, kind, Vec2::splat(48.))
-                } else {
-                    let short = middle_elide(ui.painter(), visible, face, width - 43.);
-                    let action = control(ui, t, icon, &short, kind, vec2(width.min(natural), 48.));
+                if self.explicit_project().is_some() && width >= 110. {
+                    let name = middle_elide(
+                        ui.painter(),
+                        self.project_name(),
+                        type_scale::label_large(),
+                        width - 50.,
+                    );
+                    let r = control(ui, t, ic::PLUS, &name, Kind::Tonal, vec2(width, 48.));
                     ui.ctx()
-                        .accesskit_node_builder(action.id, |node| node.set_label(label));
-                    action.on_hover_text(&tip)
+                        .accesskit_node_builder(r.id, |node| node.set_label(label));
+                    r.on_hover_text(label)
+                } else {
+                    icon_button(ui, t, ic::PLUS, label, Kind::Tonal, Vec2::splat(48.))
                 }
             })
-            .inner
-            .clicked();
-        if clicked {
-            if attached {
-                self.panel = Some(Panel::Folder);
-            } else {
-                self.change_project(ui.ctx());
-            }
-        }
-        if show_reference
-            && ui
-                .add_enabled_ui(
-                    self.scope.pending.is_none()
-                        && self.edit_draft.is_none()
-                        && !self.send_on_attach
-                        && self.submitting.is_none(),
-                    |ui| {
-                        icon_button(
-                            ui,
-                            t,
-                            ic::PAPERCLIP,
-                            tr("Insert a file reference from this project"),
-                            Kind::Plain,
-                            Vec2::splat(48.),
-                        )
-                    },
-                )
-                .inner
-                .clicked()
-        {
-            self.reference();
+            .inner;
+        if action.clicked() {
+            self.panel = Some(Panel::Folder);
         }
     }
 
@@ -807,7 +741,7 @@ impl Desktop {
             self.submit();
         }
     }
-    fn reference(&mut self) {
+    pub(super) fn reference(&mut self) {
         let Some(project) = self.project.as_ref() else {
             return;
         };

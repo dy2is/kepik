@@ -328,7 +328,7 @@ impl Desktop {
             Panel::Exit => tr("Close Kepik?"),
             Panel::Grant => self.grant_title(),
             Panel::Rename => tr("Rename conversation"),
-            Panel::Folder => tr("Current folder"),
+            Panel::Folder => tr("Add to conversation"),
         };
         ui.horizontal(|ui| {
             let nested = matches!(

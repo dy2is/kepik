@@ -306,3 +306,32 @@ fn unresolved_sign_in_prevents_retiring_the_current_daemon() {
     assert!(app.scope.proposal.is_none());
     assert!(original.next().is_none());
 }
+
+#[test]
+fn attachments_join_the_current_draft_without_a_turn_or_scope_switch() {
+    let (_, mut app, mut peer) = desktop();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.importing = Some(rx);
+    app.draft = "Compare".into();
+    assert!(!app.can_navigate());
+    tx.send(Ok(vec![
+        "attachments-one/1/file.csv".into(),
+        "attachments-one/2/data".into(),
+    ]))
+    .unwrap();
+    app.poll_import();
+    assert!(app.can_navigate());
+    assert!(
+        app.draft.starts_with("Compare\n")
+            && app.draft.contains("file.csv")
+            && app.draft.contains("/data")
+    );
+    assert!(peer.next().is_none());
+    let root = tempfile::tempdir().unwrap();
+    app.project = Some(root.path().join("active"));
+    app.propose_folder(root.path().to_owned());
+    assert!(matches!(
+        app.scope.proposal.unwrap().destination,
+        Destination::Blank { carry: false }
+    ));
+}

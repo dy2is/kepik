@@ -164,7 +164,7 @@ impl Desktop {
                         // changes a blank conversation into an unsent draft.
                         let can_start = !self.session.is_empty()
                             || !self.draft.is_empty()
-                            || self.project.is_some();
+                            || self.explicit_project().is_some();
                         if ui
                             .add_enabled_ui(can_start && self.can_navigate(), |ui| {
                                 icon(ui, t, ic::NOTE_PENCIL, tr("New conversation"))
@@ -197,7 +197,7 @@ impl Desktop {
                         // On a narrow window the folder control may shrink to
                         // its symbol. Keep the active grant visible by name.
                         let show_folder = compact
-                            && self.project.is_some()
+                            && self.explicit_project().is_some()
                             && self.online
                             && self.scope.pending.is_none();
                         let title = if show_opening(ctx, self.scope.pending.is_some()) {

@@ -263,18 +263,31 @@ impl Desktop {
         if !self.can_navigate() {
             return;
         }
-        if self.project.is_none() {
-            self.fresh();
-        } else {
-            self.begin_scope(
-                ctx,
-                Proposal {
-                    root: None,
-                    destination: Destination::Blank { carry: false },
-                    back: self.panel,
-                },
-            );
+        self.local_space(ctx, false);
+    }
+
+    fn local_space(&mut self, ctx: &Context, carry: bool) {
+        if !self.can_navigate() {
+            return;
         }
+        let Ok(path) = spaces::create() else {
+            self.panel = None;
+            self.error = tr("Conversation storage unavailable.").into();
+            return;
+        };
+        let destination = if carry && !self.session.is_empty() {
+            Destination::Continue(self.session.clone())
+        } else {
+            Destination::Blank { carry }
+        };
+        self.begin_scope(
+            ctx,
+            Proposal {
+                root: Some(path),
+                destination,
+                back: self.panel,
+            },
+        );
     }
 
     pub(super) fn change_project(&mut self, ctx: &Context) {
@@ -309,7 +322,10 @@ impl Desktop {
             self.focus = true;
             return;
         }
-        let carry = self.project.is_none();
+        let carry = self.project.is_none()
+            || (self.explicit_project().is_none()
+                && self.session.is_empty()
+                && !self.draft.contains("attachments-"));
         let destination = if carry && !self.session.is_empty() {
             if let Some(reason) = self.conversation.blocked_reason() {
                 self.error = reason.into();
@@ -356,7 +372,7 @@ impl Desktop {
             destination: Destination::Resume(id.to_owned()),
             back: self.panel,
         };
-        if plan.root.is_some() {
+        if plan.root.as_deref().is_some_and(|p| !spaces::verified(p)) {
             // Search metadata only proposes a scope. Never access a journal's cwd
             // merely to draw search results, including UNC or removable drives.
             self.scope.proposal = Some(plan);

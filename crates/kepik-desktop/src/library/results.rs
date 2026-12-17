@@ -29,7 +29,7 @@ fn details(row: &Row, full: bool) -> String {
             _ => {}
         }
     }
-    if let Some(path) = row.cwd.as_deref() {
+    if let Some(path) = row.cwd.as_deref().filter(|p| !crate::spaces::managed(p)) {
         parts.push(
             row.project_hint
                 .clone()
@@ -78,7 +78,11 @@ fn glyph(row: &Row) -> &'static str {
         ic::ARCHIVE
     } else if row.branched {
         ic::GIT_BRANCH
-    } else if row.cwd.is_some() {
+    } else if row
+        .cwd
+        .as_deref()
+        .is_some_and(|p| !crate::spaces::managed(p))
+    {
         ic::FOLDER
     } else {
         ic::CHAT
@@ -90,7 +94,10 @@ fn height(row: &Row, full: bool) -> f32 {
         88.
     } else if full
         || row.time_hint.is_some()
-        || row.cwd.is_some()
+        || row
+            .cwd
+            .as_deref()
+            .is_some_and(|p| !crate::spaces::managed(p))
         || row.branched
         || row.original
         || (row.draft && row.archived)
@@ -109,7 +116,7 @@ fn tooltip(row: &Row, metadata: &str) -> String {
     if let Some(snippet) = &row.snippet {
         parts.push(snippet.clone());
     }
-    if let Some(path) = &row.cwd {
+    if let Some(path) = row.cwd.as_deref().filter(|p| !crate::spaces::managed(p)) {
         parts.push(scope::display_path(Path::new(path)));
     }
     parts.join("\n")
@@ -287,7 +294,11 @@ impl Desktop {
                 draw(
                     y + 20.,
                     &data,
-                    if row.cwd.is_some() {
+                    if row
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|p| !crate::spaces::managed(p))
+                    {
                         type_scale::label_large()
                     } else {
                         type_scale::label_medium()

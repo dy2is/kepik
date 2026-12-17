@@ -20,7 +20,9 @@ impl Desktop {
             (size + 72.).min(ui.available_width())
         };
         let on = self.can_navigate()
-            && (!self.session.is_empty() || !self.draft.is_empty() || self.project.is_some());
+            && (!self.session.is_empty()
+                || !self.draft.is_empty()
+                || self.explicit_project().is_some());
         let (r, response) = ui.allocate_exact_size(vec2(width, 56.), Sense::click());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, label));
         let p = ui.painter();

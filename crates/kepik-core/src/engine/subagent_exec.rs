@@ -172,6 +172,9 @@ impl super::Engine {
             .and_then(Value::as_u64)
             .map(|ms| ms as f64 / 1000.0)
             .or_else(|| args.get("timeout_s").and_then(Value::as_f64));
+        // Legacy calls may carry an explicit cumulative budget. Keep enforcing
+        // it, but do not offer it as a reply-length control in the spawn schema.
+        // Input (including system and tools) can exhaust it before the first read.
         let max_tokens = args.get("max_tokens").and_then(Value::as_u64);
 
         let events: Vec<Value> = self
@@ -830,7 +833,7 @@ fn child_budget_stop(kepik_home: &Path, child_sid: &str, steps_cap: i64) -> Stri
         .unwrap_or((None, None, None));
     match axis.as_deref() {
         Some("tokens") => format!(
-            "{}; the child turn was stopped and its partial work is in the child journal",
+            "{}. This limit counts input and output across all requests, including tool definitions. A lower cap cannot help. For a shorter report, specify its length in deliverable. The child stopped. Check its journal before retrying.",
             super::subagents::watchdog::budget_tokens_error(
                 used.unwrap_or_default(),
                 max.unwrap_or_default()

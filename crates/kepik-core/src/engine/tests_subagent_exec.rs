@@ -954,6 +954,62 @@ async fn wall_clock_cap_stops_the_child_and_names_the_kill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_spawn_short_report_survives_large_initial_tool_context() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![spawn_call(
+                "first-spawn",
+                json!({"objective":"Inspect the fixture","mode":"ro","deliverable":"One line."}),
+            )],
+            "tool_calls",
+        )),
+        Response::sse(tool_stream_with_usage(
+            vec![read_call("child-read", "fixture.txt")],
+            "tool_calls",
+            json!({"prompt_tokens": 9000, "completion_tokens": 100, "total_tokens": 9100}),
+        )),
+        Response::sse(text_stream(CHILD_REPORT)),
+        Response::sse(text_stream("parent final")),
+    ])
+    .await;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("fixture.txt"), "read-this-marker\n").unwrap();
+    let mut engine = engine_for(&provider, &home, &workspace, true, 0);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.chat_events("delegate a quick read", |_| {}),
+    )
+    .await
+    .expect("parent turn deadline")
+    .expect("parent turn succeeds");
+
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    let spawn = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "spawn")
+        .expect("spawn advertised");
+    let properties = &spawn["function"]["parameters"]["properties"];
+    assert!(properties.get("max_tokens").is_none());
+    for key in ["deliverable", "steps_cap", "timeout_ms"] {
+        assert!(properties.get(key).is_some());
+    }
+    assert!(requests[1]["messages"].to_string().contains("One line."));
+    assert!(requests[2]["messages"]
+        .to_string()
+        .contains("read-this-marker"));
+    let rows = Journal::open_existing(home.path(), "parent")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(finish_row(&rows).get("status"), Some(&json!("completed")));
+    assert_eq!(spawn_result(&rows).get("status"), Some(&json!("succeeded")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn token_cap_stops_the_child_before_another_request() {
     let provider = ScriptedProvider::start(vec![
         Response::sse(tool_stream(
@@ -1003,6 +1059,7 @@ async fn token_cap_stops_the_child_before_another_request() {
         error.contains("budget tokens: 500 used > max_tokens=100"),
         "finish error: {error:?}"
     );
+    assert!(error.contains("A lower cap cannot help"));
     let result = spawn_result(&rows);
     assert_eq!(result.get("status"), Some(&json!("aborted")));
     assert_eq!(result.get("error_kind"), Some(&json!("constraint")));
