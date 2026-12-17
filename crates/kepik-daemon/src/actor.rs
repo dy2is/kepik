@@ -80,6 +80,7 @@ pub(crate) enum SessionActorCommand {
     },
     SetModel {
         model: String,
+        provider: Option<(String, Value)>,
         response: oneshot::Sender<io::Result<Value>>,
     },
     /// Explicit operator decision that settles the session's current
@@ -934,8 +935,12 @@ impl SessionActor {
                     let result = self.set_effort(effort);
                     let _ = response.send(result);
                 }
-                SessionActorCommand::SetModel { model, response } => {
-                    let result = self.set_model(model);
+                SessionActorCommand::SetModel {
+                    model,
+                    provider,
+                    response,
+                } => {
+                    let result = self.set_model(model, provider);
                     let _ = response.send(result);
                 }
                 SessionActorCommand::Recover {
@@ -1313,14 +1318,35 @@ impl SessionActor {
         Ok(state)
     }
 
-    fn set_model(&mut self, model: String) -> io::Result<Value> {
+    fn set_model(&mut self, model: String, provider: Option<(String, Value)>) -> io::Result<Value> {
         require_real_model(Some(&model))?;
         if self.running_turn.is_some() && !self.reap_finished_turn() {
             return Err(invalid("cannot change model while a turn is running"));
         }
         self.running_turn = None;
         let mut journal = self.daemon.open_client_journal(&self.session_id)?;
+        let _lease = if provider.is_some() {
+            let lease = journal.try_acquire_turn_lease()?;
+            journal.refresh()?;
+            Some(lease)
+        } else {
+            None
+        };
+        if provider.is_none() && journal.meta().contains_key("connection") {
+            return Err(invalid(
+                "This model is pinned. Use the paired model picker.",
+            ));
+        }
+        if journal.turn_is_open() || journal.pending_restore_intent()?.is_some() {
+            return Err(invalid("Finish session recovery before changing model."));
+        }
         let mut update = json!({"model":model});
+        if let Some((id, identity)) = provider {
+            update["connection_identity"] = identity;
+            update["model_switch"] = json!(true);
+            update["connection"] = json!((!id.is_empty()).then_some(id));
+        }
+
         if journal.meta().contains_key("reasoning_effort") {
             update["reasoning_effort"] = json!("default");
         }

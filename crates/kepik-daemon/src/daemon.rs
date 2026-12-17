@@ -3699,6 +3699,15 @@ impl Daemon {
     }
 
     async fn send_actor_set_model(&self, session_id: &str, model: String) -> io::Result<Value> {
+        self.send_model_choice(session_id, model, None).await
+    }
+
+    async fn send_model_choice(
+        &self,
+        session_id: &str,
+        model: String,
+        provider: Option<(String, Value)>,
+    ) -> io::Result<Value> {
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
             let (response_tx, response_rx) = oneshot::channel();
@@ -3706,6 +3715,7 @@ impl Daemon {
                 .tx
                 .send(SessionActorCommand::SetModel {
                     model: model.clone(),
+                    provider: provider.clone(),
                     response: response_tx,
                 })
                 .await

@@ -563,6 +563,9 @@ impl Desktop {
             return;
         }
         let choosing = !self.accounts.models.is_empty();
+        if choosing {
+            self.model_switch_hint(ui, &self.accounts.provider);
+        }
         if !choosing {
             preferences::segments(
                 ui,

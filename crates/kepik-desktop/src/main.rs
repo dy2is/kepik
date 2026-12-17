@@ -222,9 +222,16 @@ impl Desktop {
             }
         }
     }
-    fn settings(&mut self, params: Value) {
+    fn settings(&mut self, mut params: Value) {
         if self.accounts.request.is_some() {
             return;
+        }
+        if params["op"] == "start" && !self.session.is_empty() {
+            if self.locked() {
+                return;
+            }
+            params["op"] = json!("switch_model");
+            params["session_id"] = json!(self.session);
         }
         let op = params["op"].as_str().unwrap_or_default().to_owned();
         self.accounts.message.clear();
@@ -249,7 +256,7 @@ impl Desktop {
                 .accounts
                 .request
                 .as_ref()
-                .is_some_and(|(_, op)| matches!(op.as_str(), "start" | "repeat"))
+                .is_some_and(|(_, op)| matches!(op.as_str(), "start" | "repeat" | "switch_model"))
     }
     fn fresh(&mut self) {
         if self.locked() {
@@ -378,6 +385,28 @@ impl Desktop {
                 return;
             }
         };
+        if op == "switch_model" {
+            if let (Some(model), Some(route)) =
+                (value["model"].as_str(), value["connection_name"].as_str())
+            {
+                if value["accepted"] == true
+                    && value["session_id"] == self.session
+                    && !model.is_empty()
+                    && !route.is_empty()
+                {
+                    self.model = model.into();
+                    self.route = route.into();
+                    self.accounts.models.clear();
+                    self.panel = None;
+                    self.load_effort();
+                    self.focus = true;
+                    self.refresh_sessions();
+                    return;
+                }
+            }
+            self.error = tr("Incomplete session snapshot.").into();
+            return;
+        }
         if matches!(op.as_str(), "start" | "repeat") {
             if let Some(sid) = value["session_id"]
                 .as_str()
@@ -399,7 +428,15 @@ impl Desktop {
                 }
             }
         }
-        self.accounts.message = value["notice"].as_str().unwrap_or_default().into();
+        let notice = value["notice"].as_str().unwrap_or_default();
+        self.accounts.message = if op == "connect" && !self.session.is_empty() {
+            notice
+                .trim_end_matches("Select a model to start a fresh session.")
+                .trim_end()
+        } else {
+            notice
+        }
+        .into();
         if let Some(models) = value["models"].as_array() {
             if self.panel == Some(Panel::Models) {
                 self.accounts.message.clear();

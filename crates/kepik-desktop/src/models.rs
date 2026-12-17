@@ -190,9 +190,9 @@ impl Desktop {
         if self.locked() || !self.accounts.models.iter().any(|m| m["id"] == model) {
             return;
         }
-        if !source.is_empty() {
+        if !source.is_empty() || (!self.session.is_empty() && self.route != "Default") {
             self.settings(json!({"op":"start","provider":source,"model":model}));
-        } else if self.session.is_empty() || self.route != "Default" {
+        } else if self.session.is_empty() {
             self.opening = self.request("new", json!({"model":model}));
             self.carry_draft = self.opening.is_some();
             self.panel = None;
@@ -293,6 +293,20 @@ impl Desktop {
         catalog::show(ui, self.theme, &self.accounts.models, query, recent, active)
     }
 
+    pub(super) fn model_switch_hint(&self, ui: &mut Ui, source: &str) {
+        if self.session.is_empty() {
+            return;
+        }
+        if !catalog::same_route(&self.accounts.info, &self.route, source) {
+            panels::subtitle(
+                ui,
+                self.theme,
+                tr("Your next message will share conversation context with this provider."),
+            );
+        }
+        panels::subtitle(ui, self.theme, tr("The new model may need to reprocess the conversation without cached context. The first reply may take longer and cost more."));
+    }
+
     pub(super) fn model_picker(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let sources = self.model_sources();
@@ -368,9 +382,7 @@ impl Desktop {
         if let Some((_, label)) = sources.iter().find(|(id, _)| id == &source) {
             panels::subtitle(ui, t, label);
         }
-        if !source.is_empty() || (!self.session.is_empty() && self.route != "Default") {
-            panels::subtitle(ui, t, tr("Starts a new conversation and keeps your draft."));
-        }
+        self.model_switch_hint(ui, &source);
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 48. - ui.spacing().item_spacing.x).max(100.);
             let search = ui
@@ -457,6 +469,39 @@ mod tests {
             assert_eq!(app.session, "somewhere");
             assert!(app.draft.is_empty());
             assert_eq!(app.drafts[&scratch], "unpublished");
+        }
+    }
+
+    #[test]
+    fn paired_model_switch_keeps_the_active_conversation_and_draft() {
+        for provider in ["go", "google", ""] {
+            for accepted in [true, false] {
+                let (bridge, mut peer) = bridge::fixture::pair();
+                let ctx = Context::default();
+                let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+                app.online = true;
+                app.session = "s_here".into();
+                app.route = "OpenAI API".into();
+                app.model = "old".into();
+                app.draft = "unpublished".into();
+                app.accounts.models.push(json!({"id":"chosen"}));
+                app.picker.source = Some(provider.into());
+                app.select_model("chosen");
+                let (id, method, p) = peer.next().unwrap();
+                assert_eq!(method, "settings");
+                assert_eq!(p["op"], "switch_model");
+                assert_eq!(p["session_id"], "s_here");
+                assert_eq!(p["provider"], provider);
+                assert!(app.locked());
+                let sid = if accepted { "s_here" } else { "s_other" };
+                peer.reply(id,&method,Ok(json!({"session_id":sid,"model":"chosen","connection_name":"target","accepted":true})));
+                app.receive(&ctx);
+                assert_eq!(app.session, "s_here");
+                assert_eq!(app.draft, "unpublished");
+                assert!(app.opening.is_none() && !app.carry_draft && !app.send_on_attach);
+                assert_eq!(app.model, if accepted { "chosen" } else { "old" });
+                assert_eq!(app.route, if accepted { "target" } else { "OpenAI API" });
+            }
         }
     }
 

@@ -488,7 +488,14 @@ impl Journal {
             if event.kind() == Some("meta") {
                 for (key, value) in &event.fields {
                     if key != "n" && key != "ts" && key != "kind" {
-                        meta.insert(key.clone(), value.clone());
+                        if matches!(key.as_str(), "connection" | "connection_identity")
+                            && value.is_null()
+                            && event.get("model_switch") == Some(&Value::Bool(true))
+                        {
+                            meta.remove(key);
+                        } else if key != "model_switch" {
+                            meta.insert(key.clone(), value.clone());
+                        }
                     }
                 }
             }

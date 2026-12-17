@@ -434,7 +434,7 @@ impl Daemon {
         let id = p["provider"].as_str().unwrap_or_default();
         match p["op"].as_str() {
             Some("continue_in_project") => self.continue_in_project(p),
-            Some("save_key" | "connect" | "start") if id == "zai" => {
+            Some("save_key" | "connect" | "start" | "switch_model") if id == "zai" => {
                 Err(invalid(presets::RETIRED_ZAI))
             }
             Some("save_key" | "forget_key") if presets::key_name(id).is_some() || id == "zai" => {
@@ -592,26 +592,41 @@ impl Daemon {
                     "connection_identity":prior.get("connection_identity")});
                 self.start_paired_session(meta)
             }
-            Some("start") => {
+            Some(op @ ("start" | "switch_model")) => {
                 if self.config.deepthink_controller_enabled() {
                     return Err(invalid("Provider sessions require the standard chat loop."));
                 }
                 let model = p["model"]
                     .as_str()
                     .ok_or_else(|| invalid("Choose a model."))?;
-                let valid = self
-                    .settings
-                    .catalog
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|c| {
-                        c.provider == id
-                            && c.created.elapsed() < std::time::Duration::from_secs(300)
-                            && c.models.iter().any(|entry| entry["id"] == model)
-                    });
-                if !valid {
-                    return Err(invalid("Select the provider again to refresh its models."));
+                let switching = op == "switch_model";
+                if switching && !p["provider"].is_string() {
+                    return Err(invalid("Choose a connection."));
+                }
+                if switching && id.is_empty() {
+                    if self
+                        .model_catalog
+                        .resolve_endpoint(&self.config)
+                        .base_url
+                        .is_empty()
+                    {
+                        return Err(invalid("Default connection unavailable."));
+                    }
+                } else {
+                    let valid = self
+                        .settings
+                        .catalog
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|c| {
+                            c.provider == id
+                                && c.created.elapsed() < std::time::Duration::from_secs(300)
+                                && c.models.iter().any(|entry| entry["id"] == model)
+                        });
+                    if !valid {
+                        return Err(invalid("Select the provider again to refresh its models."));
+                    }
                 }
                 let path = if self.config.folderless {
                     None
@@ -644,6 +659,38 @@ impl Daemon {
                         .filter(|a| a.valid())
                         .ok_or_else(|| invalid(RECONNECT))?;
                     meta["connection_identity"] = json!(a.identity);
+                }
+                let identity = meta["connection_identity"].clone();
+                if switching {
+                    let sid = session_id_from(p, "switch_model")?;
+                    let journal = self.open_client_journal(sid)?;
+                    let mut meta = journal.meta();
+                    if is_child(sid, &meta)
+                        || path.is_some_and(|root| {
+                            !meta.get("cwd").and_then(Value::as_str).is_some_and(|cwd| {
+                                session_cwd_matches(cwd, &root.to_string_lossy())
+                            })
+                        })
+                        || (path.is_none() && p.get("cwd") != Some(&Value::Null))
+                    {
+                        return Err(invalid("Select a conversation in this folder."));
+                    }
+                    if id.is_empty() {
+                        meta.remove("connection");
+                    } else {
+                        meta.insert("connection".into(), json!(id));
+                    }
+                    if identity.is_null() {
+                        meta.remove("connection_identity");
+                    } else {
+                        meta.insert("connection_identity".into(), identity.clone());
+                    }
+                    self.selected_client(sid, &meta, model)?;
+                    let mut result = self
+                        .send_model_choice(sid, model.into(), Some((id.into(), identity)))
+                        .await?;
+                    result["connection_name"] = json!(name(id));
+                    return Ok(result);
                 }
                 self.start_paired_session(meta)
             }
@@ -863,6 +910,58 @@ mod tests {
             .unwrap();
         assert_eq!(reply["steps"], 300);
     }
+    #[tokio::test]
+    async fn paired_model_switch_keeps_history_scope_and_rejects_unlisted_choices() {
+        for folderless in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let cwd = tempfile::tempdir().unwrap();
+            let mut cfg = DaemonConfig::loopback(root.path());
+            cfg.folderless = folderless;
+            let mut d = Daemon::new(cfg).unwrap();
+            d.settings = Arc::new(Settings::new(root.path(), Some("test-ui".into())));
+            d.settings
+                .keys
+                .lock()
+                .unwrap()
+                .insert("go".into(), "fixture-key".into());
+            let path = (!folderless).then_some(cwd.path());
+            let created=d.start_paired_session(json!({"connection":"go","model":"previous","cwd":path,"connection_identity":d.binding("go").unwrap()})).unwrap();
+            let sid = created["session_id"].as_str().unwrap();
+            let mut j = d.open_client_journal(sid).unwrap();
+            j.emit("turn_start", json!({"turn_id":"t"})).unwrap();
+            j.emit("user", json!({"text":"First question"})).unwrap();
+            j.emit("assistant", json!({"text":"First answer"})).unwrap();
+            j.emit("turn_end", json!({"turn_id":"t","reason":"done"}))
+                .unwrap();
+            let n = j.event_count();
+            let mut p = json!({"op":"connect","control":"test-ui","provider":"go","model":"fixture","session_id":sid,"cwd":path});
+            d.settings_request(&p).await.unwrap();
+            p["op"] = json!("switch_model");
+            p["model"] = json!("unlisted");
+            assert!(d.settings_request(&p).await.is_err());
+            p["model"] = json!("fixture");
+            p["control"] = json!("wrong");
+            assert!(d.settings_request(&p).await.is_err());
+            p["control"] = json!("test-ui");
+            let lease = j.try_acquire_turn_lease().unwrap();
+            assert!(d.settings_request(&p).await.is_err());
+            drop(lease);
+            let accepted = d.settings_request(&p).await.unwrap();
+            assert_eq!(accepted["session_id"], sid);
+            assert_eq!(accepted["accepted"], true);
+            let after = d.open_client_journal(sid).unwrap();
+            assert_eq!(after.event_count(), n + 1);
+            assert_eq!(after.meta()["model"], "fixture");
+            assert_eq!(after.meta()["connection"], "go");
+            assert_eq!(after.is_folderless().unwrap(), folderless);
+            assert_eq!(
+                after.read_all().unwrap()[2].get("text").unwrap(),
+                "First question"
+            );
+            assert_eq!(d.sessions().len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn settings_never_follows_a_replaced_provider_key() {
         let root = tempfile::tempdir().unwrap();
