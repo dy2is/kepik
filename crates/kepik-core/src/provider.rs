@@ -17,6 +17,7 @@ use tokio::time::{timeout, Instant};
 mod native_catalog;
 mod plan;
 mod stateless;
+mod validation;
 pub use stateless::ResponseHistory;
 
 #[cfg(test)]
@@ -1225,7 +1226,7 @@ impl ProviderClient {
         options: &RequestOptions,
     ) -> Result<ProviderStream, ProviderError> {
         let replay = self.responses_history.clone();
-        let body = if let Some(history) = &replay {
+        let mut body = if let Some(history) = &replay {
             Self::stateless_body(history, &model, &messages, options)?
         } else {
             Self::openai_responses_body(
@@ -1236,30 +1237,49 @@ impl ProviderClient {
             )?
         };
         let url = format!("{}/v1/responses", self.base_url);
-        let mut request = self.client.post(url).json(&body);
-        if !self.api_key.is_empty() {
-            request = request.bearer_auth(&self.api_key);
-        }
-        let response = self.send_streaming(request).await?;
-        let status = response.status();
-        let request_id = responses_request_id(response.headers(), &self.api_key);
-        if !status.is_success() || is_html_response(&response) {
-            let code = if status.is_success() {
-                None
-            } else {
-                read_http_error_body(response, HTTP_ERROR_BODY_TIMEOUT)
-                    .await
-                    .ok()
-                    .filter(|body| body.len() < MAX_HTTP_ERROR_BODY_BYTES)
-                    .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-                    .and_then(|body| responses_error_code(&body["error"]["code"]))
-            };
-            return Err(ProviderError::Responses(ResponsesFailure {
-                kind: ResponsesFailureKind::Http(status.as_u16()),
-                code,
-                request_id,
-            }));
-        }
+        let mut adjusted = false;
+        let (response, request_id) = loop {
+            let mut request = self.client.post(&url).json(&body);
+            if !self.api_key.is_empty() {
+                request = request.bearer_auth(&self.api_key);
+            }
+            let response = self.send_streaming(request).await?;
+            let status = response.status();
+            let request_id = responses_request_id(response.headers(), &self.api_key);
+            if !status.is_success() || is_html_response(&response) {
+                let envelope = if status.is_success() {
+                    None
+                } else {
+                    read_http_error_body(response, HTTP_ERROR_BODY_TIMEOUT)
+                        .await
+                        .ok()
+                        .filter(|body| body.len() < MAX_HTTP_ERROR_BODY_BYTES)
+                        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+                };
+                let mut code = envelope
+                    .as_ref()
+                    .and_then(|error| responses_error_code(&error["error"]["code"]));
+                if status == reqwest::StatusCode::BAD_REQUEST {
+                    if let Some(error) = &envelope {
+                        if !adjusted
+                            && replay.is_some()
+                            && code.is_none()
+                            && validation::omit_rejected_hint(&mut body, error)
+                        {
+                            adjusted = true;
+                            continue;
+                        }
+                        code = code.or_else(|| validation::diagnostic(error));
+                    }
+                }
+                return Err(ProviderError::Responses(ResponsesFailure {
+                    kind: ResponsesFailureKind::Http(status.as_u16()),
+                    code,
+                    request_id,
+                }));
+            }
+            break (response, request_id);
+        };
         let mut body_stream = response.bytes_stream();
         let stream = try_stream! {
             let mut decoder = ResponsesSseDecoder{replay,..Default::default()};
