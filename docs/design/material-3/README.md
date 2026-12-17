@@ -21,6 +21,7 @@ A working reference for people and agents designing an interface. Start here aft
 | Pane count, rails, desktop density, folding, resizing, RTL, platform differences | [Adaptive layout](layout.md) |
 | Seed to theme, palette variants, foregrounds, scrims, contrast and tests | [Color](color.md) |
 | Font choice, the type ramp, readable text, optical size and icons | [Typography and symbols](typography.md) |
+| Recognizable subagents, feature spacing and small-scale tests | [Kepik portraits](portraits.md) |
 | Geometry, negative space, seams, surface depth, shape changes | [Shape, spacing and elevation](shape.md) |
 | Springs, timing, interruption and frame review | [Motion](motion.md) |
 | Input, focus, selection, gestures, assistive technology and targets | [Interaction and access](interaction.md) |
