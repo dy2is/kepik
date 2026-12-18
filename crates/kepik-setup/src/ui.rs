@@ -348,8 +348,7 @@ fn heading(ui: &mut Ui, v: &View) {
             .as_ref()
             .filter(|_| matches!(v.stage, Update | Repair))
         {
-            let from = tr(fr, "Installed", "Installée");
-            format!("{from} {installed}    →    {local} v{version}")
+            format!("{installed}  →  v{version}")
         } else {
             format!("{local} v{version}    ·    {:.0} {units}", v.size_mb)
         };

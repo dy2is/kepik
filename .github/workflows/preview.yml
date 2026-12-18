@@ -23,7 +23,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'dy2is/kepik' && !github.event.deleted
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +35,11 @@ jobs:
           try {
             $ErrorActionPreference = 'Stop'
             if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable GitHub runner.' }
+            $service = Get-Service WinDefend
+            if ($service.Status -ne 'Running') {
+              Start-Service WinDefend
+              $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
+            }
             # The hosted image can exclude entire drives. Remove its exclusions before scanning.
             $preferences = Get-MpPreference
             if ($preferences.ExclusionPath) { Remove-MpPreference -ExclusionPath $preferences.ExclusionPath }
@@ -45,8 +50,19 @@ jobs:
             if ($preferences.ExclusionPath -or $preferences.ExclusionExtension -or $preferences.ExclusionProcess -or $preferences.DisableArchiveScanning) {
               throw 'Runner still has antivirus exclusions or archive scanning is unavailable.'
             }
-            try { Update-MpSignature -UpdateSource MMPC }
-            catch { Update-MpSignature -UpdateSource MicrosoftUpdateServer }
+            $updated = $false
+            foreach ($source in 'MMPC','MicrosoftUpdateServer','MMPC') {
+              try {
+                Update-MpSignature -UpdateSource $source
+                $updated = $true
+                break
+              } catch {
+                $status = Get-MpComputerStatus
+                Write-Warning "$source failed ($($_.Exception.Message)). Service=$($status.AMServiceEnabled) AV=$($status.AntivirusEnabled) Signature=$($status.AntivirusSignatureVersion) Date=$($status.AntivirusSignatureLastUpdated)"
+                Start-Sleep -Seconds 10
+              }
+            }
+            if (!$updated) { throw 'Defender intelligence update failed on all attempts.' }
             for ($i = 0; $i -lt 12 -and !(Get-MpComputerStatus).RealTimeProtectionEnabled; $i++) {
               Start-Sleep -Seconds 5
             }
