@@ -41,6 +41,19 @@ impl FileChecks {
     }
 }
 
+/// A stopped command without file probes has one standard explanation.
+/// Sharing its exact form lets the desktop separate machine guidance from
+/// console bytes without parsing the program's untrusted output.
+pub const STOP_WITHOUT_PROBES: &str =
+    "no cited path probe was provided; cancellation is not proof that no effect landed";
+
+pub fn interruption_summary(timeout_ms: Option<u128>, reason: &str) -> String {
+    match timeout_ms {
+        Some(ms) => format!("[process timed out after {ms} ms] Partial effects are possible. Check the target before retrying. {reason}"),
+        None => format!("[process cancelled] Partial effects are possible. {reason}"),
+    }
+}
+
 /// Describe one cited file without disclosing paths or file contents.
 /// Missing or inconsistent evidence never establishes a change.
 pub fn file_observation(

@@ -960,7 +960,8 @@ fn activity(
                 if multiline {
                     ScrollArea::vertical()
                         .id_salt(("command", response.id))
-                        .max_height(190.)
+                        .min_scrolled_height(180.)
+                        .max_height(180.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             plain(ui, &item.target, FontId::monospace(14.), 20., t.text);
@@ -1003,11 +1004,15 @@ fn activity(
                 if item.label != "exec" {
                     receipt(ui);
                 }
-                if !item.output.is_empty() {
+                if !item.displayed_output().is_empty() {
                     ui.add_space(6.);
                     if item.label == "exec" {
+                        // The transcript allocates its rows from zero height.
+                        // Let short lines size themselves and cap long logs at
+                        // twelve complete lines instead of the nested 64 px fallback.
                         ScrollArea::vertical()
                             .id_salt(("console", response.id))
+                            .min_scrolled_height(240.)
                             .max_height(240.)
                             .stick_to_bottom(item.status == Status::Failed)
                             .auto_shrink([false, true])
@@ -1029,7 +1034,7 @@ fn activity(
                             t.text,
                         );
                     }
-                } else {
+                } else if item.output.is_empty() {
                     let message = if queued {
                         tr("Queued")
                     } else if item.status == Status::Pending {
@@ -1050,7 +1055,7 @@ fn activity(
                         );
                         plain(ui, &times, ty::body_medium(), 20., t.muted);
                     }
-                    if item.status == Status::Timeout {
+                    if matches!(item.status, Status::Timeout | Status::Interrupted) {
                         plain(
                             ui,
                             tr("Check for partial changes before running the command again."),

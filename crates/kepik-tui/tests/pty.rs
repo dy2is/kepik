@@ -1753,6 +1753,41 @@ fn screen_text(bytes: &[u8], config: PtyConfig) -> String {
     screen_state(bytes, config).0
 }
 
+// A PTY read can stop midway through a gate or span several paints.
+// The renderer ends each cell update with ResetColor and Attribute::Reset.
+// Replay cumulative bytes there so a real frame missing controls still fails.
+fn completed_paints(bytes: &[u8], config: PtyConfig) -> impl Iterator<Item = String> + '_ {
+    const END: &[u8] = b"\x1b[0m\x1b[0m";
+    bytes
+        .windows(END.len())
+        .enumerate()
+        .filter(|(_, window)| *window == END)
+        .map(move |(i, _)| screen_text(&bytes[..i + END.len()], config))
+}
+
+#[test]
+fn gate_paints_distinguish_partial_reads_from_missing_controls() {
+    let config = PtyConfig::STANDARD;
+    let diff = b"APPROVAL\r\n+new line";
+    let buttons = b"\r\n[y] allow [n] deny (default)";
+    let end = b"\x1b[0m\x1b[0m";
+    let complete = [diff.as_slice(), buttons, end].concat();
+    assert!(screen_text(diff, config).contains("+new line"));
+    for cut in diff.len()..complete.len() {
+        assert!(completed_paints(&complete[..cut], config).next().is_none());
+    }
+    let modal = completed_paints(&complete, config).next().unwrap();
+    assert!(modal.contains("[y] allow") && modal.contains("deny (default)"));
+
+    // If controls really arrive one frame late, retain both paints.
+    let late = [diff.as_slice(), end, buttons, end].concat();
+    let mut frames = completed_paints(&late, config);
+    let first = frames.next().unwrap();
+    assert!(first.contains("+new line") && !first.contains("[y] allow"));
+    assert!(frames.next().unwrap().contains("[y] allow"));
+    assert!(frames.next().is_none());
+}
+
 fn screen_state(bytes: &[u8], config: PtyConfig) -> (String, (usize, usize)) {
     use unicode_width::UnicodeWidthChar;
 
@@ -3539,9 +3574,7 @@ fn tui_pty_approval_modal_renders_a_diff_preview_at_regular_narrow_and_dumb_term
         assert!(fixture_result.is_ok(), "wrong RPC flow: {fixture_result:?}");
         assert!(output.status.success());
         output.assert_restored(config.term != "dumb");
-        let modal = output
-            .screens
-            .iter()
+        let modal = completed_paints(&output.bytes, config)
             .find(|screen| screen.contains("APPROVAL") && screen.contains("+new line"))
             .expect("approval modal never painted");
         // Diff signs survive monochrome; the hunk and file header are shown.
@@ -4927,12 +4960,6 @@ fn tui_pty_deterministic_mode_gates_the_motion_kernel_and_sync_output() {
         distinct_intermediates >= 20,
         "the blend ramp collapsed too far to pin a fade"
     );
-    let modal = output
-        .screens
-        .iter()
-        .find(|screen| screen.contains("APPROVAL") && screen.contains("+new line"))
-        .expect("approval modal never painted under deterministic mode");
-    assert!(modal.contains("APPROVAL"));
     // Rank 8 (gate hero) deterministic pins:
     // (1) NO slide intermediate: the island's top-border row index in the
     //     FIRST frame that paints it equals the final frame's — the slide
@@ -4946,17 +4973,8 @@ fn tui_pty_deterministic_mode_gates_the_motion_kernel_and_sync_output() {
             .lines()
             .position(|line| line.contains('╭') || line.contains('┌'))
     };
-    // PTY reads can end halfway through an island or span several paints.
-    // Replay every cell-changing frame at the renderer's paired SGR resets
-    // (ResetColor + Attribute::Reset). Check the raw stream for square corners too.
-    let reset = b"\x1b[0m\x1b[0m";
     assert!(!bytes.contains('┌'), "square gate corner reached the wire");
-    let island_frames: Vec<String> = output
-        .bytes
-        .windows(reset.len())
-        .enumerate()
-        .filter(|(_, window)| *window == reset)
-        .map(|(i, _)| screen_text(&output.bytes[..i + reset.len()], PtyConfig::STANDARD))
+    let island_frames: Vec<String> = completed_paints(&output.bytes, PtyConfig::STANDARD)
         .filter(|screen| screen.contains("APPROVAL") || screen.contains("QUESTION"))
         .collect();
     assert!(
@@ -4964,6 +4982,11 @@ fn tui_pty_deterministic_mode_gates_the_motion_kernel_and_sync_output() {
         "expected several gate frames, got {}",
         island_frames.len()
     );
+    let modal = island_frames
+        .iter()
+        .find(|screen| screen.contains("APPROVAL") && screen.contains("+new line"))
+        .expect("approval modal never painted under deterministic mode");
+    assert!(modal.contains("APPROVAL"));
     let first_top = island_top(island_frames.first().expect("first gate frame"))
         .expect("first gate frame paints the island");
     for screen in &island_frames {
@@ -5040,9 +5063,7 @@ fn tui_pty_gate_hero_deterministic_press_and_exit() {
         .expect("write capture");
     }
     // The gate painted at least once with its diff preview.
-    let gate_frames: Vec<&String> = output
-        .screens
-        .iter()
+    let gate_frames: Vec<String> = completed_paints(&output.bytes, PtyConfig::STANDARD)
         .filter(|screen| screen.contains("APPROVAL") && screen.contains("+new line"))
         .collect();
     assert!(!gate_frames.is_empty(), "the gate never painted");
@@ -5053,7 +5074,7 @@ fn tui_pty_gate_hero_deterministic_press_and_exit() {
             .lines()
             .position(|line| line.contains('╭') || line.contains('┌'))
     };
-    let first = island_top(gate_frames[0]).expect("island painted");
+    let first = island_top(&gate_frames[0]).expect("island painted");
     for screen in &gate_frames {
         assert_eq!(
             island_top(screen),

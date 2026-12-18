@@ -239,6 +239,11 @@ impl Activity {
         {
             return None;
         }
+        if start == 0 {
+            if let Some(range) = self.interrupted_console(event, end) {
+                return Some(range);
+            }
+        }
         if start > 0 {
             let report = self.command?;
             let header = self.output.get(..start)?.strip_suffix('\n')?;
@@ -282,6 +287,47 @@ impl Activity {
         }
         // Never hide the only explanation for a failed or incomplete command.
         (!self.output.get(start..end)?.trim().is_empty()).then_some(start..end)
+    }
+
+    /// On a stopped command, an unverified or non-standard report can be
+    /// the only diagnostic. Collapse only the exact, fully corroborated
+    /// no-probe summary. The full receipt remains available for copying.
+    fn interrupted_console(&self, event: &Value, end: usize) -> Option<std::ops::Range<usize>> {
+        use kepik_types::command::{interruption_summary, STOP_WITHOUT_PROBES};
+        let report = self.command?;
+        let meta = &event["meta"];
+        if report.files != FileChecks::NoneRequested
+            || meta["cancelled"] != true
+            || meta["postcondition_reason"] != STOP_WITHOUT_PROBES
+            || meta["output_truncated"] != false
+            || meta["supervision_failed"] == true
+            || meta["cancelled_after_action"] == true
+            || meta["idempotent_replay"] == true
+        {
+            return None;
+        }
+        let limit = match self.status {
+            Status::Timeout if report.outcome == Some(CommandOutcome::Timeout) => {
+                Some(u128::from(report.timeout_ms?))
+            }
+            Status::Interrupted
+                if meta["timed_out"] == false
+                    && meta["benign_exit"] != true
+                    && event["status"] == "uncertain"
+                    && event["error_kind"] == "uncertain" =>
+            {
+                None
+            }
+            _ => return None,
+        };
+        let summary = interruption_summary(limit, STOP_WITHOUT_PROBES);
+        let body = self.output.get(..end)?;
+        if meta["console_silent"] == true && body == summary {
+            return Some(end..end);
+        }
+        let console = body.strip_prefix(&summary)?.strip_prefix('\n')?;
+        (meta["console_silent"] == false && !console.trim().is_empty())
+            .then_some(end - console.len()..end)
     }
 
     fn displayed_output(&self) -> &str {

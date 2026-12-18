@@ -489,6 +489,85 @@ fn exec_console_shows_the_error_before_file_checks_and_copies_the_full_receipt()
         .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == raw)));
 }
 
+#[test]
+fn compact_timeout_shows_one_explanation_and_copies_the_original_receipt() {
+    let ctx = context();
+    let mut c = attached();
+    c.configure(false, false, true);
+    let event = super::interruption_event(Some(560), "");
+    let raw = event["text"].as_str().unwrap();
+    send(&mut c, "result", event.clone());
+    show(&ctx, &mut c, 0., false, None);
+    let out = show(&ctx, &mut c, 0.1, false, None);
+    assert!(center(&out, &format!("{} 560 ms", crate::tr("Time limit"))).is_some());
+    assert!(center(
+        &out,
+        crate::tr("Check for partial changes before running the command again.")
+    )
+    .is_some());
+    assert!(center(&out, crate::tr("No output was supplied.")).is_none());
+    assert!(!out.shapes.iter().any(
+        |s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text.contains("[process timed out"))
+    ));
+    let copy = center(&out, crate::tr("Copy receipt")).unwrap();
+    show_at(&ctx, &mut c, 0.2, false, Some(true), copy);
+    let copied = show_at(&ctx, &mut c, 0.3, false, Some(false), copy);
+    assert!(copied
+        .platform_output
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == raw)));
+}
+
+#[test]
+fn compact_console_fits_short_logs_and_bounds_long_logs() {
+    for lines in [5, 40] {
+        let ctx = context();
+        let mut c = attached();
+        c.configure(false, false, true);
+        let console = vec!["Progress"; lines].join("\n");
+        send(&mut c, "result", super::console_event(&console));
+        // A tall viewport isolates the inner console's bound from any
+        // clipping at the edge of the outer transcript.
+        let mut frame = |time| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(365., 680.))),
+                time: Some(time),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    c.show(
+                        ui,
+                        &crate::design::Theme::new(Color32::BLUE, false, false),
+                        true,
+                    )
+                });
+            })
+        };
+        frame(0.);
+        let out = frame(0.1);
+        let (height, full) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == console => {
+                    Some((s.clip_rect.height(), t.galley.size().y))
+                }
+                _ => None,
+            })
+            .unwrap();
+        if lines == 5 {
+            assert!(height >= full, "short console {height} of {full}");
+        } else {
+            assert!(
+                (239.0..=248.0).contains(&height) && height < full,
+                "long console {height} of {full}"
+            );
+        }
+    }
+}
+
 fn frame_at(
     ctx: &Context,
     c: &mut Conversation,

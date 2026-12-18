@@ -320,10 +320,22 @@ fn owned_daemon_machine_commands_use_the_project_and_full_network() {
             } else {
                 let (name, args) = match step {
                     0 => {
-                        let tools = request["tools"].to_string();
-                        assert!(
-                            tools.contains("absolute path") && tools.contains("Network enabled")
-                        );
+                        let tools = request["tools"].as_array().unwrap();
+                        let function = |name: &str| {
+                            tools
+                                .iter()
+                                .map(|tool| &tool["function"])
+                                .find(|f| f["name"] == name)
+                                .expect("tool missing from the provider request")
+                        };
+                        let shell = function("exec")["description"].as_str().unwrap();
+                        assert!(shell.contains("network enabled by operator configuration"));
+                        assert!(shell.contains("absolute paths"));
+                        assert!(function("read")["parameters"]["properties"]["path"]
+                            ["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("absolute path"));
                         ("list_dir", json!({}))
                     }
                     1 => {

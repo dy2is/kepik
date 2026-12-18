@@ -417,18 +417,23 @@
     {
       "id": "desktop.command_outcomes",
       "owner": "kepik-desktop",
-      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output. Use the configured timeout when available and suppress cleanup codes on terminated commands.",
+      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output. Use the configured timeout when available and suppress cleanup codes on terminated commands. Present a fully verified interruption summary once in the selected language. Preserve untrusted program output and keep the original receipt available for copying.",
       "paths": [
         "crates/kepik-desktop/src/conversation.rs",
         "crates/kepik-desktop/src/conversation/render.rs",
-        "crates/kepik-core/src/tools/runtime.rs"
+        "crates/kepik-core/src/tools/runtime.rs",
+        "crates/kepik-types/src/command.rs",
+        "crates/kepik-daemon/src/daemon/subagent_thread.rs"
       ],
       "tests": [
         "conversation::tests::command_status_separates_exit_and_file_checks_in_live_and_replay",
         "windows_exec::process_exit_and_redirected_file_changes_are_independent",
-        "conversation::tests::command_timeout_shows_the_requested_limit_and_hides_cleanup_exit_codes"
+        "conversation::tests::command_timeout_shows_the_requested_limit_and_hides_cleanup_exit_codes",
+        "conversation::tests::interrupted_console_requires_a_complete_receipt_and_keeps_all_program_bytes",
+        "conversation::tests::interaction::compact_timeout_shows_one_explanation_and_copies_the_original_receipt",
+        "conversation::tests::interaction::compact_console_fits_short_logs_and_bounds_long_logs"
       ],
-      "negative_control": "conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence Supply a timeout with exit code -1 or a missing duration.",
+      "negative_control": "conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence Supply a timeout with exit code -1 or a missing duration. Alter the time budget, cancellation evidence, truncation flag or summary text. Short consoles must not shrink to a partial fourth line.",
       "cost": "S",
       "removal_condition": "Remove when shared wire projections carry both outcomes and reject conflicting receipts across clients."
     },

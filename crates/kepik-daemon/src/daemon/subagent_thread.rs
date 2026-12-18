@@ -286,6 +286,12 @@ fn transcript_frame(id: &str, row: &JournalEvent, n: u64, unverified: bool) -> O
                 &[
                     "exit_code",
                     "timed_out",
+                    "timeout_ms",
+                    "console_silent",
+                    "output_truncated",
+                    "preflight_ms",
+                    "launch_ms",
+                    "supervision_ms",
                     "cancelled",
                     "cancelled_after_action",
                     "supervision_failed",
@@ -510,6 +516,38 @@ mod tests {
             .all(|e| e["session"] == "child"));
         assert!(!all.to_string().contains("PRIVATE"));
         assert!(!all.to_string().contains("Draft"));
+    }
+
+    #[test]
+    fn thread_replay_keeps_command_timing_only_on_verified_receipts() {
+        let row = JournalEvent {
+            fields: json!({
+                "kind":"tool_result","tool":"exec","call_id":"c","status":"uncertain",
+                "error_kind":"timeout","executed":true,
+                "meta":{"timed_out":true,"timeout_ms":560,"cancelled":true,
+                    "preflight_ms":12,"launch_ms":44,"supervision_ms":609,
+                    "console_silent":true,"output_truncated":false,"output_path":"private",
+                    "path_evidence":[]}
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let report = transcript_frame("child", &row, 9, false).unwrap();
+        let meta = &report.payload["meta"];
+        for key in [
+            "timeout_ms",
+            "preflight_ms",
+            "launch_ms",
+            "supervision_ms",
+            "console_silent",
+            "output_truncated",
+        ] {
+            assert_eq!(meta[key], row.fields["meta"][key], "{key}");
+        }
+        assert!(meta.get("output_path").is_none());
+        let disputed = transcript_frame("child", &row, 9, true).unwrap();
+        assert!(disputed.payload.get("meta").is_none());
     }
 
     #[test]

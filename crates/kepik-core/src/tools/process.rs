@@ -1220,10 +1220,7 @@ fn classify_cancelled_postcondition(evidence: &[PathEvidence]) -> (Postcondition
     if evidence.is_empty() {
         return (
             Postcondition::Unknown,
-            Some(
-                "no cited path probe was provided; cancellation is not proof that no effect landed"
-                    .into(),
-            ),
+            Some(kepik_types::command::STOP_WITHOUT_PROBES.into()),
         );
     }
     if let Some(item) = evidence.iter().find(|item| item.error.is_some()) {

@@ -110,10 +110,11 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         };
         // The OS status after termination describes cleanup, not a result
         // returned by the command. Keep it in structured diagnostics only.
-        let mut summary = if run.outcome.timed_out {
-            format!("[process timed out after {} ms] Partial effects are possible. Check the target before retrying. {reason}", run.timeout.as_millis())
-        } else if run.outcome.cancelled {
-            format!("[process cancelled] Partial effects are possible. {reason}")
+        let mut summary = if run.outcome.cancelled || run.outcome.timed_out {
+            kepik_types::command::interruption_summary(
+                run.outcome.timed_out.then_some(run.timeout.as_millis()),
+                reason,
+            )
         } else {
             format!("[process {exit}, {verdict}] {reason}")
         };
