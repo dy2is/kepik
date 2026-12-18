@@ -1215,6 +1215,7 @@ fn run() -> io::Result<Value> {
         let inputs = kepik_core::memory::pager::MaterializeInputs {
             anchor: Some(&anchor),
             slate: Some(&slate),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let view = kepik_core::memory::pager::materialize(&events, &scratch, tool_budget, &inputs);
         // Normalize disposable-home paths/sids out of the rendered bytes so the
@@ -1713,6 +1714,9 @@ fn run() -> io::Result<Value> {
                     .get("deterministic_digest_cap")
                     .and_then(Value::as_u64)
                     .unwrap_or(24) as usize,
+                target_input_tokens: request.get("target_input_tokens").and_then(Value::as_u64),
+                cache_read_price: request.get("cache_read_price").and_then(Value::as_f64),
+                cache_observed_ratio: request.get("cache_observed_ratio").and_then(Value::as_f64),
             },
             recall: recall_tuning.clone(),
             journal_path: Some(journal_path.as_str()),

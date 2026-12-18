@@ -144,6 +144,24 @@ from structured `subscription_sharing_user_not_eligible` (`403`) and
 a Platform key or alternate host on any of these. Actual region, workspace, model
 availability and credit settings remain unverified.
 
+### Responses failures during a tool turn
+
+The [streaming protocol](https://developers.openai.com/api/docs/guides/streaming-responses)
+distinguishes a completed response from an error event. Kepik keeps only
+recognized diagnostic codes from the event or its nested error object.
+It never copies the provider's raw error message into the conversation.
+Older records without a recognized code cannot be classified retrospectively.
+
+For a transient service error or rate limit, the engine can repeat the
+current model request within the existing three-retry budget per turn.
+It reuses the prepared input and prior tool results. The tool dispatcher
+is outside that loop. Visible response text or a public summary, unsettled
+calls, a known quota limit or an unclassified stream error stop automatic
+retries. A numeric `Retry-After` sets the minimum delay. If the delay is
+ambiguous or exceeds 15 seconds, the turn stops instead of retrying early.
+Every retry consumes a request and may count toward usage. See the
+[provider error guide](https://developers.openai.com/api/docs/guides/error-codes).
+
 ## Connection and billing behavior to qualify
 
 - Show the product, destination, credential type, and billing basis before
@@ -161,12 +179,12 @@ availability and credit settings remain unverified.
   approved credential boundary. Do not read another application's tokens,
   impersonate a supported client, infer an account from a label, or expose
   raw authorization responses in logs, RPC, replay, or the TUI.
-- Pin a session to a nonsecret product/route and account binding. Refresh is
-  allowed to preserve a session only when continuity is established through
-  the documented identity boundary; invalidate stale or revoked catalogue
-  access. On an account/workspace switch or unknown continuity after process
-  restart, block old history and require a new admitted session. An ID copied
-  from an old profile does not prove credential continuity.
+- Local conversations retain the provider route and model. Resolve the
+  current login or key for that route at the start of each turn. Account
+  identifiers and key fingerprints do not belong in session metadata.
+  Changing the account in Settings applies to future sends in old conversations
+  too, including the local history sent with them. A signed-out plan cannot
+  borrow API credentials. Keep OAuth registration checks at sign-in.
 - Do not inherit tools, a filesystem grant, or network authority from a
   plan or SDK. An official agent SDK may execute its own tools or maintain
   its own history; use such an integration only after proving the boundary,

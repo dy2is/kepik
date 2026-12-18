@@ -444,7 +444,13 @@
   {
    "role": "tool",
    "tool_call_id": "c3",
-   "text": "result body gamma\n[lines 1-40 of 200]"
+   "text": "result body gamma\n[lines 1-40 of 200]",
+   "media": [
+    {
+     "type": "image",
+     "path": "shot.png"
+    }
+   ]
   },
   {
    "role": "user",
@@ -576,7 +582,13 @@
   {
    "role": "tool",
    "tool_call_id": "c3",
-   "text": "result body gamma\n[lines 1-40 of 200]"
+   "text": "result body gamma\n[lines 1-40 of 200]",
+   "media": [
+    {
+     "type": "image",
+     "path": "shot.png"
+    }
+   ]
   },
   {
    "role": "user",

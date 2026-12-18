@@ -328,7 +328,19 @@ async fn deterministic_pressure_episode_survives_journal_reopen() {
         .unwrap();
         spine.configure_episode_rehearsal(32768, false);
         let prepared = spine
-            .assemble(snapshot, "turn-recovery", &[], "", None, Some(journal))
+            .assemble(
+                snapshot,
+                "turn-recovery",
+                &[],
+                "",
+                None,
+                Some(journal),
+                crate::engine::context_pipeline::RouteIdentity {
+                    model: "",
+                    protocol: None,
+                    route: None,
+                },
+            )
             .unwrap();
         assert!(prepared.stats.pressure.fold_proposal.is_none());
         let messages = &prepared.projection.messages;
@@ -521,7 +533,11 @@ fn same_session_episode_pressure_keeps_attributed_workstate() {
             && m.text.contains(&format!("[source: {source}]"))
     }));
     for messages in [&wide, &compact] {
-        let state = &messages.last().expect("work-state tail").text;
+        let state = &messages
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("work-state tail")
+            .text;
         assert!(state.starts_with("<work-state>"));
         assert!(state.contains("d1 (user): Use Birch · why: Easy to read (ev:1)"));
         assert!(state.contains("d2 (user): Reject Elm · why: Too faint (ev:2)"));
@@ -923,6 +939,57 @@ fn non_unicode_spine_value_is_refused_not_treated_as_unset() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn display_only_fields_do_not_displace_projected_context() {
+    let dir = TempDir::new().unwrap();
+    let spine = spine_for(dir.path(), "display-budget");
+    let project = |note: &str, tools: &[Value]| {
+        let rows = vec![
+            json!({"kind":"user","n":0,"text":"retain this instruction"}),
+            json!({"kind":"assistant","n":1,"text":"public observation",
+                   "thinking":note,"thinking_signature":note}),
+            json!({"kind":"user","n":2,"text":"continue the work"}),
+        ];
+        spine
+            .assemble(
+                ContextJournalSnapshot::without_episodes(rows, "/tmp/journal/events.jsonl"),
+                "turn-display",
+                tools,
+                "",
+                None,
+                None,
+                crate::engine::context_pipeline::RouteIdentity {
+                    model: "",
+                    protocol: None,
+                    route: None,
+                },
+            )
+            .unwrap()
+    };
+    let normal = project("", &[]);
+    let with_catalog = project(
+        "",
+        &[json!({"name":"fixture","description":"schema".repeat(400)})],
+    );
+    assert!(with_catalog.stats.pressure.before_tokens > normal.stats.pressure.before_tokens);
+    assert_eq!(normal.projection.messages, with_catalog.projection.messages);
+    let with_display = project(&"display".repeat(25_000), &[]);
+    assert_eq!(
+        with_display.stats.pressure.before_tokens,
+        normal.stats.pressure.before_tokens
+    );
+    let loaded = with_display.projection;
+    assert_eq!(normal.projection.messages, loaded.messages);
+    assert!(loaded
+        .messages
+        .iter()
+        .any(|m| m.content == "public observation"));
+    assert!(loaded
+        .messages
+        .iter()
+        .all(|m| m.reasoning.is_none() && m.reasoning_signature.is_none()));
+}
+
+#[test]
 fn red2_assemble_projects_invariants() {
     let dir = TempDir::new().unwrap();
     let _home = dir.path().join("home");
@@ -945,6 +1012,11 @@ fn red2_assemble_projects_invariants() {
             "",
             None,
             None,
+            crate::engine::context_pipeline::RouteIdentity {
+                model: "",
+                protocol: None,
+                route: None,
+            },
         )
         .unwrap();
     assert!(!prepared.projection.messages.is_empty());
@@ -1193,6 +1265,11 @@ fn on_memory_namespace_absent_renders_anchor_only() {
             "",
             None,
             None,
+            crate::engine::context_pipeline::RouteIdentity {
+                model: "",
+                protocol: None,
+                route: None,
+            },
         )
         .unwrap();
     // With no memory namespace the render still carries the model-visible
@@ -1226,6 +1303,11 @@ fn on_staging_refusal_is_announced_and_recall_still_renders() {
             "",
             None,
             None,
+            crate::engine::context_pipeline::RouteIdentity {
+                model: "",
+                protocol: None,
+                route: None,
+            },
         )
         .unwrap();
     assert!(
@@ -1315,6 +1397,11 @@ fn staged_writer_never_touches_live_store_or_kepik_home_python() {
             "",
             None,
             None,
+            crate::engine::context_pipeline::RouteIdentity {
+                model: "",
+                protocol: None,
+                route: None,
+            },
         )
         .unwrap();
     assert!(!prepared.projection.messages.is_empty());
@@ -1500,4 +1587,557 @@ async fn spine_default_on_bounds_prompt_bytes_and_request_count() {
         on_bytes > off_bytes,
         "the spine must carry the journal history the legacy path drops"
     );
+}
+
+/// Vertical economic-target proof: a seeded long journal is sent through
+/// the real engine + spine + scripted provider in both arms (target
+/// default-active vs `KEPIK_CONTEXT_TARGET_INPUT_TOKENS=0`). The captured
+/// HTTP request bodies are the serialized evidence: the economic arm
+/// must be materially smaller, with the same request count and a stable
+/// common prefix (system/tools region) across consecutive turns.
+#[tokio::test]
+async fn economic_target_bounds_serialized_request_bodies_on_the_wire() {
+    use std::fs;
+
+    fn seed_long_history(journal: &mut Journal) {
+        journal
+            .emit("user", json!({"text": "Recover the bundle."}))
+            .unwrap();
+        for i in 0..70_u64 {
+            let body = format!("e{i:02}{}", "x".repeat(11996));
+            journal
+                .emit(
+                    "assistant",
+                    json!({"text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "action",
+                    json!({"call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "tool_result",
+                    json!({"call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": body}),
+                )
+                .unwrap();
+        }
+        journal.emit("turn_end", json!({"reason": "done"})).unwrap();
+    }
+
+    async fn run(target: Option<u64>) -> (Vec<String>, Vec<Value>) {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let workspace = root.path().join("cwd");
+        fs::create_dir(&workspace).unwrap();
+        // Responses-route replay (the subscription route shape): delta +
+        // completed carrying inclusive cache accounting.
+        let answer_with_usage = |text: &str, input: u64, cached: u64, output: u64| {
+            format!(
+                "data: {}\n\ndata: {}\n\n",
+                json!({"type": "response.output_text.delta", "delta": text}),
+                json!({"type": "response.completed", "response": {
+                    "status": "completed", "output": [],
+                    "usage": {"input_tokens": input,
+                              "input_tokens_details": {"cached_tokens": cached},
+                              "output_tokens": output,
+                              "total_tokens": input + output}}}),
+            )
+        };
+        let provider = ScriptedProvider::start(vec![
+            Response::sse(answer_with_usage("ok", 40_000, 30_000, 12)),
+            Response::sse(answer_with_usage("ok again", 41_000, 31_000, 9)),
+        ])
+        .await;
+        let mut journal = Journal::new(&home, "measure").unwrap();
+        seed_long_history(&mut journal);
+        // Inject the resolved configuration (window + economic target)
+        // into pipeline state; no process-env mutation at all.
+        let spine = Arc::new(
+            context_pipeline::ContextPipeline::open(
+                context_pipeline::ContextSpineConfig { enabled: true },
+                &home,
+                &workspace,
+                "measure",
+            )
+            .unwrap(),
+        );
+        // Production feeds the real catalog window; without it the
+        // physical retention budget evicts bodies before pressure runs.
+        spine.set_window_override(1_048_576);
+        spine.set_target_input_tokens(target);
+        let mut engine = Engine::with_parts_spine(
+            journal,
+            FsTool::new(&workspace).unwrap(),
+            ProviderClient::with_direct_protocol(
+                provider.url(),
+                "",
+                ProviderProtocol::OpenAiResponses,
+            )
+            .unwrap(),
+            Box::new(RejectingToolHost),
+            "test-model",
+            Some(spine),
+        );
+        for text in ["Continue.", "And again."] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                engine.chat_events(text, |_| {}),
+            )
+            .await
+            .expect("economic measurement turn deadline")
+            .unwrap();
+        }
+        let requests = provider.finish().await;
+        let bodies: Vec<String> = requests.iter().map(|request| request.to_string()).collect();
+        let journal_text = fs::read_to_string(home.join("sessions/measure/events.jsonl")).unwrap();
+        let economics: Vec<Value> = journal_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row.get("kind").and_then(Value::as_str) == Some("provider_done"))
+            .filter_map(|row| row.get("economic").cloned())
+            .collect();
+        (bodies, economics)
+    }
+
+    let (off_bodies, _) = run(None).await;
+    let (on_bodies, on_economics) = run(Some(65_536)).await;
+    assert_eq!(
+        on_economics.len(),
+        2,
+        "both turns journal an economic object"
+    );
+    assert_eq!(
+        on_economics
+            .iter()
+            .map(|e| e
+                .get("decision")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned())
+            .collect::<Vec<_>>(),
+        ["committed", "reapplied"],
+        "first turn commits the extension; second reapplies it under the low threshold: {on_economics:?}"
+    );
+    assert!(
+        on_economics.iter().all(|e| e
+            .get("tools_hash")
+            .and_then(Value::as_str)
+            .is_some_and(|h| !h.is_empty())
+            && e.get("prefix_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| !h.is_empty())
+            && e.get("physical_evicted_protected") == Some(&json!(0))),
+        "decision telemetry carries hashes and the derogation counter: {on_economics:?}"
+    );
+    assert_eq!(
+        on_bodies.len(),
+        off_bodies.len(),
+        "the economic target must not change request count"
+    );
+    let on_total: usize = on_bodies.iter().map(String::len).sum();
+    let off_total: usize = off_bodies.iter().map(String::len).sum();
+    // Measured on this fixture: ratio ≈0.68 of serialized wire bytes.
+    assert!(
+        on_total < off_total * 3 / 4,
+        "serialized bodies with the economic target ({on_total}) must be materially below historical ({off_total})"
+    );
+    // Prefix stability with live volatile counters: the system/tools
+    // region must be byte-identical between consecutive turns.
+    let (first, second) = (&on_bodies[0], &on_bodies[1]);
+    let common_prefix = first
+        .bytes()
+        .zip(second.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(
+        common_prefix > 2048,
+        "stable serialized prefix across turns with volatile counters live: {common_prefix} bytes"
+    );
+    assert_ne!(
+        on_bodies[0], on_bodies[1],
+        "the volatile tail must still evolve turn over turn"
+    );
+    // The second request carries the first turn's exact observed cumul in
+    // its volatile budget line — outside the stable common prefix.
+    let observed_at = on_bodies[1]
+        .find("observed 40000 in tokens, 30000 cached / 12 out over 1 requests")
+        .expect("second request budget line carries the first turn's observed usage");
+    assert!(
+        observed_at >= common_prefix,
+        "observed cumul sits at/after the first volatile divergence ({observed_at} >= {common_prefix})"
+    );
+}
+
+/// HTTP vertical (Codex §7): a real three-turn journal (test → house →
+/// interior + correction + continuation) assembled under a small
+/// window so folds/degradation fire, then one live engine turn against
+/// a scripted provider on BOTH routes. The captured request bodies must
+/// carry the correction as the final `user` message and an intact
+/// work-state — the bytes actually sent, not a projection-only view.
+#[tokio::test]
+async fn active_instruction_reaches_provider_bodies_on_both_routes() {
+    async fn run(protocol: ProviderProtocol, sse: String) -> (Value, bool) {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let workspace = root.path().join("cwd");
+        std::fs::create_dir(&workspace).unwrap();
+        let provider = ScriptedProvider::start(vec![Response::sse(sse)]).await;
+        let mut journal = Journal::new(&home, "measure").unwrap();
+        let mut emit = |kind: &str, fields: Value| {
+            journal.emit(kind, fields).unwrap();
+        };
+        let exchange = |emit: &mut dyn FnMut(&str, Value), turn: &str, i: u64, body: String| {
+            emit(
+                "assistant",
+                json!({"text": format!("step {i}"), "turn_id": turn, "tool_calls": [{"id": format!("{turn}c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}),
+            );
+            emit(
+                "action",
+                json!({"call_id": format!("{turn}c{i}"), "name": "exec", "arguments": {"cmd": "x"}}),
+            );
+            emit(
+                "tool_result",
+                json!({"call_id": format!("{turn}c{i}"), "name": "exec", "status": "succeeded", "text": body}),
+            );
+        };
+        emit(
+            "turn_start",
+            json!({"model": "test-model", "turn_id": "t1"}),
+        );
+        emit(
+            "user",
+            json!({"text": "Tu peux tester le MCP Blender?", "turn_id": "t1"}),
+        );
+        exchange(&mut emit, "t1", 0, format!("seed{}", "x".repeat(500)));
+        emit("turn_end", json!({"reason": "done", "turn_id": "t1"}));
+        emit(
+            "turn_start",
+            json!({"model": "test-model", "turn_id": "t2"}),
+        );
+        emit(
+            "user",
+            json!({"text": "Fait moi une magnifique maison", "turn_id": "t2"}),
+        );
+        for i in 0..4_u64 {
+            exchange(
+                &mut emit,
+                "t2",
+                i,
+                format!("maison{i}-{}", "x".repeat(19990)),
+            );
+        }
+        emit("turn_end", json!({"reason": "done", "turn_id": "t2"}));
+        emit(
+            "turn_start",
+            json!({"model": "test-model", "turn_id": "t3"}),
+        );
+        emit(
+            "user",
+            json!({"text": "Mtn fait son intérieur", "turn_id": "t3"}),
+        );
+        for i in 0..4_u64 {
+            exchange(
+                &mut emit,
+                "t3",
+                i,
+                format!("interieur{i}-{}", "y".repeat(19990)),
+            );
+        }
+        emit(
+            "user",
+            json!({"text": "La cuisine d'abord", "turn_id": "t3", "steer": true}),
+        );
+        emit(
+            "user",
+            json!({"text": "Continue", "turn_id": "t3", "steer": true}),
+        );
+        emit("turn_end", json!({"reason": "done", "turn_id": "t3"}));
+        let spine = Arc::new(
+            context_pipeline::ContextPipeline::open(
+                context_pipeline::ContextSpineConfig { enabled: true },
+                &home,
+                &workspace,
+                "measure",
+            )
+            .unwrap(),
+        );
+        spine.set_window_override(4096);
+        let client = ProviderClient::with_direct_protocol(provider.url(), "", protocol).unwrap();
+        let mut engine = Engine::with_parts_spine(
+            journal,
+            FsTool::new(&workspace).unwrap(),
+            client,
+            Box::new(RejectingToolHost),
+            "test-model",
+            Some(spine),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            engine.chat_events("Continue", |_| {}),
+        )
+        .await
+        .expect("turn deadline")
+        .unwrap();
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 1, "one provider request in the live turn");
+        let body: Value = serde_json::from_str(&requests[0].to_string()).unwrap();
+        // Durable telemetry: the degradation rungs of this very turn
+        // are journaled on provider_done and survive reopen.
+        let journal_text =
+            std::fs::read_to_string(home.join("sessions/measure/events.jsonl")).unwrap();
+        let has_rungs = journal_text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| {
+                row.get("kind").and_then(Value::as_str) == Some("provider_done")
+                    && row["rungs"].as_array().is_some_and(|rungs| {
+                        rungs.iter().any(|rung| {
+                            rung.as_str()
+                                .is_some_and(|r| r.starts_with("deterministic-episode:"))
+                        })
+                    })
+            });
+        (body, has_rungs)
+    }
+    // Responses route (delta + completed).
+    let responses_sse = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type": "response.output_text.delta", "delta": "ok"}),
+        json!({"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 100, "output_tokens": 2, "total_tokens": 102}}}),
+    );
+    let (body, has_rungs) = run(ProviderProtocol::OpenAiResponses, responses_sse).await;
+    assert!(
+        has_rungs,
+        "degradation rungs journaled on provider_done (Responses)"
+    );
+    let input = body["input"].as_array().expect("responses input array");
+    let last_item = input.last().expect("last input item");
+    assert_eq!(
+        last_item["role"], "user",
+        "final Responses item keeps user role"
+    );
+    assert!(
+        last_item["content"]
+            .to_string()
+            .contains("La cuisine d'abord"),
+        "correction reaches the Responses body: {last_item}"
+    );
+    assert!(
+        body.to_string().contains("</work-state>"),
+        "work-state intact in the Responses body"
+    );
+    // Mission chain order INSIDE the final message content (not the
+    // whole body, where a historical occurrence could satisfy it).
+    let responses_text: String = last_item["content"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let mission_at = responses_text
+        .find("Mtn fait son intérieur")
+        .unwrap_or(usize::MAX);
+    let correction_at = responses_text
+        .find("La cuisine d'abord")
+        .unwrap_or(usize::MAX);
+    assert!(
+        mission_at < correction_at,
+        "Responses body carries mission before correction ({mission_at} < {correction_at})"
+    );
+    // Chat route (delta + finish).
+    let chat_sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"content": "ok"}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102}}),
+    );
+    let (body, has_rungs) = run(ProviderProtocol::OpenAi, chat_sse).await;
+    assert!(
+        has_rungs,
+        "degradation rungs journaled on provider_done (Chat)"
+    );
+    let messages = body["messages"].as_array().expect("chat messages array");
+    let last_msg = messages.last().expect("last chat message");
+    assert_eq!(
+        last_msg["role"], "user",
+        "final Chat message keeps user role"
+    );
+    assert!(
+        last_msg["content"]
+            .to_string()
+            .contains("La cuisine d'abord"),
+        "correction reaches the Chat body: {last_msg}"
+    );
+    assert!(
+        body.to_string().contains("</work-state>"),
+        "work-state intact in the Chat body"
+    );
+    let chat_text = last_msg["content"].as_str().unwrap_or_default();
+    let mission_at = chat_text
+        .find("Mtn fait son intérieur")
+        .unwrap_or(usize::MAX);
+    let correction_at = chat_text.find("La cuisine d'abord").unwrap_or(usize::MAX);
+    assert!(
+        mission_at < correction_at,
+        "Chat body carries mission before correction ({mission_at} < {correction_at})"
+    );
+}
+
+/// Engine-level target transition: with an identical produced selection,
+/// changing only the target must still journal the new (target,
+/// selection) pair; a calm repeat turn journals nothing further.
+#[tokio::test]
+async fn economic_target_change_journals_new_pair_then_stays_calm() {
+    use std::fs;
+
+    fn seed_history(journal: &mut Journal) {
+        journal
+            .emit("user", json!({"text": "Recover the bundle."}))
+            .unwrap();
+        for i in 0..70_u64 {
+            let body = format!("e{i:02}{}", "x".repeat(11996));
+            journal
+                .emit(
+                    "assistant",
+                    json!({"text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "action",
+                    json!({"call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "tool_result",
+                    json!({"call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": body}),
+                )
+                .unwrap();
+        }
+        // Six small recent exchanges: the protected window (last groups)
+        // slides over these between turns without ever reaching the big
+        // eligible bodies, so both targets produce the identical set.
+        for i in 70..76_u64 {
+            journal
+                .emit(
+                    "assistant",
+                    json!({"text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "action",
+                    json!({"call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "tool_result",
+                    json!({"call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": "y".repeat(100)}),
+                )
+                .unwrap();
+        }
+        journal.emit("turn_end", json!({"reason": "done"})).unwrap();
+    }
+
+    fn economic_notes(home: &std::path::Path) -> Vec<(u64, Vec<String>)> {
+        let text = fs::read_to_string(home.join("sessions/measure/events.jsonl")).unwrap();
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row.get("kind").and_then(Value::as_str) == Some("note"))
+            .filter_map(|row| {
+                let target = row.get("economic_target")?.as_u64()?;
+                let selection = row.get("economic_cleared")?.as_array()?;
+                let mut ids: Vec<String> = selection
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                ids.sort();
+                Some((target, ids))
+            })
+            .collect()
+    }
+
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    let workspace = root.path().join("cwd");
+    fs::create_dir(&workspace).unwrap();
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(clean_answer("one")),
+        Response::sse(clean_answer("two")),
+        Response::sse(clean_answer("three")),
+    ])
+    .await;
+    let mut journal = Journal::new(&home, "measure").unwrap();
+    seed_history(&mut journal);
+    let spine = Arc::new(
+        context_pipeline::ContextPipeline::open(
+            context_pipeline::ContextSpineConfig { enabled: true },
+            &home,
+            &workspace,
+            "measure",
+        )
+        .unwrap(),
+    );
+    spine.set_window_override(1_048_576);
+    let mut engine = Engine::with_parts_spine(
+        journal,
+        FsTool::new(&workspace).unwrap(),
+        ProviderClient::with_direct_protocol(provider.url(), "", ProviderProtocol::OpenAi).unwrap(),
+        Box::new(RejectingToolHost),
+        "test-model",
+        Some(spine.clone()),
+    );
+    spine.set_target_input_tokens(Some(4096));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        engine.chat_events("Continue.", |_| {}),
+    )
+    .await
+    .expect("turn A deadline")
+    .unwrap();
+    let notes_a = economic_notes(&home);
+    assert_eq!(notes_a.len(), 1, "target A journals exactly one note");
+    let selection_a = notes_a[0].1.clone();
+    assert!(!selection_a.is_empty(), "target A produced a selection");
+    spine.set_target_input_tokens(Some(8192));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        engine.chat_events("Again.", |_| {}),
+    )
+    .await
+    .expect("turn B deadline")
+    .unwrap();
+    let notes_b = economic_notes(&home);
+    assert_eq!(
+        notes_b.len(),
+        2,
+        "target change journals the new pair even at identical selection: {notes_b:?}"
+    );
+    assert_eq!(notes_b[1].0, 8192);
+    assert_eq!(
+        notes_b[1].1, selection_a,
+        "both targets exhausted the same eligible set"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        engine.chat_events("Once more.", |_| {}),
+    )
+    .await
+    .expect("calm turn deadline")
+    .unwrap();
+    assert_eq!(
+        economic_notes(&home).len(),
+        2,
+        "a calm repeat turn journals no further note"
+    );
+    let _ = provider.finish().await;
 }

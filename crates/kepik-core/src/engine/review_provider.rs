@@ -46,6 +46,10 @@ pub(crate) struct PolicyCallError {
     /// is never cancelled by a policy error; the engine observes this flag
     /// and ends the turn through its own cancellation path.
     pub cancelled: bool,
+    /// True once the attempt actually engaged the remote provider (stream
+    /// creation was attempted). A cancellation observed before any send
+    /// reports false, so coverage accounting never charges a phantom call.
+    pub engaged: bool,
 }
 
 impl PolicyCallError {
@@ -54,6 +58,7 @@ impl PolicyCallError {
             classification: classify_provider_error(error),
             message: error.to_string(),
             cancelled: false,
+            engaged: true,
         }
     }
 
@@ -62,6 +67,14 @@ impl PolicyCallError {
             classification: ErrorClassification::Cancelled,
             message: "review call cancelled".into(),
             cancelled: true,
+            engaged: false,
+        }
+    }
+
+    fn cancelled_engaged() -> Self {
+        Self {
+            engaged: true,
+            ..Self::cancelled()
         }
     }
 
@@ -73,6 +86,7 @@ impl PolicyCallError {
             classification: ErrorClassification::Unknown,
             message: message.into(),
             cancelled: false,
+            engaged: true,
         }
     }
 }
@@ -132,9 +146,18 @@ impl<'a> PolicyCaller<'a> {
             max_output_tokens: Some(max_tokens),
             reasoning: None,
         };
+        // A review is a separate dispatch. Honor sign-out and renewal, but
+        // never change the account or the model to obtain an optional review.
+        let mut client = self.client.child_client();
+        client
+            .resolve_account(model, &[], None, false)
+            .map_err(|error| PolicyCallError::from_provider(&error))?;
+        // Cancellation racing stream creation: the request may already
+        // be in flight, so this counts as engaged (the pre-send check
+        // above is the only unengaged cancellation).
         let stream = tokio::select! {
-            _ = cancellation.now_cancelled() => return Err(PolicyCallError::cancelled()),
-            stream = self.client.stream_chat_with_options(model.to_string(), messages, options) => {
+            _ = cancellation.now_cancelled() => return Err(PolicyCallError::cancelled_engaged()),
+            stream = client.stream_chat_with_options(model.to_string(), messages, options) => {
                 stream.map_err(|error| PolicyCallError::from_provider(&error))?
             }
         };
@@ -151,7 +174,7 @@ async fn collect(
     let mut finish = None;
     loop {
         let event = tokio::select! {
-            _ = cancellation.now_cancelled() => return Err(PolicyCallError::cancelled()),
+            _ = cancellation.now_cancelled() => return Err(PolicyCallError::cancelled_engaged()),
             event = stream.next() => event,
         };
         match event {
@@ -491,6 +514,10 @@ mod tests {
             .await
             .expect_err("a cancelled review fails");
         assert!(error.cancelled);
+        assert!(
+            !error.engaged,
+            "a cancellation observed before any send is not an engagement"
+        );
         assert_eq!(error.classification, ErrorClassification::Cancelled);
     }
 }

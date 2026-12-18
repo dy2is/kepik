@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::tempdir;
 
-const BINARIES: [&str; 3] = ["kepik", "kepik-daemon", "kepik-tui"];
+const BINARIES: [&str; 4] = ["kepik", "kepik-daemon", "kepik-tui", "kepik-desktop"];
 
 fn run_kepik(state_dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kepik"))
@@ -19,6 +19,8 @@ fn run_kepik(state_dir: &Path, args: &[&str]) -> Output {
 }
 
 fn write_fake_binary(dir: &Path, name: &str, content: &[u8], executable: bool) {
+    #[cfg(not(unix))]
+    let _ = executable;
     fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
     fs::write(&path, content).unwrap();
@@ -330,7 +332,7 @@ fn missing_or_non_executable_source_binary_fails_closed_without_touching_v1() {
         ],
     ));
 
-    // Case A: incomplete source dir (missing kepik-tui).
+    // Case A: incomplete source dir (missing kepik-desktop).
     let incomplete_dir = root.path().join("incomplete");
     write_fake_binary(&incomplete_dir, "kepik", b"#!/bin/sh\necho bad\n", true);
     write_fake_binary(
@@ -339,6 +341,7 @@ fn missing_or_non_executable_source_binary_fails_closed_without_touching_v1() {
         b"#!/bin/sh\necho bad\n",
         true,
     );
+    write_fake_binary(&incomplete_dir, "kepik-tui", b"#!/bin/sh\necho bad\n", true);
 
     let out = run_kepik(
         &state_dir,
@@ -354,7 +357,7 @@ fn missing_or_non_executable_source_binary_fails_closed_without_touching_v1() {
     );
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("kepik-tui"),
+        String::from_utf8_lossy(&out.stderr).contains("kepik-desktop"),
         "stderr should name the missing binary: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -370,7 +373,11 @@ fn missing_or_non_executable_source_binary_fails_closed_without_touching_v1() {
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(bin_entries.len(), 3, "no stray temp files in bin_dir");
+    assert_eq!(
+        bin_entries.len(),
+        BINARIES.len(),
+        "no stray temp files in bin_dir"
+    );
 
     // Case B: non-executable binary in source dir (Unix).
     #[cfg(unix)]
@@ -585,4 +592,87 @@ fn refuses_legacy_kern_paths_and_usage_errors() {
     assert_eq!(dup.status.code(), Some(2));
     let unknown = run_kepik(&state_dir, &["install", "frobnicate"]);
     assert_eq!(unknown.status.code(), Some(2));
+}
+
+#[test]
+fn legacy_three_binary_generation_installs_and_rolls_back_cleanly() {
+    let root = tempdir().unwrap();
+    let state_dir = root.path().join("state");
+    let bin_dir = root.path().join("bin");
+    let v1_dir = root.path().join("release-v1");
+    let v2_dir = root.path().join("release-v2");
+    create_release_dir(&v1_dir, "v1");
+    create_release_dir(&v2_dir, "v2");
+    let install = |from: &Path| {
+        parse_json(&run_kepik(
+            &state_dir,
+            &[
+                "install",
+                "local",
+                "--from",
+                from.to_str().unwrap(),
+                "--bin-dir",
+                bin_dir.to_str().unwrap(),
+                "--json",
+            ],
+        ))
+    };
+
+    // Generation 1 installs with all four binaries, then is rewritten into
+    // the legacy three-binary shape (no desktop live, no desktop recorded).
+    let v1 = install(&v1_dir);
+    assert_eq!(v1["generation"], 1);
+    fs::remove_file(bin_dir.join("kepik-desktop")).unwrap();
+    let manifest_path = state_dir.join("install").join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["binaries"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kepik-desktop");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Installing generation 2 snapshots the legacy subset and installs all
+    // four binaries with a rollback path back to generation 1.
+    let v2 = install(&v2_dir);
+    assert_eq!(v2["generation"], 2);
+    assert_eq!(v2["previous_generation"], 1);
+    assert_eq!(v2["rollback_available"], true);
+    for name in BINARIES {
+        assert_eq!(
+            fs::read(bin_dir.join(name)).unwrap(),
+            fs::read(v2_dir.join(name)).unwrap(),
+            "{name} must be the v2 binary"
+        );
+    }
+
+    // Rollback restores exactly the legacy generation: three binaries back,
+    // and the newer desktop removed rather than left mismatched.
+    let rolled = parse_json(&run_kepik(
+        &state_dir,
+        &[
+            "install",
+            "rollback",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(rolled["restored_generation"], 1);
+    assert!(
+        !bin_dir.join("kepik-desktop").exists(),
+        "rollback must not leave the newer desktop beside the legacy generation"
+    );
+    for name in ["kepik", "kepik-daemon", "kepik-tui"] {
+        assert_eq!(
+            fs::read(bin_dir.join(name)).unwrap(),
+            fs::read(v1_dir.join(name)).unwrap(),
+            "{name} must be restored to v1"
+        );
+    }
 }

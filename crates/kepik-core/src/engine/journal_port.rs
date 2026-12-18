@@ -161,6 +161,17 @@ impl SessionJournal {
         }
     }
 
+    /// Borrow the flat journal directly. Only the staged backend needs an
+    /// envelope conversion before the completion gate can inspect receipts.
+    pub(super) fn evidence_events(&self) -> std::borrow::Cow<'_, [JournalEvent]> {
+        match self {
+            Self::Flat(journal) => std::borrow::Cow::Borrowed(journal.events()),
+            Self::Native(journal) => {
+                std::borrow::Cow::Owned(journal.events().iter().map(flat_event).collect())
+            }
+        }
+    }
+
     /// Check persisted episodes against the one snapshot used for WorkState
     /// and context assembly. No second journal read, repair, or scratch write.
     pub(super) fn read_context_snapshot(&self) -> io::Result<ContextJournalSnapshot> {
@@ -208,13 +219,25 @@ impl SessionJournal {
     /// F6a1 delegation: flat/native content-addressed scratch offload. The
     /// `&str` (flat) vs `&[u8]` (native) signature mismatch is absorbed HERE
     /// at the enum wrapper; storage errors (including the arm-specific
-    /// invalid-tag vocabulary) propagate unchanged. Staged seam: F6a2/a3
-    /// consume it from the lib; until then only the port tests call it.
-    #[allow(dead_code)]
+    /// invalid-tag vocabulary) propagate unchanged. The context spine's
+    /// production scratch writer consumes it for verified spill pointers.
     pub fn offload(&self, tag: &str, content: &str) -> io::Result<PathBuf> {
         match self {
             Self::Flat(journal) => journal.offload(tag, content),
             Self::Native(journal) => journal.offload(tag, content.as_bytes()),
+        }
+    }
+
+    /// Directory holding offloaded scratch bodies for this session — the
+    /// same location `offload` writes to on both backends.
+    pub fn scratch_dir(&self) -> PathBuf {
+        match self {
+            Self::Flat(journal) => journal.session_dir().join("scratch"),
+            Self::Native(journal) => journal
+                .path()
+                .parent()
+                .map(|parent| parent.join("scratch"))
+                .unwrap_or_else(|| PathBuf::from("scratch")),
         }
     }
 
@@ -285,6 +308,15 @@ impl SessionJournal {
     }
 }
 
+fn flat_event(event: &NativeEvent) -> JournalEvent {
+    let mut fields = event.payload.clone();
+    // The verified envelope wins over same-named payload fields.
+    fields.insert("n".into(), Value::from(event.seq));
+    fields.insert("ts".into(), Value::from(event.ts));
+    fields.insert("kind".into(), Value::from(event.kind.clone()));
+    JournalEvent { fields }
+}
+
 impl SessionEvent {
     pub fn kind(&self) -> Option<&str> {
         match self {
@@ -320,16 +352,7 @@ impl SessionEvent {
     pub fn to_value(&self) -> Value {
         match self {
             Self::Flat(event) => event.to_value(),
-            Self::Native(event) => {
-                let mut view = event.payload.clone();
-                // Envelope wins: inserted after the payload, so they always
-                // overwrite (mirrors flat `emit_locked` dropping payload
-                // n/ts/kind keys).
-                view.insert("n".into(), Value::from(event.seq));
-                view.insert("ts".into(), Value::from(event.ts));
-                view.insert("kind".into(), Value::from(event.kind.clone()));
-                Value::Object(view)
-            }
+            Self::Native(event) => Value::Object(flat_event(event).fields),
         }
     }
 

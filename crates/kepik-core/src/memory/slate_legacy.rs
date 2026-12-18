@@ -326,6 +326,23 @@ pub struct TurnBudgetView {
     pub no_effect_max: Option<u64>,
     pub steps_since_todo: u64,
     pub plan_stale_max: u64,
+    /// Cumulative OBSERVED provider usage for this session, journal-derived
+    /// at publish time (one `provider_done` observation per request_id).
+    /// Informational only — never a subscription balance. Zeroed/`None`
+    /// renders nothing, preserving legacy budget lines byte-for-byte.
+    /// Dimensions are `Option`: `None` = never reported (rendered `?`),
+    /// `Some(0)` = explicitly reported zero.
+    pub observed_input_tokens: Option<u64>,
+    /// Sum of per-request cache-read counts when at least one observation
+    /// reported them; `None` = never reported on this route (absent, not 0).
+    pub observed_cache_read_tokens: Option<u64>,
+    pub observed_output_tokens: Option<u64>,
+    pub observed_requests: u64,
+    /// True when some attempts contributed no complete observation.
+    pub observed_partial: bool,
+    /// Ephemeral engine feedback for the next continuation only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_hint: Option<String>,
 }
 
 /// The degradation banner view. `None` = key absent OR present-null -> `?`
@@ -400,6 +417,23 @@ pub fn turn_budget_from_object(
         ),
         Some(other) => return Err(format!("no_effect_max is not an int: {other}")),
     };
+    let observed_dim = |key: &str| -> Result<Option<u64>, String> {
+        match map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("{key} is not an int: {value}")),
+        }
+    };
+    let observed_input_tokens = observed_dim("observed_input_tokens")?;
+    let observed_cache_read_tokens = observed_dim("observed_cache_read_tokens")?;
+    let observed_output_tokens = observed_dim("observed_output_tokens")?;
+    let observed_partial = match map.get("observed_partial") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(value) => return Err(format!("observed_partial is not a bool: {value}")),
+    };
     Ok(TurnBudgetView {
         step: int_field(map, "step")?,
         steps: int_field(map, "steps")?,
@@ -411,6 +445,12 @@ pub fn turn_budget_from_object(
         no_effect_max,
         steps_since_todo: int_field(map, "steps_since_todo")?,
         plan_stale_max: int_field(map, "plan_stale_max")?,
+        observed_input_tokens,
+        observed_cache_read_tokens,
+        observed_output_tokens,
+        observed_requests: int_field(map, "observed_requests")?,
+        observed_partial,
+        progress_hint: None,
     })
 }
 
@@ -527,6 +567,27 @@ pub fn slate_runtime_lines(runtime: &SlateRuntimeView) -> Vec<String> {
                 ));
             }
         }
+        if tb.observed_requests > 0 {
+            let cached = match tb.observed_cache_read_tokens {
+                Some(count) => format!(", {count} cached"),
+                None => String::new(),
+            };
+            let partial = if tb.observed_partial {
+                " (partial coverage)"
+            } else {
+                ""
+            };
+            let in_disp = tb
+                .observed_input_tokens
+                .map_or_else(|| "?".to_owned(), |v| v.to_string());
+            let out_disp = tb
+                .observed_output_tokens
+                .map_or_else(|| "?".to_owned(), |v| v.to_string());
+            parts.push(format!(
+                "observed {in_disp} in tokens{cached} / {out_disp} out over {} requests{partial}",
+                tb.observed_requests
+            ));
+        }
         // h41: plan staleness is visible from 5 steps; the warning fires at
         // `max(5, plan_stale_max * 2 // 3)` (integer floor division).
         if tb.steps_since_todo >= 5 {
@@ -574,6 +635,9 @@ pub fn slate_runtime_lines(runtime: &SlateRuntimeView) -> Vec<String> {
             parts.join(", "),
             pressure_alert
         ));
+        if let Some(hint) = &tb.progress_hint {
+            lines.push(hint.clone());
+        }
     }
     if let Some(dg) = &runtime.context_degraded {
         let render = |value: Option<u64>| value.map_or_else(|| "?".to_owned(), |v| v.to_string());
@@ -1993,6 +2057,63 @@ mod tests {
             "the deepthink event slice is never mutated"
         );
         // The Drop guards restore the env at scope exit (T8).
+    }
+
+    #[test]
+    fn budget_line_renders_observed_usage_only_when_present() {
+        let runtime = SlateRuntimeView {
+            turn_budget: Some(TurnBudgetView {
+                steps: 20,
+                step: 3,
+                requests: 2,
+                requests_max: 30,
+                observed_input_tokens: Some(120_000),
+                observed_cache_read_tokens: Some(45_000),
+                observed_output_tokens: Some(900),
+                observed_requests: 4,
+                observed_partial: true,
+                ..TurnBudgetView::default()
+            }),
+            ..SlateRuntimeView::default()
+        };
+        let lines = slate_runtime_lines(&runtime);
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("observed 120000 in tokens, 45000 cached / 900 out over 4 requests (partial coverage)")
+            }),
+            "{lines:?}"
+        );
+        // Dimensions never reported render as `?`, never as observed 0.
+        let unknown_dims = SlateRuntimeView {
+            turn_budget: Some(TurnBudgetView {
+                steps: 20,
+                step: 3,
+                observed_requests: 2,
+                ..TurnBudgetView::default()
+            }),
+            ..SlateRuntimeView::default()
+        };
+        let unknown_lines = slate_runtime_lines(&unknown_dims);
+        assert!(
+            unknown_lines
+                .iter()
+                .any(|line| line.contains("observed ? in tokens / ? out over 2 requests")),
+            "{unknown_lines:?}"
+        );
+        // Zero observed requests keeps the legacy line byte-identical.
+        let legacy = SlateRuntimeView {
+            turn_budget: Some(TurnBudgetView {
+                steps: 20,
+                step: 3,
+                ..TurnBudgetView::default()
+            }),
+            ..SlateRuntimeView::default()
+        };
+        let legacy_lines = slate_runtime_lines(&legacy);
+        assert!(
+            !legacy_lines.iter().any(|line| line.contains("observed")),
+            "{legacy_lines:?}"
+        );
     }
 
     // ---- S3: runtime + deepthink section fixtures -------------------------

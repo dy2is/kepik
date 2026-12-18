@@ -114,6 +114,36 @@ impl Window {
         self.ctx.run(input, |ctx| self.app.update(ctx, &mut frame))
     }
 
+    fn click_in_sidebar(&mut self, label: &str) {
+        self.frame(vec![]);
+        let out = self.frame(vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let rect = nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                node.label()
+                    .filter(|s| s.starts_with(label))
+                    .and_then(|_| node.bounds())
+            })
+            .find(|r| r.x0 < 300.)
+            .unwrap_or_else(|| panic!("missing sidebar control {label}"));
+        let pos = pos2(
+            (rect.x0 + rect.x1) as f32 * 0.5,
+            (rect.y0 + rect.y1) as f32 * 0.5,
+        );
+        for pressed in [true, false] {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+    }
+
     fn key(&mut self, key: Key) -> FullOutput {
         let modifiers = if key == Key::K {
             Modifiers::COMMAND | Modifiers::CTRL
@@ -140,6 +170,48 @@ impl Window {
         self.frame(vec![]);
         self.frame(vec![])
     }
+}
+
+#[test]
+fn disclosing_a_running_child_preserves_the_parent_and_its_draft() {
+    let mut w = Window::new();
+    w.app.conversation.attach(
+        &json!({"session":{"session_id":"s0002","running":true},"running":true,
+        "replay":[{"event":"subagent_spawn","session":"s0002","child_session_id":"child",
+            "handle":"alpha","name":"Oak"}]}),
+    );
+    w.click_in_sidebar(tr("Show sub-agents"));
+    assert!(w.app.threads.expanded && w.app.panel.is_none());
+    assert!(w.peer.next().is_none());
+    w.click_in_sidebar("Oak, ");
+    assert!(w.app.threads.inspecting());
+    w.frame(vec![]);
+    let (_, method, params) = w.peer.next().unwrap();
+    assert_eq!(method, "subagent_thread");
+    assert_eq!(
+        params,
+        json!({"session_id":"s0002","child_session_id":"child","handle":"alpha"})
+    );
+    w.click_in_sidebar("Revision 2");
+    assert!(!w.app.threads.inspecting() && w.app.conversation.busy());
+    assert_eq!(w.app.draft, "keep this paragraph");
+    assert!(w.peer.next().is_none());
+}
+
+#[test]
+fn disclosing_a_child_in_another_project_requires_the_same_grant_as_its_parent() {
+    let mut w = Window::new();
+    let mut rows = page(0, 4);
+    rows["sessions"][1]["has_subagents"] = json!(true);
+    w.app.library.publish(&Request::default(), &rows);
+    w.click_in_sidebar(tr("Show sub-agents"));
+    assert!(w.app.panel == Some(Panel::Grant));
+    assert_eq!(w.app.threads.expand_on_attach.as_deref(), Some("s0001"));
+    assert!(w.app.project.is_none() && w.app.scope.pending.is_none());
+    w.key(Key::Escape);
+    assert!(w.app.panel.is_none() && w.app.threads.expand_on_attach.is_none());
+    assert!(w.peer.next().is_none());
+    assert_eq!(w.app.draft, "keep this paragraph");
 }
 
 #[test]

@@ -33,9 +33,14 @@ fn host() -> (RuntimeToolHost, Arc<Mutex<Journal>>, TempDir, TempDir) {
     let workspace = TempDir::new().unwrap();
     let journal = Arc::new(Mutex::new(Journal::new(home.path(), "exec-test").unwrap()));
     let files = FsTool::new(workspace.path()).unwrap();
-    let host =
-        RuntimeToolHost::for_project_with_exec(journal.clone(), files, "exec-test", home.path())
-            .unwrap();
+    let host = RuntimeToolHost::for_project_with_exec(
+        journal.clone(),
+        files,
+        "exec-test",
+        home.path(),
+        kepik_core::NetworkMode::Isolated,
+    )
+    .unwrap();
     (host, journal, home, workspace)
 }
 
@@ -83,6 +88,63 @@ async fn real_bwrap_exec_succeeds_without_approval_and_journals_truth() {
 }
 
 #[tokio::test]
+async fn project_tool_home_survives_reopen_but_temp_does_not() {
+    let (tools, _journal, _home, workspace) = host();
+    let seed = tools
+        .execute(&call(
+            "seed",
+            r#"mkdir -p "$HOME" && echo local > "$HOME/fixture" && touch "$TMPDIR/fixture""#,
+            None,
+        ))
+        .await;
+    assert_eq!(seed.meta["exit_code"], json!(0), "{seed:?}");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join(".kepik-home-linux/fixture")).unwrap(),
+        "local\n"
+    );
+    let check = r#"test ! -e "$TMPDIR/fixture" && grep -q local "$HOME/fixture""#;
+    let fresh = tools.execute(&call("check", check, None)).await;
+    assert_eq!(fresh.meta["exit_code"], json!(0), "{fresh:?}");
+    let (separate, _j, _h, _w) = host();
+    let other = separate.execute(&call("other", check, None)).await;
+    assert_ne!(other.meta["exit_code"], json!(0), "{other:?}");
+}
+
+#[tokio::test]
+async fn bash_preserves_unhandled_failures_and_explicit_recovery() {
+    let (host, journal, _home, workspace) = host();
+    for (id, command, exit) in [
+        (
+            "sequence",
+            "printf 'missing input' >&2; (exit 31); touch probe",
+            31,
+        ),
+        (
+            "pipeline",
+            "printf 'missing input' >&2; (exit 23) | cat; touch probe",
+            23,
+        ),
+    ] {
+        let result = host.execute(&call(id, command, None)).await;
+        assert_eq!(result.meta["exit_code"], exit, "{result:?}");
+        assert!(result.text.contains(&format!("exit code {exit}, failed")));
+        assert!(result.text.contains("missing input"));
+        assert!(!workspace.path().join("probe").exists());
+        assert_eq!(rows(&journal).last().unwrap()["exit_code"], exit);
+    }
+    let result = host
+        .execute(&call(
+            "handled",
+            "false || printf handled; printf 'warning' >&2; touch probe",
+            None,
+        ))
+        .await;
+    assert_eq!(result.meta["exit_code"], 0, "{result:?}");
+    assert!(result.text.contains("handled") && result.text.contains("warning"));
+    assert!(workspace.path().join("probe").is_file());
+}
+
+#[tokio::test]
 async fn real_bwrap_nonzero_exit_is_truthful() {
     let (host, journal, _home, _workspace) = host();
     let result = host
@@ -106,10 +168,18 @@ async fn real_bwrap_unverified_exit_reports_why_even_without_output() {
     let mut request = call("quiet", "true", None);
     request.arguments = json!({"cmd": "true"});
     let result = host.execute(&request).await;
-    assert_eq!(result.status, ToolStatus::Uncertain);
+    assert_eq!(result.status, ToolStatus::Succeeded);
     assert_eq!(result.meta["exit_code"], json!(0));
     assert!(result.text.contains("exit code 0"), "{}", result.text);
-    assert!(result.text.contains("no cited path probe"));
+    assert!(
+        !result.text.contains("Verify any intended changes."),
+        "a clean exit must not instruct re-verification: {}",
+        result.text
+    );
+    assert!(result.meta["postcondition_reason"]
+        .as_str()
+        .unwrap()
+        .contains("no cited path probe"));
     assert_eq!(rows(&journal).last().unwrap()["text"], result.text);
 }
 
@@ -169,9 +239,139 @@ async fn timeout_kills_process_group_and_records_timed_out() {
         .await;
     assert!(result.executed);
     assert_eq!(result.meta["timed_out"], json!(true));
+    assert_eq!(
+        result.error_kind,
+        Some(kepik_core::tools::ToolErrorKind::Timeout)
+    );
     tokio::time::sleep(Duration::from_millis(2300)).await;
     assert!(!workspace.path().join("orphaned").exists());
     assert_eq!(rows(&journal).last().unwrap()["timed_out"], json!(true));
+}
+
+fn page(id: &str, handle: &str, offset: usize) -> ToolCall {
+    let mut request = call(id, "unused", None);
+    request.name = "read".into();
+    request.arguments =
+        json!({"path":format!("kepik-output://{handle}"),"offset":offset,"limit":1});
+    request
+}
+
+#[tokio::test]
+async fn project_reads_a_redacted_log_window_without_reexecution() {
+    let (host, journal, home, workspace) = host();
+    let request = call("long", "echo once >> probe; printf '%09000d' 0; printf 'été: [secret]private value[/secret] visible'; printf '%09000d' 0",None);
+    let result = host.execute(&request).await;
+    assert_eq!(result.meta["excerpt_truncated"], true, "{result:?}");
+    let handle = result.meta["output_handle"].as_str().unwrap();
+    assert!(result.text.contains(handle) && result.text.contains("kepik-output://process-1"));
+    assert!(!result.text.contains("exec cat") && !result.text.contains("visible"));
+    let read = host.execute(&page("middle", handle, 5)).await;
+    assert_eq!(read.status, ToolStatus::Succeeded, "{read:?}");
+    assert_eq!(read.meta["next_offset"], 6);
+    assert!(read.text.contains("été") && read.text.contains("visible"));
+    assert!(!read.text.contains("private value"));
+    assert_eq!(read.meta["redacted_view"], true);
+    let reopened = RuntimeToolHost::for_project_with_exec(
+        journal.clone(),
+        FsTool::new(workspace.path()).unwrap(),
+        "exec-test",
+        home.path(),
+        kepik_core::NetworkMode::Isolated,
+    )
+    .unwrap();
+    let again = reopened.execute(&page("resumed", handle, 5)).await;
+    assert_eq!(again.status, ToolStatus::Succeeded, "{again:?}");
+    assert!(!again.text.contains("private value") && again.text.contains("visible"));
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("probe")).unwrap(),
+        "once\n"
+    );
+    assert_eq!(
+        rows(&journal)
+            .iter()
+            .filter(|r| r["kind"] == "action" && r["tool"] == "exec")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn log_windows_require_current_receipt_and_matching_bytes() {
+    let (runner, _journal, _home, _workspace) = host();
+    let long = runner
+        .execute(&call("long", "printf '%015000d' 0", None))
+        .await;
+    let handle = long.meta["output_handle"].as_str().unwrap();
+    let (other, other_journal, _other_home, _other_root) = host();
+    let other_logs = other_journal
+        .lock()
+        .unwrap()
+        .session_dir()
+        .join("processes");
+    let path = long.meta["output_path"].as_str().unwrap();
+    std::fs::copy(path, other_logs.join(format!("{handle}.log"))).unwrap();
+    let foreign = other.execute(&page("foreign", handle, 1)).await;
+    assert!(!foreign.executed, "{foreign:?}");
+    for (i, bad) in [
+        path,
+        "../process-1",
+        "process-01",
+        "process-999999",
+        "proc-1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let denied = runner.execute(&page(&format!("bad-{i}"), bad, 1)).await;
+        assert!(!denied.executed, "{denied:?}");
+    }
+    let mut kill = page("kill", handle, 1);
+    kill.name = "proc".into();
+    kill.arguments = json!({"op":"kill","handle":handle});
+    assert!(!runner.execute(&kill).await.executed);
+    let mut large = page("big", handle, 1);
+    large.arguments["limit"] = 20001.into();
+    assert!(!runner.execute(&large).await.executed);
+    std::fs::write(path, "unexpected file replacement").unwrap();
+    let changed = runner.execute(&page("changed", handle, 1)).await;
+    assert!(
+        !changed.executed && !changed.text.contains("unexpected file"),
+        "{changed:?}"
+    );
+}
+
+#[tokio::test]
+async fn project_commands_are_foreground_and_legacy_false_flags_work() {
+    let (host, _journal, _home, workspace) = host();
+    let mut request = call("bg", "echo illegal > probe", None);
+    request.arguments["background"] = true.into();
+    let refused = host.execute(&request).await;
+    assert!(
+        !refused.executed && refused.text.contains("foreground"),
+        "{refused:?}"
+    );
+    assert!(!workspace.path().join("probe").exists());
+    request.id = "fg".into();
+    request.arguments =
+        json!({"cmd":"echo ok > probe","cited_paths":["probe"],"net":false,"background":false});
+    let done = host.execute(&request).await;
+    assert_eq!(done.status, ToolStatus::Succeeded, "{done:?}");
+}
+
+#[tokio::test]
+async fn no_success_when_a_compound_command_ends_in_failure() {
+    let (host, _journal, _home, _workspace) = host();
+    let mut request = call("compound", "unused", None);
+    request.arguments = json!({"cmd":"test -d .; printf 'failure' >&2; exit 1"});
+    let result = host.execute(&request).await;
+    assert!(result.executed && result.text.contains("exit code 1, failed"));
+    assert_eq!(result.meta["benign_exit"], false);
+    let prefix = result.meta["console_prefix_bytes"].as_u64().unwrap() as usize;
+    let suffix = result.meta["console_footer_bytes"].as_u64().unwrap() as usize;
+    assert_eq!(
+        &result.text[prefix..result.text.len() - suffix],
+        "[stderr]\nfailure"
+    );
 }
 
 #[tokio::test]

@@ -1,24 +1,12 @@
-//! A-03: a continuation that repeats an effect it already performed makes no
-//! progress, so the turn must end with an explicit receipt instead of burning
-//! the remaining iteration budget.
-//!
-//! The corpus's A-03 ("unbounded loops") names the observable signature: the
-//! same fingerprint (tool + canonical arguments) is requested again and again
-//! across iterations. Detecting the loop early saves the remaining turn budget.
-//!
-//! This detector is deliberately narrow, because a false positive aborts
-//! legitimate work:
-//! * it considers only effect-capable tools — repeating a `read` is a normal
-//!   inspection pattern, while repeating a `write`/`edit`/`exec` with the same
-//!   arguments is the loop signature;
-//! * it requires an identical fingerprint, so a genuinely retried command with
-//!   different arguments is not a loop;
-//! * it tolerates one exact repetition (a provider that re-emits a call can be
-//!   a transport artifact) and trips only on the second.
-//!
-//! No provider call, no filesystem read, no clock: the detector decides from
-//! the fingerprints the engine already has.
+//! A-03: block the third request for an identical effect before dispatch.
+//! Shell commands can also be inspections. Give the model one chance per
+//! turn to use the previous result or change strategy, without guessing
+//! effects from shell syntax. A further blocked command ends the turn.
+//! Inspections are always served. Compare their actual, served bytes and
+//! give the next request a bounded advisory when a result keeps recurring.
 
+use crate::tools::{ToolResult, ToolStatus};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// How many times one effect fingerprint may be requested before the turn is
@@ -29,17 +17,38 @@ pub(crate) const REPEAT_TOLERANCE: u32 = 2;
 /// Tools whose repetition is a no-progress loop rather than normal inspection.
 ///
 /// `read`/`search` style inspection is excluded: an agent legitimately re-reads
-/// a file it edited. Effects change durable state, so repeating one with the
-/// same arguments cannot make progress.
+/// a file it edited. A command can legitimately be repeated after an edit.
 const EFFECTFUL: &[&str] = &["write", "edit", "exec", "py", "proc"];
 
 /// Tracks effect fingerprints across the iterations of one turn.
 #[derive(Default)]
 pub(crate) struct NoProgress {
     seen: BTreeMap<String, u32>,
+    commands: BTreeMap<String, CommandAttempts>,
+    replanned: bool,
+    inspections: BTreeMap<String, Inspection>,
+    batch: u32,
+    silent_batches: u32,
+    command_batches: u32,
+    command_seen: bool,
+    batch_failed: bool,
+    failed_batches: u32,
 }
 
-/// The evidence for a detected loop, journaled with the terminal receipt.
+struct Inspection {
+    tool: &'static str,
+    digest: [u8; 32],
+    last_batch: u32,
+    matches: u32,
+}
+
+#[derive(Default)]
+struct CommandAttempts {
+    count: u32,
+    last_receipt: Option<String>,
+}
+
+/// Evidence for a blocked request, including requests that never ran.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Repeat {
     /// The repeated `tool + canonical arguments` fingerprint.
@@ -55,67 +64,432 @@ impl NoProgress {
         Self::default()
     }
 
-    /// Record one iteration's batch. Returns the first effect that repeated
-    /// past the tolerance, if any.
-    ///
-    /// A batch is recorded whole before the verdict is returned, so an
-    /// aborted turn still explains every call it saw.
-    pub(crate) fn observe(&mut self, calls: &[(String, String)]) -> Option<Repeat> {
-        let mut trip = None;
-        for (tool, fingerprint) in calls {
-            if !EFFECTFUL.contains(&tool.as_str()) {
-                continue;
-            }
-            let count = self.seen.entry(fingerprint.clone()).or_insert(0);
-            *count += 1;
-            if *count > REPEAT_TOLERANCE && trip.is_none() {
-                trip = Some(Repeat {
-                    fingerprint: fingerprint.clone(),
-                    tool: tool.clone(),
-                    repeats: *count,
-                });
+    /// A successful workspace edit can change the inputs to any command.
+    /// Do not clear the write loop guard or let a command clear its own count.
+    pub(crate) fn after_result(&mut self, fingerprint: &str, result: &ToolResult) {
+        // Use receipt status only. Output may be localized, untrusted or absent.
+        self.batch_failed |= matches!(
+            result.status,
+            ToolStatus::Failed | ToolStatus::Rejected | ToolStatus::Denied
+        );
+        if result.name == "exec" {
+            if let Some(command) = self.commands.get_mut(fingerprint) {
+                command.last_receipt.clone_from(&result.receipt_id);
             }
         }
-        trip
+        if matches!(result.name.as_str(), "write" | "edit")
+            && result.executed
+            && result.status == ToolStatus::Succeeded
+            && result.error_kind.is_none()
+            && result.meta["idempotent_replay"] != true
+        {
+            self.commands.clear();
+            self.reset_command_advice();
+        }
+        // Exit zero alone does not establish a file change. Track batches,
+        // not shell syntax or intent. This is advisory even for long builds.
+        if result.name == "exec" && result.executed {
+            if kepik_types::command::FileChecks::from_meta(&result.meta)
+                == kepik_types::command::FileChecks::Confirmed
+            {
+                self.reset_command_advice();
+            } else {
+                self.command_seen = true;
+            }
+        }
+        self.record_inspection(fingerprint, result);
+    }
+
+    fn record_inspection(&mut self, fingerprint: &str, result: &ToolResult) {
+        let tool = match result.name.as_str() {
+            "read" => "read",
+            "list_dir" => "list_dir",
+            "glob" => "glob",
+            "grep" => "grep",
+            _ => return,
+        };
+        // A prewarmed read is a genuine observation with executed=false.
+        // Failed, partial and masked responses cannot attest to equality.
+        let observed = (result.executed
+            && matches!(
+                result.status,
+                ToolStatus::Succeeded | ToolStatus::BenignNoMatch
+            ))
+            || (tool == "read" && result.status == ToolStatus::Slate);
+        if !observed
+            || result.error_kind.is_some()
+            || result.meta["truncated"] == true
+            || result.meta["output_truncated"] == true
+            || result.meta["cancelled"] == true
+            || result.meta["timed_out"] == true
+            || result.meta["idempotent_replay"] == true
+            || result.meta["redacted_view"] == true
+            || !result.meta["redacted"].is_null()
+        {
+            self.inspections.remove(fingerprint);
+            return;
+        }
+        let digest: [u8; 32] = Sha256::digest(result.text.as_bytes()).into();
+        let current = Inspection {
+            tool,
+            digest,
+            last_batch: self.batch,
+            matches: 1,
+        };
+        match self.inspections.get_mut(fingerprint) {
+            Some(prior) if prior.digest == digest => {
+                // Parallel siblings were decided before seeing any result.
+                if prior.last_batch != self.batch {
+                    prior.last_batch = self.batch;
+                    prior.matches = prior.matches.saturating_add(1);
+                }
+            }
+            Some(prior) => *prior = current,
+            None => {
+                self.inspections.insert(fingerprint.to_owned(), current);
+            }
+        }
+    }
+
+    /// A new instruction can legitimately ask for a recheck. Keep the
+    /// separate, turn-wide protections against repeated effects intact.
+    pub(crate) fn reset_advice(&mut self) {
+        self.silent_batches = 0;
+        self.batch_failed = false;
+        self.failed_batches = 0;
+        self.reset_command_advice();
+    }
+
+    fn reset_command_advice(&mut self) {
+        self.inspections.clear();
+        self.command_batches = 0;
+        self.command_seen = false;
+    }
+
+    /// Hints last for one prepared request (including transport retries).
+    /// Never quote a file, arguments, or provider text into instructions.
+    pub(crate) fn finish_batch(&mut self, visible_text: bool) -> Option<String> {
+        self.silent_batches = if visible_text {
+            0
+        } else {
+            self.silent_batches.saturating_add(1)
+        };
+        let first = REPEAT_TOLERANCE + 1;
+        let repeated = self
+            .inspections
+            .values()
+            // Report the third occurrence, then only when that count
+            // doubles. A long-running check should not pay for a warning
+            // on every request.
+            .filter(|item| {
+                item.last_batch == self.batch
+                    && item.matches.is_multiple_of(first)
+                    && (item.matches / first).is_power_of_two()
+            })
+            .max_by_key(|item| item.matches);
+        self.batch = self.batch.saturating_add(1);
+        let mut hint = String::new();
+        if let Some(item) = repeated {
+            hint = format!(
+                "{} identical {} outputs for the same arguments in separate batches. Reuse visible evidence if still relevant. Choose a different check or report the concrete blocker.",
+                item.matches, item.tool
+            );
+        }
+        // A long, productive investigation may also be silent. Ask for
+        // visible evidence at widening intervals without interrupting it.
+        if self.silent_batches >= 4 && self.silent_batches.is_power_of_two() {
+            if !hint.is_empty() {
+                hint.push(' ');
+            }
+            hint.push_str(&format!(
+                "{} consecutive tool batches without visible text. Include a short progress update with a finding and the next step alongside any further calls, unless the user requested silence.",
+                self.silent_batches
+            ));
+        }
+        if std::mem::take(&mut self.command_seen) {
+            self.command_batches = self.command_batches.saturating_add(1);
+            if self.command_batches >= 8 && self.command_batches.is_power_of_two() {
+                if !hint.is_empty() {
+                    hint.push(' ');
+                }
+                hint.push_str("Several command batches without a confirmed file change. Commands may still have had effects. Reuse earlier results, check the original goal and remaining work. If a change was requested and justified, make and verify a focused change. Otherwise answer from evidence or name the missing fact. Avoid broad dumps and repeated promises.");
+            }
+        }
+        self.failed_batches = if std::mem::take(&mut self.batch_failed) {
+            self.failed_batches.saturating_add(1)
+        } else {
+            0
+        };
+        if self.failed_batches >= 2 && self.failed_batches.is_power_of_two() {
+            if !hint.is_empty() {
+                hint.push(' ');
+            }
+            hint.push_str("Consecutive batches contain failed or refused calls. Reuse completed results, verify partial effects and change the failing approach. Respect permission limits. If no supported path remains, report the blocker.");
+        }
+        (!hint.is_empty()).then_some(hint)
+    }
+
+    /// Count only calls that reach their dispatch boundary. Earlier siblings
+    /// can change the workspace or invalidate the remainder of the batch.
+    pub(crate) fn observe(&mut self, tool: &str, fingerprint: &str) -> Option<Repeat> {
+        if !EFFECTFUL.contains(&tool) {
+            return None;
+        }
+        let count = if tool == "exec" {
+            &mut self
+                .commands
+                .entry(fingerprint.to_owned())
+                .or_default()
+                .count
+        } else {
+            self.seen.entry(fingerprint.to_owned()).or_default()
+        };
+        *count += 1;
+        (*count > REPEAT_TOLERANCE).then(|| Repeat {
+            fingerprint: fingerprint.to_owned(),
+            tool: tool.to_owned(),
+            repeats: *count,
+        })
+    }
+
+    /// The allowance belongs to the turn, even across edits or distinct
+    /// command loops. Keep the blocked fingerprint and its count intact.
+    pub(crate) fn take_replan_hint(&mut self, repeat: &Repeat) -> Option<String> {
+        if repeat.tool != "exec" || self.replanned {
+            return None;
+        }
+        self.replanned = true;
+        let previous = self
+            .commands
+            .get(&repeat.fingerprint)?
+            .last_receipt
+            .as_deref()
+            .unwrap_or("the previous result");
+        Some(format!(
+            "Repeated exec blocked. Use {previous} or take a different step."
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::model::TOOL_RESULT_PROTOCOL;
+    use serde_json::json;
 
-    fn calls(entries: &[(&str, &str)]) -> Vec<(String, String)> {
-        entries
-            .iter()
-            .map(|(tool, fingerprint)| ((*tool).to_owned(), (*fingerprint).to_owned()))
-            .collect()
+    fn observation(tool: &str, body: &str) -> ToolResult {
+        serde_json::from_value(json!({
+            "protocol": TOOL_RESULT_PROTOCOL, "call_id":"c", "tool":tool,
+            "status":"succeeded", "executed":true, "text":body, "meta":{}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn failure_advice_uses_receipts_across_tools_and_resets_after_success() {
+        let mut tracker = NoProgress::new();
+        for (tool, status, expected) in [
+            ("read", ToolStatus::Failed, false),
+            ("exec", ToolStatus::Rejected, true),
+            ("spawn", ToolStatus::Denied, false),
+            ("mcp_call", ToolStatus::Failed, true),
+            ("read", ToolStatus::Succeeded, false),
+            ("edit", ToolStatus::Failed, false),
+        ] {
+            let mut result = observation(tool, "private output");
+            result.status = status;
+            tracker.after_result("first", &result);
+            tracker.after_result("second", &result);
+            let advice = tracker.finish_batch(true).unwrap_or_default();
+            assert_eq!(advice.contains("Consecutive batches"), expected);
+            assert!(!advice.contains("private"));
+        }
+        tracker.reset_advice();
+        assert!(tracker.finish_batch(true).is_none());
+    }
+
+    #[test]
+    fn changing_commands_get_sparse_advice_without_replaying_or_disclosing_output() {
+        let mut tracker = NoProgress::new();
+        for n in 1..=16 {
+            for j in 0..2 {
+                tracker.after_result(&format!("{n}-{j}"), &observation("exec", "private bytes"));
+            }
+            let hint = tracker.finish_batch(true);
+            assert_eq!(hint.is_some(), n == 8 || n == 16);
+            assert!(!hint.unwrap_or_default().contains("private bytes"));
+        }
+        tracker.reset_advice();
+        for _ in 0..7 {
+            tracker.after_result("x", &observation("exec", ""));
+            assert!(tracker.finish_batch(true).is_none());
+        }
+        tracker.after_result("w", &observation("edit", "changed"));
+        tracker.after_result("x", &observation("exec", ""));
+        assert!(tracker.finish_batch(true).is_none());
+    }
+
+    #[test]
+    fn advice_compares_fresh_results_across_mixed_batches_without_disclosing_them() {
+        for tool in ["list_dir", "glob", "grep", "read"] {
+            let mut tracker = NoProgress::new();
+            let mut result = observation(tool, "old body");
+            let command = observation("exec", "unrelated");
+            for body in ["old body", "old body", "new body", "new body", "new body"] {
+                result.text = body.to_owned();
+                if tool == "read" {
+                    result.executed = false;
+                    result.status = ToolStatus::Slate;
+                }
+                tracker.after_result("query", &result);
+                tracker.after_result(
+                    "other-page",
+                    &observation("read", &format!("page {}", tracker.batch)),
+                );
+                tracker.after_result("command", &command);
+                let hint = tracker.finish_batch(true);
+                if tracker.batch == 5 {
+                    let hint = hint.unwrap();
+                    assert!(hint.contains(&format!("3 identical {tool}")));
+                    assert!(!hint.contains("body") && !hint.contains("query"));
+                } else {
+                    assert!(hint.is_none(), "unexpected {hint:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_failed_changed_and_resteered_reads_do_not_count_as_repeats() {
+        let read = observation("read", "same");
+        for interruption in [
+            "edit",
+            "exec",
+            "redacted",
+            "redacted_view",
+            "truncated",
+            "failed",
+            "steer",
+            "replay",
+        ] {
+            let mut tracker = NoProgress::new();
+            for _ in 0..2 {
+                tracker.after_result("read", &read);
+                assert!(tracker.finish_batch(true).is_none());
+            }
+            let mut other = read.clone();
+            match interruption {
+                "edit" => other.name = "edit".into(),
+                "exec" => {
+                    other.name = "exec".into();
+                    other.meta =
+                        json!({"postcondition":"landed","path_evidence":[{"changed":true}]});
+                }
+                "redacted" => other.meta = json!({"redacted":[1]}),
+                "redacted_view" => other.meta = json!({"redacted_view":true}),
+                "truncated" => other.meta = json!({"truncated":true}),
+                "failed" => other.status = ToolStatus::Failed,
+                "steer" => tracker.reset_advice(),
+                "replay" => other.meta = json!({"idempotent_replay":true}),
+                _ => unreachable!(),
+            }
+            let key = if other.name == "read" {
+                "read"
+            } else {
+                "mutation"
+            };
+            tracker.after_result(key, &other);
+            assert!(tracker.finish_batch(true).is_none(), "{interruption}");
+            tracker.after_result("read", &read);
+            assert!(tracker.finish_batch(true).is_none(), "{interruption}");
+        }
+    }
+
+    #[test]
+    fn repeated_inspection_advice_is_sparse_and_counts_parallel_siblings_once() {
+        let mut tracker = NoProgress::new();
+        let result = observation("list_dir", "same");
+        let mut checkpoints = Vec::new();
+        for batch in 1..=36 {
+            tracker.after_result("directory", &result);
+            tracker.after_result("directory", &result);
+            if let Some(hint) = tracker.finish_batch(true) {
+                assert!(hint.starts_with(&format!("{batch} identical list_dir")));
+                checkpoints.push(batch);
+            }
+        }
+        assert_eq!(checkpoints, [3, 6, 12, 24]);
+    }
+
+    #[test]
+    fn silent_feedback_is_sparse_and_independent_of_inspection_advice() {
+        let mut tracker = NoProgress::new();
+        let checkpoints: Vec<_> = (1..=36)
+            .filter(|_| tracker.finish_batch(false).is_some())
+            .collect();
+        assert_eq!(checkpoints, [4, 8, 16, 32]);
+        assert!(tracker.finish_batch(true).is_none());
+        for _ in 0..3 {
+            assert!(tracker.finish_batch(false).is_none());
+        }
+        tracker.reset_advice();
+        assert!(tracker.finish_batch(false).is_none());
+    }
+
+    #[test]
+    fn command_can_run_again_only_after_a_real_edit() {
+        let mut tracker = NoProgress::new();
+        let mut result: crate::tools::ToolResult = serde_json::from_value(serde_json::json!({
+            "protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,"call_id":"c",
+            "tool":"edit","status":"succeeded","executed":true,"text":"","meta":{}
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            assert!(tracker.observe("exec", "build").is_none());
+            assert!(tracker.observe("edit", "patch").is_none());
+        }
+        result.meta["idempotent_replay"] = true.into();
+        tracker.after_result("patch", &result);
+        let blocked = tracker.observe("exec", "build").unwrap();
+        assert!(tracker.take_replan_hint(&blocked).is_some());
+        result.meta["idempotent_replay"] = false.into();
+        result.executed = false;
+        tracker.after_result("patch", &result);
+        assert!(tracker.observe("exec", "build").is_some());
+        result.executed = true;
+        tracker.after_result("patch", &result);
+        assert!(tracker.observe("exec", "build").is_none());
+        assert!(tracker.observe("edit", "patch").is_some());
+        assert!(tracker.observe("exec", "build").is_none());
+        let blocked = tracker.observe("exec", "build").unwrap();
+        assert!(tracker.take_replan_hint(&blocked).is_none());
     }
 
     #[test]
     fn a_first_effect_never_trips() {
         let mut tracker = NoProgress::new();
-        assert_eq!(tracker.observe(&calls(&[("edit", "fp-a")])), None);
+        assert_eq!(tracker.observe("edit", "fp-a"), None);
     }
 
     #[test]
     fn inspection_repeats_are_not_a_loop() {
         let mut tracker = NoProgress::new();
         for _ in 0..6 {
-            assert_eq!(tracker.observe(&calls(&[("read", "fp-read")])), None);
+            assert_eq!(tracker.observe("read", "fp-read"), None);
         }
     }
 
     #[test]
     fn one_exact_repeat_is_tolerated_and_the_second_trips() {
         let mut tracker = NoProgress::new();
-        assert_eq!(tracker.observe(&calls(&[("edit", "fp-a")])), None);
+        assert_eq!(tracker.observe("edit", "fp-a"), None);
         assert_eq!(
-            tracker.observe(&calls(&[("edit", "fp-a")])),
+            tracker.observe("edit", "fp-a"),
             None,
             "one exact repeat can be a transport artifact"
         );
         let repeat = tracker
-            .observe(&calls(&[("edit", "fp-a")]))
+            .observe("edit", "fp-a")
             .expect("the second exact repeat is a loop");
         assert_eq!(repeat.fingerprint, "fp-a");
         assert_eq!(repeat.tool, "edit");
@@ -126,7 +500,7 @@ mod tests {
     fn a_retry_with_different_arguments_is_progress() {
         let mut tracker = NoProgress::new();
         for fingerprint in ["fp-a", "fp-b", "fp-c", "fp-d"] {
-            assert_eq!(tracker.observe(&calls(&[("exec", fingerprint)])), None);
+            assert_eq!(tracker.observe("exec", fingerprint), None);
         }
     }
 
@@ -134,26 +508,23 @@ mod tests {
     fn each_effect_family_can_trip() {
         for tool in ["write", "edit", "exec", "py", "proc"] {
             let mut tracker = NoProgress::new();
-            tracker.observe(&calls(&[(tool, "fp")]));
-            tracker.observe(&calls(&[(tool, "fp")]));
-            assert!(
-                tracker.observe(&calls(&[(tool, "fp")])).is_some(),
-                "{tool} repetition must trip"
-            );
+            tracker.observe(tool, "fp");
+            tracker.observe(tool, "fp");
+            let blocked = tracker.observe(tool, "fp").expect("repetition must trip");
+            assert_eq!(tracker.take_replan_hint(&blocked).is_some(), tool == "exec");
         }
     }
 
     #[test]
-    fn a_batch_reports_the_first_repeated_effect() {
+    fn distinct_repeated_commands_share_one_replan() {
         let mut tracker = NoProgress::new();
-        tracker.observe(&calls(&[("edit", "fp-a"), ("exec", "fp-b")]));
-        tracker.observe(&calls(&[("edit", "fp-a"), ("exec", "fp-b")]));
-        let repeat = tracker
-            .observe(&calls(&[("edit", "fp-a"), ("exec", "fp-b")]))
-            .expect("trips");
-        assert_eq!(
-            repeat.fingerprint, "fp-a",
-            "the first repeated effect in the batch is reported"
-        );
+        for _ in 0..2 {
+            assert!(tracker.observe("exec", "first").is_none());
+            assert!(tracker.observe("exec", "second").is_none());
+        }
+        let first = tracker.observe("exec", "first").unwrap();
+        assert!(tracker.take_replan_hint(&first).is_some());
+        let second = tracker.observe("exec", "second").unwrap();
+        assert!(tracker.take_replan_hint(&second).is_none());
     }
 }

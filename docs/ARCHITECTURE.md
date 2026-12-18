@@ -41,8 +41,10 @@ Run `cargo test --locked -p kepik-core --test completion_honesty` to check the i
 | Variable | Default | Purpose |
 |---|---|---|
 | `KEPIK_HOME` | `~/.kepik` | Daemon state root (legacy `~/.kern` is explicitly refused). |
-| `KEPIK_EFFECTS` | `off` (daemon) / `project` (`kepik launch`) | Effects posture: `off`, `staged`, `project` (`on` is refused). |
-| `KEPIK_EFFECTS_WORKSPACE` | *(none)* | Disposable workspace required for `staged`; refused under `project`. |
+| `KEPIK_EFFECTS` | `off` (daemon) / `project` (`kepik launch`) | Choose `off`, `staged`, `project` or `machine`. The last adds explicit absolute paths for local file tools. Relative paths stay in the launch project. `on` is refused. |
+| `KEPIK_EFFECTS_WORKSPACE` | *(none)* | Disposable workspace required for `staged`; refused under `project`/`machine`. |
+| `KEPIK_EXEC_NET` | `isolated` | Sandbox exec network ceiling: `isolated` or `full` (`allow` is refused — no enforcement backend). Settable in Desktop Settings → Project and tools. |
+| `KEPIK_EXEC_ROOT` | `project` | `machine` requires `KEPIK_EFFECTS=machine` and Windows MXC. Commands start in the project in either mode. This grant never changes networking. |
 | `KEPIK_TOOLS` | `read` | Tool availability (`read`, `off`). |
 | `KEPIK_SUBAGENTS` | `off` | Enables model-facing `spawn` tool and child turn execution. |
 | `KEPIK_CONTEXT_SPINE` | `on` | Context & memory spine (enabled by default). |
@@ -50,6 +52,8 @@ Run `cargo test --locked -p kepik-core --test completion_honesty` to check the i
 | `KEPIK_DAEMON_BIND` / `KEPIK_DAEMON_ENDPOINT` | `127.0.0.1:8791` / `ws://127.0.0.1:8791` | Local daemon loopback bind and client WebSocket endpoint. |
 | `KEPIK_BASE_URL` / `KEPIK_API_KEY` / `KEPIK_MODEL` / `KEPIK_PROTOCOL` | pilot default `gemini-4-neon` | Provider endpoint, auth token, model ID, and wire protocol. |
 | `KEPIK_TUI_PREFS` | `~/.config/kepik/tui.json` | TUI preferences file path. |
+
+See [Workspace and command access](decisions/006-workspace-access.md) for the launch checks, exclusions, evidence boundaries and platform limits.
 
 ## Build & Contract Files
 

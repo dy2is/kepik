@@ -1247,6 +1247,14 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         // One-shot OSC 11 transaction: a terminal that never answers keeps the
         // default palette after the hard deadline. No read or poll happens here.
         background_detection.expire(std::time::Instant::now());
+        if pending_settings.is_none() {
+            if let Some(settings) = view_state.settings.as_mut() {
+                if let Some(request) = settings.catalog_refresh_due(std::time::Instant::now()) {
+                    pending_settings = settings.send(&mut client, request, &cwd_text);
+                    needs_render = true;
+                }
+            }
+        }
         let theme_reload = pending_theme_reload.as_mut().and_then(
             |receiver: &mut tokio::sync::oneshot::Receiver<io::Result<Theme>>| match receiver
                 .try_recv()

@@ -29,6 +29,7 @@ pub mod project_writer;
 pub mod promotion;
 pub mod recall;
 pub mod slate_legacy;
+mod tool_observations;
 pub mod tool_retention;
 pub mod workstate_projection;
 pub mod workstate_render;

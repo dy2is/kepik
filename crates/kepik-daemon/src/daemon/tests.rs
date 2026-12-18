@@ -594,6 +594,301 @@ async fn history_is_paged_at_limit_and_preserves_total_start_and_unknown_fields(
     assert_eq!(minimum["events"].as_array().unwrap().len(), 1);
 }
 
+/// A promotion or a chat can win the actor mailbox between the RPC's idle
+/// check and shutdown. A history operation may not abort that newer turn.
+#[tokio::test(flavor = "current_thread")]
+async fn history_shutdown_rechecks_idle_after_mailbox_admission() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let sid = "idle-recheck";
+    Journal::create_session(root.path(), sid, root.path(), None, "fixture-model").unwrap();
+    let handle = daemon.ensure_session_actor(sid).unwrap();
+    let (response, started) = oneshot::channel();
+    handle
+        .tx
+        .try_send(SessionActorCommand::Hold {
+            duration: Duration::from_secs(30),
+            objective: Some("newly admitted work".into()),
+            response,
+        })
+        .unwrap();
+    let shutdown = daemon.shutdown_idle_session_actor(sid);
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    started.await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), shutdown)
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap_err().0, "turn_in_progress");
+    assert!(daemon.is_session_running(sid));
+    assert_eq!(
+        daemon.ensure_session_actor(sid).unwrap().generation,
+        handle.generation
+    );
+    daemon.shutdown_actor_for_test(sid).await.unwrap();
+}
+
+/// Hold the real worker's completion in the mailbox. The journal must be
+/// closed, and ordinary text visible, but nobody should see a terminal while
+/// a follow-up command would still find the old actor running.
+#[tokio::test]
+async fn terminal_waits_for_actor_cleanup_before_branching_or_retry() {
+    use tokio::io::AsyncWriteExt;
+    for (failure, draining) in [(false, false), (true, false), (false, true)] {
+        let root = tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let provider = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_json(&mut socket).await;
+            let (status, mime, body) = if failure {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error":{"code":"invalid_request_error","message":"fixture rejected"}})
+                        .to_string(),
+                )
+            } else {
+                ("200 OK", "text/event-stream", answer_sse("visible"))
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let daemon = Daemon::new(provider_config(root.path(), &base, "isolated-test")).unwrap();
+        let sid = "terminal-boundary";
+        Journal::create_session(root.path(), sid, root.path(), None, "fixture-model").unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        let running = Arc::new(AtomicBool::new(false));
+        let snapshot = Arc::new(Mutex::new(ActorSnapshot::default()));
+        let mut actor = SessionActor::new(
+            daemon.clone(),
+            sid.into(),
+            1,
+            running.clone(),
+            tx.clone(),
+            snapshot.clone(),
+            rx,
+        );
+        let mut live = daemon.subscribe_events();
+        actor.override_restore_model = Some(("original-model".into(), Some("medium".into())));
+        daemon.session_actors.lock().unwrap().insert(
+            sid.into(),
+            SessionActorHandle {
+                generation: 1,
+                running: running.clone(),
+                snapshot: snapshot.clone(),
+                tx: tx.clone(),
+            },
+        );
+        actor.running_turn = Some(
+            daemon
+                .spawn_turn_task(
+                    sid,
+                    "test the boundary".into(),
+                    None,
+                    RunningFlagGuard::new(running.clone()),
+                    tx.clone(),
+                    1,
+                    None,
+                    None,
+                )
+                .unwrap(),
+        );
+        let finished = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match actor.commands.recv().await.unwrap() {
+                    SessionActorCommand::SteeringPending { response } => {
+                        response.send(Ok(false)).unwrap()
+                    }
+                    SessionActorCommand::ClaimSteering { response, .. } => {
+                        response.send(Ok(None)).unwrap()
+                    }
+                    done @ SessionActorCommand::TurnFinished { .. } => break done,
+                    _ => panic!("unexpected command in an unsteered turn"),
+                }
+            }
+        })
+        .await
+        .expect("turn failed to reach completion");
+        let mut streamed = false;
+        let mut last_n = 0;
+        while let Ok(event) = live.try_recv() {
+            assert_ne!(event.event, "turn_end", "completion escaped the actor");
+            assert_ne!(event.event, "error", "terminal error escaped the actor");
+            streamed |= event.event == "text";
+            last_n = event.event_n.unwrap();
+        }
+        assert_eq!(streamed, !failure);
+        assert!(running.load(Ordering::Acquire));
+        assert_eq!(
+            daemon
+                .fork_session(&json!({"session_id":sid}), false)
+                .await
+                .unwrap_err()
+                .0,
+            "turn_in_progress"
+        );
+        let journal = Journal::open_existing(root.path(), sid).unwrap();
+        assert!(!journal.turn_is_open());
+        drop(journal.try_acquire_turn_lease().unwrap());
+        if draining {
+            let (response, _) = oneshot::channel();
+            tx.send(SessionActorCommand::Drain {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+                response,
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(finished).await.unwrap();
+        let task = tokio::spawn(actor.run());
+        let mut terminal = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(4), live.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let n = event.event_n.unwrap();
+            assert!(
+                n > last_n,
+                "terminal sequence moved backwards after model restoration"
+            );
+            last_n = n;
+            if event.event == "meta" {
+                assert_eq!(event.payload["model"], "original-model");
+                terminal.push(event.event);
+                continue;
+            }
+            assert!(!running.load(Ordering::Acquire));
+            assert!(!snapshot.lock().unwrap().running);
+            let end = event.event == "turn_end";
+            terminal.push(event.event);
+            if end {
+                break;
+            }
+        }
+        if failure {
+            assert_eq!(terminal, ["meta", "error", "turn_end"]);
+        } else {
+            assert_eq!(terminal, ["meta", "turn_end"]);
+        }
+        let journal = Journal::open_existing(root.path(), sid).unwrap();
+        assert_eq!(journal.meta()["model"], "original-model");
+        assert_eq!(journal.meta()["reasoning_effort"], "medium");
+        if !draining {
+            let branch = daemon
+                .fork_session(&json!({"session_id":sid}), false)
+                .await
+                .unwrap();
+            assert_ne!(branch["session_id"], sid);
+            let (ack, _) = oneshot::channel();
+            tx.send(SessionActorCommand::Shutdown { ack })
+                .await
+                .unwrap();
+        }
+        task.await.unwrap();
+        provider.await.unwrap();
+        assert!(live.try_recv().is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn play_continues_only_the_stopped_turn_without_a_new_user_message() {
+    use tokio::io::AsyncWriteExt;
+    let root = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let daemon = Daemon::new(provider_config(root.path(), &base_url, "isolated-test")).unwrap();
+    let session = "play-test";
+    let target = "turn_12345678901234567890123456789012";
+    let before = {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "fixture-model")
+                .unwrap();
+        journal
+            .emit(
+                "turn_start",
+                json!({"turn_id":target,"model":"previous-model"}),
+            )
+            .unwrap();
+        journal
+            .emit(
+                "user",
+                json!({"turn_id":target,"text":"original objective"}),
+            )
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"turn_id":target,"reason":"interrupted"}))
+            .unwrap();
+        journal.event_count()
+    };
+    let play = json!({"session_id":session,"turn_id":target,"text":"","continue_turn":true});
+    for (field, value) in [
+        ("text", json!("other prompt")),
+        ("turn_id", json!("turn_99999999999999999999999999999999")),
+        ("attachments", json!(["unexpected"])),
+        ("continue_turn", json!(false)),
+    ] {
+        let mut invalid = play.clone();
+        invalid[field] = value;
+        assert!(
+            rpc(&daemon, "chat", invalid).await.error.is_some(),
+            "{field}"
+        );
+    }
+    assert_eq!(read_journal(root.path(), session).await.len(), before);
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_json(&mut socket).await;
+        let body = answer_sse("continued");
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+        request
+    });
+    let mut live = daemon.event_tx.subscribe();
+    let result = rpc(&daemon, "chat", play.clone()).await.result.unwrap();
+    assert_eq!(result["accepted"], true);
+    let accepted = result["accepted_event_n"].as_u64().unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut started = false;
+        loop {
+            let event = live.recv().await.unwrap();
+            assert_ne!(event.event, "user");
+            if event.event == "turn_start" {
+                assert_eq!(event.journal_n, Some(accepted));
+                assert_eq!(json!(event.server_event_id), result["accepted_event_id"]);
+                started = true;
+            }
+            if event.event == "turn_end" {
+                assert!(started);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let request = provider.await.unwrap();
+    assert_eq!(request["model"], "fixture-model");
+    assert!(request["messages"]
+        .to_string()
+        .contains("original objective"));
+    let events = read_journal(root.path(), session).await;
+    let start = events.iter().find(|e| e.n() == Some(accepted)).unwrap();
+    assert_eq!(start.kind(), Some("turn_start"));
+    assert_eq!(start.get("continued_from_turn"), Some(&json!(target)));
+    assert_eq!(
+        events.iter().filter(|e| e.kind() == Some("user")).count(),
+        1
+    );
+    assert!(rpc(&daemon, "chat", play).await.error.is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_ack_includes_durable_accepted_event_identity() {
     let root = tempdir().unwrap();
@@ -891,6 +1186,22 @@ async fn explicit_recover_rpc_closes_open_turn_without_replaying_provider_or_eff
         )
         .unwrap();
     drop(journal);
+
+    let stale = daemon
+        .handle_request(RpcRequest::new(
+            "stale-review",
+            "recover",
+            json!({"session_id":session_id,"expected_last_event_n":0}),
+        ))
+        .await;
+    assert!(stale
+        .error
+        .unwrap()
+        .message
+        .contains("changed during review"));
+    assert!(Journal::open_existing(root.path(), &session_id)
+        .unwrap()
+        .turn_is_open());
 
     let refused = daemon
         .handle_request(RpcRequest::new(
@@ -3711,7 +4022,8 @@ async fn deepthink_controller_capabilities_report_the_zero_tool_posture() {
     // A controller session configured with a staged effects posture must still
     // report the zero-effect posture: the controller never instantiates the
     // staged host, so claiming `staged` would offer approvals nothing asks for.
-    let staged = EffectsCapabilities::for_posture(EffectsPosture::Staged);
+    let staged =
+        EffectsCapabilities::for_posture(EffectsPosture::Staged, kepik_core::NetworkMode::Isolated);
     let staged_report = controller.capability_report_for(staged);
     assert_eq!(staged_report["effects_posture"], json!("off"));
     assert_eq!(staged_report["effect_families"], json!([]));
@@ -4650,6 +4962,53 @@ where
 }
 
 #[tokio::test]
+async fn cancel_pending_drops_the_parked_provider_lookup_before_its_deadline() {
+    let root = tempdir().unwrap();
+    let provider = catalog_provider("200 OK", json!({"data":[{"id":"slow-model"}]}), true).await;
+    let daemon = Daemon::new(provider_config(root.path(), &provider.base_url, "k")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(daemon.serve_listener(listener));
+    let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
+    let frame = |request: RpcRequest| Message::Text(serde_json::to_string(&request).unwrap());
+    socket
+        .send(frame(RpcRequest::new(1, "models", json!({}))))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    socket
+        .send(frame(RpcRequest::new(
+            2,
+            "settings",
+            json!({"op":"cancel_pending","request_id":1}),
+        )))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let replies = [
+            next_rpc_response(&mut socket).await,
+            next_rpc_response(&mut socket).await,
+        ];
+        assert!(replies
+            .iter()
+            .any(|r| r.req_id == Some(json!(1)) && r.error.is_some()));
+        assert!(replies
+            .iter()
+            .any(|r| r.req_id == Some(json!(2)) && r.error.is_none()));
+    })
+    .await
+    .expect("cancel must not wait for provider");
+    provider.release.notify_waiters();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_models_request_does_not_block_other_requests_on_the_same_socket() {
     let root = tempdir().unwrap();
     let provider = catalog_provider("200 OK", json!({"data": [{"id": "slow-model"}]}), true).await;
@@ -7036,6 +7395,7 @@ async fn socket_mutations_require_attachment_to_the_target_session() {
     // Unattached: every mutating RPC is refused with a clear code.
     let mutations = [
         ("chat", json!({"session_id":"target","text":"hi"})),
+        ("override_refusal", json!({"session_id":"target"})),
         ("queue", json!({"session_id":"target","text":"hi"})),
         (
             "queue_edit",
@@ -7143,6 +7503,513 @@ async fn socket_mutations_require_attachment_to_the_target_session() {
         .unwrap()
         .contains_key("ap-target"));
     server.abort();
+}
+
+#[test]
+fn override_turn_id_shape_is_strict() {
+    assert!(validate_override_turn_id("turn_0123456789abcdef0123456789abcdef").is_ok());
+    for bad in [
+        "",
+        "turn_",
+        "turn_xyz",
+        "turn_0123456789abcdef0123456789abcdeg",
+        "turn_0123456789abcdef0123456789abcdef0",
+        "turn_0123456789abcdef\n0123456789abcde",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        assert!(
+            validate_override_turn_id(bad).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn override_refusal_validates_turn_id_before_journaling_anything() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "override-target";
+    let turn_id = "turn_0123456789abcdef0123456789abcdef";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "gemini-4-neon")
+                .unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("user", json!({"text":"question","turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("assistant", json!({"text":"answer","turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"reason":"done","turn_id": turn_id}))
+            .unwrap();
+    }
+    let read_rows = || {
+        Journal::open_existing(root.path(), session)
+            .unwrap()
+            .read_all()
+            .unwrap()
+    };
+    let before = read_rows().len();
+    for bad in [
+        json!(42),
+        json!(""),
+        json!("turn_bad\ninjected"),
+        json!("turn_00000000000000000000000000000000"),
+        json!(["turn_0123456789abcdef0123456789abcdef"]),
+    ] {
+        let response = rpc(
+            &daemon,
+            "override_refusal",
+            json!({"session_id": session, "turn_id": bad}),
+        )
+        .await;
+        let error = response
+            .error
+            .unwrap_or_else(|| panic!("{bad} must be refused before journaling"));
+        assert_eq!(error.code, "override_refusal", "{bad}: {error:?}");
+        assert_eq!(read_rows().len(), before, "{bad} must not journal anything");
+    }
+
+    let accepted = rpc(
+        &daemon,
+        "override_refusal",
+        json!({"session_id": session, "turn_id": turn_id}),
+    )
+    .await;
+    assert!(accepted.error.is_none(), "{accepted:?}");
+    let mut directive_rows = Vec::new();
+    for _ in 0..50 {
+        directive_rows = read_rows()
+            .iter()
+            .filter(|event| event.kind() == Some("user"))
+            .filter_map(|event| event.get("text").and_then(Value::as_str))
+            .filter(|text| text.starts_with("<operator-override>"))
+            .map(str::to_owned)
+            .collect();
+        if !directive_rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(directive_rows.len(), 1, "{directive_rows:?}");
+    assert!(
+        directive_rows[0].ends_with(&format!("target_turn: {turn_id}")),
+        "{}",
+        directive_rows[0]
+    );
+    assert_eq!(directive_rows[0].matches("target_turn:").count(), 1);
+    // The original request is restated inside the directive.
+    assert!(
+        directive_rows[0].contains("Original request:\nquestion\n"),
+        "{}",
+        directive_rows[0]
+    );
+    // Invalid optional model/note are refused before journaling, and
+    // the same target turn cannot be overridden twice.
+    for bad_params in [
+        json!({"session_id": session, "turn_id": turn_id, "model": ""}),
+        json!({"session_id": session, "turn_id": turn_id, "model": 42}),
+        json!({"session_id": session, "turn_id": turn_id, "note": "   "}),
+        json!({"session_id": session, "turn_id": turn_id, "note": "x".repeat(4001)}),
+    ] {
+        let response = rpc(&daemon, "override_refusal", bad_params.clone()).await;
+        let error = response
+            .error
+            .unwrap_or_else(|| panic!("{bad_params} must be refused"));
+        assert_eq!(error.code, "override_refusal", "{bad_params}: {error:?}");
+    }
+    let again = rpc(
+        &daemon,
+        "override_refusal",
+        json!({"session_id": session, "turn_id": turn_id}),
+    )
+    .await;
+    assert!(
+        again.error.is_some(),
+        "second override of the same turn must be refused: {again:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let directive_rows_after = read_rows()
+        .iter()
+        .filter(|event| event.kind() == Some("user"))
+        .filter_map(|event| event.get("text").and_then(Value::as_str))
+        .filter(|text| text.starts_with("<operator-override>"))
+        .count();
+    assert_eq!(
+        directive_rows_after, 1,
+        "invalid/duplicate overrides journaled nothing"
+    );
+}
+
+#[tokio::test]
+async fn override_refusal_requires_latest_closed_turn_pinned_and_absent_guards() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "override-guards";
+    let first = "turn_11111111111111111111111111111111";
+    let second = "turn_22222222222222222222222222222222";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "gemini-4-neon")
+                .unwrap();
+        for (turn_id, question) in [(first, "earlier"), (second, "latest")] {
+            journal
+                .emit("turn_start", json!({"turn_id": turn_id}))
+                .unwrap();
+            journal
+                .emit("user", json!({"text": question, "turn_id": turn_id}))
+                .unwrap();
+            journal
+                .emit("assistant", json!({"text": "answer", "turn_id": turn_id}))
+                .unwrap();
+            journal
+                .emit("turn_end", json!({"reason": "done", "turn_id": turn_id}))
+                .unwrap();
+        }
+    }
+    let read_rows = |daemon_root: &Path, id: &str| {
+        Journal::open_existing(daemon_root, id)
+            .unwrap()
+            .read_all()
+            .unwrap()
+    };
+    let before = read_rows(root.path(), session).len();
+    // Absent and null turn_id are refused: without a target none of the
+    // latest-closed/dedupe safeguards could apply.
+    for params in [
+        json!({"session_id": session}),
+        json!({"session_id": session, "turn_id": null}),
+    ] {
+        let response = rpc(&daemon, "override_refusal", params.clone()).await;
+        let error = response
+            .error
+            .unwrap_or_else(|| panic!("{params} must be refused"));
+        assert_eq!(error.code, "override_refusal", "{params}: {error:?}");
+        assert_eq!(read_rows(root.path(), session).len(), before);
+    }
+    // An older closed turn is not a legal target.
+    let older = rpc(
+        &daemon,
+        "override_refusal",
+        json!({"session_id": session, "turn_id": first}),
+    )
+    .await;
+    let error = older
+        .error
+        .unwrap_or_else(|| panic!("older turn must be refused"));
+    assert_eq!(error.code, "override_refusal");
+    assert!(error.message.contains("latest closed turn"), "{error:?}");
+    assert_eq!(read_rows(root.path(), session).len(), before);
+
+    // A pinned session (connection meta) refuses a model switch before
+    // anything journals.
+    let pinned = "override-pinned";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), pinned, root.path(), None, "gemini-4-neon")
+                .unwrap();
+        journal
+            .emit("meta", json!({"connection": {"name": "fixture"}}))
+            .unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id": second}))
+            .unwrap();
+        journal
+            .emit("user", json!({"text": "pinned q", "turn_id": second}))
+            .unwrap();
+        journal
+            .emit("assistant", json!({"text": "answer", "turn_id": second}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"reason": "done", "turn_id": second}))
+            .unwrap();
+    }
+    let pinned_before = read_rows(root.path(), pinned).len();
+    let refused = rpc(
+        &daemon,
+        "override_refusal",
+        json!({"session_id": pinned, "turn_id": second, "model": "other-model"}),
+    )
+    .await;
+    let error = refused
+        .error
+        .unwrap_or_else(|| panic!("pinned switch must be refused"));
+    assert_eq!(error.code, "override_refusal");
+    assert_eq!(read_rows(root.path(), pinned).len(), pinned_before);
+}
+
+#[tokio::test]
+async fn override_refusal_model_switch_note_and_chained_excerpt() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "override-switch";
+    let turn_id = "turn_33333333333333333333333333333333";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "gemini-4-neon")
+                .unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit(
+                "user",
+                json!({"text": "original question", "turn_id": turn_id}),
+            )
+            .unwrap();
+        journal
+            .emit("assistant", json!({"text": "answer", "turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"reason": "done", "turn_id": turn_id}))
+            .unwrap();
+    }
+    let read_rows = || {
+        Journal::open_existing(root.path(), session)
+            .unwrap()
+            .read_all()
+            .unwrap()
+    };
+    let directive_texts = |rows: &[kepik_core::journal::JournalEvent]| {
+        rows.iter()
+            .filter(|event| event.kind() == Some("user"))
+            .filter_map(|event| event.get("text").and_then(Value::as_str))
+            .filter(|text| text.starts_with("<operator-override>"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let accepted = rpc(
+        &daemon,
+        "override_refusal",
+        json!({
+            "session_id": session,
+            "turn_id": turn_id,
+            "model": "other-model",
+            "note": "use tool X",
+        }),
+    )
+    .await;
+    assert!(accepted.error.is_none(), "{accepted:?}");
+    assert_eq!(accepted.result.unwrap()["model"], "other-model");
+
+    let mut rows = Vec::new();
+    let mut restored = false;
+    for _ in 0..200 {
+        rows = read_rows();
+        if let Some(directive_at) = rows.iter().position(|event| {
+            event.kind() == Some("user")
+                && event
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.starts_with("<operator-override>"))
+        }) {
+            restored = rows[directive_at + 1..].iter().any(|event| {
+                event.kind() == Some("meta")
+                    && event.get("model").and_then(Value::as_str) == Some("gemini-4-neon")
+            });
+            if restored {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let directives = directive_texts(&rows);
+    assert_eq!(directives.len(), 1, "{directives:?}");
+    assert!(
+        directives[0].contains("Original request:\noriginal question\n"),
+        "{}",
+        directives[0]
+    );
+    assert!(
+        directives[0].contains("Operator note: use tool X\n"),
+        "{}",
+        directives[0]
+    );
+    // The one-shot switch meta row lands before the directive row.
+    let switch_at = rows.iter().position(|event| {
+        event.kind() == Some("meta")
+            && event.get("model").and_then(Value::as_str) == Some("other-model")
+    });
+    let directive_at = rows.iter().position(|event| {
+        event.kind() == Some("user")
+            && event
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.starts_with("<operator-override>"))
+    });
+    assert!(
+        switch_at.is_some_and(|at| directive_at.is_some_and(|directive| at < directive)),
+        "switch {switch_at:?} must precede directive {directive_at:?}"
+    );
+    assert!(restored, "previous model restored after the override turn");
+
+    // Chained override of the directive turn restates the original
+    // request by walking back past the directive row.
+    let directive_turn = rows
+        .iter()
+        .rev()
+        .find(|event| event.kind() == Some("turn_end"))
+        .and_then(|event| event.get("turn_id").and_then(Value::as_str))
+        .unwrap()
+        .to_owned();
+    let chained = rpc(
+        &daemon,
+        "override_refusal",
+        json!({"session_id": session, "turn_id": directive_turn}),
+    )
+    .await;
+    assert!(chained.error.is_none(), "{chained:?}");
+    let mut chained_directives = Vec::new();
+    for _ in 0..100 {
+        chained_directives = directive_texts(&read_rows());
+        if chained_directives.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(chained_directives.len(), 2, "{chained_directives:?}");
+    assert!(
+        chained_directives[1].contains("Original request:\noriginal question\n"),
+        "{}",
+        chained_directives[1]
+    );
+}
+
+#[tokio::test]
+async fn override_actor_rechecks_target_before_spending() {
+    // Mutation-grade guard: with the stamped directive already
+    // journaled (a racing first override won), the actor must refuse a
+    // second Chat carrying the same target even when the daemon-side
+    // scan is bypassed by calling the actor path directly.
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "override-actor-recheck";
+    let turn_id = "turn_44444444444444444444444444444444";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "gemini-4-neon")
+                .unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("user", json!({"text": "question", "turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("assistant", json!({"text": "answer", "turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"reason": "done", "turn_id": turn_id}))
+            .unwrap();
+        // The winning override's directive turn has already landed
+        // and closed, exactly as the engine journals it.
+        journal
+            .emit(
+                "turn_start",
+                json!({"turn_id": "turn_55555555555555555555555555555555"}),
+            )
+            .unwrap();
+        journal
+            .emit(
+                "user",
+                json!({"text": "<operator-override>\nfirst\n</operator-override>\ntarget_turn: turn_44444444444444444444444444444444", "turn_id": "turn_55555555555555555555555555555555"}),
+            )
+            .unwrap();
+        journal
+            .emit(
+                "turn_end",
+                json!({"reason": "done", "turn_id": "turn_55555555555555555555555555555555"}),
+            )
+            .unwrap();
+    }
+    let before = Journal::open_existing(root.path(), session)
+        .unwrap()
+        .read_all()
+        .unwrap()
+        .len();
+    let refused = daemon
+        .send_actor_chat(
+            session,
+            "second directive".into(),
+            None,
+            Some(turn_id.to_owned()),
+            Some("ov_actor_recheck_1".into()),
+        )
+        .await;
+    let error = refused.unwrap_err();
+    // Refused by the actor's own target revalidation (the target is no
+    // longer the latest closed turn, and its stamp is present) — the
+    // spend never reaches the provider.
+    assert!(
+        error.to_string().contains("already applied")
+            || error.to_string().contains("latest closed turn"),
+        "{error}"
+    );
+    let after = Journal::open_existing(root.path(), session)
+        .unwrap()
+        .read_all()
+        .unwrap()
+        .len();
+    assert_eq!(after, before, "actor recheck must not journal a turn");
+}
+
+#[tokio::test]
+async fn override_submission_id_replay_is_refused_by_actor() {
+    // The daemon mints one submission id per operator click; a replay
+    // of an accepted id (indeterminate-ack retry, duplicated client)
+    // must be refused inside the actor before any second spend.
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "override-submission-replay";
+    let turn_id = "turn_66666666666666666666666666666666";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "gemini-4-neon")
+                .unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("user", json!({"text": "question", "turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("assistant", json!({"text": "answer", "turn_id": turn_id}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"reason": "done", "turn_id": turn_id}))
+            .unwrap();
+    }
+    let first = daemon
+        .send_actor_chat(
+            session,
+            "first".into(),
+            None,
+            Some(turn_id.to_owned()),
+            Some("ov_replay_1".into()),
+        )
+        .await;
+    assert!(
+        first.is_ok(),
+        "first submission must be accepted: {first:?}"
+    );
+    let replay = daemon
+        .send_actor_chat(
+            session,
+            "replay".into(),
+            None,
+            Some(turn_id.to_owned()),
+            Some("ov_replay_1".into()),
+        )
+        .await;
+    let error = replay.unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate override submission"),
+        "{error}"
+    );
 }
 
 /// A lagging client must not lose frames silently. On broadcast lag the

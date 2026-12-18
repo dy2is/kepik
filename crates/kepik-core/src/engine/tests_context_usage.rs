@@ -55,6 +55,14 @@ async fn context_usage_preserves_anthropic_input_and_cache_on_output_only_delta(
             "cache_creation_input_tokens":13, "output_tokens":300,
         }))
     );
+    // Anthropic's additive counters mirror into the normalized shape.
+    assert_eq!(
+        done.get("usage"),
+        Some(&json!({
+            "input_tokens":7, "cache_read_tokens":80,
+            "cache_creation_tokens":13, "output_tokens":300,
+        }))
+    );
     // Do not reinterpret compatibility samples or overwrite their raw bytes.
     let legacy = output
         .iter()
@@ -297,5 +305,244 @@ async fn context_usage_openai_keeps_inclusive_input_without_cache_double_count()
         done.get("context_usage"),
         Some(&json!({"input_tokens":50,"output_tokens":70}))
     );
+    // The inclusive breakdown rides the normalized observation instead:
+    // reported for journals, never added to the input total.
+    assert_eq!(
+        done.get("usage"),
+        Some(&json!({"input_tokens":50,"cache_read_tokens":45,"output_tokens":70}))
+    );
     provider.finish().await;
+}
+
+#[tokio::test]
+async fn normalized_usage_carries_responses_cache_breakdown_without_double_counting() {
+    let provider = ScriptedProvider::start(vec![Response::sse(
+        frame(json!({"type":"response.output_text.delta","delta":"answer"}))
+            + &frame(json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":45,"cache_write_tokens":5},"output_tokens":70,"total_tokens":120}}})),
+    )])
+    .await;
+    let mut harness = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
+    harness.run().await.0.unwrap();
+    let rows = harness.events();
+    let done = rows
+        .iter()
+        .find(|row| row.kind() == Some("provider_done"))
+        .unwrap();
+    assert_eq!(
+        done.get("context_usage"),
+        Some(&json!({"input_tokens":50,"output_tokens":70}))
+    );
+    assert_eq!(
+        done.get("usage"),
+        Some(&json!({
+            "input_tokens":50, "cache_read_tokens":45,
+            "cache_write_tokens":5, "output_tokens":70,
+        }))
+    );
+    assert_eq!(
+        done.get("usage_suppressed"),
+        None,
+        "a valid observation never carries the suppression signal"
+    );
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn normalized_usage_suppressed_when_responses_cache_exceeds_input() {
+    let provider = ScriptedProvider::start(vec![Response::sse(
+        frame(json!({"type":"response.output_text.delta","delta":"answer"}))
+            + &frame(json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":80},"output_tokens":70,"total_tokens":120}}})),
+    )])
+    .await;
+    let mut harness = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
+    harness.run().await.0.unwrap();
+    let rows = harness.events();
+    let done = rows
+        .iter()
+        .find(|row| row.kind() == Some("provider_done"))
+        .unwrap();
+    assert_eq!(
+        done.get("context_usage"),
+        Some(&json!({"input_tokens":50,"output_tokens":70}))
+    );
+    assert_eq!(done.get("usage"), None);
+    assert_eq!(
+        done.get("usage_suppressed"),
+        Some(&json!(true)),
+        "the suppression signal reaches the journal"
+    );
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn normalized_usage_suppressed_when_write_alone_exceeds_input() {
+    let provider = ScriptedProvider::start(vec![Response::sse(
+        frame(json!({"type":"response.output_text.delta","delta":"answer"}))
+            + &frame(json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":50,"input_tokens_details":{"cache_write_tokens":80},"output_tokens":70,"total_tokens":120}}})),
+    )])
+    .await;
+    let mut harness = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
+    harness.run().await.0.unwrap();
+    let rows = harness.events();
+    let done = rows
+        .iter()
+        .find(|row| row.kind() == Some("provider_done"))
+        .unwrap();
+    assert_eq!(done.get("usage"), None);
+    assert_eq!(done.get("usage_suppressed"), Some(&json!(true)));
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn normalized_usage_carries_gemini_cached_content_count() {
+    let provider = ScriptedProvider::start(vec![Response::sse(
+        frame(json!({"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":45,"candidatesTokenCount":70,"totalTokenCount":120}})),
+    )])
+    .await;
+    let mut harness =
+        Harness::with_model_and_protocol(&provider, ProviderProtocol::Gemini, "fixture-model");
+    harness.run().await.0.unwrap();
+    let rows = harness.events();
+    let done = rows
+        .iter()
+        .find(|row| row.kind() == Some("provider_done"))
+        .unwrap();
+    assert_eq!(
+        done.get("usage"),
+        Some(&json!({"input_tokens":50,"cache_read_tokens":45,"output_tokens":70}))
+    );
+    provider.finish().await;
+}
+
+#[test]
+fn observed_usage_totals_sum_provider_done_only() {
+    let events = vec![
+        json!({"kind":"provider_done","request_id":"r1",
+               "context_usage":{"input_tokens":100,"output_tokens":10},
+               "usage":{"input_tokens":100,"cache_read_tokens":40,"output_tokens":10}}),
+        json!({"kind":"provider_done","request_id":"r2",
+               "context_usage":{"input_tokens":200,"output_tokens":20},
+               "usage":{"input_tokens":200,"cache_read_tokens":0,"output_tokens":20}}),
+        // Raw assistant usage is never summed a second time.
+        json!({"kind":"assistant","usage":{"raw":{"input_tokens":999}}}),
+    ];
+    let totals = super::observed_usage_totals(&events);
+    assert_eq!(totals.input_tokens, Some(300));
+    assert_eq!(totals.cache_read_tokens, Some(40));
+    assert_eq!(totals.output_tokens, Some(30));
+    assert_eq!(totals.requests, 2);
+    assert!(!totals.partial);
+}
+
+#[tokio::test]
+async fn normalized_usage_suppressed_when_responses_cache_sum_exceeds_input() {
+    let provider = ScriptedProvider::start(vec![Response::sse(
+        frame(json!({"type":"response.output_text.delta","delta":"answer"}))
+            + &frame(json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":20},"output_tokens":70,"total_tokens":120}}})),
+    )])
+    .await;
+    let mut harness = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
+    harness.run().await.0.unwrap();
+    let rows = harness.events();
+    let done = rows
+        .iter()
+        .find(|row| row.kind() == Some("provider_done"))
+        .unwrap();
+    assert_eq!(
+        done.get("context_usage"),
+        Some(&json!({"input_tokens":50,"output_tokens":70}))
+    );
+    assert_eq!(done.get("usage"), None);
+    assert_eq!(done.get("usage_suppressed"), Some(&json!(true)));
+    provider.finish().await;
+}
+
+#[test]
+fn observed_usage_totals_counts_anthropic_cache_additively() {
+    // Vertical fixture: uncached 7 + read 80 + creation 13 = 100 total
+    // input for Anthropic; the inclusive routes keep input as reported.
+    let events = vec![json!({"kind":"provider_done","request_id":"r1",
+           "context_usage":{"input_tokens":7,"cache_read_input_tokens":80,"cache_creation_input_tokens":13,"output_tokens":300},
+           "usage":{"input_tokens":7,"cache_read_tokens":80,"cache_creation_tokens":13,"output_tokens":300}})];
+    let totals = super::observed_usage_totals(&events);
+    assert_eq!(totals.input_tokens, Some(100));
+    assert_eq!(totals.cache_read_tokens, Some(80));
+    assert_eq!(totals.output_tokens, Some(300));
+    assert_eq!(totals.requests, 1);
+    assert!(!totals.partial);
+}
+
+#[test]
+fn observed_usage_totals_dedupes_and_flags_each_coverage_hole() {
+    let done = |id: &str, input: u64, cached: Option<u64>| {
+        let mut row = json!({"kind":"provider_done","request_id":id,
+               "context_usage":{"input_tokens":input,"output_tokens":10}});
+        if let Some(c) = cached {
+            row["usage"] = json!({"input_tokens":input,"cache_read_tokens":c,"output_tokens":10});
+        }
+        row
+    };
+    // Duplicate provider_done for one request_id counts once.
+    let totals =
+        super::observed_usage_totals(&[done("r1", 100, Some(40)), done("r1", 100, Some(40))]);
+    assert_eq!(totals.requests, 1);
+    assert_eq!(totals.input_tokens, Some(100));
+    assert_eq!(totals.cache_read_tokens, Some(40));
+    assert!(!totals.partial, "clean distinct coverage stays complete");
+    // Cancellation makes coverage partial (remote outcome unknown).
+    let totals = super::observed_usage_totals(&[
+        done("r1", 100, Some(40)),
+        json!({"kind":"provider_cancelled","request_id":"r2"}),
+    ]);
+    assert!(totals.partial);
+    // A request with no terminal row is partial.
+    let totals = super::observed_usage_totals(&[
+        json!({"kind":"provider_request","request_id":"r9"}),
+        done("r1", 100, Some(40)),
+    ]);
+    assert!(totals.partial);
+    // Review calls consume unobserved tokens: partial.
+    let totals = super::observed_usage_totals(&[
+        done("r1", 100, Some(40)),
+        json!({"kind":"review","request_id":"rv1"}),
+    ]);
+    assert!(totals.partial);
+    // A context-gate-refused review made no remote call: not partial.
+    let totals = super::observed_usage_totals(&[
+        done("r1", 100, Some(40)),
+        json!({"kind":"review","review_error":"review input exceeds available context"}),
+    ]);
+    assert!(!totals.partial);
+    // Mixed cache reporting across attempts is partial; the reported
+    // dimension still sums what was observed.
+    let totals = super::observed_usage_totals(&[done("r1", 100, Some(40)), done("r2", 200, None)]);
+    assert!(totals.partial);
+    assert_eq!(totals.cache_read_tokens, Some(40));
+    // Output never reported: dimension stays absent (None), not zero.
+    let totals = super::observed_usage_totals(&[json!({"kind":"provider_done","request_id":"r1",
+               "context_usage":{"input_tokens":100}})]);
+    assert_eq!(totals.input_tokens, Some(100));
+    assert_eq!(totals.output_tokens, None);
+    assert!(totals.partial);
+    // Explicitly suppressed normalized observation (incoherent cache)
+    // is signaled, not silently absent.
+    let totals = super::observed_usage_totals(&[json!({"kind":"provider_done","request_id":"r1",
+               "context_usage":{"input_tokens":100,"output_tokens":10},
+               "usage_suppressed":true})]);
+    assert!(totals.partial);
+}
+
+#[test]
+fn observed_usage_totals_marks_gaps_partial_and_keeps_cache_absent() {
+    let events = vec![
+        json!({"kind":"provider_done","request_id":"r1",
+               "context_usage":{"input_tokens":100}}),
+        json!({"kind":"provider_done","request_id":"r2"}),
+        json!({"kind":"provider_error","request_id":"r3","error":"boom"}),
+    ];
+    let totals = super::observed_usage_totals(&events);
+    assert_eq!(totals.input_tokens, Some(100));
+    assert_eq!(totals.cache_read_tokens, None);
+    assert_eq!(totals.requests, 2);
+    assert!(totals.partial);
 }

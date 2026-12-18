@@ -84,6 +84,12 @@ pub(crate) fn steps_cap(max_steps: Option<i64>) -> i64 {
     raw.clamp(5, 120)
 }
 
+/// Floor for an explicit child token cap. A cap below one full request
+/// cycle (system + tools + first exchange is already ~2k tokens) kills the
+/// child before its first answer — the steps cap is floored at 5 for the
+/// same reason, so token caps get a viable minimum instead of a refusal.
+pub(crate) const MIN_CHILD_TOKEN_CAP: u64 = 8192;
+
 /// The zombie-guard error a child cancelled before it ever acquired a permit
 /// reports (`run_subagent` finally).
 pub(crate) const ZOMBIE_CANCEL_ERROR: &str = "cancelled before completion";
@@ -579,6 +585,7 @@ pub(crate) fn resolve_spawn(
     if max_tokens == Some(0) {
         return SpawnResolution::Refused(invalid_token_cap_refusal().to_owned());
     }
+    let max_tokens = max_tokens.map(|tokens| tokens.max(MIN_CHILD_TOKEN_CAP));
     // The task backfills from the objective (ONE truth in journal/report).
     let task = if task.is_empty() {
         objective_value.clone()

@@ -169,6 +169,10 @@ enum IrSeat {
     /// the pinned-facts, mission-packet and evidence seats (all projection
     /// role `user`). IR role passthrough.
     History,
+    /// The `<active-instruction>` seat: verbatim user instructions of the
+    /// active turn. IR role `user` — user authority is never promoted to
+    /// system/developer by the mapper.
+    ActiveInstruction,
 }
 
 impl IrSeat {
@@ -178,7 +182,7 @@ impl IrSeat {
         match self {
             IrSeat::System => None,
             IrSeat::ToolsText | IrSeat::TailBlock => Some("system"),
-            IrSeat::Anchor | IrSeat::WorkState => Some("user"),
+            IrSeat::Anchor | IrSeat::WorkState | IrSeat::ActiveInstruction => Some("user"),
             IrSeat::History => None, // caller uses the message's own role
         }
     }
@@ -225,21 +229,36 @@ pub fn map_projection(
 ) -> Result<ProjectedRequest, ProjectionError> {
     let static_prefix_end = stats.breakpoints.static_prefix_end;
     let volatile_tail_start = stats.breakpoints.volatile_tail_start;
-    // Static seat = the anchor = the last static-prefix block.
-    let static_seat = static_prefix_end.saturating_sub(1);
+    // Static seat = the anchor = the last static-prefix block, when the
+    // anchor is actually present. After a ladder drop-anchor the prefix
+    // has two seats (tools + system) and there is NO static seat: the
+    // system seat is hoisted, never a cache breakpoint, and an empty
+    // system must not fail as a dropped seat.
+    // Presence is structural (prefix length), not textual: a 3-seat
+    // prefix always carries the anchor last — an EMPTY anchor there is
+    // a dropped seat (hard error below), while a 2-seat prefix
+    // legitimately has no static seat at all.
+    let static_seat = (static_prefix_end >= 3).then_some(static_prefix_end - 1);
     // Volatile-tail seat = the last HISTORY block (`volatile_tail_start` is
     // `prefix_end + history_len`). With no history the seat collapses into the
     // static seat and is deduped (F6-BRIEF §3.2).
     let tail_seat = volatile_tail_start.saturating_sub(1);
-    let tail_distinct = tail_seat != static_seat;
+    let tail_distinct = match static_seat {
+        Some(seat) => tail_seat != seat,
+        None => volatile_tail_start > static_prefix_end,
+    };
 
     // A seat outside the view, or pointing at a message the wire will omit,
     // is a hard ON-path error. Checked up front so no partial mapping is
     // observable. Tool-call carriers are exempt (see `is_kept_despite_empty_text`).
-    for (seat_name, index) in [("static", static_seat), ("volatile-tail", tail_seat)] {
-        if seat_name == "volatile-tail" && !tail_distinct {
-            continue;
-        }
+    let mut seats: Vec<(&str, usize)> = Vec::new();
+    if let Some(seat) = static_seat {
+        seats.push(("static", seat));
+    }
+    if tail_distinct {
+        seats.push(("volatile-tail", tail_seat));
+    }
+    for (seat_name, index) in seats {
         match view.get(index) {
             None => {
                 return Err(ProjectionError::DroppedSeat {
@@ -269,7 +288,7 @@ pub fn map_projection(
             static_prefix_end,
             volatile_tail_start,
         );
-        let is_seat = index == static_seat || (tail_distinct && index == tail_seat);
+        let is_seat = static_seat == Some(index) || (tail_distinct && index == tail_seat);
 
         // Python filters empty content blocks (`client.py` `_append_user`).
         // The shared predicate exempts tool-call carriers and tool results.
@@ -340,12 +359,18 @@ fn classify_seat(
         if index == 0 {
             return IrSeat::ToolsText;
         }
-        if index + 1 == static_prefix_end {
+        // The last prefix seat is the anchor only in a three-seat
+        // prefix (the degradation floor rebuilds a two-seat prefix
+        // without it; the system seat must not be misclassified).
+        if index + 1 == static_prefix_end && static_prefix_end >= 3 {
             return IrSeat::Anchor;
         }
         return IrSeat::System;
     }
     if index >= volatile_tail_start {
+        if message.text.starts_with("<active-instruction>") {
+            return IrSeat::ActiveInstruction;
+        }
         // Text markers take priority over the evidence flag: the evidence
         // flag can be stale (computed pre-pressure, never refreshed after the
         // drop-evidence rung at context_assembly.rs:4769-4818). A work-state
@@ -524,6 +549,11 @@ pub(crate) mod fixture {
                 degraded_event: None,
                 metrics_event: None,
                 fold_proposal: None,
+                economic_selection: Vec::new(),
+                economic_target: None,
+                economic_decision: String::new(),
+                economic_tools_hash: String::new(),
+                economic_prefix_hash: String::new(),
             },
             evidence: EvidenceStats {
                 rendered: true,
@@ -566,6 +596,44 @@ mod tests {
             actual, golden["mapper"],
             "mapper output diverged from the pinned golden"
         );
+    }
+
+    #[test]
+    fn projected_two_seat_prefix_without_anchor_maps() {
+        // Degradation floor: the rebuilt prefix has two seats (tools +
+        // system, no anchor). There is no static seat to drop: the
+        // system is hoisted and even an EMPTY system must not fail as
+        // DroppedSeat, while history still maps normally.
+        for system_text in ["sys text", ""] {
+            let view = vec![
+                ContextMessage {
+                    role: "system".into(),
+                    text: "[]".into(),
+                    ..Default::default()
+                },
+                ContextMessage {
+                    role: "system".into(),
+                    text: system_text.into(),
+                    ..Default::default()
+                },
+                ContextMessage {
+                    role: "user".into(),
+                    text: "hello".into(),
+                    ..Default::default()
+                },
+            ];
+            let mut stats = scenario_stats();
+            stats.breakpoints.static_prefix_end = 2;
+            stats.breakpoints.volatile_tail_start = 3;
+            let projected = map_projection(&view, &stats).expect("two-seat prefix maps");
+            assert_eq!(projected.system, system_text);
+            // ToolsText stays the first wire message (role system);
+            // the system seat is hoisted, never a message.
+            assert_eq!(projected.messages.len(), 2);
+            assert_eq!(projected.messages[0].role, "system");
+            assert_eq!(projected.messages[1].role, "user");
+            assert_eq!(projected.messages[1].content, "hello");
+        }
     }
 
     #[test]
@@ -854,6 +922,11 @@ mod tests {
                 "",
                 None,
                 None,
+                crate::engine::context_pipeline::RouteIdentity {
+                    model: "",
+                    protocol: None,
+                    route: None,
+                },
             )
             .unwrap();
         let second = spine
@@ -867,6 +940,11 @@ mod tests {
                 "",
                 None,
                 None,
+                crate::engine::context_pipeline::RouteIdentity {
+                    model: "",
+                    protocol: None,
+                    route: None,
+                },
             )
             .unwrap();
 
@@ -1007,6 +1085,122 @@ impl PreparedContext {
     }
 }
 
+/// Observed cache-reuse estimates for the economic extension decision,
+/// derived from this session's journaled normalized usage over the last
+/// 16 comparable provider observations (deduplicated by request_id):
+/// returns `(observed_reuse_ratio, effective_read_price)` where the
+/// effective price blends the observed reuse `h` with the documented
+/// relative read price 0.1× (`1 − h×(1−0.1)`), so a single historical
+/// hit among millions of tokens stays effectively cold. `(None, None)`
+/// when no comparable observation exists (unknown, treated as cold).
+fn resolve_cache_estimates(
+    events: &[Value],
+    current_model: &str,
+    current_protocol: Option<&str>,
+    current_route: Option<&str>,
+) -> (Option<f64>, Option<f64>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut input_total: u128 = 0;
+    let mut cached_total: u128 = 0;
+    let mut comparable = 0_usize;
+    // Segment by the CURRENT request's effective route identity BEFORE
+    // any dimension filtering: a newer route that reports no cache
+    // counters must yield "unknown", never inherit the previous
+    // route's reuse. (No policy keyed on names — equality only.)
+    let mut segment_model: Option<String> = None;
+    for event in events.iter().rev() {
+        if comparable >= 16 {
+            break;
+        }
+        if event.get("kind").and_then(Value::as_str) != Some("provider_done") {
+            continue;
+        }
+        let row_model = event.get("model").and_then(Value::as_str);
+        if !current_model.is_empty() {
+            match row_model {
+                Some(model) if model != current_model => break,
+                Some(_) => {}
+                None => continue,
+            }
+            if let (Some(current), Some(row_protocol)) = (
+                current_protocol,
+                event.get("protocol").and_then(Value::as_str),
+            ) {
+                if current != row_protocol {
+                    break;
+                }
+            }
+            if let Some(current_route) = current_route {
+                match event.get("route").and_then(Value::as_str) {
+                    Some(row_route) if row_route != current_route => break,
+                    Some(_) => {}
+                    // Historical rows without route identity are
+                    // unattributable: never comparable to this route.
+                    None => continue,
+                }
+            }
+        }
+        // An exploitable request identity is required for dedupe.
+        let Some(id) = event.get("request_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let Some(usage) = event.get("usage") else {
+            continue;
+        };
+        // The cache dimension must be explicitly reported; an absent
+        // counter is unknown coverage, never a measured zero.
+        let Some(cached) = usage.get("cache_read_tokens").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(model) = row_model else {
+            continue;
+        };
+        match &segment_model {
+            None => segment_model = Some(model.to_owned()),
+            Some(current) if current != model => break,
+            _ => {}
+        }
+        let Some(context_usage) = event.get("context_usage") else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_value::<kepik_types::ContextUsage>(context_usage.clone())
+        else {
+            continue;
+        };
+        comparable += 1;
+        input_total += parsed.total_input_tokens();
+        cached_total += u128::from(cached);
+    }
+    if comparable == 0 || input_total == 0 {
+        return (None, None);
+    }
+    let ratio = cached_total as f64 / input_total as f64;
+    (Some(ratio), Some(1.0 - ratio * (1.0 - 0.1)))
+}
+
+/// Resolve `KEPIK_CONTEXT_TARGET_INPUT_TOKENS`: the economic working-input
+/// ceiling for the pressure pass, independent of the model's physical
+/// window. Unset or invalid → the active default 65 536; `0` disables the
+/// economic policy (historical physical-only behavior); any other value
+/// clamps to the 2048 floor shared with `KEPIK_CONTEXT_WINDOW`.
+fn resolve_target_input_tokens() -> Option<u64> {
+    resolve_target_input_tokens_from(std::env::var("KEPIK_CONTEXT_TARGET_INPUT_TOKENS").ok())
+}
+
+fn resolve_target_input_tokens_from(env_value: Option<String>) -> Option<u64> {
+    match env_value {
+        None => Some(65_536),
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(value) => Some(value.max(2048)),
+            Err(_) => Some(65_536),
+        },
+    }
+}
+
 struct PipelineState {
     assembler: ContextAssembler,
     memory: MemoryStore,
@@ -1023,6 +1217,16 @@ struct PipelineState {
     /// Resolved context window (KEPIK_CONTEXT_WINDOW, min 2048, default 32768
     /// — the Python resolution order `env > profile > 32768`, clamped).
     window: u64,
+    /// True when `window` came from an explicit `KEPIK_CONTEXT_WINDOW`;
+    /// the daemon catalog window must never override the operator's env.
+    window_from_env: bool,
+    /// Economic working-input target resolved at open (like `window`):
+    /// `None` disables the economic policy. Tests inject it through
+    /// [`ContextPipeline::set_target_input_tokens`] instead of the env.
+    target_input_tokens: Option<u64>,
+    /// Live per-turn budget counters published by the engine before each
+    /// assembly (`None` until the first engine iteration sets them).
+    turn_budget: Option<crate::memory::slate_legacy::TurnBudgetView>,
     /// Observability seam (F6a3 RED 5): how many assembly passes ran.
     assemble_calls: u64,
     /// Test-only deterministic assembly failure arm.
@@ -1043,6 +1247,15 @@ struct PipelineState {
 /// around the SYNCHRONOUS assemble and dropped before any `.await`.
 pub struct ContextPipeline {
     state: std::sync::Mutex<PipelineState>,
+}
+
+/// Effective route identity of the request being assembled: cache-reuse
+/// observations only ever segment against THIS identity.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RouteIdentity<'a> {
+    pub model: &'a str,
+    pub protocol: Option<&'a str>,
+    pub route: Option<&'a str>,
 }
 
 impl ContextPipeline {
@@ -1104,11 +1317,12 @@ impl ContextPipeline {
         // catalog lookup is the F6a1-recorded deviation (ModelProfile.model
         // stays &'static; the spine leaks the session's model name ONCE, the
         // probe precedent).
-        let window = std::env::var("KEPIK_CONTEXT_WINDOW")
+        let env_window = std::env::var("KEPIK_CONTEXT_WINDOW")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .map(|value| value.max(2048))
-            .unwrap_or(32768);
+            .map(|value| value.max(2048));
+        let window_from_env = env_window.is_some();
+        let window = env_window.unwrap_or(32768);
         Ok(Self {
             state: std::sync::Mutex::new(PipelineState {
                 assembler: ContextAssembler::new(),
@@ -1118,6 +1332,9 @@ impl ContextPipeline {
                 journal_path: String::new(),
                 sid: session_id.to_owned(),
                 window,
+                window_from_env,
+                target_input_tokens: resolve_target_input_tokens(),
+                turn_budget: None,
                 assemble_calls: 0,
                 #[cfg(test)]
                 fail_assembly: false,
@@ -1135,6 +1352,9 @@ impl ContextPipeline {
     /// Journal IO failures stay OUT of this error type: the engine performs
     /// the durable read itself, so a journal fault keeps the existing stage
     /// via `From<io::Error>`.
+    // Every parameter is a distinct engine-owned input of the single
+    // assembly entry point; bundling would hide the call-site contract.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn assemble(
         &self,
         snapshot: ContextJournalSnapshot,
@@ -1142,7 +1362,8 @@ impl ContextPipeline {
         tools: &[Value],
         system: &str,
         max_output_tokens: Option<u64>,
-        #[cfg(test)] journal: Option<&super::journal_port::SessionJournal>,
+        journal: Option<&super::journal_port::SessionJournal>,
+        route: RouteIdentity<'_>,
     ) -> Result<PreparedContext, AssemblyError> {
         let mut guard = self
             .state
@@ -1165,11 +1386,22 @@ impl ContextPipeline {
         // History, the evidence cutoff, and pressure all receive this same
         // admissible view. Neither spill bytes nor episode prose feed WorkState.
         let ContextJournalProjection {
-            events,
+            mut events,
             journal_path,
             gaps,
         } = snapshot.into_projection();
-        let scratch = JournalScratch;
+        // These display fields never travel as generic assistant messages.
+        // Exclude them before budgeting, including in older cumulative journals.
+        // Native provider replay remains bound to its own tool batches.
+        for event in &mut events {
+            if event["kind"] == "assistant" {
+                if let Some(fields) = event.as_object_mut() {
+                    fields.remove("thinking");
+                    fields.remove("thinking_signature");
+                }
+            }
+        }
+        let scratch = JournalScratch(journal);
         let scratch: &dyn ScratchWriter = &scratch;
         #[cfg(test)]
         let rehearsal_scratch = journal
@@ -1183,6 +1415,8 @@ impl ContextPipeline {
             .as_ref()
             .map_or(scratch, |writer| writer as &dyn ScratchWriter);
         let now = crate::engine::resume::ResumeConfig::now();
+        let cache_estimates =
+            resolve_cache_estimates(&events, route.model, route.protocol, route.route);
         let sid = guard.sid.clone();
         let settings = AssemblySettings {
             tools,
@@ -1202,10 +1436,18 @@ impl ContextPipeline {
                     )
                 }),
             tool_budget: None,
-            pressure: PressureSettings::default(),
+            pressure: PressureSettings {
+                target_input_tokens: guard.target_input_tokens,
+                cache_read_price: cache_estimates.1,
+                cache_observed_ratio: cache_estimates.0,
+                ..PressureSettings::default()
+            },
             recall: RecallSettings::default(),
             journal_path: Some(&journal_path),
-            slate: crate::memory::slate_legacy::SlateRuntimeView::default(),
+            slate: crate::memory::slate_legacy::SlateRuntimeView {
+                turn_budget: guard.turn_budget.clone(),
+                ..Default::default()
+            },
         };
         let chars_per_token = crate::context_budget::resolve_chars_per_token(None);
         let profile = ModelProfile {
@@ -1233,9 +1475,11 @@ impl ContextPipeline {
             profile: &profile,
             settings: &settings,
         };
-        let (view, mut stats) = assembler.assemble(inputs).map_err(|error| {
-            AssemblyError::Structure(format!("memory assembly failed: {error}"))
-        })?;
+        let (view, mut stats) = assembler
+            .assemble_with_native_tools(inputs)
+            .map_err(|error| {
+                AssemblyError::Structure(format!("memory assembly failed: {error}"))
+            })?;
         stats.gaps.extend(gaps);
         if let Some(note) = staging_note {
             stats.gaps.push(note);
@@ -1249,6 +1493,53 @@ impl ContextPipeline {
                 .and_then(|writer| writer.verified.into_inner())
                 .map(|spill| spill.sha256),
         })
+    }
+
+    /// Feed the daemon-catalog context window into spine budgeting. The
+    /// catalog value (resolved by the daemon for the exact endpoint/model/
+    /// route) wins over the 32768 fallback; an explicit
+    /// `KEPIK_CONTEXT_WINDOW` env value always wins over the catalog.
+    /// Inject the economic target (tests drive both arms through the
+    /// real pipeline without mutating process environment mid-run).
+    #[cfg(test)]
+    pub(crate) fn set_target_input_tokens(&self, target: Option<u64>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.target_input_tokens = target;
+        }
+    }
+
+    /// Test-only window injection: overrides the env/catalog resolution
+    /// so vertical tests never mutate process environment.
+    #[cfg(test)]
+    pub(crate) fn set_window_override(&self, window: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.window = window;
+            guard.window_from_env = false;
+        }
+    }
+
+    pub(crate) fn set_catalog_window(&self, window: u64) {
+        if window == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if !guard.window_from_env {
+                guard.window = window.max(2048);
+            }
+        }
+    }
+
+    /// Publish the live turn-budget counters the engine owns (steps used/max,
+    /// requests used/max, seconds left) so the assembled view can render the
+    /// budget-pressure line the model reads. Set once per iteration before
+    /// assembly; the pure slate layer never derives a budget itself.
+    pub(crate) fn set_turn_budget_view(
+        &self,
+        view: Option<crate::memory::slate_legacy::TurnBudgetView>,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.turn_budget = view;
+        }
     }
 
     #[allow(dead_code)]
@@ -1276,20 +1567,56 @@ impl ContextPipeline {
     }
 }
 
-/// The engine's scratch writer over the session journal directory. Offload is
-/// fail-open by contract: a failure keeps the receipt body inline.
-struct JournalScratch;
+/// The engine's scratch writer over the session journal directory. Offload
+/// is fail-open by contract: a failure keeps the receipt body inline.
+/// Success returns a `kepik-scratch://{tag}-{sha256[:24]}.txt` handle the
+/// tool host resolves against the journal scratch directory (the content
+/// address in the filename is the integrity proof at read time), so an
+/// evicted body stays retrievable instead of being silently squashed.
+struct JournalScratch<'a>(Option<&'a super::journal_port::SessionJournal>);
 
-impl ScratchWriter for JournalScratch {
-    fn offload(&self, _tag: &str, _content: &str) -> Option<String> {
-        // The engine-owned offload seam is journaled through the evidence
-        // renderer with the session directory the CALLER resolves; the spine
-        // pass itself never writes (F6a3 scope: read-only spine + staged O
-        // seam). Fail-open: nothing offloaded, body stays inline.
-        None
+impl ScratchWriter for JournalScratch<'_> {
+    fn offload(&self, tag: &str, content: &str) -> Option<String> {
+        let journal = self.0?;
+        // Never overwrite an existing spill file whose bytes differ: episode
+        // binding treats the file as tamper-evident source, and silently
+        // "repairing" it would erase that evidence. A missing file is
+        // recreated (restart re-derivation); a present-but-different file
+        // fails open (body stays inline, binding rejects downstream).
+        {
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
+            let expected_name = format!("{tag}-{}.txt", &digest[..24]);
+            let expected_path = journal.scratch_dir().join(&expected_name);
+            if expected_path.symlink_metadata().is_ok() {
+                let existing = std::fs::read(&expected_path).ok()?;
+                if existing != content.as_bytes() {
+                    return None;
+                }
+                return Some(format!("kepik-scratch://{expected_name}"));
+            }
+        }
+        let path = journal.offload(tag, content).ok()?;
+        // Verify the actual bytes, not merely the pager's size floor (the
+        // rehearsal-writer pattern): a same-size corrupt file must never
+        // produce a pointer.
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        if std::fs::read(&path).ok()? != content.as_bytes() {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        Some(format!("kepik-scratch://{name}"))
     }
-    fn stored_bytes(&self, path: &str) -> Option<u64> {
-        std::fs::metadata(path).ok().map(|meta| meta.len())
+    fn stored_bytes(&self, token: &str) -> Option<u64> {
+        let journal = self.0?;
+        let name = token.strip_prefix("kepik-scratch://").unwrap_or(token);
+        if name.contains('/') || name.contains('\\') || name.contains("..") {
+            return None;
+        }
+        let meta = std::fs::metadata(journal.scratch_dir().join(name)).ok()?;
+        meta.is_file().then_some(meta.len())
     }
 }
 
@@ -1652,4 +1979,215 @@ pub fn run_fold_promotions(
         crate::memory::fold_promotion::MAX_FOLD_PROMOTIONS,
         fold_write_closure(staged, sid, now),
     )
+}
+
+#[cfg(test)]
+mod scratch_writer_tests {
+    use super::super::journal_port::SessionJournal;
+    use super::*;
+    use crate::memory::pager::ScratchWriter;
+    use crate::Journal;
+
+    #[test]
+    fn target_input_tokens_resolution_defaults_active_and_zero_disables() {
+        assert_eq!(resolve_target_input_tokens_from(None), Some(65_536));
+        assert_eq!(
+            resolve_target_input_tokens_from(Some("0".into())),
+            None,
+            "0 restores the historical physical-only behavior"
+        );
+        assert_eq!(
+            resolve_target_input_tokens_from(Some("4096".into())),
+            Some(4096)
+        );
+        assert_eq!(
+            resolve_target_input_tokens_from(Some("100".into())),
+            Some(2048),
+            "clamped to the shared 2048 floor"
+        );
+        assert_eq!(
+            resolve_target_input_tokens_from(Some("garbage".into())),
+            Some(65_536)
+        );
+        assert_eq!(
+            resolve_target_input_tokens_from(Some(" 8192 ".into())),
+            Some(8192)
+        );
+    }
+
+    #[test]
+    fn cache_estimates_blend_observed_reuse_rate_not_binary_hot() {
+        fn done(id: &str, input: u64, cached: u64) -> Value {
+            serde_json::json!({"kind":"provider_done","request_id":id,"model":"m1",
+                   "context_usage":{"input_tokens":input,"output_tokens":1},
+                   "usage":{"input_tokens":input,"cache_read_tokens":cached,"output_tokens":1}})
+        }
+        // No comparable observations: unknown stays unknown.
+        assert_eq!(resolve_cache_estimates(&[], "m1", None, None), (None, None));
+        // Measured-zero cache: ratio 0, effective price exactly cold.
+        let (ratio, price) = resolve_cache_estimates(
+            &[done("r1", 1000, 0), done("r2", 1000, 0)],
+            "m1",
+            None,
+            None,
+        );
+        assert_eq!(ratio, Some(0.0));
+        assert_eq!(price, Some(1.0));
+        // One tiny hit among millions: effectively cold (not binary-hot).
+        let events: Vec<Value> = (0..10)
+            .map(|i| done(&format!("r{i}"), 580_000, if i == 0 { 10_368 } else { 0 }))
+            .collect();
+        let (ratio, price) = resolve_cache_estimates(&events, "m1", None, None);
+        let ratio = ratio.expect("comparable rows exist");
+        assert!(ratio < 0.01, "tiny-hit ratio stays near zero: {ratio}");
+        assert!(
+            price.expect("effective price") > 0.99,
+            "tiny hit must not read as hot"
+        );
+        // Durably hot reuse (>90%): effective price near the 0.1 floor.
+        let (ratio, price) = resolve_cache_estimates(
+            &[done("r1", 1000, 900), done("r2", 1000, 950)],
+            "m1",
+            None,
+            None,
+        );
+        assert!(ratio.expect("ratio") > 0.9);
+        assert!(price.expect("price") < 0.2, "hot reuse prices near 0.1x");
+        // Duplicate request_id counts once (third distinct observation
+        // makes dedupe observable: 500/(1000+1000), not 1000/3000).
+        let (ratio, _price) = resolve_cache_estimates(
+            &[
+                done("r1", 1000, 500),
+                done("r1", 1000, 500),
+                done("r2", 1000, 0),
+            ],
+            "m1",
+            None,
+            None,
+        );
+        assert_eq!(ratio, Some(0.25));
+        // Window of the last 16 comparable observations: an old hot row
+        // falls out after 16 subsequent cold completions.
+        let mut events = vec![done("hot", 1000, 1000)];
+        for i in 0..16 {
+            events.push(done(&format!("c{i}"), 1000, 0));
+        }
+        let (ratio, price) = resolve_cache_estimates(&events, "m1", None, None);
+        assert_eq!(
+            ratio,
+            Some(0.0),
+            "stale hot observation aged out of the window"
+        );
+        assert_eq!(price, Some(1.0));
+        // Anthropic denominator uses total_input_tokens (additive cache).
+        let anthropic = serde_json::json!({"kind":"provider_done","request_id":"a1","model":"m1",
+            "context_usage":{"input_tokens":7,"cache_read_input_tokens":80,"cache_creation_input_tokens":13,"output_tokens":300},
+            "usage":{"input_tokens":7,"cache_read_tokens":80,"cache_creation_tokens":13,"output_tokens":300}});
+        let (ratio, _price) = resolve_cache_estimates(&[anthropic], "m1", None, None);
+        assert_eq!(ratio, Some(0.8), "80 cached of 100 total Anthropic input");
+        // A row WITHOUT an explicit cache_read_tokens dimension is not a
+        // measured zero: it is excluded, never diluting the ratio.
+        let unreported = serde_json::json!({"kind":"provider_done","request_id":"r9","model":"m1",
+            "context_usage":{"input_tokens":100000,"output_tokens":1},
+            "usage":{"input_tokens":100000,"output_tokens":1}});
+        let (ratio, _price) =
+            resolve_cache_estimates(&[done("r1", 100_000, 95_000), unreported], "m1", None, None);
+        assert_eq!(
+            ratio,
+            Some(0.95),
+            "only explicitly reported rows are comparable"
+        );
+        // Rows without an exploitable request identity are excluded.
+        let anonymous = serde_json::json!({"kind":"provider_done","model":"m1",
+            "context_usage":{"input_tokens":1000,"output_tokens":1},
+            "usage":{"input_tokens":1000,"cache_read_tokens":1000,"output_tokens":1}});
+        let (ratio, _price) =
+            resolve_cache_estimates(&[done("r1", 1000, 0), anonymous], "m1", None, None);
+        assert_eq!(ratio, Some(0.0));
+        // Model change segments the window: the new model's cold rows
+        // never blend with the previous model's hot history.
+        let old_hot = serde_json::json!({"kind":"provider_done","request_id":"o1","model":"old",
+            "context_usage":{"input_tokens":1000,"output_tokens":1},
+            "usage":{"input_tokens":1000,"cache_read_tokens":1000,"output_tokens":1}});
+        let (ratio, price) = resolve_cache_estimates(
+            &[old_hot, done("n1", 1000, 0), done("n2", 1000, 0)],
+            "m1",
+            None,
+            None,
+        );
+        assert_eq!(ratio, Some(0.0), "previous model segment excluded");
+        assert_eq!(price, Some(1.0));
+        // Current-route segmentation BEFORE dimension filtering: model B
+        // reports no cache dimension at all, so the estimate is unknown
+        // — the previous model's hot history must not leak through.
+        let b_unreported = serde_json::json!({"kind":"provider_done","request_id":"b1","model":"B",
+            "context_usage":{"input_tokens":1000,"output_tokens":1},
+            "usage":{"input_tokens":1000,"output_tokens":1}});
+        let a_hot = serde_json::json!({"kind":"provider_done","request_id":"a1","model":"A",
+            "context_usage":{"input_tokens":1000,"output_tokens":1},
+            "usage":{"input_tokens":1000,"cache_read_tokens":950,"output_tokens":1}});
+        assert_eq!(
+            resolve_cache_estimates(&[a_hot, b_unreported], "B", None, None),
+            (None, None),
+            "new route without cache reporting is unknown, not the old route's reuse"
+        );
+        // Protocol change on the same model name also segments.
+        let resp_row = serde_json::json!({"kind":"provider_done","request_id":"p1","model":"m1","protocol":"openai_responses",
+            "context_usage":{"input_tokens":1000,"output_tokens":1},
+            "usage":{"input_tokens":1000,"cache_read_tokens":0,"output_tokens":1}});
+        let chat_row = serde_json::json!({"kind":"provider_done","request_id":"p0","model":"m1","protocol":"openai",
+            "context_usage":{"input_tokens":1000,"output_tokens":1},
+            "usage":{"input_tokens":1000,"cache_read_tokens":1000,"output_tokens":1}});
+        let (ratio, _price) =
+            resolve_cache_estimates(&[chat_row, resp_row], "m1", Some("openai_responses"), None);
+        assert_eq!(ratio, Some(0.0), "previous protocol segment excluded");
+        // Route fingerprint: same model+protocol on a different route
+        // segments; legacy rows without a route are unattributable.
+        let routed = |id: &str, route: &str, cached: u64| {
+            serde_json::json!({"kind":"provider_done","request_id":id,"model":"m1","protocol":"openai","route":route,
+                "context_usage":{"input_tokens":1000,"output_tokens":1},
+                "usage":{"input_tokens":1000,"cache_read_tokens":cached,"output_tokens":1}})
+        };
+        let (ratio, _price) = resolve_cache_estimates(
+            &[routed("x1", "routeA", 1000), routed("x2", "routeB", 0)],
+            "m1",
+            Some("openai"),
+            Some("routeB"),
+        );
+        assert_eq!(ratio, Some(0.0), "previous route segment excluded");
+        assert_eq!(
+            resolve_cache_estimates(&[done("r1", 1000, 900)], "m1", None, Some("routeB")),
+            (None, None),
+            "legacy rows without route identity are unknown to a routed request"
+        );
+    }
+
+    #[test]
+    fn journal_scratch_offload_roundtrips_and_verifies_bytes() {
+        let home = tempfile::tempdir().unwrap();
+        let journal = SessionJournal::Flat(Journal::new(home.path(), "s1").unwrap());
+        let writer = JournalScratch(Some(&journal));
+        let body = "retained body line one\nline two\n";
+        let token = writer.offload("t7", body).expect("offload succeeds");
+        assert!(token.starts_with("kepik-scratch://t7-"), "{token}");
+        assert!(token.ends_with(".txt"), "{token}");
+        assert_eq!(writer.stored_bytes(&token), Some(body.len() as u64));
+        let name = token.strip_prefix("kepik-scratch://").unwrap();
+        let bytes = std::fs::read(journal.scratch_dir().join(name)).unwrap();
+        assert_eq!(bytes, body.as_bytes());
+        // Content-addressed: identical content returns the identical token.
+        assert_eq!(writer.offload("t7", body).as_deref(), Some(token.as_str()));
+        // Same-length tampering is caught by read-back verification: the
+        // journal writer refuses to reuse the corrupted candidate.
+        std::fs::write(
+            journal.scratch_dir().join(name),
+            b"retained body line one\nLINE TWO\n",
+        )
+        .unwrap();
+        assert_eq!(writer.offload("t7", body), None);
+        // Traversal tokens never resolve.
+        assert_eq!(writer.stored_bytes("kepik-scratch://../events.jsonl"), None);
+        // No journal handle: fail-open, nothing offloaded.
+        assert_eq!(JournalScratch(None).offload("t7", body), None);
+    }
 }

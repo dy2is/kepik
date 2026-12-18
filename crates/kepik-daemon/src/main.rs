@@ -40,8 +40,9 @@ async fn main() -> io::Result<()> {
     // the MCP quarantine state are logged at startup so an operator can see
     // what the daemon actually resolved, not what the environment suggests.
     diagnostics::stderr(format_args!(
-        "kepik-daemon sandbox posture: network={:?} bubblewrap_available={} mcp_disabled={}",
+        "kepik-daemon sandbox posture: network={:?} kind={} available={} mcp_disabled={}",
         config.sandbox_exec_net(),
+        config.sandbox_status().kind,
         config.sandbox_status().available,
         config.mcp_disabled(),
     ));

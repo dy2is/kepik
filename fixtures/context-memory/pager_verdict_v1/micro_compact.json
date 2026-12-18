@@ -535,8 +535,8 @@
    "body_chars": 600,
    "body_bytes": 1200,
    "cleared": 1,
-   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 600 bytes -> <HOME>/sessions/<SID>/scratch/t5-17b9cc826ac8cbc9eb90dc2d.txt. Head: 'éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé'.  read(path='<HOME>/sessions/<SID>/scratch/t5-17b9cc826ac8cbc9eb90dc2d.txt', offset=1, limit=400) brings any part back.]",
-   "placeholder_chars": 414
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 1,200 bytes -> <HOME>/sessions/<SID>/scratch/t5-17b9cc826ac8cbc9eb90dc2d.txt. Head: 'éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé'.  read(path='<HOME>/sessions/<SID>/scratch/t5-17b9cc826ac8cbc9eb90dc2d.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder_chars": 416
   },
   {
    "name": "unicode_word_class_no_verdict",
@@ -549,7 +549,7 @@
    "body_chars": 1017,
    "body_bytes": 1018,
    "cleared": 1,
-   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 1,017 bytes -> <HOME>/sessions/<SID>/scratch/t5-c6aedbc31c88df5fc330973a.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  read(path='<HOME>/sessions/<SID>/scratch/t5-c6aedbc31c88df5fc330973a.txt', offset=1, limit=400) brings any part back.]",
+   "placeholder": "[Old tool result content cleared (path/cmd preserved, ev:5) — tool `exec` target `xxx` — 1,018 bytes -> <HOME>/sessions/<SID>/scratch/t5-c6aedbc31c88df5fc330973a.txt. Head: 'noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line noise line'.  read(path='<HOME>/sessions/<SID>/scratch/t5-c6aedbc31c88df5fc330973a.txt', offset=1, limit=400) brings any part back.]",
    "placeholder_chars": 416
   },
   {

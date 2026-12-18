@@ -474,7 +474,7 @@ fn knowledge_redacted_read_is_flagged_and_refuses_heal() {
     let mut ledger = KnowledgeLedger::new(root.path()).unwrap();
     let entry = ledger.record_file_read(
         "secret",
-        "secret  (2 lines, showing 1-2)\n1\t[redacted:secret-marked-by-user]\n2\t[redacted-by-kern]\n",
+        "secret  (2 lines, showing 1-2)\n1\t[redacted:secret-marked-by-user]\n2\t[redacted-by-kepik]\n",
         ReadRecordOptions {
             full: true,
             ..Default::default()

@@ -293,12 +293,21 @@ async fn spawn_single_reply_gemini_server(
 
 #[tokio::test]
 async fn engine_end_to_end_downgrades_unsupported_claim_at_zero_extra_provider_requests() {
+    check_completion("succeeded", "unverified", "[Unverified]").await;
+}
+
+#[tokio::test]
+async fn uncertain_write_cannot_surface_as_an_unqualified_success() {
+    check_completion("uncertain", "blocked", "[Blocked]").await;
+}
+
+async fn check_completion(status: &str, expected: &str, prefix: &str) {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     let state = root.path().join("state");
     std::fs::create_dir_all(&workspace).unwrap();
 
-    // Seed the session journal with a landed workspace write and no CheckReceipt.
+    // The provider claims the same result regardless of the actual write.
     let mut journal = Journal::new(&state, "qb-unverified").unwrap();
     journal
         .emit(
@@ -317,7 +326,7 @@ async fn engine_end_to_end_downgrades_unsupported_claim_at_zero_extra_provider_r
             json!({
                 "call_id": "c1",
                 "tool": "write",
-                "status": "succeeded",
+                "status": status,
                 "executed": true,
                 "action_id": "ev:1",
                 "text": "wrote src/lib.rs\n",
@@ -349,22 +358,32 @@ async fn engine_end_to_end_downgrades_unsupported_claim_at_zero_extra_provider_r
         "completion honesty must add 0 extra provider requests"
     );
     assert!(
-        reply.starts_with("[Unverified]"),
+        reply.starts_with(prefix),
         "expected downgraded narrative, got: {reply}"
     );
-    assert!(reply.contains("missing_check_receipt"), "{reply}");
+    if expected == "unverified" {
+        assert!(reply.contains("missing_check_receipt"), "{reply}");
+    }
 
     let events = Journal::new(&state, "qb-unverified")
         .unwrap()
         .read_all()
         .unwrap();
+    let answer = events
+        .iter()
+        .rfind(|ev| ev.kind() == Some("assistant"))
+        .unwrap();
+    assert_eq!(
+        answer.get("text").and_then(|v| v.as_str()),
+        Some(reply.as_str())
+    );
     let honesty = events
         .iter()
         .find(|ev| ev.kind() == Some("quality_completion_honesty"))
         .expect("quality_completion_honesty row emitted");
     assert_eq!(
         honesty.get("outcome").and_then(|v| v.as_str()),
-        Some("unverified")
+        Some(expected)
     );
     assert_eq!(
         honesty.get("change_set_sha256").and_then(|v| v.as_str()),
@@ -377,7 +396,7 @@ async fn engine_end_to_end_downgrades_unsupported_claim_at_zero_extra_provider_r
         .expect("turn_end row emitted");
     assert_eq!(
         turn_end.get("reason").and_then(|v| v.as_str()),
-        Some("unverified")
+        Some(expected)
     );
 }
 
@@ -517,4 +536,24 @@ async fn engine_end_to_end_verified_receipt_allows_done_at_zero_extra_requests()
         turn_end.get("reason").and_then(|v| v.as_str()),
         Some("done")
     );
+}
+
+/// The standing operator policy is the system message every spine turn
+/// carries; the research-backed cooperation rules must not silently
+/// disappear from it. The provider-facing equality is asserted by the
+/// mock-Gemini test (`instruction.trim() == expected`).
+#[test]
+fn operator_policy_keeps_cooperation_rules() {
+    let policy = include_str!("../src/engine/project_instructions.md");
+    for rule in [
+        "The user's request, later corrections and explicit limits are authoritative.",
+        "Do what the user asks, and only that",
+        "The user owns the workspace and its files.",
+        "Use tools first.",
+        "Ask only when the request is critically underspecified",
+        "report briefly: what was asked, what you tried",
+        "is not a blocker.",
+    ] {
+        assert!(policy.contains(rule), "operator policy lost rule: {rule}");
+    }
 }

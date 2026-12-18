@@ -221,7 +221,7 @@
       "plan_ids": [
         "KC7"
       ],
-      "evidence": "engine::no_progress::tests::one_exact_repeat_is_tolerated_and_the_second_trips, engine::no_progress::tests::inspection_repeats_are_not_a_loop, engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress; negative control engine::tests_errors::changing_arguments_is_progress_not_a_loop. The detector is KC7, not the still-absent KC4/KC5 contract work."
+      "evidence": "engine::no_progress::tests::one_exact_repeat_is_tolerated_and_the_second_trips, engine::no_progress::tests::inspection_repeats_are_not_a_loop, engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress, engine::tests::repeated_exec_replans_with_the_matching_receipt_and_skips_siblings, engine::tests::repeated_exec_stops_on_recurrence_without_a_third_dispatch. The negative control is engine::tests_errors::changing_arguments_is_progress_not_a_loop."
     },
     {
       "symptoms": [
@@ -461,12 +461,21 @@
     },
     {
       "symptoms": [
+        "M-06"
+      ],
+      "disposition": "partial",
+      "plan_ids": [
+        "M06-OPERATOR-OVERRIDE"
+      ],
+      "evidence": "engine::tests::operator_override_is_an_ordinary_durable_user_turn and conversation::tests::interaction::overflow_is_hover_only_and_forces_only_when_the_item_is_clicked prove that only the operator's click on the last closed turn's overflow item sends one durable directive user row, with no classifier and no automatic retry. Limit: manual recovery only - refusal occurrence and safe-prompt measurement remain unaddressed, and the model may refuse again."
+    },
+    {
+      "symptoms": [
         "M-01",
         "M-02",
         "M-03",
         "M-04",
         "M-05",
-        "M-06",
         "M-07",
         "M-08"
       ],

@@ -154,6 +154,9 @@ pub(crate) fn event_to_wire(
         // resolved caps); the daemon's vNext RPC registry is not consulted.
         EngineEvent::SubagentSpawn {
             handle,
+            call_id,
+            name,
+            group_id,
             child_session_id,
             task,
             objective,
@@ -167,6 +170,10 @@ pub(crate) fn event_to_wire(
             "subagent_spawn",
             json!({
                 "session_id": child_session_id,
+                "child_session_id": child_session_id,
+                "call_id": call_id,
+                "name": name,
+                "group_id": group_id,
                 "handle": handle,
                 "task": task,
                 "objective": objective,
@@ -190,6 +197,7 @@ pub(crate) fn event_to_wire(
             "subagent_progress",
             json!({
                 "session_id": child_session_id,
+                "child_session_id": child_session_id,
                 "handle": handle,
                 "step_n": step_n,
                 "tokens_used": tokens_used,
@@ -200,6 +208,9 @@ pub(crate) fn event_to_wire(
         ),
         EngineEvent::SubagentFinish {
             handle,
+            call_id,
+            name,
+            group_id,
             child_session_id,
             status,
             report_ok,
@@ -208,6 +219,10 @@ pub(crate) fn event_to_wire(
             "subagent_finish",
             json!({
                 "session_id": child_session_id,
+                "child_session_id": child_session_id,
+                "call_id": call_id,
+                "name": name,
+                "group_id": group_id,
                 "handle": handle,
                 "status": status,
                 "report_ok": report_ok,
@@ -215,7 +230,34 @@ pub(crate) fn event_to_wire(
                 "source": "engine",
             }),
         ),
-        EngineEvent::SteeringInjected { .. } => return None,
+        EngineEvent::SubagentMessage {
+            group_id,
+            from_handle,
+            to_handle,
+            from_name,
+            to_name,
+            text,
+        } => (
+            "subagent_message",
+            json!({
+                "group_id": group_id,
+                "from_handle": from_handle,
+                "to_handle": to_handle,
+                "from_name": from_name,
+                "to_name": to_name,
+                "text": text,
+                "source": "engine",
+            }),
+        ),
+        EngineEvent::SteeringInjected {
+            qid,
+            text,
+            seam,
+            event_n,
+        } => (
+            "user",
+            json!({"text": text, "accepted_event_n":event_n, "steer":true,"steer_qid":qid,"seam":seam}),
+        ),
         // F6a4 — the request-scoped context observation of the current attempt.
         // The frame keeps the journal's own kind name for its stage
         // (`provider_request` when the attempt starts, `provider_done` when its
@@ -253,7 +295,16 @@ pub(crate) fn event_to_wire(
             }
             (stage.as_str(), payload)
         }
-        EngineEvent::Error { message } => ("error", json!({"message": message, "terminal": true})),
+        EngineEvent::Error {
+            message,
+            provider_code,
+        } => {
+            let mut payload = json!({"message": message, "terminal": true});
+            if let Some(code) = provider_code {
+                payload["provider_code"] = json!(code);
+            }
+            ("error", payload)
+        }
         EngineEvent::TurnEnded { reason } => {
             let status = match reason.as_str() {
                 "done" => "done",
@@ -408,14 +459,18 @@ pub(crate) fn current_context_projection(
     Some(context)
 }
 
+// Live event name and the journal kind of its temporary transport copy.
+const STREAM_SPOOL: &[(&str, &str)] = &[
+    ("thinking", "stream_thinking"),
+    ("text", "stream_text"),
+    ("tool", "stream_tool"),
+    ("result", "stream_result"),
+];
+
 pub(crate) fn stream_spool_kind(event: &str) -> Option<&'static str> {
-    match event {
-        "thinking" => Some("stream_thinking"),
-        "text" => Some("stream_text"),
-        "tool" => Some("stream_tool"),
-        "result" => Some("stream_result"),
-        _ => None,
-    }
+    STREAM_SPOOL
+        .iter()
+        .find_map(|&(name, kind)| (name == event).then_some(kind))
 }
 
 pub(crate) fn persist_stream_projection(
@@ -439,7 +494,7 @@ pub(crate) fn persist_stream_projection(
     Ok(())
 }
 
-fn set_unverified_outcome(payload: &mut Map<String, Value>) {
+pub(crate) fn set_unverified_outcome(payload: &mut Map<String, Value>) {
     payload.insert("status".into(), json!("uncertain"));
     payload.insert("error_kind".into(), json!("uncertain"));
     // Neither execution nor non-execution is established. Do not keep a
@@ -469,7 +524,7 @@ fn project_spooled_outcome(payload: &mut Value, unverified: &BTreeSet<u64>) {
 
 /// Keep one identity across broadcast, reconnect and history replay.
 /// Never trust old untyped provider reasoning, signatures or opaque artifacts.
-fn public_summary(session_id: &str, event: &JournalEvent) -> Option<WireEvent> {
+pub(crate) fn public_summary(session_id: &str, event: &JournalEvent) -> Option<WireEvent> {
     let p = event.get("payload")?;
     if event.get("event")?.as_str()? != "thinking" || p["summary"] != true {
         return None;
@@ -514,11 +569,13 @@ pub(crate) fn journal_replay(
                 }
                 return Some(frame);
             }
-            // Text spools are a transport cache, not another assistant row.
-            // Open turns recover them through durable_live_tail; closed turns
-            // replay only their committed assistant text, including partials.
-            // Preserve the separate thinking/tool-result projections here.
-            if kind == "stream_text" || stream_spool_kind(kind).is_some() {
+            // Replay uses assistant/action/tool_result. Only the open tail
+            // flattens transport copies. Forwarding a wrapper here would
+            // expose its inner event name without the inner call identity.
+            if STREAM_SPOOL
+                .iter()
+                .any(|&(name, spool)| kind == spool || kind == name)
+            {
                 return None;
             }
             let mut payload: Map<_, _> = event
@@ -533,10 +590,6 @@ pub(crate) fn journal_replay(
             }
             if kind == "tool_result" && unverified.contains(&n) {
                 set_unverified_outcome(&mut payload);
-            } else if kind == "stream_result" {
-                if let Some(nested) = payload.get_mut("payload") {
-                    project_spooled_outcome(nested, unverified);
-                }
             }
             if replayed {
                 payload.insert("replayed".into(), Value::Bool(true));
@@ -567,13 +620,13 @@ pub(crate) fn durable_live_tail(
         .iter()
         .filter_map(|event| {
             let kind = event.kind()?;
-            let event_name = match kind {
-                "stream_thinking" => return public_summary(session_id, event),
-                "stream_text" | "stream_tool" | "stream_result" => {
-                    event.get("event").and_then(Value::as_str)?
-                }
-                _ => return None,
-            };
+            if kind == "stream_thinking" {
+                return public_summary(session_id, event);
+            }
+            let event_name = event.get("event")?.as_str()?;
+            if stream_spool_kind(event_name)? != kind {
+                return None;
+            }
             let n = event.n()?;
             let mut payload = event.get("payload")?.clone();
             if kind == "stream_result" {
@@ -1493,6 +1546,61 @@ mod tests {
                 event_to_wire("s", observation(phase), &sequence, None).is_none(),
                 "{phase:?} selects no wire frame"
             );
+        }
+    }
+
+    #[test]
+    fn tool_spools_only_reach_the_open_turn_tail() {
+        let row = |fields: Value| JournalEvent {
+            fields: fields.as_object().unwrap().clone(),
+        };
+        let mut rows = vec![
+            row(json!({"n":0,"kind":"turn_start","turn_id":"t"})),
+            row(
+                json!({"n":1,"kind":"stream_tool","event":"tool","event_n":10,
+                "payload":{"call_id":"c","tool":"read"}}),
+            ),
+            row(json!({"n":2,"kind":"action","call_id":"c","tool":"read"})),
+            row(
+                json!({"n":3,"kind":"tool_result","call_id":"c","tool":"read",
+                "executed":true,"status":"failed","text":"file missing"}),
+            ),
+            row(
+                json!({"n":4,"kind":"stream_result","event":"result","event_n":11,
+                "payload":{"call_id":"c","tool":"read","status":"failed","text":"file missing"}}),
+            ),
+        ];
+        let checked = BTreeSet::new();
+        let tail = json!(durable_live_tail("s", &rows, &checked));
+        assert_eq!(tail.as_array().unwrap().len(), 2);
+        assert_eq!(tail[0]["event"], "tool");
+        assert_eq!(tail[1]["event"], "result");
+        assert_eq!(tail[1]["call_id"], "c");
+        assert_eq!(tail[1]["event_id"], "e_s_11");
+        let mut mismatched = rows.clone();
+        mismatched[1].fields.insert("event".into(), json!("result"));
+        let tail = durable_live_tail("s", &mismatched, &checked);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].journal_n, Some(4));
+        for closed in [false, true] {
+            if closed {
+                rows.push(row(json!({"n":5,"kind":"turn_end","reason":"done"})));
+                assert!(durable_live_tail("s", &rows, &checked).is_empty());
+            }
+            for replayed in [false, true] {
+                // Assert on serialized frames. Nested spool fields can
+                // otherwise overwrite the event name during serialization.
+                let frames = json!(journal_replay("s", &rows, None, &checked, replayed));
+                let frames = frames.as_array().unwrap();
+                assert_eq!(frames.len(), if closed { 4 } else { 3 });
+                assert_eq!(frames[1]["event"], "action");
+                assert_eq!(frames[1]["call_id"], "c");
+                assert_eq!(frames[2]["event"], "tool_result");
+                assert_eq!(frames[2]["status"], "failed");
+                assert_eq!(frames[2]["text"], "file missing");
+                let suffix = journal_replay("s", &rows, Some(2), &checked, replayed);
+                assert_eq!(json!(suffix), json!(&frames[2..]));
+            }
         }
     }
 

@@ -108,7 +108,7 @@ fn marker_script() -> ProbeScript {
     ProbeScript(ScriptedProvider::new(
         ProviderProtocol::Anthropic,
         [vec![
-            Ok(ProviderEvent::Text("KERN-OK".into())),
+            Ok(ProviderEvent::Text("KEPIK-OK".into())),
             Ok(ProviderEvent::ToolCall(ToolCall {
                 id: "call-1".into(),
                 name: "not-echo".into(),

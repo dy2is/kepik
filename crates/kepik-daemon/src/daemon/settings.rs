@@ -1,36 +1,36 @@
-//! Connection authority belongs to the paired launcher. Selecting a model
-//! starts a fresh journal and never retargets a previous conversation.
+//! Conversations select a provider and model. The paired launcher's settings
+//! supply that provider's active credentials when each turn starts.
 use super::*;
 use crate::{presets, vault};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+mod custom;
+mod library;
+mod profiles;
+use profiles::{Accounts, Credential, Pool};
 
 use crate::provider_routes::resolve_first_party_route_os;
 use crate::sign_in::{self, Account};
 use kepik_core::provider::ProviderProtocol;
+use kepik_core::tools::runtime::ReferenceFolder;
 use std::sync::atomic::AtomicU32;
 use std::time::Instant;
-
-mod library;
-use library::is_child;
-
-type Keys = BTreeMap<String, String>;
 
 #[derive(Default)]
 pub(super) struct Settings {
     home: PathBuf,
-    keys: Mutex<Keys>,
-    memory_only: Arc<AtomicBool>,
+    accounts: Arc<Accounts>,
     pub control: Option<String>,
     steps: AtomicU32,
-    router: Mutex<Option<(String, String)>>,
-    account: Arc<tokio::sync::Mutex<Option<Account>>>,
     catalog: Mutex<Option<Catalog>>,
+    preview: Mutex<Option<custom::Preview>>,
+    pub(super) reference: Mutex<Option<Arc<ReferenceFolder>>>,
     serial: tokio::sync::Mutex<()>,
     library: Arc<Mutex<library::Cache>>,
 }
 struct Catalog {
     provider: String,
+    active: Option<uuid::Uuid>,
+    revision: uuid::Uuid,
     models: Vec<Value>,
     created: Instant,
 }
@@ -47,7 +47,6 @@ fn name(id: &str) -> &'static str {
         _ => presets::find(id).map_or("Default", |p| p.label),
     }
 }
-const RECONNECT: &str = "Open /connect and sign in to this session's ChatGPT account.";
 fn direct(
     provider: &str,
     saved: Option<String>,
@@ -75,58 +74,50 @@ fn direct(
 }
 impl Settings {
     pub fn new(home: &Path, control: Option<String>) -> Self {
-        let mut settings = Self {
+        let accounts = if control.as_deref().is_some_and(|s| !s.is_empty()) {
+            Accounts::new(home)
+        } else {
+            Arc::default()
+        };
+        Self {
             home: home.into(),
+            accounts,
             control,
             ..Self::default()
+        }
+    }
+
+    fn key_for(id: &str, pool: Option<&Pool>) -> Option<String> {
+        let key = if let Some(pool) = pool.filter(|p| !p.accounts.is_empty()) {
+            pool.current()?.key()?.to_string()
+        } else {
+            std::env::var(presets::key_name(id)?).ok().or_else(|| {
+                (id == "google")
+                    .then(|| std::env::var("GOOGLE_API_KEY").ok())
+                    .flatten()
+            })?
         };
-        if settings.control.as_deref().is_none_or(str::is_empty) {
-            return settings;
-        }
-        if vault::exists(home, "keys") {
-            match vault::load(home, "keys") {
-                Ok(keys) => settings.keys = Mutex::new(keys),
-                Err(_) => settings.memory_only.store(true, Ordering::Relaxed),
-            }
-        }
-        if vault::exists(home, "openrouter") {
-            match vault::load(home, "openrouter") {
-                Ok(data) => settings.router = Mutex::new(Some(data)),
-                Err(_) => settings.memory_only.store(true, Ordering::Relaxed),
-            }
-        }
-        if vault::exists(home, "chatgpt") {
-            match vault::load::<Account>(home, "chatgpt") {
-                Ok(a) => {
-                    settings.account = Arc::new(tokio::sync::Mutex::new(Some(a)));
-                    if tokio::runtime::Handle::try_current().is_ok() {
-                        settings.refresh();
-                    }
-                }
-                Err(_) => settings.memory_only.store(true, Ordering::Relaxed),
-            }
-        }
-        settings
+        (!key.trim().is_empty() && presets::key_allowed(id, &key).is_ok()).then_some(key)
     }
+
+    #[cfg(test)]
     fn saved(&self, id: &str) -> Option<String> {
-        self.keys.lock().unwrap().get(id).cloned()
+        self.accounts
+            .pool(id)
+            .ok()?
+            .current()?
+            .key()
+            .map(str::to_owned)
     }
-    fn key(&self, id: &str) -> Option<String> {
-        self.saved(id)
-            .or_else(|| std::env::var(presets::key_name(id)?).ok())
-            .or_else(|| {
-                if id == "google" {
-                    std::env::var("GOOGLE_API_KEY").ok()
-                } else {
-                    None
-                }
-            })
-            .filter(|s| !s.trim().is_empty() && presets::key_allowed(id, s).is_ok())
+
+    #[cfg(test)]
+    fn fixture_key(&self, id: &str, key: &str) {
+        self.accounts.fixture(id, Some(Credential::Key(key.into())));
     }
+
+    #[cfg(test)]
     fn remember(&self, slot: &str, value: &impl serde::Serialize) {
-        if vault::save(&self.home, slot, value).is_err() {
-            self.memory_only.store(true, Ordering::Relaxed);
-        }
+        vault::save(&self.home, slot, value).unwrap();
     }
     pub fn steps(&self) -> u32 {
         let selected = self.steps.load(Ordering::Relaxed);
@@ -138,8 +129,8 @@ impl Settings {
                 .unwrap_or(120)
         }
     }
-    pub fn label(&self, meta: &Map<String, Value>) -> &'static str {
-        name(
+    pub fn label(&self, meta: &Map<String, Value>) -> String {
+        self.route_name(
             meta.get("connection")
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
@@ -147,100 +138,188 @@ impl Settings {
     }
     fn account_info(&self) -> Value {
         let mut info = json!({"connected":false,"steps":self.steps()});
-        info["presets"] = json!(presets::PRESETS
+        info["reference"] = json!(self
+            .reference
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| { json!({"path": r.path(), "name": r.name()}) }));
+        let (pools, unavailable) = self.accounts.snapshot();
+        info["custom_providers"] = json!(true);
+        let mut providers: Vec<_> = pools
             .iter()
-            .map(presets::Preset::describe)
-            .collect::<Vec<_>>());
+            .filter_map(|(id, pool)| Some(pool.custom.as_ref()?.describe(id, pool.revision)))
+            .collect();
+        providers.sort_by_key(|row| row["label"].as_str().unwrap_or_default().to_lowercase());
+        providers.extend(presets::PRESETS.iter().map(presets::Preset::describe));
+        info["presets"] = Value::Array(providers);
+        info["profiles"] = Value::Object(
+            pools
+                .iter()
+                .map(|(provider, pool)| (provider.clone(), pool.public()))
+                .collect(),
+        );
         info["keys"] = json!(presets::PRESETS
             .iter()
             .map(|p| p.id)
             .chain(["openai", "google", "anthropic"])
-            .filter(|id| self.key(id).is_some())
+            .filter(|id| Self::key_for(id, pools.get(*id)).is_some())
             .collect::<Vec<_>>());
-        info["saved"] = json!(self
-            .keys
-            .lock()
-            .unwrap()
+        info["saved"] = json!(pools
             .keys()
-            .cloned()
+            .filter(|id| !matches!(id.as_str(), "chatgpt" | "openrouter"))
             .collect::<Vec<_>>());
         info["registration"] =
-            json!(sign_in::has_registration(&self.home) || vault::exists(&self.home, "chatgpt"));
-        info["router_saved"] = json!(vault::exists(&self.home, "openrouter"));
-        if self.memory_only.load(Ordering::Relaxed) {
+            json!(pools.contains_key("chatgpt") || sign_in::has_registration(&self.home));
+        info["router_saved"] = json!(pools.contains_key("openrouter"));
+        if unavailable {
             info["notice"] =
                 json!("Vault unavailable. Check saved accounts. New access may be temporary.");
         }
-        info["router"] = json!(self.router.lock().unwrap().is_some());
-        if let Ok(guard) = self.account.try_lock() {
-            if let Some(account) = guard.as_ref().filter(|a| a.valid()) {
+        info["router"] = json!(pools.get("openrouter").and_then(Pool::current).is_some());
+        if let Some(p) = pools.get("chatgpt").and_then(Pool::current) {
+            if let Some(account) = p.account().filter(|a| a.valid()) {
                 info["connected"] = json!(true);
                 info["account"] = json!(account.label);
             }
         }
         info
     }
-    fn refresh(&self) {
-        let account = Arc::downgrade(&self.account);
-        let home = self.home.clone();
-        let warning = self.memory_only.clone();
-        tokio::spawn(async move {
-            loop {
-                let Some(slot) = account.upgrade() else {
-                    return;
-                };
-                let delay = match slot.lock().await.as_ref() {
-                    Some(a) if !a.valid() => std::time::Duration::ZERO,
-                    Some(a) => a.wait(),
-                    None => return,
-                };
-                drop(slot);
-                tokio::time::sleep(delay).await;
-                let Some(slot) = account.upgrade() else {
-                    return;
-                };
-                let mut guard = slot.lock().await;
-                let Some(a) = guard.as_mut() else { return };
-                if a.wait() > std::time::Duration::from_secs(10) {
-                    continue;
-                }
-                if a.renew().await.is_err() {
-                    a.access.clear();
-                    return;
-                }
-                if vault::save(&home, "chatgpt", a).is_err() {
-                    warning.store(true, Ordering::Relaxed);
-                }
+
+    async fn account_action(&self, request: &Value, id: &str, action: &str) -> io::Result<Value> {
+        let custom = custom::is_id(id);
+        if !custom
+            && id != "chatgpt"
+            && id != "openrouter"
+            && presets::key_name(id).is_none()
+            && id != "zai"
+        {
+            return Err(invalid("Unknown provider."));
+        }
+        if id == "zai" && !matches!(action, "remove_account" | "forget_key") {
+            return Err(invalid(presets::RETIRED_ZAI));
+        }
+        let target = request
+            .get("account_id")
+            .map(|v| {
+                v.as_str()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .ok_or_else(|| invalid("Select a saved account."))
+            })
+            .transpose()?;
+        let required = || target.ok_or_else(|| invalid("Select a saved account."));
+        let notice = match action {
+            "add_account" => {
+                self.accounts.add_account(id, target, false).await?;
+                "Account connected and active."
             }
-        });
+            "sign_out" if id == "chatgpt" => self.accounts.sign_out(Some(required()?)).await?,
+            "logout" if id == "chatgpt" => self.accounts.sign_out(None).await?,
+            _ => {
+                let mut edit = self.accounts.edit(id)?;
+                let pool = &mut edit.pool;
+                if custom {
+                    custom::definition(pool)?;
+                }
+                let notice = match action {
+                    "save_key"
+                        if (custom || presets::key_name(id).is_some()) && target.is_none() =>
+                    {
+                        let key = custom::key(request)?;
+                        presets::key_allowed(id, key).map_err(invalid)?;
+                        pool.add(Credential::Key(key.into()), None)?;
+                        if let Some(definition) = &mut pool.custom {
+                            definition.anonymous = false;
+                        }
+                        "Key encrypted for your Windows account. Select Models to continue."
+                    }
+                    "select_account" => {
+                        let item = pool.get(required()?)?;
+                        if let Some(key) = item.key() {
+                            presets::key_allowed(id, key).map_err(invalid)?;
+                        }
+                        pool.select(required()?)?;
+                        "Account selected."
+                    }
+                    "auto_switch" => {
+                        let enabled = request["enabled"]
+                            .as_bool()
+                            .ok_or_else(|| invalid("Choose on or off."))?;
+                        pool.enable(enabled)?;
+                        if enabled {
+                            "Automatic switching enabled for this provider."
+                        } else {
+                            "Automatic switching disabled."
+                        }
+                    }
+                    "remove_account" | "forget_key" | "forget_router" => {
+                        let item = match action {
+                            "remove_account" => required()?,
+                            "forget_key" if presets::key_name(id).is_some() || id == "zai" => {
+                                pool.active.ok_or_else(|| invalid("Select a saved key."))?
+                            }
+                            "forget_router" if id == "openrouter" => pool
+                                .active
+                                .ok_or_else(|| invalid("Select an OpenRouter account."))?,
+                            _ => return Err(invalid("Invalid account action.")),
+                        };
+                        let registration = pool.get(item)?.account().cloned();
+                        pool.disconnect(item, true)?;
+                        if let Some(account) = registration {
+                            sign_in::forget_registration(&self.home, &account)?;
+                        }
+                        match id {
+                            "openrouter" => "Disconnected locally. Revoke the key at openrouter.ai/settings/keys.",
+                            "chatgpt" => "Saved registration removed.",
+                            _ => "Saved key removed. Environment keys are unchanged.",
+                        }
+                    }
+                    _ => return Err(invalid("Invalid account action.")),
+                };
+                edit.commit()?;
+                notice
+            }
+        };
+        *self.catalog.lock().unwrap() = None;
+        let mut info = self.account_info();
+        if let Some(warning) = info["notice"].as_str() {
+            if matches!(
+                action,
+                "sign_out" | "logout" | "remove_account" | "forget_router" | "forget_key"
+            ) {
+                info["notice"] = json!(format!("{notice}\n{warning}"));
+            }
+        } else {
+            info["notice"] = json!(notice);
+        }
+        Ok(info)
     }
 }
 impl Daemon {
-    // Prevent a resumed session from switching to a new endpoint or key.
-    fn binding(&self, id: &str) -> io::Result<String> {
-        use sha2::{Digest, Sha256};
-        let (origin, key) = if id == "compatible" {
-            let endpoint = self.model_catalog.resolve_endpoint(&self.config);
-            (endpoint.base_url, endpoint.api_key)
-        } else {
-            (
-                id.into(),
-                self.settings
-                    .key(id)
-                    .ok_or_else(|| invalid("This key was removed. Use /connect."))?,
-            )
-        };
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(format!("kepik-v1\0{origin}\0{key}").as_bytes())
-        ))
+    pub(super) async fn await_active_login(&self, session_id: &str) -> io::Result<()> {
+        if self.settings.accounts.renewal_pending()
+            && self
+                .open_client_journal(session_id)?
+                .meta()
+                .get("connection")
+                .and_then(Value::as_str)
+                == Some("chatgpt")
+        {
+            self.settings.accounts.await_renewal().await?;
+        }
+        Ok(())
     }
-    fn router_client(&self, expected: Option<&str>) -> io::Result<ProviderClient> {
-        let guard = self.settings.router.lock().unwrap();
-        let (_, key) = guard
-            .as_ref()
-            .filter(|(binding, _)| expected.is_none_or(|id| id == binding))
-            .ok_or_else(|| invalid("This OpenRouter connection ended. Open /connect."))?;
+
+    #[cfg(test)]
+    fn router_client(&self) -> io::Result<ProviderClient> {
+        Self::router_for(&self.settings.accounts.pool("openrouter")?)
+    }
+    fn router_for(pool: &Pool) -> io::Result<ProviderClient> {
+        let key = pool
+            .current()
+            .and_then(profiles::Profile::key)
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| invalid("Choose an OpenRouter account in Accounts & models."))?;
         ProviderClient::with_direct_protocol(
             "https://openrouter.ai/api",
             key,
@@ -249,16 +328,40 @@ impl Daemon {
         .map_err(|_| invalid("OpenRouter connection unavailable."))
     }
 
+    fn provider_pool(&self, id: &str) -> io::Result<Pool> {
+        if id == "compatible" {
+            return Ok(Pool::default());
+        }
+        let pool = self.settings.accounts.pool(id)?;
+        if custom::is_id(id) {
+            custom::definition(&pool)?;
+        }
+        if !pool.accounts.is_empty() && pool.active.is_none() {
+            return Err(invalid("Select an account in Accounts & models first."));
+        }
+        if pool.current().is_some_and(|p| p.exhausted) {
+            return Err(invalid(
+                "This account is paused. Select an account in Accounts & models to resume.",
+            ));
+        }
+        Ok(pool)
+    }
+
     fn compatible_client(&self, id: &str) -> io::Result<ProviderClient> {
+        self.compatible_for(id, &self.provider_pool(id)?)
+    }
+
+    fn compatible_for(&self, id: &str, pool: &Pool) -> io::Result<ProviderClient> {
+        if custom::is_id(id) {
+            return custom::definition(pool)?.client(pool);
+        }
         let (base, key) = if id == "zai" {
             return Err(invalid(presets::RETIRED_ZAI));
         } else if let Some(preset) = presets::find(id) {
-            let key = self
-                .settings
-                .key(id)
+            let key = Settings::key_for(id, Some(pool))
                 .ok_or_else(|| invalid("Enter a key for this provider."))?;
             (preset.origin.to_owned(), key)
-        } else {
+        } else if id == "compatible" {
             if self.config.first_party_route().is_some() {
                 return Err(invalid(
                     "Unset KEPIK_PROVIDER before selecting a compatible endpoint.",
@@ -266,50 +369,51 @@ impl Daemon {
             }
             let endpoint = self.model_catalog.resolve_endpoint(&self.config);
             (endpoint.base_url, endpoint.api_key)
+        } else {
+            return Err(invalid("Unknown provider."));
         };
         ProviderClient::with_direct_protocol(base, key, ProviderProtocol::OpenAi)
             .map_err(|_| invalid("Check KEPIK_BASE_URL and the compatible endpoint configuration."))
     }
 
-    async fn connect_models(&self, id: &str) -> io::Result<Vec<Value>> {
+    async fn connect_models(
+        &self,
+        id: &str,
+        pool: &Pool,
+        partial: &mut bool,
+        read: custom::CatalogRead,
+    ) -> io::Result<Vec<Value>> {
         let unavailable =
             |_| invalid("Cannot load this provider's models. Check access and connectivity.");
+        let discover = |client: ProviderClient| async move {
+            client
+                .discover_chat_models(kepik_core::provider::CatalogSource::Standard, &[])
+                .await
+                .map_err(unavailable)
+        };
         match id {
+            id if custom::is_id(id) => {
+                let result = self.settings.custom_catalog(id, pool, read).await?;
+                *partial = result.partial;
+                Ok(result.models)
+            }
             "chatgpt" => {
-                let mut account = self.settings.account.lock().await;
-                if !account.as_ref().is_some_and(Account::valid) {
-                    let login = if let Some(mut old) = account.take() {
-                        if old.renew().await.is_ok() {
-                            old
-                        } else {
-                            sign_in::login(&self.config.kepik_home).await?
-                        }
-                    } else {
-                        sign_in::login(&self.config.kepik_home).await?
-                    };
-                    self.settings.remember("chatgpt", &login);
-                    *account = Some(login);
-                    self.settings.refresh();
-                }
-                let access = account.as_ref().unwrap().access.clone();
-                drop(account);
-                sign_in::models(&access).await
+                let access = pool
+                    .current()
+                    .and_then(profiles::Profile::account)
+                    .filter(|a| a.valid())
+                    .ok_or_else(|| invalid("Sign in to ChatGPT in Accounts & models."))?;
+                sign_in::models(&access.access).await
             }
             "openrouter" => {
-                let linked = self.settings.router.lock().unwrap().is_some();
-                if !linked {
-                    let key = sign_in::openrouter().await?;
-                    let data = (uuid::Uuid::new_v4().simple().to_string(), key);
-                    self.settings.remember("openrouter", &data);
-                    *self.settings.router.lock().unwrap() = Some(data);
-                }
-                let client = self.router_client(None)?;
-                let models = client.list_models().await.map_err(unavailable)?;
-                Ok(models.into_iter().map(|m| json!({"id":m.id})).collect())
+                let client = Self::router_for(pool)?;
+                let list = discover(client).await?;
+                *partial = list.partial;
+                Ok(list.models)
             }
             "zai" => Err(invalid(presets::RETIRED_ZAI)),
             _ if id == "compatible" || presets::find(id).is_some() => {
-                let client = self.compatible_client(id)?;
+                let client = self.compatible_for(id, pool)?;
                 if let Some(plan) = presets::plan(id).filter(|p| !p.models.is_empty()) {
                     return Ok(plan
                         .models
@@ -332,18 +436,21 @@ impl Daemon {
                 } else {
                     client
                 };
-                let list = catalog.list_models().await.map_err(unavailable)?;
-                Ok(list.into_iter().map(|m| json!({"id":m.id})).collect())
+                let list = discover(catalog).await?;
+                *partial = list.partial;
+                Ok(list.models)
             }
             "openai" | "anthropic" | "google" => {
-                let client = direct(id, self.settings.saved(id))?
-                    .build_client()
-                    .map_err(unavailable)?;
+                let client = direct(
+                    id,
+                    pool.current()
+                        .and_then(profiles::Profile::key)
+                        .map(str::to_owned),
+                )?
+                .build_client()
+                .map_err(unavailable)?;
                 let list = client.list_native_models().await.map_err(unavailable)?;
-                Ok(list
-                    .into_iter()
-                    .map(|m| json!({"id":m.id,"label":m.label}))
-                    .collect())
+                Ok(list.into_iter().map(custom::native_model).collect())
             }
             _ => Err(invalid("Unknown provider.")),
         }
@@ -421,6 +528,11 @@ impl Daemon {
                 if branched {
                     entry["branched"] = json!(true);
                 }
+                if events.iter().any(|e| {
+                    subagent_thread::child_id(e).is_some_and(|id| id != session.session_id)
+                }) {
+                    entry["has_subagents"] = json!(true);
+                }
                 recent.push((ts, entry));
             }
             recent.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -433,60 +545,49 @@ impl Daemon {
             .map_err(|_| invalid("A connection request is still in progress."))?;
         let id = p["provider"].as_str().unwrap_or_default();
         match p["op"].as_str() {
+            Some("preview_provider") => self.settings.preview_custom(p, id).await,
+            Some("save_provider") => self.settings.save_custom(p),
+            Some("remove_provider") => self.settings.remove_custom(p, id),
             Some("continue_in_project") => self.continue_in_project(p),
             Some("save_key" | "connect" | "start" | "switch_model") if id == "zai" => {
                 Err(invalid(presets::RETIRED_ZAI))
             }
-            Some("save_key" | "forget_key") if presets::key_name(id).is_some() || id == "zai" => {
-                let mut keys = self.settings.keys.lock().unwrap().clone();
-                if keys.is_empty()
-                    && vault::exists(&self.settings.home, "keys")
-                    && self.settings.memory_only.load(Ordering::Relaxed)
-                {
-                    return Err(invalid("Unlock your Windows profile to manage saved keys."));
-                }
-                let save = p["op"] == "save_key";
-                if save {
-                    let key = p["key"]
-                        .as_str()
-                        .filter(|s| {
-                            !s.is_empty()
-                                && s.len() <= 4096
-                                && s.bytes().all(|c| c.is_ascii_graphic())
-                        })
-                        .ok_or_else(|| invalid("Invalid key. Paste one line only."))?;
-                    presets::key_allowed(id, key).map_err(invalid)?;
-                    keys.insert(id.to_owned(), key.to_owned());
-                    self.settings.remember("keys", &keys);
-                } else {
-                    keys.remove(id);
-                    if keys.is_empty() {
-                        vault::clear(&self.settings.home, "keys")?;
-                    } else {
-                        vault::save(&self.settings.home, "keys", &keys)?;
-                    }
-                }
-                *self.settings.keys.lock().unwrap() = keys;
-                *self.settings.catalog.lock().unwrap() = None;
-                let mut info = self.settings.account_info();
-                if info["notice"].is_null() {
-                    info["notice"] = json!(if save {
-                        "Key encrypted for your Windows account. Select Models to continue."
-                    } else {
-                        "Saved key removed. Environment keys are unchanged."
-                    });
-                }
-                Ok(info)
-            }
+            Some(
+                op @ ("save_key" | "forget_key" | "add_account" | "select_account" | "sign_out"
+                | "remove_account" | "auto_switch"),
+            ) => self.settings.account_action(p, id, op).await,
             Some("status") => {
                 let mut status = self.settings.account_info();
                 status["default_model"] = json!(self.configured_default_model());
-                status["default_available"] = json!(!self
-                    .model_catalog
-                    .resolve_endpoint(&self.config)
-                    .base_url
-                    .is_empty());
+                let endpoint = self.model_catalog.resolve_endpoint(&self.config);
+                status["default_available"] = json!(!endpoint.base_url.is_empty());
+                // Do not forward the configured URL or key to the UI. A
+                // paired client may explicitly request an import template.
+                status["can_import"] = json!(
+                    self.config.first_party_route().is_none()
+                        && custom::canonical_base(&endpoint.base_url).is_ok()
+                );
                 Ok(status)
+            }
+            Some("compatible_template") if self.config.first_party_route().is_none() => {
+                let endpoint = self.model_catalog.resolve_endpoint(&self.config);
+                let url = custom::template(&endpoint.base_url, &endpoint.api_key)?;
+                Ok(json!({"base_url":url}))
+            }
+            Some("reference") => {
+                let folder = match p.get("path") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(path)) => {
+                        let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
+                        let files = self
+                            .config
+                            .reference_files(Path::new(cwd), Path::new(path))?;
+                        Some(Arc::new(ReferenceFolder::new(files)))
+                    }
+                    _ => return Err(invalid("Select a reference folder.")),
+                };
+                *self.settings.reference.lock().unwrap() = folder;
+                Ok(self.settings.account_info())
             }
             Some("steps") => {
                 let steps = p["steps"]
@@ -500,64 +601,72 @@ impl Daemon {
                 Ok(info)
             }
             Some("connect") if id == "usage" => {
-                sign_in::browser("https://chatgpt.com/settings/usage")?;
+                sign_in::browser(kepik_types::CHATGPT_USAGE_URL)?;
                 Ok(self.settings.account_info())
             }
             Some("connect") if id == "forget_router" => {
-                vault::clear(&self.settings.home, "openrouter")?;
-                *self.settings.router.lock().unwrap() = None;
-                *self.settings.catalog.lock().unwrap() = None;
-                let mut info = self.settings.account_info();
-                info["notice"] =
-                    json!("Disconnected locally. Revoke the key at openrouter.ai/settings/keys.");
-                Ok(info)
+                self.settings
+                    .account_action(p, "openrouter", "forget_router")
+                    .await
             }
             Some("connect") if id == "logout" => {
-                let account = self.settings.account.lock().await.take();
-                vault::clear(&self.settings.home, "chatgpt")?;
-                sign_in::forget_registration(&self.config.kepik_home)?;
-                *self.settings.catalog.lock().unwrap() = None;
-                let mut info = self.settings.account_info();
-                info["notice"] = json!(if let Some(a) = account {
-                    if a.revoke().await.is_ok() {
-                        "Signed out of ChatGPT."
-                    } else {
-                        "Signed out locally. Revoke in ChatGPT settings."
-                    }
-                } else {
-                    "Already signed out."
-                });
-                Ok(info)
+                self.settings.account_action(p, "chatgpt", "logout").await
             }
             Some("connect") => {
-                *self.settings.catalog.lock().unwrap() = None;
-                let models = if let Some(model) = p["model"]
-                    .as_str()
-                    .filter(|_| presets::find(id).is_some() || id == "compatible")
-                {
+                if !custom::is_id(id) {
+                    *self.settings.catalog.lock().unwrap() = None;
+                }
+                if id == "chatgpt" {
+                    self.provider_pool(id)?;
+                    self.settings.accounts.prepare_chatgpt_catalog().await?;
+                } else if id == "openrouter" && self.provider_pool(id)?.accounts.is_empty() {
+                    self.settings.accounts.add_account(id, None, false).await?;
+                }
+                let pool = self.provider_pool(id)?;
+                let mut partial = false;
+                let models = if let Some(model) = p["model"].as_str().filter(|_| {
+                    presets::find(id).is_some() || id == "compatible" || custom::is_id(id)
+                }) {
                     require_real_model(Some(model))?;
+                    if !kepik_core::provider::is_valid_catalog_model_id(model) {
+                        return Err(invalid("Check the model ID."));
+                    }
                     self.compatible_client(id)?;
                     vec![json!({"id":model})]
                 } else {
-                    self.connect_models(id).await?
+                    let read = if p["refresh"] != true {
+                        custom::CatalogRead::Open
+                    } else if p["manual_reload"] == true {
+                        custom::CatalogRead::Reload
+                    } else {
+                        custom::CatalogRead::Automatic
+                    };
+                    self.connect_models(id, &pool, &mut partial, read).await?
                 };
+                let current = self.provider_pool(id)?;
+                if current.active != pool.active || current.revision != pool.revision {
+                    return Err(invalid("Account changed. Load models again."));
+                }
                 if models.is_empty() {
                     return Err(invalid("No models available for this account."));
                 }
                 let mut info = self.settings.account_info();
-                info["models"] = json!(models);
+                info["partial"] = json!(partial);
+                info["models"] = custom::public_models(&models);
                 if info["notice"].is_null() {
                     info["notice"] = if let Some(plan) = presets::plan(id) {
                         json!(format!("{} Access depends on your plan.", plan.billing))
                     } else {
                         json!(format!(
                             "{}   Select a model to start a fresh session.",
-                            name(id)
+                            self.settings.route_name(id)
                         ))
                     };
                 }
                 *self.settings.catalog.lock().unwrap() = Some(Catalog {
                     provider: id.into(),
+                    active: pool.active,
+                    revision: pool.revision,
                     models,
                     created: Instant::now(),
                 });
@@ -571,26 +680,28 @@ impl Daemon {
                     .as_str()
                     .ok_or_else(|| invalid("Select a conversation."))?;
                 let prior = self.open_client_journal(previous)?.meta();
-                if !self.config.folderless {
+                let previous_cwd = if self.config.folderless {
+                    None
+                } else {
                     let cwd = p["cwd"].as_str().ok_or_else(|| invalid("No workspace."))?;
                     self.config.project_files_for(Path::new(cwd))?;
-                    if !prior
+                    let previous = prior
                         .get("cwd")
                         .and_then(Value::as_str)
-                        .is_some_and(|s| session_cwd_matches(s, cwd))
-                    {
-                        return Err(invalid("Select a conversation in this folder."));
-                    }
-                }
+                        .filter(|s| session_cwd_matches(s, cwd))
+                        .ok_or_else(|| invalid("Select a conversation in this folder."))?;
+                    Some(Path::new(previous))
+                };
                 let model = require_real_model(prior.get("model").and_then(Value::as_str))?;
                 let id = prior
                     .get("connection")
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid("Select a connection in Settings."))?;
+                if id == "chatgpt" {
+                    self.settings.accounts.await_renewal().await?;
+                }
                 self.selected_client(previous, &prior, model)?;
-                let meta = json!({"cwd":prior["cwd"],"parent":null,"model":model,"connection":id,
-                    "connection_identity":prior.get("connection_identity")});
-                self.start_paired_session(meta)
+                self.start_paired_session(previous_cwd, model, id)
             }
             Some(op @ ("start" | "switch_model")) => {
                 if self.config.deepthink_controller_enabled() {
@@ -613,6 +724,7 @@ impl Daemon {
                         return Err(invalid("Default connection unavailable."));
                     }
                 } else {
+                    let pool = self.provider_pool(id)?;
                     let valid = self
                         .settings
                         .catalog
@@ -621,8 +733,12 @@ impl Daemon {
                         .as_ref()
                         .is_some_and(|c| {
                             c.provider == id
+                                && c.active == pool.active
+                                && (!custom::is_id(id) || c.revision == pool.revision)
                                 && c.created.elapsed() < std::time::Duration::from_secs(300)
-                                && c.models.iter().any(|entry| entry["id"] == model)
+                                && c.models
+                                    .iter()
+                                    .any(|entry| entry["id"] == model && entry["chat"] != false)
                         });
                     if !valid {
                         return Err(invalid("Select the provider again to refresh its models."));
@@ -641,31 +757,11 @@ impl Daemon {
                     Some(path)
                 };
                 require_real_model(Some(model))?;
-                let mut meta = json!({"cwd":path,"parent":null,"model":model,"connection":id});
-                if presets::key_name(id).is_some() || id == "compatible" {
-                    meta["connection_identity"] = json!(self.binding(id)?);
-                }
-                if id == "openrouter" {
-                    let guard = self.settings.router.lock().unwrap();
-                    let (binding, _) = guard
-                        .as_ref()
-                        .ok_or_else(|| invalid("Connect to OpenRouter first."))?;
-                    meta["connection_identity"] = json!(binding);
-                }
-                if id == "chatgpt" {
-                    let guard = self.settings.account.lock().await;
-                    let a = guard
-                        .as_ref()
-                        .filter(|a| a.valid())
-                        .ok_or_else(|| invalid(RECONNECT))?;
-                    meta["connection_identity"] = json!(a.identity);
-                }
-                let identity = meta["connection_identity"].clone();
                 if switching {
                     let sid = session_id_from(p, "switch_model")?;
                     let journal = self.open_client_journal(sid)?;
                     let mut meta = journal.meta();
-                    if is_child(sid, &meta)
+                    if subagent_thread::is_child(sid, &meta)
                         || path.is_some_and(|root| {
                             !meta.get("cwd").and_then(Value::as_str).is_some_and(|cwd| {
                                 session_cwd_matches(cwd, &root.to_string_lossy())
@@ -680,19 +776,17 @@ impl Daemon {
                     } else {
                         meta.insert("connection".into(), json!(id));
                     }
-                    if identity.is_null() {
-                        meta.remove("connection_identity");
-                    } else {
-                        meta.insert("connection_identity".into(), identity.clone());
-                    }
                     self.selected_client(sid, &meta, model)?;
                     let mut result = self
-                        .send_model_choice(sid, model.into(), Some((id.into(), identity)))
+                        .send_model_choice(sid, model.into(), Some(id.into()))
                         .await?;
-                    result["connection_name"] = json!(name(id));
+                    result["connection_name"] = json!(self.settings.route_name(id));
+                    if custom::is_id(id) {
+                        result["custom_provider_id"] = json!(id);
+                    }
                     return Ok(result);
                 }
-                self.start_paired_session(meta)
+                self.start_paired_session(path, model, id)
             }
             _ => Err(invalid("Unknown settings action.")),
         }
@@ -725,21 +819,20 @@ impl Daemon {
         let _lease = source.try_acquire_turn_lease()?;
         source.refresh()?;
         let meta = source.meta();
-        if !source.is_folderless()? || is_child(id, &meta) {
+        if !source.is_folderless()? || subagent_thread::is_child(id, &meta) {
             return Err(invalid("Select a conversation without a project."));
         }
         let model = require_real_model(meta.get("model").and_then(Value::as_str))?;
-        // A new daemon cannot inherit an in-memory credential. Check the
-        // binding before publishing a continuation or retiring the old bridge.
-        // This only builds a client. No provider request is made.
-        self.selected_client(id, &meta, model)?;
         if source.turn_is_open()
             || source.pending_restore_intent()?.is_some()
             || !source.warnings().is_empty()
-            || recover_events(&source.read_all()?)?.requires_operator_review()
+            || recover_events(source.events())?.requires_operator_review()
         {
             return Err(invalid("Finish or review the current turn first."));
         }
+        // Validate the same provider and model with its active profile before
+        // publishing the continuation. This does not send a provider request.
+        self.selected_client(id, &meta, model)?;
         let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
         let child = source.continue_in_project(&sid, files)?;
         let summary = summary_from_journal(&sid, &child, &child.meta());
@@ -747,10 +840,20 @@ impl Daemon {
         Ok(json!({"session_id":sid,"source_session_id":id}))
     }
 
-    fn start_paired_session(&self, mut meta: Value) -> io::Result<Value> {
+    fn start_paired_session(
+        &self,
+        cwd: Option<&Path>,
+        model: &str,
+        connection: &str,
+    ) -> io::Result<Value> {
+        if self.config.folderless != cwd.is_none() {
+            return Err(invalid("The conversation scope changed."));
+        }
+        let mut meta = json!({
+            "cwd":cwd, "parent":null, "model":model, "connection":connection
+        });
         if self.config.folderless {
             meta["folderless"] = json!(true);
-            meta["cwd"] = Value::Null;
         }
         let sid = format!("s_{}", uuid::Uuid::new_v4().simple());
         std::fs::create_dir(self.config.kepik_home.join("sessions").join(&sid))?;
@@ -768,19 +871,11 @@ impl Daemon {
         model: &str,
     ) -> io::Result<Option<ProviderClient>> {
         let error = |_| invalid("Provider configuration is invalid.");
-        if let Some(id) = meta
-            .get("connection")
-            .and_then(Value::as_str)
-            .filter(|id| presets::key_name(id).is_some() || *id == "compatible")
-        {
-            if meta.get("connection_identity").and_then(Value::as_str)
-                != Some(self.binding(id)?.as_str())
-            {
-                return Err(invalid(
-                    "The provider or key changed. Start a fresh session with /connect.",
-                ));
-            }
-        }
+        let connection = meta.get("connection").and_then(Value::as_str);
+        let pool = connection
+            .map(|id| self.provider_pool(id))
+            .transpose()?
+            .unwrap_or_default();
         let (client, responses) = match meta.get("connection") {
             None => {
                 let Some(route) = self.config.first_party_route() else {
@@ -797,19 +892,13 @@ impl Daemon {
                 .ok_or_else(|| invalid("Invalid connection."))?
             {
                 "chatgpt" => {
-                    let guard = self
-                        .settings
-                        .account
-                        .try_lock()
-                        .map_err(|_| invalid("ChatGPT is connecting. Try again shortly."))?;
-                    let a = guard
-                        .as_ref()
-                        .filter(|a| a.valid())
-                        .ok_or_else(|| invalid(RECONNECT))?;
-                    if meta.get("connection_identity").and_then(Value::as_str)
-                        != Some(a.identity.as_str())
-                    {
-                        return Err(invalid(RECONNECT));
+                    let a = pool
+                        .current()
+                        .and_then(profiles::Profile::account)
+                        .filter(|a| a.connected())
+                        .ok_or_else(|| invalid("Sign in to ChatGPT in Accounts & models."))?;
+                    if !a.valid() {
+                        return Err(invalid("ChatGPT is renewing access. Try again shortly."));
                     }
                     (
                         ProviderClient::with_direct_protocol(
@@ -822,37 +911,42 @@ impl Daemon {
                     )
                 }
                 id @ ("openai" | "google" | "anthropic") => {
-                    let route = direct(id, self.settings.saved(id))?;
+                    let route = direct(
+                        id,
+                        pool.current()
+                            .and_then(profiles::Profile::key)
+                            .map(str::to_owned),
+                    )?;
                     route.admit_model(model)?;
                     (route.build_client().map_err(error)?, id == "openai")
                 }
-                "openrouter" => {
-                    let binding = meta
-                        .get("connection_identity")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| invalid("Missing account binding."))?;
-                    (self.router_client(Some(binding))?, false)
-                }
+                "openrouter" => (Self::router_for(&pool)?, false),
                 "zai" => return Err(invalid(presets::RETIRED_ZAI)),
                 "go" => (
-                    self.compatible_client("go")?
+                    self.compatible_for("go", &pool)?
                         .with_opencode_go_session(sid)
                         .map_err(error)?,
                     false,
                 ),
-                id if id == "compatible" || presets::find(id).is_some() => {
-                    (self.compatible_client(id)?, false)
+                id if id == "compatible" || presets::find(id).is_some() || custom::is_id(id) => {
+                    (self.compatible_for(id, &pool)?, false)
                 }
                 _ => return Err(invalid("Unknown connection. Open /connect.")),
             },
         };
-        Ok(Some(if responses {
+        let client = if responses {
             // The engine owns one live Responses exchange. A daemon-wide
             // cache would survive rewinds and reuse journal positions.
             client.with_stateless_tools(Default::default())
         } else {
             client
-        }))
+        };
+        let client = if let Some(id) = connection {
+            self.settings.accounts.bind(client, id, model, &pool)?
+        } else {
+            client
+        };
+        Ok(Some(client))
     }
 }
 
@@ -892,6 +986,83 @@ mod tests {
         assert!(d.settings_request(&p).await.is_err());
     }
     #[tokio::test]
+    async fn subagent_threads_never_become_conversations_but_forks_do() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let daemon = paired(root);
+        let mut parent = Journal::create_session(root, "parent", root, None, "fixture").unwrap();
+        parent
+            .emit("user", json!({"text":"Parent prompt"}))
+            .unwrap();
+        parent.fork("fork", None).unwrap();
+        for id in ["parent-sub-turn_1-1", "marked"] {
+            parent
+                .emit("subagent_spawn", json!({"session_id":id,"handle":id}))
+                .unwrap();
+            let mut child = Journal::new(root, id).unwrap();
+            let mut meta = json!({"cwd":root,"parent":"parent","model":"fixture"});
+            if id == "marked" {
+                meta["subagent"] = json!(true);
+                meta["subagent_handle"] = json!(id);
+            }
+            child.emit("meta", meta).unwrap();
+            child.emit("user", json!({"text":"Child prompt"})).unwrap();
+            child.emit("turn_end", json!({"reason":"done"})).unwrap();
+            daemon.attach(&json!({"session_id":id})).unwrap();
+        }
+        let listed = daemon.sessions();
+        assert_eq!(listed.len(), 2);
+        assert!(listed
+            .iter()
+            .all(|s| matches!(s.session_id.as_str(), "parent" | "fork")));
+        let request = json!({"op":"history","control":"test-ui","cwd":root});
+        let history = daemon.settings_request(&request).await.unwrap();
+        let entries = history["sessions"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .any(|e| e["session_id"] == "parent" && e["has_subagents"] == true));
+        assert!(entries
+            .iter()
+            .any(|e| e["session_id"] == "fork" && e["branched"] == true));
+        assert!(!history.to_string().contains("Child prompt"));
+    }
+
+    #[tokio::test]
+    async fn reference_folder_requires_paired_project_and_excludes_state() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut d = paired(home.path());
+        let mut request =
+            json!({"op":"reference","control":"test-ui","cwd":project.path(),"path":other.path()});
+        assert!(d.settings_request(&request).await.is_err());
+        d.config.enable_project_effects(project.path()).unwrap();
+        request["control"] = json!("unpaired");
+        assert!(d.settings_request(&request).await.is_err());
+        request["control"] = json!("test-ui");
+        for path in [
+            home.path(),
+            project.path(),
+            home.path().parent().unwrap(),
+            Path::new("relative"),
+        ] {
+            request["path"] = json!(path);
+            assert!(d.settings_request(&request).await.is_err());
+        }
+        request["path"] = json!(other.path());
+        let result = d.settings_request(&request).await.unwrap();
+        assert!(result["reference"]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("@ref-"));
+        let old = Arc::downgrade(d.settings.reference.lock().unwrap().as_ref().unwrap());
+        request["path"] = Value::Null;
+        assert!(d.settings_request(&request).await.unwrap()["reference"].is_null());
+        assert!(old.upgrade().is_none());
+    }
+
+    #[tokio::test]
     async fn settings_requires_paired_client() {
         let root = tempfile::tempdir().unwrap();
         let d = paired(root.path());
@@ -919,13 +1090,9 @@ mod tests {
             cfg.folderless = folderless;
             let mut d = Daemon::new(cfg).unwrap();
             d.settings = Arc::new(Settings::new(root.path(), Some("test-ui".into())));
-            d.settings
-                .keys
-                .lock()
-                .unwrap()
-                .insert("go".into(), "fixture-key".into());
+            d.settings.fixture_key("go", "fixture-key");
             let path = (!folderless).then_some(cwd.path());
-            let created=d.start_paired_session(json!({"connection":"go","model":"previous","cwd":path,"connection_identity":d.binding("go").unwrap()})).unwrap();
+            let created = d.start_paired_session(path, "previous", "go").unwrap();
             let sid = created["session_id"].as_str().unwrap();
             let mut j = d.open_client_journal(sid).unwrap();
             j.emit("turn_start", json!({"turn_id":"t"})).unwrap();
@@ -954,32 +1121,37 @@ mod tests {
             assert_eq!(after.meta()["model"], "fixture");
             assert_eq!(after.meta()["connection"], "go");
             assert_eq!(after.is_folderless().unwrap(), folderless);
-            assert_eq!(
-                after.read_all().unwrap()[2].get("text").unwrap(),
-                "First question"
-            );
+            assert_eq!(after.events()[2].get("text").unwrap(), "First question");
             assert_eq!(d.sessions().len(), 1);
         }
     }
 
     #[tokio::test]
-    async fn settings_never_follows_a_replaced_provider_key() {
+    async fn settings_uses_the_current_key_without_recording_it_in_sessions() {
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let d = paired(root.path());
-        d.settings
-            .keys
-            .lock()
-            .unwrap()
-            .insert("go".into(), "first-fixture".into());
+        d.settings.fixture_key("go", "first-fixture");
         d.settings_request(
             &json!({"control":"test-ui","op":"connect","provider":"go","model":"fixture"}),
         )
         .await
         .unwrap();
-        let reply=d.settings_request(&json!({"control":"test-ui","op":"start","provider":"go","model":"fixture","cwd":cwd.path()})).await.unwrap();
+        let reply = d
+            .settings_request(&json!({
+                "control":"test-ui","op":"start","provider":"go","model":"fixture","cwd":cwd.path()
+            }))
+            .await
+            .unwrap();
         let sid = reply["session_id"].as_str().unwrap();
-        let meta = d.open_client_journal(sid).unwrap().meta();
+        let journal = d.open_client_journal(sid).unwrap();
+        let meta = journal.meta();
+        assert!(journal.read_all().unwrap()[0]
+            .get("connection_identity")
+            .is_none());
+        assert!(!json!(meta).to_string().contains("first-fixture"));
+        assert!(d.selected_client(sid, &meta, "fixture").unwrap().is_some());
+        d.settings.fixture_key("go", "second-fixture");
         assert!(d.selected_client(sid, &meta, "fixture").unwrap().is_some());
         let again = json!({"control":"test-ui","op":"repeat","session_id":sid,"cwd":cwd.path()});
         let next = d.settings_request(&again).await.unwrap();
@@ -987,30 +1159,82 @@ mod tests {
         let fresh = d
             .open_client_journal(next["session_id"].as_str().unwrap())
             .unwrap();
-        assert_eq!(
-            fresh.meta()["connection_identity"],
-            meta["connection_identity"]
-        );
+        assert_eq!(fresh.meta(), meta);
         assert_eq!(fresh.read_all().unwrap().len(), 1);
         let mut elsewhere = again.clone();
         elsewhere["cwd"] = json!(root.path());
         assert!(d.settings_request(&elsewhere).await.is_err());
-        d.settings
-            .keys
-            .lock()
-            .unwrap()
-            .insert("go".into(), "second-fixture".into());
-        assert!(d.selected_client(sid, &meta, "fixture").is_err());
-        assert!(d.settings_request(&again).await.is_err());
     }
+
     #[tokio::test]
-    async fn settings_pins_catalog_and_identity() {
+    async fn chatgpt_legacy_session_uses_active_login_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let sid = "s_legacy";
+        let model = "fixture-model";
+        let mut j = Journal::new(root.path(), sid).unwrap();
+        j.emit(
+            "meta",
+            json!({
+                "connection":"chatgpt","connection_identity":"previous-login",
+                "model":model,"cwd":cwd.path(),"parent":null
+            }),
+        )
+        .unwrap();
+        j.emit("user", json!({"text":"Fixture history"})).unwrap();
+        drop(j);
+
+        let d = paired(root.path());
+        let meta = d.open_client_journal(sid).unwrap().meta();
+        d.settings
+            .accounts
+            .fixture("chatgpt", Some(Credential::ChatGpt(Account::fixture())));
+        let client = d.selected_client(sid, &meta, model).unwrap().unwrap();
+        assert_eq!(
+            client.resolved_protocol(model).unwrap(),
+            ProviderProtocol::OpenAiResponses
+        );
+        let reply = d
+            .settings_request(&json!({
+                "control":"test-ui","op":"repeat","session_id":sid,"cwd":cwd.path()
+            }))
+            .await
+            .unwrap();
+        let fresh = d
+            .open_client_journal(reply["session_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(fresh.meta()["connection"], "chatgpt");
+        assert_eq!(fresh.meta()["model"], model);
+        let events = fresh.read_all().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].get("connection_identity").is_none());
+        let original = d.open_client_journal(sid).unwrap();
+        assert_eq!(original.meta(), meta);
+        let events = original.read_all().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].get("connection_identity").and_then(Value::as_str),
+            Some("previous-login")
+        );
+
+        // Never substitute a separately billed API key when the plan signs out.
+        d.settings.accounts.fixture("chatgpt", None);
+        d.settings.fixture_key("openai", "fixture-api");
+        assert!(d.selected_client(sid, &meta, model).is_err());
+    }
+
+    #[tokio::test]
+    async fn chatgpt_start_records_the_selected_model_without_an_account() {
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let d = paired(root.path());
-        *d.settings.account.lock().await = Some(Account::fixture());
+        d.settings
+            .accounts
+            .fixture("chatgpt", Some(Credential::ChatGpt(Account::fixture())));
         *d.settings.catalog.lock().unwrap() = Some(Catalog {
             provider: "chatgpt".into(),
+            active: d.settings.accounts.pool("chatgpt").unwrap().active,
+            revision: uuid::Uuid::nil(),
             models: vec![json!({"id":"fixture-model"})],
             created: Instant::now(),
         });
@@ -1019,21 +1243,36 @@ mod tests {
         p["model"] = json!("fixture-model");
         let reply = d.settings_request(&p).await.unwrap();
         let sid = reply["session_id"].as_str().unwrap();
-        let meta = d.open_client_journal(sid).unwrap().meta();
+        let journal = d.open_client_journal(sid).unwrap();
+        let meta = journal.meta();
         assert_eq!(meta["connection"], "chatgpt");
+        assert!(journal.read_all().unwrap()[0]
+            .get("connection_identity")
+            .is_none());
         assert!(!json!(meta).to_string().contains("fixture-access"));
         assert!(d
             .selected_client(sid, &meta, "fixture-model")
             .unwrap()
             .is_some());
-        d.settings.account.lock().await.as_mut().unwrap().identity = "different".into();
-        assert!(d.selected_client(sid, &meta, "fixture-model").is_err());
         assert!(!d
             .settings
             .account_info()
             .to_string()
             .contains("fixture-access"));
     }
+    #[tokio::test]
+    async fn openrouter_uses_active_settings_even_with_legacy_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        let meta = json!({"connection":"openrouter","connection_identity":"previous-login"});
+        let select = || d.selected_client("s_test", meta.as_object().unwrap(), "fixture");
+        assert!(select().is_err());
+        d.settings.fixture_key("openrouter", "fixture-router");
+        assert!(select().unwrap().is_some());
+        d.settings.accounts.fixture("openrouter", None);
+        assert!(select().is_err());
+    }
+
     #[tokio::test]
     #[ignore = "requires Windows DPAPI or WSL interop"]
     async fn settings_restore_and_forget_after_restart() {
@@ -1051,13 +1290,36 @@ mod tests {
             d.settings.saved("go").as_deref(),
             Some("synthetic-fixture-key")
         );
-        assert!(d.settings.account.lock().await.as_ref().unwrap().valid());
-        assert!(d.router_client(Some("binding")).is_ok());
-        assert!(d.router_client(Some("other")).is_err());
+        assert!(d
+            .settings
+            .accounts
+            .pool("chatgpt")
+            .unwrap()
+            .current()
+            .unwrap()
+            .account()
+            .unwrap()
+            .valid());
+        assert_eq!(
+            d.settings.saved("openrouter").as_deref(),
+            Some("fixture-router")
+        );
+        assert!(d.router_client().is_ok());
+        d.settings.remember("openrouter", &"fixture-rotated");
         d.settings_request(&json!({"op":"forget_key","provider":"go","control":"test-ui"}))
             .await
             .unwrap();
         drop(d);
-        assert!(paired(root.path()).settings.saved("go").is_none());
+        let d = paired(root.path());
+        assert!(d.settings.saved("go").is_none());
+        assert_eq!(
+            d.settings.saved("openrouter").as_deref(),
+            Some("fixture-rotated")
+        );
+        d.settings_request(&json!({"op":"connect","provider":"forget_router","control":"test-ui"}))
+            .await
+            .unwrap();
+        assert!(d.router_client().is_err());
+        assert!(paired(root.path()).router_client().is_err());
     }
 }

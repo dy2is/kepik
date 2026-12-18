@@ -7,18 +7,21 @@ use crate::Theme;
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use serde_json::{json, Value};
 
+mod accounts;
+use accounts::{Accounts, Field, Target};
+
 const TABS: [&str; 3] = ["Appearance", "Agent", "Accounts"];
 const STEPS: [u32; 7] = [20, 50, 80, 120, 200, 300, 500];
-const CONNECTIONS: [(&str, &str, &str); 7] = [
+const CONNECTIONS: [(&str, &str, &str); 6] = [
     (
         "chatgpt",
-        "Sign in with ChatGPT",
-        "Use an eligible ChatGPT plan. Browser consent required.",
+        "ChatGPT plan",
+        "Sign in with ChatGPT in your browser or manage usage.",
     ),
     (
         "openrouter",
-        "Sign in with OpenRouter",
-        "Use OpenRouter credits. Choose expiry in your browser.",
+        "OpenRouter",
+        "Sign in with OpenRouter. Choose expiry in your browser.",
     ),
     (
         "openai",
@@ -40,17 +43,13 @@ const CONNECTIONS: [(&str, &str, &str); 7] = [
         "Compatible API",
         "Uses the configured chat endpoint and its own key.",
     ),
-    (
-        "usage",
-        "Manage usage",
-        "Open ChatGPT usage settings in your browser.",
-    ),
 ];
 
 #[derive(Clone, Default)]
 struct Entry {
     value: String,
     model: bool,
+    field: Option<Field>,
 }
 impl std::fmt::Debug for Entry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -79,6 +78,7 @@ pub(crate) struct Settings {
     keys: Vec<String>,
     saved: Vec<String>,
     query: String,
+    accounts: Accounts,
 }
 
 pub(crate) enum Action {
@@ -89,7 +89,7 @@ pub(crate) enum Action {
 }
 
 struct Row {
-    target: String,
+    target: Target,
     label: String,
     hint: String,
     value: String,
@@ -98,12 +98,16 @@ struct Row {
 impl Row {
     fn new(label: &str, hint: &str, value: &str) -> Self {
         Self {
-            target: String::new(),
+            target: Target::None,
             label: label.into(),
             hint: hint.into(),
             value: value.into(),
             toggle: None,
         }
+    }
+    fn to(mut self, target: Target) -> Self {
+        self.target = target;
+        self
     }
     fn switch(label: &str, hint: &str, on: bool) -> Self {
         Self {
@@ -141,6 +145,7 @@ impl Settings {
             keys: vec![],
             saved: vec![],
             query: String::new(),
+            accounts: Accounts::default(),
         }
     }
     pub fn from_view(prefs: &Prefs, view: &crate::state::ViewState, accounts: bool) -> Self {
@@ -164,9 +169,10 @@ impl Settings {
             self.message = "Start with kepik to manage accounts and limits.".into();
             return None;
         };
-        self.message = if ((request["provider"] == "chatgpt" && !self.linked)
-            || (request["provider"] == "openrouter" && !self.router))
-            && request["op"] == "connect"
+        self.message = if request["op"] == "add_account"
+            || ((request["provider"] == "chatgpt" && !self.linked)
+                || (request["provider"] == "openrouter" && !self.router))
+                && request["op"] == "connect"
         {
             "Finish sign-in in your browser. Waiting for consent...".into()
         } else {
@@ -190,7 +196,9 @@ impl Settings {
         if self.tab == 2 && !self.query.is_empty() {
             let q = self.query.to_lowercase();
             rows.retain(|r| {
-                r.label.to_lowercase().contains(&q) || r.target.to_lowercase().contains(&q)
+                r.label.to_lowercase().contains(&q)
+                    || r.target.search_id().to_lowercase().contains(&q)
+                    || (self.accounts.catalog_page() && r.hint.to_lowercase().contains(&q))
             });
             if rows.is_empty() {
                 rows.push(Row::new("No matches", "Backspace to edit the search.", ""));
@@ -254,101 +262,7 @@ impl Settings {
                     "Always",
                 ),
             ],
-            _ if !self.models.is_empty() => self
-                .models
-                .iter()
-                .map(|(id, name)| Row {
-                    target: id.clone(),
-                    ..Row::new(name, id, "Start")
-                })
-                .collect(),
-            _ => {
-                let mut rows: Vec<_> = CONNECTIONS
-                    .iter()
-                    .map(|(id, label, hint)| {
-                        if *id == "openrouter" && self.router {
-                            Row::new(
-                                "OpenRouter",
-                                "Uses your authorized OpenRouter credits.",
-                                "Models",
-                            )
-                        } else if *id == "chatgpt" && self.linked {
-                            Row::new("ChatGPT plan", &self.account, "Models")
-                        } else {
-                            Row::new(
-                                label,
-                                hint,
-                                if matches!(*id, "chatgpt" | "usage" | "openrouter") {
-                                    "Open"
-                                } else {
-                                    "Models"
-                                },
-                            )
-                        }
-                    })
-                    .collect();
-                for (row, (id, _, _)) in rows.iter_mut().zip(CONNECTIONS) {
-                    row.target = id.into();
-                    if matches!(id, "google" | "openai" | "anthropic")
-                        && !self.keys.contains(&row.target)
-                    {
-                        row.value = "Add key".into();
-                    }
-                }
-                if self.linked || self.registration {
-                    rows.push(Row::new(
-                        "Sign out of ChatGPT",
-                        "Disconnect this daemon and revoke the session.",
-                        "Sign out",
-                    ));
-                }
-                if self.linked || self.registration {
-                    rows.last_mut().unwrap().target = "logout".into();
-                }
-                if self.router || self.router_saved {
-                    rows.push(Row::new(
-                        "Disconnect OpenRouter",
-                        "Forget the local key. Revoke access on OpenRouter.",
-                        "Forget",
-                    ));
-                }
-                if self.router || self.router_saved {
-                    rows.last_mut().unwrap().target = "forget_router".into();
-                }
-                for p in &self.providers {
-                    let Some(id) = p["id"].as_str() else { continue };
-                    let hint = if let Some(billing) = p["billing"].as_str() {
-                        format!("{billing}   {}", p["env"].as_str().unwrap_or(""))
-                    } else {
-                        format!(
-                            "{}   {}",
-                            p["env"].as_str().unwrap_or(""),
-                            p["origin"].as_str().unwrap_or("")
-                        )
-                    };
-                    let mut row = Row::new(p["label"].as_str().unwrap_or(id), &hint, "Add key");
-                    row.target = id.into();
-                    if self.keys.contains(&row.target) {
-                        row.value = "Models".into();
-                    }
-                    rows.push(row);
-                }
-                if self.saved.iter().any(|id| id == "zai") {
-                    let mut retired = Row::new(
-                        "Z.ai Coding Plan",
-                        "Unavailable in Kepik. Remove the saved key.",
-                        "Forget",
-                    );
-                    retired.target = "zai".into();
-                    rows.push(retired);
-                }
-                for row in &mut rows {
-                    if row.target != "zai" && self.saved.contains(&row.target) {
-                        row.value = "Saved".into();
-                    }
-                }
-                rows
-            }
+            _ => self.account_rows(),
         }
     }
     fn layout(&self, w: usize, h: usize) -> Layout {
@@ -373,6 +287,8 @@ impl Settings {
     }
     fn change_tab(&mut self, tab: usize) {
         self.tab = tab;
+        self.accounts.reset_page();
+        self.provider.clear();
         self.index = 0;
         self.models.clear();
         self.query.clear();
@@ -381,6 +297,9 @@ impl Settings {
     }
     pub fn update(&mut self, result: &Value) -> Option<String> {
         self.waiting = false;
+        if self.custom_reply(result) {
+            return None;
+        }
         self.providers = result["presets"].as_array().cloned().unwrap_or_default();
         self.registration = result["registration"].as_bool().unwrap_or(false);
         self.router_saved = result["router_saved"].as_bool().unwrap_or(false);
@@ -393,8 +312,19 @@ impl Settings {
             self.steps = steps as u32;
         }
         self.message = result["notice"].as_str().unwrap_or_default().into();
+        self.update_accounts(result);
+        let selection = self
+            .accounts
+            .catalog_page()
+            .then(|| {
+                self.rows()
+                    .get(self.index)
+                    .map(|r| r.target.search_id().to_owned())
+            })
+            .flatten()
+            .filter(|id| !id.is_empty());
         if let Some(models) = result["models"].as_array() {
-            self.query.clear();
+            self.accept_models(models, result["partial"] == true);
             self.models = models
                 .iter()
                 .filter_map(|m| {
@@ -402,7 +332,23 @@ impl Settings {
                     Some((id.into(), m["label"].as_str().unwrap_or(id).to_owned()))
                 })
                 .collect();
-            self.index = 0;
+            if !self.models.is_empty() {
+                self.enter_models();
+                if let Some(id) = selection {
+                    if let Some(index) = self
+                        .rows()
+                        .iter()
+                        .position(|row| row.target.search_id() == id)
+                    {
+                        self.index = index;
+                    } else {
+                        self.index = 0;
+                        self.message =
+                            "The selected model left the catalog. Review the refreshed list."
+                                .into();
+                    }
+                }
+            }
         }
         self.index = self.index.min(self.rows().len().saturating_sub(1));
         result["session_id"].as_str().map(str::to_owned)
@@ -410,6 +356,10 @@ impl Settings {
     pub fn event(&mut self, event: &Event, w: u16, h: u16) -> Action {
         let l = self.layout(w.into(), h.into());
         if self.entry.is_some() {
+            // The recovery view hides the editor. Only let the user cancel.
+            if (w < 20 || h < 10) && !matches!(event, Event::Key(k) if k.code == KeyCode::Esc) {
+                return Action::None;
+            }
             return self.edit_entry(event, l.list);
         }
         let rows = self.rows();
@@ -454,51 +404,32 @@ impl Settings {
                     self.index = 0;
                     return Action::None;
                 }
-                if !self.models.is_empty() && !self.waiting {
-                    self.change_tab(2);
+                if !self.waiting && self.go_back() {
                     return Action::None;
                 }
                 return Action::Close;
             }
             _ if self.waiting || w < 20 || h < 10 => return Action::None,
             KeyCode::Char(c)
-                if self.tab == 2 && c != ' ' && !c.is_control() && self.query.len() < 80 =>
+                if self.tab == 2
+                    && self.accounts.searchable()
+                    && (c != ' ' || !self.query.is_empty())
+                    && !c.is_control() =>
             {
-                self.query.push(c);
-                self.index = 0;
-                self.message.clear();
+                // A space within a search is text, never an account action.
+                if self.query.len() + c.len_utf8() <= 80 {
+                    self.query.push(c);
+                    self.index = 0;
+                    self.message.clear();
+                }
             }
-            KeyCode::Backspace if self.tab == 2 => {
+            KeyCode::Backspace if self.tab == 2 && self.accounts.searchable() => {
                 self.query.pop();
                 self.index = 0;
                 self.message.clear();
             }
-            KeyCode::F(3) | KeyCode::F(4) | KeyCode::Delete
-                if self.tab == 2 && self.models.is_empty() =>
-            {
-                let row = &rows[self.index];
-                self.provider = row.target.clone();
-                if key == KeyCode::Delete && self.saved.contains(&self.provider) {
-                    return Action::Request(json!({"op":"forget_key","provider":self.provider}));
-                }
-                if key == KeyCode::F(3)
-                    && matches!(row.value.as_str(), "Models" | "Saved" | "Add key")
-                    && !matches!(
-                        self.provider.as_str(),
-                        "compatible" | "chatgpt" | "openrouter"
-                    )
-                {
-                    self.entry = Some(Entry::default());
-                }
-                if key == KeyCode::F(4)
-                    && (self.providers.iter().any(|p| p["id"] == self.provider)
-                        || self.provider == "compatible")
-                {
-                    self.entry = Some(Entry {
-                        model: true,
-                        ..Default::default()
-                    });
-                }
+            KeyCode::F(3..=6) | KeyCode::Delete if self.tab == 2 => {
+                return self.account_shortcut(key, &rows[self.index].target);
             }
             KeyCode::Tab => self.change_tab((self.tab + 1) % 3),
             KeyCode::BackTab => self.change_tab((self.tab + 2) % 3),
@@ -509,6 +440,9 @@ impl Settings {
             KeyCode::Home => self.index = 0,
             KeyCode::End => self.index = n - 1,
             KeyCode::Left | KeyCode::Right if self.tab == 2 => {
+                if key == KeyCode::Left && self.go_back() {
+                    return Action::None;
+                }
                 self.change_tab(if key == KeyCode::Left { 1 } else { 0 })
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
@@ -544,11 +478,14 @@ impl Settings {
     }
     fn edit_entry(&mut self, event: &Event, list: Rect) -> Action {
         let entry = self.entry.as_mut().unwrap();
+        let printable = |c: char| {
+            c.is_ascii_graphic() || (entry.field.is_some_and(Field::visible) && !c.is_control())
+        };
         let key = match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => k.code,
             Event::Paste(text) => {
                 let v = text.trim();
-                if v.bytes().all(|c| c.is_ascii_graphic()) && entry.value.len() + v.len() <= 4096 {
+                if v.chars().all(printable) && entry.value.len() + v.len() <= 4096 {
                     entry.value.push_str(v);
                 }
                 return Action::None;
@@ -571,14 +508,19 @@ impl Settings {
             KeyCode::Backspace => {
                 entry.value.pop();
             }
-            KeyCode::Char(c) if c.is_ascii_graphic() && entry.value.len() < 4096 => {
+            KeyCode::Char(c) if printable(c) && entry.value.len() + c.len_utf8() <= 4096 => {
                 entry.value.push(c)
             }
-            KeyCode::Enter if !entry.value.is_empty() => {
+            KeyCode::Enter if !entry.value.is_empty() || entry.field.is_some() => {
                 let e = self.entry.take().unwrap();
+                if let Some(field) = e.field {
+                    self.accept_field(field, e.value);
+                    return Action::None;
+                }
                 return Action::Request(if e.model {
                     json!({"op":"connect","provider":self.provider,"model":e.value})
                 } else {
+                    self.before_saving_key();
                     json!({"op":"save_key","provider":self.provider,"key":e.value})
                 });
             }
@@ -632,25 +574,7 @@ impl Settings {
             };
             return Action::Request(json!({"op":"steps","steps":steps}));
         }
-        let rows = self.rows();
-        let row = &rows[i];
-        if row.target.is_empty() {
-            return Action::None;
-        }
-        if !self.models.is_empty() {
-            return Action::Request(
-                json!({"op":"start","provider":self.provider,"model":row.target}),
-            );
-        }
-        self.provider = row.target.clone();
-        if self.provider == "zai" {
-            return Action::Request(json!({"op":"forget_key","provider":"zai"}));
-        }
-        if row.value == "Add key" {
-            self.entry = Some(Entry::default());
-            return Action::None;
-        }
-        Action::Request(json!({"op":"connect","provider":self.provider}))
+        self.activate_account(&self.rows()[i].target)
     }
 }
 
@@ -683,11 +607,7 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
     let x = l.list.x;
     let width = l.list.w;
     let y = p.y;
-    let title = if !state.models.is_empty() {
-        "Choose a model"
-    } else {
-        "Settings"
-    };
+    let title = state.page_title();
     s.text(x, y + 1, width - 4, title, label);
     s.text(
         p.right() - 6,
@@ -696,8 +616,8 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
         if rich { " × " } else { " x " },
         c.selected,
     );
-    if width > 40 {
-        s.text(x + 18, y + 1, width - 24, &state.active, c.muted);
+    if width > 40 && title.len() <= 17 {
+        s.text(x + 18, y + 1, width - 24, state.title_context(), c.muted);
     }
     for (i, name) in TABS.iter().enumerate() {
         let start = x + (width * i).div_ceil(3);
@@ -722,7 +642,9 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
             .providers
             .iter()
             .find(|p| p["id"] == state.provider && p["plan"] == true);
-        let title = if entry.model {
+        let title = if let Some(field) = entry.field {
+            field.label()
+        } else if entry.model {
             "Model ID"
         } else if plan.is_some() {
             "Subscription key"
@@ -738,7 +660,7 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
             label,
         );
         s.fill(Rect::new(x, row + 1, width, 1), well);
-        let masked = if entry.model {
+        let masked = if entry.model || entry.field.is_some_and(Field::visible) {
             entry.value.clone()
         } else {
             "*".repeat(entry.value.len().min(width - 2))
@@ -764,7 +686,9 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
                 x,
                 row + 4,
                 width,
-                if entry.model {
+                if let Some(field) = entry.field {
+                    field.hint()
+                } else if entry.model {
                     "Enter a model ID from your provider."
                 } else {
                     hint.as_deref()
@@ -784,7 +708,7 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
     }
     if state.tab == 2 {
         let search = if state.query.is_empty() {
-            "Type to filter".into()
+            state.account_prompt().to_owned()
         } else {
             format!("Search  {}", state.query)
         };
@@ -842,10 +766,8 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
         state.message.as_str()
     } else if l.stride == 1 {
         &rows[state.index].hint
-    } else if !state.models.is_empty() {
-        "Start a fresh session with this model. Esc returns to accounts."
     } else if state.tab == 2 {
-        "Choose a provider. Model selection starts a fresh session."
+        state.account_hint()
     } else {
         "Changes apply immediately."
     };
@@ -860,8 +782,8 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
             label
         },
     );
-    let guide = if state.tab == 2 && state.models.is_empty() && width >= 62 {
-        "Tab  Next   F3  Key   F4  Model   Del  Forget   Esc  Back"
+    let guide = if state.tab == 2 && state.accounts.directory() && width >= 62 {
+        "Tab  Next   F3  Key   F4  Model   Del  Manage   Esc  Back"
     } else if width >= 50 {
         "Tab  Sections     Enter  Select     Esc  Back"
     } else {
@@ -885,6 +807,7 @@ mod tests {
     use super::*;
     use crate::surface::CellState;
     use crossterm::event::{KeyModifiers, MouseEvent};
+    mod accounts;
     fn screen(state: &Settings, w: usize, h: usize, glyph: GlyphTier) -> String {
         let mut cells = vec![vec![CellState::default(); w]; h];
         let mut surface = Surface::new(&mut cells, w, glyph);

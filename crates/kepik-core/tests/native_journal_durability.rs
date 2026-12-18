@@ -1,4 +1,6 @@
-use kepik_core::{dry_run_legacy_stage, stage_legacy_session, NativeJournal, StageDisposition};
+#[cfg(unix)]
+use kepik_core::dry_run_legacy_stage;
+use kepik_core::{stage_legacy_session, NativeJournal, StageDisposition};
 use serde_json::Map;
 use std::fs::{self, OpenOptions};
 use std::io::Write;

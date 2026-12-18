@@ -622,6 +622,177 @@ fn classification_corpus_matches_python_oracle() {
 // ---- RED test 4: additive terminal fields ----------------------------------
 
 #[tokio::test]
+async fn parent_identity_repair_preserves_failed_receipts_and_progress_once() {
+    for (bad_id, progress) in [
+        ("prior", "Checking the failure."),
+        ("new", ""),
+        ("", "Checking."),
+    ] {
+        let provider = ScriptedProvider::start(vec![
+            Response::sse(tool_stream(
+                vec![tool("prior", "read", json!({"path":"missing.txt"}))],
+                "tool_calls",
+                true,
+            )),
+            Response::sse(text_tool_stream(
+                progress,
+                vec![
+                    tool(
+                        "new",
+                        "write",
+                        json!({"path":"discarded.txt","content":"bad"}),
+                    ),
+                    tool(bad_id, "read", json!({"path":"discarded.txt"})),
+                ],
+            )),
+            Response::sse(tool_stream(
+                vec![tool("fresh", "read", json!({"path":"ok.txt"}))],
+                "tool_calls",
+                true,
+            )),
+            answer("Done."),
+        ])
+        .await;
+        let mut harness = Harness::new(&provider);
+        std::fs::write(harness.workspace.path().join("ok.txt"), "verified fixture").unwrap();
+        let (result, _) = harness.run().await;
+        result.unwrap();
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 4);
+        let repair = requests[2]["messages"].to_string();
+        assert!(repair.contains("missing.txt") && repair.contains("fresh unique"));
+        assert!(!repair.contains("discarded.txt"));
+        assert!(requests[3]["messages"]
+            .to_string()
+            .contains("verified fixture"));
+        assert!(!harness.workspace.path().join("discarded.txt").exists());
+        let events = harness.events();
+        let count = |kind| events.iter().filter(|e| e.kind() == Some(kind)).count();
+        assert_eq!(
+            (count("action"), count("tool_result"), count("note")),
+            (2, 2, 1)
+        );
+        if !progress.is_empty() {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind() == Some("assistant")
+                        && e.get("text") == Some(&json!(progress)))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn parent_identity_repair_stops_on_second_invalid_batch_or_step_limit() {
+    for (steps, count) in [(2, 2), (10, 3)] {
+        let provider = ScriptedProvider::start(
+            (0..count)
+                .map(|i| {
+                    Response::sse(tool_stream(
+                        vec![tool("old", "read", json!({"path":format!("{i}.txt")}))],
+                        "tool_calls",
+                        true,
+                    ))
+                })
+                .collect(),
+        )
+        .await;
+        let mut harness = Harness::new(&provider);
+        std::fs::write(harness.workspace.path().join("0.txt"), "verified fixture").unwrap();
+        harness.engine = harness.engine.with_step_cap(steps);
+        let error = run_turn(&mut harness.engine).await.unwrap_err();
+        assert_eq!(error.as_case(), ErrorCase::ToolCallIdentity);
+        assert_eq!(provider.finish().await.len(), count);
+        let events = harness.events();
+        assert_eq!(
+            events.iter().filter(|e| e.kind() == Some("action")).count(),
+            1
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.kind() == Some("note")).count(),
+            count - 2
+        );
+    }
+}
+
+#[tokio::test]
+async fn child_identity_repair_preserves_receipts_and_discards_the_whole_bad_batch() {
+    for bad_id in ["old", "new", ""] {
+        let provider = ScriptedProvider::start(vec![
+            Response::sse(tool_stream(
+                vec![tool("old", "read", json!({"path":"a.txt"}))],
+                "tool_calls",
+                true,
+            )),
+            Response::sse(tool_stream(
+                vec![
+                    tool("new", "read", json!({"path":"discarded.txt"})),
+                    tool(bad_id, "read", json!({"path":"also-discarded.txt"})),
+                ],
+                "tool_calls",
+                true,
+            )),
+            answer("## Answer\nEvidence retained."),
+        ])
+        .await;
+        let mut harness = Harness::new(&provider);
+        harness.engine = harness.engine.with_subagent_depth(1);
+        std::fs::write(harness.workspace.path().join("a.txt"), "verified fixture").unwrap();
+        let (result, output) = harness.run().await;
+        result.unwrap();
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 3);
+        let messages = requests[2]["messages"].to_string();
+        assert!(messages.contains("verified fixture"));
+        assert!(messages.contains("fresh unique"));
+        assert!(!messages.contains("discarded.txt"));
+        assert_eq!(
+            output
+                .iter()
+                .filter(|event| matches!(event, EngineEvent::ToolCall { .. }))
+                .count(),
+            1
+        );
+        let events = harness.events();
+        for kind in ["action", "effect_started", "tool_result", "note"] {
+            assert_eq!(events.iter().filter(|e| e.kind() == Some(kind)).count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn child_identity_repair_is_bounded_by_one_and_the_step_budget() {
+    for (steps, count) in [(2, 2), (10, 3)] {
+        let batch = tool_stream(
+            vec![tool("old", "read", json!({"path":"a.txt"}))],
+            "tool_calls",
+            true,
+        );
+        let provider =
+            ScriptedProvider::start((0..count).map(|_| Response::sse(batch.clone())).collect())
+                .await;
+        let mut harness = Harness::new(&provider);
+        harness.engine = harness.engine.with_subagent_depth(1).with_step_cap(steps);
+        std::fs::write(harness.workspace.path().join("a.txt"), "verified fixture").unwrap();
+        let error = run_turn(&mut harness.engine).await.unwrap_err();
+        assert_eq!(error.as_case(), ErrorCase::ToolCallIdentity);
+        assert_eq!(provider.finish().await.len(), count);
+        let events = harness.events();
+        assert_eq!(
+            events.iter().filter(|e| e.kind() == Some("action")).count(),
+            1
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.kind() == Some("note")).count(),
+            count - 2
+        );
+    }
+}
+
+#[tokio::test]
 async fn error_terminals_gain_additive_stage_and_classification() {
     // A live failed turn: an id-less tool call refuses the batch and produces
     // the error terminal (the defensive `!finished` arm has no live SSE

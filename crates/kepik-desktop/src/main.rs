@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //! Conversations run on the local daemon. Projects are optional, explicit grants.
+mod agent_mark;
+mod agent_threads;
 mod bridge;
 mod chrome;
 mod preferences;
@@ -10,6 +12,7 @@ mod edit_recovery;
 mod editor;
 mod effort;
 mod emoji;
+mod follow_up;
 mod illustration;
 mod imports;
 mod keys;
@@ -17,6 +20,7 @@ mod library;
 mod models;
 mod panels;
 mod recovery;
+mod review;
 mod scope;
 mod spaces;
 mod system_theme;
@@ -80,6 +84,7 @@ enum Panel {
     History,
     Folder,
     Grant,
+    Review,
     Rename,
     Exit,
 }
@@ -89,14 +94,22 @@ struct Accounts {
     filter: u8,
     query: String,
     provider: String,
+    catalog: bool,
     models: Vec<Value>,
     entry: Option<Entry>,
+    watch: panels::CatalogWatch,
     message: String,
     request: Option<(u64, String)>,
 }
 enum Entry {
+    Provider(Box<panels::ProviderDraft>),
     Key(String),
     Model(String),
+    Confirm {
+        op: &'static str,
+        account_id: Option<String>,
+        label: String,
+    },
 }
 
 struct Desktop {
@@ -118,8 +131,13 @@ struct Desktop {
 
     model: String,
     route: String,
+    custom_route: Option<String>,
     tools: Vec<String>,
+    /// Last daemon capabilities report (sandbox/posture truth); the
+    /// settings panel renders applied state from this, not from prefs.
+    capabilities_report: Option<Value>,
     conversation: Conversation,
+    threads: agent_threads::Inspector,
     editor: editor::Editor,
     draft: String,
     drafts: BTreeMap<String, String>,
@@ -136,23 +154,43 @@ struct Desktop {
     effort: effort::Effort,
     importing: Option<spaces::Import>,
     error: String,
+    review: Option<review::Review>,
     opening: Option<u64>,
     submitting: Option<u64>,
+    follow_up: Option<follow_up::Pending>,
+    pending_override: Option<PendingOverride>,
+    /// An indeterminate chat/override ack leaves the draft intact.
+    /// Reattach before another submit can accidentally spend it twice.
+    override_indeterminate_block: bool,
+    /// Note text of an in-flight note-lane override, so its composer
+    /// draft is cleared only on an accepted ack.
+    override_note_inflight: Option<String>,
     send_on_attach: bool,
     edit_draft: Option<edit_recovery::PendingEdit>,
     edit_warning: Option<(String, String)>,
     stopping: bool,
     close: bool,
 }
+/// An armed operator-note override: the next composer submission is
+/// sent as the operator note of the override instead of a plain chat.
+/// Manual at every step — nothing auto-retries.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingOverride {
+    /// Session the lane was armed in. Any real session change disarms
+    /// it; a same-session reattach (reconnect/suspend) preserves it.
+    session: String,
+    turn: String,
+}
+
 impl Desktop {
     fn open(ctx: &Context, project: Option<PathBuf>) -> Self {
         let project = project.or_else(|| spaces::create().ok());
-        let bridge = Bridge::open(project.clone(), ctx.clone());
         let prefs: Preferences = prefs_path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         prefs.apply(ctx);
+        let bridge = Bridge::open(project.clone(), ctx.clone(), Bridge::launch_prefs(&prefs));
         let mut app = Self::with_bridge(ctx, project, bridge, prefs);
         if app.project.is_none() {
             app.error = tr("Conversation storage unavailable.").into();
@@ -160,6 +198,41 @@ impl Desktop {
         app.library.load_marks(prefs_path());
         app
     }
+
+    pub(crate) fn launch_prefs(&self) -> bridge::LaunchPrefs {
+        bridge::LaunchPrefs::from_prefs(&self.prefs)
+    }
+
+    fn can_change_access(&self) -> bool {
+        !self.locked()
+            && self.can_carry_draft()
+            && (self.offline || (self.online && self.accounts.request.is_none()))
+    }
+
+    /// Only idle connections can be replaced. Discard old capability and
+    /// request IDs immediately, keeping the visible conversation and editor.
+    fn restart_bridge(&mut self, ctx: &Context) {
+        self.bridge
+            .relaunch(self.project.clone(), ctx.clone(), self.launch_prefs());
+        self.reset_connection();
+    }
+
+    fn reset_connection(&mut self) {
+        self.capabilities_report = None;
+        self.tools.clear();
+        self.accounts.request = None;
+        if let Some(info) = self.accounts.info.as_object_mut() {
+            info.remove("reference");
+        }
+        self.library.reset_requests();
+        self.scope.expected = None;
+        self.online = false;
+        self.offline = false;
+        self.send_on_attach = false;
+        self.carry_draft = false;
+        self.error.clear();
+    }
+
     fn with_bridge(
         ctx: &Context,
         project: impl Into<Option<PathBuf>>,
@@ -188,8 +261,11 @@ impl Desktop {
             session: String::new(),
             model: String::new(),
             route: String::new(),
+            custom_route: None,
             tools: vec![],
+            capabilities_report: None,
             conversation: Conversation::default(),
+            threads: Default::default(),
             editor: Default::default(),
             draft: String::new(),
             drafts: BTreeMap::new(),
@@ -206,8 +282,13 @@ impl Desktop {
             effort: Default::default(),
             importing: None,
             error: String::new(),
+            review: None,
             opening: None,
             submitting: None,
+            follow_up: None,
+            pending_override: None,
+            override_indeterminate_block: false,
+            override_note_inflight: None,
             send_on_attach: false,
             edit_draft: None,
             edit_warning: None,
@@ -233,21 +314,40 @@ impl Desktop {
             }
         }
     }
-    fn settings(&mut self, mut params: Value) {
+    /// Dispatch a settings RPC. Returns false when nothing was sent
+    /// (another request already in flight, locked, or no bridge), so
+    /// callers that accept user clicks can say so instead of going quiet.
+    fn settings(&mut self, mut params: Value) -> bool {
         if self.accounts.request.is_some() {
-            return;
+            return false;
         }
         if params["op"] == "start" && !self.session.is_empty() {
-            if self.locked() {
-                return;
+            if self.locked() || self.threads.inspecting() {
+                return false;
             }
             params["op"] = json!("switch_model");
             params["session_id"] = json!(self.session);
         }
-        let op = params["op"].as_str().unwrap_or_default().to_owned();
+        let op = if params["op"] == "connect" && params["refresh"] == true {
+            "refresh_models".to_owned()
+        } else {
+            params["op"].as_str().unwrap_or_default().to_owned()
+        };
+        if op == "reference" && self.project.is_none() {
+            return false;
+        }
+        let catalog = self.panel == Some(Panel::Accounts)
+            && op == "connect"
+            && params["provider"] == self.accounts.provider;
         self.accounts.message.clear();
         if let Some(id) = self.request("settings", params) {
+            if catalog {
+                self.accounts.catalog = true;
+            }
             self.accounts.request = Some((id, op));
+            true
+        } else {
+            false
         }
     }
     fn default_model(&self) -> Option<&str> {
@@ -256,6 +356,9 @@ impl Desktop {
             .flatten()
     }
     fn locked(&self) -> bool {
+        self.controls_locked() || self.conversation.busy()
+    }
+    fn controls_locked(&self) -> bool {
         self.importing.is_some()
             || self.scope.pending.is_some()
             || self.conversation.recovery_ui.pending()
@@ -263,7 +366,6 @@ impl Desktop {
             || self.effort.pending.is_some()
             || self.picker.switching.is_some()
             || self.submitting.is_some()
-            || self.conversation.busy()
             || self
                 .accounts
                 .request
@@ -292,21 +394,36 @@ impl Desktop {
     }
 
     fn attach(&mut self, id: &str) {
-        if self.opening.is_some() {
-            return;
+        if self.request_attachment(id) {
+            self.panel = None;
         }
+    }
+
+    fn request_attachment(&mut self, id: &str) -> bool {
+        if self.opening.is_some() {
+            return false;
+        }
+        // Only a successful session change disarms a note. A rejected
+        // attach must leave the current conversation and its draft intact.
         self.opening = self.request("attach", json!({"session_id":id}));
         self.scope.expected = self.opening.map(|_| id.to_owned());
         if self.opening.is_none() {
             self.send_on_attach = false;
             self.carry_draft = false;
             self.library.reveal = None;
-            return;
+            self.threads.expand_on_attach = None;
+            return false;
         }
-        self.panel = None;
+        true
     }
     fn branch(&mut self, action: conversation::Branch) {
-        if self.locked() || !self.online || self.conversation.blocked() || self.session.is_empty() {
+        if self.locked()
+            || !self.online
+            || self.threads.inspecting()
+            || self.override_indeterminate_block
+            || self.conversation.blocked()
+            || self.session.is_empty()
+        {
             return;
         }
         self.error.clear();
@@ -340,15 +457,88 @@ impl Desktop {
         self.carry_draft = false;
     }
 
-    fn submit(&mut self) {
-        if !self.online
-            || self.locked()
-            || self.conversation.blocked()
-            || self.draft.trim().is_empty()
-        {
+    /// Manual M-06 lane: the operator chose "Force a response" on a message.
+    /// The daemon re-asks with an explicit directive; no model output is
+    /// classified and nothing in the journal is rewritten.
+    fn override_refusal(&mut self, turn: String) {
+        self.override_refusal_with(turn, None);
+    }
+
+    fn can_override(&self, turn: &str) -> bool {
+        self.online
+            && !self.threads.inspecting()
+            && !self.locked()
+            && !self.conversation.blocked()
+            && !self.override_indeterminate_block
+            && !self.session.is_empty()
+            && self.conversation.session_id() == self.session
+            && self.conversation.latest_closed_turn() == Some(turn)
+    }
+
+    fn override_refusal_with(&mut self, turn: String, note: Option<String>) {
+        if !self.can_override(&turn) {
             return;
         }
         self.error.clear();
+        let mut params = json!({"session_id": self.session, "turn_id": turn});
+        if let Some(note) = &note {
+            params["note"] = json!(note);
+        }
+        self.submitting = self.request("override_refusal", params);
+        if self.submitting.is_some() {
+            self.pending_override = None;
+            self.override_note_inflight = note;
+        }
+    }
+
+    /// Arm the note lane: the next composer submission becomes the
+    /// operator note of the override instead of a plain chat.
+    fn arm_override_note(&mut self, turn: String) {
+        if !self.can_override(&turn) {
+            return;
+        }
+        self.pending_override = Some(PendingOverride {
+            session: self.session.clone(),
+            turn,
+        });
+        self.focus = true;
+    }
+
+    fn submit(&mut self) {
+        if !self.ready_to_send() {
+            return;
+        }
+        self.error.clear();
+        if let Some(target) = self.play_target() {
+            self.submitting = self.request(
+                "chat",
+                json!({"session_id":self.session,"continue_turn":true,"turn_id":target,"text":""}),
+            );
+            return;
+        }
+        if self.conversation.busy() {
+            self.send_follow_up();
+            return;
+        }
+        // Note lane: peek, never consume-and-clear up front. The draft
+        // is cleared only when the daemon accepts the override; on an
+        // error or indeterminate ack the text stays in the composer.
+        if let Some(pending) = self.pending_override.as_ref().cloned() {
+            if pending.session != self.session || !self.can_override(&pending.turn) {
+                self.pending_override = None;
+                self.error =
+                    tr("The conversation changed. Review your draft before sending it again.")
+                        .into();
+                return;
+            }
+            let note = self.draft.trim().to_owned();
+            if note.is_empty() || note.chars().count() > 4000 {
+                self.error = tr("Operator note must be 1–4000 characters.").into();
+                return;
+            }
+            self.override_refusal_with(pending.turn, Some(note));
+            return;
+        }
         if self.session.is_empty() {
             if self.default_model().is_none() {
                 self.start_picker();
@@ -370,13 +560,13 @@ impl Desktop {
     }
     fn open_accounts(&mut self) {
         self.accounts.models.clear();
+        self.accounts.provider.clear();
+        self.accounts.catalog = false;
         self.from_picker = self.panel == Some(Panel::Models);
         self.panel = Some(Panel::Accounts);
         self.accounts.query.clear();
         self.accounts.entry = None;
-        if self.accounts.models.is_empty() {
-            self.settings(json!({"op":"status"}));
-        }
+        self.settings(json!({"op":"status"}));
     }
     fn handle_settings(&mut self, id: u64, result: Result<Value, String>) {
         let Some((expected, op)) = self.accounts.request.take() else {
@@ -389,6 +579,14 @@ impl Desktop {
         let value = match result {
             Ok(v) => v,
             Err(e) => {
+                if op == "refresh_models" {
+                    self.accounts.watch.failed();
+                    return;
+                }
+                if op == "connect" {
+                    self.accounts.catalog = false;
+                }
+                let e = preferences::settings_message(&op, &e);
                 if op == "repeat" || self.panel.is_none() {
                     self.error = e;
                     return;
@@ -397,6 +595,12 @@ impl Desktop {
                 return;
             }
         };
+        if matches!(op.as_str(), "compatible_template" | "preview_provider") {
+            if self.panel == Some(Panel::Accounts) {
+                self.accounts.provider_preview(&op, &value);
+            }
+            return;
+        }
         if op == "switch_model" {
             if let (Some(model), Some(route)) =
                 (value["model"].as_str(), value["connection_name"].as_str())
@@ -408,7 +612,8 @@ impl Desktop {
                 {
                     self.model = model.into();
                     self.route = route.into();
-                    self.accounts.models.clear();
+                    self.custom_route = value["custom_provider_id"].as_str().map(str::to_owned);
+                    self.accounts.catalog = false;
                     self.panel = None;
                     self.load_effort();
                     self.focus = true;
@@ -435,30 +640,65 @@ impl Desktop {
         }
         if let Some(fields) = value.as_object() {
             for (key, val) in fields {
-                if !matches!(key.as_str(), "models" | "notice") {
+                if !matches!(
+                    key.as_str(),
+                    "models" | "notice" | "key" | "saved_provider" | "removed_provider" | "partial"
+                ) {
                     self.accounts.info[key] = val.clone();
                 }
             }
         }
-        let notice = value["notice"].as_str().unwrap_or_default();
-        self.accounts.message = if op == "connect" && !self.session.is_empty() {
-            notice
-                .trim_end_matches("Select a model to start a fresh session.")
-                .trim_end()
-        } else {
-            notice
+        if self.panel == Some(Panel::Accounts) {
+            self.accounts.provider_saved(&op, &value);
         }
-        .into();
+        // Back or Esc can leave the catalog while it is loading. Keep the new
+        // account status, but never reopen a catalog the user has left.
+        if value["models"].is_array()
+            && !(self.panel == Some(Panel::Accounts) && self.accounts.catalog
+                || self.panel == Some(Panel::Models) && self.picker.source.is_some())
+        {
+            return;
+        }
+        self.accounts.message = preferences::settings_message(&op, {
+            let notice = value["notice"].as_str().unwrap_or_default();
+            if op == "connect" && !self.session.is_empty() {
+                notice
+                    .trim_end_matches("Select a model to start a fresh session.")
+                    .trim_end()
+            } else {
+                notice
+            }
+        });
         if let Some(models) = value["models"].as_array() {
-            if self.panel == Some(Panel::Models) {
+            let refresh = op == "refresh_models";
+            if self.panel == Some(Panel::Models)
+                || refresh
+                || (self.accounts.is_custom() && self.accounts.message.contains("Custom · "))
+            {
                 self.accounts.message.clear();
             }
+            self.accounts.watch.loaded(
+                refresh,
+                value["partial"] == true,
+                &self.accounts.models,
+                models,
+            );
             self.accounts.models = models.clone();
-            self.accounts.query.clear();
+            if !refresh {
+                self.accounts.query.clear();
+            }
         }
     }
     fn response(&mut self, id: u64, method: &str, result: Result<Value, String>) {
-        if method == "recover" {
+        if matches!(method, "queue" | "queue_cancel") {
+            self.follow_up_reply(id, method, result);
+            return;
+        }
+        if method == "subagent_thread" {
+            self.threads.receive(id, result);
+            return;
+        }
+        if method == "recover" && self.project.is_none() {
             self.recovery_reply(id, result);
             return;
         }
@@ -527,6 +767,21 @@ impl Desktop {
             }
             self.opening = None;
         }
+        if method == "recover" {
+            if self.opening != Some(id) {
+                return;
+            }
+            self.opening = None;
+            self.send_on_attach = false;
+            self.carry_draft = false;
+            match result {
+                Ok(v) if v["session_id"] == self.session => self.attach(&self.session.clone()),
+                Err(e) if e.contains("changed during review") => self.attach(&self.session.clone()),
+                Err(e) => self.error = e,
+                _ => self.error = tr("Incomplete session snapshot.").into(),
+            }
+            return;
+        }
         if method == "edit_turn" {
             self.finish_edit(result);
             return;
@@ -549,7 +804,9 @@ impl Desktop {
             }
             return;
         }
-        if method == "chat" {
+        if matches!(method, "chat" | "override_refusal") {
+            // Non-consuming mismatch guard: a stale ack must not clear
+            // the lock tracked for a newer submission.
             if self.submitting != Some(id) {
                 return;
             }
@@ -558,12 +815,27 @@ impl Desktop {
         let v = match result {
             Ok(v) => v,
             Err(e) => {
+                if method == "override_refusal" {
+                    self.override_note_inflight = None;
+                }
+                if matches!(method, "chat" | "override_refusal")
+                    && e.contains("session requires explicit recovery")
+                    && !self.session.is_empty()
+                {
+                    // A live turn can leave recovery facts after its final frame.
+                    // Refresh only. The rejected draft stays editable and unsent.
+                    self.send_on_attach = false;
+                    self.carry_draft = false;
+                    self.attach(&self.session.clone());
+                    return;
+                }
                 if method == "interrupt" {
                     self.stopping = false;
                 }
                 if matches!(method, "attach" | "new") {
                     self.scope.expected = None;
                     self.library.reveal = None;
+                    self.threads.expand_on_attach = None;
                     self.send_on_attach = false;
                     self.carry_draft = false;
                 }
@@ -573,6 +845,7 @@ impl Desktop {
         };
         match method {
             "capabilities" => {
+                self.capabilities_report = Some(v.clone());
                 self.tools = v["enabled_tools"]
                     .as_array()
                     .into_iter()
@@ -601,6 +874,7 @@ impl Desktop {
                     || !self.conversation.recovery_ui.valid_reload(id, &v)
                 {
                     self.library.reveal = None;
+                    self.threads.expand_on_attach = None;
                     self.error = tr("Incomplete session snapshot.").into();
                     return;
                 }
@@ -610,23 +884,30 @@ impl Desktop {
                     (carry && scope::fresh_conversation(&v)) || (send && self.session.is_empty()),
                 );
                 self.refresh_sessions();
-                if send {
+                if send && !self.override_indeterminate_block {
                     self.submit();
                 }
             }
-            "chat" => {
+            "chat" | "override_refusal" => {
+                let note_inflight = self.override_note_inflight.take();
+                // Both sends use the same actor receipt. Do not spend a draft
+                // until this session's durable event is confirmed.
                 if !self.conversation.accept_delivery(&self.session, &v) {
-                    // A timed-out acknowledgement is a successful RPC with
-                    // indeterminate delivery. Never erase or retry its text.
                     self.error =
-                        tr("Delivery is unconfirmed. Check the conversation before sending again.")
+                        tr("Delivery is uncertain. Reload this conversation before sending again.")
                             .into();
-                    return;
+                    self.override_indeterminate_block = true;
+                } else {
+                    // A plain override never consumes a separate draft.
+                    if method == "chat" || note_inflight.as_deref() == Some(self.draft.trim()) {
+                        self.editor = Default::default();
+                        self.draft.clear();
+                    }
+                    self.focus = true;
+                    if method == "chat" {
+                        self.refresh_sessions();
+                    }
                 }
-                self.editor = Default::default();
-                self.draft.clear();
-                self.focus = true;
-                self.refresh_sessions();
             }
             _ => {}
         }
@@ -639,9 +920,11 @@ impl Desktop {
             match notice {
                 Notice::Ready => {
                     self.online = true;
+                    self.offline = false;
                     if !self.session.is_empty() {
+                        // A reconnect is not navigation. Keep the current settings page open.
                         let sid = self.session.clone();
-                        self.attach(&sid);
+                        self.request_attachment(&sid);
                     }
                     self.settings(json!({"op":"status"}));
                     self.request("capabilities", json!({}));
@@ -658,6 +941,13 @@ impl Desktop {
                     }
                     let busy = self.conversation.busy();
                     self.conversation.frame(&value);
+                    if value["event"] == "turn_suspend"
+                        && value["session"] == self.session
+                        && busy
+                        && !self.conversation.busy()
+                    {
+                        self.attach(&self.session.clone());
+                    }
                     if value["event"] == "resync_required"
                         && value["session"] == self.session
                         && !self.session.is_empty()
@@ -674,11 +964,15 @@ impl Desktop {
                     }
                 }
                 Notice::Offline(reason) => {
+                    self.threads = Default::default();
+                    self.review = None;
                     self.conversation.offline();
                     self.stopping = false;
                     self.carry_draft = false;
                     self.online = false;
                     self.offline = true;
+                    self.capabilities_report = None;
+                    self.tools.clear();
                     self.opening = None;
                     if self.edit_draft.is_some() {
                         self.finish_edit(Err(reason));
@@ -686,6 +980,9 @@ impl Desktop {
                         self.error = reason;
                     }
                     self.submitting = None;
+                    self.pending_override = None;
+                    self.override_indeterminate_block = false;
+                    self.override_note_inflight = None;
                     self.send_on_attach = false;
                     panels::clear_key_field(ctx);
                     self.accounts = Accounts::default();
@@ -732,17 +1029,28 @@ impl eframe::App for Desktop {
         self.poll_scope(ctx);
         self.poll_import();
         self.poll_library(ctx);
+        self.poll_thread(ctx);
         self.updates.poll(ctx, self.prefs.channel);
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close
             && (self.locked() || !self.draft.is_empty() || !self.drafts.is_empty())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.cancel_picker_requests();
             self.panel = Some(Panel::Exit);
+        }
+        if self.panel == Some(Panel::Review)
+            && (!self.online || self.locked() || self.review.is_none())
+        {
+            self.panel = None;
         }
         if self.panel.is_none() {
             use keys::Action;
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            if self.threads.inspecting()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.threads.back();
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
                 self.sheet = Default::default();
                 self.panel = Some(Panel::Help);
             } else {
@@ -750,14 +1058,16 @@ impl eframe::App for Desktop {
                     Some(Action::New) => self.new_conversation(ctx),
                     Some(Action::Open) => self.change_project(ctx),
                     Some(Action::History) => self.open_library(),
-                    Some(Action::Models) if self.online => self.start_picker(),
+                    Some(Action::Models) if self.online && !self.threads.inspecting() => {
+                        self.start_picker();
+                    }
                     Some(Action::Settings) => self.panel = Some(Panel::Settings),
-                    Some(Action::Expand) => {
+                    Some(Action::Expand) if !self.threads.inspecting() => {
                         self.editor.toggle();
                         self.focus = true;
                     }
                     _ => {
-                        if self.editor.shortcut(ctx) {
+                        if !self.threads.inspecting() && self.editor.shortcut(ctx) {
                             self.focus = true;
                         }
                     }

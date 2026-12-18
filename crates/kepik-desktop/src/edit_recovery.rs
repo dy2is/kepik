@@ -36,6 +36,7 @@ impl Desktop {
             self.drafts.insert(id, text);
             self.library.sync_drafts(&self.drafts, &self.draft_scopes);
         }
+        self.pending_override = None;
         self.focus = true;
         self.send_on_attach = false;
         self.carry_draft = false;

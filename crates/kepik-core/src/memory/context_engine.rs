@@ -445,6 +445,48 @@ pub struct StaticPrefix {
 }
 
 impl StaticPrefix {
+    /// Two-seat prefix (tools + system) for the degradation floor case
+    /// where the ladder actually dropped the anchor: the rebuilt
+    /// projection must match the validated pressure view, not silently
+    /// re-seat a block the size validation excluded.
+    pub fn without_anchor(tools: &[Value], system: &str) -> Self {
+        let mut rendered: Vec<(String, String)> = tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    canonical_json(tool),
+                )
+            })
+            .collect();
+        rendered.sort();
+        let tools_text = format!(
+            "[{}]",
+            rendered
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        Self {
+            messages: vec![
+                ContextMessage {
+                    role: "system".into(),
+                    text: tools_text,
+                    ..Default::default()
+                },
+                ContextMessage {
+                    role: "system".into(),
+                    text: system.to_owned(),
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
     pub fn new(
         tools: &[Value],
         system: &str,
@@ -667,6 +709,13 @@ pub struct Projection {
     /// semantics: `set_evidence` replaces in place.
     evidence: Option<ContextMessage>,
     tail: VolatileTail,
+    /// The authoritative active-turn instruction seat, rendered AFTER the
+    /// volatile tail as the final message. Outside the tail total cap
+    /// (like evidence) but charged to the pressure estimate. It exists
+    /// only when the current turn's user instruction differs from the
+    /// anchored session objective, and it survives every fold because it
+    /// is re-derived from the journal at assembly time.
+    active_instruction: Option<ContextMessage>,
 }
 
 impl Projection {
@@ -676,6 +725,7 @@ impl Projection {
             history: Vec::new(),
             evidence: None,
             tail: VolatileTail::default(),
+            active_instruction: None,
         }
     }
 
@@ -696,6 +746,15 @@ impl Projection {
 
     pub fn evidence(&self) -> Option<&ContextMessage> {
         self.evidence.as_ref()
+    }
+
+    /// Seat (or replace in place) the single active-instruction message.
+    pub fn set_active_instruction(&mut self, message: ContextMessage) {
+        self.active_instruction = Some(message);
+    }
+
+    pub fn active_instruction(&self) -> Option<&ContextMessage> {
+        self.active_instruction.as_ref()
     }
 
     pub fn tail_mut(&mut self) -> &mut VolatileTail {
@@ -721,6 +780,9 @@ impl Projection {
             view.push(evidence.clone());
         }
         view.extend(self.tail.render());
+        if let Some(active) = &self.active_instruction {
+            view.push(active.clone());
+        }
         view
     }
 }

@@ -319,30 +319,12 @@ fn current(dir: &Path, id: &str, stamp: Stamp) -> bool {
         && Stamp::read(&path.join("events.jsonl")).is_ok_and(|m| m == stamp)
 }
 
-pub(in crate::daemon) fn is_child(id: &str, meta: &Map<String, Value>) -> bool {
-    if meta.get("subagent") == Some(&Value::Bool(true))
-        || meta.get("subagent_handle").is_some_and(Value::is_string)
-    {
-        return true;
-    }
-    // Older engine children have only a parent and a generated id. An
-    // ordinary branch also has a parent but is a conversation in its own right.
-    meta.get("parent")
-        .and_then(Value::as_str)
-        .is_some_and(|parent| {
-            let prefix: String = parent.chars().take(48).collect();
-            id.strip_prefix(&prefix)
-                .and_then(|tail| tail.strip_prefix("-sub-"))
-                .and_then(|tail| tail.rsplit_once('-'))
-                .is_some_and(|(turn, ordinal)| !turn.is_empty() && ordinal.parse::<usize>().is_ok())
-        })
-}
-
 #[derive(Clone, serde::Serialize)]
 struct Row {
     session_id: String,
     title: String,
     model: String,
+    recent_models: Vec<Value>,
     cwd: Option<String>,
     updated_at_ms: i64,
     branched: bool,
@@ -368,7 +350,7 @@ struct Conversation {
 impl Conversation {
     fn read(id: &str, journal: Journal) -> Option<Self> {
         let meta = journal.meta();
-        if is_child(id, &meta) {
+        if subagent_thread::is_child(id, &meta) {
             return None;
         }
         let cwd = if journal.is_folderless().ok()? {
@@ -402,9 +384,51 @@ impl Conversation {
         let mut title = None;
         let mut answer = None;
         let mut has_subagents = false;
+        let mut recent_models = Vec::new();
+        let mut provider = Some("");
+        let mut selected = "";
         for e in &events {
             match e.kind() {
-                Some("turn_start") => answer = None,
+                Some("meta") => {
+                    if let Some(c) = e.get("connection") {
+                        provider = match c {
+                            Value::Null => Some(""),
+                            Value::String(id)
+                                if custom::is_id(id)
+                                    || presets::find(id).is_some()
+                                    || matches!(
+                                        id.as_str(),
+                                        "chatgpt"
+                                            | "openai"
+                                            | "anthropic"
+                                            | "google"
+                                            | "openrouter"
+                                            | "compatible"
+                                    ) =>
+                            {
+                                Some(id.as_str())
+                            }
+                            _ => None,
+                        };
+                    }
+                    if let Some(m) = e.get("model").and_then(Value::as_str) {
+                        selected = m;
+                    }
+                }
+                Some("turn_start") => {
+                    answer = None;
+                    let model = e.get("model").and_then(Value::as_str).unwrap_or(selected);
+                    let Some(provider) = provider else { continue };
+                    if model.len() <= 512 && is_real_model_id(model) {
+                        recent_models.retain(|item: &Value| {
+                            item["model"] != model || item["provider"] != provider
+                        });
+                        recent_models.push(json!({"model":redact_text_serving(model),"provider":provider,"at":(e.get("ts").and_then(Value::as_f64).unwrap_or_default()*1000.) as i64}));
+                        if recent_models.len() > 12 {
+                            recent_models.remove(0);
+                        }
+                    }
+                }
                 Some("user") => {
                     answer = None;
                     if let Some(text) = message_text(e) {
@@ -448,15 +472,7 @@ impl Conversation {
                     }
                 }
                 Some("subagent_spawn") => {
-                    has_subagents |= e
-                        .get("child_session_id")
-                        .or_else(|| e.get("session_id"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|child| {
-                            !child.is_empty()
-                                && child != id
-                                && e.get("session_id").is_none_or(|v| v == child)
-                        });
+                    has_subagents |= subagent_thread::child_id(e).is_some_and(|child| child != id);
                 }
                 _ => {}
             }
@@ -471,6 +487,7 @@ impl Conversation {
                 session_id: id.to_owned(),
                 title: title?,
                 model,
+                recent_models,
                 cwd,
                 updated_at_ms: (ts * 1000.) as i64,
                 branched: parent.is_some(),
@@ -511,6 +528,13 @@ impl Conversation {
             + self.row.title.capacity()
             + self.row.session_id.capacity()
             + self.row.model.capacity()
+            + self.row.recent_models.capacity() * std::mem::size_of::<Value>()
+            + self
+                .row
+                .recent_models
+                .iter()
+                .map(|m| 1024 + m["model"].as_str().map_or(0, str::len))
+                .sum::<usize>()
             + self.row.cwd.as_ref().map_or(0, String::capacity)
             + self.messages.capacity() * std::mem::size_of::<MessageText>()
             + self
@@ -627,6 +651,28 @@ mod tests {
         d.settings_request(&json!({"control":"test-ui","op":"library","query":query}))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recent_models_keep_the_route_per_actual_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let route = "custom-0123456789abcdef0123456789abcdef";
+        let mut j = start(
+            home.path(),
+            "recent",
+            json!({"cwd":"/project","connection":route,"model":"demo"}),
+        );
+        j.emit("turn_start", json!({"turn_id":"t","model":"demo"}))
+            .unwrap();
+        j.emit("user", json!({"text":"test"})).unwrap();
+        j.emit("turn_end", json!({"turn_id":"t","reason":"done"}))
+            .unwrap();
+        j.emit("meta", json!({"model":"unused","connection":"openai"}))
+            .unwrap();
+        let row = Conversation::read("recent", j).unwrap().row;
+        assert_eq!(row.recent_models.len(), 1);
+        assert_eq!(row.recent_models[0]["provider"], route);
+        assert_eq!(row.recent_models[0]["model"], "demo");
     }
 
     #[tokio::test]

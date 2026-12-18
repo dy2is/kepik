@@ -15,7 +15,9 @@ mod contract {
     include!(concat!(env!("OUT_DIR"), "/contract.rs"));
 }
 
+pub mod command;
 pub mod search;
+mod subagent_name;
 pub mod subagents;
 
 /// The one prefix that registers every quality journal kind. The journal,
@@ -24,10 +26,32 @@ pub mod subagents;
 /// context or a lifecycle comparison.
 pub const QUALITY_KIND_PREFIX: &str = "quality_";
 
+/// A fixed account destination. Error messages never supply navigation URLs.
+pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+pub const CHATGPT_USAGE_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+
+/// Account or spending limits reported by a provider. Match only a structured
+/// code, never free-form error text or a temporary rate limit.
+pub fn is_provider_usage_limit(code: &str) -> bool {
+    matches!(
+        code,
+        "api_key_spend_limit_exceeded"
+            | "credit_balance_exhausted"
+            | "openrouter_credits"
+            | "insufficient_quota"
+            | "organization_spend_limit_exceeded"
+            | "organization_usage_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | CHATGPT_USAGE_LIMIT
+            | "usage_limit_reached"
+    )
+}
+
 pub use contract::{
     NATIVE_JOURNAL_ROLE, PROTOCOL, PROVIDER_ARTIFACT_SCHEMA_VERSION, QUEUE_FEATURE, SCHEMA_VERSION,
     STORAGE_CONTRACT,
 };
+pub use subagent_name::subagent_name;
 pub use subagents::{
     find_lease_conflicts, normalize_lease_prefix, normalized_prefix_covers,
     normalized_prefixes_overlap, EvidenceKind, EvidenceRef, LineRange, ReportConfidence,

@@ -978,6 +978,8 @@ impl NativeJournal {
         for event in prefix.iter().filter(|event| event.kind == "meta") {
             metadata.extend(event.payload.clone());
         }
+        // A branch inherits the route, never a retired account fingerprint.
+        metadata.remove("connection_identity");
         let parent_cwd = metadata
             .get("cwd")
             .and_then(Value::as_str)
@@ -2688,7 +2690,7 @@ pub fn verify_native_session(
     Ok(verification)
 }
 
-/// Migrate the complete personal Kern root into a new Rust-native root.
+/// Migrate the complete personal Kepik root into a new Rust-native root.
 ///
 /// The source is never removed or modified. Existing native destinations are
 /// refused. Known runtime locks and settled SQLite sidecars are skipped;
@@ -2703,13 +2705,13 @@ pub fn migrate_root(
     if !source.is_dir() {
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            "source Kern root is not a directory",
+            "source Kepik root is not a directory",
         ));
     }
     if fs::symlink_metadata(destination).is_ok() {
         return Err(io::Error::new(
             ErrorKind::AlreadyExists,
-            "native Kern root already exists",
+            "native Kepik root already exists",
         ));
     }
     let source = &fs::canonicalize(source)?;
@@ -2916,7 +2918,7 @@ pub fn migrate_root(
     Ok(manifest)
 }
 
-/// Explicit, idempotent staging for a complete Kern root. The legacy root is
+/// Explicit, idempotent staging for a complete Kepik root. The legacy root is
 /// never modified. Reuse is permitted only when the manifest's source-tree
 /// fingerprint still matches, preventing a stale staged copy from quietly
 /// becoming an authority after any source state changed.
@@ -3411,7 +3413,7 @@ fn source_tree_sha256(root: &Path) -> io::Result<String> {
     if !root.is_dir() {
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            "source Kern root is not a directory",
+            "source Kepik root is not a directory",
         ));
     }
     let mut files = Vec::new();
@@ -3891,7 +3893,7 @@ mod tests {
             .iter()
             .find(|event| event.kind == "assistant")
             .unwrap();
-        assert_eq!(assistant.payload["text"], "leak [redacted-by-kern]");
+        assert_eq!(assistant.payload["text"], "leak [redacted-by-kepik]");
     }
 
     #[test]
@@ -4605,6 +4607,8 @@ mod tests {
             Map::from_iter([
                 ("cwd".into(), Value::String("/workspace".into())),
                 ("model".into(), Value::String("first".into())),
+                ("connection".into(), Value::String("chatgpt".into())),
+                ("connection_identity".into(), Value::String("legacy".into())),
             ]),
         )
         .unwrap();
@@ -4648,6 +4652,10 @@ mod tests {
         parent.append("subagent_spawn", Map::new()).unwrap();
         let before = fs::read(&parent.path).unwrap();
         let child = parent.fork("child", Some(boundary)).unwrap();
+        assert_eq!(child.metadata()["connection"], "chatgpt");
+        assert!(!child.events()[0]
+            .payload
+            .contains_key("connection_identity"));
         assert_eq!(
             child.metadata()["model"],
             "first",

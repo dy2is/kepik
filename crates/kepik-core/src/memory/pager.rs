@@ -37,6 +37,8 @@
 //! * The window-scaled retention budget is the D4 intentional difference owned
 //!   by `context_budget::ToolRetentionBudget` (F4a); this port consumes a
 //!   `tool_budget` value and reproduces the fixed-budget parity floor exactly.
+//! * Native tool receipts retain the full budgeted body. Identical read
+//!   and discovery observations share the newest copy within the cutoff.
 
 use std::collections::{HashMap, HashSet};
 
@@ -85,6 +87,10 @@ pub struct MaterializeInputs<'a> {
     /// The volatile `<work-state>` block (F3 `render_state` + wrapper). Seated
     /// LAST when an anchor is present (the default `last` layout).
     pub slate: Option<&'a str>,
+    /// Call ids whose bodies must survive this materialization. The caller
+    /// distinguishes recovered pages from inputs needed to reapply a
+    /// journaled economic clearance during the subsequent pressure pass.
+    pub protected_call_ids: std::collections::HashSet<String>,
 }
 
 /// One projected IR message (`{role, text, tool_calls?, tool_call_id?, media?}`).
@@ -102,6 +108,11 @@ pub struct PagerMessage {
     pub thinking: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_signature: Option<String>,
+    /// Provenance: true only for messages materialized from genuine
+    /// journal `user` rows (never synthetic pager seats, which also
+    /// carry role `user`). Skipped on the wire.
+    #[serde(skip)]
+    pub user_row: bool,
 }
 
 impl PagerMessage {
@@ -137,7 +148,7 @@ fn kind(ev: &Value) -> &str {
 fn ev_n(ev: &Value, index: usize) -> u64 {
     ev.get("n").and_then(Value::as_u64).unwrap_or(index as u64)
 }
-fn text_of(ev: &Value) -> &str {
+pub(crate) fn text_of(ev: &Value) -> &str {
     ev.get("text").and_then(Value::as_str).unwrap_or("")
 }
 fn char_len(text: &str) -> u64 {
@@ -145,6 +156,27 @@ fn char_len(text: &str) -> u64 {
 }
 pub(crate) fn truncate_chars(text: &str, cap: usize) -> String {
     text.chars().take(cap).collect()
+}
+
+/// Head+tail truncation for episode prose: the digest's forced latest
+/// instructions sit at the END of the chronological selection, so a
+/// head-only cut at the inline cap would evict exactly the rows the
+/// digest reserved space for. Total stays within `cap` chars.
+pub(crate) fn truncate_head_tail_chars(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_owned();
+    }
+    let marker = " …[elided]… ";
+    let budget = cap.saturating_sub(marker.chars().count());
+    // 40/60 split: the tail must reliably hold the digest's forced
+    // latest-instruction lines (<= ~270 chars each) plus the minimal
+    // ledger footer appended after them in the projected prose.
+    let head = budget * 2 / 5;
+    let tail = budget - head;
+    let total = text.chars().count();
+    let head_text: String = text.chars().take(head).collect();
+    let tail_text: String = text.chars().skip(total - tail).collect();
+    format!("{head_text}{marker}{tail_text}")
 }
 /// Python `str(float)`: shortest round-trip digits, fixed notation for
 /// decimal exponents `-4 <= e10 < 16`, scientific otherwise, with the
@@ -485,6 +517,23 @@ pub const MARK_CLEARED: &str = "Old tool result content cleared";
 /// default `min_chars`).
 pub const MICRO_COMPACT_MIN_CHARS: usize = 240;
 
+/// Structural non-evictability shared by the pager passes and the
+/// protected-set estimator: bodies at/below the clear floor, bodies
+/// already rendered as pointers (re-clearing them would spill a
+/// pointer), and bodies too small for a placeholder to ever earn its
+/// keep under the ratio gate (~480 chars is the practical floor).
+pub fn body_structurally_unclearable(text: &str, min_chars: usize) -> bool {
+    // The effective floor is max(min_chars, 480): below ~480 chars the
+    // placeholder (path + head + digest + recovery hint) cannot satisfy
+    // the pager's CLEAR_MIN_RATIO gate, so such bodies are never
+    // actually clearable. Mutualized here so the protected-set
+    // estimator and the pager agree exactly.
+    text.chars().count() <= min_chars.max(480)
+        || text.contains(MARK_CLEARED)
+        || text.contains("[old tool result cleared:")
+        || text.starts_with("[identical to tool result #")
+}
+
 fn source_echo_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -676,7 +725,12 @@ pub fn digest_suffix(verdicts: &[String]) -> String {
 pub struct MicroCompactResult {
     pub cleared: usize,
     pub cleared_chars: u64,
+    pub placeholder_chars: u64,
     pub first_cleared: Option<usize>,
+    /// Call ids cleared by this pass, in view order (economic selection
+    /// journaling reads these; empty for the historical pass consumers
+    /// that only aggregate counts).
+    pub cleared_call_ids: Vec<String>,
 }
 
 /// Python `int()` for the journal's numeric shapes.
@@ -717,6 +771,82 @@ pub fn micro_compact(
     protect_n: i64,
     min_chars: usize,
 ) -> MicroCompactResult {
+    micro_compact_inner(
+        msgs,
+        events,
+        scratch,
+        protect_n,
+        min_chars,
+        None,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+    )
+}
+
+/// Historic clearing with an explicit protection set (the physical
+/// pressure pass): every eligible unprotected body clears, exactly like
+/// [`micro_compact`], but protected call ids are always kept inline.
+pub fn micro_compact_protected(
+    msgs: &mut [PagerMessage],
+    events: &[Value],
+    scratch: &dyn ScratchWriter,
+    protect_n: i64,
+    min_chars: usize,
+    protected_ids: &std::collections::HashSet<String>,
+) -> MicroCompactResult {
+    micro_compact_inner(
+        msgs,
+        events,
+        scratch,
+        protect_n,
+        min_chars,
+        None,
+        &std::collections::HashSet::new(),
+        protected_ids,
+    )
+}
+
+/// Economic variant: clear eligible bodies oldest-first until the total
+/// message text (UTF-8 bytes — the unit the pressure estimator prices)
+/// fits `stop_total_bytes` (or candidates run out). Bodies whose call_id
+/// is in `forced` (the previously journaled economic selection) are
+/// always re-cleared, so the selection is stable across assemblies and
+/// only extends when the already-compacted projection re-crosses the
+/// trigger — the hysteresis the assembly layer relies on.
+#[allow(clippy::too_many_arguments)]
+pub fn micro_compact_to_target(
+    msgs: &mut [PagerMessage],
+    events: &[Value],
+    scratch: &dyn ScratchWriter,
+    protect_n: i64,
+    min_chars: usize,
+    stop_total_bytes: u64,
+    forced: &std::collections::HashSet<String>,
+    protected_ids: &std::collections::HashSet<String>,
+) -> MicroCompactResult {
+    micro_compact_inner(
+        msgs,
+        events,
+        scratch,
+        protect_n,
+        min_chars,
+        Some(stop_total_bytes),
+        forced,
+        protected_ids,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn micro_compact_inner(
+    msgs: &mut [PagerMessage],
+    events: &[Value],
+    scratch: &dyn ScratchWriter,
+    protect_n: i64,
+    min_chars: usize,
+    stop_total_bytes: Option<u64>,
+    forced: &std::collections::HashSet<String>,
+    protected_ids: &std::collections::HashSet<String>,
+) -> MicroCompactResult {
     let mut result = MicroCompactResult::default();
     if protect_n <= 0 || msgs.is_empty() {
         return result;
@@ -729,11 +859,15 @@ pub fn micro_compact(
             continue;
         }
         let cid = py_display(ev.get("call_id"));
-        let name = if truthy(ev.get("name")) {
-            py_display(ev.get("name"))
-        } else {
-            "?".to_owned()
-        };
+        // Native rows carry the tool under `tool` on BOTH the action and
+        // the receipt; legacy rows use `name`. Resolve `name` then `tool`
+        // for every row kind, so the action-installed info entry (which
+        // shadows the later receipt) never degrades to `?`.
+        let name_field = ev
+            .get("name")
+            .filter(|v| truthy(Some(v)))
+            .or_else(|| ev.get("tool").filter(|v| truthy(Some(v))));
+        let name = name_field.map_or_else(|| "?".to_owned(), |v| py_display(Some(v)));
         match kind(ev) {
             "action" => {
                 let args = if truthy(ev.get("arguments")) {
@@ -749,6 +883,7 @@ pub fn micro_compact(
             _ => {}
         }
     }
+    let mut total_bytes: u64 = msgs.iter().map(|m| m.text.len() as u64).sum();
     for (index, message) in msgs.iter_mut().enumerate() {
         if message.role != "tool" {
             continue;
@@ -765,15 +900,25 @@ pub fn micro_compact(
         if *n >= protect_n {
             continue;
         }
+        // Enriched/media results and recently recovered bodies are never
+        // evicted: their intact re-rendering is not guaranteed by a
+        // text placeholder, and just-recovered content is working set.
+        if message.media.is_some() || protected_ids.contains(&cid) {
+            continue;
+        }
         let text = message.text.clone();
         let text_chars = text.chars().count();
         // A body that is already a pointer (eviction / dedup collapse) has no
         // bulk left to save: clearing it again would spill the pointer.
-        if text_chars <= min_chars
-            || text.contains(MARK_CLEARED)
-            || text.contains("[old tool result cleared:")
-            || text.starts_with("[identical to tool result #")
-        {
+        if body_structurally_unclearable(&text, min_chars) {
+            continue;
+        }
+        // Economic stop: once at/under the byte target, only bodies from
+        // the previously journaled selection (forced) still clear — new
+        // evictions wait until the compacted projection re-crosses the
+        // trigger. This is the hysteresis the assembly layer relies on.
+        let forced_clear = forced.contains(&cid);
+        if !forced_clear && stop_total_bytes.is_some_and(|stop| total_bytes <= stop) {
             continue;
         }
         let tag = format!("t{n}");
@@ -793,7 +938,7 @@ pub fn micro_compact(
         }
         placeholder.push_str(&format!(
             " — {} bytes -> {path}. Head: {}. ",
-            thousands(text_chars as u64),
+            thousands(text.len() as u64),
             python_repr(&head)
         ));
         placeholder.push_str(&digest_suffix(&verdict_digest(&text)));
@@ -801,7 +946,8 @@ pub fn micro_compact(
             " read(path='{path}', offset=1, limit=400) brings any part back.]"
         ));
         // h194-n: clearing must EARN its keep; strict `>` and char lengths.
-        if (placeholder.chars().count() as f64) > (text_chars as f64) * CLEAR_MIN_RATIO {
+        let placeholder_chars = placeholder.chars().count() as u64;
+        if (placeholder_chars as f64) > (text_chars as f64) * CLEAR_MIN_RATIO {
             continue;
         }
         if result.first_cleared.is_none() {
@@ -809,6 +955,11 @@ pub fn micro_compact(
         }
         result.cleared += 1;
         result.cleared_chars += text_chars as u64;
+        result.placeholder_chars += placeholder_chars;
+        result.cleared_call_ids.push(cid.clone());
+        total_bytes = total_bytes
+            .saturating_sub(text.len() as u64)
+            .saturating_add(placeholder.len() as u64);
         *message = PagerMessage::tool(&cid, placeholder);
     }
     result
@@ -1014,6 +1165,34 @@ fn episode_field(value: Option<&Value>) -> String {
 
 /// `_episode_prose` (`pager.py:316-357`): render kern's episode JSON blob as
 /// readable prose; a non-episode payload passes through verbatim.
+/// The ledger footer line episode_prose appends (empty when no ledger
+/// array is populated). Shared with the digest producer so its
+/// inline-cap reserve counts the REAL footer, not an approximation.
+pub(crate) fn episode_ledger_footer(ledger: &Value) -> String {
+    let Some(led) = ledger.as_object() else {
+        return String::new();
+    };
+    let mut keys: Vec<&String> = led.keys().collect();
+    keys.sort();
+    let counts: Vec<String> = keys
+        .iter()
+        .filter_map(|k| {
+            led[*k]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .map(|a| format!("{} {}", a.len(), k))
+        })
+        .collect();
+    if counts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "(structured facts folded into work-state: {})",
+            counts.join(", ")
+        )
+    }
+}
+
 fn episode_prose(raw: &str) -> String {
     let data: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
@@ -1051,24 +1230,9 @@ fn episode_prose(raw: &str) -> String {
             }
         }
     }
-    if let Some(led) = obj.get("ledger").and_then(Value::as_object) {
-        let mut keys: Vec<&String> = led.keys().collect();
-        keys.sort();
-        let counts: Vec<String> = keys
-            .iter()
-            .filter_map(|k| {
-                led[*k]
-                    .as_array()
-                    .filter(|a| !a.is_empty())
-                    .map(|a| format!("{} {}", a.len(), k))
-            })
-            .collect();
-        if !counts.is_empty() {
-            lines.push(format!(
-                "(structured facts folded into work-state: {})",
-                counts.join(", ")
-            ));
-        }
+    let footer = episode_ledger_footer(obj.get("ledger").unwrap_or(&Value::Null));
+    if !footer.is_empty() {
+        lines.push(footer);
     }
     let joined = lines.join("\n");
     if joined.is_empty() {
@@ -1120,6 +1284,99 @@ pub fn cutoff_n(events: &[Value]) -> u64 {
     episode_cutoff
 }
 
+const REPEATED_OBSERVATION: &str = "[Same observation repeated later. Earlier copy omitted.]";
+
+fn native_result(ev: &Value) -> bool {
+    ev["protocol"] == crate::tools::model::TOOL_RESULT_PROTOCOL
+}
+
+/// Only shorten an old *observation*, never a new receipt. Compare the
+/// complete served text (including the path/range), not a fingerprint of
+/// the arguments. Newest wins even after the first copy leaves the window.
+fn observation(ev: &Value) -> Option<(&str, &str)> {
+    let tool = ev["tool"].as_str()?;
+    let text = text_of(ev);
+    (native_result(ev)
+        && matches!(tool, "read" | "mcp_search")
+        && matches!(ev["status"].as_str(), Some("succeeded" | "slate"))
+        && text.len() >= 200
+        && !truthy(ev.get("media")))
+    .then_some((tool, text))
+}
+
+/// Keep a contiguous prefix of a numbered file page under pressure. A
+/// head/tail splice with the original next offset skips the missing middle.
+fn shortened_result(ev: &Value, limit: u64) -> String {
+    let text = text_of(ev);
+    if !native_result(ev) || char_len(text) <= BIG as u64 {
+        return squash(text);
+    }
+    if ev["tool"] == "mcp_search" {
+        // Preserve the inventory even if a large schema will not fit.
+        // Never splice two halves of JSON into a fictitious tool schema.
+        if text.len() <= 256 * 1024 {
+            if let Ok(mut catalog) = serde_json::from_str::<Value>(text) {
+                if let Some(tools) = catalog.get_mut("tools").and_then(Value::as_array_mut) {
+                    for tool in tools {
+                        if let Some(fields) = tool.as_object_mut() {
+                            fields.retain(|key, _| matches!(key.as_str(), "name" | "server"));
+                        }
+                    }
+                    catalog["schemas_omitted"] = Value::Bool(true);
+                    let compact = catalog.to_string();
+                    if compact.len() <= BIG {
+                        return compact;
+                    }
+                }
+            }
+        }
+    }
+    // Redaction can change line counts. Keep its original notice and
+    // avoid inferring a continuation from redacted text.
+    if ev["tool"] != "read"
+        || !ev["meta"]["redacted"].is_null()
+        || !matches!(ev["status"].as_str(), Some("succeeded" | "slate"))
+    {
+        return squash(text);
+    }
+    let Some((lo, hi, _)) = crate::tools::fs::read_range(text) else {
+        return squash(text);
+    };
+    let footer = crate::tools::redact::UNTRUSTED_FOOTER;
+    let footer = if text.ends_with(footer) { footer } else { "" };
+    let mut lines = text.lines();
+    let mut prefix = lines.next().unwrap_or_default().to_owned();
+    let mut remaining = limit
+        .max((HEAD + TAIL) as u64)
+        .saturating_sub(char_len(&prefix) + 100 + char_len(footer));
+    for line_no in lo..=hi {
+        let Some(line) = lines.next() else { break };
+        let cost = char_len(line) + 1;
+        if cost > remaining {
+            if line_no == lo {
+                // A single line may itself exceed the window. Do not send
+                // the model back to that same offset in an endless loop.
+                return format!(
+                    "{}\n[Line {lo} exceeds the display budget. Narrow the search with grep.]",
+                    squash(text)
+                );
+            }
+            if let Some((header, _)) = prefix.split_once('\n') {
+                if let Some(start) = header.strip_suffix(&format!("-{hi})")) {
+                    prefix.replace_range(start.len()..header.len(), &format!("-{})", line_no - 1));
+                }
+            }
+            return format!(
+                "{prefix}\n[Context shortened before line {line_no}. Next offset: {line_no}]{footer}"
+            );
+        }
+        remaining -= cost;
+        prefix.push('\n');
+        prefix.push_str(line);
+    }
+    squash(text)
+}
+
 /// Pure port of `pager.materialize` (`pager.py:1028-1328`). Render-only: the
 /// journal events are never mutated; offloaded bodies get verified content-
 /// addressed scratch pointers before replacement; a failed spill keeps the body
@@ -1144,10 +1401,23 @@ pub fn materialize(
         .map(|(i, _)| i)
         .collect();
     let tb = tool_budget.unwrap_or(RECENT_TOOL_BUDGET);
+    let mut latest = HashSet::new();
+    let mut duplicates = HashSet::new();
     let sizes_newest_first: Vec<u64> = tool_result_idx
         .iter()
         .rev()
-        .map(|&i| char_len(text_of(&events[i])))
+        .map(|&i| {
+            if observation(&events[i]).is_some_and(|key| !latest.insert(key))
+                && !events[i]["call_id"]
+                    .as_str()
+                    .is_some_and(|id| inputs.protected_call_ids.contains(id))
+            {
+                duplicates.insert(i);
+                char_len(REPEATED_OBSERVATION)
+            } else {
+                char_len(text_of(&events[i]))
+            }
+        })
         .collect();
     let plan = select_inline_tool_results(&sizes_newest_first, tb);
     // plan indices are newest-first (0 == newest); map back to event indices.
@@ -1230,7 +1500,7 @@ pub fn materialize(
             .collect();
         let mut block_lines: Vec<String> = Vec::new();
         if let Some(ep) = ranked.first() {
-            let body = truncate_chars(&episode_prose(text_of(ep)), EPISODE_INLINE_CAP);
+            let body = truncate_head_tail_chars(&episode_prose(text_of(ep)), EPISODE_INLINE_CAP);
             block_lines.push(format!(
                 "[{}:{}] {} [source: {}]",
                 py_display(ep.get("start")),
@@ -1261,8 +1531,16 @@ pub fn materialize(
         }
         match kind(ev) {
             "compact" => continue,
+            "subagent_message" if ev["direction"] == "received" => {
+                if let (Some(from), Some(text)) = (ev["from_name"].as_str(), ev["text"].as_str()) {
+                    msgs.push(PagerMessage::user(
+                        crate::engine::subagent_messages::quoted(from, text),
+                    ));
+                }
+            }
             "user" => {
                 let mut m = PagerMessage::user(text_of(ev));
+                m.user_row = true;
                 if let Some(media) = ev.get("media").filter(|v| py_truthy(v)) {
                     m.media = Some(media.clone());
                 }
@@ -1301,6 +1579,7 @@ pub fn materialize(
                                 for (k, v) in o {
                                     if !k.starts_with('_')
                                         && k != "kern_error"
+                                        && k != "kepik_error"
                                         && k != "provider_id"
                                     {
                                         obj.insert(k.clone(), v.clone());
@@ -1336,8 +1615,24 @@ pub fn materialize(
             "tool_result" => {
                 let text = text_of(ev);
                 let cid = ev.get("call_id").and_then(Value::as_str).unwrap_or("");
-                let rh = rhash(text);
-                if !rh.is_empty() && seen_result_hashes.contains_key(&rh) {
+                // Enriched results keep their media payload: never folded
+                // into a dedup stub or placeholder that would drop it.
+                // (Transport of media itself is a provider-layer limit;
+                // preservation here is about the projected IR.)
+                let enriched = ev.get("media").is_some_and(py_truthy);
+                let protected = inputs.protected_call_ids.contains(cid);
+                if duplicates.contains(&i) && !enriched {
+                    msgs.push(PagerMessage::tool(cid, REPEATED_OBSERVATION.to_owned()));
+                    continue;
+                }
+                // Independent effects and errors need their own receipts.
+                let rh = if native_result(ev) {
+                    String::new()
+                } else {
+                    rhash(text)
+                };
+                if !enriched && !protected && !rh.is_empty() && seen_result_hashes.contains_key(&rh)
+                {
                     let first_n = seen_result_hashes[&rh];
                     msgs.push(PagerMessage::tool(
                         cid,
@@ -1352,9 +1647,19 @@ pub fn materialize(
                 // THIS pass (keep_inline branch + small-body else branch), NEVER
                 // in the eviction branch — the pointer-to-pointer livelock fix
                 // (pager.py:1228-1237, 1294-1295).
-                if keep_inline.contains(&i) {
-                    let mut out_text = squash(text);
-                    if char_len(text) > BIG as u64 {
+                // Enriched/media results keep their media payload: route
+                // them through the inline branch (media attached below)
+                // instead of placeholder eviction that would drop it.
+                if keep_inline.contains(&i) || enriched || protected {
+                    // Paging the oversized newest item must not shorten a
+                    // different, recovered page or change a prior spill's hash.
+                    let full = native_result(ev) && (!plan.newest_guard_applied || protected);
+                    let mut out_text = if full {
+                        text.to_owned()
+                    } else {
+                        shortened_result(ev, tb)
+                    };
+                    if !full && char_len(text) > BIG as u64 {
                         // A returned path is only a pointer after the writer
                         // proves that the complete UTF-8 body is stored. The
                         // eviction path already uses this gate; using the raw
@@ -1382,7 +1687,7 @@ pub fn materialize(
                     // body inline (fail-open — the dangling-pointer deadlock guard).
                     match spill_verified(scratch, &format!("t{n}"), text) {
                         None => {
-                            let mut out_text = squash(text);
+                            let mut out_text = shortened_result(ev, 0);
                             if let Some(cov) = ev.get("coverage").filter(|v| py_truthy(v)) {
                                 out_text.push_str(&format!("\n[{}]", py_display(Some(cov))));
                             }
@@ -1391,7 +1696,7 @@ pub fn materialize(
                         }
                         Some(path) => {
                             let head = collapse_whitespace(&truncate_chars(text, 140));
-                            let name = match ev.get("name") {
+                            let name = match ev.get("name").or_else(|| ev.get("tool")) {
                                 None => "?".to_owned(),
                                 Some(v) => py_display(Some(v)),
                             };
@@ -1608,6 +1913,149 @@ mod tests {
         }
     }
 
+    fn native_exchange(n: u64, tool: &str, body: &str) -> [Value; 2] {
+        let id = format!("c{n}");
+        [
+            serde_json::json!({"n":n,"kind":"assistant","tool_calls":[{"id":id,"name":tool,"arguments":{}}]}),
+            serde_json::json!({"n":n+1,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,"tool":tool,"call_id":id,"status":"succeeded","text":body}),
+        ]
+    }
+
+    fn projected_tools(events: &[Value], budget: u64) -> Vec<String> {
+        materialize(
+            events,
+            &FailingScratch,
+            Some(budget),
+            &MaterializeInputs::default(),
+        )
+        .into_iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.text)
+        .collect()
+    }
+
+    #[test]
+    fn native_tool_memory_keeps_one_complete_recent_copy() {
+        let body = format!(
+            "file  (3 lines, showing 1-3)\n    1\t{}\n    2\tMIDDLE\n    3\t{}",
+            "a".repeat(2700),
+            "b".repeat(2600)
+        );
+        let mut events = native_exchange(1, "read", &body).to_vec();
+        events.extend(native_exchange(3, "exec", "ok"));
+        events.extend(native_exchange(5, "read", &body));
+        let tools = projected_tools(&events, 5600);
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0], REPEATED_OBSERVATION);
+        assert_eq!(tools[1], "ok");
+        assert!(tools[2].contains("MIDDLE"));
+        assert_eq!(tools[2], body);
+        let changed = body.replace("MIDDLE", "UPDATE");
+        events.extend(native_exchange(7, "read", &changed));
+        let tools = projected_tools(&events, 15000);
+        assert_eq!(tools[2], body);
+        assert_eq!(tools[3], changed);
+        // No reference outside the fold, or to an identical effect result.
+        events.push(serde_json::json!({"kind":"compact","n":9,"upto_n":5}));
+        events.extend(native_exchange(10, "exec", &changed));
+        assert_eq!(
+            projected_tools(&events, 20000),
+            [body, changed.clone(), changed]
+        );
+    }
+
+    #[test]
+    fn recovered_read_survives_a_duplicate_and_an_oversized_newest_page() {
+        let body = format!(
+            "doc  (3 lines, showing 1-3)\n    1\t{}\n    2\tmiddle\n    3\t{}",
+            "a".repeat(2200),
+            "b".repeat(2200)
+        );
+        let mut events = native_exchange(1, "read", &body).to_vec();
+        events.extend(native_exchange(3, "read", &body));
+        let inputs = MaterializeInputs {
+            protected_call_ids: HashSet::from(["c1".to_owned()]),
+            ..Default::default()
+        };
+        for budget in [0, 10_000] {
+            let messages = materialize(&events, &FailingScratch, Some(budget), &inputs);
+            assert_eq!(messages[1].tool_call_id.as_deref(), Some("c1"));
+            assert_eq!(messages[1].text, body);
+            assert_eq!(messages[3].tool_call_id.as_deref(), Some("c3"));
+            if budget == 0 {
+                assert!(messages[3].text.contains("Next offset:"));
+            } else {
+                assert_eq!(messages[3].text, body);
+            }
+        }
+        let ordinary = projected_tools(&events, 10_000);
+        assert_eq!(ordinary[0], REPEATED_OBSERVATION);
+        assert_eq!(ordinary[1], body);
+    }
+
+    #[test]
+    fn native_tool_memory_pages_oversized_reads_at_the_first_missing_line() {
+        let mut body = "demo  (120 lines, showing 1-120)".to_owned();
+        for n in 1..=120 {
+            body.push_str(&format!("\n{n:>5}\t{}", "é".repeat(82)));
+        }
+        let events = native_exchange(1, "read", &body);
+        for budget in [0, 5000] {
+            let tools = projected_tools(&events, budget);
+            let page = &tools[0];
+            assert!(char_len(page) <= budget.max(3000));
+            let (prefix, note) = page.rsplit_once('\n').unwrap();
+            let next = prefix.lines().count();
+            assert!(note.ends_with(&format!("Next offset: {next}]")));
+            assert!(body
+                .lines()
+                .skip(1)
+                .take(next - 1)
+                .eq(prefix.lines().skip(1)));
+            assert_eq!(
+                crate::tools::fs::read_range(prefix),
+                Some((1, next - 1, 120))
+            );
+            assert!(next < 120);
+        }
+    }
+
+    #[test]
+    fn native_tool_memory_preserves_the_untrusted_boundary_when_paging() {
+        let footer = crate::tools::redact::UNTRUSTED_FOOTER;
+        let body = format!(
+            "demo  (2 lines, showing 1-2)\n    1\t{}\n    2\t{}{footer}",
+            "a".repeat(2200),
+            "b".repeat(2900)
+        );
+        let events = native_exchange(1, "read", &body);
+        let short = &projected_tools(&events, 0)[0];
+        assert!(short.contains("Next offset: 2"));
+        assert!(short.ends_with(footer));
+        let mut redacted = events;
+        redacted[1]["meta"] = serde_json::json!({"redacted":"secret-marked"});
+        assert_eq!(projected_tools(&redacted, 0)[0], squash(&body));
+    }
+
+    #[test]
+    fn native_tool_memory_keeps_mcp_schemas_or_a_valid_inventory() {
+        let body = serde_json::json!({"total_matched":3,"tools":[
+            {"server":"x","name":"one","description":"a".repeat(4700)},
+            {"server":"x","name":"middle","inputSchema":{"type":"object"}},
+            {"server":"x","name":"three","description":"b".repeat(4700)}
+        ]})
+        .to_string();
+        let events = native_exchange(1, "mcp_search", &body);
+        assert_eq!(projected_tools(&events, 12000), [body]);
+        let compact: Value = serde_json::from_str(&projected_tools(&events, 0)[0]).unwrap();
+        assert_eq!(compact["schemas_omitted"], true);
+        assert_eq!(compact["tools"][1]["name"], "middle");
+        assert!(compact["tools"][1].get("inputSchema").is_none());
+        let malformed = serde_json::json!(["x".repeat(5000)]).to_string();
+        let other = native_exchange(1, "mcp_search", &malformed);
+        assert_eq!(projected_tools(&other, 0)[0], squash(&malformed));
+    }
+
     fn events_from(json_text: &str) -> Vec<Value> {
         serde_json::from_str(json_text).unwrap()
     }
@@ -1736,6 +2184,7 @@ mod tests {
         let inputs1 = MaterializeInputs {
             anchor: Some(&anchor1),
             slate: Some(&slate1),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let view1 = materialize(&events1, &scratch, None, &inputs1);
         assert_eq!(
@@ -1747,6 +2196,7 @@ mod tests {
         let inputs2 = MaterializeInputs {
             anchor: Some(&anchor2),
             slate: Some(&slate2),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let view2 = materialize(&events2, &scratch, None, &inputs2);
         assert_eq!(
@@ -1962,6 +2412,7 @@ mod tests {
         let inputs = MaterializeInputs {
             anchor: Some(&anchor),
             slate: Some(&slate),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let view = materialize(&events, &scratch, None, &inputs);
         assert_eq!(view_value(&view), expected, "episode/compact cutoff view");
@@ -2362,6 +2813,7 @@ mod tests {
         let inputs = MaterializeInputs {
             anchor: Some(&anchor),
             slate: Some(&slate),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let scratch = MemoryScratch::new();
         let view_default = materialize(&events, &scratch, None, &inputs);
@@ -2431,6 +2883,7 @@ mod tests {
         let inputs = MaterializeInputs {
             anchor: Some(&anchor),
             slate: Some(&slate),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let view = materialize(&events, &MemoryScratch::new(), None, &inputs);
         assert_eq!(
@@ -2480,6 +2933,7 @@ mod tests {
         let inputs = MaterializeInputs {
             anchor: Some(&anchor),
             slate: Some(&slate),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let view = materialize(&events, &MemoryScratch::new(), None, &inputs);
         assert_eq!(
@@ -2636,6 +3090,7 @@ mod tests {
         let inputs = MaterializeInputs {
             anchor: Some(&anchor),
             slate: Some(&slate),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let budget = python_tool_budget(case.get("tool_budget"));
         let view = materialize(&events, &MemoryScratch::new(), budget, &inputs);
@@ -2668,6 +3123,7 @@ mod tests {
         let inputs = MaterializeInputs {
             anchor: Some(&anchor),
             slate: Some(&slate),
+            protected_call_ids: std::collections::HashSet::new(),
         };
         let view = materialize(&events, &MemoryScratch::new(), None, &inputs);
         assert_eq!(
@@ -3264,8 +3720,8 @@ mod tests {
             if name == "non_ascii_clears_reports_chars" {
                 assert_eq!(body.len(), 2 * body_chars, "two bytes per char");
                 assert!(
-                    view[0].text.contains("— 600 bytes ->"),
-                    "the placeholder reports Python len() = CHAR count, got {}",
+                    view[0].text.contains("— 1,200 bytes ->"),
+                    "the placeholder reports the real UTF-8 byte count, got {}",
                     view[0].text
                 );
             }
@@ -3277,6 +3733,160 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn micro_compact_to_target_stops_at_the_stop_target_oldest_first() {
+        let scratch = MemoryScratch::new();
+        let mut events = Vec::new();
+        let mut view = Vec::new();
+        for i in 0..5_u64 {
+            let call_id = format!("c{i}");
+            events.push(serde_json::json!({
+                "n": i * 2 + 1, "kind": "action", "call_id": call_id, "name": "exec",
+                "arguments": {"cmd": format!("cmd{i}")},
+            }));
+            events.push(serde_json::json!({
+                "n": i * 2 + 2, "kind": "tool_result", "call_id": call_id,
+                "name": "exec", "status": "succeeded",
+                "text": format!("{}{}", (b'a' + i as u8) as char, "x".repeat(1999)),
+            }));
+            view.push(PagerMessage::tool(
+                &call_id,
+                format!("{}{}", (b'a' + i as u8) as char, "x".repeat(1999)),
+            ));
+        }
+        // protect_n = 9: action n=9 (last exchange) is protected; the
+        // first four bodies (2000 chars each, 10000 total) are eligible.
+        // Stop at 7000 total chars: two oldest clears (net ~1700 each)
+        // reach the band; the third is never touched.
+        let result = micro_compact_to_target(
+            &mut view,
+            &events,
+            &scratch,
+            9,
+            1000,
+            7000,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(result.cleared, 2);
+        assert_eq!(result.cleared_chars, 4000);
+        assert!(result.placeholder_chars > 0 && result.placeholder_chars < 4000);
+        assert!(view[0].text.contains(MARK_CLEARED));
+        assert!(view[1].text.contains(MARK_CLEARED));
+        assert!(view[2].text.starts_with('c'));
+        assert!(view[3].text.starts_with('d'));
+        assert!(
+            view[4].text.starts_with('e'),
+            "protected newest body intact"
+        );
+        // Deterministic reapplication: identical input, identical outcome.
+        let mut view2 = Vec::new();
+        for i in 0..5_u64 {
+            view2.push(PagerMessage::tool(
+                &format!("c{i}"),
+                format!("{}{}", (b'a' + i as u8) as char, "x".repeat(1999)),
+            ));
+        }
+        let result2 = micro_compact_to_target(
+            &mut view2,
+            &events,
+            &scratch,
+            9,
+            1000,
+            7000,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(result2, result);
+        assert_eq!(
+            view2.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
+            view.iter().map(|m| m.text.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn micro_compact_forced_selection_reapplies_without_extending_under_target() {
+        let scratch = MemoryScratch::new();
+        let mut events = Vec::new();
+        for i in 0..5_u64 {
+            let call_id = format!("c{i}");
+            events.push(serde_json::json!({
+                "n": i * 2 + 1, "kind": "action", "call_id": call_id, "name": "exec",
+                "arguments": {"cmd": format!("cmd{i}")},
+            }));
+            events.push(serde_json::json!({
+                "n": i * 2 + 2, "kind": "tool_result", "call_id": call_id,
+                "name": "exec", "status": "succeeded",
+                "text": format!("{}{}", (b'a' + i as u8) as char, "x".repeat(1999)),
+            }));
+        }
+        let fresh_view = || {
+            (0..5_u64)
+                .map(|i| {
+                    PagerMessage::tool(
+                        &format!("c{i}"),
+                        format!("{}{}", (b'a' + i as u8) as char, "x".repeat(1999)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Previous selection {c0, c1} journaled; total (10000) already
+        // under the stop target: forced bodies re-clear, nothing extends.
+        let forced: std::collections::HashSet<String> =
+            ["c0".to_owned(), "c1".to_owned()].into_iter().collect();
+        let mut view = fresh_view();
+        let result = micro_compact_to_target(
+            &mut view,
+            &events,
+            &scratch,
+            9,
+            1000,
+            10_000,
+            &forced,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(result.cleared, 2);
+        assert!(view[0].text.contains(MARK_CLEARED));
+        assert!(view[1].text.contains(MARK_CLEARED));
+        assert!(view[2].text.starts_with('c'), "no extension under target");
+        assert!(view[3].text.starts_with('d'));
+        assert!(
+            view[4].text.starts_with('e'),
+            "protected newest body intact"
+        );
+    }
+
+    #[test]
+    fn micro_compact_native_receipt_placeholder_uses_tool_name_and_utf8_bytes() {
+        let scratch = MemoryScratch::new();
+        let body = "é".repeat(800);
+        let events = vec![
+            // Faithful native pair (tools/receipt.rs writer shapes): BOTH
+            // rows carry `tool`, neither carries `name`.
+            serde_json::json!({
+                "n": 1, "kind": "action", "call_id": "c1", "tool": "exec",
+                "arguments": {"cmd": "x"},
+            }),
+            serde_json::json!({
+                "n": 2, "kind": "tool_result", "call_id": "c1", "tool": "exec",
+                "status": "succeeded", "text": body,
+            }),
+        ];
+        let mut view = vec![PagerMessage::tool("c1", &body)];
+        let result = micro_compact(&mut view, &events, &scratch, 5, 100);
+        assert_eq!(result.cleared, 1);
+        assert!(
+            view[0].text.contains("tool `exec`"),
+            "native placeholder names the tool: {}",
+            view[0].text
+        );
+        assert!(
+            view[0].text.contains("— 1,600 bytes ->"),
+            "placeholder reports real UTF-8 bytes (800 chars × 2): {}",
+            view[0].text
+        );
     }
 
     /// H1 propagation: the micro-compact placeholder embeds `verdict_digest`.

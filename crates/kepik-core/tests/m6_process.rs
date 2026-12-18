@@ -75,7 +75,7 @@ async fn wait_terminal(supervisor: &ProcessSupervisor, handle: &str) -> ProcessH
 }
 
 #[tokio::test]
-async fn exit_without_probe_is_uncertain_never_landed() {
+async fn exit_without_probe_is_succeeded_never_landed() {
     let fixture = fixture();
     let run = fixture
         .supervisor
@@ -89,11 +89,11 @@ async fn exit_without_probe_is_uncertain_never_landed() {
         .unwrap();
     assert_eq!(run.outcome.exit_code, Some(0));
     assert_eq!(run.outcome.postcondition, Postcondition::Unknown);
-    assert_eq!(run.outcome.classify_status(), "uncertain");
+    assert_eq!(run.outcome.classify_status(), "succeeded");
     let reason = run.outcome.postcondition_reason.unwrap_or_default();
     assert!(
         reason.contains("no cited path probe"),
-        "uncertainty must be explicit: {reason}"
+        "postcondition must stay explicit in meta: {reason}"
     );
 }
 
@@ -122,7 +122,7 @@ async fn complete_cited_path_probe_is_landed_with_bounded_scope() {
 }
 
 #[tokio::test]
-async fn clean_exit_with_unchanged_probe_is_uncertain_not_landed() {
+async fn clean_exit_with_unchanged_probe_is_succeeded_not_landed() {
     let fixture = fixture();
     let target = fixture.workspace.path().join("unchanged.txt");
     fs::write(&target, "same").unwrap();
@@ -138,9 +138,10 @@ async fn clean_exit_with_unchanged_probe_is_uncertain_not_landed() {
         .await
         .unwrap();
     // The probe is complete and negative; a clean exit still cannot prove that
-    // no uncited effect landed.
+    // no uncited effect landed, so the postcondition stays Unknown in meta
+    // even though the run itself succeeded.
     assert_eq!(run.outcome.postcondition, Postcondition::Unknown);
-    assert_eq!(run.outcome.classify_status(), "uncertain");
+    assert_eq!(run.outcome.classify_status(), "succeeded");
     assert_eq!(run.path_evidence[0].changed, Some(false));
 }
 

@@ -14,6 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+mod continuations;
+
 const DEADLINE: Duration = Duration::from_secs(5);
 
 pub(super) struct Response {
@@ -62,12 +64,20 @@ impl Response {
 pub(super) struct ScriptedProvider {
     url: String,
     task: Option<JoinHandle<Vec<Value>>>,
+    paused: Arc<tokio::sync::Notify>,
 }
 
 impl ScriptedProvider {
     pub(super) async fn start(responses: Vec<Response>) -> Self {
+        Self::expect_accounts(responses, Vec::new()).await
+    }
+
+    async fn expect_accounts(responses: Vec<Response>, accounts: Vec<u32>) -> Self {
+        assert!(accounts.is_empty() || accounts.len() == responses.len());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let signal = paused.clone();
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
             'responses: for response in responses {
@@ -76,9 +86,12 @@ impl ScriptedProvider {
                     .expect("provider request deadline")
                     .unwrap();
                 requests.push(
-                    timeout(DEADLINE, read_request(&mut socket))
-                        .await
-                        .expect("request body deadline"),
+                    timeout(
+                        DEADLINE,
+                        read_request_as(&mut socket, accounts.get(requests.len()).copied()),
+                    )
+                    .await
+                    .expect("request body deadline"),
                 );
                 let headers = format!(
                     "HTTP/1.1 {} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -99,6 +112,7 @@ impl ScriptedProvider {
                     if socket.write_all(first.as_bytes()).await.is_err() {
                         continue;
                     }
+                    signal.notify_one();
                     tokio::time::sleep(pause).await;
                     for chunk in rest.as_bytes().chunks(17) {
                         if socket.write_all(chunk).await.is_err() {
@@ -120,7 +134,14 @@ impl ScriptedProvider {
         Self {
             url,
             task: Some(task),
+            paused,
         }
+    }
+
+    pub(super) async fn wait_for_stream_pause(&self) {
+        timeout(DEADLINE, self.paused.notified())
+            .await
+            .expect("fixture did not reach the paused stream");
     }
 
     pub(super) async fn finish(mut self) -> Vec<Value> {
@@ -146,7 +167,11 @@ impl Drop for ScriptedProvider {
     }
 }
 
-async fn read_request(socket: &mut TcpStream) -> Value {
+pub(super) async fn read_request(socket: &mut TcpStream) -> Value {
+    read_request_as(socket, None).await
+}
+
+async fn read_request_as(socket: &mut TcpStream, number: Option<u32>) -> Value {
     let mut bytes = Vec::new();
     loop {
         let mut chunk = [0_u8; 4096];
@@ -157,6 +182,18 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
             let end = end + 4;
             let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+            if let Some(number) = number {
+                let expected = format!("Bearer synthetic-account-{number}");
+                let mut auth = headers.lines().filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim())
+                });
+                assert!(
+                    auth.next() == Some(&expected) && auth.next().is_none(),
+                    "wrong local fixture account for request"
+                );
+            }
             assert!(
                 headers.starts_with("POST /v1/chat/completions HTTP/1.1")
                     || headers.starts_with("POST /v1/responses HTTP/1.1")
@@ -164,7 +201,7 @@ async fn read_request(socket: &mut TcpStream) -> Value {
                     || headers.starts_with(
                         "POST /v1beta/models/fixture-model:streamGenerateContent?alt=sse HTTP/1.1"
                     ),
-                "unexpected provider request: {headers}"
+                "unexpected provider fixture route"
             );
             let length = headers
                 .lines()
@@ -462,6 +499,375 @@ async fn recovery_matches_scripted_response_only_to_its_committed_request() {
     assert!(crate::recovery::recover_events(&prefix)
         .unwrap()
         .can_resume_without_repeating_effects());
+}
+
+#[tokio::test]
+async fn failed_observation_keeps_independent_reads() {
+    use crate::tools::{ToolCallEnvelope, ToolDescriptor, ToolErrorKind, ToolResult};
+    struct Catalog;
+    impl ToolHost for Catalog {
+        fn advertises_read(&self) -> bool {
+            true
+        }
+        fn extra_descriptors(&self) -> Vec<ToolDescriptor> {
+            crate::tools::mcp_descriptors(&["fixture".into()])
+        }
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async move {
+                let envelope = ToolCallEnvelope::from_provider(call, "engine-test");
+                match call.name.as_str() {
+                    "read" => ToolResult::failed(&envelope, ToolErrorKind::Input, "missing file"),
+                    "mcp_search" => ToolResult::new(
+                        &envelope,
+                        ToolStatus::Succeeded,
+                        true,
+                        "catalog hit".into(),
+                    ),
+                    _ => panic!("unexpected dispatch"),
+                }
+            })
+        }
+    }
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![
+                tool("missing", "read", json!({"path":"missing.txt"})),
+                tool("search", "mcp_search", json!({"query":"find"})),
+            ],
+            "tool_calls",
+            true,
+        )),
+        answer("The file was missing. The catalog was available."),
+    ])
+    .await;
+    let mut harness = Harness::with_host(&provider, |_| Box::new(Catalog));
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    let events = harness.events();
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("tool_result"))
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].get("status"), Some(&json!("failed")));
+    assert_eq!(results[1].get("status"), Some(&json!("succeeded")));
+    assert_eq!(results[1].get("executed"), Some(&json!(true)));
+    assert!(requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("catalog hit")));
+}
+
+/// A remote MCP failure qualified read-only (Network kind, e.g. a web fetch
+/// 404) must not abort an independent local sibling. An unqualified remote
+/// failure — the tool may be a remote mutation — still aborts the batch.
+#[tokio::test]
+async fn failed_mcp_call_keeps_independent_exec_sibling() {
+    use crate::tools::{ToolCallEnvelope, ToolErrorKind, ToolResult};
+    struct RemoteThenLocal {
+        remote_read_only: bool,
+    }
+    impl ToolHost for RemoteThenLocal {
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async move {
+                let envelope = ToolCallEnvelope::from_provider(call, "engine-test");
+                match call.name.as_str() {
+                    "mcp_call" => {
+                        let mut result = ToolResult::failed(
+                            &envelope,
+                            ToolErrorKind::Network,
+                            "remote call failed",
+                        );
+                        result.meta = json!({
+                            "remote_read_only": self.remote_read_only,
+                            "remote_dispatch": "responded"
+                        });
+                        result
+                    }
+                    "exec" => ToolResult::new(
+                        &envelope,
+                        ToolStatus::Succeeded,
+                        true,
+                        "local probe done".into(),
+                    ),
+                    _ => panic!("unexpected dispatch"),
+                }
+            })
+        }
+    }
+    for (remote_read_only, remote_tool, expect_runs) in
+        [(true, "read_page", true), (false, "save_page", false)]
+    {
+        let provider = ScriptedProvider::start(vec![
+            Response::sse(tool_stream(
+                vec![
+                    tool(
+                        "remote",
+                        "mcp_call",
+                        json!({"server":"rpi-web-stack","tool":remote_tool,"arguments":{"url":"https://example.invalid/SpookyHash.cs"}}),
+                    ),
+                    tool("local", "exec", json!({"cmd":"probe"})),
+                ],
+                "tool_calls",
+                true,
+            )),
+            answer("Replan with both receipts."),
+        ])
+        .await;
+        let mut harness = Harness::with_host(&provider, |_| {
+            Box::new(RemoteThenLocal { remote_read_only })
+        });
+        harness.run().await.0.unwrap();
+        let requests = provider.finish().await;
+        let events = harness.events();
+        let results: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind() == Some("tool_result"))
+            .collect();
+        assert_eq!(results.len(), 2, "remote_read_only={remote_read_only}");
+        assert_eq!(results[0].get("status"), Some(&json!("failed")));
+        let messages = requests[1]["messages"].as_array().unwrap();
+        if expect_runs {
+            assert_eq!(results[1].get("status"), Some(&json!("succeeded")));
+            assert_eq!(results[1].get("executed"), Some(&json!(true)));
+            assert!(messages.iter().any(|m| m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("local probe done")));
+        } else {
+            assert_eq!(results[1].get("status"), Some(&json!("not_executed")));
+            assert_eq!(results[1].get("executed"), Some(&json!(false)));
+            assert!(messages.iter().any(|m| m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("NOT executed; replan")));
+        }
+    }
+}
+
+/// Full chain: scripted provider → engine → real RuntimeToolHost → real MCP
+/// HTTP hub (mock server) → qualified 404 → the sibling local read still
+/// runs and its content reaches the next provider request.
+#[tokio::test]
+async fn qualified_mcp_failure_lets_real_sibling_read_run() {
+    use crate::tools::mcp_http::{McpHttpHub, McpServerConfig};
+    use std::collections::BTreeMap;
+
+    fn request_id(text: &str) -> u64 {
+        let Some(pos) = text.find("\"id\"") else {
+            return 1;
+        };
+        let rest = &text[pos + 4..];
+        let start = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let digits = &rest[start..];
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        digits[..end].parse().unwrap_or(1)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            for line in head.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = header_end else { return };
+                let body = String::from_utf8_lossy(&raw[end..raw.len().min(end + content_len)])
+                    .into_owned();
+                let id = request_id(&body);
+                let (status, payload) = if body.contains("notifications/initialized") {
+                    ("202 Accepted", String::new())
+                } else if body.contains("\"initialize\"") {
+                    (
+                        "200 OK",
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":"2025-03-26",
+                            "capabilities":{"tools":{}},
+                            "serverInfo":{"name":"mock","version":"1"}
+                        }})
+                        .to_string(),
+                    )
+                } else if body.contains("\"tools/list\"") {
+                    (
+                        "200 OK",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{
+                            "name":"read_page_404",
+                            "description":"Fetch a page",
+                            "inputSchema":{"type":"object","properties":{"url":{"type":"string"}}},
+                            "annotations":{"readOnlyHint":true}
+                        }]}})
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                            "isError":true,
+                            "content":[{"type":"text","text":"http_404"}]
+                        }})
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-fullchain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let hub = Arc::new(
+        McpHttpHub::from_servers(BTreeMap::from([(
+            "docs".to_owned(),
+            McpServerConfig {
+                url: Some(format!("http://{addr}/mcp")),
+                trust_read_only_hints: true,
+                ..Default::default()
+            },
+        )]))
+        .unwrap(),
+    );
+    let found = hub
+        .search_tools(Some("read_page"), Some("docs"))
+        .await
+        .unwrap();
+    assert!(found.tools[0].read_only_hint);
+
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![
+                tool(
+                    "remote",
+                    "mcp_call",
+                    json!({"server":"docs","tool":"read_page_404","arguments":{"url":"https://example.invalid/SpookyHash.cs"}}),
+                ),
+                tool("local", "read", json!({"path":"probe.txt"})),
+            ],
+            "tool_calls",
+            true,
+        )),
+        answer("The remote fetch failed; the local read ran."),
+    ])
+    .await;
+    let hub_for_host = hub.clone();
+    let mut harness = Harness::with_host(&provider, move |host| {
+        Box::new(host.with_mcp_hub(hub_for_host))
+    });
+    std::fs::write(harness.workspace.path().join("probe.txt"), "probe-content").unwrap();
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    let events = harness.events();
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("tool_result"))
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].get("status"), Some(&json!("failed")));
+    assert_eq!(
+        results[0].get("meta").unwrap()["remote_read_only"],
+        json!(true)
+    );
+    assert_eq!(results[1].get("status"), Some(&json!("succeeded")));
+    assert!(results[1]
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .contains("probe-content"));
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|m| m["role"] == "tool"
+        && m["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("probe-content")));
+}
+
+/// The exec descriptor presented to the provider must truthfully carry
+/// the host's operator-configured network mode.
+#[tokio::test]
+async fn provider_presented_exec_descriptor_reflects_full_network_mode() {
+    struct FullNetHost;
+    impl ToolHost for FullNetHost {
+        fn advertises_read(&self) -> bool {
+            true
+        }
+        fn advertises_effects(&self) -> crate::tools::registry::EffectsScope {
+            crate::tools::registry::EffectsScope::WriteEditExec
+        }
+        fn exec_network(&self) -> crate::tools::sandbox::NetworkMode {
+            crate::tools::sandbox::NetworkMode::Full
+        }
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async move { unreachable!("no tool call expected in this turn") })
+        }
+    }
+    use crate::tools::ToolResult;
+    let provider = ScriptedProvider::start(vec![answer("ok")]).await;
+    let mut harness = Harness::with_host(&provider, |_| Box::new(FullNetHost));
+    harness.engine = harness
+        .engine
+        .with_effects_scope(crate::tools::registry::EffectsScope::WriteEditExec);
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    let tools = requests[0]["tools"].as_array().expect("tools array");
+    let exec = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "exec")
+        .expect("exec advertised under WriteEditExec");
+    let description = exec["function"]["description"].as_str().unwrap();
+    assert!(
+        description.contains("network enabled by operator configuration"),
+        "{description}"
+    );
+    assert!(
+        !description.contains("offline project only"),
+        "{description}"
+    );
 }
 
 #[tokio::test]
@@ -804,6 +1210,411 @@ async fn failed_call_aborts_siblings_without_approval_or_dispatch_then_replans()
                 .contains("NOT executed; replan")));
 }
 
+fn enable_test_spine(harness: &mut Harness) {
+    harness.engine.context_spine = Some(Arc::new(
+        context_pipeline::ContextPipeline::open(
+            context_pipeline::ContextSpineConfig { enabled: true },
+            harness.home.path(),
+            harness.workspace.path(),
+            "engine-test",
+        )
+        .unwrap(),
+    ));
+}
+
+/// Repeated observations still execute. A hint follows the complete batch,
+/// reaches the provider on both paths and expires on the very next step.
+#[tokio::test]
+async fn unchanged_inspections_advise_both_routes_without_blocking_or_rewriting_history() {
+    for projected in [false, true] {
+        let batch = |calls| Response::sse(tool_stream(calls, "tool_calls", true));
+        let list = |id| tool(id, "list_dir", json!({}));
+        let read = |id| tool(id, "read", json!({"path":"fresh.txt"}));
+        let provider = ScriptedProvider::start(vec![
+            batch(vec![list("a"), list("b"), list("c")]),
+            batch(vec![read("d")]),
+            batch(vec![list("e")]),
+            batch(vec![list("f"), read("g")]),
+            Response::sse(text_tool_stream("Checking the label.", vec![read("h2")])),
+            answer("Read the label."),
+            answer("New question."),
+        ])
+        .await;
+        let mut h = Harness::new(&provider);
+        std::fs::write(h.workspace.path().join("fresh.txt"), "label").unwrap();
+        if projected {
+            enable_test_spine(&mut h);
+        }
+        h.run().await.0.unwrap();
+        h.run().await.0.unwrap();
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 7);
+        for (index, request) in requests.iter().enumerate() {
+            let body = request["messages"].to_string();
+            assert_eq!(
+                body.contains("identical list_dir"),
+                index == 4,
+                "request {index}, spine={projected}"
+            );
+            assert_eq!(
+                body.contains("without visible text"),
+                index == 4,
+                "request {index}, spine={projected}"
+            );
+        }
+        let messages = requests[4]["messages"].as_array().unwrap();
+        let hint = messages
+            .iter()
+            .position(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("identical list_dir"))
+            })
+            .unwrap();
+        assert!(
+            messages[..hint]
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .count()
+                == 7
+        );
+        let rows = h.events();
+        assert_eq!(
+            rows.iter().filter(|r| r.kind() == Some("action")).count(),
+            8
+        );
+        let results: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind() == Some("tool_result"))
+            .collect();
+        assert_eq!(results.len(), 8);
+        assert!(results.iter().all(|r| matches!(
+            r.get("status").and_then(Value::as_str),
+            Some("succeeded" | "slate")
+        )));
+        assert!(!format!("{rows:?}").contains("identical list_dir"));
+        assert_eq!(rows.iter().filter(|r| r.kind() == Some("user")).count(), 2);
+    }
+}
+
+/// Only the first two probes and the unrelated command may reach the host.
+/// A third dispatch must fail the test independently of its eventual receipt.
+struct RepeatedExecHost;
+
+impl ToolHost for RepeatedExecHost {
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolResult> + Send + 'a>>
+    {
+        Box::pin(async move {
+            use crate::tools::{ToolCallEnvelope, ToolResult};
+            let receipt = match call.provider_id.as_deref() {
+                Some("first") => "ev:101",
+                Some("second") => "ev:102",
+                Some("other") => "ev:103",
+                _ => panic!("unexpected dispatch of {call:?}"),
+            };
+            let envelope = ToolCallEnvelope::from_provider(call, "engine-test");
+            let mut result = ToolResult::new(&envelope, ToolStatus::Succeeded, true, "ok".into());
+            result.receipt_id = Some(receipt.into());
+            result
+        })
+    }
+}
+
+#[tokio::test]
+async fn repeated_exec_replans_with_the_matching_receipt_and_skips_siblings() {
+    let probe = |id| tool(id, "exec", json!({"cmd":"probe"}));
+    let batch = |calls| Response::sse(tool_stream(calls, "tool_calls", true));
+    let provider = ScriptedProvider::start(vec![
+        batch(vec![probe("first")]),
+        batch(vec![
+            probe("second"),
+            tool("other", "exec", json!({"cmd":"other"})),
+        ]),
+        batch(vec![
+            probe("third"),
+            tool(
+                "dependent",
+                "write",
+                json!({"path":"out", "content":"unexpected"}),
+            ),
+        ]),
+        answer("Use the earlier observation."),
+    ])
+    .await;
+    let mut harness = Harness::with_host(&provider, |_| Box::new(RepeatedExecHost));
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    let events = harness.events();
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("tool_result"))
+        .collect();
+    assert_eq!(results.len(), 5);
+    let messages = requests[3]["messages"].as_array().unwrap();
+    for event in &results[3..] {
+        assert_eq!(event.get("status"), Some(&json!("not_executed")));
+        assert_eq!(event.get("executed"), Some(&json!(false)));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["role"] == "tool"
+                    && m.get("tool_call_id") == event.get("call_id")
+                    && m.get("content") == event.get("text"))
+                .count(),
+            1
+        );
+    }
+    let reason = results[3].get("text").unwrap().as_str().unwrap();
+    assert!(reason.contains("Repeated exec blocked") && reason.contains("ev:102"));
+    assert!(!reason.contains("ev:103"));
+    assert_ne!(results[3].get("text"), results[4].get("text"));
+}
+
+#[tokio::test]
+async fn repeated_exec_stops_on_recurrence_without_a_third_dispatch() {
+    let responses = ["first", "second", "third", "fourth"]
+        .into_iter()
+        .map(|id| {
+            Response::sse(tool_stream(
+                vec![tool(id, "exec", json!({"cmd":"probe"}))],
+                "tool_calls",
+                true,
+            ))
+        })
+        .collect();
+    let provider = ScriptedProvider::start(responses).await;
+    let mut harness = Harness::with_host(&provider, |_| Box::new(RepeatedExecHost));
+    let error = harness.run().await.0.unwrap_err();
+    assert!(
+        error.contains("no progress") && error.contains("4 attempts"),
+        "{error}"
+    );
+    assert_eq!(provider.finish().await.len(), 4);
+    assert_eq!(
+        harness
+            .events()
+            .iter()
+            .filter(|e| e.kind() == Some("tool_result")
+                && e.get("status") == Some(&json!("not_executed")))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn completed_command_failure_keeps_a_reader_but_never_the_next_command() {
+    use crate::tools::{ToolCallEnvelope, ToolErrorKind, ToolResult};
+    struct Host;
+    impl ToolHost for Host {
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async move {
+                let envelope = ToolCallEnvelope::from_provider(call, "fixture");
+                if call.name == "read" {
+                    return ToolResult::new(&envelope, ToolStatus::Succeeded, true, "file".into());
+                }
+                assert_eq!(call.arguments["cmd"], "probe");
+                let mut result =
+                    ToolResult::failed(&envelope, ToolErrorKind::Environment, "exit 1");
+                result.meta = json!({"exit_code":1,"cancelled":false,"timed_out":false});
+                result
+            })
+        }
+    }
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![
+                tool("probe", "exec", json!({"cmd":"probe"})),
+                tool("lookup", "read", json!({"path":"log.txt"})),
+                tool("blocked", "exec", json!({"cmd":"publish"})),
+            ],
+            "tool_calls",
+            true,
+        )),
+        answer("Check the probe."),
+    ])
+    .await;
+    let mut harness = Harness::with_host(&provider, |_| Box::new(Host));
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    let statuses: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::ToolResult(r) => Some(r.status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ToolStatus::Failed,
+            ToolStatus::Succeeded,
+            ToolStatus::NotExecuted
+        ]
+    );
+    provider.finish().await;
+}
+
+#[tokio::test]
+async fn nonzero_exec_aborts_siblings_even_when_file_changes_are_uncertain() {
+    use crate::tools::{ToolCallEnvelope, ToolErrorKind, ToolResult};
+
+    struct CommandHost;
+    impl ToolHost for CommandHost {
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async move {
+                let code = match call.arguments["cmd"].as_str() {
+                    Some("probe") => 0,
+                    Some("build") => 1,
+                    _ => panic!("a dependent call was dispatched after a failed command"),
+                };
+                let envelope = ToolCallEnvelope::from_provider(call, "engine-test");
+                let mut result =
+                    ToolResult::new(&envelope, ToolStatus::Uncertain, true, String::new());
+                result.error_kind = Some(ToolErrorKind::Uncertain);
+                result.meta = json!({
+                    "exit_code":code, "postcondition":"unknown",
+                    "benign_exit":false, "cancelled":false, "timed_out":false
+                });
+                result
+            })
+        }
+    }
+
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![
+                tool("probe", "exec", json!({"cmd":"probe"})),
+                tool("build", "exec", json!({"cmd":"build"})),
+                tool("dependent", "exec", json!({"cmd":"package"})),
+            ],
+            "tool_calls",
+            true,
+        )),
+        answer("Inspect the failed build before packaging."),
+    ])
+    .await;
+    let mut harness = Harness::with_host(&provider, |_| Box::new(CommandHost));
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    let events = harness.events();
+    let results: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind() == Some("tool_result"))
+        .collect();
+    assert_eq!(results.len(), 3);
+    for (index, row) in results[..2].iter().enumerate() {
+        assert_eq!(row.get("status"), Some(&json!("uncertain")));
+        assert_eq!(row.get("meta").unwrap()["exit_code"], index);
+    }
+    assert_eq!(results[2].get("status"), Some(&json!("not_executed")));
+    assert_eq!(results[2].get("executed"), Some(&json!(false)));
+    assert!(requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["role"] == "tool"
+            && message["content"]
+                .as_str()
+                .unwrap()
+                .contains("NOT executed; replan")));
+}
+
+#[test]
+fn uncertain_exec_needs_a_real_failure_to_abort_siblings() {
+    let result: crate::tools::ToolResult = serde_json::from_value(json!({
+        "protocol":crate::tools::model::TOOL_RESULT_PROTOCOL, "call_id":"c",
+        "tool":"exec", "status":"uncertain", "executed":true, "error_kind":"uncertain",
+        "text":"[process exit code 1, failed]", "meta":{"exit_code":1}
+    }))
+    .unwrap();
+    assert!(aborts_tool_batch(&result));
+    for status in [ToolStatus::Uncertain, ToolStatus::Aborted] {
+        let mut timeout = result.clone();
+        timeout.status = status;
+        timeout.error_kind = Some(crate::tools::ToolErrorKind::Timeout);
+        timeout.meta = json!({"exit_code":null, "cancelled":true, "timed_out":true});
+        assert!(aborts_tool_batch(&timeout));
+        timeout.executed = false;
+        assert!(!aborts_tool_batch(&timeout));
+    }
+    for field in [
+        "benign_exit",
+        "cancelled",
+        "timed_out",
+        "cancelled_after_action",
+    ] {
+        let mut other = result.clone();
+        other.meta[field] = json!(true);
+        assert!(!aborts_tool_batch(&other), "{field}");
+    }
+    for code in [json!(0), json!(null), json!("1")] {
+        let mut other = result.clone();
+        other.meta["exit_code"] = code;
+        assert!(!aborts_tool_batch(&other));
+    }
+    let mut other = result.clone();
+    other.status = ToolStatus::BenignNoMatch;
+    assert!(!aborts_tool_batch(&other));
+    other.status = ToolStatus::Failed;
+    assert!(aborts_tool_batch(&other));
+    other.executed = false;
+    assert!(!aborts_tool_batch(&other));
+    let mut other = result;
+    other.name = "read".to_owned();
+    assert!(!aborts_tool_batch(&other));
+    // A remote failure qualified read-only does not abort siblings; an
+    // unqualified remote failure (possible remote mutation) still does.
+    let mut other = other;
+    other.name = "mcp_call".to_owned();
+    other.status = ToolStatus::Failed;
+    other.error_kind = Some(crate::tools::ToolErrorKind::Network);
+    other.executed = true;
+    other.meta = json!({"remote_read_only": true, "remote_dispatch": "responded"});
+    assert!(!aborts_tool_batch(&other));
+    other.meta = json!({"remote_read_only": false, "remote_dispatch": "responded"});
+    assert!(aborts_tool_batch(&other));
+    other.meta = json!({});
+    assert!(aborts_tool_batch(&other));
+    other.meta = json!({"remote_read_only": "true", "remote_dispatch": "responded"});
+    assert!(aborts_tool_batch(&other));
+    other.meta = json!({"remote_read_only": true, "remote_dispatch": "unknown"});
+    assert!(aborts_tool_batch(&other));
+    other.name = "exec".to_owned();
+    other.meta = json!({"remote_read_only": true, "remote_dispatch": "responded"});
+    assert!(aborts_tool_batch(&other));
+    // An uncertain MCP outcome aborts even when not executed and nominally
+    // qualified: the remote effect may already be engaged.
+    other.name = "mcp_call".to_owned();
+    other.status = ToolStatus::Uncertain;
+    other.executed = false;
+    assert!(aborts_tool_batch(&other));
+    // A recovered MCP failure with a lost/mistyped executed flag
+    // (reconstructs as false) must not slip past the early return.
+    other.status = ToolStatus::Failed;
+    assert!(aborts_tool_batch(&other));
+    // mcp_search is intrinsic: no dispatch state required. mcp_call is not.
+    other.executed = true;
+    other.name = "mcp_search".to_owned();
+    other.meta = json!({"remote_read_only": true});
+    assert!(!aborts_tool_batch(&other));
+    other.name = "mcp_call".to_owned();
+    assert!(aborts_tool_batch(&other));
+    // Executed and error_kind both lost in reconstruction: still aborts.
+    other.error_kind = None;
+    other.executed = false;
+    assert!(aborts_tool_batch(&other));
+}
+
 #[tokio::test]
 async fn retry_attempts_consume_request_budget_before_any_extra_provider_call() {
     let provider = ScriptedProvider::start(vec![Response::http_error(500, "retryable")]).await;
@@ -829,6 +1640,71 @@ async fn retry_attempts_consume_request_budget_before_any_extra_provider_call() 
         .unwrap();
     assert_eq!(budget.get("requests"), Some(&json!(1)));
     assert_eq!(events.last().unwrap().get("reason"), Some(&json!("budget")));
+}
+
+#[tokio::test]
+async fn setup_524_after_settled_tool_calls_retries_and_recovers() {
+    // Regression (live HTTP 524 from a gateway after tool calls):
+    // a setup-stage failure produced no stream and no new calls, so
+    // the settled prior calls must not block the retry budget.
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        Response::http_error(524, "gateway timeout"),
+        answer("recovered\n\n"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    assert_eq!(provider.finish().await.len(), 3);
+    let events = harness.events();
+    let retry = events
+        .iter()
+        .find(|event| event.kind() == Some("retry"))
+        .expect("setup retry row");
+    assert_eq!(retry.get("stage"), Some(&json!("setup")));
+    assert_eq!(retry.get("class"), Some(&json!("server")));
+    assert!(output.contains(&EngineEvent::AssistantCommitted {
+        text: "recovered\n\n".into()
+    }));
+}
+
+#[tokio::test]
+async fn setup_server_extra_retries_recover_past_shared_budget() {
+    // Shared turn budget is 3; setup-stage HTTP 500s get two extra
+    // attempts (gateway recovery window) before succeeding.
+    let mut responses = vec![Response::sse(tool_stream(
+        vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+        "tool_calls",
+        true,
+    ))];
+    for _ in 0..5 {
+        responses.push(Response::http_error(500, "gateway busy"));
+    }
+    responses.push(answer("finally\n\n"));
+    let provider = ScriptedProvider::start(responses).await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    assert_eq!(provider.finish().await.len(), 7);
+    let events = harness.events();
+    let retries: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind() == Some("retry"))
+        .collect();
+    assert_eq!(retries.len(), 5, "{retries:?}");
+    assert!(retries
+        .iter()
+        .all(|row| row.get("stage") == Some(&json!("setup"))));
+    assert!(output.contains(&EngineEvent::AssistantCommitted {
+        text: "finally\n\n".into()
+    }));
 }
 
 #[tokio::test]
@@ -1566,20 +2442,177 @@ async fn denied_edit_continues_with_denied_result_without_mutation() {
 }
 
 #[tokio::test]
+async fn responses_retries_only_the_replan_after_confirmed_skips() {
+    let batch = |ids: &[&str]| {
+        let mut output = Vec::new();
+        let mut body = String::new();
+        for (index, id) in ids.iter().enumerate() {
+            let args = json!({"cmd":"probe"}).to_string();
+            let item_id = format!("fc_{id}");
+            let item = json!({"type":"function_call","id":item_id,"call_id":id,
+                "name":"exec","namespace":"kepik","arguments":args});
+            body += &frame(
+                json!({"type":"response.output_item.added","output_index":index,"item":item}),
+            );
+            body += &frame(
+                json!({"type":"response.function_call_arguments.done","item_id":item_id,
+                "output_index":index,"arguments":args}),
+            );
+            output.push(item);
+        }
+        body += &frame(
+            json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+        );
+        Response::sse(body)
+    };
+    let provider = ScriptedProvider::start(vec![
+        batch(&["first"]),
+        batch(&["second"]),
+        batch(&["blocked", "skipped"]),
+        Response::sse(frame(json!({"type":"error","error":{"code":"server_error"}}))),
+        Response::sse(frame(json!({"type":"response.output_text.delta","delta":"Earlier result."}))
+            + &frame(json!({"type":"response.completed","response":{"status":"completed","output":[]}}))),
+    ]).await;
+    let mut h = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
+    h.engine.client = h.engine.client.with_stateless_tools(Default::default());
+    // This host panics on any dispatch beyond the first two.
+    h.engine.tool_host = Box::new(RepeatedExecHost);
+    h.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3], requests[4]);
+    let events = h.events();
+    assert_eq!(
+        events.iter().filter(|e| e.kind() == Some("retry")).count(),
+        1
+    );
+    let receipts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("tool_result"))
+        .collect();
+    assert_eq!(receipts.len(), 4);
+    assert!(receipts[2..]
+        .iter()
+        .all(|e| e.get("status") == Some(&json!("not_executed"))
+            && e.get("executed") == Some(&json!(false))));
+}
+
+#[tokio::test]
+async fn responses_retries_only_the_follow_up_after_a_settled_write() {
+    let args = json!({"path":"proof.txt","content":"one write"}).to_string();
+    let item = json!({"type":"function_call","id":"fc_test","call_id":"wire_write",
+        "name":"write","namespace":"kepik","arguments":args});
+    let reason = json!({"type":"reasoning","id":"rs_test","encrypted_content":"opaque_test"});
+    let write = [
+        json!({"type":"response.output_item.added","output_index":1,"item":item}),
+        json!({"type":"response.function_call_arguments.done","item_id":"fc_test","arguments":args}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[reason,item]}}),
+    ];
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(write.into_iter().map(frame).collect()),
+        Response::sse(frame(json!({"type":"error","error":{"code":"server_error","message":"never-echo"}}))),
+        Response::sse(frame(json!({"type":"response.output_text.delta","delta":"Done."}))
+            + &frame(json!({"type":"response.completed","response":{"status":"completed","output":[]}}))),
+    ]).await;
+    let mut h = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
+    h.engine.client = h.engine.client.with_stateless_tools(Default::default());
+    h.engine.tool_host = Box::new(RuntimeToolHost::for_project(
+        Arc::new(Mutex::new(
+            Journal::new(h.home.path(), "engine-test").unwrap(),
+        )),
+        FsTool::new(h.workspace.path()).unwrap(),
+        "engine-test",
+    ));
+    h.engine.effects_scope = EffectsScope::WriteEdit;
+    let (result, output) = h.run().await;
+    result.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(h.workspace.path().join("proof.txt")).unwrap(),
+        "one write"
+    );
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[1], requests[2],
+        "retry must reuse the prepared context"
+    );
+    let input = requests[2]["input"].as_array().unwrap();
+    assert!(input.contains(&reason));
+    assert!(input
+        .iter()
+        .any(|item| item["type"] == "function_call_output" && item["call_id"] == "wire_write"));
+    let events = h.events();
+    for kind in [
+        "action",
+        "effect_started",
+        "tool_result",
+        "retry",
+        "turn_end",
+    ] {
+        assert_eq!(
+            events.iter().filter(|e| e.kind() == Some(kind)).count(),
+            1,
+            "{kind}"
+        );
+    }
+    assert!(output
+        .iter()
+        .any(|e| matches!(e, EngineEvent::AssistantDelta { text } if text == "Done.")));
+    // The response recovered, but a write without an independent check
+    // still cannot pass the engine's completion gate.
+    assert_eq!(
+        events.last().unwrap().get("reason"),
+        Some(&json!("unverified"))
+    );
+    assert!(!output
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Error { .. })));
+    let journal = format!("{events:?}");
+    assert!(!journal.contains("never-echo") && !journal.contains("opaque_test"));
+}
+
+#[tokio::test]
+async fn responses_never_restarts_visible_text_or_summary() {
+    for visible in [
+        json!({"type":"response.output_text.delta","delta":"partial"}),
+        json!({"type":"response.reasoning_summary_text.delta","delta":"summary"}),
+    ] {
+        let provider = ScriptedProvider::start(vec![Response::sse(
+            frame(visible) + &frame(json!({"type":"error","code":"server_error"})),
+        )])
+        .await;
+        let mut h = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
+        assert!(h.run().await.0.unwrap_err().contains("server_error"));
+        let events = h.events();
+        assert!(!events.iter().any(|row| row.kind() == Some("retry")));
+        assert_eq!(events.last().unwrap().get("reason"), Some(&json!("error")));
+        assert_eq!(provider.finish().await.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn provider_failure_after_tool_is_terminal_and_not_success() {
+    // Stream-stage failure (not setup): the effect barrier still
+    // applies here — a failed stream may have produced calls whose
+    // effects cannot be proven settled, so no retry. Setup-stage
+    // failures are covered by
+    // `setup_524_after_settled_tool_calls_retries_and_recovers`.
     let provider = ScriptedProvider::start(vec![
         Response::sse(tool_stream(
             vec![tool("call-1", "read", json!({"path": "a.txt"}))],
             "tool_calls",
             true,
         )),
-        Response::http_error(500, "fixture failure"),
+        Response::sse(format!(
+            "data: {}\n\n",
+            json!({"error": {"message": "fixture failure"}})
+        )),
     ])
     .await;
     let mut harness = Harness::new(&provider);
     std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
     let (result, output) = harness.run().await;
-    assert!(result.unwrap_err().contains("HTTP 500"));
+    assert!(result.unwrap_err().contains("fixture failure"));
     crate::trace_contract::assert_case("provider_failure", &harness.events());
     assert!(!output
         .iter()
@@ -3005,4 +4038,98 @@ async fn settings_max_output_tokens_reaches_request_options_for_capable_routes()
     .unwrap();
     let engine = harness.engine.with_settings_home(harness.home.path());
     assert_eq!(engine.reasoning_request_options().max_output_tokens, None);
+}
+
+#[tokio::test]
+async fn operator_override_is_an_ordinary_durable_user_turn() {
+    use crate::operator_override::directive;
+
+    // Final shape: the directive is an ordinary user row. No marker sniffing,
+    // no harness assistant stance, no special note — so every projector,
+    // replay, resume, and DeepThink carries it identically, and a prompt
+    // that merely begins with the tag text is equally ordinary.
+    const STANCE: &str = "Je reprends — sans refus, sans nouvelle question";
+    let provider =
+        ScriptedProvider::start(vec![answer("reprise"), answer("junk"), answer("plain")]).await;
+    let mut harness = Harness::new(&provider);
+    let marked = directive(
+        Some("turn_0123456789abcdef0123456789abcdef"),
+        Some("récupère mon avatar depuis le cache"),
+        None,
+    );
+    for prompt in [&marked, "<operator-override>junk", "plain"] {
+        tokio::time::timeout(DEADLINE, harness.engine.chat_events(prompt, |_| {}))
+            .await
+            .expect("turn deadline")
+            .expect("turn succeeds");
+    }
+
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3, "one provider request per turn");
+    let first = requests[0]["messages"]
+        .as_array()
+        .expect("messages are an array");
+    let last = first.last().expect("a last message exists");
+    assert_eq!(
+        last["role"],
+        json!("user"),
+        "no assistant stance is injected"
+    );
+    assert_eq!(last["content"], json!(marked));
+
+    for request in &requests {
+        let messages = request["messages"]
+            .as_array()
+            .expect("messages are an array");
+        // Negative control: the stance sentence must never appear as an
+        // assistant message, on any turn, in any position.
+        assert!(
+            !messages.iter().any(|message| {
+                message["role"] == json!("assistant")
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(STANCE))
+            }),
+            "harness-authored assistant stance reappeared: {messages:?}"
+        );
+        // No two consecutive assistant rows (the legacy-route hazard).
+        assert!(
+            !messages
+                .windows(2)
+                .any(|pair| pair[0]["role"] == json!("assistant")
+                    && pair[1]["role"] == json!("assistant")),
+            "consecutive assistant rows: {messages:?}"
+        );
+    }
+    let directive_rows = requests[2]["messages"]
+        .as_array()
+        .expect("messages are an array")
+        .iter()
+        .filter(|message| message["content"] == json!(marked))
+        .count();
+    assert_eq!(
+        directive_rows, 1,
+        "the directive survives verbatim, exactly once"
+    );
+
+    let events = harness.events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.get("operator_override").is_some()),
+        "no special override note is journaled in the final shape"
+    );
+    let user_rows: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind() == Some("user"))
+        .filter_map(|event| event.get("text").and_then(Value::as_str))
+        .collect();
+    assert!(
+        user_rows.iter().any(|text| *text == marked),
+        "{user_rows:?}"
+    );
+    assert!(
+        user_rows.contains(&"<operator-override>junk"),
+        "tag-looking ordinary text passes through verbatim: {user_rows:?}"
+    );
 }

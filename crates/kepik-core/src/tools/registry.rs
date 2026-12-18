@@ -65,13 +65,49 @@ pub struct ToolGates {
 }
 
 impl EffectsScope {
-    /// Only the Linux backend can confine project commands. A missing
-    /// bubblewrap executable still fails closed at planning time.
-    pub const fn project() -> Self {
-        if cfg!(target_os = "linux") {
+    /// Probe native Windows process isolation before advertising commands.
+    pub fn project() -> Self {
+        Self::project_for(super::sandbox::NetworkMode::Isolated)
+    }
+
+    /// [`Self::project`] qualified for the mode actually configured: the
+    /// Full policy needs its own MXC probe to advertise exec.
+    pub fn project_for(network: super::sandbox::NetworkMode) -> Self {
+        Self::project_for_with_probe(network, |mode| {
+            #[cfg(windows)]
+            {
+                super::sandbox::SandboxStatus::windows_for_mode(mode).available
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = mode;
+                true
+            }
+        })
+    }
+
+    /// Probe-injected form of [`Self::project_for`]: the probe is asked
+    /// about the configured mode specifically, so divergent isolated/full
+    /// probe results decide deterministically in tests. [`Self::project_for`]
+    /// is this function with the real Windows probe.
+    pub fn project_for_with_probe(
+        _network: super::sandbox::NetworkMode,
+        probe: impl Fn(super::sandbox::NetworkMode) -> bool,
+    ) -> Self {
+        #[cfg(windows)]
+        if probe(_network) {
             Self::WriteEditExec
         } else {
             Self::WriteEdit
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &probe;
+            if cfg!(target_os = "linux") {
+                Self::WriteEditExec
+            } else {
+                Self::WriteEdit
+            }
         }
     }
 
@@ -212,15 +248,32 @@ pub fn validate_builtin_arguments(name: &str, arguments: &Value) -> Result<(), S
 /// every scope. There is no configuration string or scope variant that widens
 /// beyond that closed set.
 pub fn builtin_descriptors(scope: impl Into<EffectsScope>) -> Vec<ToolDescriptor> {
-    builtin_descriptors_with(scope, ToolGates::default())
+    builtin_descriptors_with(
+        scope,
+        ToolGates::default(),
+        crate::tools::sandbox::NetworkMode::Isolated,
+    )
 }
 
 /// Gated form of [`builtin_descriptors`]. The only difference is that the
 /// model-facing `spawn` descriptor is appended when `gates.subagents` is ON;
 /// with the gate OFF the returned catalog is exactly `builtin_descriptors`.
+/// `network` is the operator-configured exec network ceiling resolved at
+/// daemon startup; it only changes the exec descriptor's network clause.
 pub fn builtin_descriptors_with(
     scope: impl Into<EffectsScope>,
     gates: ToolGates,
+    network: crate::tools::sandbox::NetworkMode,
+) -> Vec<ToolDescriptor> {
+    builtin_descriptors_for_access(scope, gates, network, super::WorkspaceAccess::Project)
+}
+
+/// Use the same capability descriptions in the daemon report and model request.
+pub fn builtin_descriptors_for_access(
+    scope: impl Into<EffectsScope>,
+    gates: ToolGates,
+    network: super::NetworkMode,
+    access: super::WorkspaceAccess,
 ) -> Vec<ToolDescriptor> {
     let scope = scope.into();
     let write_edit = matches!(scope, EffectsScope::WriteEdit | EffectsScope::WriteEditExec);
@@ -228,7 +281,7 @@ pub fn builtin_descriptors_with(
     let mut descriptors = vec![
         descriptor(
             "read",
-            "Read numbered UTF-8 lines inside the workspace. Use offset and a small limit to inspect a region when long output is shortened.",
+            "Read numbered lines. Reuse visible lines unless stale. Use offset and limit for missing ranges.",
             object_schema(
                 &["path"],
                 json!({
@@ -255,7 +308,7 @@ pub fn builtin_descriptors_with(
         ),
         descriptor(
             "glob",
-            "Find workspace files by glob pattern (`*`, `**`, `?`) without modifying anything.",
+            "Find files by glob (*, **, ?).",
             object_schema(
                 &["pattern"],
                 json!({
@@ -277,7 +330,7 @@ pub fn builtin_descriptors_with(
         ),
         descriptor(
             "grep",
-            "Search a regular expression across workspace text files without modifying anything.",
+            "Search text files by regular expression.",
             object_schema(
                 &["pattern"],
                 json!({
@@ -350,15 +403,24 @@ pub fn builtin_descriptors_with(
         ),
         descriptor(
             "exec",
-            "Run a supervised process under an explicit sandbox capability.",
+            if cfg!(windows) {
+                if network == crate::tools::sandbox::NetworkMode::Full {
+                    "Windows PowerShell 5.1, network enabled by operator configuration. Use relative paths. No profile or Git metadata writes. Unhandled failures stop the sequence. Missing here does not mean absent on the PC. Fix blockers before retrying. Verify requested outputs before finishing."
+                } else {
+                    "Windows PowerShell 5.1, offline project only. Use relative paths. No profile or Git metadata writes. Unhandled failures stop the sequence. Missing here does not mean absent on the PC. Fix blockers before retrying. Verify requested outputs before finishing."
+                }
+            } else if network == crate::tools::sandbox::NetworkMode::Full {
+                "Foreground Bash (-e -o pipefail), network enabled by operator configuration. Fix blockers before retrying. Verify requested outputs before finishing."
+            } else {
+                "Foreground Bash (-e -o pipefail), offline project only. Fix blockers before retrying. Verify requested outputs before finishing."
+            },
             object_schema(
                 &["cmd"],
                 json!({
                     "cmd": bounded_string(1, 256 * 1024, "Shell command to supervise."),
-                    "net": {"type": "boolean"},
-                    "background": {"type": "boolean"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
                     "cited_paths": {
+                        "description": "For commands that modify files, list only project files expected to change, including redirected logs. Omit for read-only commands; omission does not mark a clean exit as failed (the file-change postcondition is reported in result metadata). Exit codes and file changes are reported separately.",
                         "type": "array",
                         "items": bounded_string(1, 4096, "Workspace-relative path to observe."),
                         "maxItems": 32
@@ -407,7 +469,7 @@ pub fn builtin_descriptors_with(
     if gates.subagents {
         descriptors.push(descriptor(
             "spawn",
-            "Delegate one bounded objective to a child agent turn. The parent's effect scope caps the child: a read-only parent may request mode=ro only. For a short answer, specify its length in deliverable. Limit work with steps_cap.",
+            "Delegate a bounded objective to a native subagent. Batch mode=ro calls for parallel work and peer messages. A read-only parent may request mode=ro only. For a short answer, specify its length in deliverable. Limit work with steps_cap.",
             object_schema(
                 &["objective"],
                 json!({
@@ -434,6 +496,50 @@ pub fn builtin_descriptors_with(
             false,
             None,
         ));
+    }
+    if access != super::WorkspaceAccess::Project {
+        for tool in &mut descriptors {
+            match tool.name.as_str() {
+                "read" | "write" | "edit" | "list_dir" | "glob" | "grep" => {
+                    let location = match tool.name.as_str() {
+                        "list_dir" => {
+                            tool.description = "List one local directory level. Omitted path lists the starting project only.".into();
+                            "Directory."
+                        }
+                        "glob" | "grep" => {
+                            tool.description.push_str(" Set path to the target directory. Omitting it searches the starting project only.");
+                            "Directory."
+                        }
+                        _ => "File.",
+                    };
+                    tool.input_schema["properties"]["path"]["description"] = json!(format!(
+                        "{location} Relative paths start in the project. Use a local absolute path outside it. Protected state, links and parent traversal are refused."
+                    ));
+                }
+                "spawn" => {
+                    tool.description.push_str(" Children inherit local file access without a shell. Give them the exact absolute directory when the work is outside the project.");
+                }
+                "exec" if access == super::WorkspaceAccess::MachineCommands => {
+                    let connectivity = if network == super::NetworkMode::Full {
+                        "Network enabled by operator configuration."
+                    } else {
+                        "Offline."
+                    };
+                    tool.description = format!(
+                        "Windows PowerShell 5.1 in MXC. Starts in the project. Use absolute paths for other local folders. Kepik state is denied and the project's .git is read-only. {connectivity} Unhandled failures stop the sequence. Verify outputs."
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if cfg!(windows) || access == super::WorkspaceAccess::MachineCommands {
+        if let Some(command) = descriptors
+            .iter_mut()
+            .find(|d| d.name == "exec" && d.available)
+        {
+            command.description.push_str(" Each command starts a new sandbox. For file discovery use list_dir, scoped glob, grep or read instead of recursive PowerShell. Run independent reads before slow commands.");
+        }
     }
     descriptors
 }
@@ -660,13 +766,21 @@ mod tests {
 
     #[test]
     fn spawn_descriptor_is_absent_by_default_and_exactly_one_when_gated_on() {
-        let off = builtin_descriptors_with(EffectsScope::None, ToolGates::default());
+        let off = builtin_descriptors_with(
+            EffectsScope::None,
+            ToolGates::default(),
+            crate::tools::sandbox::NetworkMode::Isolated,
+        );
         assert_eq!(off, builtin_descriptors(EffectsScope::None));
         assert!(off.iter().all(|descriptor| descriptor.name != "spawn"));
 
         let gates = ToolGates { subagents: true };
         for scope in [EffectsScope::None, EffectsScope::WriteEdit] {
-            let descriptors = builtin_descriptors_with(scope, gates);
+            let descriptors = builtin_descriptors_with(
+                scope,
+                gates,
+                crate::tools::sandbox::NetworkMode::Isolated,
+            );
             let spawns: Vec<_> = descriptors
                 .iter()
                 .filter(|descriptor| descriptor.name == "spawn")
@@ -706,6 +820,103 @@ mod tests {
                 .is_err());
             assert!(spawn.validate_arguments(&json!({"mode": "ro"})).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_scope_queries_the_probe_for_the_configured_mode() {
+        use super::super::sandbox::NetworkMode;
+        // Divergent probes: only Full is available.
+        let full_only = |mode: NetworkMode| mode == NetworkMode::Full;
+        assert_eq!(
+            EffectsScope::project_for_with_probe(NetworkMode::Full, full_only),
+            EffectsScope::WriteEditExec
+        );
+        assert_eq!(
+            EffectsScope::project_for_with_probe(NetworkMode::Isolated, full_only),
+            EffectsScope::WriteEdit
+        );
+        // And the mirror image: only Isolated is available.
+        let isolated_only = |mode: NetworkMode| mode == NetworkMode::Isolated;
+        assert_eq!(
+            EffectsScope::project_for_with_probe(NetworkMode::Full, isolated_only),
+            EffectsScope::WriteEdit
+        );
+        assert_eq!(
+            EffectsScope::project_for_with_probe(NetworkMode::Isolated, isolated_only),
+            EffectsScope::WriteEditExec
+        );
+    }
+
+    #[test]
+    fn machine_commands_prefer_native_file_discovery() {
+        let tools = builtin_descriptors_for_access(
+            EffectsScope::WriteEditExec,
+            ToolGates::default(),
+            crate::tools::sandbox::NetworkMode::Isolated,
+            crate::tools::WorkspaceAccess::MachineCommands,
+        );
+        let exec = tools.iter().find(|d| d.name == "exec").unwrap();
+        assert!(exec
+            .description
+            .contains("list_dir, scoped glob, grep or read"));
+        assert!(exec.description.contains("before slow commands"));
+    }
+
+    #[test]
+    fn exec_descriptor_network_clause_follows_the_configured_mode() {
+        let isolated = builtin_descriptors_with(
+            EffectsScope::WriteEditExec,
+            ToolGates::default(),
+            crate::tools::sandbox::NetworkMode::Isolated,
+        );
+        let full = builtin_descriptors_with(
+            EffectsScope::WriteEditExec,
+            ToolGates::default(),
+            crate::tools::sandbox::NetworkMode::Full,
+        );
+        let text = |descriptors: &[ToolDescriptor]| {
+            descriptors
+                .iter()
+                .find(|d| d.name == "exec")
+                .unwrap()
+                .description
+                .clone()
+        };
+        assert!(
+            text(&isolated).contains("offline project only"),
+            "{}",
+            text(&isolated)
+        );
+        assert!(
+            text(&full).contains("network enabled by operator configuration"),
+            "{}",
+            text(&full)
+        );
+        assert!(!text(&full).contains("offline project only"));
+    }
+
+    #[test]
+    fn project_log_paging_does_not_add_a_tool_or_expand_the_read_schema() {
+        let project = builtin_descriptors(EffectsScope::WriteEditExec);
+        let names = project
+            .iter()
+            .filter(|d| d.available)
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["read", "glob", "grep", "list_dir", "edit", "write", "exec"]
+        );
+        let command = project.iter().find(|d| d.name == "exec").unwrap();
+        let keys = command.input_schema["properties"].as_object().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert!(!keys.contains_key("net") && !keys.contains_key("background"));
+        let read = project.iter().find(|d| d.name == "read").unwrap();
+        assert_eq!(
+            read.input_schema,
+            builtin_descriptor("read").unwrap().input_schema
+        );
     }
 
     #[test]

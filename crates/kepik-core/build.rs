@@ -25,6 +25,7 @@ const MANIFEST_SCHEMA: &str = "kepik.version/1";
 const MSRV_STATUS: &str = "provisional-pending-ci";
 
 fn main() {
+    mingw_etw_imports();
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
     let root = manifest_dir.join("../..");
@@ -278,4 +279,16 @@ fn json_string(value: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+fn mingw_etw_imports() {
+    // MXC uses tracelogging, which requests the Windows SDK OneCore_apiset
+    // import library for EventRegister and related ETW APIs. MinGW ships
+    // those same imports under Advapi32. MSVC uses the SDK unchanged.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+    {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::write(out.join("libOneCore_apiset.a"), "INPUT(-ladvapi32)\n").unwrap();
+        println!("cargo:rustc-link-search=native={}", out.display());
+    }
 }

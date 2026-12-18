@@ -1,8 +1,8 @@
 //! Fail-closed process sandbox planning. Planning never enables daemon effects.
 //!
-//! Only the declared workspace is a writable host mount. Runtime files are
-//! read-only; proc/dev/tmp are private. Host-filtered networking is unsupported
-//! until an enforcement backend exists: `Allow` is NOT an alias for `Full`.
+//! Commands start in the workspace. Windows MXC may receive an additional
+//! explicit grant for local folders. Host-filtered networking is unsupported
+//! until an enforcement backend exists. The planner refuses `Allow`.
 
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -87,20 +87,40 @@ pub struct SandboxConfig {
     workspace: PathBuf,
     kepik_home: PathBuf,
     bwrap: Option<PathBuf>,
+    #[cfg(windows)]
+    native: bool,
     network: NetworkMode,
+    /// A separate grant. The workspace stays pinned to the selected project.
+    #[cfg(windows)]
+    machine: Option<std::sync::Arc<super::machine::MachineAccess>>,
 }
 
 // No host /etc tree, user homes, /run, /var, or host temporary directory.
 const RUNTIME_DIRS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
 
 impl SandboxStatus {
+    #[cfg(windows)]
+    pub fn windows() -> Self {
+        super::windows_exec::status()
+    }
+
+    /// Availability probe for the mode actually configured: the Full
+    /// policy is qualified on its own MXC probe, not inferred from the
+    /// isolated one.
+    #[cfg(windows)]
+    pub fn windows_for_mode(mode: NetworkMode) -> Self {
+        super::windows_exec::status_for(mode)
+    }
+
     /// A process supervisor alone cannot enforce workspace or network isolation.
     pub fn for_bwrap(binary: Option<&Path>) -> Self {
         if !cfg!(target_os = "linux") {
             return Self {
                 available: false,
-                kind: if cfg!(windows) { "windows_job_object" } else { "unsupported" }.into(),
-                reason: Some("Project exec requires filesystem and network isolation. Only Linux with bubblewrap is supported.".into()),
+                kind: "unsupported".into(),
+                reason: Some(
+                    "The bubblewrap launcher requires Linux. No host fallback is allowed.".into(),
+                ),
             };
         }
         match binary {
@@ -129,6 +149,13 @@ impl SandboxConfig {
         kepik_home: impl AsRef<Path>,
         network: NetworkMode,
     ) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let mut config = Self::with_bwrap(workspace, kepik_home, None, network)?;
+            config.native = true;
+            Ok(config)
+        }
+        #[cfg(not(windows))]
         Self::with_bwrap(workspace, kepik_home, find_on_path("bwrap"), network)
     }
 
@@ -147,15 +174,101 @@ impl SandboxConfig {
             workspace,
             kepik_home,
             bwrap,
+            #[cfg(windows)]
+            native: false,
             network,
+            #[cfg(windows)]
+            machine: None,
         })
+    }
+
+    /// The project supplies cwd, scratch, tool home and evidence. Only the
+    /// native file policy can be extended to local volumes. A bind of /
+    /// would shadow bubblewrap's private mounts and expose daemon state.
+    pub fn detect_machine(
+        workspace: impl AsRef<Path>,
+        kepik_home: impl AsRef<Path>,
+        network: NetworkMode,
+    ) -> io::Result<Self> {
+        let config = Self::detect(workspace, kepik_home, network)?;
+        let grant = super::machine::MachineAccess::new(&config.kepik_home)?;
+        config.with_machine_access(std::sync::Arc::new(grant))
+    }
+
+    pub(super) fn with_machine_access(
+        self,
+        grant: std::sync::Arc<super::machine::MachineAccess>,
+    ) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            grant.validate_project(&self.workspace)?;
+            Ok(Self {
+                machine: Some(grant),
+                ..self
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = grant;
+            Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "Machine commands require Windows MXC. Use project commands on this platform.",
+            ))
+        }
     }
 
     /// Binary presence only, not a successful namespace/platform qualification.
     /// Execution must treat every bubblewrap setup failure as a failure, never
     /// retry the command on the host.
     pub fn status(&self) -> SandboxStatus {
+        #[cfg(windows)]
+        if self.native {
+            return SandboxStatus::windows_for_mode(self.network);
+        }
         SandboxStatus::for_bwrap(self.bwrap.as_deref())
+    }
+
+    // Only the supervisor can launch MXC. In particular, stdio workers
+    // and MCP must never obtain a host command from a Windows plan.
+    #[cfg(windows)]
+    pub(super) fn plan_exec(
+        &self,
+        command: &str,
+        network: NetworkMode,
+    ) -> io::Result<super::windows_exec::Plan> {
+        if !self.native {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Windows project commands require isolated MXC execution",
+            ));
+        }
+        // The requested mode may equal or undercut the operator-configured
+        // ceiling, exactly like the bubblewrap planner: escalation beyond
+        // the configured mode is refused, a stricter request runs stricter.
+        let mode = match (self.network, network) {
+            (NetworkMode::Isolated, NetworkMode::Isolated) => NetworkMode::Isolated,
+            (NetworkMode::Full, NetworkMode::Full) => NetworkMode::Full,
+            (NetworkMode::Full, NetworkMode::Isolated) => NetworkMode::Isolated,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Windows project commands require MXC execution at the configured network mode",
+                ));
+            }
+        };
+        validate_roots(&self.workspace, &self.kepik_home)?;
+        super::windows_exec::plan(
+            &self.workspace,
+            &self.kepik_home,
+            self.machine.as_deref(),
+            command,
+            mode,
+        )
+    }
+    #[cfg(not(windows))]
+    pub(super) fn plan_exec(&self, command: &str, network: NetworkMode) -> io::Result<SandboxPlan> {
+        let home = project_home(&self.workspace)?;
+        self.shell_plan(command, network, Some(path_argument(&home)?))
     }
 
     pub fn plan_shell(&self, command: &str) -> io::Result<SandboxPlan> {
@@ -166,6 +279,16 @@ impl SandboxConfig {
         &self,
         command: &str,
         network: NetworkMode,
+    ) -> io::Result<SandboxPlan> {
+        // MCP and workers must retain their private, disposable profiles.
+        self.shell_plan(command, network, None)
+    }
+
+    fn shell_plan(
+        &self,
+        command: &str,
+        network: NetworkMode,
+        project_home: Option<String>,
     ) -> io::Result<SandboxPlan> {
         network.validate()?;
         if network == NetworkMode::Full && self.network != NetworkMode::Full {
@@ -178,7 +301,7 @@ impl SandboxConfig {
             return Err(io::Error::new(ErrorKind::InvalidInput, "invalid command"));
         }
         validate_roots(&self.workspace, &self.kepik_home)?;
-        let status = self.status();
+        let status = SandboxStatus::for_bwrap(self.bwrap.as_deref());
         if !status.available {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
@@ -240,6 +363,7 @@ impl SandboxConfig {
                 let git = path_argument(&git)?;
                 args.extend(["--ro-bind".into(), git.clone(), git]);
             }
+            let project_exec = project_home.is_some();
             args.extend([
                 "--remount-ro".into(),
                 "/".into(),
@@ -249,7 +373,7 @@ impl SandboxConfig {
                 "/usr/bin:/bin".into(),
                 "--setenv".into(),
                 "HOME".into(),
-                "/tmp/home".into(),
+                project_home.unwrap_or_else(|| "/tmp/home".into()),
                 "--setenv".into(),
                 "TMPDIR".into(),
                 "/tmp".into(),
@@ -262,9 +386,13 @@ impl SandboxConfig {
                 "/bin/bash".into(),
                 "--noprofile".into(),
                 "--norc".into(),
-                "-c".into(),
-                command.into(),
             ]);
+            // Only project exec adopts Bash's failure semantics. A mounted
+            // server or worker retains its own shell contract.
+            if project_exec {
+                args.extend(["-e".into(), "-o".into(), "pipefail".into()]);
+            }
+            args.extend(["-c".into(), command.into()]);
             Ok(SandboxPlan {
                 program: self.bwrap.clone().expect("availability checked"),
                 args,
@@ -286,6 +414,35 @@ impl SandboxConfig {
     pub fn default_network(&self) -> NetworkMode {
         self.network
     }
+}
+
+/// A project's tools share their normal per-user data across commands.
+/// Keep platforms separate, create nothing during planning and never let a
+/// pre-existing profile link point at a different directory.
+pub(super) fn project_home(root: &Path) -> io::Result<PathBuf> {
+    let dir = root.join(format!(".kepik-home-{}", std::env::consts::OS));
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+            };
+            #[cfg(not(windows))]
+            let linked = meta.is_symlink();
+            if linked || !meta.is_dir() {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "The project tool home must be a regular directory",
+                ));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(dir)
 }
 
 fn path_argument(path: &Path) -> io::Result<String> {
@@ -318,8 +475,7 @@ fn validate_roots(workspace: &Path, kepik_home: &Path) -> io::Result<()> {
                         "the host home cannot be a sandbox workspace",
                     ));
                 }
-            }
-            if let Ok(kern_dir) = fs::canonicalize(userprofile_path.join(".kern")) {
+                let kern_dir = home.join(super::machine::LEGACY_DIR);
                 if workspace.starts_with(&kern_dir) || kern_dir.starts_with(workspace) {
                     return Err(io::Error::new(
                         ErrorKind::PermissionDenied,
@@ -382,7 +538,11 @@ pub fn normalize_windows_cwd(path: &Path) -> io::Result<PathBuf> {
 
 pub fn normalize_windows_cwd_str(raw: &str) -> io::Result<String> {
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"))
+        {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "UNC paths are not supported as a Windows exec working directory",
@@ -406,6 +566,7 @@ pub fn normalize_windows_cwd_str(raw: &str) -> io::Result<String> {
     Ok(raw.to_owned())
 }
 
+#[cfg(not(windows))]
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
@@ -473,6 +634,30 @@ mod tests {
             config.plan_shell("echo hello").unwrap_err().kind(),
             ErrorKind::Unsupported
         );
+    }
+
+    #[test]
+    fn tool_home_is_project_local_and_never_redirected() {
+        let root = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let dir = project_home(root.path()).unwrap();
+        assert_eq!(dir.parent(), Some(root.path()));
+        assert_ne!(dir, project_home(other.path()).unwrap());
+        assert!(!dir.exists());
+        fs::write(&dir, b"existing file").unwrap();
+        assert_eq!(
+            project_home(root.path()).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        #[cfg(unix)]
+        {
+            fs::remove_file(&dir).unwrap();
+            std::os::unix::fs::symlink(other.path(), &dir).unwrap();
+            assert_eq!(
+                project_home(root.path()).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[test]
@@ -554,6 +739,36 @@ mod tests {
                 "workspace {reserved} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn machine_access_never_replaces_the_project_or_relaxes_state_checks() {
+        let state = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let root = project.path().ancestors().last().unwrap();
+        for bad in [state.path(), state.path().parent().unwrap(), root] {
+            assert_eq!(
+                SandboxConfig::detect_machine(bad, state.path(), NetworkMode::Isolated)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        let config =
+            SandboxConfig::detect_machine(project.path(), state.path(), NetworkMode::Isolated);
+        #[cfg(windows)]
+        {
+            let config = config.unwrap();
+            assert_eq!(config.workspace(), project.path().canonicalize().unwrap());
+            let access = config.machine.unwrap();
+            assert!(access
+                .roots
+                .iter()
+                .all(|p| p.is_absolute() && p.parent().is_none()));
+            assert!(!access.allows(&state.path().canonicalize().unwrap()));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(config.unwrap_err().kind(), ErrorKind::Unsupported);
     }
 
     #[test]

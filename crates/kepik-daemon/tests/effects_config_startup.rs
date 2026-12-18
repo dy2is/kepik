@@ -168,7 +168,7 @@ fn effects_unknown_value_refuses_startup() {
     );
     assert_refused(
         &run,
-        "KEPIK_EFFECTS must be one of off, staged, project, on",
+        "KEPIK_EFFECTS must be one of off, staged, project, machine, on",
     );
 }
 

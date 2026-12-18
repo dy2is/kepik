@@ -18,7 +18,9 @@ unicode-segmentation = "1"
 sha2.workspace = true
 kepik-types = { path = "../kepik-types" }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 kepik-daemon = { path = "../kepik-daemon" }
-tempfile.workspace = true

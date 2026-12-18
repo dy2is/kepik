@@ -2,14 +2,13 @@ use super::tests::paired;
 use super::*;
 
 #[tokio::test]
-async fn plan_choices_bind_to_the_specific_key_and_never_switch_to_metered_api() {
+async fn plan_uses_the_current_plan_key_and_never_switches_to_metered_api() {
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let d = paired(root.path());
     {
-        let mut keys = d.settings.keys.lock().unwrap();
-        keys.insert("minimax".into(), "sk-api-fixture".into());
-        keys.insert("minimax-plan".into(), "sk-api-fixture".into());
+        d.settings.fixture_key("minimax", "sk-api-fixture");
+        d.settings.fixture_key("minimax-plan", "sk-api-fixture");
     }
     let connect = json!({"control":"test-ui","op":"connect","provider":"minimax-plan"});
     assert!(d.settings_request(&connect).await.is_err());
@@ -18,11 +17,7 @@ async fn plan_choices_bind_to_the_specific_key_and_never_switch_to_metered_api()
     assert!(d.settings_request(&manual).await.is_err());
     let save = json!({"control":"test-ui","op":"save_key","provider":"minimax-plan","key":"sk-api-fixture"});
     assert!(d.settings_request(&save).await.is_err());
-    d.settings
-        .keys
-        .lock()
-        .unwrap()
-        .insert("minimax-plan".into(), "sk-cp-fixture".into());
+    d.settings.fixture_key("minimax-plan", "sk-cp-fixture");
     let info = d.settings_request(&connect).await.unwrap();
     assert!(!info.to_string().contains("fixture"));
     assert_eq!(info["models"][0]["id"], "MiniMax-M4");
@@ -35,16 +30,14 @@ async fn plan_choices_bind_to_the_specific_key_and_never_switch_to_metered_api()
     let sid = reply["session_id"].as_str().unwrap();
     let meta = d.open_client_journal(sid).unwrap().meta();
     assert_eq!(meta["connection"], "minimax-plan");
+    assert!(!meta.contains_key("connection_identity"));
     assert!(!json!(meta).to_string().contains("fixture"));
+    d.settings.fixture_key("minimax-plan", "sk-cp-rotated");
     assert!(d
         .selected_client(sid, &meta, "MiniMax-M4")
         .unwrap()
         .is_some());
-    d.settings
-        .keys
-        .lock()
-        .unwrap()
-        .insert("minimax-plan".into(), "sk-api-fixture".into());
+    d.settings.fixture_key("minimax-plan", "sk-api-fixture");
     assert!(d.selected_client(sid, &meta, "MiniMax-M4").is_err());
     assert!(d.compatible_client("minimax").is_ok());
 }
@@ -59,11 +52,7 @@ async fn subscription_choices_are_explicit_and_do_not_need_a_remote_catalog() {
         ("kimi", "fixture", "k3.1-pro"),
         ("kimi-cn", "fixture", "k3.1-pro"),
     ] {
-        d.settings
-            .keys
-            .lock()
-            .unwrap()
-            .insert(provider.into(), key.into());
+        d.settings.fixture_key(provider, key);
         let reply = d
             .settings_request(&json!({"control":"test-ui","op":"connect","provider":provider}))
             .await
@@ -85,11 +74,7 @@ async fn subscription_choices_are_explicit_and_do_not_need_a_remote_catalog() {
 async fn restricted_plan_is_removable_but_cannot_be_used_or_migrated() {
     let root = tempfile::tempdir().unwrap();
     let d = paired(root.path());
-    d.settings
-        .keys
-        .lock()
-        .unwrap()
-        .insert("zai".into(), "fixture".into());
+    d.settings.fixture_key("zai", "fixture");
     let mut request = json!({"control":"test-ui","op":"connect","provider":"zai","model":"glm-5.4","key":"fixture"});
     for op in ["connect", "save_key", "start"] {
         request["op"] = json!(op);

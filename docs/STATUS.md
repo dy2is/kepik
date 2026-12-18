@@ -1,4 +1,14 @@
-## 2026-12-12 - Block 1–3 & Anti-Slop (`QA.2`, `QB`, `QC`, `QD`, `Block 1.3`, `Block 1.4`, `Block 3.1`, `Block 3.4`)
+## 2026-12-16 - Tool continuations and usage limits
+
+- Long investigations now receive occasional feedback about identical observations and missing visible updates. A genuine recheck still executes. Context rendering retains protected pages and stable references across compaction.
+- Desktop shows tool and model activity on live and reopened turns. An uncertain acknowledgement preserves the draft and offers a reload. A provider usage limit leaves pending messages queued.
+- The [continuation qualification](qualification/KEPIK-TOOL-CONTINUATIONS.md) records synthetic provider runs, mutation checks and the scope of the evidence. It does not measure live model behavior or billing.
+
+## 2026-12-14 - Manual operator override (M-06, partial)
+
+- Hover/focus-revealed `⋯` overflow on the last assistant reply of a closed turn offers "Force a response (override a refusal)", backed by the `override_refusal` RPC (session-mutating gate + strict closed-turn validation). The mechanism is one durable directive user row over the ordinary chat path: no model-output classifier, no marker sniffing, no harness assistant stance, no automatic retry. Evidence is by test name in `docs/decisions/005-operator-override.md`; M-06 stays `partial` (manual recovery only — occurrence/measurement unaddressed).
+
+## 2026-12-12 - Block 1‑3 & Anti-Slop (`QA.2`, `QB`, `QC`, `QD`, `Block 1.3`, `Block 1.4`, `Block 3.1`, `Block 3.4`)
 
 - **`QA.2` (`quality.check_runner`)**: Engine-owned `CheckRunner` bound to the current `ChangeSet` digest, reusing the isolated Bubblewrap `ProcessSupervisor` with fail-closed handling for uncertain changes and exceptional exits.
 - **`QB` (`quality.completion_honesty_gate`)**: Deterministic, zero-LLM-token `CompletionHonestyGate` wired into `Engine`'s default turn-completion path; binds completion claims on mutated turns to fresh authoritative `CheckReceipt`s, downgrades unsupported claims to `Unverified`, blocks `uncertain_paths`, and leaves read-only turns untouched (`NotApplicable`).
@@ -15,6 +25,9 @@
 - Evidence: `cargo test -p kepik-core --test project_exec --locked` (six real Bubblewrap and fail-closed controls).
 
 # Kepik Verified Status
+
+> The dated snapshot below predates the 2026-12-16 qualification.
+> Its counts are historical.
 
 **Snapshot date:** 2026-12-12
 **Baseline commit:** `6047a61` + `QB` (`feat(quality): enforce deterministic receipt-bound completion honesty and update register (QB)`)

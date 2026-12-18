@@ -16,15 +16,15 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
-/// Exact oracle markers (`kern/syscalls.py`). Parity depends on these strings.
+/// Current serving markers. Historical markers remain protected on replay.
 pub const SECRET_SPAN_MARKER: &str = "[redacted:secret-marked-by-user]";
-pub const PATTERN_MARKER: &str = "[redacted-by-kern]";
+pub const PATTERN_MARKER: &str = "[redacted-by-kepik]";
 
 /// F.3 honesty-note prefix (`kern/syscalls.py:3034`), byte-exact. Appended by
 /// the tool-SERVING policy (`tools/redact.rs::redact_tool_text`) whenever served
 /// content was modified; the slate/ledger look for it so they stop promising
 /// "byte-identical" for a view that is not the file's bytes.
-pub const TOOL_TEXT_NOTE_PREFIX: &str = "[kern: served content was modified before delivery";
+pub const TOOL_TEXT_NOTE_PREFIX: &str = "[kepik: served content was modified before delivery";
 
 /// Pre-fix Rust tool-layer marker. Retained ONLY so undo/restore guards keep
 /// failing closed on legacy staged journals written before the oracle marker
@@ -41,6 +41,9 @@ pub fn contains_redaction_marker(text: &str) -> bool {
         || text.contains(PATTERN_MARKER)
         || text.contains(TOOL_TEXT_NOTE_PREFIX)
         || text.contains(LEGACY_TOOL_MARKER)
+        // Existing receipts remain ineligible for undo and exact-file claims.
+        || text.contains("[redacted-by-kern]")
+        || text.contains("[kern: served content was modified before delivery")
 }
 
 fn secret_span_re() -> &'static Regex {
@@ -459,6 +462,10 @@ mod tests {
         // Oracle markers (syscalls.has_redaction_markers) ...
         assert!(contains_redaction_marker(SECRET_SPAN_MARKER));
         assert!(contains_redaction_marker(PATTERN_MARKER));
+        assert!(contains_redaction_marker("[redacted-by-kern]"));
+        assert!(contains_redaction_marker(
+            "[kern: served content was modified before delivery"
+        ));
         assert!(contains_redaction_marker(TOOL_TEXT_NOTE_PREFIX));
         assert!(contains_redaction_marker(&format!(
             "{TOOL_TEXT_NOTE_PREFIX} (secret-marked) — it is NOT byte-identical]"

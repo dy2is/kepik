@@ -1,6 +1,7 @@
 use super::*;
 use crate::design::icons as ic;
-use design::{bold, control, icon_button, motion::Spring, shape, type_scale, Interaction, Kind};
+use design::{control, icon_button, motion::Spring, shape, type_scale, Interaction, Kind};
+use std::sync::Arc;
 
 /// Paths and project names are often distinguished by their suffix.
 pub(super) fn middle_elide(painter: &Painter, value: &str, face: FontId, width: f32) -> String {
@@ -169,6 +170,75 @@ pub(super) fn paint_history_selection(
     }
 }
 
+// Keep the full instruction, cancel action and editor expansion on one row.
+// Measure the translated text before allocating space to the transcript.
+struct NoteHeader {
+    label: Arc<Galley>,
+    cancel_width: f32,
+    cancel_label: &'static str,
+}
+
+impl NoteHeader {
+    fn new(p: &Painter, t: Theme, width: f32) -> Self {
+        let cancel_label = if width >= 600. {
+            tr("Cancel override")
+        } else {
+            tr("Cancel")
+        };
+        let cancel_width = p
+            .layout_no_wrap(
+                cancel_label.into(),
+                type_scale::emphasized(type_scale::label_large()),
+                t.text,
+            )
+            .size()
+            .x
+            .ceil()
+            + 34.;
+        let label = p.layout(
+            if width >= 600. {
+                tr("Your next message is an operator note.")
+            } else {
+                tr("Operator note")
+            }
+            .into(),
+            type_scale::emphasized(type_scale::label_large()),
+            t.primary,
+            (width - 21. - 12. - cancel_width - 56.).max(1.),
+        );
+        Self {
+            label,
+            cancel_width,
+            cancel_label,
+        }
+    }
+
+    fn height(&self) -> f32 {
+        self.label.size().y.max(48.) + 12.
+    }
+
+    fn show(self, ui: &mut Ui, t: Theme, r: Rect) -> bool {
+        let y = r.top() + 5. + self.label.size().y.max(48.) * 0.5;
+        let at = pos2(r.left() + 21., y - self.label.size().y * 0.5);
+        let label = ui.interact(
+            Rect::from_min_size(at, self.label.size()),
+            ui.id().with("override-notice"),
+            Sense::hover(),
+        );
+        label.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, self.label.text()));
+        ui.painter().galley(at, self.label, t.primary);
+        let size = vec2(self.cancel_width, 48.);
+        let cancel = Rect::from_min_size(pos2(r.right() - 56. - size.x, y - size.y * 0.5), size);
+        let mut clicked = false;
+        area(ui, "override_armed_cancel", cancel, |ui| {
+            clicked = control(ui, t, "", self.cancel_label, Kind::Tonal, size)
+                .on_hover_text(tr("Cancel override"))
+                .clicked();
+        });
+        clicked
+    }
+}
+
 /// Move the same editor between the welcome illustration and the reading
 /// column. Resizing, large pastes and notices must still take effect at once.
 fn dock_position(ctx: &Context, welcome: bool, enabled: bool, start: Vec2, end: Vec2) -> Vec2 {
@@ -193,8 +263,21 @@ fn reading_opacity(ctx: &Context, id: Id, empty: bool, motion: bool) -> (f32, f3
 
 impl Desktop {
     pub fn workspace(&mut self, ui: &mut Ui) {
+        if self.threads.inspecting() {
+            self.thread_view(ui);
+            return;
+        }
         let t = self.theme;
-        let rect = ui.max_rect();
+        let mut rect = ui.max_rect();
+        if !self.editor.expanded
+            && self.conversation.busy()
+            && (0..self.conversation.agents().len()).any(|n| self.conversation.active(n))
+        {
+            let header = Rect::from_min_size(rect.min, vec2(rect.width(), 54.));
+            area(ui, "active_agents", header, |ui| self.active_agents(ui));
+            rect.min.y = header.bottom();
+        }
+        self.follow_up_bar(ui, &mut rect);
         let w = rect.width();
         let narrow = w < 605.;
         let expanded = self.editor.expanded;
@@ -206,11 +289,25 @@ impl Desktop {
             (w - 10.).min(792.)
         };
         let cx = rect.center().x;
-        let error_h = if self.error.is_empty() { 0. } else { 56. };
+        let needs_review = self.online && self.review.is_some() && self.conversation.blocked();
+        let error_h = if self.error.is_empty() && !needs_review {
+            0.
+        } else {
+            56.
+        };
         let bottom = rect.bottom() - error_h;
-        let docked_h = self
-            .editor
-            .height(bottom - top, false, narrow, self.draft.is_empty());
+        let mut note = self
+            .pending_override
+            .as_ref()
+            .map(|_| NoteHeader::new(ui.painter(), t, cw));
+        let reserve = if expanded {
+            0.
+        } else {
+            note.as_ref().map_or(0., NoteHeader::height)
+        };
+        let docked_h =
+            self.editor
+                .height(bottom - top - reserve, false, narrow, self.draft.is_empty());
         let welcome_h = self
             .editor
             .height(bottom - top, true, narrow, self.draft.is_empty());
@@ -220,7 +317,7 @@ impl Desktop {
         let start = top + banner_h + ((bottom - top - banner_h - welcome_h - 35.) * 0.42).max(0.);
         // Move top and height together so the action row never jumps up on
         // the first frame after sending. Keep the editor at its full width.
-        let animate = t.motion && !expanded && error_h == 0.;
+        let animate = t.motion && !expanded && note.is_none() && error_h == 0.;
         let dock = dock_position(
             ui.ctx(),
             self.conversation.is_empty(),
@@ -255,22 +352,47 @@ impl Desktop {
             dock.x
         } else {
             let y = dock.x;
-            let history = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), y - 8.));
+            let history =
+                Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), y - reserve - 8.));
             area(ui, "transcript", history, |ui| {
                 let opacity = ui.opacity() * reading;
                 if reading < 0.5 {
                     ui.disable();
                 }
                 ui.set_opacity(opacity);
-                let available = self.online && !self.locked() && self.panel.is_none();
+                let available = self.online
+                    && !self.locked()
+                    && self.panel.is_none()
+                    && !self.override_indeterminate_block;
                 if let Some(action) = self.conversation.show(ui, &t, available) {
-                    self.branch(action);
+                    match action {
+                        crate::conversation::MessageAction::OpenAgent(n) => {
+                            self.open_agent(n, true)
+                        }
+                        crate::conversation::MessageAction::Branch(branch) => self.branch(branch),
+                        crate::conversation::MessageAction::OverrideRefusal { turn } => {
+                            self.override_refusal(turn)
+                        }
+                        crate::conversation::MessageAction::OverrideWithNote { turn } => {
+                            self.arm_override_note(turn);
+                            if self.pending_override.is_some() {
+                                note = Some(NoteHeader::new(ui.painter(), t, cw));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
                 }
             });
             y
         };
-        let edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
-        self.composer(ui, edit);
+        if self.pending_override.is_none() {
+            note = None;
+        }
+        let mut edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
+        if !expanded {
+            edit.min.y -= note.as_ref().map_or(0., NoteHeader::height);
+        }
+        self.composer(ui, edit, note);
         if self.prefs.show_path
             && self.explicit_project().is_some()
             && welcome
@@ -294,7 +416,30 @@ impl Desktop {
                 t.muted,
             );
         }
-        if !self.error.is_empty() {
+        if needs_review && self.error.is_empty() {
+            let bounds = Rect::from_min_max(
+                pos2(edit.left(), bottom + 3.),
+                pos2(edit.right(), rect.bottom()),
+            );
+            area(ui, "review_notice", bounds, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new(tr("Turn interrupted"))
+                            .font(type_scale::body_medium())
+                            .color(t.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!self.locked(), |ui| {
+                            if control(ui, t, "", tr("Review"), Kind::Tonal, vec2(128., 48.))
+                                .clicked()
+                            {
+                                self.panel = Some(Panel::Review);
+                            }
+                        });
+                    });
+                });
+            });
+        } else if !self.error.is_empty() {
             let bounds = Rect::from_min_max(
                 pos2(edit.left(), bottom + 3.),
                 pos2(edit.right(), rect.bottom()),
@@ -303,15 +448,21 @@ impl Desktop {
                 ui.horizontal_centered(|ui| {
                     let action = if self.offline {
                         tr("Reconnect")
+                    } else if self.override_indeterminate_block {
+                        tr("Reload")
                     } else {
                         tr("Dismiss")
                     };
-                    let compact = cw < 376.;
+                    let compact = cw < 376. && !self.override_indeterminate_block;
                     let button_w = if compact {
                         48.
                     } else {
                         ui.painter()
-                            .layout_no_wrap(action.into(), bold(14.), t.text)
+                            .layout_no_wrap(
+                                action.into(),
+                                type_scale::emphasized(type_scale::label_large()),
+                                t.text,
+                            )
                             .size()
                             .x
                             .ceil()
@@ -320,7 +471,7 @@ impl Desktop {
                     let width = (cw - button_w - 16.).max(1.);
                     let mut job = egui::text::LayoutJob::simple(
                         self.error.chars().take(360).collect(),
-                        FontId::proportional(14.),
+                        type_scale::body_medium(),
                         t.error,
                         width,
                     );
@@ -345,9 +496,16 @@ impl Desktop {
                         };
                         if button.clicked() {
                             if self.offline {
-                                let next = Bridge::open(self.project.clone(), ui.ctx().clone());
+                                let next = Bridge::open(
+                                    self.project.clone(),
+                                    ui.ctx().clone(),
+                                    self.launch_prefs(),
+                                );
                                 std::mem::replace(&mut self.bridge, next).retire();
                                 self.offline = false;
+                            } else if self.override_indeterminate_block {
+                                self.attach(&self.session.clone());
+                                return;
                             }
                             self.error.clear();
                         }
@@ -518,7 +676,7 @@ impl Desktop {
         }
     }
 
-    fn composer(&mut self, ui: &mut Ui, r: Rect) {
+    fn composer(&mut self, ui: &mut Ui, r: Rect, note: Option<NoteHeader>) {
         let t = self.theme;
         let busy = self.conversation.busy();
         let draft_id = if self.session.is_empty() {
@@ -550,6 +708,13 @@ impl Desktop {
             .rect_filled(r.translate(vec2(0., 2. + lift * 2.)), radius, t.high);
         ui.painter()
             .rect(r, radius, t.paper, stroke, StrokeKind::Inside);
+
+        let header = note.as_ref().map_or(0., NoteHeader::height);
+        if note.is_some_and(|notice| notice.show(ui, t, r)) {
+            self.pending_override = None;
+            self.focus = true;
+            ui.ctx().request_repaint();
+        }
         let keys = self.editor.bindings(self.prefs);
         let toggle = Rect::from_min_size(r.right_top() + vec2(-53., 5.), Vec2::splat(48.));
         let mut toggle_clicked = false;
@@ -572,14 +737,14 @@ impl Desktop {
             toggle_clicked =
                 icon_button(ui, t, glyph, &tip, Kind::Plain, Vec2::splat(48.)).clicked();
         });
-        let mut text = Rect::from_min_max(r.min + vec2(21., 15.), r.max - vec2(55., 61.));
+        let mut text = Rect::from_min_max(r.min + vec2(21., 15. + header), r.max - vec2(55., 61.));
         if self.editor.expanded && text.width() > 900. {
             text.set_width(900.);
-            text.set_center(r.center() - vec2(0., 23.));
+            text.set_center(pos2(r.center().x, text.center().y));
         }
         let mut send = false;
         area(ui, "input", text, |ui| {
-            if focused && self.panel.is_none() && !busy && keys.consume_send(ui.ctx()) {
+            if focused && active && keys.consume_send(ui.ctx()) {
                 send = true;
             }
             ui.add_enabled_ui(
@@ -595,7 +760,7 @@ impl Desktop {
                             let hint = if text.width() < 450. {
                                 tr("Message…")
                             } else if busy {
-                                tr("Write your next message…")
+                                tr("Add instructions without stopping…")
                             } else {
                                 tr("Message Kepik…")
                             };
@@ -605,7 +770,7 @@ impl Desktop {
                             ui.ctx().accesskit_node_builder(id, |node| {
                                 node.set_label(tr("Message Kepik"))
                             });
-                            if self.focus && self.panel.is_none() && ui.is_enabled() {
+                            if self.focus && active && ui.is_enabled() {
                                 // egui remembers the modal layer from the preceding pass.
                                 // Queue focus now so the first keystroke reaches the editor.
                                 response.request_focus();
@@ -633,7 +798,11 @@ impl Desktop {
                             let title = tr("Choose a model");
                             let width = ui
                                 .painter()
-                                .layout_no_wrap(title.into(), bold(14.), t.text)
+                                .layout_no_wrap(
+                                    title.into(),
+                                    type_scale::emphasized(type_scale::label_large()),
+                                    t.text,
+                                )
                                 .size()
                                 .x
                                 + 68.;
@@ -664,7 +833,10 @@ impl Desktop {
                     } else {
                         0.
                     };
-                    self.model_button(ui, (room - 60. - reserve).min(246.));
+                    self.model_button(
+                        ui,
+                        (room - if busy { 114. } else { 60. } - reserve).min(246.),
+                    );
                     if self.has_effort() {
                         self.effort_button(ui, compact);
                     }
@@ -683,13 +855,16 @@ impl Desktop {
                                 self.stop();
                             }
                         });
-                    } else {
-                        let ready = self.online
-                            && !self.locked()
-                            && !self.conversation.blocked()
-                            && !self.draft.trim().is_empty();
+                    }
+                    {
+                        let ready = self.ready_to_send();
                         ui.add_enabled_ui(ready, |ui| {
-                            let tip = if keys.ctrl_enter {
+                            let play = self.play_target().is_some();
+                            let tip = if play {
+                                tr("Resume this turn")
+                            } else if busy {
+                                tr("Send without stopping")
+                            } else if keys.ctrl_enter {
                                 tr("Ctrl + Enter to send")
                             } else {
                                 tr("Send message   Enter")
@@ -697,7 +872,7 @@ impl Desktop {
                             if icon_button(
                                 ui,
                                 t,
-                                ic::ARROW_UP,
+                                if play { "▶" } else { ic::ARROW_UP },
                                 tip,
                                 Kind::Primary,
                                 Vec2::splat(48.),
@@ -710,10 +885,16 @@ impl Desktop {
                     }
                     let hint = if self.stopping {
                         tr("Stopping…")
-                    } else if busy || !self.online || self.conversation.blocked() {
+                    } else if busy
+                        || !self.online
+                        || self.conversation.blocked()
+                        || self.override_indeterminate_block
+                    {
                         return;
                     } else if self.locked() {
                         tr("Waiting for Kepik…")
+                    } else if self.play_target().is_some() {
+                        tr("Resume this turn")
                     } else if !self.prefs.hints {
                         return;
                     } else if keys.ctrl_enter {
@@ -746,7 +927,7 @@ impl Desktop {
             return;
         };
         if let Some(path) = rfd::FileDialog::new()
-            .set_title(tr("Reference a project file"))
+            .set_title(tr("Reference a file"))
             .set_directory(project)
             .pick_file()
         {
@@ -757,13 +938,16 @@ impl Desktop {
             let relative = path
                 .canonicalize()
                 .ok()
-                .and_then(|p| p.strip_prefix(&root).ok().map(PathBuf::from));
+                .and_then(|p| reference_path(&root, &p, &self.accounts.info["reference"]));
             let Some(name) = relative
                 .as_ref()
                 .and_then(|p| p.to_str())
                 .filter(|s| !s.chars().any(char::is_control))
             else {
-                self.error = tr("Select a file inside the open folder.").into();
+                self.error = tr(
+                    "Choose a project file or share its folder in Settings → Project and tools.",
+                )
+                .into();
                 return;
             };
             if !self.draft.is_empty() {
@@ -776,6 +960,18 @@ impl Desktop {
             self.focus = true;
         }
     }
+}
+
+fn reference_path(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    folder: &Value,
+) -> Option<PathBuf> {
+    if let Ok(local) = path.strip_prefix(root) {
+        return Some(local.to_owned());
+    }
+    let relative = path.strip_prefix(folder["path"].as_str()?).ok()?;
+    Some(PathBuf::from(folder["name"].as_str()?).join(relative))
 }
 
 #[test]
@@ -833,6 +1029,18 @@ fn dock_moves_only_between_views_and_never_overshoots_the_window() {
 }
 
 #[test]
+fn paperclip_exposes_only_granted_paths() {
+    use std::path::Path;
+    let project = Path::new("work");
+    let grant = json!({"path":"assets", "name":"@ref-0123456789ab"});
+    let pick = |path: &str| reference_path(project, Path::new(path), &grant);
+    assert_eq!(pick("work/a"), Some("a".into()));
+    assert_eq!(pick("assets/b"), Some("@ref-0123456789ab/b".into()));
+    assert!(pick("assets-old/b").is_none());
+    assert!(reference_path(project, Path::new("assets/b"), &Value::Null).is_none());
+}
+
+#[test]
 fn selected_history_keeps_its_fill_on_hover_and_motion_can_snap() {
     let ctx = Context::default();
     let theme = Theme::new(Color32::BLUE, false, true);
@@ -872,4 +1080,44 @@ fn selected_history_keeps_its_fill_on_hover_and_motion_can_snap() {
     let (fill, settled) = render(0.15, true, false);
     assert!(fill && first < moving && moving < settled.unwrap());
     assert_eq!(render(0.16, false, false), (false, None));
+}
+
+#[test]
+fn operator_note_and_cancel_fit_above_the_first_line_at_minimum_width() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let theme = Theme::new(Color32::BLUE, false, false);
+    for width in [394., 760., 1100.] {
+        let mut input_y = 0.;
+        let mut cancel = "";
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let area = Rect::from_min_size(ui.max_rect().min, vec2(width, 240.));
+                let note = NoteHeader::new(ui.painter(), theme, width);
+                cancel = note.cancel_label;
+                input_y = area.top() + note.height() + 15.;
+                assert!(!note.show(ui, theme, area));
+            });
+        });
+        let bounds = |text: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == text => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .expect("complete label")
+        };
+        let message = bounds(if width >= 600. {
+            tr("Your next message is an operator note.")
+        } else {
+            tr("Operator note")
+        });
+        let action = bounds(cancel);
+        assert!(message.right() < action.left());
+        assert!(action.right() < width - 48.);
+        assert!(message.bottom().max(action.bottom()) < input_y);
+    }
 }

@@ -1,7 +1,7 @@
 //! Safe, deterministic, atomic local install, status, and rollback for Kepik.
 //!
-//! Manages the three user-facing Kepik binaries (`kepik`, `kepik-daemon`,
-//! `kepik-tui`) strictly on the local filesystem:
+//! Manages the four user-facing Kepik binaries (`kepik`, `kepik-daemon`,
+//! `kepik-tui`, `kepik-desktop`) strictly on the local filesystem:
 //!
 //! - `kepik install local [--from <dir>] [--bin-dir <dir>] [--state-dir <dir>] [--json]`
 //! - `kepik install status [--bin-dir <dir>] [--state-dir <dir>] [--json]`
@@ -39,8 +39,11 @@ fn binary_filename(name: &str) -> String {
     format!("{name}{}", env::consts::EXE_SUFFIX)
 }
 
-/// The three user-facing Kepik binaries managed by local install/rollback.
-pub const REQUIRED_BINARIES: [&str; 3] = ["kepik", "kepik-daemon", "kepik-tui"];
+/// The four user-facing Kepik binaries managed by local install/rollback.
+/// Generations installed before `kepik-desktop` joined this set carry only
+/// three manifest entries; snapshot and rollback are manifest-driven so
+/// those generations stay restorable.
+pub const REQUIRED_BINARIES: [&str; 4] = ["kepik", "kepik-daemon", "kepik-tui", "kepik-desktop"];
 
 const MANIFEST_SCHEMA: &str = "kepik.cli.install-manifest/1";
 const INSTALL_LOCAL_SCHEMA: &str = "kepik.cli.install-local/1";
@@ -48,9 +51,9 @@ const INSTALL_STATUS_SCHEMA: &str = "kepik.cli.install-status/1";
 const INSTALL_ROLLBACK_SCHEMA: &str = "kepik.cli.install-rollback/1";
 
 const INSTALL_HELP: &str = "\
-Local install, update, and rollback (no network, never touches ~/.kern):
+Local install, update, and rollback (offline, Kepik state only):
   install local [--from <dir>] [--bin-dir <dir>] [--state-dir <dir>] [--json]
-    Atomically install or update kepik, kepik-daemon, and kepik-tui from <dir>
+    Atomically install or update kepik, kepik-daemon, kepik-tui, and kepik-desktop from <dir>
     (default: directory of current executable) into <bin-dir> (default: ~/.local/bin).
     Snapshots any existing generation under <state-dir>/install/previous/ before replacing.
   install status [--bin-dir <dir>] [--state-dir <dir>] [--json]
@@ -186,6 +189,17 @@ pub fn run_rollback(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
 
     fs::create_dir_all(&bin_dir)?;
     let staged = stage_binaries(&bin_dir, &verified_sources)?;
+    // Generation consistency: live binaries the restored generation never
+    // had (e.g. `kepik-desktop` after rolling back past its introduction)
+    // are removed, so no newer-generation binary survives a rollback.
+    for name in REQUIRED_BINARIES {
+        if !prev_manifest.binaries.contains_key(name) {
+            let extra = bin_dir.join(binary_filename(name));
+            if extra.is_file() {
+                fs::remove_file(&extra)?;
+            }
+        }
+    }
     commit_staged_binaries(&staged)?;
 
     // Post-restore verification: re-hash restored live binaries on disk.
@@ -323,7 +337,7 @@ fn run_local(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
         }
     }
 
-    // Step 1: Fail-closed verification of all 3 required binaries in --from.
+    // Step 1: Fail-closed verification of all required binaries in --from.
     let mut source_entries: Vec<(String, PathBuf, BinaryRecord)> =
         Vec::with_capacity(REQUIRED_BINARIES.len());
     let mut source_records = BTreeMap::new();
@@ -339,13 +353,16 @@ fn run_local(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
     let active_manifest_path = install_root.join("manifest.json");
     let existing_manifest = read_manifest(&active_manifest_path).ok();
 
-    // Step 2: Check if all 3 binaries are already installed in --bin-dir.
-    // If so, snapshot them atomically BEFORE touching any live binary.
+    // Step 2: Snapshot the live generation atomically BEFORE touching any
+    // live binary, whenever a manifest exists or every required binary is
+    // already present. A manifest from before `kepik-desktop` joined the
+    // set snapshots only the binaries that generation actually has.
     let all_live_present = REQUIRED_BINARIES
         .iter()
         .all(|name| bin_dir.join(binary_filename(name)).is_file());
+    let snapshot_existing = existing_manifest.is_some() || all_live_present;
 
-    let (new_gen, previous_generation) = if all_live_present {
+    let (new_gen, previous_generation) = if snapshot_existing {
         let prev_gen = existing_manifest
             .as_ref()
             .map(|m| m.generation)
@@ -369,7 +386,7 @@ fn run_local(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
         (next_gen, None)
     };
 
-    // Step 3: Stage all 3 new binaries as temp files in --bin-dir, fsync,
+    // Step 3: Stage all new binaries as temp files in --bin-dir, fsync,
     // verify their SHA-256 checksums, then atomically rename into place.
     fs::create_dir_all(&bin_dir)?;
     let staged = stage_binaries(&bin_dir, &source_entries)?;
@@ -655,6 +672,12 @@ fn snapshot_live_generation(
         for name in REQUIRED_BINARIES {
             let file_name = binary_filename(name);
             let live_path = bin_dir.join(&file_name);
+            // A generation predating a required binary (e.g. three-binary
+            // installs before `kepik-desktop` joined) snapshots only the
+            // binaries it actually has; the manifest records that subset.
+            if !live_path.is_file() {
+                continue;
+            }
             let live_record = hash_file(&live_path)?;
             let backup_path = staging_dir.join(&file_name);
             copy_executable_atomic_temp(&live_path, &backup_path)?;
@@ -698,15 +721,11 @@ fn verify_backup_snapshot(
     prev_dir: &Path,
     prev_manifest: &InstallManifest,
 ) -> io::Result<Vec<(String, PathBuf, BinaryRecord)>> {
-    let mut verified = Vec::with_capacity(REQUIRED_BINARIES.len());
-    for name in REQUIRED_BINARIES {
-        let expected = prev_manifest.binaries.get(name).ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidData,
-                format!("rollback manifest is missing binary entry: {name}"),
-            )
-        })?;
-        let backup_path = prev_dir.join(binary_filename(name));
+    // Manifest-driven: a generation is restored exactly as recorded, even
+    // when it predates binaries added to REQUIRED_BINARIES later.
+    let mut verified = Vec::with_capacity(prev_manifest.binaries.len());
+    for (name, expected) in &prev_manifest.binaries {
+        let backup_path = prev_dir.join(binary_filename(name.as_str()));
         validate_executable_binary(&backup_path, name)?;
         let actual = hash_file(&backup_path)?;
         if actual.sha256 != expected.sha256 || actual.size_bytes != expected.size_bytes {

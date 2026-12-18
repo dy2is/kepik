@@ -967,11 +967,26 @@ fn offload_json(rows: &[ReceiptRow], indexes: &[usize]) -> String {
 
 /// `context.evidence_block` (`context.py:348-459`).
 pub fn evidence_block(events: &[Value], input: &EvidenceInput<'_>) -> EvidenceRender {
+    render(events, input, None)
+}
+
+pub(super) fn render(
+    events: &[Value],
+    input: &EvidenceInput<'_>,
+    native: Option<&super::tool_observations::Observations>,
+) -> EvidenceRender {
     let rows = receipts(events);
     let mut unresolved: Vec<usize> = Vec::new();
     let mut resolved: Vec<usize> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         if row.status == "uncertain" {
+            if row.name == "exec"
+                && row
+                    .result_event
+                    .is_some_and(|n| native.is_some_and(|view| view.process_only.contains(&n)))
+            {
+                continue;
+            }
             unresolved.push(index);
         } else {
             resolved.push(index);
@@ -1098,6 +1113,10 @@ pub fn evidence_block(events: &[Value], input: &EvidenceInput<'_>) -> EvidenceRe
             String::new()
         };
         let at = row.result_event.unwrap_or(row.event);
+        if row.name == "exec" && native.is_some_and(|view| view.summarized.contains(&at)) {
+            lines.push(format!("ev:{at} exec file changes unverified{repeat}"));
+            continue;
+        }
         lines.push(format!(
             "{} {} {} -> {}{} (event {}) {}",
             row.id,
@@ -1141,10 +1160,12 @@ pub fn evidence_block(events: &[Value], input: &EvidenceInput<'_>) -> EvidenceRe
             "({elided_visible} resolved receipt(s) not repeated here — each stands as its own tool result in this dialogue)"
         ));
     }
-    lines.push(
+    let guidance = if native.is_some() {
+        "Check actual state before repeating an uncertain effect."
+    } else {
         "Older operations: memory(action=\"history\", pattern=\"...\"). Never repeat uncertain effects without checking actual state."
-            .to_owned(),
-    );
+    };
+    lines.push(guidance.into());
     let text = format!("{}\n</execution-evidence>", lines.join("\n"));
     let rendered_rows = unresolved_render.len().min(RECENT_MAX) + recent.len();
     EvidenceRender {

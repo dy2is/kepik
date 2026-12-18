@@ -5,6 +5,10 @@ use design::{control, icon, Kind};
 mod outgoing;
 pub(super) use outgoing::Outgoing;
 
+mod accounts;
+mod custom;
+pub(super) use custom::{CatalogWatch, ProviderDraft};
+
 #[cfg(test)]
 mod key_entry;
 
@@ -24,6 +28,56 @@ fn begin_entry(ctx: &Context, secret: bool) -> bool {
         clear_key_field(ctx);
     }
     opening
+}
+
+fn account_field(
+    ui: &mut Ui,
+    t: Theme,
+    id: Id,
+    caption: &str,
+    text: &mut String,
+    hint: &str,
+    secret: bool,
+) -> Response {
+    let label = ui.add(
+        Label::new(
+            RichText::new(caption)
+                .font(design::type_scale::label_large())
+                .color(t.primary),
+        )
+        .sense(Sense::click()),
+    );
+    let width = ui.available_width();
+    let response = ui
+        .add(
+            TextEdit::singleline(text)
+                .id(id)
+                .hint_text(RichText::new(hint).color(t.muted))
+                .password(secret)
+                .frame(false)
+                .vertical_align(Align::Center)
+                .margin(Margin::symmetric(16, 0))
+                .font(design::type_scale::body_large())
+                .min_size(vec2(width, 48.))
+                .desired_width((width - 32.).max(1.)),
+        )
+        .labelled_by(label.id);
+    if label.clicked() {
+        response.request_focus();
+    }
+    let stroke = if response.has_focus() {
+        Stroke::new(2_f32, t.primary)
+    } else if response.hovered() {
+        Stroke::new(1_f32, t.text)
+    } else {
+        Stroke::new(1_f32, t.control_outline)
+    };
+    ui.painter()
+        .rect_stroke(response.rect, design::shape::XS, stroke, StrokeKind::Inside);
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    response
 }
 
 pub(super) fn group(ui: &mut Ui, t: Theme, f: impl FnOnce(&mut Ui)) {
@@ -122,7 +176,31 @@ fn transition(ctx: &Context, page: Id, depth: u8, enabled: bool) -> PageMotion {
 }
 
 impl Desktop {
+    /// Retire the local IDs before another picker can open. The bridge
+    /// still drains both RPC replies, including a late browser result.
+    pub(super) fn cancel_picker_requests(&mut self) {
+        if !matches!(self.panel, Some(Panel::Models | Panel::Accounts)) {
+            return;
+        }
+        let pending = self.picker.pending.take();
+        let settings = self.accounts.request.as_ref().and_then(|(id, op)| {
+            matches!(
+                op.as_str(),
+                "connect" | "add_account" | "refresh_models" | "preview_provider"
+            )
+            .then_some(*id)
+        });
+        if settings.is_some() {
+            self.accounts.request = None;
+        }
+        for id in pending.into_iter().chain(settings) {
+            self.request("settings", json!({"op":"cancel_pending","request_id":id}));
+        }
+        self.accounts.watch = Default::default();
+    }
+
     fn back(&mut self) {
+        self.cancel_picker_requests();
         if self.panel == Some(Panel::Grant) {
             self.cancel_grant();
             return;
@@ -142,13 +220,29 @@ impl Desktop {
             return;
         }
         if self.panel == Some(Panel::Accounts) {
+            self.accounts.message.clear();
+            if let Some(Entry::Provider(draft)) = &mut self.accounts.entry {
+                if draft.leave_preview() {
+                    return;
+                }
+            }
             if self.accounts.entry.take().is_some() {
+                if !self.accounts.managing() {
+                    self.accounts.provider.clear();
+                }
                 return;
             }
-            if !self.accounts.models.is_empty() {
+            if self.accounts.catalog {
+                self.accounts.catalog = false;
                 self.accounts.models.clear();
                 self.accounts.query.clear();
-                self.accounts.message.clear();
+                if !self.accounts.managing() {
+                    self.accounts.provider.clear();
+                }
+                return;
+            }
+            if self.accounts.managing() {
+                self.accounts.provider.clear();
                 return;
             }
             self.panel = if self.from_picker {
@@ -180,7 +274,10 @@ impl Desktop {
         self.focus = true;
     }
     pub fn modal(&mut self, ctx: &Context) {
-        let editing_key = matches!(self.accounts.entry, Some(Entry::Key(_)));
+        let editing_key = matches!(
+            self.accounts.entry,
+            Some(Entry::Key(_) | Entry::Provider(_))
+        );
         let reveal = chrome::reveal(
             ctx,
             "dialog-motion",
@@ -208,7 +305,7 @@ impl Desktop {
         let view = ctx.screen_rect();
         let short = matches!(
             panel,
-            Panel::Exit | Panel::Rename | Panel::Grant | Panel::Folder
+            Panel::Exit | Panel::Rename | Panel::Grant | Panel::Folder | Panel::Review
         );
         let full = !short && view.width() < 600.;
         let padding = if full {
@@ -259,7 +356,9 @@ impl Desktop {
             Panel::Settings | Panel::Help | Panel::History | Panel::Exit | Panel::Effort => 0,
             Panel::Models => u8::from(self.picker.source.is_some()),
             Panel::Accounts => {
-                1 + u8::from(self.accounts.entry.is_some() || !self.accounts.models.is_empty())
+                1 + u8::from(self.accounts.managing())
+                    + u8::from(self.accounts.entry.is_some() || self.accounts.catalog)
+                    + u8::from(self.accounts.previewing())
             }
             _ => 1,
         };
@@ -288,7 +387,23 @@ impl Desktop {
                 });
             });
         if before != self.prefs {
-            self.save(ctx);
+            if before.launch_differs(&self.prefs) {
+                // Commit the preference before changing authority. Never drain
+                // a running turn or leave a stale connection after a downgrade.
+                if !self.can_change_access() || !self.persist_preferences() {
+                    self.prefs = before;
+                } else {
+                    if panel != Panel::Project {
+                        self.prefs.apply(ctx);
+                        self.refresh_theme(ctx);
+                    }
+                    if self.project.is_some() {
+                        self.restart_bridge(ctx);
+                    }
+                }
+            } else {
+                self.save(ctx);
+            }
         }
         if modal.should_close() && self.panel == Some(panel) {
             self.back();
@@ -306,18 +421,38 @@ impl Desktop {
         if self.panel != Some(Panel::Accounts) {
             self.accounts.entry = None;
         }
-        if editing_key && !matches!(self.accounts.entry, Some(Entry::Key(_))) {
+        if editing_key
+            && !matches!(
+                self.accounts.entry,
+                Some(Entry::Key(_) | Entry::Provider(_))
+            )
+        {
             clear_key_field(ctx);
         }
     }
     fn panel_header(&mut self, ui: &mut Ui, panel: Panel, w: f32) {
         let t = self.theme;
+        let provider = (panel == Panel::Accounts
+            && self.accounts.managing()
+            && self.accounts.entry.is_none()
+            && !self.accounts.catalog)
+            .then(|| self.accounts.current_provider())
+            .flatten();
         let name = match panel {
             Panel::Models => tr("Choose a model"),
             Panel::Settings => tr("Settings"),
+            Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Confirm { .. })) => {
+                tr("Confirm action")
+            }
+            Panel::Accounts if self.accounts.previewing() => tr("Review models"),
+            Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Provider(_))) => {
+                tr("Custom provider")
+            }
             Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
-            Panel::Accounts if self.accounts.models.is_empty() => tr("Accounts & models"),
-            Panel::Accounts => tr("Choose a model"),
+            Panel::Accounts if self.accounts.catalog => tr("Choose a model"),
+            Panel::Accounts => provider
+                .as_ref()
+                .map_or_else(|| tr("Accounts & models"), |p| p.label.as_str()),
             Panel::Display => tr("Appearance"),
             Panel::Chat => tr("Conversation"),
             Panel::Project => tr("Project and tools"),
@@ -327,6 +462,7 @@ impl Desktop {
             Panel::History => tr("Conversations"),
             Panel::Exit => tr("Close Kepik?"),
             Panel::Grant => self.grant_title(),
+            Panel::Review => tr("Review interruption"),
             Panel::Rename => tr("Rename conversation"),
             Panel::Folder => tr("Add to conversation"),
         };
@@ -338,12 +474,26 @@ impl Desktop {
             if nested && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
                 self.back();
             }
+            if let Some(provider) = &provider {
+                let (r, _) = ui.allocate_exact_size(vec2(26., 32.), Sense::hover());
+                models::mark(ui, t, &provider.id, r.center());
+            }
             let mut font = design::type_scale::emphasized(if w < 395. {
                 design::type_scale::title_large()
             } else {
                 design::type_scale::headline_small()
             });
             let available = (ui.available_width() - 48.).max(1.);
+            if provider.is_some() {
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(name.into(), font.clone(), t.text)
+                    .size()
+                    .x;
+                if width > available {
+                    font.size = ((available - 2.) * font.size / width).floor().max(15.);
+                }
+            }
             if w < 395.
                 && font.size > design::type_scale::title_medium().size
                 && ui
@@ -368,6 +518,7 @@ impl Desktop {
                     if matches!(panel, Panel::Grant | Panel::Rename) {
                         self.back();
                     } else {
+                        self.cancel_picker_requests();
                         self.panel = None;
                         self.focus = true;
                     }
@@ -419,6 +570,7 @@ impl Desktop {
             }
             Panel::History => self.search_view(ui, h),
             Panel::Grant => self.grant(ui, h),
+            Panel::Review => self.project_review(ui, h),
             Panel::Rename => self.rename(ui),
             Panel::Folder => {
                 ScrollArea::vertical()
@@ -451,38 +603,75 @@ impl Desktop {
             subtitle(ui, t, tr("Reconnect to Kepik before managing accounts."));
             return;
         }
-        if let Some((_, op)) = &self.accounts.request {
-            let label = if op == "connect"
-                && matches!(self.accounts.provider.as_str(), "chatgpt" | "openrouter")
-            {
+        if let Some((_, op)) = self
+            .accounts
+            .request
+            .as_ref()
+            .filter(|(_, op)| op != "refresh_models")
+        {
+            let label = if op == "add_account" {
                 tr("Check your browser for consent. Waiting for the provider…")
+            } else if op == "preview_provider" {
+                tr("Reading model catalog…")
             } else {
                 tr("Waiting for Kepik…")
             };
             design::motion::waiting(ui, t, label);
             return;
         }
+        if matches!(self.accounts.entry, Some(Entry::Provider(_))) {
+            self.provider_editor(ui, h);
+            return;
+        }
+        if self.accounts.entry.is_some() || self.accounts.managing() && !self.accounts.catalog {
+            ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+            ScrollArea::vertical()
+                .id_salt((
+                    "provider",
+                    &self.accounts.provider,
+                    self.accounts.entry.is_some(),
+                ))
+                .auto_shrink([false, true])
+                .animated(t.motion)
+                .max_height(h)
+                .show(ui, |ui| {
+                    if !self.accounts.message.is_empty() {
+                        subtitle(ui, t, &self.accounts.message);
+                    }
+                    if self.accounts.entry.is_some() {
+                        self.connection_entry(ui);
+                    } else {
+                        self.manage_provider(ui);
+                    }
+                });
+            return;
+        }
         if !self.accounts.message.is_empty() {
             subtitle(ui, t, &self.accounts.message);
         }
+        self.connection_list(ui, h);
+    }
+
+    fn connection_entry(&mut self, ui: &mut Ui) {
+        let t = self.theme;
         let plan = plan_info(&self.accounts.info, &self.accounts.provider);
         if let Some(entry) = &mut self.accounts.entry {
             let (secret, value) = match entry {
                 Entry::Key(key) => (true, key),
                 Entry::Model(id) => (false, id),
+                Entry::Confirm { .. } => return self.confirm_removal(ui),
+                Entry::Provider(_) => return,
             };
             let provider_label = providers(&self.accounts.info)
                 .into_iter()
                 .find(|p| p.id == self.accounts.provider)
                 .map(|p| p.label)
                 .unwrap_or_default();
-            let submit = ScrollArea::vertical()
-                .id_salt(("credentials", &self.accounts.provider, secret))
-                .animated(t.motion)
-                .max_height(h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-            ui.label(RichText::new(provider_label).font(design::type_scale::emphasized(design::type_scale::title_medium())));
+            ui.label(
+                RichText::new(provider_label).font(design::type_scale::emphasized(
+                    design::type_scale::title_medium(),
+                )),
+            );
             if let Some(metadata) = plan {
                 subtitle(ui,t,tr("Use the dedicated plan key. Check your plan’s overage settings before use."));
                 if self.accounts.provider == "minimax-plan" {
@@ -510,20 +699,13 @@ impl Desktop {
                 tr("API key")
             };
             ui.add_space(6.);
-            let caption = ui.label(RichText::new(label).font(design::type_scale::label_large()).color(t.primary));
             let opening = begin_entry(ui.ctx(), secret);
-            let field = ui.add(
-                TextEdit::singleline(value)
-                    .id(if secret {
-                        Id::new(KEY_FIELD)
-                    } else {
-                        Id::new(("manual-model", &self.accounts.provider))
-                    })
-                    .password(secret)
-                    .font(design::type_scale::body_large())
-                    .margin(Margin::symmetric(14, 14))
-                    .desired_width(ui.available_width()),
-            ).labelled_by(caption.id);
+            let id = if secret {
+                Id::new(KEY_FIELD)
+            } else {
+                Id::new(("manual-model", &self.accounts.provider))
+            };
+            let field = account_field(ui, t, id, label, value, "", secret);
             if opening {
                 field.request_focus();
                 field.scroll_to_me(None);
@@ -533,7 +715,8 @@ impl Desktop {
             }
             let valid = !value.trim().is_empty();
             ui.add_space(6.);
-            ui.add_enabled_ui(valid, |ui| {
+            let submit = ui
+                .add_enabled_ui(valid, |ui| {
                     control(
                         ui,
                         t,
@@ -549,8 +732,7 @@ impl Desktop {
                 })
                 .inner
                 .clicked()
-                || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-            }).inner;
+                || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
             if submit {
                 let v = value.trim().to_owned();
                 self.accounts.entry = None;
@@ -560,11 +742,15 @@ impl Desktop {
                     json!({"op":"connect","provider":self.accounts.provider,"model":v})
                 });
             }
-            return;
         }
-        let choosing = !self.accounts.models.is_empty();
+    }
+    fn connection_list(&mut self, ui: &mut Ui, h: f32) {
+        let t = self.theme;
+        let choosing = self.accounts.catalog;
         if choosing {
             self.model_switch_hint(ui, &self.accounts.provider);
+            let source = self.accounts.provider.clone();
+            self.catalog_refresh(ui, &source, true);
         }
         if !choosing {
             preferences::segments(
@@ -590,7 +776,10 @@ impl Desktop {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if choosing {
-                    if let Some(id) = self.model_catalog(ui, &self.accounts.provider, &query, &[]) {
+                    if let Some(id) = self
+                        .model_catalog(ui, &self.accounts.provider, &query, &[])
+                        .filter(|_| !self.accounts.refreshing())
+                    {
                         choice = Some(
                             json!({"op":"start","provider":self.accounts.provider,"model":id}),
                         );
@@ -598,7 +787,22 @@ impl Desktop {
                     return;
                 }
                 let rows = visible_providers(&self.accounts.info, self.accounts.filter, &query);
-                if rows.is_empty() {
+                let create =
+                    self.accounts.info["custom_providers"] == true && self.accounts.filter == 0;
+                if create
+                    && control(
+                        ui,
+                        t,
+                        ic::PLUS,
+                        tr("Add custom provider"),
+                        Kind::Tonal,
+                        vec2(ui.available_width(), 46.),
+                    )
+                    .clicked()
+                {
+                    self.accounts.new_provider(ui.ctx());
+                }
+                if rows.is_empty() && !create {
                     subtitle(ui, t, tr("No matches. Try a shorter name."));
                 }
                 ui.spacing_mut().item_spacing.y = design::shape::GAP;
@@ -612,7 +816,7 @@ impl Desktop {
                 }
             });
         if let Some(request) = choice {
-            if request["op"] == "start" && self.locked() {
+            if request["op"] == "start" && (self.locked() || self.threads.inspecting()) {
                 self.accounts.message = tr("Finish this turn before switching.").into();
             } else {
                 self.settings(request);
@@ -626,11 +830,7 @@ fn visible_providers(info: &Value, filter: u8, query: &str) -> Vec<Provider> {
         .into_iter()
         .filter(|p| {
             let plan = p.id == "chatgpt" || plan_info(info, &p.id).is_some();
-            let connected = has(info, "keys", &p.id)
-                || has(info, "saved", &p.id)
-                || matches!(p.id.as_str(), "usage" | "logout" | "forget_router")
-                || (p.id == "chatgpt" && info["connected"] == true)
-                || (p.id == "openrouter" && info["router"] == true);
+            let connected = connected(info, &p.id);
             (filter != 1 || plan)
                 && (filter != 2 || connected)
                 && format!("{} {}", p.id, p.label)
@@ -648,17 +848,28 @@ fn provider_row(
     edges: (bool, bool),
 ) -> Option<Value> {
     let id = p.id.as_str();
-    let saved = has(&accounts.info, "saved", id);
-    let keyed = p.key && !has(&accounts.info, "keys", id);
+    // Account mutations require the opaque ID of the chosen profile. Keep the
+    // old key shortcuts only for providers without a list of profiles.
+    let unprofiled = profiles(&accounts.info, id).is_empty();
+    let saved = id != "zai"
+        && unprofiled
+        && custom::definition(&accounts.info, id).is_none()
+        && has(&accounts.info, "saved", id);
+    let shortcuts = unprofiled && (!p.key || has(&accounts.info, "keys", id));
     enum Secondary {
         Key,
         Model,
         Forget,
     }
     let actions = [
-        (p.key && !keyed, Secondary::Key, ic::KEY, tr("Change key")),
         (
-            p.manual && !keyed,
+            p.key && shortcuts,
+            Secondary::Key,
+            ic::KEY,
+            tr("Change key"),
+        ),
+        (
+            p.manual && shortcuts,
             Secondary::Model,
             ic::PENCIL,
             tr("Enter a model ID"),
@@ -672,55 +883,35 @@ fn provider_row(
         accounts.entry = Some(entry);
         ctx.data_mut(|d| d.insert_temp(Id::new("account-entry-focus"), true));
     };
-    if id == "zai" {
-        // A discontinued provider can only be removed.
-        subtitle(ui, t, &format!("{} · {}", p.label, p.detail));
-    } else {
-        let detail = if keyed {
-            format!("{} · {}", tr("Add key"), p.detail)
-        } else if p.key {
-            format!("{} · {}", tr("Key available"), p.detail)
-        } else {
-            p.detail.clone()
-        };
-        let item = preferences::Item {
-            title: &p.label,
-            detail: &detail,
-            selected: None,
-        };
-        let response = item.show(
-            ui,
-            t,
-            (edges.0, edges.1 && count == 0),
-            |ui, center, active| {
-                let glyph = match id {
-                    "usage" => Some(ic::ARROW_SQUARE_OUT),
-                    "logout" | "forget_router" => Some(ic::TRASH),
-                    _ => None,
-                };
-                if let Some(glyph) = glyph {
-                    let font = if active {
-                        design::filled_symbol(24.)
-                    } else {
-                        design::symbol(24.)
-                    };
-                    ui.painter()
-                        .text(center, Align2::CENTER_CENTER, glyph, font, t.muted);
-                } else {
-                    models::mark(ui, t, id, center);
-                }
-            },
-        );
-        if response.clicked() {
-            if keyed {
-                edit(accounts, Entry::Key(String::new()));
-            } else {
-                accounts.provider = p.id.clone();
-                return Some(json!({"op":"connect","provider":id}));
+    let detail = accounts::provider_detail(p, &accounts.info);
+    let item = preferences::Item {
+        title: &p.label,
+        detail: &detail,
+        selected: None,
+    };
+    let response = item.show(ui, t, (edges.0, edges.1 && count == 0), |ui, center, _| {
+        models::mark(ui, t, id, center);
+    });
+    if response.clicked() {
+        accounts.provider = p.id.clone();
+        accounts.message.clear();
+        match id {
+            "compatible" if accounts.info["can_import"] != true => {
+                return Some(json!({"op":"connect","provider":id}))
             }
+            "zai" => {
+                // A discontinued provider can only be removed.
+                accounts.entry = Some(Entry::Confirm {
+                    op: "forget_key",
+                    account_id: None,
+                    label: p.label.clone(),
+                });
+            }
+            // Refresh first: another client or auto-switch may have changed
+            // the active profile while this list was open.
+            _ => return Some(json!({"op":"status"})),
         }
     }
-    let mut op = None;
     if count > 0 {
         // Keep secondary actions outside the navigation hit target. A narrow
         // dialog still leaves the entire provider name and key source legible.
@@ -752,7 +943,12 @@ fn provider_row(
                                 Secondary::Key => edit(accounts, Entry::Key(String::new())),
                                 Secondary::Model => edit(accounts, Entry::Model(String::new())),
                                 Secondary::Forget => {
-                                    op = Some(json!({"op":"forget_key","provider":id}))
+                                    accounts.provider = p.id.clone();
+                                    accounts.entry = Some(Entry::Confirm {
+                                        op: "forget_key",
+                                        account_id: None,
+                                        label: p.label.clone(),
+                                    });
                                 }
                             }
                         }
@@ -760,7 +956,7 @@ fn provider_row(
                 });
             });
     }
-    op
+    None
 }
 
 fn plan_info<'a>(info: &'a Value, id: &str) -> Option<&'a Value> {
@@ -773,6 +969,33 @@ pub(super) fn has(info: &Value, field: &str, id: &str) -> bool {
     info[field]
         .as_array()
         .is_some_and(|items| items.iter().any(|v| v == id))
+}
+fn profiles<'a>(info: &'a Value, provider: &str) -> &'a [Value] {
+    info["profiles"][provider]["accounts"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
+}
+fn connected(info: &Value, provider: &str) -> bool {
+    let rows = profiles(info, provider);
+    if !rows.is_empty() {
+        return rows.iter().any(|a| a["connected"] == true);
+    }
+    // Externally supplied API keys do not require a saved profile.
+    match provider {
+        "chatgpt" => info["connected"] == true,
+        "openrouter" => info["router"] == true,
+        "compatible" => info["can_import"] == true,
+        id if custom::definition(info, id).is_some_and(|p| p["anonymous"] == true) => true,
+        _ => has(info, "keys", provider),
+    }
+}
+pub(super) fn can_choose_models(info: &Value, provider: &str) -> bool {
+    let rows = profiles(info, provider);
+    if rows.is_empty() {
+        return connected(info, provider);
+    }
+    rows.iter()
+        .any(|a| a["active"] == true && a["connected"] == true && a["exhausted"] != true)
 }
 pub(super) struct Provider {
     pub id: String,
@@ -794,51 +1017,18 @@ pub(super) fn providers(info: &Value) -> Vec<Provider> {
     };
     add(
         "chatgpt",
-        "ChatGPT",
-        if info["connected"] == true {
-            tr("Connected   ·   View plan models")
-        } else {
-            tr("Sign in with an eligible ChatGPT plan")
-        },
+        tr("ChatGPT plan"),
+        tr("Sign in with an eligible ChatGPT plan"),
         false,
         false,
     );
-    if info["registration"] == true || info["connected"] == true {
-        add(
-            "usage",
-            tr("Manage ChatGPT usage"),
-            tr("Open your plan in the browser"),
-            false,
-            false,
-        );
-        add(
-            "logout",
-            tr("Sign out of ChatGPT"),
-            tr("Remove access on this device"),
-            false,
-            false,
-        );
-    }
     add(
         "openrouter",
         "OpenRouter",
-        if info["router"] == true {
-            tr("Connected   ·   View models")
-        } else {
-            tr("Authorize a key with your OpenRouter credits")
-        },
+        tr("Authorize a key with your OpenRouter credits"),
         false,
         false,
     );
-    if info["router"] == true || info["router_saved"] == true {
-        add(
-            "forget_router",
-            tr("Disconnect OpenRouter"),
-            tr("Forget local access. Revoke the key in OpenRouter."),
-            false,
-            false,
-        );
-    }
     add(
         "openai",
         tr("OpenAI API"),
@@ -863,13 +1053,18 @@ pub(super) fn providers(info: &Value) -> Vec<Provider> {
             false,
         );
     }
-    add(
-        "compatible",
-        tr("Compatible API"),
-        tr("Configured Chat Completions server"),
-        false,
-        true,
-    );
+    if info["custom_providers"] != true
+        || info["can_import"] == true
+        || info["default_available"] == true
+    {
+        add(
+            "compatible",
+            tr("Compatible API"),
+            tr("Configured Chat Completions server"),
+            false,
+            true,
+        );
+    }
     for p in info["presets"].as_array().into_iter().flatten() {
         if let (Some(id), Some(label), Some(origin)) =
             (p["id"].as_str(), p["label"].as_str(), p["origin"].as_str())
@@ -895,10 +1090,14 @@ mod tests {
     #[test]
     fn provider_actions_are_based_on_the_daemon_snapshot() {
         let rows = providers(
-            &json!({"connected":true,"saved":["go"],"presets":[{"id":"go","label":"OpenCode Go","origin":"fixture"}]}),
+            &json!({"connected":true,"registration":true,"router":true,"router_saved":true,
+                "saved":["go"],"presets":[{"id":"go","label":"OpenCode Go","origin":"fixture"}]}),
         );
-        assert!(rows.iter().any(|p| p.id == "logout"));
-        assert!(!rows.iter().any(|p| p.id == "forget_router"));
+        assert_eq!(rows.iter().filter(|p| p.id == "chatgpt").count(), 1);
+        assert_eq!(rows.iter().filter(|p| p.id == "openrouter").count(), 1);
+        assert!(!rows
+            .iter()
+            .any(|p| matches!(p.id.as_str(), "usage" | "logout" | "forget_router")));
         assert!(rows.iter().any(|p| p.id == "go" && p.manual && p.key));
         assert!(!rows.iter().any(|p| p.id == "chatgpt" && p.key));
     }

@@ -32,7 +32,9 @@ pub mod version;
 // substrate keep their historical crate-root module paths (`kepik_core::journal::*`,
 // `kepik_core::native_journal::*`) while living under `storage/`; the engine-
 // adjacent modules live under `engine/` with their root paths preserved too.
-pub use engine::{budget, engine_error, engine_event, recovery, resilience, scripted_provider};
+pub use engine::{
+    budget, engine_error, engine_event, operator_override, recovery, resilience, scripted_provider,
+};
 pub use storage::{journal, native_journal};
 
 #[cfg(test)]

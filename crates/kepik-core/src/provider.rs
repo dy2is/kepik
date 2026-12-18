@@ -1,7 +1,7 @@
 use crate::tools::redact::redact_text;
 use async_stream::try_stream;
 use futures_util::{Stream, StreamExt};
-use kepik_types::ContextUsage;
+use kepik_types::{ContextUsage, NormalizedUsage};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -14,6 +14,10 @@ use std::str::CharIndices;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
 
+mod accounts;
+pub use accounts::{AccountChoice, AccountLimit, AccountSelector};
+mod discovery;
+pub use discovery::{CatalogSource, DiscoveredModels};
 mod native_catalog;
 mod plan;
 mod stateless;
@@ -202,10 +206,9 @@ pub struct ProjectedRequest {
     /// Python-IR messages in view order (`system` | `user` | `assistant` |
     /// `tool`). The genuine system seat is NOT here (it was hoisted).
     pub messages: Vec<ChatMessage>,
-    /// Indices into `messages` whose LAST contributed content block carries a
-    /// provider cache breakpoint (`cache_control: {"type": "ephemeral"}`).
-    /// Anthropic only; at most 2 here (plus the system array breakpoint = at
-    /// most 3, below Anthropic's limit of 4). Empty => no breakpoints.
+    /// Stable prefix and history boundaries in `messages`. Anthropic maps
+    /// them to cache_control blocks. Supported stateless Responses routes
+    /// use the history endpoint to exclude the changing working state.
     pub cache_breakpoints: Vec<usize>,
 }
 
@@ -289,6 +292,12 @@ pub struct RequestContextUsage {
     input_tokens: InputCounter,
     cache_read_input_tokens: InputCounter,
     cache_creation_input_tokens: InputCounter,
+    /// Inclusive-route cache breakdowns (OpenAI Chat/Responses details,
+    /// Gemini cachedContentTokenCount): subsets of the reported input
+    /// count, recorded for observability only — never added to the input
+    /// total, unlike the additive Anthropic counters above.
+    inclusive_cache_read_tokens: InputCounter,
+    inclusive_cache_write_tokens: InputCounter,
     output_tokens: Option<u64>,
 }
 
@@ -315,6 +324,28 @@ impl RequestContextUsage {
                 .and_then(Value::as_u64)
                 .or(sample.completion_tokens)
         } else {
+            // Inclusive cache breakdowns are subsets of the reported
+            // input count: absorbed for the normalized observation only.
+            match protocol {
+                ProviderProtocol::OpenAiResponses => {
+                    self.inclusive_cache_read_tokens
+                        .absorb(sample.raw.pointer("/input_tokens_details/cached_tokens"));
+                    self.inclusive_cache_write_tokens.absorb(
+                        sample
+                            .raw
+                            .pointer("/input_tokens_details/cache_write_tokens"),
+                    );
+                }
+                ProviderProtocol::OpenAi => {
+                    self.inclusive_cache_read_tokens
+                        .absorb(sample.raw.pointer("/prompt_tokens_details/cached_tokens"));
+                }
+                ProviderProtocol::Gemini => {
+                    self.inclusive_cache_read_tokens
+                        .absorb(sample.raw.get("cachedContentTokenCount"));
+                }
+                ProviderProtocol::Anthropic => {}
+            }
             sample.completion_tokens
         };
         self.output_tokens = output_tokens.or(self.output_tokens);
@@ -333,6 +364,54 @@ impl RequestContextUsage {
             cache_creation_input_tokens: self.cache_creation_input_tokens.optional_count().ok()?,
             output_tokens: self.output_tokens,
         })
+    }
+
+    /// Normalized per-attempt observation for journaling: every protocol's
+    /// cache counters ride here with their own semantics — additive for
+    /// Anthropic (mirroring [`Self::observation`]), inclusive subsets for
+    /// OpenAI Chat/Responses and Gemini. An invalid counter, or an
+    /// inclusive read count exceeding the reported input, suppresses the
+    /// whole observation instead of fabricating a dimension. Unreported
+    /// dimensions stay `None` (absent is never rewritten as zero; an
+    /// explicit provider zero is `Some(0)`).
+    pub fn observation_normalized(&self) -> Option<NormalizedUsage> {
+        let InputCounter::Valid(input_tokens) = self.input_tokens else {
+            return None;
+        };
+        let cache_read_tokens = self.cache_read_input_tokens.optional_count().ok()?;
+        let cache_creation_tokens = self.cache_creation_input_tokens.optional_count().ok()?;
+        let inclusive_read = self.inclusive_cache_read_tokens.optional_count().ok()?;
+        let inclusive_write = self.inclusive_cache_write_tokens.optional_count().ok()?;
+        let inclusive_total = match (inclusive_read, inclusive_write) {
+            (Some(read), Some(write)) => Some(read.checked_add(write)?),
+            (Some(read), None) => Some(read),
+            (None, Some(write)) => Some(write),
+            (None, None) => None,
+        };
+        if inclusive_total.is_some_and(|total| total > input_tokens) {
+            return None;
+        }
+        Some(NormalizedUsage {
+            input_tokens: Some(input_tokens),
+            output_tokens: self.output_tokens,
+            reasoning_tokens: None,
+            thought_tokens: None,
+            cache_read_tokens: cache_read_tokens.or(inclusive_read),
+            cache_write_tokens: inclusive_write,
+            cache_creation_tokens,
+            total_tokens: None,
+            extra: Default::default(),
+        })
+    }
+
+    /// True when the attempt reported input but the normalized
+    /// observation was actively suppressed (an invalid cache counter or
+    /// an incoherent inclusive breakdown) — distinct from a route that
+    /// simply never reports cache dimensions. Journaled so downstream
+    /// tallies can mark coverage partial instead of silently dropping it.
+    pub fn normalized_suppressed(&self) -> bool {
+        matches!(self.input_tokens, InputCounter::Valid(_))
+            && self.observation_normalized().is_none()
     }
 }
 
@@ -371,6 +450,18 @@ pub enum ProviderProtocol {
     Gemini,
 }
 
+impl ProviderProtocol {
+    /// Stable journal/wire name (matches the `KEPIK_PROTOCOL` spellings).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderProtocol::OpenAi => "openai",
+            ProviderProtocol::OpenAiResponses => "openai_responses",
+            ProviderProtocol::Anthropic => "anthropic",
+            ProviderProtocol::Gemini => "gemini",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ProviderError {
     Transport(reqwest::Error),
@@ -382,6 +473,11 @@ pub enum ProviderError {
     Http {
         status: u16,
         body: String,
+    },
+    UsageLimit {
+        status: Option<u16>,
+        code: &'static str,
+        limit: Option<AccountLimit>,
     },
     Responses(ResponsesFailure),
     Protocol(String),
@@ -406,6 +502,12 @@ pub struct ResponsesFailure {
     kind: ResponsesFailureKind,
     code: Option<&'static str>,
     request_id: Option<String>,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) output_visible: bool,
+    // A provider can report billed tokens or a provisional item without
+    // yielding a public event. That distinction survives a same-login retry.
+    account_output: bool,
+    switch_limit: Option<AccountLimit>,
 }
 
 impl ResponsesFailure {
@@ -436,8 +538,36 @@ impl fmt::Debug for ResponsesFailure {
 }
 
 impl ProviderError {
+    pub(crate) fn may_have_output_on_retry(&self) -> bool {
+        match self {
+            Self::Responses(failure) => failure.account_output,
+            // A broken stream can end with an uncommitted frame in the
+            // decoder. Retry normally but keep this request on its account.
+            Self::Transport(error) => !error.is_connect(),
+            Self::Stall { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn account_limit(&self) -> Option<AccountLimit> {
+        match self {
+            Self::Responses(failure) if !failure.output_visible => failure.switch_limit,
+            Self::UsageLimit { limit, .. } => *limit,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn responses_code(&self) -> Option<&'static str> {
+        match self {
+            Self::UsageLimit { code, .. } => Some(*code),
+            Self::Responses(failure) => failure.code(),
+            _ => None,
+        }
+    }
+
     pub fn http_status(&self) -> Option<u16> {
         match self {
+            Self::UsageLimit { status, .. } => *status,
             Self::Http { status, .. }
             | Self::Responses(ResponsesFailure {
                 kind: ResponsesFailureKind::Http(status),
@@ -486,6 +616,14 @@ impl fmt::Display for ProviderError {
             }
             Self::Configuration(reason) => write!(f, "provider configuration error: {reason}"),
             Self::Http { status, body } => write!(f, "provider HTTP {status}: {body}"),
+            Self::UsageLimit {
+                status: Some(status),
+                code,
+                ..
+            } => write!(f, "provider HTTP {status} ({code})"),
+            Self::UsageLimit {
+                status: None, code, ..
+            } => write!(f, "provider stream usage limit ({code})"),
             Self::Responses(failure) => {
                 match failure.kind {
                     ResponsesFailureKind::Http(status) => write!(f, "Responses HTTP {status}")?,
@@ -700,11 +838,15 @@ fn provider_http_client() -> Client {
 #[derive(Clone)]
 pub struct ProviderClient {
     client: Client,
+    account: Option<accounts::Binding>,
     base_url: String,
+    /// Custom chat endpoints already include their exact protocol prefix.
+    exact_chat_base: bool,
     api_key: String,
     protocol: Option<ProviderProtocol>,
     responses_storage_disabled: bool,
     responses_history: Option<ResponseHistory>,
+    text_history: Option<stateless::TextHistory>,
     /// Header deadline for streaming requests (D1). Production always uses
     /// [`STREAM_HEADERS_TIMEOUT`]; tests shorten it to prove the bound fires.
     headers_timeout: Duration,
@@ -714,11 +856,14 @@ impl ProviderClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
             client: provider_http_client(),
+            account: None,
             base_url: normalize_base_url(&base_url.into()),
+            exact_chat_base: false,
             api_key: api_key.into(),
             protocol: None,
             responses_storage_disabled: false,
             responses_history: None,
+            text_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         }
     }
@@ -730,11 +875,14 @@ impl ProviderClient {
     ) -> Self {
         Self {
             client: provider_http_client(),
+            account: None,
             base_url: normalize_base_url(&base_url.into()),
+            exact_chat_base: false,
             api_key: api_key.into(),
             protocol: Some(protocol),
             responses_storage_disabled: false,
             responses_history: None,
+            text_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         }
     }
@@ -758,11 +906,14 @@ impl ProviderClient {
             .map_err(ProviderError::transport)?;
         Ok(Self {
             client,
+            account: None,
             base_url,
+            exact_chat_base: false,
             api_key,
             protocol: Some(protocol),
             responses_storage_disabled: false,
             responses_history: None,
+            text_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         })
     }
@@ -838,10 +989,12 @@ impl ProviderClient {
     }
 
     fn chat_endpoint(&self, path: &str) -> String {
-        if matches!(
-            self.base_url.as_str(),
-            "https://api.z.ai/api/coding/paas/v4" | "https://api.z.ai/api/paas/v4"
-        ) {
+        if self.exact_chat_base
+            || matches!(
+                self.base_url.as_str(),
+                "https://api.z.ai/api/coding/paas/v4" | "https://api.z.ai/api/paas/v4"
+            )
+        {
             format!("{}/{path}", self.base_url)
         } else {
             format!("{}/v1/{path}", self.base_url)
@@ -926,6 +1079,11 @@ impl ProviderClient {
         if let Some(protocol) = self.protocol {
             return Ok(protocol);
         }
+        Self::default_protocol(model)
+    }
+
+    /// Resolve the unpinned route before the daemon selects a tool host.
+    fn default_protocol(model: &str) -> Result<ProviderProtocol, ProviderError> {
         let from_env = std::env::var("KEPIK_PROTOCOL").ok().map(|value| {
             match value.trim().to_ascii_lowercase().as_str() {
                 "anthropic" => Ok(ProviderProtocol::Anthropic),
@@ -953,6 +1111,35 @@ impl ProviderClient {
     /// `KEPIK_PROTOCOL`, or model-prefix default). The engine reads this to label
     /// provider-artifact identity with the resolved provider/route rather than a
     /// hardcoded guess. Additive read-only accessor over `resolve_protocol`.
+    /// Opaque stable identity of the effective cache route: normalized
+    /// endpoint origin (scheme/host/port only — never credentials or
+    /// path) + resolved protocol + model, SHA-256 truncated. Journaled
+    /// on provider_done so cache-reuse observations only ever segment
+    /// against the route that produced them.
+    pub fn route_fingerprint(&self, model: &str) -> String {
+        use sha2::Digest as _;
+        let origin = reqwest::Url::parse(&self.base_url)
+            .map(|url| {
+                format!(
+                    "{}://{}:{}{}",
+                    url.scheme(),
+                    url.host_str().unwrap_or(""),
+                    url.port_or_known_default().unwrap_or(0),
+                    url.path()
+                )
+            })
+            .unwrap_or_default();
+        let protocol = self
+            .resolved_protocol(model)
+            .map(|protocol| protocol.as_str())
+            .unwrap_or("");
+        let digest = sha2::Sha256::digest(format!("{origin}|{protocol}|{model}").as_bytes());
+        digest[..6]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     pub fn resolved_protocol(&self, model: &str) -> Result<ProviderProtocol, ProviderError> {
         self.resolve_protocol(model)
     }
@@ -986,7 +1173,8 @@ impl ProviderClient {
             ProviderProtocol::OpenAi => self.stream_openai(model, messages, options).await,
             ProviderProtocol::OpenAiResponses => {
                 validate_responses_tool_correlation(&messages)?;
-                self.stream_openai_responses(model, messages, options).await
+                self.stream_openai_responses(model, messages, options, None)
+                    .await
             }
             ProviderProtocol::Anthropic => self.stream_anthropic(model, messages, options).await,
             ProviderProtocol::Gemini => self.stream_gemini(model, messages, options).await,
@@ -1026,7 +1214,8 @@ impl ProviderClient {
             ProviderProtocol::OpenAiResponses => {
                 validate_responses_tool_correlation(&projected.messages)?;
                 let messages = prefixed_with_system(projected);
-                self.stream_openai_responses(model, messages, options).await
+                self.stream_openai_responses(model, messages, options, Some(projected))
+                    .await
             }
             ProviderProtocol::Anthropic => {
                 self.stream_anthropic_projected(model, projected, options)
@@ -1112,6 +1301,9 @@ impl ProviderClient {
             }
             for event in decoder.finish().map_err(ProviderError::Protocol)? {
                 yield event;
+            }
+            if let Some(refusal) = decoder.refusal {
+                Err(refusal)?;
             }
             if !decoder.complete {
                 // Python `_stream_openai`: a 200 response carrying an HTML
@@ -1224,11 +1416,13 @@ impl ProviderClient {
         model: String,
         messages: Vec<ChatMessage>,
         options: &RequestOptions,
+        projected: Option<&ProjectedRequest>,
     ) -> Result<ProviderStream, ProviderError> {
         let replay = self.responses_history.clone();
         let mut body = if let Some(history) = &replay {
-            Self::stateless_body(history, &model, &messages, options)?
+            self.stateless_body(history, &model, &messages, options, projected)?
         } else {
+            let messages = self.public_history(&messages)?;
             Self::openai_responses_body(
                 &model,
                 &messages,
@@ -1238,7 +1432,7 @@ impl ProviderClient {
         };
         let url = format!("{}/v1/responses", self.base_url);
         let mut adjusted = false;
-        let (response, request_id) = loop {
+        let (response, request_id, retry_after) = loop {
             let mut request = self.client.post(&url).json(&body);
             if !self.api_key.is_empty() {
                 request = request.bearer_auth(&self.api_key);
@@ -1246,6 +1440,9 @@ impl ProviderClient {
             let response = self.send_streaming(request).await?;
             let status = response.status();
             let request_id = responses_request_id(response.headers(), &self.api_key);
+            // Never retry earlier than requested. Defer long, ambiguous or
+            // unparseable delays to the user rather than holding a turn open.
+            let retry_after = responses_retry_after(response.headers());
             if !status.is_success() || is_html_response(&response) {
                 let envelope = if status.is_success() {
                     None
@@ -1256,12 +1453,11 @@ impl ProviderClient {
                         .filter(|body| body.len() < MAX_HTTP_ERROR_BODY_BYTES)
                         .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
                 };
-                let mut code = envelope
-                    .as_ref()
-                    .and_then(|error| responses_error_code(&error["error"]["code"]));
+                let mut code = envelope.as_ref().and_then(responses_error_code);
                 if status == reqwest::StatusCode::BAD_REQUEST {
                     if let Some(error) = &envelope {
                         if !adjusted
+                            && retry_after.is_none()
                             && replay.is_some()
                             && code.is_none()
                             && validation::omit_rejected_hint(&mut body, error)
@@ -1275,10 +1471,18 @@ impl ProviderClient {
                 return Err(ProviderError::Responses(ResponsesFailure {
                     kind: ResponsesFailureKind::Http(status.as_u16()),
                     code,
+                    account_output: envelope.as_ref().is_some_and(|v| {
+                        accounts::has_output(v) || accounts::has_output(&v["response"])
+                    }),
+                    switch_limit: envelope
+                        .as_ref()
+                        .and_then(|v| accounts::account_limit(v, Some(status.as_u16()))),
                     request_id,
+                    retry_after,
+                    output_visible: false,
                 }));
             }
-            break (response, request_id);
+            break (response, request_id, retry_after);
         };
         let mut body_stream = response.bytes_stream();
         let stream = try_stream! {
@@ -1306,6 +1510,7 @@ impl ProviderClient {
             for event in decoder.finish().map_err(ProviderError::Protocol)? { yield event; }
             if let Some(mut failure) = decoder.failure.take() {
                 failure.request_id = request_id;
+                failure.retry_after = retry_after;
                 Err(ProviderError::Responses(failure))?;
             }
             if !decoder.complete {
@@ -1468,6 +1673,53 @@ impl ProviderClient {
         Ok(Box::pin(stream))
     }
 
+    // Both entrypoints validate staged fields before this conversion. The
+    // projected system prompt has already been hoisted, so its remaining
+    // system rows are in-place harness notes and must stay in the transcript.
+    fn gemini_contents(
+        &self,
+        messages: &[ChatMessage],
+        projected: bool,
+    ) -> Result<Vec<Value>, ProviderError> {
+        let mut contents = Vec::new();
+        let messages = self.public_history(messages)?;
+        for message in messages.iter() {
+            if !projected && message.role == "system" {
+                continue;
+            }
+            if message.role == "tool" {
+                let name = message
+                    .tool_name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .or(message.tool_call_id.as_deref())
+                    .unwrap_or_default();
+                contents.push(
+                    serde_json::json!({"role":"user","parts":[{"functionResponse":{
+                        "name":name, "response":{"content":message.content}
+                    }}]}),
+                );
+                continue;
+            }
+            let mut parts = Vec::new();
+            if message.tool_calls.is_none() || !message.content.is_empty() {
+                parts.push(serde_json::json!({"text":message.content}));
+            }
+            if let Some(calls) = &message.tool_calls {
+                parts.extend(calls.iter().map(|call| {
+                    serde_json::json!({"functionCall":{"name":call.name,"args":call.arguments}})
+                }));
+            }
+            let role = if message.role == "assistant" || message.tool_calls.is_some() {
+                "model"
+            } else {
+                "user"
+            };
+            contents.push(serde_json::json!({"role":role,"parts":parts}));
+        }
+        Ok(contents)
+    }
+
     async fn stream_gemini(
         &self,
         model: String,
@@ -1479,49 +1731,7 @@ impl ProviderClient {
             self.base_url,
             urlencoding::encode(&model)
         );
-        let contents = messages
-            .iter()
-            .filter(|message| message.role != "system")
-            .map(|message| {
-                if message.role == "tool" {
-                    // Gemini requires the DECLARED function name on
-                    // `functionResponse`, not kern's internal call id. The
-                    // engine carries `tool_name` on the tool-result message
-                    // (P9); fall back to the id only for journals written
-                    // before the field existed.
-                    let name = message
-                        .tool_name
-                        .as_deref()
-                        .filter(|name| !name.is_empty())
-                        .or(message.tool_call_id.as_deref())
-                        .unwrap_or_default();
-                    return serde_json::json!({
-                        "role": "user",
-                        "parts": [{"functionResponse": {
-                            "name": name,
-                            "response": {"content": message.content},
-                        }}],
-                    });
-                }
-                if let Some(tool_calls) = &message.tool_calls {
-                    let mut parts = Vec::new();
-                    // Keep assistant pre-tool text: the OpenAI and Anthropic
-                    // adapters retain `message.content` alongside the calls,
-                    // and Gemini breaks the continuation without it.
-                    if !message.content.is_empty() {
-                        parts.push(serde_json::json!({"text": message.content}));
-                    }
-                    parts.extend(tool_calls.iter().map(|call| {
-                        serde_json::json!({"functionCall": {"name": call.name, "args": call.arguments}})
-                    }));
-                    return serde_json::json!({"role": "model", "parts": parts});
-                }
-                serde_json::json!({
-                    "role": if message.role == "assistant" { "model" } else { "user" },
-                    "parts": [{"text": message.content}],
-                })
-            })
-            .collect::<Vec<_>>();
+        let contents = self.gemini_contents(&messages, false)?;
         let system = messages
             .iter()
             .filter(|message| message.role == "system")
@@ -1863,45 +2073,7 @@ impl ProviderClient {
             self.base_url,
             urlencoding::encode(&model)
         );
-        let contents = projected
-            .messages
-            .iter()
-            .map(|message| {
-                if message.role == "tool" {
-                    let name = message
-                        .tool_name
-                        .as_deref()
-                        .filter(|name| !name.is_empty())
-                        .or(message.tool_call_id.as_deref())
-                        .unwrap_or_default();
-                    return serde_json::json!({
-                        "role": "user",
-                        "parts": [{"functionResponse": {
-                            "name": name,
-                            "response": {"content": message.content},
-                        }}],
-                    });
-                }
-                if let Some(tool_calls) = &message.tool_calls {
-                    let mut parts = Vec::new();
-                    if !message.content.is_empty() {
-                        parts.push(serde_json::json!({"text": message.content}));
-                    }
-                    parts.extend(tool_calls.iter().map(|call| {
-                        serde_json::json!({"functionCall": {"name": call.name, "args": call.arguments}})
-                    }));
-                    return serde_json::json!({"role": "model", "parts": parts});
-                }
-                // The projected layout filters the IR `system` harness blocks to
-                // `user` parts at position (the ONLY role re-map Gemini needs);
-                // `system` in this serializer can ONLY be a harness block, never
-                // the genuine prompt (that was hoisted).
-                serde_json::json!({
-                    "role": if message.role == "assistant" { "model" } else { "user" },
-                    "parts": [{"text": message.content}],
-                })
-            })
-            .collect::<Vec<_>>();
+        let contents = self.gemini_contents(&projected.messages, true)?;
         let mut body = serde_json::json!({
             "contents": contents,
             "generationConfig": {"maxOutputTokens": options.max_output_tokens.unwrap_or(8192)},
@@ -2005,6 +2177,8 @@ struct SseDecoder {
     assembler: OpenAiAssembler,
     finish_reason: Option<FinishReason>,
     saw_error: bool,
+    refusal: Option<ProviderError>,
+    had_candidate: bool,
     complete: bool,
     /// D3/P6: true when any non-blank, non-comment line arrived since the last
     /// `take_activity` — the stall-clock evidence Python's `_lines_with_stall`
@@ -2421,6 +2595,7 @@ impl SseDecoder {
         // P6: non-JSON `data:` lines are framing noise, never terminal
         // (Python `except json.JSONDecodeError: continue`).
         let Ok(value) = serde_json::from_str::<Value>(&data) else {
+            self.had_candidate = true;
             return Ok(());
         };
         // A provider error frame is terminal for the candidate: later frames
@@ -2432,13 +2607,20 @@ impl SseDecoder {
         }
         if let Some(error) = value.get("error") {
             self.saw_error = true;
+            self.refusal = usage_refusal(&value, None, self.had_candidate);
             self.assembler.discard_tools();
+            if self.refusal.is_some() {
+                return Ok(());
+            }
             let message = error["message"]
                 .as_str()
                 .unwrap_or("OpenAI stream reported an error");
             output.push(ProviderEvent::Error(provider_error_message(message)));
             return Ok(());
         }
+        // Even a provisional tool fragment or filtered control token makes
+        // the stream unsuitable for replay under another account.
+        self.had_candidate = true;
         let events = self.assembler.consume(&value);
         for event in &events {
             if let ProviderEvent::Finish(reason) = event {
@@ -2646,6 +2828,13 @@ struct ResponsesSseDecoder {
     data_lines: Vec<String>,
     complete: bool,
     failure: Option<ResponsesFailure>,
+    output_visible: bool,
+    // Includes provisional tools and private output not emitted to observers.
+    account_output: bool,
+    // Reasoning summaries also set output_visible. Track only public answer
+    // deltas here, without buffering a second copy of the streamed answer.
+    text_bytes: usize,
+    text_digest: sha2::Sha256,
     tools: BTreeMap<String, ResponsesTool>,
     summary_part: Option<(u64, u64)>,
     summary_seen: bool,
@@ -2723,6 +2912,47 @@ impl ResponsesSseDecoder {
             .ok_or_else(|| "Responses function arguments event names an unknown item".into())
     }
 
+    /// A buffered stream can supply the answer only in the completed output.
+    /// Read public assistant output_text parts in wire order, never arbitrary
+    /// text from reasoning, tool items, annotations or private channels.
+    fn completed_text_suffix(&self, items: &Value) -> Option<String> {
+        use sha2::Digest as _;
+
+        let public = |node: &Value| {
+            node["channel"].is_null()
+                && node["recipient"].is_null()
+                && node.get("status").is_none_or(|s| s == "completed")
+                && (node["phase"].is_null()
+                    || matches!(node["phase"].as_str(), Some("commentary" | "final_answer")))
+        };
+        let mut text = String::new();
+        for item in items.as_array()? {
+            if item["type"] != "message" || item["role"] != "assistant" || !public(item) {
+                continue;
+            }
+            for part in item["content"].as_array().into_iter().flatten() {
+                if part["type"] == "output_text" && public(part) {
+                    if let Some(value) = part["text"].as_str() {
+                        text.push_str(value);
+                    }
+                }
+            }
+        }
+        // A divergent final snapshot cannot safely replace already visible
+        // deltas. Only an exact prefix can be extended, on a UTF-8 boundary.
+        if text.len() <= self.text_bytes {
+            return None;
+        }
+        if self.text_bytes > 0 {
+            let prefix = text.get(..self.text_bytes)?;
+            if sha2::Sha256::digest(prefix.as_bytes()) != self.text_digest.clone().finalize() {
+                return None;
+            }
+            text.drain(..self.text_bytes);
+        }
+        Some(text)
+    }
+
     fn flush(&mut self, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
         if self.data_lines.is_empty() {
             return Ok(());
@@ -2733,11 +2963,26 @@ impl ResponsesSseDecoder {
         }
         // P6: non-JSON `data:` lines are framing noise, never terminal.
         let Ok(value) = serde_json::from_str::<Value>(&data) else {
+            self.account_output = true;
             return Ok(());
         };
+        let frame = value["type"].as_str().unwrap_or_default();
+        self.account_output |= !matches!(
+            frame,
+            "response.created"
+                | "response.in_progress"
+                | "response.queued"
+                | "response.failed"
+                | "error"
+        ) || accounts::has_output(&value)
+            || accounts::has_output(&value["response"]);
         match value["type"].as_str().unwrap_or_default() {
             "response.output_text.delta" => {
                 if let Some(delta) = value["delta"].as_str() {
+                    use sha2::Digest as _;
+                    self.output_visible |= !delta.is_empty();
+                    self.text_bytes = self.text_bytes.saturating_add(delta.len());
+                    self.text_digest.update(delta.as_bytes());
                     output.push(ProviderEvent::Text(delta.into()));
                 }
             }
@@ -2759,6 +3004,7 @@ impl ResponsesSseDecoder {
                     value["delta"].as_str()
                 };
                 if let Some(delta) = text.filter(|s| !s.is_empty()) {
+                    self.output_visible = true;
                     let separator = if new_part && self.summary_part.is_some() {
                         "\n\n"
                     } else {
@@ -2856,6 +3102,10 @@ impl ResponsesSseDecoder {
                         history.record(items, &self.tools)?;
                     }
                 }
+                if let Some(text) = self.completed_text_suffix(&value["response"]["output"]) {
+                    self.output_visible = true;
+                    output.push(ProviderEvent::Text(text));
+                }
                 let mut tools = std::mem::take(&mut self.tools)
                     .into_values()
                     .collect::<Vec<_>>();
@@ -2902,29 +3152,43 @@ impl ResponsesSseDecoder {
                 self.complete = true;
             }
             kind @ ("response.incomplete" | "response.failed" | "response.completed" | "error") => {
+                let switch_limit = if self.account_output || !self.tools.is_empty() {
+                    None
+                } else {
+                    match kind {
+                        "response.failed" => accounts::account_limit(&value["response"], None),
+                        "error" => accounts::account_limit(&value, None),
+                        _ => None,
+                    }
+                };
                 self.tools.clear();
                 let (kind, code) = match kind {
                     "response.incomplete" => (
                         ResponsesFailureKind::Incomplete,
                         match value["response"]["incomplete_details"]["reason"].as_str() {
                             Some("max_output_tokens") => Some("max_output_tokens"),
+                            Some("content_filter") => Some("content_filter"),
                             _ => None,
                         },
                     ),
                     "response.failed" => (
                         ResponsesFailureKind::Failed,
-                        responses_error_code(&value["response"]["error"]["code"]),
+                        responses_error_code(&value["response"]),
                     ),
                     "error" => (
                         ResponsesFailureKind::ErrorEvent,
-                        responses_error_code(&value["code"]),
+                        responses_error_code(&value),
                     ),
                     _ => (ResponsesFailureKind::InvalidCompletion, None),
                 };
                 self.failure = Some(ResponsesFailure {
                     kind,
                     code,
+                    switch_limit,
                     request_id: None,
+                    retry_after: None,
+                    output_visible: self.output_visible,
+                    account_output: self.account_output,
                 });
             }
             _ => {}
@@ -3184,13 +3448,44 @@ async fn http_status_error(response: reqwest::Response) -> ProviderError {
     http_status_error_with_timeout(response, HTTP_ERROR_BODY_TIMEOUT).await
 }
 
+fn usage_refusal(value: &Value, status: Option<u16>, started: bool) -> Option<ProviderError> {
+    let evidence = accounts::account_limit(value, status);
+    let code = if evidence == Some(AccountLimit::OpenRouterCredits) {
+        "openrouter_credits"
+    } else {
+        responses_error_code(value).filter(|c| kepik_types::is_provider_usage_limit(c))?
+    };
+    Some(ProviderError::UsageLimit {
+        status,
+        code,
+        limit: if started { None } else { evidence },
+    })
+}
+
 async fn http_status_error_with_timeout(
     response: reqwest::Response,
     body_timeout: Duration,
 ) -> ProviderError {
     let status = response.status().as_u16();
+    let origin = response.url().clone();
     let summary = match read_http_error_body(response, body_timeout).await {
-        Ok(body) => summarize_error_body(&String::from_utf8_lossy(&body)),
+        Ok(body) => {
+            if matches!(status, 402 | 429) && body.len() < MAX_HTTP_ERROR_BODY_BYTES {
+                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                    if accounts::vendor_balance(&origin, status, &value) {
+                        return ProviderError::UsageLimit {
+                            status: Some(status),
+                            code: "credit_balance_exhausted",
+                            limit: Some(AccountLimit::CreditBalance),
+                        };
+                    }
+                    if let Some(error) = usage_refusal(&value, Some(status), false) {
+                        return error;
+                    }
+                }
+            }
+            summarize_error_body(&String::from_utf8_lossy(&body))
+        }
         Err(summary) => summary,
     };
     ProviderError::Http {
@@ -3223,17 +3518,66 @@ async fn read_http_error_body(
     }
 }
 
-fn responses_error_code(code: &Value) -> Option<&'static str> {
-    // Do not treat arbitrary token-shaped text as safe: it can be an echoed
-    // opaque credential. These codes are covered by the local W132 fixtures.
-    match code.as_str()? {
-        "subscription_sharing_usage_limit_exceeded" => {
-            Some("subscription_sharing_usage_limit_exceeded")
-        }
-        "subscription_sharing_usage_unavailable" => Some("subscription_sharing_usage_unavailable"),
-        "subscription_sharing_user_not_eligible" => Some("subscription_sharing_user_not_eligible"),
-        _ => None,
+fn responses_error_code(envelope: &Value) -> Option<&'static str> {
+    // Only constants can reach diagnostics. Messages, parameters and unknown
+    // codes can contain echoed user data. Never infer retryability from prose.
+    const KNOWN: &[&str] = &[
+        "server_error",
+        "internal_error",
+        "server_is_overloaded",
+        "service_unavailable_error",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "slow_down",
+        "insufficient_quota",
+        "credit_balance_exhausted",
+        "organization_usage_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
+        "usage_limit_reached",
+        "context_length_exceeded",
+        "invalid_prompt",
+        "invalid_request_error",
+        "invalid_encrypted_content",
+        "invalid_api_key",
+        "model_not_found",
+        "content_filter",
+        kepik_types::CHATGPT_USAGE_LIMIT,
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
+        "subscription_sharing_user_not_eligible",
+        "subscription_sharing_unsupported_capability",
+        "subscription_sharing_route_not_supported",
+        "subscription_sharing_invalid_user",
+        "chatpass_v2_scope_not_authorized",
+        "chatpass_v2_invalid_authorization_context",
+    ];
+    let outer = &envelope["code"];
+    let inner = &envelope["error"]["code"];
+    if !outer.is_null() && !inner.is_null() && outer != inner {
+        return None;
     }
+    let code = if !inner.is_null() {
+        inner
+    } else if !outer.is_null() {
+        outer
+    } else {
+        &envelope["error"]["type"]
+    };
+    let code = code.as_str()?;
+    KNOWN.iter().copied().find(|known| *known == code)
+}
+
+fn responses_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
+    let first = values.next()?;
+    let seconds = first
+        .to_str()
+        .ok()
+        .filter(|_| values.next().is_none())
+        .and_then(|value| value.parse::<u64>().ok());
+    Some(seconds.map(Duration::from_secs).unwrap_or(Duration::MAX))
 }
 
 fn responses_request_id(headers: &reqwest::header::HeaderMap, api_key: &str) -> Option<String> {
@@ -4028,6 +4372,35 @@ pub(crate) mod tests {
         ProviderProtocol::Gemini,
     ];
     const STAGED_INPUT_SENTINEL: &str = "sentinel-private-provider-payload";
+
+    #[test]
+    fn route_fingerprint_distinguishes_path_and_port_not_credentials() {
+        let client = |url: &str, key: &str| ProviderClient::new(url, key);
+        let a = client("https://gateway.example/provider-a", "k1");
+        let b = client("https://gateway.example/provider-b", "k1");
+        let a_other_key = client("https://gateway.example/provider-a", "k2-secret");
+        let a_other_port = client("https://gateway.example:8443/provider-a", "k1");
+        assert_ne!(
+            a.route_fingerprint("m1"),
+            b.route_fingerprint("m1"),
+            "path-differentiated gateways segment apart"
+        );
+        assert_eq!(
+            a.route_fingerprint("m1"),
+            a_other_key.route_fingerprint("m1"),
+            "credentials never enter the fingerprint"
+        );
+        assert_ne!(
+            a.route_fingerprint("m1"),
+            a_other_port.route_fingerprint("m1"),
+            "a different port is a different route"
+        );
+        assert_ne!(
+            a.route_fingerprint("m1"),
+            a.route_fingerprint("m2"),
+            "model participates in the identity"
+        );
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum ChatEntrypoint {
@@ -5805,6 +6178,149 @@ data: [DONE]
         assert!(decoder.complete);
     }
 
+    fn response_frame(decoder: &mut ResponsesSseDecoder, frame: Value) -> Vec<ProviderEvent> {
+        decoder
+            .feed(format!("data: {frame}\n\n").as_bytes())
+            .unwrap()
+    }
+
+    #[test]
+    fn responses_completed_text_collects_only_public_assistant_parts() {
+        use serde_json::json;
+        let mut decoder = ResponsesSseDecoder::default();
+        let hidden = json!({"type":"output_text","text":"private"});
+        let items = json!([
+            {"type":"reasoning","role":"assistant","content":[hidden],"encrypted_content":"opaque"},
+            {"type":"message","role":"developer","content":[hidden]},
+            {"type":"message","content":[hidden]},
+            {"type":"message","role":"assistant","channel":"analysis","content":[hidden]},
+            {"type":"message","role":"assistant","phase":"private","content":[hidden]},
+            {"type":"message","role":"assistant","status":"incomplete","content":[hidden]},
+            {"type":"message","role":"assistant","phase":"final_answer","status":"completed",
+             "content":[
+                {"type":"output_text","text":"Hello","annotations":[hidden]},
+                {"type":"reasoning_text","text":"private"},
+                {"type":"refusal","text":"private"},
+                {"type":"output_text","channel":"analysis","text":"private"},
+                {"type":"output_text","text":" world."}
+             ]}
+        ]);
+        let events = response_frame(
+            &mut decoder,
+            json!({
+                "type":"response.completed","response":{"status":"completed","output":items}
+            }),
+        );
+        assert_eq!(
+            events,
+            [
+                ProviderEvent::Text("Hello world.".into()),
+                ProviderEvent::FinishMetadata(json!({"status":"completed"})),
+                ProviderEvent::Finish(FinishReason::Stop),
+            ]
+        );
+        assert!(decoder.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn responses_completed_text_precedes_bound_calls_even_after_a_summary() {
+        use serde_json::json;
+        let mut decoder = ResponsesSseDecoder {
+            replay: Some(ResponseHistory::default()),
+            ..Default::default()
+        };
+        let call =
+            json!({"type":"function_call","id":"fc","call_id":"c","name":"read","arguments":"{}"});
+        let frames = [
+            json!({"type":"response.reasoning_summary_text.delta","delta":"Summary"}),
+            json!({"type":"response.output_item.added","output_index":2,"item":call}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc","arguments":"{}"}),
+            json!({"type":"response.output_text.done","text":"Checking."}),
+        ];
+        for frame in frames {
+            assert!(response_frame(&mut decoder, frame)
+                .iter()
+                .all(|event| matches!(event, ProviderEvent::Thinking { .. })));
+        }
+        let events = response_frame(
+            &mut decoder,
+            json!({
+                "type":"response.completed","response":{"status":"completed","output":[
+                    {"type":"reasoning","encrypted_content":"opaque"},
+                    {"type":"message","role":"assistant","phase":"commentary",
+                     "content":[{"type":"output_text","text":"Checking."}]},
+                    call
+                ]}
+            }),
+        );
+        assert!(matches!(events.as_slice(), [
+            ProviderEvent::Text(text), ProviderEvent::ToolCall(tool),
+            ProviderEvent::FinishMetadata(_), ProviderEvent::Finish(FinishReason::ToolCalls)
+        ] if text == "Checking." && tool.id == "c" && tool.provider_index == 2));
+    }
+
+    #[test]
+    fn responses_completed_text_extends_only_an_exact_streamed_prefix() {
+        use serde_json::json;
+        for (deltas, completed, expected) in [
+            (["É", "lan"], "Élan", None),
+            (["É", "lan"], "Élan prêt", Some(" prêt")),
+            (["É", "lan"], "Other text", None),
+            (["a", ""], "Élan", None),
+        ] {
+            let mut decoder = ResponsesSseDecoder::default();
+            for delta in deltas {
+                let events = response_frame(
+                    &mut decoder,
+                    json!({"type":"response.output_text.delta","delta":delta}),
+                );
+                assert_eq!(events, [ProviderEvent::Text(delta.into())]);
+            }
+            let events = response_frame(
+                &mut decoder,
+                json!({
+                    "type":"response.completed","response":{"status":"completed","output":[
+                        {"type":"message","role":"assistant","content":[{"type":"output_text","text":completed}]}
+                    ]}
+                }),
+            );
+            let text: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ProviderEvent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(text, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn responses_completed_text_requires_a_valid_success_terminal() {
+        use serde_json::json;
+        for (kind, status) in [
+            ("response.failed", "failed"),
+            ("response.incomplete", "incomplete"),
+            ("response.completed", "failed"),
+            ("response.completed", "in_progress"),
+        ] {
+            let mut decoder = ResponsesSseDecoder::default();
+            let candidate = json!({"type":"message","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":"unconfirmed"}]});
+            let events = response_frame(
+                &mut decoder,
+                json!({
+                    "type":kind,"response":{"status":status,"output":[candidate]}
+                }),
+            );
+            assert!(events.is_empty());
+            assert!(decoder.failure.is_some() && !decoder.output_visible);
+            assert!(response_frame(&mut decoder, json!({
+                "type":"response.completed","response":{"status":"completed","output":[candidate]}
+            })).is_empty());
+        }
+    }
+
     #[test]
     fn responses_tool_candidates_wait_for_successful_response_completion() {
         let prefix = concat!(
@@ -5841,6 +6357,83 @@ data: [DONE]
             }
             assert!(!decoder.complete);
             assert!(decoder.finish().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn responses_error_policy_uses_checked_codes_and_settled_receipts() {
+        use crate::RetryClass::{RateLimit, Server};
+        use serde_json::json;
+        for (frame, code, retry) in [
+            (
+                json!({"type":"error","code":"server_error"}),
+                Some("server_error"),
+                Some(Server),
+            ),
+            (
+                json!({"type":"error","error":{"type":"usage_limit_reached"}}),
+                Some("usage_limit_reached"),
+                None,
+            ),
+            (
+                json!({"type":"response.failed","response":{"error":{"code":"slow_down"}}}),
+                Some("slow_down"),
+                Some(RateLimit),
+            ),
+            (
+                json!({"type":"error","code":null,"error":{"code":"context_length_exceeded"}}),
+                Some("context_length_exceeded"),
+                None,
+            ),
+            (
+                json!({"type":"error","code":"server_error","error":{"code":"insufficient_quota"}}),
+                None,
+                None,
+            ),
+            (
+                json!({"type":"error","error":{"code":"private_marker","type":"rate_limit_error","message":"server_error"}}),
+                None,
+                None,
+            ),
+            (
+                json!({"type":"error","message":"private_marker server_error"}),
+                None,
+                None,
+            ),
+        ] {
+            let mut decoder = ResponsesSseDecoder::default();
+            decoder
+                .feed(format!("data: {frame}\n\n").as_bytes())
+                .unwrap();
+            let error = ProviderError::Responses(decoder.failure.unwrap());
+            assert_eq!(error.responses_code(), code);
+            assert_eq!(error.retry_class(), retry);
+            assert!(!format!("{error} {error:?}").contains("private_marker"));
+            assert!(error.effect_risk(2, 1));
+            assert!(!error.effect_risk(2, 2));
+        }
+    }
+
+    #[test]
+    fn responses_backoff_obeys_retry_after_or_stops() {
+        use crate::RetryClass;
+        for (header, expected) in [("6", Some(6)), ("600", None), ("bad", None)] {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert("retry-after", header.parse().unwrap());
+            let error = ProviderError::Responses(ResponsesFailure {
+                account_output: false,
+                switch_limit: None,
+                kind: ResponsesFailureKind::Http(429),
+                code: Some("rate_limit_exceeded"),
+                request_id: None,
+                retry_after: responses_retry_after(&headers),
+                output_visible: false,
+            });
+            let delay = error.retry_class().map(|class| {
+                assert_eq!(class, RetryClass::RateLimit);
+                error.retry_delay(class, 0).as_secs()
+            });
+            assert_eq!(delay, expected);
         }
     }
 

@@ -1,7 +1,7 @@
 //! Single-request capability probe (P2: M3 groundwork, pure kepik-core).
 //!
 //! `probe_once` measures ONE model with ONE billable request: the marker
-//! (`Reply with exactly: KERN-OK`, max output 256) and the echo tool ride the
+//! (`Reply with exactly: KEPIK-OK`, max output 256) and the echo tool ride the
 //! SAME stream, so evidence is read from one pass and there is no capability
 //! ladder. Catalog limits land in the profile from the caller-supplied slice
 //! (zero extra requests). No retry happens inside the probe; every failure is
@@ -25,9 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::timeout;
 
 /// The single base probe prompt (design §6.1): the marker request.
-pub const PROBE_MARKER_PROMPT: &str = "Reply with exactly: KERN-OK";
+pub const PROBE_MARKER_PROMPT: &str = "Reply with exactly: KEPIK-OK";
 /// The exact marker the visible text must match (case-sensitive, after trim).
-pub const PROBE_MARKER: &str = "KERN-OK";
+pub const PROBE_MARKER: &str = "KEPIK-OK";
 /// Billable-cheap bound for the probe request (Python ladder steps 1-2: 256).
 pub const PROBE_MAX_OUTPUT_TOKENS: u64 = 256;
 /// Probe total deadline (design §4.3).
@@ -162,10 +162,12 @@ impl ProbeFailureClass {
             ProviderError::Protocol(message) => Self::Protocol(message.clone()),
             ProviderError::Configuration(message) => Self::Configuration(message.clone()),
             ProviderError::Incomplete(message) => Self::StreamError(message.clone()),
-            ProviderError::Responses(_) => match error.http_status() {
-                Some(status) => Self::Http { status },
-                None => Self::StreamError(error.to_string()),
-            },
+            ProviderError::Responses(_) | ProviderError::UsageLimit { .. } => {
+                match error.http_status() {
+                    Some(status) => Self::Http { status },
+                    None => Self::StreamError(error.to_string()),
+                }
+            }
         }
     }
 
@@ -581,12 +583,12 @@ mod tests {
     }
 
     fn marker_text() -> String {
-        "Reply with exactly: KERN-OK".to_string()
+        "Reply with exactly: KEPIK-OK".to_string()
     }
 
     async fn capture_ok(protocol: ProviderProtocol) -> (ScriptedProbeTransport, ProbeOutcome) {
         let provider =
-            ScriptedProvider::new(protocol, [vec![text_event("KERN-OK"), finish_event()]]);
+            ScriptedProvider::new(protocol, [vec![text_event("KEPIK-OK"), finish_event()]]);
         let client = ScriptedProbeTransport::new(provider, protocol);
         let outcome = probe_once(&client, "test-model", &[]).await;
         (client, outcome)
@@ -643,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn marker_mismatch_is_not_ok() {
-        for reply in ["KERN-OK extra", "hello", "KERN-O"] {
+        for reply in ["KEPIK-OK extra", "hello", "KEPIK-O"] {
             let provider = ScriptedProvider::new(
                 ProviderProtocol::Anthropic,
                 [vec![text_event(reply), finish_event()]],
@@ -655,7 +657,7 @@ mod tests {
             };
             assert_eq!(failure.classification, ProbeFailureClass::MarkerMismatch);
             assert_eq!(
-                failure.error, "probe marker mismatch (expected KERN-OK)",
+                failure.error, "probe marker mismatch (expected KEPIK-OK)",
                 "the exact error contract of design §6.2"
             );
         }
@@ -677,7 +679,7 @@ mod tests {
         // A call with even a junk argument counts for CAPABILITY (the echo
         // evidence only proves the model can emit tool calls on this route).
         let script = vec![
-            text_event("KERN-OK"),
+            text_event("KEPIK-OK"),
             echo_call(ECHO_TOOL, json!({"nonsense": true})),
             finish_event(),
         ];
@@ -708,7 +710,7 @@ mod tests {
         ];
         let provider = ScriptedProvider::new(
             ProviderProtocol::OpenAiResponses,
-            [vec![text_event("KERN-OK"), finish_event()]],
+            [vec![text_event("KEPIK-OK"), finish_event()]],
         );
         let client = ScriptedProbeTransport::new(provider, ProviderProtocol::OpenAiResponses);
         let outcome = probe_once(&client, "test-model", &catalog).await;
@@ -823,7 +825,7 @@ mod tests {
         // (a) the TOTAL deadline terminates a probe that receives nothing.
         let silent = ScriptedProvider::new(
             ProviderProtocol::OpenAiResponses,
-            [vec![text_event("KERN-OK"), finish_event()]],
+            [vec![text_event("KEPIK-OK"), finish_event()]],
         );
         let stalled_client = ScriptedProbeTransport::with_envelope(
             silent,
@@ -856,7 +858,7 @@ mod tests {
         // the probe bails instead of hanging on a dead stream.
         let trailing = ScriptedProvider::new(
             ProviderProtocol::OpenAiResponses,
-            [vec![text_event("KERN-OK"), finish_event()]],
+            [vec![text_event("KEPIK-OK"), finish_event()]],
         );
         let trailing_client = ScriptedProbeTransport::with_envelope(
             trailing,
@@ -902,7 +904,7 @@ mod tests {
             ProviderProtocol::Anthropic,
             [
                 vec![http_error(500)],
-                vec![text_event("KERN-OK"), finish_event()],
+                vec![text_event("KEPIK-OK"), finish_event()],
             ],
         );
         let client = ScriptedProbeTransport::new(provider, ProviderProtocol::Anthropic);

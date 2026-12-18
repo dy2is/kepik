@@ -1,0 +1,337 @@
+//! Interpret process observations without replaying commands or widening the
+//! workspace capability. A log handle is an identifier, never a caller path.
+use super::{Journal, ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
+use crate::tools::{model::TOOL_RESULT_PROTOCOL, process};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub(super) fn supervision_error(call: &ToolCallEnvelope, error: io::Error) -> ToolResult {
+    if process::started_before_error(&error) {
+        let mut result = ToolResult::new(call, ToolStatus::Uncertain, true, error.to_string());
+        result.error_kind = Some(ToolErrorKind::Uncertain);
+        result.meta = json!({"postcondition":"unknown","supervision_failed":true});
+        return result;
+    }
+    let kind = match error.kind() {
+        io::ErrorKind::Interrupted => ToolErrorKind::Cancelled,
+        io::ErrorKind::InvalidInput => ToolErrorKind::Arguments,
+        _ => ToolErrorKind::Environment,
+    };
+    ToolResult::rejected(
+        call,
+        kind,
+        format!("process was not started; no effect was executed: {error}"),
+    )
+}
+
+pub(super) fn log_handle(call: &ToolCallEnvelope) -> Option<&str> {
+    call.arguments
+        .get("path")?
+        .as_str()?
+        .strip_prefix("kepik-output://")
+}
+
+pub(super) fn scratch_handle(call: &ToolCallEnvelope) -> Option<&str> {
+    call.arguments
+        .get("path")?
+        .as_str()?
+        .strip_prefix("kepik-scratch://")
+}
+
+const MAX_WINDOW: usize = 12_000;
+const UNAVAILABLE: &str = "No matching retained output for this session. Check the process handle in the original exec result.";
+const SCRATCH_UNAVAILABLE: &str = "No matching retained scratch content for this session. Check the handle in the original tool result.";
+
+struct Retained {
+    path: PathBuf,
+    sha: String,
+    incomplete: bool,
+}
+
+fn retained(journal: &Journal, handle: &str) -> Option<Retained> {
+    let id: u64 = handle.strip_prefix("process-")?.parse().ok()?;
+    if id == 0 || handle != format!("process-{id}") {
+        return None;
+    }
+    let path = journal
+        .session_dir()
+        .join("processes")
+        .join(format!("process-{id}.log"));
+    let events = journal.events();
+    let (index, row) = events.iter().enumerate().rev().find(|(_, e)| {
+        e.kind() == Some("tool_result")
+            && e.get("protocol").and_then(Value::as_str) == Some(TOOL_RESULT_PROTOCOL)
+            && e.get("tool").and_then(Value::as_str) == Some("exec")
+            && e.get("executed") == Some(&Value::Bool(true))
+            && e.get("meta").is_some_and(|m| m["output_handle"] == handle)
+    })?;
+    let meta = row.get("meta")?;
+    if meta["excerpt_truncated"] != true || meta["output_path"].as_str()? != path.to_str()? {
+        return None;
+    }
+    let action_id: u64 = row
+        .get("action_id")?
+        .as_str()?
+        .strip_prefix("ev:")?
+        .parse()
+        .ok()?;
+    let action = events[..index]
+        .iter()
+        .rev()
+        .find(|e| e.n() == Some(action_id))?;
+    if action.kind() != Some("action")
+        || action.get("tool") != row.get("tool")
+        || !["call_id", "effect_id", "attempt"]
+            .iter()
+            .all(|k| row.get(k).is_some_and(|v| !v.is_null()) && row.get(k) == action.get(k))
+    {
+        return None;
+    }
+    Some(Retained {
+        path,
+        sha: meta["output_sha256"].as_str()?.to_owned(),
+        incomplete: meta["output_truncated"].as_bool()?,
+    })
+}
+
+fn log_window(
+    file: Retained,
+    offset: usize,
+    limit: usize,
+    unavailable: &'static str,
+) -> Result<(String, Option<usize>, bool), &'static str> {
+    // At most two captured streams, allowing UTF-8 replacement of invalid bytes.
+    const CAP: u64 = (6 * process::MAX_ARTIFACT_BYTES + 32) as u64;
+    let metadata = file.path.symlink_metadata().map_err(|_| unavailable)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > CAP {
+        return Err(unavailable);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&file.path)
+        .map_err(|_| unavailable)?
+        .take(CAP + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unavailable)?;
+    // `sha` may be a full digest (process logs) or a 24-char content-address
+    // prefix (scratch handles); a prefix match proves the same bytes.
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    if bytes.len() as u64 > CAP || !digest.starts_with(&file.sha) {
+        return Err(unavailable);
+    }
+    // Redact the whole stream before slicing so neither page boundary can
+    // cut a protected span in half. Only the bounded view leaves this worker.
+    let raw = std::str::from_utf8(&bytes).map_err(|_| unavailable)?;
+    let safe = crate::storage::redaction::redact_text_serving(raw);
+    let mut lines = process::log_lines(&safe).skip(offset - 1).peekable();
+    let mut page = String::new();
+    let mut count = 0;
+    while let Some(line) = lines.peek() {
+        if count == limit || page.len() + line.len() + 16 > MAX_WINDOW {
+            break;
+        }
+        page.push_str(&format!("{:>5}\t{line}\n", offset + count));
+        count += 1;
+        lines.next();
+    }
+    if count == 0 {
+        return Err("Offset past the end of the retained output. Use a smaller line number.");
+    }
+    Ok((page, lines.next().map(|_| offset + count), safe != raw))
+}
+
+pub(super) async fn project_log(
+    call: &ToolCallEnvelope,
+    journal: &Arc<Mutex<Journal>>,
+    handle: &str,
+    offset: usize,
+    limit: usize,
+) -> ToolResult {
+    if offset == 0 || limit == 0 || offset.checked_add(limit).is_none() {
+        return ToolResult::rejected(call, ToolErrorKind::Arguments, "Invalid read window.");
+    }
+    let file = retained(&journal.lock().expect("journal lock poisoned"), handle);
+    let Some(file) = file else {
+        return ToolResult::rejected(call, ToolErrorKind::Input, UNAVAILABLE);
+    };
+    let incomplete = file.incomplete;
+    let window =
+        tokio::task::spawn_blocking(move || log_window(file, offset, limit, UNAVAILABLE)).await;
+    let (page, next, redacted) = match window {
+        Ok(Ok(view)) => view,
+        Ok(Err(reason)) => return ToolResult::rejected(call, ToolErrorKind::Input, reason),
+        Err(_) => {
+            return ToolResult::failed(
+                call,
+                ToolErrorKind::Environment,
+                "The log reader did not complete.",
+            )
+        }
+    };
+    let position = next.map_or_else(
+        || "end of retained output".into(),
+        |n| format!("next offset {n}"),
+    );
+    let cap = if incomplete {
+        ", incomplete capture"
+    } else {
+        ""
+    };
+    let notice = if redacted { ", redacted" } else { "" };
+    let text = format!("[{handle} from line {offset}, {position}{cap}{notice}]\n{page}");
+    let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+    result.meta = json!({"handle":handle,"offset":offset,"next_offset":next,"output_truncated":incomplete,"redacted_view":redacted});
+    result
+}
+
+/// Resolve a `kepik-scratch://{tag}-{sha256[:24]}.txt` handle against this
+/// session's journal scratch directory. The content address in the filename
+/// is the integrity proof (recomputed at read time in `log_window`); the
+/// handle is a bare filename by construction — separators, parents, and
+/// symlinks are refused, and nothing outside the session scratch dir is
+/// reachable.
+fn scratch_file(journal: &Journal, handle: &str) -> Option<Retained> {
+    if handle.contains('/')
+        || handle.contains('\\')
+        || handle.contains("..")
+        || !handle.ends_with(".txt")
+    {
+        return None;
+    }
+    let (tag, sha24) = handle.strip_suffix(".txt")?.rsplit_once('-')?;
+    if tag.is_empty()
+        || sha24.len() != 24
+        || !sha24.bytes().all(|b| b.is_ascii_hexdigit())
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let path = journal.session_dir().join("scratch").join(handle);
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    Some(Retained {
+        path,
+        sha: sha24.to_owned(),
+        incomplete: false,
+    })
+}
+
+pub(super) async fn project_scratch(
+    call: &ToolCallEnvelope,
+    journal: &Arc<Mutex<Journal>>,
+    handle: &str,
+    offset: usize,
+    limit: usize,
+) -> ToolResult {
+    if offset == 0 || limit == 0 || offset.checked_add(limit).is_none() {
+        return ToolResult::rejected(call, ToolErrorKind::Arguments, "Invalid read window.");
+    }
+    let file = scratch_file(&journal.lock().expect("journal lock poisoned"), handle);
+    let Some(file) = file else {
+        return ToolResult::rejected(call, ToolErrorKind::Input, SCRATCH_UNAVAILABLE);
+    };
+    let window =
+        tokio::task::spawn_blocking(move || log_window(file, offset, limit, SCRATCH_UNAVAILABLE))
+            .await;
+    let (page, next, redacted) = match window {
+        Ok(Ok(view)) => view,
+        Ok(Err(reason)) => return ToolResult::rejected(call, ToolErrorKind::Input, reason),
+        Err(_) => {
+            return ToolResult::failed(
+                call,
+                ToolErrorKind::Environment,
+                "The scratch reader did not complete.",
+            )
+        }
+    };
+    let position = next.map_or_else(
+        || "end of retained output".into(),
+        |n| format!("next offset {n}"),
+    );
+    let notice = if redacted { ", redacted" } else { "" };
+    let text = format!("[{handle} from line {offset}, {position}{notice}]\n{page}");
+    let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+    result.meta = json!({"handle":handle,"offset":offset,"next_offset":next,"scratch":true,"redacted_view":redacted});
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ToolCall;
+    use std::sync::{Arc, Mutex};
+
+    fn scratch_fixture() -> (tempfile::TempDir, Arc<Mutex<Journal>>, String, String) {
+        let home = tempfile::tempdir().unwrap();
+        let journal = Journal::new(home.path(), "session").unwrap();
+        let body = "alpha line\nbravo line\ncharlie line\n";
+        let sha = format!("{:x}", Sha256::digest(body.as_bytes()));
+        let name = format!("t42-{}.txt", &sha[..24]);
+        let dir = journal.session_dir().join("scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&name), body).unwrap();
+        (home, Arc::new(Mutex::new(journal)), name, sha)
+    }
+
+    fn read_call(handle: &str) -> ToolCallEnvelope {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: json!({"path": format!("kepik-scratch://{handle}")}),
+            provider_index: 0,
+            args_repaired: false,
+            error: None,
+            provider_id: None,
+        };
+        ToolCallEnvelope::from_provider(&call, "session")
+    }
+
+    #[tokio::test]
+    async fn scratch_handle_reads_windows_of_the_retained_body() {
+        let (_home, journal, name, _sha) = scratch_fixture();
+        let call = read_call(&name);
+        let first = project_scratch(&call, &journal, &name, 1, 2).await;
+        assert_eq!(first.status, ToolStatus::Succeeded, "{first:?}");
+        assert!(first.text.contains("alpha line") && first.text.contains("bravo line"));
+        assert!(first.text.contains("next offset 3"), "{}", first.text);
+        let rest = project_scratch(&call, &journal, &name, 3, 10).await;
+        assert_eq!(rest.status, ToolStatus::Succeeded, "{rest:?}");
+        assert!(rest.text.contains("charlie line"));
+        assert!(
+            rest.text.contains("end of retained output"),
+            "{}",
+            rest.text
+        );
+    }
+
+    #[tokio::test]
+    async fn scratch_handle_rejects_traversal_wrong_sha_and_missing_files() {
+        let (_home, journal, name, sha) = scratch_fixture();
+        let call = read_call(&name);
+        for bad in [
+            "../events.jsonl",
+            "t42-XYZ.txt",
+            &format!("t42-{}.txt", &sha[1..25]),
+            "t99-000000000000000000000000.txt",
+        ] {
+            let refused = project_scratch(&call, &journal, bad, 1, 2).await;
+            assert_eq!(
+                refused.status,
+                ToolStatus::Rejected,
+                "{bad} must be refused: {refused:?}"
+            );
+            assert!(!refused.executed);
+        }
+        // Same-length tampered bytes fail the content-address check.
+        let dir = journal.lock().unwrap().session_dir().join("scratch");
+        std::fs::write(dir.join(&name), "alpha line\nbravo line\nCHARLIE line\n").unwrap();
+        let tampered = project_scratch(&call, &journal, &name, 1, 2).await;
+        assert_eq!(tampered.status, ToolStatus::Rejected, "{tampered:?}");
+    }
+}

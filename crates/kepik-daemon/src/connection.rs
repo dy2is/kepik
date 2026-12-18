@@ -122,13 +122,17 @@ impl ConnectionMembership {
         self.count(session_id) != 0
     }
 
-    pub(crate) fn attached_to(&self, connection_id: u64, session_id: &str) -> bool {
+    pub(crate) fn attached_session(&self, connection_id: u64) -> Option<String> {
         self.sessions
             .lock()
             .expect("connection membership lock poisoned")
             .get(&connection_id)
-            .and_then(|attached| attached.as_deref())
-            == Some(session_id)
+            .cloned()
+            .flatten()
+    }
+
+    pub(crate) fn attached_to(&self, connection_id: u64, session_id: &str) -> bool {
+        self.attached_session(connection_id).as_deref() == Some(session_id)
     }
 }
 

@@ -239,6 +239,15 @@ impl PolicyEngine {
         call: &ToolCallEnvelope,
         context: PolicyEvaluationContext<'_>,
     ) -> PolicyDecision {
+        self.evaluate_with_access(call, context, None)
+    }
+
+    pub(super) fn evaluate_with_access(
+        &self,
+        call: &ToolCallEnvelope,
+        context: PolicyEvaluationContext<'_>,
+        machine: Option<&super::machine::MachineAccess>,
+    ) -> PolicyDecision {
         let mutation = matches!(call.tool.as_str(), "write" | "edit");
         if mutation
             || call.tool == "read"
@@ -254,7 +263,10 @@ impl PolicyEngine {
             else {
                 return reject("filesystem tool requires a non-empty rooted path");
             };
-            if !is_rooted_relative_path(path) {
+            // A lease can never turn an absolute path into its own territory.
+            let absolute_grant = context.active_lease.is_none()
+                && machine.is_some_and(|access| access.target(path).is_ok());
+            if !is_rooted_relative_path(path) && !absolute_grant {
                 return reject(if mutation && context.active_lease.is_some() {
                     "territory lease requires a workspace-relative path without parent traversal"
                 } else {

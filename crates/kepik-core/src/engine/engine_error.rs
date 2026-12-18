@@ -180,12 +180,16 @@ pub enum EngineError {
         attempt: u32,
         request_id: String,
         source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_code: Option<String>,
         classification: ErrorClassification,
         message: String,
     },
     /// The provider stream yielded an error mid-read.
     ProviderStream {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_code: Option<String>,
         classification: ErrorClassification,
     },
     /// The provider reported an error event inside the stream (Python
@@ -332,6 +336,20 @@ impl EngineError {
 /// says otherwise (our `Stall` lines never carry a timeout keyword, so they
 /// are never `transport`).
 pub fn classify_provider_error(error: &ProviderError) -> ErrorClassification {
+    // A hard quota and a transient 429 share a diagnostic category. Only the
+    // latter can retry. Partial output can rule out replay without changing
+    // the cause, and a conflicting code must not override a 4xx rejection.
+    if matches!(error.http_status(), None | Some(429 | 500..=599)) {
+        let code = error.responses_code();
+        if code.is_some_and(kepik_types::is_provider_usage_limit) {
+            return ErrorClassification::RateLimit;
+        }
+        match code.and_then(crate::RetryClass::for_responses_code) {
+            Some(crate::RetryClass::Server) => return ErrorClassification::Server,
+            Some(crate::RetryClass::RateLimit) => return ErrorClassification::RateLimit,
+            _ => {}
+        }
+    }
     match error.http_status() {
         Some(429) => return ErrorClassification::RateLimit,
         Some(400..=499) => return ErrorClassification::Content,
@@ -351,6 +369,7 @@ pub fn classify_provider_error(error: &ProviderError) -> ErrorClassification {
         ProviderError::Stall { .. }
         | ProviderError::Protocol(_)
         | ProviderError::Incomplete(_)
+        | ProviderError::UsageLimit { .. }
         | ProviderError::Responses(_)
         | ProviderError::Http { .. } => ErrorClassification::Unknown,
     }

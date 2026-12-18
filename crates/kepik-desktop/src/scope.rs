@@ -189,7 +189,15 @@ impl Desktop {
         if self.text_only_connection() {
             tr("The selected connection only supports text.")
         } else if self.online && self.project.is_some() && self.tools.iter().any(|a| a == "edit") {
-            tr("Kepik can read and change files inside this folder without asking for each edit.")
+            if self
+                .capabilities_report
+                .as_ref()
+                .is_some_and(|report| report["effects_posture"] == "machine")
+            {
+                tr("Kepik can read and change files in other local folders.")
+            } else {
+                tr("Kepik can read and change files inside this folder without asking for each edit.")
+            }
         } else {
             tr("File editing is unavailable.")
         }
@@ -197,6 +205,12 @@ impl Desktop {
 
     pub(super) fn can_navigate(&self) -> bool {
         self.online && !self.locked() && self.accounts.request.is_none()
+    }
+
+    pub(super) fn can_carry_draft(&self) -> bool {
+        self.pending_override.is_none()
+            && self.override_note_inflight.is_none()
+            && !self.override_indeterminate_block
     }
 
     fn switch_draft(&mut self, id: &str, project: Option<PathBuf>, carry: bool) {
@@ -209,7 +223,13 @@ impl Desktop {
             return;
         }
         self.edit_warning = None;
-        if !carry || self.drafts.contains_key(id) {
+        // A note or an uncertain delivery belongs only to its original
+        // session. Do not copy it into a new conversation as a plain prompt.
+        let carry = carry && self.can_carry_draft() && !self.drafts.contains_key(id);
+        self.pending_override = None;
+        self.override_indeterminate_block = false;
+        self.override_note_inflight = None;
+        if !carry {
             if !self.draft.is_empty() {
                 self.draft_scopes.insert(key.clone(), self.project.clone());
                 self.drafts
@@ -246,8 +266,22 @@ impl Desktop {
             .as_str()
             .unwrap_or_default()
             .into();
+        self.custom_route = snapshot["custom_provider_id"].as_str().map(str::to_owned);
         self.effort = effort::Effort::from_snapshot(&snapshot["reasoning"]);
+        self.threads.attached(&self.session);
         self.conversation.attach(snapshot);
+        self.reconcile_follow_up(snapshot);
+        self.review = if self.project.is_some() {
+            review::Review::from_snapshot(snapshot)
+        } else {
+            None
+        };
+        self.conversation.project_review = self.review.is_some();
+        // An actor may still be settling after the terminal frame. Reload
+        // before offering recovery or allowing a resubmission.
+        self.override_indeterminate_block = snapshot["recovery_required"] == true
+            && snapshot["running"] == true
+            && !self.conversation.busy();
         self.stopping = false;
         self.focus = true;
         self.error = self
@@ -257,6 +291,9 @@ impl Desktop {
             .map(|(_, warning)| warning)
             .unwrap_or_default();
         self.reveal_match();
+        if self.override_indeterminate_block {
+            self.error = tr("Reload the conversation before reviewing this turn.").into();
+        }
     }
 
     pub(super) fn new_conversation(&mut self, ctx: &Context) {
@@ -345,7 +382,22 @@ impl Desktop {
     }
 
     pub(super) fn resume(&mut self, ctx: &Context, id: &str, root: Option<PathBuf>) {
+        if !id.is_empty()
+            && root == self.project
+            && id == self.session
+            && (self.threads.inspecting() || self.conversation.busy())
+            && (self.library.reveal.is_none() || !self.can_navigate())
+        {
+            // Leaving the read-only inspector does not change the attachment.
+            self.threads.root();
+            self.threads.expand_on_attach = None;
+            self.library.reveal = None;
+            self.panel = None;
+            self.focus = true;
+            return;
+        }
         if !self.can_navigate() || id.is_empty() {
+            self.threads.expand_on_attach = None;
             self.library.reveal = None;
             return;
         }
@@ -389,7 +441,7 @@ impl Desktop {
         self.panel = None;
         self.error.clear();
         self.scope.pending = Some(Pending {
-            bridge: Bridge::open(plan.root.clone(), ctx.clone()),
+            bridge: Bridge::open(plan.root.clone(), ctx.clone(), self.launch_prefs()),
             plan,
             stage: Stage::Starting,
         });
@@ -400,8 +452,11 @@ impl Desktop {
         self.switch_draft(id, root, carry);
         self.model.clear();
         self.route.clear();
+        self.custom_route = None;
         self.effort = Default::default();
         self.conversation = Default::default();
+        self.threads = Default::default();
+        self.review = None;
         self.library.reveal = None;
         self.focus = true;
         self.error.clear();
@@ -420,6 +475,7 @@ impl Desktop {
         self.picker = Default::default();
         self.from_picker = false;
         self.tools.clear();
+        self.capabilities_report = None;
         self.sessions.clear();
         self.effort = Default::default();
         self.submitting = None;
@@ -465,6 +521,7 @@ impl Desktop {
                 }
                 Err(message) => {
                     pending.bridge.retire();
+                    self.threads.expand_on_attach = None;
                     self.library.reveal = None;
                     self.error = message;
                     self.focus = true;

@@ -350,7 +350,7 @@ struct ReviewFacts {
     open_plan: Vec<PlanItem>,
     /// `done` tasks without a verify receipt (`review.py:244`).
     unverified_done: Vec<String>,
-    /// The latest `objective` row's text (`review.py:328`).
+    /// Explicit objective, or the user's request from this turn.
     objective: String,
     /// `tool_result` diffs keyed by call id (`review.py:109-111`).
     diffs: std::collections::HashMap<String, String>,
@@ -374,6 +374,16 @@ struct EffectRow {
     /// `event` field). `review.py:248` scopes the turn's effects by this
     /// value, not by the result event.
     registered_n: i64,
+    /// Native MCP receipts carry the dispatcher's read-only qualification
+    /// in `meta.remote_read_only`; a qualified read-only call is not a
+    /// mutation effect.
+    remote_read_only: bool,
+    /// Native MCP dispatch proof (`meta.remote_dispatch`): `not_sent`
+    /// means the call never reached the remote server.
+    remote_dispatch: Option<String>,
+    /// Native MCP routing identity from the call arguments.
+    mcp_server: String,
+    mcp_tool: String,
 }
 
 /// Decide the review for one no-calls exit (`review.py:225-280` plus the
@@ -659,13 +669,29 @@ fn fresh_changes(facts: &ReviewFacts) -> Vec<Value> {
                 "tool": row.name,
                 "summary": truncate_chars(&row.result, FRESH_SUMMARY_CHARS),
             })
+        } else if row.name == "mcp_call" {
+            // facts.effects is already is_effect-filtered, so read-only
+            // or never-executed MCP calls never reach this branch. The
+            // routing identity (server + remote tool) is part of the
+            // evidence: a bare `mcp_call` summary says nothing.
+            json!({
+                "tool": row.name,
+                "server": row.mcp_server,
+                "remote_tool": row.mcp_tool,
+                "status": row.status,
+                "summary": truncate_chars(&row.result, FRESH_SUMMARY_CHARS),
+            })
         } else {
             continue;
         };
         changes.push(change);
-        if changes.len() >= FRESH_MAX_CHANGES {
-            break;
-        }
+    }
+    // Cap with a tail reserve: on long mutation-heavy turns the LAST
+    // changes are the freshest evidence and must survive the cap.
+    if changes.len() > FRESH_MAX_CHANGES {
+        let keep_tail = 4;
+        let keep_head = FRESH_MAX_CHANGES - keep_tail;
+        changes.drain(keep_head..changes.len() - keep_tail);
     }
     changes
 }
@@ -877,9 +903,12 @@ fn ask_rx() -> &'static regex::Regex {
 /// pipeline whose status comes from a later command (`cargo test | tail`) is
 /// not verification evidence, whatever the visible text says.
 fn verified(effects: &[EffectRow]) -> bool {
-    effects.iter().any(|row| {
+    // A passing run predating a later edit or failed command cannot certify
+    // the final state. Read-only observations are already absent here.
+    effects.last().is_some_and(|row| {
         row.status == "succeeded"
             && row.name == "exec"
+            && row.exit_code == Some(0)
             && is_test_cmd(&row.cmd)
             && is_direct_test_command(&row.cmd)
             && exit_status_is_authoritative(&row.cmd)
@@ -916,7 +945,7 @@ fn collect(events: &[Value], turn_start_n: i64) -> ReviewFacts {
         effects: effect_rows(events, turn_start_n),
         open_plan,
         unverified_done,
-        objective: latest_text(events, "objective"),
+        objective: review_objective(events, turn_start_n),
         diffs: diff_index(events),
     }
 }
@@ -977,6 +1006,10 @@ fn effect_rows(events: &[Value], turn_start_n: i64) -> Vec<EffectRow> {
                     path: arguments.get("path").map(value_text).unwrap_or_default(),
                     action: arguments.get("action").map(value_text).unwrap_or_default(),
                     registered_n: n,
+                    remote_read_only: false,
+                    remote_dispatch: None,
+                    mcp_server: arguments.get("server").map(value_text).unwrap_or_default(),
+                    mcp_tool: arguments.get("tool").map(value_text).unwrap_or_default(),
                 });
                 calls.insert(id, rows.len() - 1);
             }
@@ -1009,6 +1042,16 @@ fn effect_rows(events: &[Value], turn_start_n: i64) -> Vec<EffectRow> {
                             .and_then(|meta| meta.get("exit_code"))
                             .and_then(Value::as_i64)
                     });
+                rows[index].remote_read_only = event
+                    .get("meta")
+                    .and_then(|meta| meta.get("remote_read_only"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                rows[index].remote_dispatch = event
+                    .get("meta")
+                    .and_then(|meta| meta.get("remote_dispatch"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
             }
             _ => {}
         }
@@ -1016,14 +1059,33 @@ fn effect_rows(events: &[Value], turn_start_n: i64) -> Vec<EffectRow> {
     // `review.py:248`: the turn's effects are the receipts whose DECLARING
     // event is at/after the turn start. A call issued in a previous turn whose
     // result happens to land during this one is not an effect of this turn.
-    rows.retain(|row| row.registered_n >= turn_start_n && is_effect(&row.name, &row.action));
+    rows.retain(|row| row.registered_n >= turn_start_n && is_effect(row));
     rows
 }
 
-fn is_effect(name: &str, action: &str) -> bool {
-    matches!(name, "write" | "edit" | "exec" | "py")
-        || name.contains("__")
-        || (name == "computer" && action == "act")
+fn is_effect(row: &EffectRow) -> bool {
+    matches!(row.name.as_str(), "write" | "edit" | "exec" | "py")
+        || row.name.contains("__")
+        || (row.name == "computer" && row.action == "act")
+        // Native MCP mutations are effects too — unless the receipt
+        // qualified the call read-only, or it never executed. Statuses
+        // are an allowlist of executed outcomes: a pre-dispatch
+        // rejection (`rejected`/`denied`), an abort, or a dry run never
+        // reached the remote server.
+        || (row.name == "mcp_call"
+            && !row.remote_read_only
+            && row.remote_dispatch.as_deref() != Some("not_sent")
+            && matches!(
+                row.status.as_str(),
+                "succeeded"
+                    | "failed"
+                    | "uncertain"
+                    | "running"
+                    | "inconclusive"
+                    | "benign_no_match"
+                    | "cached"
+                    | "slate"
+            ))
 }
 
 fn diff_index(events: &[Value]) -> std::collections::HashMap<String, String> {
@@ -1048,14 +1110,53 @@ fn diff_index(events: &[Value]) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
-fn latest_text(events: &[Value], kind: &str) -> String {
-    events
-        .iter()
-        .rev()
-        .find(|event| kind_of(event) == kind)
-        .and_then(|event| event.get("text"))
-        .map(value_text)
-        .unwrap_or_default()
+fn review_objective(events: &[Value], turn_start_n: i64) -> String {
+    // Desktop and terminal turns usually have no explicit objective row.
+    // Include accepted steering in order, never queued or tool-supplied
+    // text. The user-text resolution is SHARED with the assembler
+    // (mission first, corrections in order, bare continuations resolved
+    // to the substantive instruction they continue).
+    let mut objective = String::new();
+    let mut has_explicit = false;
+    for event in events {
+        if event["n"].as_i64().is_some_and(|n| n < turn_start_n) {
+            continue;
+        }
+        if kind_of(event) == "objective" {
+            if let Some(text) = event.get("text").and_then(Value::as_str) {
+                objective = text.to_owned();
+                has_explicit = true;
+            }
+        }
+    }
+    // Full history with an explicit turn boundary: a continuation-only
+    // reviewed turn resolves against the substantive instruction that
+    // precedes it, which a window-filtered slice would have amputated.
+    let resolved =
+        crate::memory::context_assembly::resolved_active_user_texts(events, Some(turn_start_n));
+    if !has_explicit {
+        objective = resolved.join("\n");
+    } else {
+        for text in &resolved {
+            if *text != objective {
+                if !objective.is_empty() {
+                    objective.push('\n');
+                }
+                objective.push_str(text);
+            }
+        }
+    }
+    // Keep both the initial goal and the latest correction within the
+    // existing proposed-answer size allowance for opt-in review.
+    if objective.chars().count() > FRESH_ANSWER_CHARS {
+        let half = (FRESH_ANSWER_CHARS - 3) / 2;
+        return format!(
+            "{} … {}",
+            truncate_chars(&objective, half),
+            tail_chars(&objective, half)
+        );
+    }
+    objective
 }
 
 fn kind_of(event: &Value) -> &str {
@@ -1167,6 +1268,220 @@ mod tests {
             decide(&config, &rows, "Done.", 1, 0),
             Decision::Bill { .. }
         ));
+    }
+
+    #[test]
+    fn native_mcp_mutations_count_as_effects_readonly_ones_do_not() {
+        let config = ReviewConfig {
+            enabled: true,
+            ..ReviewConfig::default()
+        };
+        let mcp_rows = |meta: Value, name: &str| {
+            vec![
+                json!({"n":1,"kind":"assistant","tool_calls":[{"id":"c1","name":name,"arguments":{"server":"blender","tool":"add_primitive"}}]}),
+                json!({"n":2,"kind":"tool_result","call_id":"c1","status":"succeeded","text":"object created","meta":meta}),
+            ]
+        };
+        // Mutating native MCP call (no read-only qualification): an effect.
+        assert!(matches!(
+            decide(&config, &mcp_rows(json!({}), "mcp_call"), "Done.", 1, 0),
+            Decision::Bill { .. }
+        ));
+        // Qualified read-only native call: not a mutation effect.
+        assert_eq!(
+            decide(
+                &config,
+                &mcp_rows(json!({"remote_read_only": true}), "mcp_call"),
+                "Done.",
+                1,
+                0
+            ),
+            Decision::Skip(ReviewSkip::NoEffects)
+        );
+        // Catalog search never counts, even unqualified.
+        assert_eq!(
+            decide(&config, &mcp_rows(json!({}), "mcp_search"), "Done.", 1, 0),
+            Decision::Skip(ReviewSkip::NoEffects)
+        );
+        // A pre-dispatch rejection never executed remotely: not an effect.
+        let mut rejected = mcp_rows(json!({}), "mcp_call");
+        rejected[1]["status"] = json!("rejected");
+        assert_eq!(
+            decide(&config, &rejected, "Done.", 1, 0),
+            Decision::Skip(ReviewSkip::NoEffects)
+        );
+        // Transport proof of non-dispatch (`not_sent`, the real runtime
+        // receipt for an unknown server) is not an effect either, while
+        // an uncertain dispatch stays prudently counted.
+        let mut not_sent = mcp_rows(json!({"remote_dispatch": "not_sent"}), "mcp_call");
+        not_sent[1]["status"] = json!("failed");
+        assert_eq!(
+            decide(&config, &not_sent, "Done.", 1, 0),
+            Decision::Skip(ReviewSkip::NoEffects)
+        );
+        let mut unknown = mcp_rows(json!({"remote_dispatch": "unknown"}), "mcp_call");
+        unknown[1]["status"] = json!("failed");
+        assert!(matches!(
+            decide(&config, &unknown, "Done.", 1, 0),
+            Decision::Bill { .. }
+        ));
+    }
+
+    #[test]
+    fn fresh_changes_reserve_first_and_last_mutations() {
+        // Sixteen distinct MCP mutations: the fresh cap keeps exactly
+        // the first eight and the last four, identities intact.
+        let mut rows = vec![json!({"n":0,"kind":"user","text":"build things"})];
+        let calls: Vec<Value> = (0..16_u64)
+            .map(|i| {
+                json!({"id": format!("c{i}"), "name": "mcp_call",
+                       "arguments": {"server": "blender", "tool": format!("mut_{i}")}})
+            })
+            .collect();
+        rows.push(json!({"n":1,"kind":"assistant","tool_calls":calls}));
+        for i in 0..16_u64 {
+            rows.push(json!({"n":2 + i * 2, "kind": "action", "call_id": format!("c{i}")}));
+            rows.push(
+                json!({"n":3 + i * 2, "kind": "tool_result", "call_id": format!("c{i}"),
+                             "status": "succeeded", "text": format!("did {i}"),
+                             "meta": {"remote_dispatch": "responded"}}),
+            );
+        }
+        let facts = collect(&rows, 1);
+        let changes = fresh_changes(&facts);
+        assert_eq!(changes.len(), FRESH_MAX_CHANGES);
+        let tools: Vec<String> = changes
+            .iter()
+            .map(|c| c["remote_tool"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                "mut_0", "mut_1", "mut_2", "mut_3", "mut_4", "mut_5", "mut_6", "mut_7", "mut_12",
+                "mut_13", "mut_14", "mut_15"
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        );
+        assert!(changes.iter().all(|c| c["server"] == "blender"
+            && c["tool"] == "mcp_call"
+            && c["status"] == "succeeded"));
+    }
+
+    #[test]
+    fn review_objective_resolves_continuation_chain() {
+        // Two consecutive bare continuations: the reviewed turn's
+        // objective is still the substantive mission (full-history
+        // resolution), never the literal « Continue ». Re-filtering
+        // the history to the turn window would break this proof.
+        let rows = vec![
+            json!({"n":1,"kind":"user","text":"Construis et aménage la maison"}),
+            json!({"n":2,"kind":"user","text":"Continue"}),
+            json!({"n":3,"kind":"user","text":"Continue"}),
+            json!({"n":4,"kind":"assistant","tool_calls":[{"id":"w","name":"write","arguments":{"path":"a.rs"}}]}),
+            json!({"n":5,"kind":"tool_result","call_id":"w","status":"succeeded","text":"written"}),
+        ];
+        assert_eq!(review_objective(&rows, 2), "Construis et aménage la maison");
+        let config = ReviewConfig {
+            enabled: true,
+            ..ReviewConfig::default()
+        };
+        let payload = fresh_request(&config, &rows, "Done", 2)
+            .expect("fresh payload")
+            .payload;
+        assert!(
+            payload.contains("Construis et aménage la maison"),
+            "fresh payload carries the resolved mission: {payload}"
+        );
+        assert!(
+            !payload.contains("\"objective\":\"Continue\""),
+            "fresh payload never names the bare continuation: {payload}"
+        );
+    }
+
+    #[test]
+    fn review_objective_resolves_across_real_turn_boundaries() {
+        // Three real turns: T1 mission, T2 continuation + correction,
+        // T3 continuation. The T3 review objective is mission +
+        // correction, in order — resolved across both frontiers.
+        let rows = vec![
+            json!({"n":1,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":2,"kind":"user","text":"Construis et aménage la maison","turn_id":"t1"}),
+            json!({"n":3,"kind":"turn_end","reason":"done","turn_id":"t1"}),
+            json!({"n":4,"kind":"turn_start","turn_id":"t2"}),
+            json!({"n":5,"kind":"user","text":"Continue","turn_id":"t2"}),
+            json!({"n":6,"kind":"user","text":"Commence par la cuisine","turn_id":"t2","steer":true}),
+            json!({"n":7,"kind":"turn_end","reason":"done","turn_id":"t2"}),
+            json!({"n":8,"kind":"turn_start","turn_id":"t3"}),
+            json!({"n":9,"kind":"user","text":"Continue","turn_id":"t3"}),
+            json!({"n":10,"kind":"assistant","tool_calls":[{"id":"w","name":"write","arguments":{"path":"a.rs"}}]}),
+            json!({"n":11,"kind":"tool_result","call_id":"w","status":"succeeded","text":"written"}),
+        ];
+        assert_eq!(
+            review_objective(&rows, 8),
+            "Construis et aménage la maison\nCommence par la cuisine"
+        );
+        let config = ReviewConfig {
+            enabled: true,
+            ..ReviewConfig::default()
+        };
+        let payload: Value = serde_json::from_str(
+            &fresh_request(&config, &rows, "Done", 8)
+                .expect("fresh payload")
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(
+            payload["objective"],
+            json!("Construis et aménage la maison\nCommence par la cuisine")
+        );
+    }
+
+    #[test]
+    fn review_uses_the_current_request_and_rejects_stale_test_results() {
+        let mut rows = vec![
+            json!({"kind":"objective","n":0,"text":"Unrelated objective"}),
+            json!({"kind":"user","n":1,"text":"Unrelated request"}),
+            json!({"kind":"user","n":4,"text":"Deliver both files"}),
+            json!({"kind":"assistant","n":5,"tool_calls":[{"id":"test","name":"exec","arguments":{"cmd":"cargo test"}}]}),
+            json!({"kind":"tool_result","n":6,"call_id":"test","status":"succeeded","exit_code":0,"text":"3 passed"}),
+        ];
+        let config = ReviewConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide(&config, &rows, "Done", 3, 0),
+            Decision::Skip(ReviewSkip::Verified)
+        );
+        rows[4]["exit_code"] = Value::Null;
+        assert!(matches!(
+            decide(&config, &rows, "Done", 3, 0),
+            Decision::Bill { .. }
+        ));
+        rows[4]["exit_code"] = json!(0);
+        rows.extend([
+            json!({"kind":"user","n":7,"text":"Include the index"}),
+            json!({"kind":"assistant","n":8,"tool_calls":[{"id":"edit","name":"edit"}]}),
+            json!({"kind":"tool_result","n":9,"call_id":"edit","status":"succeeded","text":"Everything is finished"}),
+        ]);
+        let Decision::Bill { request, .. } = decide(&config, &rows, "Done", 3, 0) else {
+            panic!("the edit invalidates the earlier test")
+        };
+        let payload: Value = serde_json::from_str(&request.payload).unwrap();
+        assert_eq!(
+            payload["objective"],
+            "Deliver both files\nInclude the index"
+        );
+        assert!(!request.payload.contains("Unrelated request"));
+        rows[2]["text"] = json!(format!("Start{}", "é".repeat(FRESH_ANSWER_CHARS)));
+        let objective = review_objective(&rows, 3);
+        assert!(objective.starts_with("Start") && objective.ends_with("Include the index"));
+        assert!(objective.chars().count() <= FRESH_ANSWER_CHARS);
+        assert_eq!(
+            decide(&ReviewConfig::default(), &rows, "Done", 3, 0),
+            Decision::Skip(ReviewSkip::Disabled)
+        );
     }
 
     #[test]

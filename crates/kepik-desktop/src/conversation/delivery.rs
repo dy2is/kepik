@@ -49,8 +49,35 @@ mod tests {
         (ctx, app, peer, id)
     }
 
+    #[test]
+    fn play_only_targets_a_stopped_turn_with_an_empty_draft() {
+        for reason in ["error", "interrupted", "done"] {
+            let ctx = Context::default();
+            let (bridge, mut peer) = pair();
+            let mut app = Desktop::with_bridge(&ctx, None, bridge, Default::default());
+            app.online = true;
+            let mut state = snapshot();
+            state["replay"] = json!([{"event":"turn_start","session":"here","turn_id":"old"},{"event":"turn_end","session":"here","turn_id":"old","reason":reason}]);
+            app.accept_snapshot(&state, None, false);
+            assert_eq!(app.ready_to_send(), reason != "done");
+            if reason != "done" {
+                app.draft = "draft".into();
+                assert!(app.play_target().is_none());
+                app.draft.clear();
+                app.submit();
+                let (_, method, params) = peer.next().unwrap();
+                assert_eq!(method, "chat");
+                assert_eq!(
+                    params,
+                    json!({"session_id":"here","text":"","continue_turn":true,"turn_id":"old"})
+                );
+            }
+        }
+    }
+
     fn snapshot() -> Value {
-        json!({"session":{"session_id":"here","folderless":true,"cwd":"","model":"fixture"},"attached":true,"live_tail":[],"recovery_required":false,"running":false,"replay":[]})
+        json!({"session":{"session_id":"here","folderless":true,"cwd":"","model":"fixture"},"attached":true,
+               "running":false,"recovery_required":false,"replay":[],"live_tail":[]})
     }
 
     fn accepted() -> Value {

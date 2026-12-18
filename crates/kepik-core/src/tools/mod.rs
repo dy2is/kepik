@@ -4,6 +4,7 @@ pub mod computer;
 pub mod discovery;
 pub mod families;
 pub mod fs;
+mod machine;
 pub mod mcp;
 pub mod mcp_http;
 pub mod model;
@@ -15,13 +16,17 @@ pub mod registry;
 pub mod runtime;
 pub mod sandbox;
 pub mod scratch_cas;
+mod text;
 pub mod web;
+#[cfg(windows)]
+mod windows_exec;
 pub mod worker;
 pub use approval::{
     ApprovalBroker, ApprovalDecision, ApprovalError, ApprovalRequest, ApprovalWait,
 };
 pub use capability::{Access, CapabilitySource, PathCapability, PathPurpose, SymlinkMode};
 pub use fs::FsTool;
+pub use machine::WorkspaceAccess;
 pub use mcp_http::{
     mcp_descriptors, McpCallOutput, McpConfigFile, McpHttpHub, McpSearchOutput, McpServerConfig,
     McpToolInfo,

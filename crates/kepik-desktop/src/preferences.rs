@@ -1,4 +1,5 @@
 //! Device preferences are separate from daemon and account settings.
+mod access;
 mod controls;
 mod locale;
 mod palette;
@@ -18,6 +19,70 @@ use typography::Typeface;
 
 pub(super) fn tr(label: &'static str) -> &'static str {
     locale::translate(label)
+}
+
+pub(super) fn settings_message(op: &str, message: &str) -> String {
+    // A provider or transport error may contain a rejected credential. For this
+    // operation only render the daemon's fixed messages, including plan hints.
+    let safe = match (op, message) {
+        ("preview_provider" | "save_provider" | "compatible_template",
+            "" | "Invalid key. Paste one line only."
+            | "Vault unavailable. Check saved accounts. New access may be temporary."
+            | "Cannot read the model catalog. Check the API base or add a manual model ID."
+            | "Remove this provider and its saved keys? Its conversations will need a new connection."
+            | "Enter the API base, without /models or /chat/completions."
+            | "Choose a catalog format."
+            | "For Ollama or LM Studio, enter the server URL with /v1."
+            | "Check manual model IDs."
+            | "Use up to 64 manual model IDs."
+            | "Use a provider name of 1–60 characters and valid model IDs."
+            | "Select a key for this provider."
+            | "Check the custom API base."
+            | "Access denied. Check the key and server."
+            | "No models found. Check the key or add a manual model ID."
+            | "Use Add key to connect another account."
+            | "Use the key field only for credentials."
+            | "Provider changed. Reopen it and preview the catalog again."
+            | "Enter an HTTPS API base or an HTTP loopback address, without credentials, query or fragment."
+            | "Provider unavailable. Reopen Accounts & models."
+            | "Choose a different provider name."
+            | "Keep at least one model visible."
+            | "Provider saved. Choose a model or add another key."
+            | "Check the model ID."
+        ) => message,
+        ("preview_provider" | "save_provider" | "compatible_template", _) =>
+            "Could not update this provider. Check the address, key and local vault.",
+        (
+            "save_key",
+            ""
+            | "Invalid key. Paste one line only."
+            | "This account is already saved. Select it from the list."
+            | "Use a MiniMax subscription key beginning with sk-cp-."
+            | "Use a plan key beginning with sk-sp-."
+            | "Use an SCNet Token Plan key beginning with sk-tp-."
+            | "Select MiniMax M Plan for this subscription key."
+            | "Select the matching Coding Plan or Token Plan for this key."
+            | "Key encrypted for your Windows account. Select Models to continue."
+            | "Vault unavailable. Check saved accounts. New access may be temporary.",
+        ) => message,
+        ("save_key", _) => "Could not save the key. Check the key and your local vault.",
+        _ => message,
+    };
+    if op == "connect" {
+        // The daemon prefixes catalog notices with a provider or billing term.
+        for suffix in [
+            "Select a model to start a fresh session.",
+            "Access depends on your plan.",
+        ] {
+            if let Some(prefix) = safe.strip_suffix(suffix) {
+                return format!("{} {}", locale::translate(prefix.trim_end()), tr(suffix));
+            }
+        }
+    }
+    safe.split('\n')
+        .map(locale::translate)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn prefs_path() -> Option<PathBuf> {
@@ -112,6 +177,27 @@ impl Contrast {
     }
 }
 
+/// The project remains the base for all relative paths.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AccessLevel {
+    ReadOnly,
+    #[default]
+    Project,
+    Machine,
+}
+
+impl AccessLevel {
+    /// The `KEPIK_EFFECTS` value sent to the daemon for this level.
+    pub(super) fn effects_value(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "off",
+            Self::Project => "project",
+            Self::Machine => "machine",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(default)]
 pub(super) struct Preferences {
@@ -125,6 +211,17 @@ pub(super) struct Preferences {
     pub expand_tools: bool,
     pub hints: bool,
     pub show_path: bool,
+    /// Legacy mirror of `access_level == Machine`, kept so prefs files
+    /// written before the enum existed migrate instead of resetting.
+    pub machine_scope: bool,
+    pub(super) access_level: Option<AccessLevel>,
+    /// `None` inherits the process environment (today's behavior);
+    /// `Some` is the operator's explicit panel choice and wins.
+    pub(super) exec_net_full: Option<bool>,
+    /// Command access beyond the project is a second opt-in on Windows.
+    pub(super) exec_root_machine: Option<bool>,
+    pub(super) subagents_enabled: Option<bool>,
+    pub(super) context_spine_enabled: Option<bool>,
     pub channel: updates::Channel,
     accent: Accent,
     cmf_accent: Option<Accent>,
@@ -148,6 +245,12 @@ impl Default for Preferences {
             expand_tools: false,
             hints: true,
             show_path: true,
+            machine_scope: false,
+            access_level: None,
+            exec_net_full: None,
+            exec_root_machine: None,
+            subagents_enabled: None,
+            context_spine_enabled: None,
             channel: Default::default(),
             accent: Accent::System,
             cmf_accent: None,
@@ -161,6 +264,39 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    /// Effective access level, honoring the legacy `machine_scope`
+    /// mirror written by older builds.
+    pub(super) fn effective_access(&self) -> AccessLevel {
+        self.access_level.unwrap_or(if self.machine_scope {
+            AccessLevel::Machine
+        } else {
+            AccessLevel::Project
+        })
+    }
+
+    pub(super) fn machine_commands(&self) -> bool {
+        cfg!(windows)
+            && self.effective_access() == AccessLevel::Machine
+            && self.exec_root_machine == Some(true)
+    }
+
+    /// Set the access level and keep the legacy mirror in sync.
+    pub(super) fn set_access(&mut self, level: AccessLevel) {
+        // Entering machine file mode never revives a stale command grant.
+        if self.effective_access() != level || level != AccessLevel::Machine {
+            self.exec_root_machine = None;
+        }
+        self.access_level = Some(level);
+        self.machine_scope = level == AccessLevel::Machine;
+    }
+
+    /// Whether the daemon launch environment would change between two
+    /// preference snapshots (drives the bridge restart in the modal
+    /// diff handler).
+    pub(super) fn launch_differs(&self, other: &Self) -> bool {
+        bridge::LaunchPrefs::from_prefs(self) != bridge::LaunchPrefs::from_prefs(other)
+    }
+
     pub(super) fn theme(&self, seed: Color32, system_dark: bool) -> Theme {
         self.palette(seed, system_dark)
             .theme(self.color_style, !self.reduce_motion)
@@ -254,9 +390,15 @@ impl Desktop {
     pub(super) fn save(&mut self, ctx: &Context) {
         self.prefs.apply(ctx);
         self.refresh_theme(ctx);
+        self.persist_preferences();
+    }
+
+    pub(super) fn persist_preferences(&mut self) -> bool {
         if prefs_path().is_none_or(|p| self.prefs.write(&p).is_err()) {
             self.error = tr("Could not save your desktop preferences.").into();
+            return false;
         }
+        true
     }
 
     pub(super) fn zoom_shortcuts(&mut self, ctx: &Context) {
@@ -384,7 +526,14 @@ impl Desktop {
             },
         ) {
             if armed {
-                self.prefs = Preferences::default();
+                let fresh = Preferences::default();
+                if self.prefs.launch_differs(&fresh) && !self.can_change_access() {
+                    self.error =
+                        tr("Wait for the current operation to finish before changing access.")
+                            .into();
+                } else {
+                    self.prefs = fresh;
+                }
             }
             let until = if armed { 0. } else { ui.input(|i| i.time) + 5. };
             ui.data_mut(|d| d.insert_temp(confirm, until));
@@ -469,6 +618,37 @@ impl Desktop {
                 self.change_project(ui.ctx());
             }
         });
+        ui.add_space(6.);
+        self.access_preferences(ui);
+        if let Some(project) = self
+            .project
+            .clone()
+            .filter(|_| self.prefs.effective_access() == AccessLevel::Project)
+        {
+            ui.add_space(6.);
+            group(ui, t, |ui| {
+                heading(ui, t, ic::EYE, tr("Reference folder"));
+                subtitle(ui, t, tr("From the next message until this window closes, Kepik can search and read text in one other folder. No edits or shell access. Read content can reach the model and remain in history."));
+                if let Some(path) = self.accounts.info["reference"]["path"].as_str() {
+                    ui.add(Label::new(path.trim_start_matches(r"\\?\")).wrap());
+                }
+                ui.add_enabled_ui(self.online && self.accounts.request.is_none(), |ui| {
+                    if self.accounts.info["reference"].is_object() {
+                        if action(ui, t, ic::X, tr("Stop sharing")) {
+                            self.settings(json!({"op":"reference","path":null}));
+                        }
+                    } else if action(ui, t, ic::FOLDER_OPEN, tr("Share a folder read-only")) {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title(tr("Share a folder read-only"))
+                            .set_directory(&project)
+                            .pick_folder()
+                        {
+                            self.settings(json!({"op":"reference","path":path}));
+                        }
+                    }
+                });
+            });
+        }
         ui.add_space(6.);
         group(ui, t, |ui| {
             heading(ui, t, ic::WRENCH, tr("Tools"));
@@ -568,7 +748,7 @@ impl Desktop {
                             self.prefs.zoom_by(5);
                         }
                     });
-                    if control(ui, t, "", &format!("{zoom}%"), Kind::Tonal, vec2(78., 38.))
+                    if control(ui, t, "", &format!("{zoom}%"), Kind::Tonal, vec2(78., 48.))
                         .on_hover_text(tr("Reset zoom"))
                         .clicked()
                     {
@@ -617,10 +797,10 @@ impl Desktop {
             let mut steps = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(current);
             ui.add_enabled_ui(self.online && self.accounts.request.is_none(), |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().interact_size = vec2(110., 40.);
+                    ui.spacing_mut().interact_size = vec2(110., 48.);
                     ui.add(DragValue::new(&mut steps).range(1..=u32::MAX).speed(1));
                     ui.add_enabled_ui(steps != current, |ui| {
-                        if control(ui, t, ic::CHECK, tr("Apply"), Kind::Tonal, vec2(134., 40.))
+                        if control(ui, t, ic::CHECK, tr("Apply"), Kind::Tonal, vec2(134., 48.))
                             .clicked()
                         {
                             self.settings(json!({"op":"steps","steps":steps}));
@@ -659,6 +839,15 @@ fn heading(ui: &mut Ui, t: Theme, glyph: &str, title: &str) {
     ui.add_space(4.);
 }
 
+fn swatch_columns(available: f32, spacing: f32) -> usize {
+    (1..=Accent::ALL.len())
+        .rev()
+        .find(|&n| {
+            Accent::ALL.len().is_multiple_of(n) && (48. + spacing) * n as f32 <= available + spacing
+        })
+        .unwrap_or(1)
+}
+
 fn accent_picker(ui: &mut Ui, t: Theme, system: Color32, selected: &mut Accent, title: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(title).font(type_scale::title_small()));
@@ -668,13 +857,21 @@ fn accent_picker(ui: &mut Ui, t: Theme, system: Color32, selected: &mut Accent, 
                 .color(t.muted),
         );
     });
-    let columns = Accent::ALL.len() as f32;
     let spacing = 4.;
-    let width = (ui.available_width() - (columns - 1.) * spacing) / columns;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = spacing;
-        let cells = Accent::ALL.map(|_| ui.allocate_exact_size(vec2(width, 44.), Sense::click()));
-        if let Some(i) = controls::choice(ui, &cells, cells.len()) {
+    // Complete rows keep vertical keyboard navigation aligned at large zoom.
+    let columns = swatch_columns(ui.available_width(), spacing);
+    let width = (ui.available_width() + spacing) / columns as f32 - spacing;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(spacing);
+        let mut cells = Vec::with_capacity(Accent::ALL.len());
+        for row in Accent::ALL.chunks(columns) {
+            ui.horizontal(|ui| {
+                for _ in row {
+                    cells.push(ui.allocate_exact_size(vec2(width, 48.), Sense::click()));
+                }
+            });
+        }
+        if let Some(i) = controls::choice(ui, &cells, columns) {
             *selected = Accent::ALL[i];
         }
         for (color, (rect, response)) in Accent::ALL.into_iter().zip(cells) {
@@ -763,7 +960,7 @@ pub(super) fn segments<T: Copy + PartialEq, const N: usize>(
             ui.horizontal(|ui| {
                 for &width in row {
                     let width = if equal { room / n } else { width + extra };
-                    buttons.push(ui.allocate_exact_size(vec2(width, 40.), Sense::click()));
+                    buttons.push(ui.allocate_exact_size(vec2(width, 48.), Sense::click()));
                 }
             });
         }
@@ -803,21 +1000,32 @@ pub(super) fn segments<T: Copy + PartialEq, const N: usize>(
             state.paint(p, rect, radius, ink, focus);
             let text = design::elide(p, label, font.clone(), rect.width() - 32.);
             let galley = p.layout_no_wrap(text, font.clone(), ink);
-            let start = rect.center() - galley.size() * 0.5;
+            let shift = if selected { 10. } else { 10. * k };
+            let start = rect.center() - galley.size() * 0.5 + vec2(shift, 0.);
             if selected {
                 p.text(
-                    pos2(start.x - 10., rect.center().y),
+                    pos2((start.x - 16.).max(rect.left() + 10.), rect.center().y),
                     Align2::CENTER_CENTER,
                     ic::CHECK,
                     design::symbol(16.),
                     ink,
                 );
             }
-            p.galley(start + vec2(10. * k, 0.), galley, ink);
+            p.galley(start, galley, ink);
             let response = response.on_hover_cursor(CursorIcon::PointingHand);
             if natural[i] > rect.width() - 32. {
                 response.on_hover_text(label);
             }
         }
     });
+}
+
+#[test]
+fn accent_grid_keeps_full_rows_and_touch_targets_at_large_zoom() {
+    for width in [120., 208., 278., 304., 308., 500.] {
+        let cols = swatch_columns(width, 4.);
+        assert!(Accent::ALL.len().is_multiple_of(cols));
+        assert!((width + 4.) / cols as f32 - 4. >= 48.);
+    }
+    assert_eq!(swatch_columns(308., 4.), Accent::ALL.len());
 }

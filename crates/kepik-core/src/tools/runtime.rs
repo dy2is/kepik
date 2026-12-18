@@ -1,8 +1,11 @@
+mod command;
+
 use super::approval::{
     ApprovalBroker, ApprovalContext, ApprovalDecision, ApprovalMode, ApprovalRequest,
     ApprovalResolution, ApprovalWait,
 };
 use super::fs::publication_occurred;
+use super::machine::{MachineAccess, WorkspaceAccess};
 use super::mcp_http::McpHttpHub;
 use super::model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 use super::policy::{MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};
@@ -50,11 +53,40 @@ pub trait ToolHost: Send + Sync {
         EffectsScope::None
     }
 
+    /// Operator-configured exec network ceiling this host enforces.
+    /// `Isolated` unless the host was built with an explicit configured
+    /// mode (daemon startup resolution); advertisement text derives from
+    /// this so the model is told the truth about its sandbox.
+    fn exec_network(&self) -> super::sandbox::NetworkMode {
+        super::sandbox::NetworkMode::Isolated
+    }
+
+    fn workspace_access(&self) -> WorkspaceAccess {
+        WorkspaceAccess::Project
+    }
+
     /// Extra dynamic tool descriptors provided by this host (e.g., lazy MCP
     /// meta-tools when `<KEPIK_HOME>/mcp.json` configures Streamable HTTP
     /// servers). Empty by default so existing hosts and tests are unchanged.
     fn extra_descriptors(&self) -> Vec<super::registry::ToolDescriptor> {
         Vec::new()
+    }
+
+    /// The MCP hub this host serves, if any — inherited by subagent children
+    /// so a child turn advertises the same `mcp_search`/`mcp_call` surface
+    /// its parent has instead of a silently tool-less session.
+    fn mcp_hub(&self) -> Option<Arc<super::mcp_http::McpHttpHub>> {
+        None
+    }
+
+    fn reference_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Only a live, unleased file host may delegate additional file access.
+    /// A reported scope or a path in a prompt cannot mint a grant.
+    fn child_file_grant(&self) -> ChildFileGrant {
+        ChildFileGrant::default()
     }
 
     /// The open project capability, if this host grants unleased,
@@ -131,8 +163,18 @@ impl ToolHost for RejectingToolHost {
 
 type LeaseClock = dyn Fn() -> f64 + Send + Sync;
 
+/// Opaque file-only capability. In particular this cannot carry a supervisor,
+/// a network setting or a strong reference that would prevent revocation.
+#[derive(Default)]
+pub struct ChildFileGrant {
+    machine: Option<Arc<MachineAccess>>,
+    reference: std::sync::Weak<ReferenceFolder>,
+}
+
 pub struct RuntimeToolHost {
     fs: FsTool,
+    access: WorkspaceAccess,
+    reference: std::sync::Weak<ReferenceFolder>,
     policy: PolicyEngine,
     context: PolicyContext,
     territory_lease: Option<TerritoryLease>,
@@ -161,6 +203,37 @@ pub struct RuntimeToolHost {
     prewarmed_reads: Arc<Mutex<HashMap<String, (String, String)>>>,
     #[cfg(test)]
     post_effect_gate: Option<Arc<PostEffectGate>>,
+}
+
+/// Only paired settings keep this grant alive. Session metadata and the
+/// virtual directory name alone cannot authorize an external read.
+pub struct ReferenceFolder {
+    name: String,
+    files: FsTool,
+}
+
+impl ReferenceFolder {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn new(files: FsTool) -> Self {
+        Self {
+            name: format!("@ref-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            files,
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        self.files.workspace_root()
+    }
+}
+
+fn reference_path(path: &str) -> Option<(&str, &str)> {
+    let (name, relative) = path.split_once(['/', '\\']).unwrap_or((path, "."));
+    let id = name.strip_prefix("@ref-")?;
+    (id.len() == 12 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then_some((name, if relative.is_empty() { "." } else { relative }))
 }
 
 /// Test-only hold point between a finished effect and its durable receipt
@@ -259,31 +332,75 @@ impl RuntimeToolHost {
             .with_context(context)
     }
 
-    /// Construct the approval-free project host with bounded bubblewrap exec.
+    /// Construct the approval-free project host with bounded platform sandbox execution.
+    /// `network` is the operator-configured ceiling resolved by the daemon
+    /// at startup (`KEPIK_EXEC_NET`); it is never derived from model input,
+    /// and per-call requests cannot escalate beyond it.
     pub fn for_project_with_exec(
         journal: Arc<Mutex<Journal>>,
         fs: FsTool,
         session_id: impl Into<String>,
         kepik_home: impl AsRef<std::path::Path>,
+        network: super::sandbox::NetworkMode,
     ) -> io::Result<Self> {
-        if EffectsScope::project() != EffectsScope::WriteEditExec {
-            return Ok(Self::for_project(journal, fs, session_id));
+        Self::for_workspace_with_exec(
+            journal,
+            fs,
+            session_id,
+            kepik_home,
+            network,
+            WorkspaceAccess::Project,
+        )
+    }
+
+    /// A machine grant is additive. Relative tools, command cwd, cited output
+    /// evidence and the project handle inherited by children keep the same root.
+    pub fn for_workspace_with_exec(
+        journal: Arc<Mutex<Journal>>,
+        fs: FsTool,
+        session_id: impl Into<String>,
+        kepik_home: impl AsRef<std::path::Path>,
+        network: super::sandbox::NetworkMode,
+        access: WorkspaceAccess,
+    ) -> io::Result<Self> {
+        let home = kepik_home.as_ref();
+        let mut host = Self::for_project(journal.clone(), fs, session_id);
+        if access != WorkspaceAccess::Project {
+            let grant = MachineAccess::new(home)?;
+            grant.validate_project(host.fs.workspace_root())?;
+            host.fs.exclusions = Some(Arc::new(grant));
+            host.access = access;
         }
-        let session_id = session_id.into();
+        if EffectsScope::project_for(network) != EffectsScope::WriteEditExec {
+            return Ok(host);
+        }
         let output_dir = journal
             .lock()
             .expect("journal lock poisoned")
             .session_dir()
             .join("processes");
-        let sandbox = super::sandbox::SandboxConfig::detect(
-            fs.workspace_root(),
-            kepik_home,
-            super::sandbox::NetworkMode::Isolated,
-        )?;
+        let project = host.fs.workspace_root();
+        let mut sandbox = super::sandbox::SandboxConfig::detect(project, home, network)?;
+        if access == WorkspaceAccess::MachineCommands {
+            let grant = host.machine_access().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Machine commands require machine file access",
+                )
+            })?;
+            sandbox = sandbox.with_machine_access(grant.clone())?;
+        }
         let supervisor = ProcessSupervisor::new(sandbox, output_dir)?;
-        Ok(Self::for_project(journal, fs, session_id)
+        Ok(host
             .with_effects_scope(EffectsScope::WriteEditExec)
             .with_process_supervisor(supervisor))
+    }
+
+    fn machine_access(&self) -> Option<&Arc<MachineAccess>> {
+        if self.access == WorkspaceAccess::Project || self.territory_lease.is_some() {
+            return None;
+        }
+        self.fs.exclusions.as_ref()
     }
 
     fn with_fs_and_approval_mode(
@@ -295,6 +412,7 @@ impl RuntimeToolHost {
         let session_id = session_id.into();
         Self {
             fs,
+            access: WorkspaceAccess::Project,
             policy: PolicyEngine,
             context: PolicyContext::default(),
             territory_lease: None,
@@ -321,6 +439,7 @@ impl RuntimeToolHost {
             process_supervisor: None,
             mcp_hub: None,
             prewarmed_reads: Arc::new(Mutex::new(HashMap::new())),
+            reference: std::sync::Weak::new(),
             #[cfg(test)]
             post_effect_gate: None,
         }
@@ -344,7 +463,28 @@ impl RuntimeToolHost {
         self.mcp_hub.is_some()
     }
 
-    /// Limit this host to the exact `read` tool name, independently of policy.
+    pub fn set_reference(&mut self, reference: &Arc<ReferenceFolder>) {
+        self.reference = Arc::downgrade(reference);
+    }
+
+    pub(crate) fn inherit_child_files(&mut self, grant: ChildFileGrant) {
+        if let Some(machine) = grant.machine {
+            self.fs.exclusions = Some(machine);
+            self.access = WorkspaceAccess::MachineFiles;
+        }
+        self.reference = grant.reference;
+    }
+
+    /// Keep the verified startup handle for a paired read-only Desktop project.
+    pub fn for_read_only_project(
+        journal: Arc<Mutex<Journal>>,
+        fs: FsTool,
+        session_id: impl Into<String>,
+    ) -> Self {
+        Self::from_open_workspace(journal, fs, session_id).with_read_only_tools()
+    }
+
+    /// Limit this host to the exact read tool name, independently of policy.
     pub fn with_read_only_tools(mut self) -> Self {
         self.read_only = true;
         self
@@ -490,7 +630,11 @@ impl RuntimeToolHost {
                     .with_territory_lease(lease, now, current_seq),
             )
         } else {
-            self.policy.evaluate(call, self.context.clone())
+            self.policy.evaluate_with_access(
+                call,
+                self.context.clone().into(),
+                self.machine_access().map(Arc::as_ref),
+            )
         }
     }
 
@@ -518,6 +662,14 @@ impl RuntimeToolHost {
     }
 
     fn validate_arguments(&self, call: &ToolCallEnvelope) -> Result<(), String> {
+        if matches!(call.tool.as_str(), "edit" | "write")
+            && call.arguments["path"]
+                .as_str()
+                .and_then(reference_path)
+                .is_some()
+        {
+            return Err("Reference folders are read-only. Save changes in the project.".into());
+        }
         if self.validate_file_arguments && matches!(call.tool.as_str(), "read" | "write" | "edit") {
             if call.call_id.is_empty() {
                 return Err("tool call requires non-empty id and name".into());
@@ -572,12 +724,7 @@ impl RuntimeToolHost {
                     if previous != fingerprint || previous_effect_id != identity {
                         return conflicting_call_result(&call, &identity);
                     }
-                    let mut replay = result;
-                    replay.meta = merge_meta(
-                        replay.meta,
-                        serde_json::json!({"idempotent_replay": true, "effect_id": identity}),
-                    );
-                    return replay;
+                    return replayed_result(result, &identity, false);
                 }
                 Some(CallState::Running {
                     fingerprint: previous,
@@ -609,16 +756,7 @@ impl RuntimeToolHost {
                                     result: result.clone(),
                                 },
                             );
-                            let mut replay = result;
-                            replay.meta = merge_meta(
-                                replay.meta,
-                                serde_json::json!({
-                                    "idempotent_replay": true,
-                                    "recovered": true,
-                                    "effect_id": identity,
-                                }),
-                            );
-                            return replay;
+                            return replayed_result(result, &identity, true);
                         }
                         Ok(DurableCallState::InDoubt { action_id, .. }) => {
                             let mut result = ToolResult::new(
@@ -727,6 +865,15 @@ impl RuntimeToolHost {
                     ToolErrorKind::Constraint,
                     "exec requires the project effects scope; no effect was executed",
                 );
+                self.persist_non_effect(&call, &mut result, "refused", identity);
+                return result;
+            }
+            if scope == EffectsScope::WriteEditExec
+                && call.tool == "exec"
+                && call.arguments["background"] == true
+            {
+                let mut result = ToolResult::rejected(&call, ToolErrorKind::Constraint,
+                    "Project commands run in the foreground. Omit background and use timeout_ms up to 300000. No process was started.");
                 self.persist_non_effect(&call, &mut result, "refused", identity);
                 return result;
             }
@@ -1031,7 +1178,31 @@ impl RuntimeToolHost {
             }
         };
         let capability_id = match call.tool.as_str() {
-            "read" | "edit" | "write" => "workspace:rw",
+            "read" if command::log_handle(call).is_some() => "session:process-logs",
+            "read" if command::scratch_handle(call).is_some() => "session:scratch",
+            "read" | "list_dir" | "grep" | "glob"
+                if call.arguments["path"]
+                    .as_str()
+                    .and_then(reference_path)
+                    .is_some() =>
+            {
+                "reference:ro"
+            }
+            "read" | "edit" | "write" | "list_dir" | "glob" | "grep"
+                if self.machine_access().is_some()
+                    && call.arguments["path"]
+                        .as_str()
+                        .is_some_and(|p| std::path::Path::new(p).is_absolute()) =>
+            {
+                if self.read_only {
+                    "machine:ro"
+                } else {
+                    "machine:rw"
+                }
+            }
+            "exec" if self.access == WorkspaceAccess::MachineCommands => "machine:rw+process",
+            "read" | "list_dir" | "glob" | "grep" if self.read_only => "workspace:ro",
+            "read" | "edit" | "write" | "list_dir" | "glob" | "grep" => "workspace:rw",
             "exec" | "py" => "workspace:rw+process",
             "fetch" | "search" | "scrape" => "web:public",
             "mcp_search" | "mcp_call" => "mcp:http",
@@ -1200,6 +1371,62 @@ impl RuntimeToolHost {
         call: &ToolCallEnvelope,
         cancellation: &TurnCancellation,
     ) -> ToolResult {
+        // Reference aliases are read-only. Only a separate, operator-selected
+        // grant can resolve explicit absolute paths on a local volume.
+        let path = call.arguments["path"].as_str().unwrap_or(".");
+        let shared = match call.tool.as_str() {
+            "read" | "list_dir" | "glob" | "grep" => reference_path(path),
+            _ => None,
+        };
+        let machine = self.machine_access().filter(|_| {
+            matches!(
+                call.tool.as_str(),
+                "read" | "edit" | "write" | "list_dir" | "glob" | "grep"
+            ) && std::path::Path::new(path).is_absolute()
+        });
+        let reference;
+        let mut volume;
+        let external;
+        let mut prefix = shared.map(|(name, _)| name);
+        let (reader, relative) = if let Some((name, relative)) = shared {
+            let Some(folder) = self.reference.upgrade().filter(|r| r.name == name) else {
+                return ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Constraint,
+                    "This reference folder is no longer shared.",
+                );
+            };
+            reference = folder.files.clone();
+            if reference.verify_root_path().is_err() {
+                return ToolResult::rejected(
+                    call,
+                    ToolErrorKind::Constraint,
+                    "Reference folder changed. Select it again.",
+                );
+            }
+            (&reference, relative)
+        } else if let Some(grant) = machine {
+            let (root, relative) = match grant.target(path) {
+                Ok(target) => target,
+                Err(error) => {
+                    return ToolResult::rejected(call, ToolErrorKind::Constraint, error.to_string())
+                }
+            };
+            volume = match FsTool::new(root) {
+                Ok(files) => files,
+                Err(error) => {
+                    return ToolResult::failed(call, ToolErrorKind::Input, error.to_string())
+                }
+            };
+            volume.exclusions = Some(grant.clone());
+            external = relative;
+            prefix = root.to_str().map(|s| s.trim_end_matches(['/', '\\']));
+            (&volume, external.as_str())
+        } else {
+            (&self.fs, path)
+        };
+        let display_root =
+            |root: std::path::PathBuf| if shared.is_some() { path.into() } else { root };
         match call.tool.as_str() {
             "read" => {
                 let path = match string_argument(call, "path") {
@@ -1209,8 +1436,27 @@ impl RuntimeToolHost {
                     }
                 };
                 let (offset, limit) = read_window(&call.arguments);
-                match self.fs.read_page(path, offset, limit) {
+                if let Some(handle) = command::log_handle(call) {
+                    if self.advertises_effects() != EffectsScope::WriteEditExec {
+                        return ToolResult::rejected(
+                            call,
+                            ToolErrorKind::Constraint,
+                            "Command logs require the project execution scope.",
+                        );
+                    }
+                    return command::project_log(call, &self.journal, handle, offset, limit).await;
+                }
+                if let Some(handle) = command::scratch_handle(call) {
+                    return command::project_scratch(call, &self.journal, handle, offset, limit)
+                        .await;
+                }
+                match reader.read_page_as(relative, offset, limit, prefix.map(|_| path)) {
                     Ok(text) => ToolResult::new(call, ToolStatus::Succeeded, true, text),
+                    Err(error) if shared.is_some() => ToolResult::failed(
+                        call,
+                        ToolErrorKind::Input,
+                        format!("Cannot read this reference file ({:?}).", error.kind()),
+                    ),
                     Err(error) => {
                         let mut result =
                             ToolResult::failed(call, ToolErrorKind::Input, error.to_string());
@@ -1239,21 +1485,8 @@ impl RuntimeToolHost {
                         return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
                     }
                 };
-                match self.fs.edit_span(path, expected, replacement) {
-                    Ok(edit) => {
-                        let mut result = ToolResult::new(
-                            call,
-                            ToolStatus::Succeeded,
-                            true,
-                            format!("edited {}\n{}", path, edit.diff),
-                        );
-                        result.meta = serde_json::json!({
-                            "path": edit.path,
-                            "bytes_written": edit.bytes_written,
-                            "diff": edit.diff,
-                        });
-                        result
-                    }
+                match reader.edit_span(relative, expected, replacement) {
+                    Ok((edit, updated)) => publication_result(call, path, edit, &updated),
                     Err(error) => file_mutation_error(call, error),
                 }
             }
@@ -1275,31 +1508,19 @@ impl RuntimeToolHost {
                     .get("expected")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                match self.fs.edit_file(path, expected, content) {
-                    Ok(edit) => ToolResult::new(
-                        call,
-                        ToolStatus::Succeeded,
-                        true,
-                        format!("wrote {}\n{}", path, edit.diff),
-                    ),
+                match reader.edit_file(relative, expected, content) {
+                    Ok(edit) => publication_result(call, path, edit, content),
                     Err(error) => file_mutation_error(call, error),
                 }
             }
             "list_dir" => {
-                let path = call
-                    .arguments
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or(".");
-                // The discovery host observes the session-pinned root
-                // descriptor (no per-call re-pin by path).
-                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
-                match discovery.list_dir(path) {
+                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(reader);
+                match discovery.list_dir(relative) {
                     Ok(listing) => {
                         let mut result =
                             ToolResult::new(call, ToolStatus::Succeeded, true, listing.text);
                         result.meta = serde_json::json!({
-                            "root": listing.root,
+                            "root": display_root(listing.root),
                             "count": listing.count,
                             "truncated": listing.truncated,
                         });
@@ -1315,25 +1536,20 @@ impl RuntimeToolHost {
                         return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
                     }
                 };
-                let path = call
-                    .arguments
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or(".");
                 let limit = call
                     .arguments
                     .get("limit")
                     .and_then(Value::as_u64)
                     .unwrap_or(100) as usize;
-                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
-                match discovery.glob(pattern, path, limit) {
+                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(reader);
+                match discovery.glob(pattern, relative, limit) {
                     Ok(outcome) => {
-                        let text = search_text(outcome.text, outcome.truncated, || {
+                        let text = search_text(outcome.text, outcome.truncated, prefix, || {
                             "No matching paths in the searched workspace.".to_owned()
                         });
                         let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
                         result.meta = serde_json::json!({
-                            "root": outcome.root,
+                            "root": display_root(outcome.root),
                             "count": outcome.count,
                             "truncated": outcome.truncated,
                         });
@@ -1349,11 +1565,6 @@ impl RuntimeToolHost {
                         return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
                     }
                 };
-                let path = call
-                    .arguments
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or(".");
                 let include = call.arguments.get("glob").and_then(Value::as_str);
                 let case_insensitive = call
                     .arguments
@@ -1365,10 +1576,10 @@ impl RuntimeToolHost {
                     .get("max_matches")
                     .and_then(Value::as_u64)
                     .unwrap_or(100) as usize;
-                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(&self.fs);
-                match discovery.grep(pattern, path, include, case_insensitive, max_matches) {
+                let discovery = crate::tools::discovery::DiscoveryTool::from_fstool(reader);
+                match discovery.grep(pattern, relative, include, case_insensitive, max_matches) {
                     Ok(outcome) => {
-                        let text = search_text(outcome.text, outcome.truncated, || {
+                        let text = search_text(outcome.text, outcome.truncated, prefix, || {
                             format!(
                                 "No matches in {} scanned workspace files.",
                                 outcome.files_scanned
@@ -1376,7 +1587,7 @@ impl RuntimeToolHost {
                         });
                         let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
                         result.meta = serde_json::json!({
-                            "root": outcome.root,
+                            "root": display_root(outcome.root),
                             "matches": outcome.matches,
                             "files_scanned": outcome.files_scanned,
                             "files_skipped_binary": outcome.files_skipped_binary,
@@ -1415,18 +1626,40 @@ impl RuntimeToolHost {
         let server = call.arguments.get("server").and_then(Value::as_str);
         match hub.search_tools(query, server).await {
             Ok(output) => {
-                let text = serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into());
-                let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+                let text = serde_json::to_string(&output).unwrap_or_else(|_| "{}".into());
+                // A healthy empty catalog differs from a failed discovery.
+                // Keep structured diagnostics even on a total outage.
+                let selected = if output.server_filter.is_some() {
+                    1
+                } else {
+                    output.configured_servers.len()
+                };
+                let mut result = if selected > 0 && output.server_errors.len() == selected {
+                    let mut failure = ToolResult::new(call, ToolStatus::Failed, true, text);
+                    failure.error_kind = Some(ToolErrorKind::Network);
+                    failure
+                } else {
+                    ToolResult::new(call, ToolStatus::Succeeded, true, text)
+                };
                 result.meta = serde_json::json!({
                     "configured_servers": output.configured_servers,
+                    "catalog_complete": output.catalog_complete,
                     "total_matched": output.total_matched,
                     "returned": output.tools.len(),
                     "truncated": output.truncated,
                     "server_errors": output.server_errors,
+                    // Catalog search only lists tools; it never invokes one.
+                    // It carries no dispatch state: that vocabulary is
+                    // reserved for actual tools/call invocations.
+                    "remote_read_only": true,
                 });
                 result
             }
-            Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error),
+            Err(error) => {
+                let mut result = ToolResult::failed(call, ToolErrorKind::Input, error);
+                result.meta = serde_json::json!({"remote_read_only": true});
+                result
+            }
         }
     }
 
@@ -1451,14 +1684,50 @@ impl RuntimeToolHost {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
+        // The model sees only result text (status/meta never reach the wire),
+        // so a bare upstream error code reads as content, not failure. Echo
+        // the failed target from the call arguments and append a corrective
+        // hint after the untrusted-data frame.
+        let failed_target = call
+            .arguments
+            .get("arguments")
+            .and_then(|args| {
+                args.get("url")
+                    .or_else(|| args.get("path"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{server}/{tool}"));
+        let failure_hint = format!(
+            "\n[kepik: this call failed — do not repeat it with identical arguments. \
+             If it fetched a URL, verify the exact URL/path via search or a source listing \
+             first, then retry with a corrected URL. Failed target: {failed_target}]"
+        );
+        // Only an explicitly read-only-qualified remote tool may fail without
+        // aborting its batch siblings (see `aborts_tool_batch`); an
+        // unqualified remote tool is treated as a possible mutation. The
+        // snapshot is bound to the catalog generation at dispatch: a
+        // session reset or rediscovery during the call invalidates it.
+        let snapshot = hub.read_only_snapshot(server, tool).await;
         match hub.call_tool(server, tool, arguments).await {
             Ok(output) => {
+                let remote_read_only = snapshot.still_qualifies(hub, server).await;
                 let status = if output.is_error {
                     ToolStatus::Failed
                 } else {
                     ToolStatus::Succeeded
                 };
-                let mut result = ToolResult::new(call, status, true, output.text);
+                let text = if output.is_error {
+                    let base = if output.text.trim().is_empty() {
+                        "(tool returned an error with no message)".to_owned()
+                    } else {
+                        output.text.clone()
+                    };
+                    format!("{base}{failure_hint}")
+                } else {
+                    output.text.clone()
+                };
+                let mut result = ToolResult::new(call, status, true, text);
                 if output.is_error {
                     result.error_kind = Some(ToolErrorKind::Network);
                 }
@@ -1469,10 +1738,26 @@ impl RuntimeToolHost {
                     "untrusted": true,
                     "prompt_injection": output.prompt_injection,
                     "redacted": output.redacted,
+                    "remote_read_only": remote_read_only,
+                    "remote_dispatch": output.dispatch.as_str(),
                 });
                 result
             }
-            Err(error) => ToolResult::failed(call, ToolErrorKind::Network, error),
+            Err(error) => {
+                let remote_read_only = snapshot.still_qualifies(hub, server).await;
+                let mut result = ToolResult::failed(
+                    call,
+                    ToolErrorKind::Network,
+                    format!("{error}{failure_hint}"),
+                );
+                result.meta = serde_json::json!({
+                    "server": server,
+                    "tool": tool,
+                    "remote_read_only": remote_read_only,
+                    "remote_dispatch": error.dispatch.as_str(),
+                });
+                result
+            }
         }
     }
 
@@ -1492,7 +1777,7 @@ impl RuntimeToolHost {
             Ok(command) => command,
             Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
         };
-        if command.len() > 256 * 1024 || command.contains('\0') {
+        if command.trim().is_empty() || command.len() > 256 * 1024 || command.contains('\0') {
             return ToolResult::rejected(
                 call,
                 ToolErrorKind::Arguments,
@@ -1586,15 +1871,7 @@ impl RuntimeToolHost {
                         serde_json::to_value(snapshot).unwrap_or_else(|_| serde_json::json!({}));
                     result
                 }
-                Err(error) => ToolResult::rejected(
-                    call,
-                    match error.kind() {
-                        io::ErrorKind::Unsupported => ToolErrorKind::Environment,
-                        io::ErrorKind::Interrupted => ToolErrorKind::Cancelled,
-                        _ => ToolErrorKind::Environment,
-                    },
-                    format!("process was not started; no effect was executed: {error}"),
-                ),
+                Err(error) => command::supervision_error(call, error),
             };
         }
         match supervisor
@@ -1611,6 +1888,7 @@ impl RuntimeToolHost {
                 };
                 // The provider receives only the receipt text. Keep the process
                 // exit distinct from evidence about workspace effects.
+                let mut prefix_bytes = 0;
                 let mut text = run.output_excerpt;
                 if status != ToolStatus::Succeeded || text.is_empty() {
                     let exit = run.outcome.exit_code.map_or_else(
@@ -1622,50 +1900,75 @@ impl RuntimeToolHost {
                         .postcondition_reason
                         .as_deref()
                         .unwrap_or_default();
-                    let summary = format!(
-                        "[process {exit}, {}] {reason}",
+                    // A non-zero exit, a timeout and missing file evidence convey
+                    // different facts. Keep the durable status conservative.
+                    let verdict = if run.outcome.timed_out {
+                        "timed out"
+                    } else if run.outcome.cancelled {
+                        "cancelled"
+                    } else if run.benign_exit {
+                        "benign_no_match"
+                    } else if run.outcome.exit_code.is_some_and(|code| code != 0) {
+                        "failed"
+                    } else if status == ToolStatus::Uncertain && run.outcome.exit_code == Some(0) {
+                        "completed, file changes unverified"
+                    } else {
                         run.outcome.classify_status()
-                    );
+                    };
+                    let mut summary = format!("[process {exit}, {verdict}] {reason}");
+                    if verdict == "failed" && text.trim().is_empty() {
+                        summary.push_str(" No console output. If output was redirected, read the project log before retrying.");
+                    }
                     text = if text.is_empty() {
                         summary.trim_end().to_owned()
                     } else {
+                        if !run.outcome.cancelled
+                            && run.outcome.exit_code.is_some()
+                            && !run.output_truncated
+                            && !run.supervision_failed
+                            && !reason.contains(['\n', '\r'])
+                            && !text.trim().is_empty()
+                        {
+                            prefix_bytes = summary.trim_end().len() + 1;
+                        }
                         format!("{}\n{text}", summary.trim_end())
                     };
                 }
                 let mut result = ToolResult::new(call, status, true, text);
                 result.error_kind = match status {
+                    _ if run.outcome.timed_out => Some(ToolErrorKind::Timeout),
                     ToolStatus::Succeeded | ToolStatus::BenignNoMatch => None,
                     ToolStatus::Uncertain => Some(ToolErrorKind::Uncertain),
                     ToolStatus::Aborted => Some(ToolErrorKind::Cancelled),
-                    _ => Some(if run.outcome.timed_out {
-                        ToolErrorKind::Timeout
-                    } else {
-                        ToolErrorKind::Environment
-                    }),
+                    _ => Some(ToolErrorKind::Environment),
                 };
                 result.meta = serde_json::json!({
                     "exit_code": run.outcome.exit_code,
+                    "preflight_ms": run.preflight.as_millis(),
+                    "launch_ms": run.launch.as_millis(),
+                    "supervision_ms": run.supervision.as_millis(),
                     "cancelled": run.outcome.cancelled,
                     "timed_out": run.outcome.timed_out,
                     "postcondition": run.outcome.postcondition,
                     "postcondition_reason": run.outcome.postcondition_reason,
-                    "output_path": run.output_path,
+                    "output_path": run.outcome.output_path,
+                    "console_prefix_bytes": prefix_bytes,
                     "output_truncated": run.output_truncated,
                     "excerpt_truncated": run.excerpt_truncated,
                     "benign_exit": run.benign_exit,
                     "path_evidence": run.path_evidence,
                 });
+                if let Some(digest) = run.output_sha256 {
+                    result.meta["output_sha256"] = digest.into();
+                    result.meta["output_handle"] =
+                        run.output_path.file_stem().and_then(|v| v.to_str()).into();
+                }
+                if run.supervision_failed {
+                    result.meta["supervision_failed"] = true.into();
+                }
                 result
             }
-            Err(error) => ToolResult::rejected(
-                call,
-                match error.kind() {
-                    io::ErrorKind::Unsupported => ToolErrorKind::Environment,
-                    io::ErrorKind::Interrupted => ToolErrorKind::Cancelled,
-                    _ => ToolErrorKind::Environment,
-                },
-                format!("process was not started; no effect was executed: {error}"),
-            ),
+            Err(error) => command::supervision_error(call, error),
         }
     }
 
@@ -1868,11 +2171,47 @@ impl ToolHost for RuntimeToolHost {
         }
     }
 
+    fn exec_network(&self) -> super::sandbox::NetworkMode {
+        self.process_supervisor
+            .as_ref()
+            .map(|supervisor| supervisor.sandbox().default_network())
+            .unwrap_or(super::sandbox::NetworkMode::Isolated)
+    }
+
+    fn workspace_access(&self) -> WorkspaceAccess {
+        if self.machine_access().is_some() && self.context.workspace_read {
+            self.access
+        } else {
+            WorkspaceAccess::Project
+        }
+    }
+
+    fn child_file_grant(&self) -> ChildFileGrant {
+        if !self.context.workspace_read
+            || self.territory_lease.is_some()
+            || (!self.read_only && self.project_workspace().is_none())
+        {
+            return ChildFileGrant::default();
+        }
+        ChildFileGrant {
+            machine: self.machine_access().cloned(),
+            reference: self.reference.clone(),
+        }
+    }
+
     fn extra_descriptors(&self) -> Vec<super::registry::ToolDescriptor> {
         self.mcp_hub
             .as_ref()
             .map(|hub| hub.tool_descriptors())
             .unwrap_or_default()
+    }
+
+    fn mcp_hub(&self) -> Option<Arc<super::mcp_http::McpHttpHub>> {
+        self.mcp_hub.clone()
+    }
+
+    fn reference_name(&self) -> Option<String> {
+        self.reference.upgrade().map(|r| r.name.clone())
     }
 
     fn project_workspace(&self) -> Option<&FsTool> {
@@ -1919,6 +2258,12 @@ impl ToolHost for RuntimeToolHost {
             || calls.iter().any(|call| {
                 let envelope = ToolCallEnvelope::from_provider(call, self.session_id.clone());
                 call.name != "read"
+                    || command::log_handle(&envelope).is_some()
+                    || command::scratch_handle(&envelope).is_some()
+                    || call.arguments["path"]
+                        .as_str()
+                        .and_then(reference_path)
+                        .is_some()
                     || call.error.is_some()
                     || !call.arguments.is_object()
                     || call.arguments.get("path").and_then(Value::as_str).is_none()
@@ -1971,8 +2316,22 @@ impl ToolHost for RuntimeToolHost {
     }
 }
 
-fn search_text(text: String, truncated: bool, no_match: impl FnOnce() -> String) -> String {
+fn search_text(
+    text: String,
+    truncated: bool,
+    alias: Option<&str>,
+    no_match: impl FnOnce() -> String,
+) -> String {
     if !text.is_empty() {
+        // Discovery returns paths relative to the selected root, even for
+        // nested searches. A copied hit must resolve back to the same file.
+        if let Some(name) = alias {
+            return text
+                .lines()
+                .map(|line| format!("{name}/{line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         text
     } else if truncated {
         "Search stopped before completion with no matches so far.".to_owned()
@@ -1993,6 +2352,81 @@ fn cancelled_result(call: &ToolCallEnvelope) -> ToolResult {
     result
 }
 
+/// The model already supplied the patch. Return a bounded view of the
+/// published lines in its place. Review and diff clients still get the diff.
+fn publication_result(
+    call: &ToolCallEnvelope,
+    path: &str,
+    edit: super::fs::EditResult,
+    content: &str,
+) -> ToolResult {
+    let verb = if call.tool == "write" {
+        "wrote"
+    } else {
+        "edited"
+    };
+    let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, format!("{verb} {path}"));
+    result.meta = serde_json::json!({
+        "path": edit.path, "bytes_written": edit.bytes_written, "diff": edit.diff,
+    });
+    // Redact before slicing. A secret may start outside the visible lines.
+    let (_, redaction) = super::redact::redact_tool_text_with(content, true);
+    if !redaction.is_empty() {
+        result.meta["diff"] = Value::Null;
+        result.meta["redacted"] = redaction["redacted"].clone();
+        result
+            .text
+            .push_str(" (file preview withheld after redaction)");
+        return result;
+    }
+
+    // Stay below the first context pressure floor. On a large file prefer
+    // the changed line over a prefix unrelated to the edit.
+    const PAGE_BYTES: usize = 1800;
+    let budget = edit.diff.len().clamp(256, PAGE_BYTES);
+    let total = content.lines().count();
+    if total == 0 {
+        result.text.push_str(" (empty file)");
+        return result;
+    }
+    let changed = edit.first_changed_line.min(total - 1);
+    let mut first = if content.len().saturating_add(total * 7) <= budget {
+        0
+    } else {
+        changed.saturating_sub(3)
+    };
+    let mut body = String::new();
+    let mut last = first;
+    for (i, line) in content.lines().enumerate().skip(first) {
+        if body.len() + line.len() + 8 > budget {
+            if i > changed {
+                break;
+            }
+            body.clear();
+            first = i;
+            if line.len() + 8 > budget {
+                if i < changed {
+                    first = i + 1;
+                    continue;
+                }
+                result.text.push_str(&format!(
+                    " ({total} lines, line {} exceeds preview budget)",
+                    changed + 1
+                ));
+                return result;
+            }
+        }
+        last = i + 1;
+        body.push_str(&format!("\n{last:>5}\t{line}"));
+    }
+    let lo = first + 1;
+    result
+        .text
+        .push_str(&format!("  ({total} lines, showing {lo}-{last}){body}"));
+    result.meta["published_lines"] = serde_json::json!([lo, last, total]);
+    result
+}
+
 fn read_window(args: &Value) -> (usize, usize) {
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1) as usize;
     let limit = args
@@ -2003,13 +2437,7 @@ fn read_window(args: &Value) -> (usize, usize) {
 }
 
 fn read_coverage(text: &str) -> Option<String> {
-    let header = text.lines().next()?;
-    let (_, suffix) = header.rsplit_once("  (")?;
-    let (total, range) = suffix.split_once(" lines, showing ")?;
-    let total = total.parse::<usize>().ok()?;
-    let (lo, hi) = range.trim_end_matches(')').split_once('-')?;
-    let lo = lo.parse::<usize>().ok()?;
-    let hi = hi.parse::<usize>().ok()?;
+    let (lo, hi, total) = super::fs::read_range(text)?;
     let shown = if hi < lo { 0 } else { hi - lo + 1 };
     Some(format!("coverage: held {shown} of {total} lines ✓fresh"))
 }
@@ -2111,6 +2539,30 @@ fn sanitize_result(result: &mut ToolResult) {
     super::redact::serve_tool_result(result);
 }
 
+/// Build the returned copy of a replayed (already-completed) result. The
+/// durable receipt keeps its historical meta untouched in the journal; the
+/// returned copy never carries a past read-only qualification as current
+/// authority to let new siblings proceed.
+fn replayed_result(result: ToolResult, identity: &str, recovered: bool) -> ToolResult {
+    let mut replay = result;
+    if let Some(meta) = replay.meta.as_object_mut() {
+        if meta.contains_key("remote_read_only") {
+            meta.insert("remote_read_only".into(), serde_json::json!(false));
+        }
+    }
+    let flags = if recovered {
+        serde_json::json!({
+            "idempotent_replay": true,
+            "recovered": true,
+            "effect_id": identity,
+        })
+    } else {
+        serde_json::json!({"idempotent_replay": true, "effect_id": identity})
+    };
+    replay.meta = merge_meta(replay.meta, flags);
+    replay
+}
+
 fn merge_meta(existing: Value, addition: Value) -> Value {
     let mut object = existing.as_object().cloned().unwrap_or_default();
     if let Some(addition) = addition.as_object() {
@@ -2133,8 +2585,8 @@ fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> 
     match call.tool.as_str() {
         "exec" => {
             let command = string_argument(call, "cmd")?;
-            if command.len() > 256 * 1024 || command.contains('\0') {
-                return Err("exec command contains NUL or exceeds the 256 KiB limit; no effect was executed".into());
+            if command.trim().is_empty() || command.len() > 256 * 1024 || command.contains('\0') {
+                return Err("exec command is blank, contains NUL or exceeds the 256 KiB limit; no effect was executed".into());
             }
             for key in ["net", "background"] {
                 if call
@@ -2274,6 +2726,101 @@ mod tests {
             assert!(after.text.contains("will not be retried automatically"));
             assert!(!after.text.contains("did not change the target"));
         }
+    }
+
+    #[tokio::test]
+    async fn reference_reads_are_scoped_revocable_and_never_mutate() {
+        let (mut host, journal, project) = host();
+        let external = tempdir().unwrap();
+        let shared = external.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("note.txt"), "reference canary\n").unwrap();
+        std::fs::write(project.path().join("note.txt"), "project canary\n").unwrap();
+        std::fs::write(external.path().join("private.txt"), "outside canary\n").unwrap();
+        let grant = Arc::new(ReferenceFolder::new(FsTool::new(&shared).unwrap()));
+        host.set_reference(&grant);
+        let name = host.reference_name().unwrap();
+        let file = format!("{name}/note.txt");
+        let queries = [
+            ("list_dir", serde_json::json!({"path":name}), "note.txt"),
+            (
+                "glob",
+                serde_json::json!({"path":name,"pattern":"*.txt"}),
+                "note.txt",
+            ),
+            (
+                "grep",
+                serde_json::json!({"path":name,"pattern":"canary"}),
+                "reference canary",
+            ),
+            ("read", serde_json::json!({"path":file}), "reference canary"),
+        ];
+        for (tool, args, expected) in queries {
+            let result = host.execute(&call(tool, args)).await;
+            assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
+            assert!(result.text.contains(expected) && !result.text.contains("project canary"));
+            if matches!(tool, "glob" | "grep") {
+                assert!(result.text.starts_with(&file), "{}", result.text);
+            }
+            assert!(!result.text.contains(&*shared.to_string_lossy()));
+            assert_eq!(result.meta["capability_id"], "reference:ro");
+        }
+        assert_eq!(
+            journal
+                .lock()
+                .unwrap()
+                .read_all()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind() == Some("tool_result"))
+                .count(),
+            4
+        );
+        let probe = |id: &str, path: String| ToolCall {
+            id: id.into(),
+            ..call("read", serde_json::json!({"path":path}))
+        };
+        let escape = probe("escape", format!("{name}/../private.txt"));
+        let denied = host.execute(&escape).await;
+        assert_ne!(denied.status, ToolStatus::Succeeded);
+        assert!(!denied.text.contains("outside canary"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(external.path().join("private.txt"), shared.join("link"))
+                .unwrap();
+            let denied = host.execute(&probe("link", format!("{name}/link"))).await;
+            assert_ne!(denied.status, ToolStatus::Succeeded);
+            assert!(!denied.text.contains("outside canary"));
+        }
+        for tool in ["write", "edit"] {
+            let attempt = call(
+                tool,
+                serde_json::json!({"path":file,"content":"bad","old_str":"reference","new_str":"changed"}),
+            );
+            let denied = host.execute(&attempt).await;
+            assert!(
+                !denied.executed && denied.text.contains("read-only"),
+                "{}",
+                denied.text
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(shared.join("note.txt")).unwrap(),
+            "reference canary\n"
+        );
+        // A look-alike project path must never be substituted during prewarm or revocation.
+        std::fs::create_dir(project.path().join(&name)).unwrap();
+        std::fs::write(project.path().join(&file), "shadow file").unwrap();
+        let request = probe("revoked", file);
+        host.prewarm_read_batch(&[request.clone(), probe("local", "note.txt".into())]);
+        drop(grant);
+        assert!(host.reference_name().is_none());
+        let denied = host.execute(&request).await;
+        assert!(
+            !denied.executed
+                && !denied.text.contains("canary")
+                && !denied.text.contains("shadow file")
+        );
     }
 
     #[tokio::test]
@@ -2934,11 +3481,79 @@ mod tests {
             .await;
         assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
         assert!(result.executed);
+        assert!(result.text.contains("    2\timpl New {"), "{}", result.text);
+        assert!(!result.text.contains("impl Example"));
+        assert_eq!(result.meta["published_lines"], serde_json::json!([1, 4, 4]));
+        assert!(result
+            .text
+            .ends_with(super::super::redact::UNTRUSTED_FOOTER));
+        assert!(result.meta["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-impl Example"));
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "header\r\nimpl New {\r\n}\r\n🦔\n"
         );
         assert_eq!(kinds(&journal), ["action", "effect_started", "tool_result"]);
+    }
+
+    #[tokio::test]
+    async fn published_page_tracks_changed_lines_and_withholds_redactions() {
+        let (host, journal, workspace) = project_file_host();
+        let target = workspace.path().join("a");
+        let mut original = "x".repeat(3000);
+        original.push_str("\nold\n");
+        original.push_str(&"after\n".repeat(500));
+        std::fs::write(&target, &original).unwrap();
+        let result = host
+            .execute(&call(
+                "edit",
+                serde_json::json!({
+                    "path":"a","old_str":format!("{}\nold","x".repeat(3000)),
+                    "new_str":format!("{}\nchanged\n🦔","x".repeat(3000))
+                }),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.text.contains("    2\tchanged\n    3\t🦔"));
+        assert!(result.text.len() < 2000);
+        assert_eq!(result.meta["published_lines"][0], 2);
+        assert_eq!(result.meta["published_lines"][2], 503);
+        assert_eq!(kinds(&journal), ["action", "effect_started", "tool_result"]);
+
+        let (host, _, _workspace) = project_file_host();
+        let hidden = host
+            .execute(&call(
+                "write",
+                serde_json::json!({
+                    "path":"test","content":"[secret]private\nvalue[/secret]"
+                }),
+            ))
+            .await;
+        assert_eq!(hidden.status, ToolStatus::Succeeded);
+        assert!(hidden.meta["published_lines"].is_null());
+        assert!(!hidden.text.contains("private"));
+        assert!(hidden.meta["diff"].is_null());
+        assert!(hidden.meta["redacted"].is_string());
+    }
+
+    #[tokio::test]
+    async fn published_page_never_advertises_absent_or_partial_lines() {
+        for content in [String::new(), "🦔".repeat(800)] {
+            let (host, _, _workspace) = project_file_host();
+            let result = host
+                .execute(&call(
+                    "write",
+                    serde_json::json!({
+                        "path":"test","content":content
+                    }),
+                ))
+                .await;
+            assert_eq!(result.status, ToolStatus::Succeeded);
+            assert!(result.meta["published_lines"].is_null());
+            assert!(result.text.len() < 150);
+        }
     }
 
     #[tokio::test]

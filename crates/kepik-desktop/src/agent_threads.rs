@@ -1,0 +1,369 @@
+//! Inspect children on the parent's existing socket. The editor, stream,
+//! interrupt target and saved draft always belong to the attached root.
+use super::*;
+use crate::design::{elide, icon, icons as ic, shape, symbol, type_scale as ty, Kind};
+use conversation::MessageAction;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> Conversation {
+        let mut c = Conversation::default();
+        c.attach(&json!({"session":{"session_id":"root","running":true},"replay":[
+            {"event":"subagent_spawn","session":"root","child_session_id":"child","handle":"one"},
+            {"event":"subagent_spawn","session":"root","child_session_id":"other","handle":"two"}
+        ]}));
+        c
+    }
+
+    #[test]
+    fn switching_children_drops_late_frames_and_rejects_mismatched_cursors() {
+        let root = root();
+        let mut inspector = Inspector::default();
+        inspector.open(&root, 0, true);
+        inspector.stack[0].pending = Some(1);
+        inspector.open(&root, 1, true);
+        inspector.stack[0].pending = Some(2);
+        inspector.receive(1, Err("stale".into()));
+        assert_eq!(inspector.stack[0].pending, Some(2));
+        assert!(inspector.stack[0].error.is_none());
+        let mut page = json!({"session_id":"other","parent_session_id":"root","handle":"two","last_event_n":20,"replay":[]});
+        inspector.receive(2, Ok(page.clone()));
+        let thread = &mut inspector.stack[0];
+        assert_eq!(thread.cursor, Some(20));
+        assert_eq!(thread.transcript.session_id(), "other");
+        page["last_event_n"] = json!(4);
+        assert!(thread.apply(&page).is_err());
+        page["last_event_n"] = json!(21);
+        page["handle"] = json!("one");
+        assert!(thread.apply(&page).is_err());
+        assert_eq!(thread.cursor, Some(20));
+        inspector.back();
+        assert!(!inspector.inspecting() && root.busy());
+    }
+
+    #[test]
+    fn nested_inspection_returns_to_its_parent_and_resets_on_attach() {
+        let root = root();
+        let mut inspector = Inspector::default();
+        inspector.open(&root, 0, true);
+        inspector.stack[0].apply(&json!({
+            "session_id":"child","parent_session_id":"root","handle":"one","last_event_n":8,
+            "replay":[{"session":"child","event":"subagent_spawn","child_session_id":"leaf","handle":"two"}]
+        })).unwrap();
+        inspector.open(&root, 0, false);
+        assert_eq!(inspector.stack.len(), 2);
+        assert_eq!(inspector.stack[1].parent, "child");
+        assert_eq!(inspector.stack[1].child, "leaf");
+        inspector.back();
+        assert_eq!(inspector.stack[0].cursor, Some(8));
+        inspector.attached("another");
+        assert!(!inspector.inspecting() && !inspector.expanded);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Inspector {
+    stack: Vec<Thread>,
+    pub expanded: bool,
+    pub expand_on_attach: Option<String>,
+}
+
+struct Thread {
+    parent: String,
+    handle: String,
+    child: String,
+    ordinal: usize,
+    name: String,
+    transcript: Conversation,
+    cursor: Option<u64>,
+    pending: Option<u64>,
+    due: Instant,
+    done: bool,
+    error: Option<String>,
+}
+
+impl Inspector {
+    pub fn inspecting(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    pub fn back(&mut self) {
+        self.stack.pop();
+    }
+
+    pub fn root(&mut self) {
+        self.stack.clear();
+    }
+
+    pub fn attached(&mut self, sid: &str) {
+        self.root();
+        self.expanded = self.expand_on_attach.take().as_deref() == Some(sid);
+    }
+
+    fn open(&mut self, root: &Conversation, ordinal: usize, from_root: bool) {
+        if from_root {
+            self.root();
+        }
+        let parent = self.stack.last().map_or(root, |t| &t.transcript);
+        let Some(agent) = parent.agents().get(ordinal) else {
+            return;
+        };
+        self.stack.push(Thread {
+            parent: parent.session_id().into(),
+            child: agent.session.clone(),
+            handle: agent.handle.clone(),
+            ordinal,
+            name: agent.name.clone(),
+            transcript: Conversation::child(&agent.objective),
+            cursor: None,
+            pending: None,
+            due: Instant::now(),
+            done: false,
+            error: None,
+        });
+        self.expanded = true;
+    }
+
+    pub fn receive(&mut self, id: u64, result: Result<Value, String>) {
+        // A parent may have an outstanding refresh when a grandchild opens.
+        let Some(thread) = self.stack.iter_mut().find(|t| t.pending == Some(id)) else {
+            return;
+        };
+        thread.pending = None;
+        thread.error = result.and_then(|v| thread.apply(&v)).err();
+        thread.due = Instant::now() + Duration::from_millis(550);
+    }
+}
+
+impl Thread {
+    fn apply(&mut self, page: &Value) -> Result<(), String> {
+        let next = page["last_event_n"].as_u64();
+        if page["parent_session_id"] != self.parent
+            || page["handle"] != self.handle
+            || page["session_id"] != self.child
+            || next < self.cursor
+            || !page["replay"].is_array()
+        {
+            return Err(tr("Incomplete session snapshot.").into());
+        }
+        self.done = page["finished"] == true;
+        self.transcript.thread_page(&self.child, page, self.done);
+        self.cursor = next;
+        Ok(())
+    }
+}
+
+impl Desktop {
+    pub(super) fn open_agent(&mut self, ordinal: usize, from_root: bool) {
+        self.threads.open(&self.conversation, ordinal, from_root);
+        self.panel = None;
+        self.focus = false;
+    }
+
+    pub(super) fn poll_thread(&mut self, ctx: &Context) {
+        let Some(view) = self.threads.stack.last_mut() else {
+            return;
+        };
+        if !self.online || view.done || view.pending.is_some() || view.error.is_some() {
+            return;
+        }
+        let wait = view.due.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        let mut params =
+            json!({"session_id":view.parent,"child_session_id":view.child,"handle":view.handle});
+        if let Some(cursor) = view.cursor {
+            params["since_event_n"] = json!(cursor);
+        }
+        match self.bridge.request("subagent_thread", params) {
+            Ok(id) => view.pending = Some(id),
+            Err(err) => view.error = Some(err),
+        }
+    }
+
+    pub(super) fn thread_view(&mut self, ui: &mut Ui) {
+        let t = self.theme;
+        let Some(view) = self.threads.stack.last_mut() else {
+            return;
+        };
+        let mut back = false;
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            ui.add_space(8.);
+            back = icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked();
+            let (r, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
+            agent_mark::paint(ui.painter(), r, &view.parent, view.ordinal, t);
+            ui.label(
+                RichText::new(&view.name)
+                    .font(ty::emphasized(ty::title_medium()))
+                    .color(t.text),
+            );
+            ui.label(
+                RichText::new(tr("Sub-agent"))
+                    .font(ty::body_medium())
+                    .color(t.muted),
+            );
+        });
+        if back {
+            self.threads.back();
+            ui.ctx().request_repaint();
+            return;
+        }
+        if let Some(error) = &view.error {
+            let retry = ui
+                .horizontal_wrapped(|ui| {
+                    ui.colored_label(t.error, error);
+                    icon(ui, t, ic::ARROW_CLOCKWISE, tr("Try again")).clicked()
+                })
+                .inner;
+            if retry {
+                view.error = None;
+                view.due = Instant::now();
+                ui.ctx().request_repaint();
+            }
+        }
+        view.transcript.configure(
+            self.prefs.smooth && t.motion,
+            self.prefs.summaries,
+            self.prefs.expand_tools,
+        );
+        if view.transcript.session_id().is_empty() && view.error.is_none() {
+            design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
+        } else if let Some(MessageAction::OpenAgent(n)) = view.transcript.show(ui, &t, false) {
+            self.open_agent(n, false);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn active_agents(&mut self, ui: &mut Ui) {
+        let t = self.theme;
+        let mut selected = None;
+        ScrollArea::horizontal()
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(10.);
+                    ui.label(
+                        RichText::new(tr("Running"))
+                            .color(t.muted)
+                            .font(ty::body_medium()),
+                    );
+                    for (n, agent) in self.conversation.agents().iter().enumerate() {
+                        if self.conversation.active(n) {
+                            let width = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    agent.name.clone(),
+                                    ty::emphasized(ty::label_large()),
+                                    t.text,
+                                )
+                                .size()
+                                .x;
+                            if agent_button(
+                                ui,
+                                t,
+                                &self.conversation,
+                                n,
+                                false,
+                                (width + 60.).min(170.),
+                            )
+                            .clicked()
+                            {
+                                selected = Some(n);
+                            }
+                        }
+                    }
+                });
+            });
+        if let Some(n) = selected {
+            self.open_agent(n, true);
+        }
+    }
+
+    pub(super) fn agent_list(&self, ui: &mut Ui) -> Option<usize> {
+        let mut open = None;
+        let current = self.threads.stack.first().map(|t| t.ordinal);
+        for n in 0..self.conversation.agents().len() {
+            ui.horizontal(|ui| {
+                ui.add_space(16.);
+                if agent_button(
+                    ui,
+                    self.theme,
+                    &self.conversation,
+                    n,
+                    current == Some(n),
+                    ui.available_width(),
+                )
+                .clicked()
+                {
+                    open = Some(n);
+                }
+            });
+        }
+        open
+    }
+}
+
+fn agent_button(
+    ui: &mut Ui,
+    t: Theme,
+    root: &Conversation,
+    n: usize,
+    selected: bool,
+    width: f32,
+) -> Response {
+    let a = &root.agents()[n];
+    let (label, glyph, color) = root.agent_style(n, t);
+    let (r, response) = ui.allocate_exact_size(vec2(width, 48.), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::Button,
+            response.enabled(),
+            selected,
+            format!("{}, {label}", a.name),
+        )
+    });
+    if ui.is_rect_visible(r) {
+        let p = ui.painter();
+        let state = design::Interaction::sample(&response, t);
+        let radius = shape::button(Kind::Plain, r.height(), state.press);
+        if selected {
+            p.rect_filled(r, radius, t.accent);
+        }
+        let ink = if selected { t.on_accent } else { t.primary };
+        state.paint(p, r, radius, ink, ink);
+        let mark = Rect::from_center_size(r.left_center() + vec2(21., 0.), vec2(30., 30.));
+        agent_mark::interactive(p, mark, root.session_id(), n, t, &response);
+        let status = width > 180.;
+        let name = elide(
+            p,
+            &a.name,
+            ty::emphasized(ty::label_large()),
+            width - if status { 76. } else { 48. },
+        );
+        p.text(
+            r.left_center() + vec2(42., 0.),
+            Align2::LEFT_CENTER,
+            name,
+            ty::emphasized(ty::label_large()),
+            if selected { t.on_accent } else { t.text },
+        );
+        if status {
+            p.text(
+                r.right_center() - vec2(16., 0.),
+                Align2::CENTER_CENTER,
+                glyph,
+                symbol(16.),
+                if selected { t.on_accent } else { color },
+            );
+        }
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("{} · {label}\n{}", a.name, a.objective))
+}

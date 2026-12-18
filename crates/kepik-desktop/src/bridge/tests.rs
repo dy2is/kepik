@@ -1,4 +1,8 @@
 use super::*;
+mod access;
+mod accounts;
+mod continuations;
+mod submissions;
 
 mod folderless;
 
@@ -133,23 +137,82 @@ fn desktop_conflicting_response_ids_are_not_accepted() {
 }
 
 #[test]
-fn desktop_refuses_inherited_network_and_workspace_overrides() {
+fn desktop_preserves_explicit_network_and_refuses_workspace_overrides() {
     let mut command = Command::new("unused");
     command
         .env("KEPIK_EXEC_NET", "full")
         .env("KEPIK_EFFECTS_WORKSPACE", "other");
-    configure(&mut command, Some(Path::new("project")), "test-ui");
+    configure(
+        &mut command,
+        Some(Path::new("project")),
+        "test-ui",
+        None,
+        None,
+    );
     let cmd = command.as_std();
     assert_eq!(cmd.get_current_dir(), Some(Path::new("project")));
     let env = |name: &str| {
         cmd.get_envs()
             .find_map(|(k, v)| if k == name { v } else { None })
     };
-    assert_eq!(env("KEPIK_EXEC_NET").unwrap(), "isolated");
+    // An explicit operator choice passes through verbatim (the daemon is
+    // the sole parser); workspace overrides are still refused.
+    assert_eq!(env("KEPIK_EXEC_NET").unwrap(), "full");
+
+    // With no explicit choice anywhere, the default stays isolated —
+    // deterministically, via the injected inherited value.
+    let mut bare = Command::new("unused");
+    configure(&mut bare, Some(Path::new("project")), "test-ui", None, None);
+    let bare_env = bare
+        .as_std()
+        .get_envs()
+        .find_map(|(k, v)| if k == "KEPIK_EXEC_NET" { v } else { None });
+    assert_eq!(bare_env.unwrap(), "isolated");
+
+    // An inherited operator choice passes through verbatim.
+    let mut inherited = Command::new("unused");
+    configure(
+        &mut inherited,
+        Some(Path::new("project")),
+        "test-ui",
+        None,
+        Some(OsStr::new("full")),
+    );
+    let inherited_env =
+        inherited
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| if k == "KEPIK_EXEC_NET" { v } else { None });
+    assert_eq!(inherited_env.unwrap(), "full");
     assert_eq!(env("KEPIK_EFFECTS").unwrap(), "project");
     assert!(env("KEPIK_EFFECTS_WORKSPACE").is_none());
     assert_eq!(env("KEPIK_DAEMON_BIND").unwrap(), "127.0.0.1:0");
     assert_eq!(env("KEPIK_DESKTOP_PIPE").unwrap(), "1");
+}
+
+#[test]
+fn desktop_defaults_to_native_subagents_and_preserves_operator_values() {
+    for (inherited, expected) in [
+        (None, "1"),
+        (Some("off"), "off"),
+        (Some("0"), "0"),
+        (Some(""), ""),
+        (Some("invalid"), "invalid"),
+    ] {
+        let mut command = Command::new("unused");
+        configure(
+            &mut command,
+            Some(Path::new("project")),
+            "test-ui",
+            inherited.map(OsStr::new),
+            None,
+        );
+        let value = command
+            .as_std()
+            .get_envs()
+            .find_map(|(key, value)| (key == SUBAGENTS).then_some(value));
+        assert_eq!(value, Some(Some(OsStr::new(expected))));
+    }
 }
 
 #[test]
@@ -216,6 +279,26 @@ fn test_command(home: &Path) -> Command {
 
 #[test]
 #[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+fn owned_daemon_respects_subagent_opt_out() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let mut command = test_command(home.path());
+    command.env(SUBAGENTS, "off");
+    let bridge = Bridge::launch(
+        project.path().canonicalize().unwrap(),
+        egui::Context::default(),
+        Ok(command),
+    );
+    assert!(matches!(receive(&bridge), Notice::Ready));
+    let capabilities = rpc(&bridge, "capabilities", json!({})).unwrap();
+    assert_eq!(capabilities["effects_posture"], "project");
+    let enabled = capabilities["enabled_tools"].as_array().unwrap();
+    assert!(enabled.contains(&json!("read")));
+    assert!(!enabled.contains(&json!("spawn")));
+}
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
 fn owned_daemon_lifecycle() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -230,10 +313,12 @@ fn owned_daemon_lifecycle() {
     assert!(matches!(receive(&b), Notice::Ready));
     let status = rpc(&b, "settings", json!({"op":"status"})).unwrap();
     assert!(status["presets"].is_array());
-    assert_eq!(
-        rpc(&b, "capabilities", json!({})).unwrap()["effects_posture"],
-        "project"
-    );
+    let capabilities = rpc(&b, "capabilities", json!({})).unwrap();
+    assert_eq!(capabilities["effects_posture"], "project");
+    assert!(capabilities["enabled_tools"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("spawn")));
     let session = rpc(&b, "new", json!({"cwd":"other"})).unwrap();
     let sid = &session["session"]["session_id"];
     assert_eq!(
@@ -290,7 +375,7 @@ async fn owned_daemon_stops_on_parent_eof() {
     let project = tempfile::tempdir().unwrap();
     let mut command = test_command(home.path());
     let root = project.path().canonicalize().unwrap();
-    configure(&mut command, Some(&root), "test-ui");
+    configure(&mut command, Some(&root), "test-ui", None, None);
     let mut child = command.spawn().unwrap();
     let lease = child.stdin.take().unwrap();
     let socket = timeout(
@@ -299,6 +384,7 @@ async fn owned_daemon_stops_on_parent_eof() {
             child.stdout.take().unwrap(),
             Some(root.to_str().unwrap()),
             "test-ui",
+            LaunchScope::default(),
         ),
     )
     .await
@@ -317,7 +403,7 @@ async fn owned_daemon_stops_on_parent_eof() {
 #[test]
 #[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
 fn owned_daemon_streams_before_the_provider_can_finish() {
-    use std::io::{BufRead, BufReader as Reader, Read, Write};
+    use std::io::Write;
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let mut command = test_command(home.path());
@@ -328,53 +414,36 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
     );
     let (release, wait) = std::sync::mpsc::channel::<()>();
     let peer = thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut socket = stream.unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(8)))
-                .unwrap();
-            let mut reader = Reader::new(&mut socket);
-            let mut first = String::new();
-            reader.read_line(&mut first).unwrap();
-            let mut len = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = size.trim().parse::<usize>().unwrap();
-                }
+        let (mut socket, request) = continuations::next_chat(&listener);
+        let tools = request["tools"].as_array().unwrap();
+        let mut spawns = tools
+            .iter()
+            .filter(|tool| tool["function"]["name"] == "spawn");
+        let spawn = &spawns
+            .next()
+            .expect("Desktop must advertise native delegation")["function"];
+        assert!(spawns.next().is_none());
+        assert!(spawn["description"]
+            .as_str()
+            .unwrap()
+            .contains("native subagent"));
+        assert_eq!(spawn["parameters"]["required"], json!(["objective"]));
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        for text in ["First", " second"] {
+            let evt =
+                json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
+            write!(socket, "data: {evt}\n\n").unwrap();
+            socket.flush().unwrap();
+            if text == "First" {
+                wait.recv_timeout(Duration::from_secs(8))
+                    .expect("first text buffered");
             }
-            let mut body = vec![0; len];
-            reader.read_exact(&mut body).unwrap();
-            if !first.contains("/chat/completions") {
-                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"data\":[]}}").unwrap();
-                continue;
-            }
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap()["stream"],
-                true
-            );
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-            for text in ["First", " second"] {
-                let evt =
-                    json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
-                write!(socket, "data: {evt}\n\n").unwrap();
-                socket.flush().unwrap();
-                if text == "First" {
-                    wait.recv_timeout(Duration::from_secs(8))
-                        .expect("first text buffered");
-                }
-            }
-            write!(socket, "data: [DONE]\n\n").unwrap();
-            break;
         }
+        write!(socket, "data: [DONE]\n\n").unwrap();
     });
     let b = Bridge::launch(
         project.path().canonicalize().unwrap(),
@@ -483,6 +552,112 @@ fn owned_daemon_streams_before_the_provider_can_finish() {
     assert!(app.conversation.is_empty() && app.focus);
     assert!(!app.send_on_attach && app.submitting.is_none() && !app.locked());
     assert!(app.error.is_empty());
+    // An override response must release `submitting` on both paths without
+    // consuming the composer draft (regression: one click wedged the UI).
+    app.draft = "keep me".into();
+    app.submitting = Some(4242);
+    assert!(app.locked());
+    app.response(4242, "override_refusal", Ok(json!({"accepted": true})));
+    assert!(app.submitting.is_none() && !app.locked());
+    assert_eq!(app.draft, "keep me");
+    app.submitting = Some(4243);
+    app.response(4243, "override_refusal", Err("boom".into()));
+    assert!(app.submitting.is_none() && !app.locked());
+    assert_eq!(app.error, "boom");
+    assert_eq!(app.draft, "keep me");
+    // Indeterminate acks (override and plain chat alike) keep the text,
+    // warn, and latch the override block until reattach reconciles.
+    app.error.clear();
+    app.submitting = Some(4244);
+    app.response(
+        4244,
+        "override_refusal",
+        Ok(json!({"accepted": true, "delivery": "indeterminate"})),
+    );
+    assert!(app.submitting.is_none());
+    assert!(app.override_indeterminate_block);
+    assert_eq!(app.draft, "keep me");
+    app.override_indeterminate_block = false;
+    app.error.clear();
+    app.submitting = Some(4245);
+    app.response(4245, "chat", Ok(json!({"delivery": "indeterminate"})));
+    assert!(app.override_indeterminate_block);
+    assert_eq!(app.draft, "keep me");
+    app.override_indeterminate_block = false;
+    // A stale ack must not clear a newer submission's lock.
+    app.submitting = Some(4246);
+    app.response(4246, "override_refusal", Ok(json!({"accepted": true})));
+    assert!(app.submitting.is_none());
+    app.submitting = Some(4247);
+    app.response(4242, "override_refusal", Ok(json!({"accepted": true})));
+    assert_eq!(app.submitting, Some(4247));
+    app.submitting = None;
+    // The note lane clears its draft only on an accepted ack.
+    app.override_note_inflight = Some("keep me".into());
+    app.submitting = Some(4248);
+    for (n, kind) in [(5, "turn_start"), (6, "user"), (7, "turn_end")] {
+        app.conversation.frame(
+            &json!({"event":kind,"session":app.session,"turn_id":"test-note",
+            "event_id":format!("e_journal_{}_{n}", app.session),"journal_n":n,
+            "text":"keep me","reason":"done"}),
+        );
+    }
+    app.response(
+        4248,
+        "override_refusal",
+        Ok(
+            json!({"accepted":true,"delivery":"accepted","session_id":app.session,
+            "accepted_event_n":6,"accepted_event_id":format!("e_journal_{}_6",app.session)}),
+        ),
+    );
+    assert!(app.draft.is_empty());
+    assert!(app.override_note_inflight.is_none());
+    // Note lane on error / indeterminate: the draft text stays in the
+    // composer and only the in-flight marker is cleared.
+    app.draft = "note text".into();
+    app.override_note_inflight = Some("note text".into());
+    app.submitting = Some(4249);
+    app.response(4249, "override_refusal", Err("refused".into()));
+    assert_eq!(app.draft, "note text");
+    assert!(app.override_note_inflight.is_none());
+    app.error.clear();
+    app.override_note_inflight = Some("note text".into());
+    app.submitting = Some(4250);
+    app.response(
+        4250,
+        "override_refusal",
+        Ok(json!({"delivery": "indeterminate"})),
+    );
+    assert_eq!(app.draft, "note text");
+    assert!(app.override_indeterminate_block);
+    assert!(app.override_note_inflight.is_none());
+    // The target was removed above by edit_turn. An indeterminate
+    // acknowledgement must never fall back to submitting the draft as chat.
+    app.arm_override_note(turn.as_str().unwrap().into());
+    app.submit();
+    assert_eq!(app.draft, "note text");
+    assert!(app.submitting.is_none());
+    assert!(app.pending_override.is_none());
+    assert!(app.override_note_inflight.is_none());
+    // The indeterminate latch releases when the session reattaches and
+    // reconciles (here: a real attach against the test daemon).
+    assert!(app.override_indeterminate_block);
+    app.attach(sid.as_str().unwrap());
+    loop {
+        match receive(&app.bridge) {
+            Notice::Response { id, method, result } => {
+                // A history refresh may still precede the attach response.
+                let done = method == "attach";
+                app.response(id, &method, result);
+                if done {
+                    break;
+                }
+            }
+            Notice::Frame(_) => continue,
+            _ => continue,
+        }
+    }
+    assert!(!app.override_indeterminate_block);
 }
 
 #[test]

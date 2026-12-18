@@ -57,6 +57,9 @@ pub(crate) mod journal_port;
 /// A-03: detects a continuation that only repeats an effect it already ran, so
 /// the turn ends with an explicit receipt instead of burning its step budget.
 pub(crate) mod no_progress;
+/// M-06 manual lane: builds the durable operator directive user row. The
+/// engine treats it as ordinary chat text; no classifier, no marker sniffing.
+pub mod operator_override;
 pub mod recovery;
 pub mod resilience;
 pub mod resume;
@@ -73,6 +76,7 @@ pub mod scripted_provider;
 /// a `#[path]` seam; a child of `engine` keeps the private access the runner
 /// needs without dragging the executor into those pure-module test crates.
 pub(crate) mod subagent_exec;
+pub(crate) mod subagent_messages;
 /// B4(b2): the subagent supervisor, re-homed under `engine::` so the child
 /// runner can use this module's private construction context. The crate root
 /// keeps a `crate::subagents` alias.
@@ -141,7 +145,13 @@ fn advertised_tool_schemas_in_scope(
     host_advertises_read: bool,
     scope: EffectsScope,
 ) -> Vec<crate::provider::ToolSchema> {
-    advertised_tool_schemas_with_gates(host_advertises_read, scope, ToolGates::default())
+    advertised_tool_schemas_with_gates(
+        host_advertises_read,
+        scope,
+        ToolGates::default(),
+        crate::tools::sandbox::NetworkMode::Isolated,
+        crate::tools::WorkspaceAccess::Project,
+    )
 }
 
 /// Gated advertisement: the descriptor catalog comes from the one registry
@@ -151,11 +161,13 @@ fn advertised_tool_schemas_with_gates(
     host_advertises_read: bool,
     scope: EffectsScope,
     gates: ToolGates,
+    network: crate::tools::sandbox::NetworkMode,
+    access: crate::tools::WorkspaceAccess,
 ) -> Vec<crate::provider::ToolSchema> {
     select_advertised_tool_schemas_in_scope(
         host_advertises_read,
         scope,
-        crate::tools::registry::builtin_descriptors_with(scope, gates),
+        crate::tools::registry::builtin_descriptors_for_access(scope, gates, network, access),
     )
 }
 
@@ -349,6 +361,95 @@ fn finish_reason_name(reason: &FinishReason) -> &'static str {
     }
 }
 
+/// A project child can inherit write access. Only an explicit reader can
+/// follow a failed lookup. The normal spawn gates still enforce its scope.
+fn independent_reader(call: &ToolCall, host: &dyn ToolHost, subagents: bool) -> bool {
+    if call.name == "spawn" {
+        return subagents && call.arguments["mode"] == "ro";
+    }
+    EffectsScope::None.admits_name(&call.name)
+        || host.extra_descriptors().iter().any(|d| {
+            d.name == call.name
+                && d.available
+                && !d.approval_required
+                && d.effect == crate::tools::ToolEffect::ReadOnly
+        })
+}
+
+/// An unknown file postcondition does not erase a known process failure.
+/// Stop the batch without changing the receipt or inferring anything from logs.
+///
+/// A remote failure aborts the batch unless the runtime qualified its
+/// target read-only (`remote_read_only` meta on an `mcp_call`/`mcp_search`
+/// result: an operator-configured server's complete, unambiguous MCP
+/// `readOnlyHint`, or the catalog search itself, which only lists). Fixed
+/// batch arguments guarantee independence of arguments, not of effects —
+/// an unqualified remote tool may have partially mutated remote state, so
+/// its failure still forces a replan, exactly like a local failure (a
+/// missing workspace file, a non-zero or timed-out command). Qualification
+/// covers remote-effect uncertainty only; it does not prove logical
+/// independence when a remote check was a precondition for a local change.
+fn aborts_tool_batch(result: &crate::tools::ToolResult) -> bool {
+    use crate::tools::{ToolErrorKind, ToolStatus};
+    // An uncertain remote call outcome (receipt persistence failure, a
+    // prior action in doubt, an unknown dispatch) escapes every other
+    // guard below, including `!executed`: a possibly-engaged remote
+    // mutation must stop the batch before any following effect.
+    if result.name == "mcp_call" && result.status == ToolStatus::Uncertain {
+        return true;
+    }
+    // A recovered MCP failure whose `executed` flag (and possibly
+    // `error_kind`) was lost or mistyped reconstructs as executed=false;
+    // that incoherence must not slip past the early return below and let
+    // siblings proceed. A genuine local refusal is Rejected, never Failed.
+    if result.name == "mcp_call" && result.status == ToolStatus::Failed && !result.executed {
+        return true;
+    }
+    if !result.executed
+        || matches!(
+            result.error_kind,
+            Some(
+                ToolErrorKind::Arguments
+                    | ToolErrorKind::Permission
+                    | ToolErrorKind::Approval
+                    | ToolErrorKind::Constraint
+            )
+        )
+    {
+        return false;
+    }
+    // Two distinct qualified paths: mcp_search is intrinsic (listing only,
+    // no dispatch state); mcp_call additionally requires a correlated,
+    // valid remote response (dispatch == responded).
+    let qualified_search = result.name == "mcp_search"
+        && result.error_kind == Some(ToolErrorKind::Network)
+        && result.meta["remote_read_only"] == true;
+    let qualified_call = result.name == "mcp_call"
+        && result.error_kind == Some(ToolErrorKind::Network)
+        && result.meta["remote_read_only"] == true
+        && result.meta["remote_dispatch"] == "responded";
+    if qualified_search || qualified_call {
+        return false;
+    }
+    // A process deadline also marks the child cancelled. It does not cancel
+    // the whole turn, so stop dependent siblings and let the agent replan.
+    if result.name == "exec"
+        && result.error_kind == Some(ToolErrorKind::Timeout)
+        && result.meta["timed_out"] == true
+    {
+        return true;
+    }
+    if result.name == "exec" && result.status == ToolStatus::Uncertain {
+        let meta = &result.meta;
+        return meta["exit_code"].as_i64().is_some_and(|code| code != 0)
+            && meta["benign_exit"] != true
+            && meta["cancelled"] != true
+            && meta["timed_out"] != true
+            && meta["cancelled_after_action"] != true;
+    }
+    result.status == ToolStatus::Failed
+}
+
 /// P4 (note-ownership) — the announcement policy: the engine-emitted notes a
 /// capability-view transition produces. Pure and total. `previous` is the view
 /// observed at the prior iteration boundary (`None` before the first), and
@@ -390,6 +491,21 @@ pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessa
     let mut batched_call_ids = HashSet::new();
     for event in events {
         match event.kind() {
+            Some("subagent_message")
+                if event.get("direction").and_then(serde_json::Value::as_str)
+                    == Some("received") =>
+            {
+                if let (Some(from), Some(text)) = (
+                    event.get("from_name").and_then(serde_json::Value::as_str),
+                    event.get("text").and_then(serde_json::Value::as_str),
+                ) {
+                    messages.push(ChatMessage {
+                        role: "user".into(),
+                        content: subagent_messages::quoted(from, text),
+                        ..Default::default()
+                    });
+                }
+            }
             Some("user") => {
                 if let Some(text) = event.get("text").and_then(serde_json::Value::as_str) {
                     messages.push(ChatMessage {
@@ -730,6 +846,153 @@ impl TokenTally {
     }
 }
 
+/// Cumulative OBSERVED usage for one session, derived from `provider_done`
+/// rows only — the single accounting identity (the `assistant` rows' raw
+/// usage is never also summed). Informational: coverage is partial when an
+/// attempt finished without an observation or errored before completion.
+/// Reproducible after resume because it is recomputed from the journal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ObservedUsageTotals {
+    /// `None` = no attempt ever reported this dimension (absent is never
+    /// rewritten as an observed zero); `Some(0)` = explicitly reported.
+    input_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    requests: u64,
+    partial: bool,
+}
+
+fn observed_usage_totals(events: &[Value]) -> ObservedUsageTotals {
+    let mut totals = ObservedUsageTotals::default();
+    let mut input_total: u128 = 0;
+    let mut output_total: u128 = 0;
+    let mut done_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut request_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut error_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cancelled_rows = 0_u64;
+    let mut review_rows = 0_u64;
+    let mut anonymous_done = 0_u64;
+    let mut context_rows = 0_u64;
+    let mut output_rows = 0_u64;
+    let mut usage_rows = 0_u64;
+    let mut cache_rows = 0_u64;
+    for event in events {
+        match event.get("kind").and_then(Value::as_str) {
+            Some("provider_request") => {
+                if let Some(id) = event.get("request_id").and_then(Value::as_str) {
+                    request_ids.insert(id.to_owned());
+                }
+            }
+            Some("provider_done") => {
+                // One observation per request_id: a duplicate terminal row
+                // for the same attempt never double-counts.
+                match event.get("request_id").and_then(Value::as_str) {
+                    Some(id) => {
+                        if !done_ids.insert(id.to_owned()) {
+                            continue;
+                        }
+                    }
+                    None => {
+                        anonymous_done += 1;
+                        totals.partial = true;
+                    }
+                }
+                totals.requests = totals.requests.saturating_add(1);
+                match event.get("context_usage") {
+                    Some(raw) => {
+                        match serde_json::from_value::<kepik_types::ContextUsage>(raw.clone()) {
+                            Ok(usage) => {
+                                context_rows += 1;
+                                input_total += usage.total_input_tokens();
+                                if let Some(output) = usage.output_tokens {
+                                    output_rows += 1;
+                                    output_total += u128::from(output);
+                                }
+                            }
+                            Err(_) => totals.partial = true,
+                        }
+                    }
+                    None => totals.partial = true,
+                }
+                if event.get("usage").is_some() {
+                    usage_rows += 1;
+                }
+                if event.get("usage_suppressed") == Some(&Value::Bool(true)) {
+                    totals.partial = true;
+                }
+                if let Some(cached) = event
+                    .get("usage")
+                    .and_then(|usage| usage.get("cache_read_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    cache_rows += 1;
+                    let current = totals.cache_read_tokens.unwrap_or(0);
+                    totals.cache_read_tokens = Some(current.saturating_add(cached));
+                }
+            }
+            Some("provider_error") => match event.get("request_id").and_then(Value::as_str) {
+                Some(id) => {
+                    error_ids.insert(id.to_owned());
+                }
+                None => totals.partial = true,
+            },
+            Some("provider_cancelled") => {
+                cancelled_rows += 1;
+                if let Some(id) = event.get("request_id").and_then(Value::as_str) {
+                    error_ids.insert(id.to_owned());
+                }
+            }
+            Some("review_cancelled") => totals.partial = true,
+            Some("review") => {
+                // A context-gate refusal never made a remote call: its row
+                // carries review_error == CONTEXT_GATE_ERROR and must not
+                // mark coverage partial. Engaged reviews (any other row)
+                // consume tokens this tally never sees.
+                let locally_refused = event
+                    .get("review_error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|error| error == review::CONTEXT_GATE_ERROR);
+                if !locally_refused {
+                    review_rows += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if context_rows > 0 {
+        totals.input_tokens = Some(u64::try_from(input_total).unwrap_or(u64::MAX));
+    }
+    if output_rows > 0 {
+        totals.output_tokens = Some(u64::try_from(output_total).unwrap_or(u64::MAX));
+    }
+    // Per-dimension coverage: a dimension reported by only some attempts
+    // (or an attempt class contributing none) makes the cumul partial.
+    // A dimension absent from EVERY row stays consistently absent, not
+    // partial. Review calls consume tokens this tally never sees.
+    if cancelled_rows > 0 || review_rows > 0 || anonymous_done > 0 {
+        totals.partial = true;
+    }
+    if context_rows < totals.requests || output_rows < context_rows {
+        totals.partial = true;
+    }
+    if usage_rows > 0 && usage_rows < totals.requests {
+        totals.partial = true;
+    }
+    if cache_rows > 0 && cache_rows < totals.requests {
+        totals.partial = true;
+    }
+    if error_ids.iter().any(|id| !done_ids.contains(id)) {
+        totals.partial = true;
+    }
+    if request_ids
+        .iter()
+        .any(|id| !done_ids.contains(id) && !error_ids.contains(id))
+    {
+        totals.partial = true;
+    }
+    totals
+}
+
 /// Explicit per-request artifact cap (contract B4 / M1 retention policy). Beyond
 /// the cap, accumulation stops and ONE overflow marker envelope records how many
 /// further artifacts were dropped — never a silent drop.
@@ -950,6 +1213,8 @@ pub struct Engine {
     /// boundary constructs roots at 0 and never reads this from the
     /// environment.
     subagent_depth: u8,
+    /// Present only on participants of one active read-only sibling batch.
+    peer: Option<subagent_messages::Peer>,
     /// B4(b3): the child turn's step cap from the resolved spawn contract.
     /// It overrides the steps axis of this turn's budget (the request and
     /// wall-clock axes keep their configured values). `None` on every root:
@@ -1222,6 +1487,7 @@ impl Engine {
             effects_scope: EffectsScope::None,
             subagents: false,
             subagent_depth: 0,
+            peer: None,
             turn_step_cap: None,
             session_effort: None,
             turn_token_cap: None,
@@ -1371,6 +1637,7 @@ impl Engine {
             effects_scope: effective_scope,
             subagents: false,
             subagent_depth: 0,
+            peer: None,
             turn_step_cap: None,
             session_effort: None,
             turn_token_cap: None,
@@ -1501,6 +1768,7 @@ impl Engine {
             effects_scope: EffectsScope::None,
             subagents: false,
             subagent_depth: 0,
+            peer: None,
             turn_step_cap: None,
             session_effort: None,
             turn_token_cap: None,
@@ -1555,6 +1823,7 @@ impl Engine {
             effects_scope: EffectsScope::None,
             subagents: false,
             subagent_depth: 0,
+            peer: None,
             turn_step_cap: None,
             session_effort: None,
             turn_token_cap: None,
@@ -1594,6 +1863,7 @@ impl Engine {
             effects_scope: EffectsScope::None,
             subagents: false,
             subagent_depth: 0,
+            peer: None,
             turn_step_cap: None,
             session_effort: None,
             turn_token_cap: None,
@@ -1611,6 +1881,13 @@ impl Engine {
     /// performs no probe and no later substitution from another endpoint.
     pub fn with_context_window(mut self, window: Option<u64>) -> Self {
         self.context_window = window.filter(|window| *window > 0);
+        // The same catalog window also drives spine budgeting (retention and
+        // pressure), not just telemetry: budgeting a 1M-token model against
+        // the 32768 fallback evicted tool bodies within a few iterations and
+        // taught the model to re-observe forever.
+        if let (Some(window), Some(spine)) = (self.context_window, &self.context_spine) {
+            spine.set_catalog_window(window);
+        }
         self
     }
 
@@ -1760,13 +2037,25 @@ impl Engine {
             ToolGates {
                 subagents: self.subagents,
             },
+            self.tool_host.exec_network(),
+            self.tool_host.workspace_access(),
         );
         if self.tool_host.advertises_read() {
+            if let Some(name) = self.tool_host.reference_name() {
+                if let Some(list) = tools.iter_mut().find(|t| t.name == "list_dir") {
+                    list.description = format!(
+                        "List one level. Extra read-only folder: {name}/. Keep this prefix in read, list_dir, glob and grep paths. No shell access."
+                    );
+                }
+            }
             for desc in self.tool_host.extra_descriptors() {
                 if desc.available {
                     tools.push(desc.provider_schema());
                 }
             }
+        }
+        if let Some(peer) = &self.peer {
+            tools.extend(peer.schema());
         }
         RequestOptions {
             tools,
@@ -1917,13 +2206,15 @@ impl Engine {
                 let turn_id = summary
                     .turn_id
                     .unwrap_or_else(|| format!("turn_{}", uuid::Uuid::new_v4().simple()));
-                // M8a: a resumed turn's `_turn_start_n` is the last `user`
-                // row's `n` (core.py:1838), not the journal length — the open
-                // turn's effects began at its prompt.
-                let turn_start_n = events
+                // Steering is another user row inside the same open turn.
+                let open = &events[events
                     .iter()
-                    .rev()
-                    .find(|event| event.kind() == Some("user"))
+                    .rposition(|e| e.kind() == Some("turn_end"))
+                    .map_or(0, |i| i + 1)..];
+                let turn_start_n = open
+                    .iter()
+                    .rfind(|event| event.kind() == Some("turn_start"))
+                    .or_else(|| open.iter().find(|event| event.kind() == Some("user")))
                     .and_then(|event| event.get("n").and_then(Value::as_i64))
                     .unwrap_or(0);
                 self.run_turn_loop(&turn_id, turn_start_n, &TurnCancellation::default(), emit)
@@ -2053,6 +2344,37 @@ impl Engine {
             text: text.to_string(),
         });
         Ok(())
+    }
+
+    fn announce_account(
+        &mut self,
+        from: u32,
+        to: u32,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<(), EngineError> {
+        self.emit_note(&format!(
+            "Account #{from} reached its usage limit. Switched to account #{to} on the same provider and model."
+        ), emit)
+    }
+
+    fn switch_after_refusal(
+        &mut self,
+        error: &crate::provider::ProviderError,
+        emit: &mut impl FnMut(EngineEvent),
+    ) -> Result<bool, EngineError> {
+        let Some(limit) = error.account_limit() else {
+            return Ok(false);
+        };
+        let Ok(Some((from, to))) =
+            self.client
+                .resolve_account(&self.model, &self.messages, Some(limit), true)
+        else {
+            // Preserve the typed original refusal when no eligible account
+            // remains or the current selection could not be verified.
+            return Ok(false);
+        };
+        self.announce_account(from, to, emit)?;
+        Ok(true)
     }
 
     async fn run_deepthink_turn(
@@ -2256,8 +2578,16 @@ impl Engine {
             None
         };
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4().simple());
-        if self.client.uses_stateless_responses() && !self.journal.turn_is_open() {
-            self.client.begin_response_turn(&self.messages);
+        if !self.journal.turn_is_open() {
+            // Constructors that start with an empty in-memory transcript
+            // (with_parts_spine) must still hand the provider layer the
+            // full prior transcript: archived tool exchanges are only
+            // recognizable against it.
+            if self.messages.is_empty() {
+                let events = self.journal.read_all()?;
+                self.messages = project_messages(&events);
+            }
+            self.client.begin_provider_turn(&self.model, &self.messages);
         }
         // M8a: Python `_turn_start_n = len(self.session.events)` (core.py:1739)
         // is read BEFORE the turn's own rows are emitted. Captured here so the
@@ -2302,6 +2632,82 @@ impl Engine {
             .await
     }
 
+    /// Continue a closed, interrupted objective with the current model. The daemon
+    /// holds the session lease. No synthetic user row or retry of pending effects.
+    pub async fn continue_events_cancellable(
+        &mut self,
+        expected: &str,
+        cancellation: &TurnCancellation,
+        mut emit: impl FnMut(EngineEvent) + Send,
+    ) -> Result<(), EngineError> {
+        self.journal.refresh()?;
+        let rows = self.journal.read_all()?;
+        let end = rows.iter().rev().find(|r| r.kind() == Some("turn_end"));
+        if self.deepthink.is_some()
+            || self.journal.turn_is_open()
+            || expected.is_empty()
+            || !end.is_some_and(|e| {
+                e.get("turn_id").and_then(Value::as_str) == Some(expected)
+                    && matches!(
+                        e.get("reason").and_then(Value::as_str),
+                        Some("interrupted" | "cancelled" | "error")
+                    )
+            })
+            || !rows.iter().any(|r| r.kind() == Some("user"))
+            || !resume::dangling_actions(&rows).is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "This turn cannot be continued.",
+            )
+            .into());
+        }
+        let readers = self.interrupted_readers(expected);
+        self.messages = project_messages(&rows);
+        let id = format!("turn_{}", uuid::Uuid::new_v4().simple());
+        let boundary = self.journal.event_count() as u64;
+        self.journal.emit(
+            "turn_start",
+            serde_json::json!({"model":self.model,"turn_id":id,"continued_from_turn":expected}),
+        )?;
+        emit(EngineEvent::TurnStarted {
+            turn_id: id.clone(),
+            context_boundary_n: boundary,
+        });
+        self.observe_phase(&mut emit, TurnPhase::Starting, 0)?;
+        if !readers.is_empty()
+            && !cancellation.is_cancelled()
+            && !cancellation.message_stop_requested()
+        {
+            let calls: Vec<_> = readers.iter().map(|r| r.call.clone()).collect();
+            let results = self
+                .run_readers(&calls, &readers, &id, cancellation, &mut emit)
+                .await;
+            match results {
+                Ok(results) => {
+                    for result in results {
+                        emit(EngineEvent::ToolResult(result));
+                    }
+                }
+                Err(error) => {
+                    return self.fail_turn_with_artifacts(
+                        error,
+                        &id,
+                        "",
+                        &TerminalFacts::default(),
+                        0,
+                        &mut emit,
+                    )
+                }
+            }
+            self.journal.refresh()?;
+            self.messages = project_messages(&self.journal.read_all()?);
+        }
+        self.client.begin_provider_turn(&self.model, &self.messages);
+        self.run_turn_loop(&id, boundary as i64, cancellation, &mut emit)
+            .await
+    }
+
     /// The provider/tool continuation loop shared by LIVE and RESUMED turns
     /// (H3). The live turn calls this after its prologue (`turn_start` +
     /// prompt `user` rows); a resumed turn calls it directly with the
@@ -2319,17 +2725,20 @@ impl Engine {
         self.tool_host.set_turn_id(turn_id);
         let mut text = TurnText::default();
         let mut facts = TerminalFacts::default();
-        let mut thinking = String::new();
-        let mut thinking_signature: Option<String> = None;
         let mut finish_metadata: Option<serde_json::Value> = None;
         let mut completed = false;
         let mut boundary_final = false;
         let mut final_text = String::new();
-        let mut seen_call_ids = HashSet::new();
-        // A-03: effect fingerprints across iterations of THIS turn. A batch
-        // that only repeats an effect it already performed is a loop, not
-        // progress; the step cap alone would spend every remaining request.
+        // Only retain canonical digests, never a second copy of tool arguments.
+        // None means the call was accepted but never reached dispatch.
+        let mut seen_call_ids = std::collections::HashMap::<String, Option<String>>::new();
+        let mut identity_replanned = false;
+        let mut settled_calls = 0_usize;
+        // A-03: command counts and the single replan allowance span this turn.
         let mut no_progress = no_progress::NoProgress::new();
+        let mut next_hint = self.journal.evidence_events().get(turn_start_n as usize)
+            .and_then(|row| row.get("continued_from_turn"))
+            .map(|_|"Continue the existing objective from the last confirmed results. Reuse earlier evidence and completed work. Do not repeat actions or start replacement agents for resumed assignments. Check uncertain outcomes before acting.".to_owned());
         let mut receipts: u64 = 0;
         // P4 — the capability view observed at the previous iteration
         // boundary (`None` before the first), driving announcement notes.
@@ -2372,6 +2781,13 @@ impl Engine {
         // once per turn (the env policy is stable for the turn). Unknown models
         // and a disabled policy keep the default request shape.
         let request_options = self.reasoning_request_options();
+        // The catalog is stable for this turn. Charge it once per assembled
+        // request, including dynamically advertised tools.
+        let schemas: Vec<_> = request_options
+            .tools
+            .iter()
+            .map(|t| serde_json::json!(t))
+            .collect();
         // The last boundary records exhaustion before billing another request.
         // Every batch already requested can finish and journal its receipts.
         for iteration in 0..=max_steps {
@@ -2410,14 +2826,18 @@ impl Engine {
             // so queued steering stays pending. A hard cancel, or a message-stop
             // after a completed iteration, also ends the turn here. At iteration
             // 0 a message-stop still lets the current message be produced.
-            if self
+            let steering = self
                 .inject_steering(turn_id, "A", cancellation, &mut emit)
-                .await?
-                == SeamOutcome::Cancelled
-                && (cancellation.is_now() || iteration > 0)
-            {
+                .await?;
+            if steering == SeamOutcome::Cancelled && (cancellation.is_now() || iteration > 0) {
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
+            if steering == SeamOutcome::Injected {
+                no_progress.reset_advice();
+                next_hint = None;
+            }
+            let progress_hint: Option<String> = next_hint.take();
+            self.receive_peer_messages(turn_id)?;
             // H1 observations (derived, never authoritative): the seam is
             // evaluated (Boundary) and the pre-request decision for this
             // iteration is made (Preparing). Both share the current durable
@@ -2457,15 +2877,55 @@ impl Engine {
             // `context_spine` error row: no fallback, no retry, and no
             // provider request is ever issued for the failed iteration.
             let prepared = if let Some(spine) = self.context_spine.clone() {
+                // Publish the live counters the engine owns so the assembled
+                // view carries the budget-pressure line (steps/requests left)
+                // the model reads each iteration. Without this the model
+                // cannot tell a nearly-spent turn from a fresh one.
                 let snapshot = self.journal.read_context_snapshot()?;
+                let observed = observed_usage_totals(snapshot.raw_events());
+                spine.set_turn_budget_view(Some(crate::memory::slate_legacy::TurnBudgetView {
+                    step: u64::from(iteration),
+                    steps: u64::from(max_steps),
+                    seconds: budget.max_seconds.unwrap_or(0),
+                    seconds_left: budget
+                        .max_seconds
+                        .map(|limit| limit.saturating_sub(started.elapsed().as_secs()))
+                        .unwrap_or(0),
+                    requests: u64::from(requests),
+                    requests_max: u64::from(budget.max_requests.unwrap_or(0)),
+                    no_effect: 0,
+                    no_effect_max: None,
+                    steps_since_todo: 0,
+                    plan_stale_max: 0,
+                    observed_input_tokens: observed.input_tokens,
+                    observed_cache_read_tokens: observed.cache_read_tokens,
+                    observed_output_tokens: observed.output_tokens,
+                    observed_requests: observed.requests,
+                    observed_partial: observed.partial,
+                    progress_hint: progress_hint.clone(),
+                }));
+                let previous_selection =
+                    crate::memory::context_assembly::last_economic_selection_pair(
+                        snapshot.raw_events(),
+                    );
+                let current_protocol = self
+                    .client
+                    .resolved_protocol(&self.model)
+                    .ok()
+                    .map(|protocol| protocol.as_str());
+                let current_route = self.client.route_fingerprint(&self.model);
                 match spine.assemble(
                     snapshot,
                     turn_id,
-                    &[],
+                    &schemas,
                     PROJECT_INSTRUCTIONS,
                     request_options.max_output_tokens,
-                    #[cfg(test)]
                     Some(&self.journal),
+                    context_pipeline::RouteIdentity {
+                        model: &self.model,
+                        protocol: current_protocol,
+                        route: Some(&current_route),
+                    },
                 ) {
                     Ok(prepared) => {
                         // W131 rehearsal: the only test writer that can supply
@@ -2473,6 +2933,27 @@ impl Engine {
                         // Use the journal's append path before provider setup.
                         #[cfg(test)]
                         prepared.append_rehearsed_episode(&mut self.journal)?;
+                        // Economic selection persistence: when the assembly
+                        // extended the selection, journal it as a note so the
+                        // next assembly reapplies it instead of re-deriving
+                        // evictions from raw size (real hysteresis).
+                        if let Some(target) = prepared.stats.pressure.economic_target {
+                            let selection = &prepared.stats.pressure.economic_selection;
+                            let pair_changed = previous_selection.as_ref().is_none_or(
+                                |(prev_target, prev_selection)| {
+                                    *prev_target != target || *prev_selection != *selection
+                                },
+                            );
+                            if !selection.is_empty() && pair_changed {
+                                self.journal.emit(
+                                    "note",
+                                    serde_json::json!({
+                                        "economic_cleared": selection,
+                                        "economic_target": target,
+                                    }),
+                                )?;
+                            }
+                        }
                         Some(prepared)
                     }
                     Err(error) => {
@@ -2489,6 +2970,9 @@ impl Engine {
             } else {
                 None
             };
+            let economic_stats = prepared
+                .as_ref()
+                .map(|prepared| prepared.stats.pressure.clone());
             let mut iteration_text = String::new();
             let mut tool_calls = Vec::new();
             let mut finished;
@@ -2504,6 +2988,9 @@ impl Engine {
             // identifies the attempt across its start and completion frames
             // and is never the transcript replay cursor.
             let mut attempt_context_n;
+            // A transport retry is still the same logical request. Never
+            // hand partial output from a previous attempt to a new account.
+            let mut may_have_output = false;
             let request_id = 'request: loop {
                 if cancellation.is_now() {
                     return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
@@ -2583,36 +3070,51 @@ impl Engine {
                 // row (`provider_request`) is durable (journal_n == 3 on the
                 // first attempt; one emission per attempt, retries included).
                 self.observe_phase(&mut emit, TurnPhase::Streaming, receipts)?;
+                // Another worker may have retired this exact account. It is
+                // safe to adopt the new selection only between requests.
+                let selection = self.client.resolve_account(
+                    &self.model,
+                    &self.messages,
+                    None,
+                    !may_have_output
+                        && seen_call_ids.len() == settled_calls
+                        && !cancellation.is_cancelled()
+                        && !cancellation.message_stop_requested(),
+                );
+                if let Ok(Some((from, to))) = &selection {
+                    self.announce_account(*from, *to, &mut emit)?;
+                }
                 let setup = tokio::select! {
                     _ = cancellation.now_cancelled() => {
                         self.record_provider_cancelled(&request_id, turn_id, "setup")?;
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                     }
                     setup = async {
+                        selection?;
                         // Resolve inside the setup future so a resolution
                         // failure keeps the existing setup error path (journal
                         // + retry classification), exactly as stream_chat did.
                         let protocol = self.client.resolved_protocol(&self.model)?;
+                        // With the spine off, add progress guidance only to the
+                        // current request. A later project grant reuses the dialogue.
+                        let request_messages = || {
+                            let mut messages = self.messages.clone();
+                            if let Some(hint) = &progress_hint {
+                                messages.push(ChatMessage {
+                                    role: "user".into(),
+                                    content: format!("<system-note>{hint}</system-note>"),
+                                    ..Default::default()
+                                });
+                            }
+                            messages
+                        };
                         let stream = match &prepared {
                             Some(view) => {
-                                // Completed prior assistant turns recorded in the
-                                // journal may carry `thinking` / `thinking_signature`
-                                // for TUI `/thinking` display. Never replay unbound
-                                // prior assistant reasoning back over the wire — doing
-                                // so causes `validate_staged_message_fields` to fail
-                                // Turn 2+ on every reasoning model.
-                                let mut projection = view.projection.clone();
-                                for message in &mut projection.messages {
-                                    if message.role == "assistant" {
-                                        message.reasoning = None;
-                                        message.reasoning_signature = None;
-                                    }
-                                }
                                 self.client
                                     .stream_chat_projected(
                                         protocol,
                                         self.model.clone(),
-                                        &projection,
+                                        &view.projection,
                                         &request_options,
                                     )
                                     .await?
@@ -2622,7 +3124,7 @@ impl Engine {
                                 // reusable when the user later grants project access.
                                 let projection = crate::provider::ProjectedRequest {
                                     system: FOLDERLESS_INSTRUCTIONS.into(),
-                                    messages: self.messages.clone(),
+                                    messages: request_messages(),
                                     ..Default::default()
                                 };
                                 self.client
@@ -2639,7 +3141,7 @@ impl Engine {
                                     .stream_chat_with_protocol_options(
                                         protocol,
                                         self.model.clone(),
-                                        self.messages.clone(),
+                                        request_messages(),
                                         &request_options,
                                     )
                                     .await?
@@ -2665,9 +3167,19 @@ impl Engine {
                         if cancellation.is_now() {
                             return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                         }
+                        if !may_have_output
+                            && !cancellation.is_cancelled()
+                            && !cancellation.message_stop_requested()
+                            && seen_call_ids.len() == settled_calls
+                            && self.switch_after_refusal(&error, &mut emit)?
+                        {
+                            continue 'request;
+                        }
+                        may_have_output |= error.may_have_output_on_retry();
                         let Some(class) = error.retry_class() else {
                             return self.fail_turn(
                                 EngineError::ProviderSetup {
+                                    provider_code: error.responses_code().map(str::to_owned),
                                     attempt: retry_budget.retries_used() as u32,
                                     request_id: request_id.clone(),
                                     source: error.to_string(),
@@ -2685,8 +3197,16 @@ impl Engine {
                                 &error.to_string(),
                                 class,
                                 error.setup_retry_billing_risk(),
+                                error.retry_delay(class, retry_budget.retries_used()),
                                 &mut retry_budget,
-                                !seen_call_ids.is_empty(),
+                                // Setup stage: this attempt produced no
+                                // stream and no calls, so replaying it
+                                // cannot duplicate an effect. The only
+                                // barrier is unsettled prior calls —
+                                // unlike the stream stage, where the
+                                // blanket non-Responses barrier stays.
+                                seen_call_ids.len() != settled_calls,
+                                true,
                                 cancellation,
                                 turn_id,
                             )
@@ -2704,6 +3224,7 @@ impl Engine {
                             RetryDisposition::Terminal => {
                                 return self.fail_turn(
                                     EngineError::ProviderSetup {
+                                        provider_code: error.responses_code().map(str::to_owned),
                                         attempt: retry_budget.retries_used() as u32,
                                         request_id: request_id.clone(),
                                         source: error.to_string(),
@@ -2755,9 +3276,18 @@ impl Engine {
                                     "error": error.to_string(),
                                 }),
                             )?;
+                            if !may_have_output
+                                && !cancellation.message_stop_requested()
+                                && seen_call_ids.len() == settled_calls
+                                && self.switch_after_refusal(&error, &mut emit)?
+                            {
+                                continue 'request;
+                            }
+                            may_have_output |= error.may_have_output_on_retry();
                             let Some(class) = error.retry_class() else {
                                 return self.fail_turn_with_artifacts(
                                     EngineError::ProviderStream {
+                                        provider_code: error.responses_code().map(str::to_owned),
                                         message: format!("provider stream failed: {error}"),
                                         classification: classify_provider_error(&error),
                                     },
@@ -2774,8 +3304,10 @@ impl Engine {
                                     &error.to_string(),
                                     class,
                                     error.stream_retry_billing_risk(),
+                                    error.retry_delay(class, retry_budget.retries_used()),
                                     &mut retry_budget,
-                                    !seen_call_ids.is_empty(),
+                                    error.effect_risk(seen_call_ids.len(), settled_calls),
+                                    false,
                                     cancellation,
                                     turn_id,
                                 )
@@ -2793,6 +3325,9 @@ impl Engine {
                                 RetryDisposition::Terminal => {
                                     return self.fail_turn_with_artifacts(
                                         EngineError::ProviderStream {
+                                            provider_code: error
+                                                .responses_code()
+                                                .map(str::to_owned),
                                             message: format!(
                                                 "provider stream failed after {} retries: {error}",
                                                 retry_budget.retries_used()
@@ -2809,9 +3344,17 @@ impl Engine {
                             }
                         }
                     };
+                    may_have_output = true;
                     if let ProviderEvent::Text(delta) = &provider_event {
                         iteration_text.push_str(delta);
                         text.push(delta);
+                        if self.subagent_depth > 0 && !delta.is_empty() {
+                            self.spool_child_delta(
+                                turn_id,
+                                "text",
+                                serde_json::json!({"text":delta}),
+                            )?;
+                        }
                         emit(EngineEvent::AssistantDelta {
                             text: delta.clone(),
                         });
@@ -2822,13 +3365,20 @@ impl Engine {
                         summary,
                     } = &provider_event
                     {
-                        thinking.push_str(text);
                         facts.thinking.push_str(text);
                         if signature.is_some() {
-                            thinking_signature = signature.clone();
                             facts.thinking_signature = signature.clone();
                         }
                         if *summary && !text.is_empty() {
+                            if self.subagent_depth > 0 {
+                                self.spool_child_delta(
+                                    turn_id,
+                                    "thinking",
+                                    serde_json::json!({
+                                        "summary":true,"response_id":request_id,"text":text
+                                    }),
+                                )?;
+                            }
                             emit(EngineEvent::ThinkingSummaryDelta {
                                 request_id: request_id.clone(),
                                 text: text.clone(),
@@ -2876,8 +3426,10 @@ impl Engine {
                                 message,
                                 RetryClass::Server,
                                 RetryBillingRisk::Unknown,
+                                RetryClass::Server.delay(retry_budget.retries_used()),
                                 &mut retry_budget,
                                 !seen_call_ids.is_empty(),
+                                false,
                                 cancellation,
                                 turn_id,
                             )
@@ -2979,11 +3531,67 @@ impl Engine {
                 if let Some(window) = self.context_window {
                     fields.insert("context_window".into(), Value::from(window));
                 }
+                if let Ok(protocol) = self.client.resolved_protocol(&self.model) {
+                    fields.insert("protocol".into(), Value::from(protocol.as_str()));
+                }
+                fields.insert(
+                    "route".into(),
+                    Value::from(self.client.route_fingerprint(&self.model)),
+                );
                 if let Some(usage) = attempt_context.observation() {
                     fields.insert(
                         "context_usage".into(),
                         serde_json::to_value(usage).expect("ContextUsage serializes to JSON"),
                     );
+                }
+                // Inclusive cache breakdowns (OpenAI/Gemini) cannot ride
+                // ContextUsage without double-counting; the normalized
+                // observation carries them separately, one per request_id.
+                if let Some(normalized) = attempt_context.observation_normalized() {
+                    fields.insert(
+                        "usage".into(),
+                        serde_json::to_value(normalized)
+                            .expect("NormalizedUsage serializes to JSON"),
+                    );
+                } else if attempt_context.normalized_suppressed() {
+                    fields.insert("usage_suppressed".into(), Value::Bool(true));
+                }
+                // Economic decision telemetry for THIS request's assembly
+                // (budget counters live in the volatile tail; this row is
+                // the durable record the next assemblies price against).
+                if let Some(pressure) = &economic_stats {
+                    if !pressure.rungs.is_empty() {
+                        fields.insert(
+                            "rungs".into(),
+                            serde_json::to_value(&pressure.rungs).expect("rungs serialize to JSON"),
+                        );
+                    }
+                    if let Some(target) = pressure.economic_target {
+                        let micro = &pressure.micro_compact;
+                        fields.insert(
+                            "economic".into(),
+                            serde_json::json!({
+                                "target": target,
+                                "protected_tokens": micro.economic_protected_tokens,
+                                "high": micro.economic_high_tokens,
+                                "low": micro.economic_low_tokens,
+                                "stable_tokens": micro.economic_stable_tokens,
+                                "candidate_tokens": micro.economic_candidate_tokens,
+                                "marginal_gain": micro.economic_marginal_gain,
+                                "minimum_gain": micro.economic_minimum_gain,
+                                "lost_suffix_tokens": micro.economic_lost_suffix_tokens,
+                                "cache_ratio": micro.economic_cache_ratio,
+                                "remaining_requests": micro.economic_remaining_requests,
+                                "decision": pressure.economic_decision,
+                                "physical_evicted_protected": micro.physical_evicted_protected,
+                                "final_tokens": pressure.final_tokens,
+                                "fits": pressure.fits,
+                                "static_floor_error": pressure.static_floor_error,
+                                "tools_hash": pressure.economic_tools_hash,
+                                "prefix_hash": pressure.economic_prefix_hash,
+                            }),
+                        );
+                    }
                 }
             }
             self.journal.emit("provider_done", done_fields)?;
@@ -3045,21 +3653,71 @@ impl Engine {
                     &mut emit,
                 );
             }
-            for call in &tool_calls {
-                if call.id.is_empty() || !seen_call_ids.insert(call.id.clone()) {
-                    return self.fail_turn_with_artifacts(
-                        EngineError::ToolCallIdentity {
-                            message: "missing or repeated tool call id; batch was not executed"
-                                .into(),
-                        },
-                        turn_id,
-                        &text.salvage,
-                        &facts,
-                        receipts,
+            // Validate atomically. A rejected prefix must never count as a
+            // dispatched call when checking for unsettled effects next time.
+            let mut batch_ids = HashSet::with_capacity(tool_calls.len());
+            if tool_calls.iter().any(|call| {
+                call.id.trim().is_empty()
+                    || seen_call_ids.contains_key(&call.id)
+                    || !batch_ids.insert(call.id.clone())
+            }) {
+                // Discard the whole batch. Distinguish broken correlation for
+                // new work from a replay of already dispatched intents. Neither
+                // is executable, but new work can be requested afresh once.
+                let can_replan = if self.subagent_depth == 0 {
+                    tool_calls.iter().any(|call| {
+                        !matches!(seen_call_ids.get(&call.id), Some(Some(prior))
+                            if prior == &crate::tools::model::canonical_intent_fingerprint(&call.name, &call.arguments))
+                    })
+                } else {
+                    self.effective_effects_scope() == EffectsScope::None
+                };
+                if can_replan
+                    && !identity_replanned
+                    && settled_calls > 0
+                    && seen_call_ids.len() == settled_calls
+                    && facts.artifacts.is_empty()
+                    && !cancellation.is_cancelled()
+                    && !cancellation.message_stop_requested()
+                    && budget
+                        .check(iteration.saturating_add(1), requests, started)
+                        .is_none()
+                {
+                    if !text.salvage.is_empty() || facts.has_retained_fact() {
+                        self.journal.emit(
+                            "assistant",
+                            terminal_assistant_fields(&text.salvage, turn_id, false, &facts),
+                        )?;
+                        if !text.salvage.is_empty() {
+                            self.messages.push(ChatMessage {
+                                role: "assistant".into(),
+                                content: text.salvage.clone(),
+                                ..Default::default()
+                            });
+                        }
+                        text.commit();
+                    }
+                    facts.commit();
+                    self.emit_note(
+                        "Discarded a batch with missing or repeated tool call IDs. Requesting a new plan once.",
                         &mut emit,
-                    );
+                    )?;
+                    identity_replanned = true;
+                    next_hint = Some("The last batch had missing or repeated tool call IDs. None of its calls ran. Use existing receipts, check for partial effects before retrying failed work and do not repeat completed actions. Request only remaining work with fresh unique IDs.".into());
+                    continue;
                 }
+                return self.fail_turn_with_artifacts(
+                    EngineError::ToolCallIdentity {
+                        message: "missing or repeated tool call id; batch was not executed".into(),
+                    },
+                    turn_id,
+                    &text.salvage,
+                    &facts,
+                    receipts,
+                    &mut emit,
+                );
             }
+            seen_call_ids.extend(batch_ids.into_iter().map(|id| (id, None)));
             if cancellation.message_stop_requested() {
                 let discarded = tool_calls
                     .iter()
@@ -3070,36 +3728,6 @@ impl Engine {
                 // partial assistant both derive from it (contract B1).
                 return self.cancel_turn_with_facts(
                     &text, &facts, turn_id, receipts, &mut emit, discarded,
-                );
-            }
-            // A-03 no-progress: an effect requested again with the SAME
-            // canonical arguments cannot change state. The step cap would end
-            // this turn later with a generic budget error, after paying for
-            // every intermediate request; this ends it with the reason.
-            if let Some(repeat) = no_progress.observe(
-                &tool_calls
-                    .iter()
-                    .map(|call| {
-                        let fingerprint = crate::tools::model::canonical_intent_fingerprint(
-                            &call.name,
-                            &call.arguments,
-                        );
-                        (call.name.clone(), fingerprint)
-                    })
-                    .collect::<Vec<_>>(),
-            ) {
-                return self.fail_turn_with_artifacts(
-                    EngineError::ContinuationExhausted {
-                        message: format!(
-                            "no progress: {} was requested again with identical arguments ({} times this turn); no state change is possible",
-                            repeat.tool, repeat.repeats
-                        ),
-                    },
-                    turn_id,
-                    &text.salvage,
-                    &facts,
-                    receipts,
-                    &mut emit,
                 );
             }
             if !tool_calls.is_empty() || matches!(finish_reason, Some(FinishReason::ToolCalls)) {
@@ -3126,7 +3754,7 @@ impl Engine {
                 self.client.bind_response_calls(&self.model, &tool_calls);
                 let mut batch_assistant = serde_json::json!({
                     "text":iteration_text,"turn_id":turn_id,"request_id":request_id,
-                    "thinking":thinking,"thinking_signature":thinking_signature,
+                    "thinking":facts.thinking,"thinking_signature":facts.thinking_signature,
                     "usage":facts.usage,"finish_metadata":finish_metadata,
                     "tool_calls":tool_calls.iter().map(|call| {
                         let mut entry=serde_json::Map::new();
@@ -3140,7 +3768,7 @@ impl Engine {
                             entry.insert("args_repaired".into(),Value::Bool(true));
                         }
                         if let Some(error)=&call.error {
-                            entry.insert("kern_error".into(),Value::String(error.clone()));
+                            entry.insert("kepik_error".into(),Value::String(error.clone()));
                         }
                         Value::Object(entry)
                     }).collect::<Vec<_>>(),
@@ -3160,6 +3788,7 @@ impl Engine {
                 text.commit();
                 facts.commit();
                 self.tool_host.prewarm_read_batch(&tool_calls);
+                let visible_text = !iteration_text.trim().is_empty();
                 self.messages.push(ChatMessage {
                     role: "assistant".into(),
                     content: iteration_text,
@@ -3176,19 +3805,28 @@ impl Engine {
                     ),
                     ..Default::default()
                 });
+                let mut settled_spawns = std::collections::VecDeque::new();
+                let mut readers_only = false;
+                let mut abort_siblings = false;
                 for call_index in 0..tool_calls.len() {
                     let call = &tool_calls[call_index];
                     // Message-stop between sibling dispatches (contract B2):
                     // no unstarted call may execute — not even reads — and
                     // each gets exactly one truthful not-executed receipt.
-                    if cancellation.is_cancelled() || cancellation.message_stop_requested() {
+                    if settled_spawns.is_empty()
+                        && (cancellation.is_cancelled() || cancellation.message_stop_requested())
+                    {
                         let discarded = tool_calls[call_index..]
                             .iter()
                             .map(|pending| pending.id.clone())
                             .collect::<Vec<_>>();
                         self.record_unexecuted_calls(
                             &tool_calls[call_index..],
-                            cancellation,
+                            if cancellation.is_cancelled() {
+                                "turn cancelled before this call"
+                            } else {
+                                "message stop requested before this call"
+                            },
                             turn_id,
                             &mut emit,
                             &mut receipts,
@@ -3198,14 +3836,70 @@ impl Engine {
                             &text, &facts, turn_id, receipts, &mut emit, discarded,
                         );
                     }
+                    // Count dispatches rather than the provider's proposed batch.
+                    // An earlier edit can change the inputs. A skipped sibling
+                    // must not spend any of the command's retry budget.
+                    let key = crate::tools::model::canonical_intent_fingerprint(
+                        &call.name,
+                        &call.arguments,
+                    );
+                    if let Some(repeat) = no_progress.observe(&call.name, &key) {
+                        let hint = no_progress.take_replan_hint(&repeat);
+                        settled_calls += self
+                            .record_unexecuted_calls(
+                                std::slice::from_ref(call),
+                                hint.as_deref()
+                                    .unwrap_or("no progress after repeated identical calls"),
+                                turn_id,
+                                &mut emit,
+                                &mut receipts,
+                            )
+                            .await?;
+                        settled_calls += self
+                            .record_unexecuted_calls(
+                                &tool_calls[call_index + 1..],
+                                "an earlier call was blocked for repetition",
+                                turn_id,
+                                &mut emit,
+                                &mut receipts,
+                            )
+                            .await?;
+                        if hint.is_some() {
+                            // All calls have receipts. Return through the usual
+                            // cancellation and budget checks before replanning.
+                            break;
+                        }
+                        return self.fail_turn_with_artifacts(
+                            EngineError::ContinuationExhausted {
+                                message: format!(
+                                    "no progress: {} was requested again with identical arguments ({} attempts)",
+                                    repeat.tool, repeat.repeats
+                                ),
+                            },
+                            turn_id,
+                            &text.salvage,
+                            &facts,
+                            receipts,
+                            &mut emit,
+                        );
+                    }
+                    if let Some(slot) = call
+                        .provider_id
+                        .as_ref()
+                        .and_then(|id| seen_call_ids.get_mut(id))
+                    {
+                        *slot = Some(key.clone());
+                    }
                     // B4(b2): a gated spawn is served by the engine itself (a
                     // nested child turn), not by the tool host, so the engine
                     // owns its `action`/`tool_result` rows. With the gate OFF
                     // the host keeps only its named refusal for the call.
                     let engine_spawn = call.name == "spawn" && self.subagents;
+                    let peer_send = self.peer.is_some() && call.name == subagent_messages::SEND;
                     if !self.tool_host.owns_receipts()
                         && self.tool_host.may_execute()
                         && !engine_spawn
+                        && !peer_send
                     {
                         self.journal.emit(
                             "action",
@@ -3218,8 +3912,21 @@ impl Engine {
                         )?;
                     }
                     let mut result = if engine_spawn {
-                        self.execute_spawn_call(call, turn_id, cancellation, &mut emit)
-                            .await?
+                        if settled_spawns.is_empty() {
+                            settled_spawns = self
+                                .execute_spawn_batch(
+                                    &tool_calls[call_index..],
+                                    turn_id,
+                                    cancellation,
+                                    &mut emit,
+                                )
+                                .await?;
+                        }
+                        settled_spawns
+                            .pop_front()
+                            .expect("a spawn batch contains its first call")
+                    } else if peer_send {
+                        self.send_peer_message(call, turn_id, &mut emit)?
                     } else {
                         self.tool_host.execute_cancellable(call, cancellation).await
                     };
@@ -3230,7 +3937,7 @@ impl Engine {
                     // next loop iteration's pre-dispatch check.
                     let cancelled_after_execution =
                         cancellation.is_cancelled() || cancellation.message_stop_requested();
-                    if !self.tool_host.owns_receipts() && !engine_spawn {
+                    if !self.tool_host.owns_receipts() && !engine_spawn && !peer_send {
                         // R2 (F.3): non-owning hosts do not run the serving
                         // boundary, so apply the same policy here BEFORE the
                         // journal emit and the model push. The seam's storage
@@ -3267,19 +3974,37 @@ impl Engine {
                     // action/receipt rows are already durable when control
                     // returns from a receipt-owning host).
                     receipts = receipts.saturating_add(1);
+                    if !matches!(
+                        result.status,
+                        crate::ToolStatus::Uncertain | crate::ToolStatus::Running
+                    ) {
+                        settled_calls += 1;
+                    }
                     self.observe_phase(&mut emit, TurnPhase::Execute, receipts)?;
-                    let abort_siblings = result.executed
-                        && result.status == crate::tools::ToolStatus::Failed
-                        && !matches!(
-                            result.error_kind,
-                            Some(
-                                crate::tools::ToolErrorKind::Arguments
-                                    | crate::tools::ToolErrorKind::Permission
-                                    | crate::tools::ToolErrorKind::Approval
-                                    | crate::tools::ToolErrorKind::Constraint
-                            )
-                        );
+                    if aborts_tool_batch(&result) {
+                        // Keep a barrier even after the next success. Never skip
+                        // over a writer to read what it was supposed to change.
+                        // Timeouts and unknown effects still stop the entire tail.
+                        let exited = call.name == "exec"
+                            && result.status == crate::ToolStatus::Failed
+                            && result.meta["exit_code"].as_i64().is_some_and(|c| c != 0)
+                            && result.meta["cancelled"] == false
+                            && result.meta["timed_out"] == false;
+                        if exited
+                            || independent_reader(call, self.tool_host.as_ref(), self.subagents)
+                        {
+                            readers_only = true;
+                        } else {
+                            abort_siblings = true;
+                        }
+                    }
+                    no_progress.after_result(&key, &result);
                     emit(EngineEvent::ToolResult(result));
+                    // Already-started siblings have real terminal receipts.
+                    // Drain them in provider order before skipping any later calls.
+                    if !settled_spawns.is_empty() {
+                        continue;
+                    }
                     if cancelled_after_execution {
                         if call_index + 1 < tool_calls.len() {
                             let discarded = tool_calls[call_index + 1..]
@@ -3288,7 +4013,11 @@ impl Engine {
                                 .collect::<Vec<_>>();
                             self.record_unexecuted_calls(
                                 &tool_calls[call_index + 1..],
-                                cancellation,
+                                if cancellation.is_cancelled() {
+                                    "turn cancelled before this call"
+                                } else {
+                                    "message stop requested before this call"
+                                },
                                 turn_id,
                                 &mut emit,
                                 &mut receipts,
@@ -3300,35 +4029,52 @@ impl Engine {
                         }
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                     }
-                    if abort_siblings {
-                        self.record_unexecuted_calls(
-                            &tool_calls[call_index + 1..],
-                            cancellation,
-                            turn_id,
-                            &mut emit,
-                            &mut receipts,
-                        )
-                        .await?;
+                    if call_index + 1 < tool_calls.len()
+                        && (abort_siblings
+                            || (readers_only
+                                && !independent_reader(
+                                    &tool_calls[call_index + 1],
+                                    self.tool_host.as_ref(),
+                                    self.subagents,
+                                )))
+                    {
+                        settled_calls += self
+                            .record_unexecuted_calls(
+                                &tool_calls[call_index + 1..],
+                                "sibling call failed; remaining calls aborted. Check the failure and any partial effects. Correct the cause or use another supported approach. Request only outstanding work, separating independent inspections from changes.",
+                                turn_id,
+                                &mut emit,
+                                &mut receipts,
+                            )
+                            .await?;
                         break;
                     }
                 }
+                next_hint = no_progress.finish_batch(visible_text);
                 continue;
             }
+            no_progress.reset_advice();
             if cancellation.message_stop_requested() {
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
+            // A note queued while the child was answering shares the normal
+            // continuation boundary and the same step, time and token caps.
             // Leave steering queued if no follow-up request can read it.
-            if budget
+            let can_continue = budget
                 .check(iteration.saturating_add(1), requests, started)
-                .is_none()
-                && self.steering_port.has_pending().await?
+                .is_none();
+            if (can_continue && self.steering_port.has_pending().await?)
+                || self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.pending_or_close(can_continue))
             {
                 let mut boundary_assistant = serde_json::json!({
                     "text": iteration_text,
                     "turn_id": turn_id,
                     "steer_boundary": true,
-                    "thinking": thinking,
-                    "thinking_signature": thinking_signature,
+                    "thinking": facts.thinking,
+                    "thinking_signature": facts.thinking_signature,
                     "usage": facts.usage,
                     "finish_metadata": finish_metadata,
                 });
@@ -3356,6 +4102,14 @@ impl Engine {
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                     }
                     SeamOutcome::Injected => continue,
+                    SeamOutcome::Empty
+                        if self
+                            .peer
+                            .as_ref()
+                            .is_some_and(|peer| peer.pending_or_close(true)) =>
+                    {
+                        continue
+                    }
                     // The pending item was edited away or cancelled between
                     // the hint and the claim. The steer-boundary assistant is
                     // already the durable final answer: end the turn without
@@ -3380,8 +4134,8 @@ impl Engine {
                     let mut review_assistant = serde_json::json!({
                         "text": iteration_text,
                         "turn_id": turn_id,
-                        "thinking": thinking,
-                        "thinking_signature": thinking_signature,
+                        "thinking": facts.thinking,
+                        "thinking_signature": facts.thinking_signature,
                         "usage": facts.usage,
                         "finish_metadata": finish_metadata,
                     });
@@ -3443,31 +4197,16 @@ impl Engine {
         // assistant turn.
         if !self.review.enabled {
             self.journal.refresh()?;
-            let honesty_events: Vec<crate::journal::JournalEvent> = self
-                .journal
-                .read_all()?
-                .iter()
-                .filter_map(|event| {
-                    event
-                        .to_value()
-                        .as_object()
-                        .cloned()
-                        .map(|fields| crate::journal::JournalEvent { fields })
-                })
-                .collect();
-            let evidence_fold = crate::quality::fold_session_evidence(&honesty_events);
-            let honesty_decision =
-                crate::quality::CompletionHonestyGate::evaluate_fold(&evidence_fold, &final_text);
+            let honesty_decision = crate::quality::CompletionHonestyGate::evaluate_turn(
+                &self.journal.evidence_events(),
+                &final_text,
+            );
             if !honesty_decision.is_not_applicable() {
-                if let crate::quality::CompletionHonestyOutcome::Unverified {
-                    downgraded_narrative,
-                    ..
-                } = &honesty_decision.outcome
-                {
-                    final_text = downgraded_narrative.clone();
-                    if !boundary_final {
-                        text.observed = downgraded_narrative.clone();
-                    }
+                if honesty_decision.stop_reason().is_some() {
+                    final_text = honesty_decision
+                        .effective_narrative(&final_text)
+                        .into_owned();
+                    text.observed.clone_from(&final_text);
                 }
                 if stop_reason == "done" {
                     if let Some(reason) = honesty_decision.stop_reason() {
@@ -3493,8 +4232,8 @@ impl Engine {
             let mut final_assistant = serde_json::json!({
                 "text": final_text,
                 "turn_id": turn_id,
-                "thinking": thinking,
-                "thinking_signature": thinking_signature,
+                "thinking": facts.thinking,
+                "thinking_signature": facts.thinking_signature,
                 "usage": facts.usage,
                 "finish_metadata": finish_metadata,
             });
@@ -3618,10 +4357,26 @@ impl Engine {
                 let plan = review::plan_attempts(1.0);
                 let mut errors: Vec<String> = Vec::new();
                 let mut outcome: Option<review::ReviewOutcome> = None;
+                // Set once a remote review attempt has actually started:
+                // a later cancellation (mid-call or during the backoff
+                // before a retry) journals `review_cancelled` so usage
+                // coverage can honestly report the unobserved spend. A
+                // cancellation before any engagement journals nothing.
+                let mut review_engaged = false;
                 for attempt in plan {
                     if !attempt.backoff.is_zero() {
+                        #[cfg(test)]
+                        if let Some(hook) = &self.seam_hook {
+                            hook("review_backoff", Some(&attempt.index.to_string()));
+                        }
                         tokio::select! {
                             _ = cancellation.now_cancelled() => {
+                                if review_engaged {
+                                    self.journal.emit(
+                                        "review_cancelled",
+                                        serde_json::json!({"outcome": "cancelled_after_engagement"}),
+                                    )?;
+                                }
                                 return Ok(ReviewFlow::Cancel);
                             }
                             _ = tokio::time::sleep(attempt.backoff) => {}
@@ -3648,6 +4403,11 @@ impl Engine {
                     };
                     match answer {
                         Ok(policy_answer) => {
+                            // A received answer is an engaged attempt even
+                            // when its verdict is unreadable: a cancellation
+                            // during the backoff before the next attempt
+                            // must still journal the coverage signal.
+                            review_engaged = true;
                             // Python folds review usage into the session
                             // counters; Rust has no session usage accumulator
                             // yet (recorded in-slice) — the fact is dropped,
@@ -3662,7 +4422,14 @@ impl Engine {
                             }
                         }
                         Err(error) => {
+                            review_engaged = review_engaged || error.engaged;
                             if error.cancelled {
+                                if review_engaged {
+                                    self.journal.emit(
+                                        "review_cancelled",
+                                        serde_json::json!({"outcome": "cancelled_after_engagement"}),
+                                    )?;
+                                }
                                 return Ok(ReviewFlow::Cancel);
                             }
                             errors.push(error.message);
@@ -3703,7 +4470,16 @@ impl Engine {
                                 outcome = review::merge_fresh_signal(&outcome, &fresh);
                             }
                         }
-                        Err(error) if error.cancelled => return Ok(ReviewFlow::Cancel),
+                        Err(error) if error.cancelled => {
+                            review_engaged = review_engaged || error.engaged;
+                            if review_engaged {
+                                self.journal.emit(
+                                    "review_cancelled",
+                                    serde_json::json!({"outcome": "cancelled_after_engagement"}),
+                                )?;
+                            }
+                            return Ok(ReviewFlow::Cancel);
+                        }
                         // Fail-open: an unreadable fresh answer adds nothing
                         // and costs nothing further (review.py:184-185).
                         Err(_) => {}
@@ -3891,6 +4667,7 @@ impl Engine {
                 hook(seam, Some(&grant.qid));
             }
             emit(EngineEvent::SteeringInjected {
+                event_n: user.n(),
                 qid: grant.qid,
                 text: grant.text,
                 seam: seam.into(),
@@ -3901,8 +4678,8 @@ impl Engine {
 
     /// One bounded retry decision shared by every provider failure stage
     /// (setup, mid-stream transport/stall, provider-reported error). The
-    /// budget is per turn and the effect-intent guard refuses a retry once a
-    /// tool has executed (re-running it would double effects).
+    /// budget is per turn. Only the inner provider loop can restart, with
+    /// the same prepared input, call identities and committed receipts.
     ///
     /// Journals the same `retry` row the setup path always wrote, with the
     /// actual stage and the conservative billing evidence. The caller owns
@@ -3914,22 +4691,31 @@ impl Engine {
         reason: &str,
         class: RetryClass,
         billing_risk: RetryBillingRisk,
+        delay: std::time::Duration,
         retry_budget: &mut RetryBudget,
         effect_intent: bool,
+        allow_setup_server_extra: bool,
         cancellation: &TurnCancellation,
         turn_id: &str,
     ) -> Result<RetryDisposition, EngineError> {
-        if !retry_budget.can_retry(effect_intent) {
+        let retry_number = if retry_budget.can_retry(effect_intent) {
+            retry_budget.claim().expect("retry budget checked")
+        } else if allow_setup_server_extra && class == RetryClass::Server && !effect_intent {
+            // Setup-stage gateway 5xx (e.g. HTTP 524) may recover past
+            // the shared turn budget; the stream stage never gets extras.
+            match retry_budget.claim_setup_server_extra() {
+                Some(number) => number,
+                None => return Ok(RetryDisposition::Terminal),
+            }
+        } else {
             return Ok(RetryDisposition::Terminal);
-        }
-        let retry_number = retry_budget.claim().expect("retry budget checked");
+        };
         #[cfg(test)]
         {
             // Keep the D1 test mirror of the live budget in sync with every
             // claim so `retry_budget()` reads the budget the turn actually used.
             self.turn_retry_budget = Some(*retry_budget);
         }
-        let delay = class.delay(retry_number);
         self.journal.emit(
             "retry",
             serde_json::json!({
@@ -3952,19 +4738,13 @@ impl Engine {
     async fn record_unexecuted_calls(
         &mut self,
         calls: &[ToolCall],
-        cancellation: &TurnCancellation,
+        reason: &str,
         turn_id: &str,
         emit: &mut impl FnMut(EngineEvent),
         receipts: &mut u64,
-    ) -> Result<(), EngineError> {
+    ) -> Result<usize, EngineError> {
+        let mut settled = 0;
         for call in calls {
-            let reason = if cancellation.is_cancelled() {
-                "turn cancelled before this call"
-            } else if cancellation.message_stop_requested() {
-                "message stop requested before this call"
-            } else {
-                "sibling call failed; remaining calls aborted"
-            };
             let mut result = self.tool_host.record_not_executed(call, reason)?;
             if !self.tool_host.owns_receipts() {
                 // R2 (F.3): same serving policy as the dispatch branch, so a
@@ -3998,9 +4778,18 @@ impl Engine {
             // sibling receipt observation on the Execute variant.
             *receipts = receipts.saturating_add(1);
             self.observe_phase(emit, TurnPhase::Execute, *receipts)?;
+            // Only a matching durable non-effect receipt settles a skip.
+            // Do not infer completion from an attempted host operation.
+            if result.status == crate::ToolStatus::NotExecuted
+                && !result.executed
+                && result.call_id == call.id
+                && result.name == call.name
+            {
+                settled += 1;
+            }
             emit(EngineEvent::ToolResult(result));
         }
-        Ok(())
+        Ok(settled)
     }
 
     fn record_provider_cancelled(
@@ -4207,15 +4996,21 @@ impl Engine {
             }
         }
         let message = error.terminal_text();
-        self.journal.emit(
-            "error",
-            serde_json::json!({
-                "stage": error.stage().as_str(),
-                "classification": error.classification().as_str(),
-                "text": message,
-                "turn_id": turn_id,
-            }),
-        )?;
+        let provider_code = match &error {
+            EngineError::ProviderSetup { provider_code, .. }
+            | EngineError::ProviderStream { provider_code, .. } => provider_code.clone(),
+            _ => None,
+        };
+        let mut terminal = serde_json::json!({
+            "stage": error.stage().as_str(),
+            "classification": error.classification().as_str(),
+            "text": message,
+            "turn_id": turn_id,
+        });
+        if let Some(code) = &provider_code {
+            terminal["provider_code"] = Value::String(code.clone());
+        }
+        self.journal.emit("error", terminal)?;
         // H1 observation: the terminal is decided; Closing precedes turn_end.
         self.observe_phase(emit, TurnPhase::Closing, receipts)?;
         self.journal.emit(
@@ -4224,6 +5019,7 @@ impl Engine {
         )?;
         emit(EngineEvent::Error {
             message: message.to_owned(),
+            provider_code,
         });
         emit(EngineEvent::TurnEnded {
             reason: "error".into(),

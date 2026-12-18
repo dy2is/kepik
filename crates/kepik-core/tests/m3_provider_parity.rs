@@ -296,7 +296,7 @@ async fn probe_marker_without_successful_finish_is_not_measured() {
         ) -> BoxFuture<'a, Result<ProviderStream, ProviderError>> {
             Box::pin(async {
                 let stream: ProviderStream = Box::pin(futures_util::stream::iter([Ok(
-                    ProviderEvent::Text("KERN-OK".into()),
+                    ProviderEvent::Text("KEPIK-OK".into()),
                 )]));
                 Ok(stream)
             })

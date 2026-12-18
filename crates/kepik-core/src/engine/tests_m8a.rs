@@ -981,6 +981,169 @@ async fn review_run_on_review_model_from_catalog_else_session_model() {
 // ---- 15. review rows are ordered before any continuation note --------------------
 
 #[tokio::test]
+async fn cancelled_engaged_review_journals_signal_and_marks_coverage_partial() {
+    // Both main responses carry COMPLETE usage, so coverage would be
+    // complete without the cancellation signal (no false positive).
+    let usage_frame = |prompt: u64, completion: u64| {
+        frame(json!({"choices":[{"delta":{},"finish_reason":"stop"}],
+                     "usage":{"prompt_tokens":prompt,"completion_tokens":completion,"total_tokens":prompt+completion}}))
+    };
+    let exec_body = {
+        let mut call = tool("e1", "exec", json!({"cmd": "echo hello"}));
+        call["index"] = json!(0);
+        frame(json!({"choices": [{"delta": {"tool_calls": [call]}}]}))
+            + &frame(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}))
+            + &usage_frame(100, 10)
+            + "data: [DONE]\n\n"
+    };
+    let answer_body = frame(json!({"choices": [{"delta": {"content": "done"}}]}))
+        + &usage_frame(120, 5)
+        + "data: [DONE]\n\n";
+    let main =
+        ScriptedProvider::start(vec![Response::sse(exec_body), Response::sse(answer_body)]).await;
+    let review = ScriptedProvider::start(vec![
+        review_contract("complete", "done", "").pause_after_events(1, Duration::from_secs(30))
+    ])
+    .await;
+    let mut harness = ReviewHarness::new(&main, &review, base_config(), None, None, "hello", 0);
+    let home_path = harness.home.path().to_owned();
+    let cancellation = TurnCancellation::default();
+    let token = cancellation.clone();
+    let task = tokio::spawn(async move {
+        harness
+            .engine
+            .chat_events_cancellable("inspect", &token, |_| {})
+            .await
+    });
+    review.wait_for_stream_pause().await;
+    cancellation.cancel();
+    let turn_result = timeout(DEADLINE, task)
+        .await
+        .expect("cancelled review turn deadline")
+        .expect("turn task join");
+    assert!(
+        turn_result.is_ok(),
+        "a cancelled review ends the turn through the standard cancellation path: {turn_result:?}"
+    );
+    let events = Journal::open_existing(&home_path, "engine-test")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(
+        events.iter().any(|e| e.kind() == Some("review_cancelled")),
+        "cancelling an engaged review journals the coverage signal"
+    );
+    let values: Vec<Value> = events.iter().map(|e| e.to_value()).collect();
+    let totals = super::observed_usage_totals(&values);
+    assert!(
+        totals.partial,
+        "cancelled engaged review marks observed coverage partial"
+    );
+    // Differential: removing ONLY the cancellation signal restores
+    // complete coverage on the same events (all main usages complete).
+    let without_signal: Vec<Value> = values
+        .iter()
+        .filter(|event| event.get("kind").and_then(Value::as_str) != Some("review_cancelled"))
+        .cloned()
+        .collect();
+    let totals_without = super::observed_usage_totals(&without_signal);
+    assert!(
+        !totals_without.partial,
+        "without the signal the same journal is fully covered: {totals_without:?}"
+    );
+    // No finish(): the paused review fixture is still sleeping; Drop
+    // aborts its task.
+}
+
+#[tokio::test]
+async fn cancelled_during_review_backoff_after_unreadable_verdict_journals_signal() {
+    // Both main responses carry COMPLETE usage (differential baseline).
+    let usage_frame = |prompt: u64, completion: u64| {
+        frame(json!({"choices":[{"delta":{},"finish_reason":"stop"}],
+                     "usage":{"prompt_tokens":prompt,"completion_tokens":completion,"total_tokens":prompt+completion}}))
+    };
+    let exec_body = {
+        let mut call = tool("e1", "exec", json!({"cmd": "echo hello"}));
+        call["index"] = json!(0);
+        frame(json!({"choices": [{"delta": {"tool_calls": [call]}}]}))
+            + &frame(json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}))
+            + &usage_frame(100, 10)
+            + "data: [DONE]\n\n"
+    };
+    let answer_body = frame(json!({"choices": [{"delta": {"content": "done"}}]}))
+        + &usage_frame(120, 5)
+        + "data: [DONE]\n\n";
+    let main =
+        ScriptedProvider::start(vec![Response::sse(exec_body), Response::sse(answer_body)]).await;
+    // First review answer is unreadable and completes immediately; the
+    // seam hook signals when the engine actually enters the backoff
+    // before attempt 2, so cancellation lands deterministically inside
+    // the backoff window (no sleep-based ordering).
+    let review = ScriptedProvider::start(vec![responses_answer("not json at all")]).await;
+    let mut config = base_config();
+    config.backoff_scale = 4.0;
+    let mut harness = ReviewHarness::new(&main, &review, config, None, None, "hello", 0);
+    let home_path = harness.home.path().to_owned();
+    let backoff_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_signal = backoff_entered.clone();
+    harness.engine.set_seam_hook(move |name, attempt| {
+        if name == "review_backoff" && attempt == Some("1") {
+            entered_signal.notify_one();
+        }
+    });
+    let cancellation = TurnCancellation::default();
+    let token = cancellation.clone();
+    let task = tokio::spawn(async move {
+        harness
+            .engine
+            .chat_events_cancellable("inspect", &token, |_| {})
+            .await
+    });
+    timeout(DEADLINE, backoff_entered.notified())
+        .await
+        .expect("engine entered the pre-retry backoff");
+    cancellation.cancel();
+    let turn_result = timeout(DEADLINE, task)
+        .await
+        .expect("cancelled backoff turn deadline")
+        .expect("turn task join");
+    assert!(
+        turn_result.is_ok(),
+        "cancellation during review backoff ends through the standard path: {turn_result:?}"
+    );
+    let bodies = review.finish().await;
+    assert_eq!(bodies.len(), 1, "exactly one review request was received");
+    let events = Journal::open_existing(&home_path, "engine-test")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let cancelled_rows: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("review_cancelled"))
+        .collect();
+    assert_eq!(
+        cancelled_rows.len(),
+        1,
+        "the unreadable-but-received verdict counts as engaged: exactly one signal"
+    );
+    let values: Vec<Value> = events.iter().map(|e| e.to_value()).collect();
+    assert!(
+        super::observed_usage_totals(&values).partial,
+        "with the signal, observed coverage is partial"
+    );
+    let without_signal: Vec<Value> = values
+        .iter()
+        .filter(|event| event.get("kind").and_then(Value::as_str) != Some("review_cancelled"))
+        .cloned()
+        .collect();
+    assert!(
+        !super::observed_usage_totals(&without_signal).partial,
+        "without the signal the same journal is fully covered"
+    );
+    let _ = main.finish().await;
+}
+
+#[tokio::test]
 async fn review_rows_are_ordered_before_any_continuation_note() {
     let main = ScriptedProvider::start(vec![
         exec_batch("echo hello"),

@@ -8,13 +8,13 @@ use std::future::Future;
 use std::time::Duration;
 
 use futures_util::{StreamExt, TryStreamExt};
-use kepik_core::engine_error::EngineError;
+use kepik_core::engine_error::{classify_provider_error, EngineError, ErrorClassification};
 use kepik_core::provider::{
     ChatMessage, ChatToolCall, FinishReason, ProjectedRequest, ProviderClient, ProviderError,
     ProviderEvent, ProviderProtocol, ProviderStream, RequestOptions, ResponsesFailureKind,
     WireLayout,
 };
-use kepik_core::{Engine, EngineEvent};
+use kepik_core::{recover_session, Engine, EngineEvent, RecoveryDisposition};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -355,6 +355,11 @@ async fn responses_failure_after_provisional_text_is_not_completion() {
             Some(USAGE_UNAVAILABLE),
         ),
         (
+            json!({"type": "error", "code": "rate_limit_exceeded"}),
+            ResponsesFailureKind::ErrorEvent,
+            Some("rate_limit_exceeded"),
+        ),
+        (
             json!({"type": "response.failed", "response": {
                 "status": "failed", "error": {"code": "never_display_opaque_value"}
             }}),
@@ -411,6 +416,12 @@ async fn responses_failure_after_provisional_text_is_not_completion() {
                 };
                 assert!(error.retry_class().is_none());
                 assert_eq!(error.http_status(), None);
+                let expected = match code {
+                    Some(USAGE_LIMIT | "rate_limit_exceeded") => ErrorClassification::RateLimit,
+                    Some(USAGE_UNAVAILABLE) => ErrorClassification::Server,
+                    _ => ErrorClassification::Unknown,
+                };
+                assert_eq!(classify_provider_error(&error), expected);
                 assert_safe_failure_diagnostic(&error);
                 let ProviderError::Responses(failure) = error else {
                     unreachable!()
@@ -446,6 +457,22 @@ async fn responses_pre_stream_failures_keep_only_checked_metadata() {
             }}),
             Some("subscription_sharing_user_not_eligible"),
             "x-request-id: req_fixture_http\r\nx-request-id: req_fixture_another\r\n",
+            None,
+        ),
+        (
+            "403 Forbidden",
+            403,
+            json!({"error": {"code": "server_error"}}),
+            Some("server_error"),
+            "",
+            None,
+        ),
+        (
+            "500 Internal Server Error",
+            500,
+            json!({"error": {"code": "server_error"}}),
+            Some("server_error"),
+            "",
             None,
         ),
         (
@@ -493,7 +520,17 @@ async fn responses_pre_stream_failures_keep_only_checked_metadata() {
                     panic!("expected HTTP {status} without opening a stream");
                 };
                 assert_eq!(error.http_status(), Some(status));
-                assert_eq!(error.retry_class().is_some(), matches!(status, 429 | 503));
+                // A decoded plan limit is terminal, even on a 429.
+                assert_eq!(
+                    error.retry_class().is_some(),
+                    matches!(status, 429 | 500 | 503) && code != Some(USAGE_LIMIT)
+                );
+                let expected = match status {
+                    429 => ErrorClassification::RateLimit,
+                    500..=599 => ErrorClassification::Server,
+                    _ => ErrorClassification::Content,
+                };
+                assert_eq!(classify_provider_error(&error), expected);
                 assert_safe_failure_diagnostic(&error);
                 let ProviderError::Responses(failure) = error else {
                     unreachable!()
@@ -505,6 +542,66 @@ async fn responses_pre_stream_failures_keep_only_checked_metadata() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn server_retry_then_silent_usage_limit_is_a_closed_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = stateless_client(listener.local_addr().unwrap());
+    let serve = async {
+        let failures = [
+            (
+                "500 Internal Server Error",
+                "application/json",
+                json!({"error":{"code":"server_error"}}).to_string(),
+            ),
+            (
+                "200 OK",
+                "text/event-stream",
+                sse([json!({"type":"error","code":USAGE_LIMIT})]),
+            ),
+        ];
+        for (status, mime, body) in failures {
+            let mut socket = read_request(listener.accept().await.unwrap().0).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    };
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let state = root.path().join("state");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut engine =
+        Engine::new_with_workspace_and_provider(&state, "quota", workspace, client, MODEL).unwrap();
+    let mut events = Vec::new();
+    let error = timeout(Duration::from_secs(5), async {
+        let ((), result) = tokio::join!(
+            serve,
+            engine.chat_events("Fixture input", |event| events.push(event))
+        );
+        result.unwrap_err()
+    })
+    .await
+    .expect("the usage limit must not trigger another dispatch");
+    assert_eq!(error.classification(), ErrorClassification::RateLimit);
+    assert!(matches!(
+        error,
+        EngineError::ProviderStream { provider_code: Some(code), .. } if code == USAGE_LIMIT
+    ));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        EngineEvent::AssistantCommitted { .. } | EngineEvent::AssistantDelta { .. }
+    )));
+    let recovered = recover_session(&state, "quota").unwrap();
+    assert_eq!(recovered.retry_count, 1);
+    assert_eq!(recovered.provider_attempts.len(), 2);
+    assert_eq!(recovered.disposition, RecoveryDisposition::Failed);
+    assert!(!recovered.requires_operator_review());
+    assert!(!recovered.can_resume_without_repeating_effects());
 }
 
 #[tokio::test]
@@ -562,13 +659,20 @@ async fn engine_responses_usage_limit_ends_once_without_retry_or_commit() {
                 .await
                 .expect_err("the provisional answer must not succeed");
             assert!(matches!(&error, EngineError::ProviderStream { .. }));
+            assert_eq!(error.classification(), ErrorClassification::RateLimit);
             let message = error.terminal_text();
             assert!(message.contains(USAGE_LIMIT));
             assert_safe_diagnostic(message);
             let public_errors: Vec<_> = emitted
                 .iter()
                 .filter_map(|event| match event {
-                    EngineEvent::Error { message } => Some(message.as_str()),
+                    EngineEvent::Error {
+                        message,
+                        provider_code,
+                    } => {
+                        assert_eq!(provider_code.as_deref(), Some(USAGE_LIMIT));
+                        Some(message.as_str())
+                    }
                     _ => None,
                 })
                 .collect();
@@ -606,11 +710,17 @@ async fn engine_responses_usage_limit_ends_once_without_retry_or_commit() {
             assert_eq!(partial["partial"], true);
             let [terminal]: [&Value; 1] = of_kind("error").try_into().expect("one error terminal");
             assert_eq!(terminal["stage"], "stream");
+            assert_eq!(terminal["classification"], "rate_limit");
+            assert_eq!(terminal["provider_code"], USAGE_LIMIT);
             assert_eq!(terminal["text"], message);
             let [end]: [&Value; 1] = of_kind("turn_end").try_into().expect("one turn closure");
             assert_eq!(end["reason"], "error");
             assert_eq!(end["turn_id"], terminal["turn_id"]);
             assert_eq!(end["turn_id"], partial["turn_id"]);
+            let recovered = recover_session(&state, SESSION).unwrap();
+            assert_eq!(recovered.disposition, RecoveryDisposition::Failed);
+            assert!(!recovered.requires_operator_review());
+            assert!(!recovered.can_resume_without_repeating_effects());
         },
     )
     .await;

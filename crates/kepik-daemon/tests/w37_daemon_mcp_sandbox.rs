@@ -28,7 +28,17 @@ impl Drop for DaemonChild {
 
 fn spawn_daemon(exec_net: Option<&str>) -> DaemonChild {
     let home = tempfile::tempdir().expect("temporary daemon home");
-    let mut command = Command::new(BIN);
+    // Cross-compiled tests have a build-host path embedded by Cargo.
+    // Run the paired executable from the test bundle on native Windows.
+    let mut command = if cfg!(windows) && !std::path::Path::new(BIN).is_absolute() {
+        Command::new(
+            std::env::current_exe()
+                .unwrap()
+                .with_file_name("kepik-daemon.exe"),
+        )
+    } else {
+        Command::new(BIN)
+    };
     command
         .env_clear()
         .env("HOME", home.path())
@@ -39,6 +49,24 @@ fn spawn_daemon(exec_net: Option<&str>) -> DaemonChild {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        // Windows desktop daemons shut down when their owner's pipe closes.
+        let workspace = home.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        command
+            .current_dir(workspace)
+            .env("KEPIK_DESKTOP_PIPE", "1")
+            .env("KEPIK_EFFECTS", "project")
+            .env("KEPIK_READ_ONLY_SLICE", "0")
+            .env("KEPIK_BASE_URL", "http://127.0.0.1:1/v1")
+            .stdin(Stdio::piped());
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
     if let Some(value) = exec_net {
         command.env("KEPIK_EXEC_NET", value);
     } else {
@@ -83,10 +111,14 @@ fn wait_for_ready(child: &mut Child) -> Vec<String> {
 }
 
 fn interrupt_and_wait(child: &mut Child) -> std::process::ExitStatus {
+    #[cfg(windows)]
+    drop(child.stdin.take().expect("desktop lifetime pipe"));
+    #[cfg(not(windows))]
     let status = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()
         .expect("send SIGINT to daemon");
+    #[cfg(not(windows))]
     assert!(status.success(), "could not send SIGINT to daemon");
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
@@ -238,9 +270,36 @@ async fn capabilities_report_declares_mcp_disabled_and_resolved_sandbox() {
         "MCP stdio mounts are not enabled in this build"
     );
     assert_eq!(report["sandbox"]["network"], "isolated");
-    assert_eq!(report["sandbox"]["kind"], "bubblewrap");
-    assert_eq!(
-        report["sandbox"]["reason"],
-        "daemon effects remain quarantined until M6 gates pass"
+    let kind = if cfg!(windows) {
+        "windows_mxc"
+    } else if cfg!(target_os = "linux") {
+        "bubblewrap"
+    } else {
+        "unsupported"
+    };
+    assert_eq!(report["sandbox"]["kind"], kind);
+    assert_eq!(report["effects_posture"], "off");
+    assert_eq!(report["effectful_tools_enabled"], false);
+    assert!(!report["enabled_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|name| name == "exec"));
+    assert_eq!(report["sandbox"]["reason"], "No command capability granted");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_full_network_starts_and_reports_full() {
+    // MXC may be unavailable on an unqualified host; the daemon must
+    // still start (sandbox status reports availability separately) and
+    // truthfully report the resolved Full mode.
+    let mut daemon = spawn_daemon(Some("full"));
+    let lines = wait_for_ready(&mut daemon.child);
+    assert!(
+        lines.iter().any(|line| line.contains("network=Full")),
+        "startup log must report network=Full: {lines:?}"
     );
+    let status = interrupt_and_wait(&mut daemon.child);
+    assert!(status.success(), "daemon shutdown status: {status}");
 }

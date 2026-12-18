@@ -423,6 +423,12 @@ impl Journal {
         Ok(self.events.clone())
     }
 
+    /// Borrow the active projection for receipt lookups without duplicating
+    /// every previous conversation message and tool payload.
+    pub fn events(&self) -> &[JournalEvent] {
+        &self.events
+    }
+
     /// Consume the loaded projection without deep-cloning its events during
     /// a read-only scan. This performs no disk I/O or implicit refresh.
     pub fn into_events(self) -> Vec<JournalEvent> {
@@ -483,12 +489,17 @@ impl Journal {
     }
 
     pub fn meta(&self) -> Map<String, Value> {
+        Self::prefix_meta(&self.events)
+    }
+
+    fn prefix_meta(events: &[JournalEvent]) -> Map<String, Value> {
         let mut meta = Map::new();
-        for event in &self.events {
+        for event in events {
             if event.kind() == Some("meta") {
                 for (key, value) in &event.fields {
-                    if key != "n" && key != "ts" && key != "kind" {
-                        if matches!(key.as_str(), "connection" | "connection_identity")
+                    // Retired account fingerprints stay in original events only.
+                    if !matches!(key.as_str(), "n" | "ts" | "kind" | "connection_identity") {
+                        if key == "connection"
                             && value.is_null()
                             && event.get("model_switch") == Some(&Value::Bool(true))
                         {
@@ -504,9 +515,10 @@ impl Journal {
     }
 
     /// Only the first durable record can declare dialogue without a project.
-    /// A later model change may never rebind it to a directory.
+    /// Only an explicit paired model switch can replace a pinned route.
+    /// No later event can grant directory access.
     pub fn is_folderless(&self) -> io::Result<bool> {
-        let mut folderless = false;
+        let mut chat = None;
         for (index, event) in self.events.iter().enumerate() {
             if event.kind() != Some("meta") {
                 continue;
@@ -521,17 +533,44 @@ impl Journal {
                         "Invalid chat scope.",
                     ));
                 }
-                folderless = true;
-            } else if event.get("cwd") == Some(&Value::Null)
-                || (folderless && event.get("cwd").is_some())
-            {
+                chat = Some(event);
+            } else if let Some(first) = chat {
+                if event.get("model_switch") == Some(&Value::Bool(true)) {
+                    if event.get("cwd").is_some()
+                        || !event
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                        || !event.get("connection").is_some_and(|v| {
+                            v.is_null() || v.as_str().is_some_and(|s| !s.is_empty())
+                        })
+                    {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "Invalid model switch.",
+                        ));
+                    }
+                    chat = Some(event);
+                    continue;
+                }
+                let changed = |key| event.get(key).is_some_and(|v| first.get(key) != Some(v));
+                if event.get("cwd").is_some()
+                    || changed("connection")
+                    || (first.get("connection").is_some_and(|v| !v.is_null()) && changed("model"))
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Chat scope changed.",
+                    ));
+                }
+            } else if event.get("cwd") == Some(&Value::Null) {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "Chat scope changed.",
                 ));
             }
         }
-        Ok(folderless)
+        Ok(chat.is_some())
     }
 
     pub fn turn_is_open(&self) -> bool {
@@ -1625,7 +1664,7 @@ impl Journal {
         meta.retain(|key, _| {
             matches!(
                 key.as_str(),
-                "model" | "title" | "connection" | "connection_identity" | "reasoning_effort"
+                "model" | "title" | "connection" | "reasoning_effort"
             )
         });
         meta.insert("parent".into(), Value::from(source));
@@ -1750,16 +1789,7 @@ impl Journal {
         // The oracle emits model=null and loses the session model on fork;
         // carrying it keeps a forked session resumable on the parent's exact
         // model. `parent`/`cwd` are then re-asserted for the child lineage.
-        let mut metadata = Map::new();
-        for event in &self.events[..upto] {
-            if event.kind() == Some("meta") {
-                for (key, value) in &event.fields {
-                    if key != "n" && key != "ts" && key != "kind" {
-                        metadata.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-        }
+        let mut metadata = Self::prefix_meta(&self.events[..upto]);
         metadata.remove("continued_from");
         metadata.remove("continued_event_count");
         if self.is_folderless()? {
@@ -2537,7 +2567,7 @@ mod tests {
             .unwrap();
         let events = journal.read_all().unwrap();
         let text = events[0].get("text").unwrap().as_str().unwrap();
-        assert_eq!(text, "leak [redacted-by-kern]");
+        assert_eq!(text, "leak [redacted-by-kepik]");
     }
 
     #[test]
@@ -3618,6 +3648,15 @@ mod tests {
         )
         .unwrap();
         parent
+            .emit(
+                "meta",
+                serde_json::json!({
+                    "connection": "chatgpt", "connection_identity": "legacy"
+                }),
+            )
+            .unwrap();
+        assert!(!parent.meta().contains_key("connection_identity"));
+        parent
             .emit("user", serde_json::json!({"text":"first"}))
             .unwrap();
         parent
@@ -3634,6 +3673,11 @@ mod tests {
         );
         let events = child.read_all().unwrap();
         assert_eq!(events[0].kind(), Some("meta"));
+        assert_eq!(
+            events[0].get("connection").and_then(Value::as_str),
+            Some("chatgpt")
+        );
+        assert!(events[0].get("connection_identity").is_none());
         assert_eq!(
             events[0].get("model"),
             Some(&Value::String("fixture-model".into()))

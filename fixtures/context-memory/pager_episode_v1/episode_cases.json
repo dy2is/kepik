@@ -147,7 +147,7 @@
    "end": 16,
    "cap": 24,
    "event_count": 16,
-   "body": "0 meta: \n1 objective: edge digest probe\n2 user: \n3 note:  spaced note \n4 tool_result [succeeded] exec: REAL TEXT\n5 assistant: calls None,5\n6 action ?: cmd=x\n7 tool_result [ok] None: first line\n8 task[upsert]: t1=active; None=?\n9 attempt a1 exec: worked x2  why\n10 constraint_fired:  never do x \n11 assistant: step 1\n12 assistant: step 2\n13 assistant: step 3\n14 assistant: step 4\n15 assistant: step 5",
+   "body": "1 objective: edge digest probe\n2 user: \n3 note:  spaced note \n4 tool_result [succeeded] exec: REAL TEXT\n5 assistant: calls None,5\n6 action ?: cmd=x\n7 tool_result [ok] None: first line\n8 task[upsert]: t1=active; None=?\n9 attempt a1 exec: worked x2  why\n10 constraint_fired:  never do x \n11 assistant: step 1\n12 assistant: step 2\n13 assistant: step 3\n14 assistant: step 4\n15 assistant: step 5",
    "ledger": {
     "goal": "edge digest probe",
     "decisions": [],
@@ -304,7 +304,7 @@
    "end": 16,
    "cap": 4,
    "event_count": 16,
-   "body": "0 meta: \n1 objective: edge digest probe\n2 user: \n3 note:  spaced note \n... (12 further events elided; full journal at the episode source path)",
+   "body": "1 objective: edge digest probe\n2 user: \n3 note:  spaced note \n10 constraint_fired:  never do x \n... (12 further events elided; full journal at the episode source path)",
    "ledger": {
     "goal": "edge digest probe",
     "decisions": [],
@@ -461,7 +461,7 @@
    "end": 16,
    "cap": 0,
    "event_count": 16,
-   "body": "0 meta: \n1 objective: edge digest probe\n2 user: \n3 note:  spaced note \n... (12 further events elided; full journal at the episode source path)",
+   "body": "1 objective: edge digest probe\n2 user: \n3 note:  spaced note \n10 constraint_fired:  never do x \n... (12 further events elided; full journal at the episode source path)",
    "ledger": {
     "goal": "edge digest probe",
     "decisions": [],

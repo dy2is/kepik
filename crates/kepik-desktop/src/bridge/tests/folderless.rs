@@ -85,7 +85,13 @@ fn folderless_launch_removes_ambient_grants_and_refuses_older_daemons() {
         .env("KEPIK_CONTEXT_SPINE", "on")
         .env("KEPIK_EXEC_NET", "full")
         .env("KEPIK_TOOLS", "read");
-    configure(&mut command, None, "pair");
+    configure(
+        &mut command,
+        None,
+        "pair",
+        Some(OsStr::new("1")),
+        Some(OsStr::new("full")),
+    );
     let cmd = command.as_std();
     assert!(cmd.get_current_dir().is_none());
     let env = |name: &str| {
@@ -114,18 +120,125 @@ fn folderless_launch_removes_ambient_grants_and_refuses_older_daemons() {
         "effects_workspace":null,"effectful_tools_enabled":false,"tools":[],
         "deepthink":{"enabled":false},"mcp":{"enabled":false,"http_servers":[]}
     });
-    assert!(!scope_matches(&report, true));
+    assert!(!scope_matches(&report, true, AccessLevel::Project));
     report["folderless"] = json!(true);
-    assert!(scope_matches(&report, true));
-    assert!(!scope_matches(&report, false));
+    assert!(scope_matches(&report, true, AccessLevel::Project));
+    assert!(!scope_matches(&report, false, AccessLevel::Project));
+    // A machine-scope daemon is only in scope when the operator opted in.
+    let mut machine_report = json!({"folderless":false,"effects_posture":"machine"});
+    assert!(scope_matches(&machine_report, false, AccessLevel::Machine));
+    assert!(!scope_matches(&machine_report, false, AccessLevel::Project));
+    machine_report["effects_posture"] = json!("project");
+    assert!(scope_matches(&machine_report, false, AccessLevel::Project));
+    assert!(!scope_matches(&machine_report, false, AccessLevel::Machine));
+    // Effects off alone does not establish a paired read-only grant.
+    machine_report["effects_posture"] = json!("off");
+    assert!(!scope_matches(
+        &machine_report,
+        false,
+        AccessLevel::ReadOnly
+    ));
+    assert!(!scope_matches(&machine_report, false, AccessLevel::Project));
     report["enabled_tools"] = json!(["read"]);
-    assert!(!scope_matches(&report, true));
+    assert!(!scope_matches(&report, true, AccessLevel::Project));
     report["enabled_tools"] = json!([]);
     report["effects_workspace"] = json!(".");
-    assert!(!scope_matches(&report, true));
+    assert!(!scope_matches(&report, true, AccessLevel::Project));
     report["effects_workspace"] = Value::Null;
     report["mcp"]["http_servers"] = json!(["external"]);
-    assert!(!scope_matches(&report, true));
+    assert!(!scope_matches(&report, true, AccessLevel::Project));
+}
+
+#[test]
+fn managed_project_honors_an_explicit_network_choice_only() {
+    // Computing this name is lexical. Never create or open a real chat.
+    let data = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    }
+    .unwrap();
+    let project = data.join("Kepik/Conversations/0123456789abcdef0123456789abcdef");
+    assert!(crate::spaces::managed(&project));
+    for (choice, expected) in [
+        (None, "isolated"),
+        (Some(false), "isolated"),
+        (Some(true), "full"),
+    ] {
+        let mut command = Command::new("unused");
+        configure_with_scope(
+            &mut command,
+            Some(&project),
+            "pair",
+            None,
+            Some(OsStr::new("full")),
+            LaunchPrefs {
+                exec_net_full: choice,
+                ..Default::default()
+            },
+        );
+        let network = command
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == "KEPIK_EXEC_NET").then_some(v).flatten());
+        assert_eq!(network, Some(OsStr::new(expected)), "{choice:?}");
+    }
+}
+
+#[test]
+fn project_launch_env_selects_machine_posture_only_when_requested() {
+    let project = Path::new("project");
+    let mut machine = Command::new("unused");
+    configure_with_scope(
+        &mut machine,
+        Some(project),
+        "pair",
+        None,
+        None,
+        LaunchPrefs {
+            access: AccessLevel::Machine,
+            ..Default::default()
+        },
+    );
+    fn env_of(cmd: &Command, name: &str) -> Option<std::ffi::OsString> {
+        cmd.as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == name).then_some(v).flatten().map(|s| s.to_owned()))
+    }
+    assert_eq!(env_of(&machine, "KEPIK_EFFECTS").unwrap(), "machine");
+    assert!(env_of(&machine, "KEPIK_EFFECTS_WORKSPACE").is_none());
+
+    let mut plain = Command::new("unused");
+    configure_with_scope(
+        &mut plain,
+        Some(project),
+        "pair",
+        None,
+        None,
+        LaunchPrefs {
+            access: AccessLevel::Project,
+            ..Default::default()
+        },
+    );
+    assert_eq!(env_of(&plain, "KEPIK_EFFECTS").unwrap(), "project");
+
+    let mut readonly = Command::new("unused");
+    configure_with_scope(
+        &mut readonly,
+        Some(project),
+        "pair",
+        None,
+        None,
+        LaunchPrefs {
+            access: AccessLevel::ReadOnly,
+            ..Default::default()
+        },
+    );
+    assert_eq!(env_of(&readonly, "KEPIK_EFFECTS").unwrap(), "off");
+    assert_eq!(env_of(&readonly, "KEPIK_TOOLS").unwrap(), "read");
+    assert_eq!(env_of(&readonly, "KEPIK_READ_ONLY_SLICE").unwrap(), "1");
 }
 
 #[test]
@@ -308,11 +421,22 @@ fn owned_daemon_folderless_recovery_after_a_dropped_turn() {
     let (mut child, _wire, _open_request, sid) = runtime.block_on(async {
         timeout(Duration::from_secs(35), async {
             let mut command = test_command(home.path());
-            configure(&mut command, None, "crash-fixture");
+            configure(
+                &mut command,
+                None,
+                "crash-fixture",
+                Some(OsStr::new("1")),
+                Some(OsStr::new("full")),
+            );
             let mut child = command.env("KEPIK_BASE_URL", url).spawn().unwrap();
-            let mut socket = handshake(child.stdout.take().unwrap(), None, "crash-fixture")
-                .await
-                .unwrap();
+            let mut socket = handshake(
+                child.stdout.take().unwrap(),
+                None,
+                "crash-fixture",
+                LaunchScope::default(),
+            )
+            .await
+            .unwrap();
             let mut created = probe(
                 &mut socket,
                 "new",

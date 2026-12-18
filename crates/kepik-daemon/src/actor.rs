@@ -12,7 +12,7 @@ use crate::wire::{
     SubagentWireEvent,
 };
 use kepik_core::tools::registry::EffectsScope;
-use kepik_core::{steering_validation, Journal, TurnCancellation, MAX_STEERING_ITEMS};
+use kepik_core::{steering_validation, EngineEvent, Journal, TurnCancellation, MAX_STEERING_ITEMS};
 use kepik_types::{
     normalize_lease_prefix, GateKind, SteeringSeam, SubagentProgressEvent, SubagentReportEnvelope,
     SubagentSpawnEvent, SubagentSteerAction, SubagentSteerEvent, SwarmBudget, TerritoryLease,
@@ -38,6 +38,17 @@ pub(crate) struct SessionActorHandle {
 pub(crate) enum SessionActorCommand {
     Chat {
         prompt: String,
+        /// Operator-chosen model switch applied atomically before the
+        /// chat starts (operator override lane only; plain chat is None).
+        /// One-shot: the previous model is restored when the turn ends.
+        model: Option<String>,
+        /// Closed turn the operator override targets. The actor
+        /// revalidates latest-closed + not-yet-overridden inside its
+        /// loop before any model switch or spawn.
+        override_target: Option<String>,
+        /// Daemon-minted one-shot submission id. A repeat of an id this
+        /// actor already accepted is refused, never respent.
+        submission_id: Option<String>,
         response: oneshot::Sender<io::Result<Value>>,
     },
     Interrupt {
@@ -80,20 +91,22 @@ pub(crate) enum SessionActorCommand {
     },
     SetModel {
         model: String,
-        provider: Option<(String, Value)>,
+        provider: Option<String>,
         response: oneshot::Sender<io::Result<Value>>,
     },
     /// Explicit operator decision that settles the session's current
     /// recovery facts. Never replays a provider request or effect. Every
     /// in-doubt `write`/`edit` must carry one decision; silence is refused.
     Recover {
+        expected_last_event_n: Option<u64>,
         reason: String,
         settlements: BTreeMap<String, kepik_core::tools::receipt::SettlementDecision>,
-        expected: Option<(String, u64)>,
+        expected_chat: Option<(String, u64)>,
         response: oneshot::Sender<io::Result<Value>>,
     },
     TurnFinished {
         run_id: u64,
+        publication: Option<TurnPublication>,
     },
     /// Graceful daemon shutdown for this session. A live cooperative turn is
     /// cancelled (so the engine writes its own durable terminal), queued
@@ -193,6 +206,10 @@ pub(crate) enum SessionActorCommand {
         persist_terminal: bool,
         response: oneshot::Sender<io::Result<()>>,
     },
+    ShutdownIfIdle {
+        ack: oneshot::Sender<bool>,
+    },
+    #[cfg(test)]
     Shutdown {
         ack: oneshot::Sender<()>,
     },
@@ -692,6 +709,14 @@ pub(crate) struct SessionActor {
     pub(crate) deepthink: DeepThinkActorState,
     pub(crate) next_run_id: u64,
     pub(crate) promotion_suppressed: bool,
+    /// A user retry after a usage limit must not consume the pending queue
+    /// at seam A before the provider has even answered the retry.
+    quota_retry_run: Option<u64>,
+    /// (model, reasoning_effort) to restore when an override turn
+    /// finishes (one-shot switch).
+    pub(crate) override_restore_model: Option<(String, Option<String>)>,
+    /// Accepted override submission ids for this actor generation.
+    pub(crate) override_submissions: std::collections::HashSet<String>,
 }
 
 pub(crate) struct ActiveTurn {
@@ -809,10 +834,44 @@ pub(crate) struct RunningFlagGuard {
     running: Arc<AtomicBool>,
 }
 
+/// Handoff after the worker has released its journal lease. Only the actor
+/// knows when its running slot and one-shot model selection are clear.
+pub(crate) struct TurnPublication {
+    guard: RunningFlagGuard,
+    events: Vec<EngineEvent>,
+    published: oneshot::Sender<()>,
+}
+
 impl RunningFlagGuard {
-    fn new(running: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(running: Arc<AtomicBool>) -> Self {
         running.store(true, Ordering::Release);
         Self { running }
+    }
+
+    pub(crate) async fn finish(
+        self,
+        sender: &mpsc::Sender<SessionActorCommand>,
+        run_id: u64,
+        events: Vec<EngineEvent>,
+    ) {
+        // Keep the worker alive until the actor takes its slot. Otherwise a
+        // new chat could reap the worker and overtake the pending terminal.
+        let (published, wait) = oneshot::channel();
+        let publication = TurnPublication {
+            guard: self,
+            events,
+            published,
+        };
+        if sender
+            .send(SessionActorCommand::TurnFinished {
+                run_id,
+                publication: Some(publication),
+            })
+            .await
+            .is_ok()
+        {
+            let _ = wait.await;
+        }
     }
 }
 
@@ -853,6 +912,32 @@ async fn chat_ack(
     }
 }
 
+/// Inspect only the terminal error of the latest recovered turn. Attempt
+/// errors, transient throttling, and errors in older turns do not pause work.
+fn ended_at_usage_limit(
+    events: &[kepik_core::journal::JournalEvent],
+    recovery: &kepik_core::RecoverySummary,
+) -> bool {
+    let (Some(id), Some(start), Some(end)) = (
+        recovery.turn_id.as_deref(),
+        recovery.turn_start_n,
+        recovery.terminal_event_n,
+    ) else {
+        return false;
+    };
+    let mut turn = events
+        .iter()
+        .rev()
+        .take_while(|row| row.n() != Some(start))
+        .filter(|row| row.get("turn_id").and_then(Value::as_str) == Some(id));
+    turn.find(|row| row.n() == Some(end))
+        .is_some_and(|row| row.get("reason").and_then(Value::as_str) == Some("error"))
+        && turn
+            .find(|row| row.kind() == Some("error"))
+            .and_then(|row| row.get("provider_code")?.as_str())
+            .is_some_and(kepik_types::is_provider_usage_limit)
+}
+
 impl SessionActor {
     pub(crate) fn new(
         daemon: Daemon,
@@ -878,6 +963,9 @@ impl SessionActor {
             deepthink: DeepThinkActorState::default(),
             next_run_id: 0,
             promotion_suppressed: false,
+            quota_retry_run: None,
+            override_restore_model: None,
+            override_submissions: std::collections::HashSet::new(),
         }
     }
 
@@ -886,14 +974,76 @@ impl SessionActor {
         while let Some(command) = self.commands.recv().await {
             self.refresh_snapshot();
             match command {
-                SessionActorCommand::Chat { prompt, response } => match self.start_chat(prompt) {
-                    Ok(accepted_rx) => {
-                        spawn_chat_ack(self.session_id.clone(), accepted_rx, response);
+                SessionActorCommand::Chat {
+                    prompt,
+                    model,
+                    override_target,
+                    submission_id,
+                    response,
+                } => {
+                    if let Some(submission) = &submission_id {
+                        if self.override_submissions.contains(submission) {
+                            let _ = response.send(Err(invalid("duplicate override submission")));
+                            continue;
+                        }
                     }
-                    Err(error) => {
+                    // Revalidate the override target inside the actor
+                    // loop (daemon-side checks alone are TOCTOU-prone),
+                    // then apply the one-shot model switch: its meta row
+                    // lands synchronously before start_chat reads the
+                    // model back from the journal. On any failure after
+                    // the switch, restore the previous model first.
+                    let mut restore_model: Option<(String, Option<String>)> = None;
+                    let mut failure: Option<io::Error> = None;
+                    if let Some(target) = &override_target {
+                        match self.validate_override_target(target) {
+                            Ok((current_model, current_effort)) => {
+                                if let Some(wanted) = &model {
+                                    if current_model.as_deref() != Some(wanted.as_str()) {
+                                        match self.set_model(wanted.clone()) {
+                                            Ok(_) => {
+                                                restore_model = current_model
+                                                    .map(|model| (model, current_effort.clone()))
+                                            }
+                                            Err(error) => failure = Some(error),
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => failure = Some(error),
+                        }
+                    } else if let Some(wanted) = &model {
+                        if let Err(error) = self.set_model(wanted.clone()) {
+                            failure = Some(error);
+                        }
+                    }
+                    if let Some(error) = failure {
                         let _ = response.send(Err(error));
+                        continue;
                     }
-                },
+                    let continuation = if prompt.is_empty() {
+                        override_target
+                    } else {
+                        None
+                    };
+                    match self.start_chat(prompt, continuation) {
+                        Ok(accepted_rx) => {
+                            if let Some(submission) = submission_id {
+                                self.override_submissions.insert(submission);
+                            }
+                            if restore_model.is_some() {
+                                self.override_restore_model = restore_model;
+                            }
+                            spawn_chat_ack(self.session_id.clone(), accepted_rx, response);
+                        }
+                        Err(error) => {
+                            if let Some((previous, effort)) = restore_model {
+                                let _ = self.set_model_inner(previous, Some(effort));
+                            }
+                            let _ = response.send(Err(error));
+                        }
+                    }
+                }
                 SessionActorCommand::Interrupt { mode, response } => {
                     let result = match mode {
                         None => self.interrupt(),
@@ -940,30 +1090,36 @@ impl SessionActor {
                     provider,
                     response,
                 } => {
-                    let result = self.set_model(model, provider);
+                    let result = self.apply_model_choice(model, None, provider);
                     let _ = response.send(result);
                 }
                 SessionActorCommand::Recover {
+                    expected_last_event_n,
                     reason,
                     settlements,
-                    expected,
+                    expected_chat,
                     response,
                 } => {
-                    let result = self.acknowledge_recovery(reason, settlements, expected);
+                    let result = self.acknowledge_recovery(
+                        reason,
+                        settlements,
+                        expected_last_event_n,
+                        expected_chat,
+                    );
                     let _ = response.send(result);
                 }
-                SessionActorCommand::TurnFinished { run_id } => {
+                SessionActorCommand::TurnFinished {
+                    run_id,
+                    publication,
+                } => {
                     if self
                         .running_turn
                         .as_ref()
                         .is_some_and(|turn| turn.run_id == run_id)
                     {
-                        self.running_turn = None;
-                        self.deepthink.clear_active_thinking();
-                        self.daemon
-                            .set_deepthink_thinking_lock(&self.session_id, false);
+                        self.finish_active_turn(publication);
                         if !self.promotion_suppressed {
-                            let _ = self.promote_next_queued();
+                            let _ = self.promote_next_queued(None);
                         } else {
                             self.promotion_suppressed = false;
                         }
@@ -1085,6 +1241,18 @@ impl SessionActor {
                     );
                     let _ = response.send(result);
                 }
+                SessionActorCommand::ShutdownIfIdle { ack } => {
+                    // A queued prompt may have been promoted after the RPC's
+                    // initial idle check. Never abort that newly admitted work.
+                    if self.running.load(Ordering::Acquire) || !self.reap_finished_turn() {
+                        let _ = ack.send(false);
+                    } else {
+                        let _ = self.subagent_release_all("shutdown", "actor_shutdown");
+                        let _ = ack.send(true);
+                        break;
+                    }
+                }
+                #[cfg(test)]
                 SessionActorCommand::Shutdown { ack } => {
                     let _ = self.subagent_release_all("shutdown", "actor_shutdown");
                     if let Some(turn) = self.running_turn.take() {
@@ -1158,6 +1326,48 @@ impl SessionActor {
         *self.snapshot.lock().expect("actor snapshot lock poisoned") = self.snapshot_value();
     }
 
+    fn finish_active_turn(&mut self, publication: Option<TurnPublication>) {
+        let turn = self.running_turn.take().expect("checked active run");
+        self.deepthink.clear_active_thinking();
+        self.daemon
+            .set_deepthink_thinking_lock(&self.session_id, false);
+        // Restore even on drain, before publishing the terminal or promoting
+        // another prompt. The restoration itself may emit a live meta event.
+        self.apply_override_restore();
+        if let Some(TurnPublication {
+            guard,
+            events,
+            published,
+        }) = publication
+        {
+            self.refresh_snapshot();
+            drop(guard);
+            let turn_id = turn.turn_id.lock().expect("turn id lock poisoned").clone();
+            for event in events {
+                let Some(mut frame) = crate::wire::event_to_wire(
+                    &self.session_id,
+                    event,
+                    &self.daemon.event_seq,
+                    turn_id.as_deref(),
+                ) else {
+                    continue;
+                };
+                if frame.event == "turn_end" {
+                    frame.payload["preserved"] = json!(*turn
+                        .stop_preserved
+                        .lock()
+                        .expect("stop facts lock poisoned"));
+                    frame.payload["discarded"] = json!(*turn
+                        .stop_discarded
+                        .lock()
+                        .expect("stop facts lock poisoned"));
+                }
+                self.daemon.publish_live(frame);
+            }
+            let _ = published.send(());
+        }
+    }
+
     async fn drain(&mut self, deadline: tokio::time::Instant) -> DrainOutcome {
         self.promotion_suppressed = true;
         let _ = self.subagent_release_all("shutdown", "daemon_drain");
@@ -1200,8 +1410,11 @@ impl SessionActor {
                 return self.abandon_draining_turn(DrainOutcome::Forced);
             };
             match command {
-                SessionActorCommand::TurnFinished { run_id: finished } if finished == run_id => {
-                    self.running_turn = None;
+                SessionActorCommand::TurnFinished {
+                    run_id: finished,
+                    publication,
+                } if finished == run_id => {
+                    self.finish_active_turn(publication);
                     self.running.store(false, Ordering::Release);
                     return self.drain_completion_outcome();
                 }
@@ -1246,7 +1459,11 @@ impl SessionActor {
         }
     }
 
-    fn start_chat(&mut self, prompt: String) -> io::Result<oneshot::Receiver<u64>> {
+    fn start_chat(
+        &mut self,
+        prompt: String,
+        continuation: Option<String>,
+    ) -> io::Result<oneshot::Receiver<u64>> {
         if self.reap_finished_turn() {
             self.running_turn = None;
         }
@@ -1262,13 +1479,34 @@ impl SessionActor {
         // Refuse a placeholder before recovery/provider work so every attempt
         // to use a malformed session gives the actionable model guidance.
         require_real_model(journal.meta().get("model").and_then(Value::as_str))?;
-        let recovery = kepik_core::recover_journal(&mut journal)?;
+        journal.refresh()?;
+        let events = journal.read_all()?;
+        let recovery = kepik_core::recover_events(&events)?;
         if journal.turn_is_open() || recovery.requires_operator_review() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "session requires explicit recovery before a new chat turn",
             ));
         }
+        if let Some(expected) = &continuation {
+            if !events
+                .iter()
+                .rev()
+                .find(|r| r.kind() == Some("turn_end"))
+                .is_some_and(|e| {
+                    e.get("turn_id") == Some(&json!(expected))
+                        && matches!(
+                            e.get("reason").and_then(Value::as_str),
+                            Some("interrupted" | "cancelled" | "error")
+                        )
+                })
+            {
+                return Err(invalid("Only a stopped turn can be continued."));
+            }
+        }
+        let defer_queue = self.queue.iter().any(|item| item.state == "queued")
+            && ended_at_usage_limit(&events, &recovery);
+        drop(events);
         let running_guard = RunningFlagGuard::new(self.running.clone());
         let run_id = self.next_run_id;
         self.next_run_id = self.next_run_id.saturating_add(1);
@@ -1276,12 +1514,14 @@ impl SessionActor {
         let task = self.daemon.spawn_turn_task(
             &self.session_id,
             prompt,
+            continuation,
             running_guard,
             self.command_tx.clone(),
             run_id,
             None,
             Some(accepted_tx),
         )?;
+        self.quota_retry_run = defer_queue.then_some(run_id);
         self.running_turn = Some(task);
         Ok(accepted_rx)
     }
@@ -1318,7 +1558,101 @@ impl SessionActor {
         Ok(state)
     }
 
-    fn set_model(&mut self, model: String, provider: Option<(String, Value)>) -> io::Result<Value> {
+    /// Actor-side revalidation of an operator-override target, run inside
+    /// the loop before any model switch or spawn: no turn running or
+    /// open, target is the latest closed turn, and the session is
+    /// chat-admissible (no recovery facts). Returns the journal's
+    /// current (model, reasoning_effort) for the one-shot switch
+    /// bookkeeping, so restoration can reinstate both.
+    fn validate_override_target(
+        &mut self,
+        target: &str,
+    ) -> io::Result<(Option<String>, Option<String>)> {
+        if self.running_turn.is_some() && !self.reap_finished_turn() {
+            return Err(invalid(
+                "override_refusal cannot target a turn while a turn is in progress",
+            ));
+        }
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
+        journal.refresh()?;
+        if journal.turn_is_open() {
+            return Err(invalid(
+                "override_refusal cannot target a turn while a turn is open",
+            ));
+        }
+        let events = journal.read_all()?;
+        let last_closed = events
+            .iter()
+            .rev()
+            .find(|event| event.kind() == Some("turn_end"))
+            .and_then(|event| event.get("turn_id").and_then(Value::as_str));
+        if last_closed != Some(target) {
+            return Err(invalid(
+                "override_refusal must target the latest closed turn",
+            ));
+        }
+        let recovery = kepik_core::recover_journal(&mut journal)?;
+        if journal.turn_is_open() || recovery.requires_operator_review() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "session requires explicit recovery before a new chat turn",
+            ));
+        }
+        let meta = journal.meta();
+        Ok((
+            meta.get("model").and_then(Value::as_str).map(str::to_owned),
+            meta.get("reasoning_effort")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ))
+    }
+
+    /// Restore the pre-override model after a one-shot override turn.
+    /// Best-effort by design: the switch itself is the durable fact if
+    /// the daemon dies mid-turn; a later attach shows the true model.
+    fn apply_override_restore(&mut self) {
+        let Some((previous, effort)) = self.override_restore_model.take() else {
+            return;
+        };
+        let current = self
+            .daemon
+            .open_client_journal(&self.session_id)
+            .map(|journal| {
+                journal
+                    .meta()
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .ok()
+            .flatten();
+        if current.as_deref() != Some(previous.as_str()) {
+            let _ = self.set_model_inner(previous, Some(effort));
+        }
+    }
+
+    fn set_model(&mut self, model: String) -> io::Result<Value> {
+        self.set_model_inner(model, None)
+    }
+
+    /// `restore_effort: Some(Some(prior))` reinstates the pre-switch
+    /// reasoning effort (one-shot override restore); `Some(None)` and
+    /// `None` keep the historical behavior: reset a present
+    /// `reasoning_effort` to `default` on a model change.
+    fn set_model_inner(
+        &mut self,
+        model: String,
+        restore_effort: Option<Option<String>>,
+    ) -> io::Result<Value> {
+        self.apply_model_choice(model, restore_effort, None)
+    }
+
+    fn apply_model_choice(
+        &mut self,
+        model: String,
+        restore_effort: Option<Option<String>>,
+        provider: Option<String>,
+    ) -> io::Result<Value> {
         require_real_model(Some(&model))?;
         if self.running_turn.is_some() && !self.reap_finished_turn() {
             return Err(invalid("cannot change model while a turn is running"));
@@ -1341,14 +1675,18 @@ impl SessionActor {
             return Err(invalid("Finish session recovery before changing model."));
         }
         let mut update = json!({"model":model});
-        if let Some((id, identity)) = provider {
-            update["connection_identity"] = identity;
+        if let Some(id) = provider {
             update["model_switch"] = json!(true);
             update["connection"] = json!((!id.is_empty()).then_some(id));
         }
-
-        if journal.meta().contains_key("reasoning_effort") {
-            update["reasoning_effort"] = json!("default");
+        match &restore_effort {
+            Some(Some(prior)) => {
+                update["reasoning_effort"] = json!(prior);
+            }
+            _ if journal.meta().contains_key("reasoning_effort") => {
+                update["reasoning_effort"] = json!("default");
+            }
+            _ => {}
         }
         let row = journal.emit("meta", update)?;
         let composer = self.daemon.composer_metadata(&model, row.n());
@@ -1389,7 +1727,8 @@ impl SessionActor {
         &mut self,
         reason: String,
         settlements: BTreeMap<String, kepik_core::tools::receipt::SettlementDecision>,
-        expected: Option<(String, u64)>,
+        expected_last_event_n: Option<u64>,
+        expected_chat: Option<(String, u64)>,
     ) -> io::Result<Value> {
         use kepik_core::tools::receipt::{is_workspace_mutation, settlement_row};
 
@@ -1403,19 +1742,27 @@ impl SessionActor {
         // Another process may still own the foreground turn. Take its lock
         // before refreshing the evidence and hold it through the durable ACK.
         let lease = journal.try_acquire_turn_lease()?;
+        journal.refresh()?;
         if journal.pending_restore_intent()?.is_some() {
             return Err(invalid(
                 "a checkpoint restore intent is pending; resolve the restore before acknowledging recovery",
             ));
         }
         let before = kepik_core::recover_journal(&mut journal)?;
+        // A Desktop decision applies only to the snapshot the user reviewed.
+        // Compare inside the serialized actor, before writing any settlements.
+        if expected_last_event_n.is_some() && expected_last_event_n != before.last_event_n {
+            return Err(invalid(
+                "Session changed during review. Reload the session before continuing.",
+            ));
+        }
         let was_open = journal.turn_is_open();
         let folderless = self.daemon.config.folderless;
         if journal.is_folderless()? != folderless {
             return Err(invalid("The conversation scope changed."));
         }
         if folderless {
-            let Some((turn, last)) = expected else {
+            let Some((turn, last)) = expected_chat else {
                 return Err(invalid("Reload the conversation before recovery."));
             };
             if !was_open
@@ -1544,10 +1891,11 @@ impl SessionActor {
         )?;
         let after = kepik_core::recover_journal(&mut journal)?;
         drop(lease);
+        self.apply_override_restore();
         // Marking an unfinished chat reply never submits another message.
         if !folderless {
             self.promotion_suppressed = false;
-            let _ = self.promote_next_queued();
+            let _ = self.promote_next_queued(None);
         }
         let mut reply = json!({
             "acknowledged": true,
@@ -1580,7 +1928,11 @@ impl SessionActor {
             .is_some_and(|turn| turn.cooperative && !turn.handle.is_finished());
         let mut value = self.interrupt_with_mode(mode)?;
         value["mode"] = Value::String(mode.into());
-        if mode == "message" && cooperative && value["terminal_already_emitted"].is_null() {
+        if mode == "message"
+            && cooperative
+            && value["delivery"] != "idle"
+            && value["terminal_already_emitted"].is_null()
+        {
             value["armed"] = Value::Bool(true);
             value["interrupted"] = Value::Bool(false);
         }
@@ -1596,7 +1948,8 @@ impl SessionActor {
                 "interrupted": false,
             }));
         };
-        if turn.handle.is_finished() {
+        let terminal = turn.terminal_latched.load(Ordering::Acquire);
+        if turn.handle.is_finished() || (turn.cooperative && terminal) {
             return Ok(json!({
                 "accepted": true,
                 "session_id": self.session_id,
@@ -1604,7 +1957,7 @@ impl SessionActor {
                 "interrupted": false,
             }));
         }
-        if turn.terminal_latched.load(Ordering::Acquire) {
+        if terminal {
             self.running.store(false, Ordering::Release);
             return Ok(json!({
                 "accepted": true,
@@ -1842,30 +2195,31 @@ impl SessionActor {
             "effected": false,
             "interrupted": false,
         });
-        if mode == "now" && self.running_turn.is_none() {
-            stop["no_target"] = Value::Bool(true);
-        }
-        if mode == "now" && self.running_turn.is_some() {
+        if mode == "now" {
             let interrupt = self.interrupt_with_mode("now")?;
-            // `queue{mode:"now"}` means "stop and do this instead": unlike a
-            // bare interrupt it must not suppress the promotion that delivers
-            // the queued text once the stopped turn has ended.
-            self.promotion_suppressed = false;
-            stop["stops"] = Value::Bool(true);
-            stop["armed"] = Value::Bool(true);
-            stop["effected"] = interrupt["interrupted"].clone();
-            stop["interrupted"] = interrupt["interrupted"].clone();
-        } else if mode == "message" && self.running_turn.is_some() {
-            let changed = self
-                .running_turn
-                .as_ref()
-                .is_some_and(|turn| turn.cancellation.request_message());
-            stop["stops"] = Value::Bool(true);
-            stop["armed"] = Value::Bool(true);
-            stop["cancellation_requested"] = Value::Bool(changed);
+            if interrupt["delivery"] == "idle" {
+                stop["no_target"] = Value::Bool(true);
+            } else {
+                // An immediate queued replacement may run after the stop.
+                self.promotion_suppressed = false;
+                stop["stops"] = Value::Bool(true);
+                stop["armed"] = Value::Bool(true);
+                stop["effected"] = interrupt["interrupted"].clone();
+                stop["interrupted"] = interrupt["interrupted"].clone();
+            }
+        } else if mode == "message" {
+            if let Some(turn) = self.running_turn.as_ref().filter(|turn| {
+                !(turn.handle.is_finished() || turn.terminal_latched.load(Ordering::Acquire))
+            }) {
+                stop["stops"] = Value::Bool(true);
+                stop["armed"] = Value::Bool(true);
+                stop["cancellation_requested"] = Value::Bool(turn.cancellation.request_message());
+            } else {
+                stop["no_target"] = Value::Bool(true);
+            }
         }
         let delivery = if self.running_turn.is_none() && !self.promotion_suppressed {
-            match self.promote_next_queued() {
+            match self.promote_next_queued(Some(&qid)) {
                 Ok(())
                     if self
                         .queue
@@ -1941,6 +2295,13 @@ impl SessionActor {
     /// head: nothing may overtake it. `message`/`now` items start a new turn
     /// through promotion instead and are never injected at a seam.
     fn next_claimable(&self) -> Option<usize> {
+        if self
+            .running_turn
+            .as_ref()
+            .is_some_and(|turn| self.quota_retry_run == Some(turn.run_id))
+        {
+            return None;
+        }
         for (index, item) in self.queue.iter().enumerate() {
             match item.state.as_str() {
                 "injecting" => return None,
@@ -2070,7 +2431,7 @@ impl SessionActor {
         Ok(())
     }
 
-    fn promote_next_queued(&mut self) -> io::Result<()> {
+    fn promote_next_queued(&mut self, submitted_qid: Option<&str>) -> io::Result<()> {
         if !self.queue.iter().any(|item| item.state == "queued") {
             return Ok(());
         }
@@ -2094,6 +2455,15 @@ impl SessionActor {
             // merely because the earlier turn needs operator recovery.
             return Ok(());
         }
+        // A settled usage limit is safe to retry manually, but automatically
+        // starting another turn would consume the next prompt on the same
+        // blocked route. A fresh idle submission may start only itself. If
+        // work is waiting, leave the FIFO intact until an explicit chat turn.
+        if submitted_qid != Some(self.queue[index].qid.as_str())
+            && ended_at_usage_limit(&events, &recovery)
+        {
+            return Ok(());
+        }
         let mut injecting = self.queue[index].clone();
         injecting.state = "injecting".into();
         injecting.seam = Some("idle".into());
@@ -2109,6 +2479,7 @@ impl SessionActor {
         let turn = self.daemon.spawn_turn_task(
             &self.session_id,
             prompt,
+            None,
             running_guard,
             self.command_tx.clone(),
             run_id,
@@ -2737,7 +3108,10 @@ impl SessionActor {
             let _running_guard = running_guard;
             tokio::time::sleep(duration).await;
             let _ = command_tx
-                .send(SessionActorCommand::TurnFinished { run_id })
+                .send(SessionActorCommand::TurnFinished {
+                    run_id,
+                    publication: None,
+                })
                 .await;
         });
         self.running_turn = Some(ActiveTurn {
@@ -2807,7 +3181,10 @@ impl SessionActor {
                 task_terminal.store(true, Ordering::Release);
             }
             let _ = command_tx
-                .send(SessionActorCommand::TurnFinished { run_id })
+                .send(SessionActorCommand::TurnFinished {
+                    run_id,
+                    publication: None,
+                })
                 .await;
         });
         self.running_turn = Some(ActiveTurn {
@@ -3067,6 +3444,28 @@ mod tests {
         actor
     }
 
+    #[tokio::test]
+    async fn terminal_handoff_cannot_claim_a_queue_stop() {
+        for mode in ["now", "message"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut actor = seam_actor(&root, "stopping-after-done");
+            let turn = actor.running_turn.as_mut().unwrap();
+            turn.cooperative = true;
+            turn.terminal_latched.store(true, Ordering::Release);
+            let reply = actor
+                .queue(Some("keep this request".into()), Some(mode.into()), None)
+                .unwrap();
+            assert_eq!(reply["stop"]["no_target"], true);
+            assert_eq!(reply["stop"]["armed"], false);
+            assert_eq!(reply["stop"]["effected"], false);
+            assert_eq!(reply["stop"]["interrupted"], false);
+            assert_eq!(reply["delivery"], "queued");
+            assert_eq!(actor.interrupt_moded(mode).unwrap()["interrupted"], false);
+            assert!(actor.running.load(Ordering::Acquire));
+            actor.running_turn.take().unwrap().handle.abort();
+        }
+    }
+
     fn claim_for(actor: &mut SessionActor, seam: &str) -> io::Result<Option<ClaimGrant>> {
         actor.claim_steering(SeamClaimRequest {
             turn_id: SEAM_TURN.into(),
@@ -3097,6 +3496,115 @@ mod tests {
             .iter()
             .filter_map(|event| event.kind().map(str::to_owned))
             .collect()
+    }
+
+    // Exercise the real TurnFinished handler and reload the durable queue.
+    // Both commands are ready on a single-thread runtime, so shutdown aborts
+    // any promoted task before it can run. No provider or timer is involved.
+    async fn finish_queue_turn(
+        mut actor: SessionActor,
+        root: &tempfile::TempDir,
+        turn_id: &str,
+        code: Option<&str>,
+    ) -> SessionActor {
+        let session = actor.session_id.clone();
+        let turn = actor.running_turn.as_mut().unwrap();
+        turn.handle.abort();
+        // Production drops its foreground lease before sending TurnFinished.
+        // Cancellation is asynchronous, so join before simulating that send.
+        assert!((&mut turn.handle).await.unwrap_err().is_cancelled());
+        let mut journal = Journal::open_existing(root.path(), &session).unwrap();
+        if let Some(code) = code {
+            journal
+                .emit(
+                    "error",
+                    json!({
+                        "turn_id": turn_id, "stage": "stream", "classification": "unknown",
+                        "provider_code": code, "text": "subscription_sharing_usage_limit_exceeded"
+                    }),
+                )
+                .unwrap();
+        }
+        let reason = if code.is_some() { "error" } else { "done" };
+        journal
+            .emit("turn_end", json!({"turn_id": turn_id, "reason": reason}))
+            .unwrap();
+        let tx = actor.command_tx.clone();
+        assert!(tx
+            .try_send(SessionActorCommand::TurnFinished {
+                run_id: turn.run_id,
+                publication: None,
+            })
+            .is_ok());
+        let (ack, _) = oneshot::channel();
+        assert!(tx.try_send(SessionActorCommand::Shutdown { ack }).is_ok());
+        actor.run().await;
+        let mut reloaded = idle_actor(root, &session);
+        reloaded.queue = crate::daemon::queue_items_from_events(&rows(&reloaded));
+        reloaded
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queue_usage_limit_preserves_fifo_across_restart_and_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let mut actor = seam_actor(&root, "queue-limit");
+        let first = actor.queue(Some("first".into()), None, None).unwrap();
+        let second = actor.queue(Some("second".into()), None, None).unwrap();
+        let mut actor = finish_queue_turn(
+            actor,
+            &root,
+            SEAM_TURN,
+            Some("subscription_sharing_usage_limit_exceeded"),
+        )
+        .await;
+        assert_eq!(actor.queue.len(), 2);
+        assert!(actor.queue.iter().all(|item| item.state == "queued"));
+        let third = actor.queue(Some("third".into()), None, None).unwrap();
+        assert_eq!(third["delivery"], "queued");
+        assert!(actor.running_turn.is_none());
+        actor
+            .queue_edit(first["qid"].as_str().unwrap().into(), "edited".into())
+            .unwrap();
+        actor
+            .queue_cancel(third["qid"].as_str().unwrap().into())
+            .unwrap();
+
+        for (id, code) in [("retry1", Some("insufficient_quota")), ("retry2", None)] {
+            let _accepted = actor.start_chat("retry".into(), None).unwrap();
+            assert!(actor.next_claimable().is_none());
+            Journal::open_existing(root.path(), &actor.session_id)
+                .unwrap()
+                .emit("turn_start", json!({"turn_id": id}))
+                .unwrap();
+            actor = finish_queue_turn(actor, &root, id, code).await;
+            if code.is_some() {
+                assert!(actor.queue.iter().all(|item| item.state == "queued"));
+                assert!(!kinds(&actor).iter().any(|kind| kind == "queue_injected"));
+            }
+        }
+        assert_eq!(actor.queue.len(), 2);
+        assert_eq!(actor.queue[0].qid, first["qid"]);
+        assert_eq!(actor.queue[0].text, "edited");
+        assert_eq!(actor.queue[0].state, "promoted");
+        assert_eq!(actor.queue[1].qid, second["qid"]);
+        assert_eq!(actor.queue[1].state, "queued");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queue_usage_limit_allows_fresh_idle_work_and_ordinary_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let actor = seam_actor(&root, "queue-fresh");
+        let mut actor =
+            finish_queue_turn(actor, &root, SEAM_TURN, Some("usage_limit_reached")).await;
+        let fresh = actor.queue(Some("fresh".into()), None, None).unwrap();
+        assert_eq!(fresh["delivery"], "promoted");
+        Journal::open_existing(root.path(), &actor.session_id)
+            .unwrap()
+            .emit("turn_start", json!({"turn_id": "fresh"}))
+            .unwrap();
+        actor.queue(Some("later".into()), None, None).unwrap();
+        let actor = finish_queue_turn(actor, &root, "fresh", Some("rate_limit_exceeded")).await;
+        assert_eq!(actor.queue[1].state, "promoted");
     }
 
     /// Slice B divergence repro (originally

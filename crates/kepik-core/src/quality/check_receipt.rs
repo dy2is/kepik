@@ -280,7 +280,14 @@ pub struct SessionEvidenceFold {
 /// Fold `ChangeSet`, `CheckReceipt`s, and [`CompletionEvidenceVerdict`] from
 /// flat journal events in read-only mode.
 pub fn fold_session_evidence(events: &[JournalEvent]) -> SessionEvidenceFold {
-    let change_set = ChangeSet::from_journal_events(events);
+    fold_check_receipts(ChangeSet::from_journal_events(events), events)
+}
+
+/// Evaluate the eligible journal rows against a separately scoped workspace digest.
+pub(super) fn fold_check_receipts(
+    change_set: ChangeSet,
+    events: &[JournalEvent],
+) -> SessionEvidenceFold {
     let mut check_receipts = Vec::new();
     let mut malformed_check_count = 0_usize;
 

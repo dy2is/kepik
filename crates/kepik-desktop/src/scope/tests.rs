@@ -2,21 +2,26 @@ use super::*;
 use bridge::fixture::{pair, Peer};
 
 #[test]
-fn a_new_session_cannot_submit_a_draft_from_an_older_conversation() {
+fn reconnect_retires_old_permissions_and_keeps_settings_and_draft() {
     let (ctx, mut app, mut peer) = desktop();
-    app.accounts.info = json!({"default_available":true,"default_model":"chosen"});
-    app.drafts.insert("old".into(), "private draft".into());
-    app.draft_scopes.insert("old".into(), None);
-    app.draft = "current question".into();
-    app.submit();
-    let (id, method, _) = peer.next().unwrap();
-    assert_eq!(method, "new");
-    peer.reply(id, &method, Ok(json!({"session":{"session_id":"old"}})));
+    app.project = Some(PathBuf::from("chosen"));
+    app.session = "existing".into();
+    app.panel = Some(Panel::Project);
+    app.draft = "unsent text".into();
+    app.tools = vec!["exec".into()];
+    app.capabilities_report = Some(json!({"effects_posture":"machine"}));
+    assert!(app.can_change_access());
+    app.reset_connection();
+    assert!(app.capabilities_report.is_none() && app.tools.is_empty());
+    assert!(!app.can_change_access());
+    peer.push(bridge::Notice::Ready);
     app.receive(&ctx);
-    assert!(peer.next().is_none());
-    assert!(app.session.is_empty() && !app.send_on_attach && !app.locked());
-    assert_eq!(app.draft, "current question");
-    assert_eq!(app.drafts["old"], "private draft");
+    let (_, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params["session_id"], "existing");
+    assert_eq!(app.draft, "unsent text");
+    assert!(app.panel == Some(Panel::Project));
+    assert!(!app.can_change_access());
 }
 
 #[test]
@@ -81,8 +86,8 @@ fn snapshot(sid: &str, root: Option<&Path>) -> Value {
     json!({
         "session":{"session_id":sid,"folderless":root.is_none(),
             "cwd":root.map_or("",|p|p.to_str().unwrap()),"model":"chosen"},
-        "connection_name":"work",
-        "attached":true,"live_tail":[],"recovery_required":false,"running":false,
+        "connection_name":"work","attached":true,"running":false,
+        "recovery_required":false,"live_tail":[],
         "replay":[{"event":"turn_start","session":sid,"turn_id":"t1","journal_n":1},
                     {"event":"user","session":sid,"text":"original","turn_id":"t1","journal_n":2},
                     {"event":"turn_end","reason":"done","session":sid,"turn_id":"t1","journal_n":3}]
@@ -305,6 +310,85 @@ fn unresolved_sign_in_prevents_retiring_the_current_daemon() {
     app.propose_folder(tempfile::tempdir().unwrap().path().to_owned());
     assert!(app.scope.proposal.is_none());
     assert!(original.next().is_none());
+}
+
+#[test]
+fn a_new_project_never_inherits_a_pending_override_or_an_uncertain_draft() {
+    for uncertain in [false, true] {
+        let (ctx, mut app, mut original) = desktop();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // The operator sets the note before opening a folder. The handoff
+        // itself locks new actions until the candidate has authenticated.
+        app.session = "source".into();
+        app.conversation.attach(&snapshot("source", None));
+        if uncertain {
+            app.override_indeterminate_block = true;
+        } else {
+            app.arm_override_note("t1".into());
+            assert!(app.pending_override.is_some());
+        }
+        let mut peer = candidate(&mut app, &root);
+        assert!(app.locked() && !app.can_override("t1"));
+        peer.push(Notice::Ready);
+        app.poll_scope(&ctx);
+        let (fork, method, _) = peer.next().unwrap();
+        peer.reply(
+            fork,
+            &method,
+            Ok(json!({"source_session_id":"source","session_id":"child"})),
+        );
+        app.poll_scope(&ctx);
+        let (id, method, _) = peer.next().unwrap();
+        peer.reply(id, &method, Ok(snapshot("child", Some(&root))));
+        app.poll_scope(&ctx);
+        assert_eq!(app.session, "child");
+        assert!(app.pending_override.is_none());
+        assert!(!app.override_indeterminate_block);
+        assert!(app.draft.is_empty());
+        assert_eq!(app.drafts["source"], "unsubmitted question");
+        assert!(app.draft_scopes["source"].is_none());
+        while let Some((_, method, _)) = peer.next() {
+            assert!(matches!(
+                method.as_str(),
+                "settings" | "capabilities" | "library"
+            ));
+        }
+        assert!(original.next().is_none());
+    }
+}
+
+#[test]
+fn folderless_dialogue_cannot_grant_reference_access_or_settle_project_effects() {
+    let (_, mut app, mut peer) = desktop();
+    let mut reply = snapshot("source", None);
+    reply["recovery_required"] = json!(true);
+    reply["recovery"] = json!({"last_event_n":3,"in_flight_effects":[
+        {"tool":"edit","call_id":"c","disposition":"uncertain"}
+    ]});
+    app.accept_snapshot(&reply, None, false);
+    assert!(app.review.is_none() && !app.conversation.project_review);
+    app.settings(json!({"op":"reference","path":"private"}));
+    assert!(app.accounts.request.is_none());
+    assert!(peer.next().is_none());
+}
+
+#[test]
+fn a_new_session_cannot_submit_a_draft_from_an_older_conversation() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.accounts.info = json!({"default_available":true,"default_model":"chosen"});
+    app.drafts.insert("old".into(), "private draft".into());
+    app.draft_scopes.insert("old".into(), None);
+    app.draft = "current question".into();
+    app.submit();
+    let (id, method, _) = peer.next().unwrap();
+    assert_eq!(method, "new");
+    peer.reply(id, &method, Ok(json!({"session":{"session_id":"old"}})));
+    app.receive(&ctx);
+    assert!(peer.next().is_none());
+    assert!(app.session.is_empty() && !app.send_on_attach && !app.locked());
+    assert_eq!(app.draft, "current question");
+    assert_eq!(app.drafts["old"], "private draft");
 }
 
 #[test]

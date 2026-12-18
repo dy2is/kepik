@@ -4,8 +4,10 @@
 //! the daemon. They make cancellation/postcondition truth explicit and prevent
 //! future executors from conflating a killed process with a clean failure.
 
-use super::capability::{Access, PathCapability};
+use super::capability::{Access, PathCapability, RootedDir};
 use super::sandbox::{NetworkMode, SandboxConfig};
+#[cfg(windows)]
+use super::windows_exec::{command_for_plan, Child, ProcessTreeGuard};
 use crate::cancellation::TurnCancellation;
 use crate::tools::redact::pattern_secret_probe;
 use serde::{Deserialize, Serialize};
@@ -19,16 +21,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+#[cfg(not(windows))]
+use tokio::process::Child;
+use tokio::process::Command;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MODEL_OUTPUT_CHARS: usize = 12_000;
-const EXCERPT_HEAD_CHARS: usize = 8_000;
-const EXCERPT_TAIL_CHARS: usize = 4_000;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_SIGNATURE_HASH_BYTES: usize = 1024 * 1024;
 const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,14 +40,22 @@ const SUPERVISOR_STATE_NAME: &str = "supervisor.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessRun {
     pub outcome: ProcessOutcome,
+    /// Monotonic elapsed times. Supervision includes pipe draining and file
+    /// evidence. Planning and launch are outside the process timeout.
+    pub(crate) preflight: Duration,
+    pub(crate) launch: Duration,
+    pub(crate) supervision: Duration,
     /// One shared excerpt budget for both streams in a foreground receipt.
     pub(crate) output_excerpt: String,
+    /// Digest of the retained combined output when the excerpt omits text.
+    pub(crate) output_sha256: Option<String>,
+    pub(crate) supervision_failed: bool,
     pub stdout: String,
     pub stderr: String,
     pub output_path: PathBuf,
     pub output_truncated: bool,
     /// The served excerpt was length-bounded (head+marker+tail), independent
-    /// of `output_truncated`, which reports the 16 MiB artifact cap.
+    /// of `output_truncated`, which reports an incomplete capture or artifact.
     pub excerpt_truncated: bool,
     pub benign_exit: bool,
     pub path_evidence: Vec<PathEvidence>,
@@ -238,211 +248,95 @@ impl ProcessSupervisor {
         network: NetworkMode,
         cited_paths: &[String],
     ) -> io::Result<ProcessHandleSnapshot> {
-        let plan = self.sandbox.plan_shell_with_network(command, network)?;
-        let cited_paths = resolve_cited_paths(self.sandbox.workspace(), cited_paths)?;
-        let initial_evidence = capture_initial_evidence(&cited_paths)?;
+        let plan = self.sandbox.plan_exec(command, network)?;
+        let outputs = CitedOutputs::observe(self.sandbox.workspace(), cited_paths)?;
         let output_id = self.reserve_handle_id()?;
         let handle = format!("proc-{output_id}");
         let output_path = self.output_dir.join(format!("{handle}.log"));
         fs::write(&output_path, [])?;
-        let (mut child, guard) = command_for_plan(&plan)?;
+        let supervised = self.supervise(
+            command_for_plan(&plan)?,
+            handle.clone(),
+            output_path,
+            outputs,
+        )?;
+        let process = supervised.process.clone();
+        let initial = process.snapshot();
+        self.handles
+            .lock()
+            .expect("process handle lock poisoned")
+            .insert(handle, process.clone());
+        let command = command.to_owned();
+        tokio::spawn(async move {
+            supervised
+                .wait(&command, timeout, &process.cancellation)
+                .await;
+        });
+        Ok(initial)
+    }
+
+    /// The caller can still report "not started" for errors before spawn. Once
+    /// a child exists, even a failed setup may have changed the workspace.
+    fn supervise(
+        &self,
+        (mut child, guard): (Child, ProcessTreeGuard),
+        handle: String,
+        output_path: PathBuf,
+        outputs: CitedOutputs,
+    ) -> io::Result<SupervisedCommand> {
+        let handle_record = self.handle_record_path(&handle);
         let pid = child.id();
-        let starttime_ticks = pid.and_then(process_starttime_ticks);
+        let running = ProcessHandleSnapshot {
+            handle,
+            generation: self.generation,
+            status: "running".into(),
+            pid,
+            process_group_id: pid,
+            starttime_ticks: pid.and_then(process_starttime_ticks),
+            output_path: output_path.to_string_lossy().into_owned(),
+            exit_code: None,
+            cancelled: false,
+            timed_out: false,
+            postcondition: None,
+            postcondition_reason: None,
+            output_truncated: false,
+            benign_exit: false,
+            orphaned: false,
+            path_evidence: outputs.initial(),
+        };
+        // Do not publish a handle before its initial record is durable.
+        let setup = child
+            .stdout
+            .take()
+            .zip(child.stderr.take())
+            .ok_or_else(|| io::Error::other("missing stdout or stderr pipe"))
+            .and_then(|pipes| {
+                persist_handle_snapshot(&handle_record, &running).map_err(|error| {
+                    io::Error::other(format!("initial handle record unavailable: {error}"))
+                })?;
+                Ok(pipes)
+            });
+        let (stdout, stderr) = setup.map_err(|error| {
+            guard.terminate_sync();
+            let _ = child.start_kill();
+            io::Error::other(SupervisionSetupError(error))
+        })?;
         let process = Arc::new(BackgroundProcess {
-            snapshot: Mutex::new(ProcessHandleSnapshot {
-                handle: handle.clone(),
-                generation: self.generation,
-                status: "running".into(),
-                pid,
-                process_group_id: pid,
-                starttime_ticks,
-                output_path: output_path.to_string_lossy().into_owned(),
-                exit_code: None,
-                cancelled: false,
-                timed_out: false,
-                postcondition: None,
-                postcondition_reason: None,
-                output_truncated: false,
-                benign_exit: false,
-                orphaned: false,
-                path_evidence: initial_evidence.clone(),
-            }),
+            snapshot: Mutex::new(running),
             output: Mutex::new(LiveOutput::default()),
             cancellation: TurnCancellation::default(),
             done: Notify::new(),
         });
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("supervised process has no stdout pipe"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("supervised process has no stderr pipe"))?;
-        let output_path_for_task = output_path.clone();
-        let handle_record_for_task = self.handle_record_path(&handle);
-        // The durable record must exist before the handle is advertised; a
-        // supervisor restart cannot reconcile a handle it never wrote.
-        if let Err(error) = persist_handle_snapshot(&handle_record_for_task, &process.snapshot()) {
-            guard.terminate_sync();
-            let _ = child.start_kill();
-            return Err(error);
-        }
-        self.handles
-            .lock()
-            .expect("process handle lock poisoned")
-            .insert(handle.clone(), process.clone());
-        let command_for_status = command.to_owned();
-        let cited_paths_for_task = cited_paths.clone();
-        let cancellation = process.cancellation.clone();
-        let process_for_task = process.clone();
-        tokio::spawn(async move {
-            let stdout_task =
-                tokio::spawn(capture_stream_live(stdout, process_for_task.clone(), true));
-            let stderr_task =
-                tokio::spawn(capture_stream_live(stderr, process_for_task.clone(), false));
-            let wait_result = wait_for_child(
-                &mut child,
-                &guard,
-                timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT),
-                &cancellation,
-            )
-            .await;
-            if finish_live_capture_tasks(stdout_task, stderr_task, &guard)
-                .await
-                .is_err()
-            {
-                {
-                    let mut snapshot = process_for_task
-                        .snapshot
-                        .lock()
-                        .expect("process snapshot lock poisoned");
-                    snapshot.status = "uncertain".into();
-                    snapshot.cancelled = true;
-                    snapshot.postcondition = Some(Postcondition::Unknown);
-                    snapshot.postcondition_reason = Some(
-                        "process output pipes did not drain; effects were not fully observed"
-                            .into(),
-                    );
-                    snapshot.output_truncated = process_for_task
-                        .output
-                        .lock()
-                        .expect("process output lock poisoned")
-                        .truncated;
-                }
-                let _ =
-                    tokio::fs::write(&output_path_for_task, render_live_output(&process_for_task))
-                        .await;
-                let _ =
-                    persist_handle_snapshot(&handle_record_for_task, &process_for_task.snapshot());
-                process_for_task.done.notify_waiters();
-                return;
-            }
-            let result = match wait_result {
-                Ok(result) => result,
-                Err(error) => {
-                    {
-                        let mut snapshot = process_for_task
-                            .snapshot
-                            .lock()
-                            .expect("process snapshot lock poisoned");
-                        snapshot.status = "uncertain".into();
-                        snapshot.postcondition = Some(Postcondition::Unknown);
-                        snapshot.postcondition_reason =
-                            Some(format!("process wait failed: {error}"));
-                        snapshot.cancelled = true;
-                        snapshot.output_truncated = process_for_task
-                            .output
-                            .lock()
-                            .expect("process output lock poisoned")
-                            .truncated;
-                        snapshot.exit_code = None;
-                    }
-                    let _ = tokio::fs::write(
-                        &output_path_for_task,
-                        render_live_output(&process_for_task),
-                    )
-                    .await;
-                    let _ = persist_handle_snapshot(
-                        &handle_record_for_task,
-                        &process_for_task.snapshot(),
-                    );
-                    let _ = error;
-                    process_for_task.done.notify_waiters();
-                    return;
-                }
-            };
-            let (rendered, truncated) = {
-                let live = process_for_task
-                    .output
-                    .lock()
-                    .expect("process output lock poisoned");
-                (render_live_output_locked(&live), live.truncated)
-            };
-            let path_evidence = capture_final_evidence(&cited_paths_for_task, &initial_evidence);
-            let _ = tokio::fs::write(&output_path_for_task, rendered.as_bytes()).await;
-            let (
-                status,
-                exit_code,
-                cancelled,
-                timed_out,
-                postcondition,
-                postcondition_reason,
-                benign_exit,
-            ) = match result {
-                WaitResult::Exited(status) => {
-                    let code = status.code();
-                    let benign_exit =
-                        code == Some(1) && is_benign_exit_command(&command_for_status);
-                    let (postcondition, reason) = classify_completed_postcondition(&path_evidence);
-                    let status = if postcondition == Postcondition::Unknown {
-                        "uncertain"
-                    } else if code == Some(0) || benign_exit {
-                        "succeeded"
-                    } else {
-                        "failed"
-                    };
-                    (
-                        status,
-                        code,
-                        false,
-                        false,
-                        postcondition,
-                        reason,
-                        benign_exit,
-                    )
-                }
-                WaitResult::Cancelled { status, timed_out } => {
-                    let (postcondition, reason) = classify_cancelled_postcondition(&path_evidence);
-                    (
-                        "uncertain",
-                        status.and_then(|status| status.code()),
-                        true,
-                        timed_out,
-                        postcondition,
-                        reason,
-                        false,
-                    )
-                }
-            };
-            let mut snapshot = process_for_task
-                .snapshot
-                .lock()
-                .expect("process snapshot lock poisoned");
-            snapshot.status = status.into();
-            snapshot.exit_code = exit_code;
-            snapshot.cancelled = cancelled;
-            snapshot.timed_out = timed_out;
-            snapshot.postcondition = Some(postcondition);
-            snapshot.postcondition_reason = postcondition_reason;
-            snapshot.output_truncated = truncated;
-            snapshot.benign_exit = benign_exit;
-            snapshot.path_evidence = path_evidence;
-            drop(snapshot);
-            let _ = persist_handle_snapshot(&handle_record_for_task, &process_for_task.snapshot());
-            process_for_task.done.notify_waiters();
-        });
-        Ok(process.snapshot())
+        Ok(SupervisedCommand {
+            child,
+            guard,
+            stdout_task: tokio::spawn(capture_stream_live(stdout, process.clone(), true)),
+            stderr_task: tokio::spawn(capture_stream_live(stderr, process.clone(), false)),
+            process,
+            outputs,
+            handle_record,
+            output_path,
+        })
     }
 
     pub fn status(&self, handle: &str) -> io::Result<ProcessHandleSnapshot> {
@@ -455,10 +349,11 @@ impl ProcessSupervisor {
         // Pointer closure for background logs too: only advertise the artifact
         // once it exists on disk (it is written when the process terminates).
         let artifact_path = Path::new(&snapshot.output_path);
-        let spill = artifact_path.exists().then_some(SpillPointer {
-            path: artifact_path,
-            artifact_capped: snapshot.output_truncated,
-        });
+        let spill =
+            (snapshot.status != "running" && artifact_path.is_file()).then_some(SpillPointer {
+                path: artifact_path,
+                artifact_capped: snapshot.output_truncated,
+            });
         let live = render_live_output(&process);
         // Reconciled handles have no in-memory stream; their durable artifact is
         // the only truthful source of output. Fall back to it once terminal.
@@ -466,25 +361,20 @@ impl ProcessSupervisor {
         // redacted artifact API: raw bytes stay on disk, reachable only through
         // an explicitly audited call. The live stream is redacted once at the
         // runtime serving boundary.
-        let text = if live.is_empty() && snapshot.status != "running" {
-            let fallback = super::redact::redacted_artifact_view(artifact_path)
-                .ok()
-                .map(|bytes| {
-                    let len = bytes.len().min(MAX_ARTIFACT_BYTES);
-                    String::from_utf8_lossy(&bytes[..len]).into_owned()
-                });
-            match fallback {
-                Some(text) => bounded_excerpt_with_limit(&text, max_chars.max(1), spill.as_ref()),
-                None => live,
-            }
+        let source = if live.is_empty() && snapshot.status != "running" {
+            String::from_utf8_lossy(&super::redact::redacted_artifact_view(artifact_path)?)
+                .into_owned()
         } else {
-            bounded_excerpt_with_limit(&live, max_chars.max(1), spill.as_ref())
+            live
         };
+        let max_chars = max_chars.max(1);
+        let truncated = snapshot.output_truncated || source.chars().count() > max_chars;
+        let text = bounded_excerpt_with_limit(&source, max_chars, spill.as_ref());
         Ok(ProcessLogs {
             handle: snapshot.handle,
             status: snapshot.status,
             text,
-            truncated: snapshot.output_truncated,
+            truncated,
         })
     }
 
@@ -583,169 +473,68 @@ impl ProcessSupervisor {
                 "process was cancelled before spawn",
             ));
         }
-        let plan = self.sandbox.plan_shell_with_network(command, network)?;
-        let cited_paths = resolve_cited_paths(self.sandbox.workspace(), cited_paths)?;
-        let initial_evidence = capture_initial_evidence(&cited_paths)?;
+        let started = Instant::now();
+        #[cfg(not(windows))]
+        let plan = self.sandbox.plan_exec(command, network)?;
+        #[cfg(windows)]
+        let plan = {
+            // The Windows preflight walks the project. Keep the Tokio reactor free.
+            let sandbox = self.sandbox.clone();
+            let command = command.to_owned();
+            let plan = tokio::task::spawn_blocking(move || sandbox.plan_exec(&command, network))
+                .await
+                .map_err(io::Error::other)??;
+            if cancellation.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "process was cancelled during preflight",
+                ));
+            }
+            plan
+        };
+        let outputs = CitedOutputs::observe(self.sandbox.workspace(), cited_paths)?;
         let output_id = self.reserve_handle_id()?;
         let output_path = self.output_dir.join(format!("process-{output_id}.log"));
-        let (mut child, guard) = command_for_plan(&plan)?;
-        let pid = child.id();
-        let starttime_ticks = pid.and_then(process_starttime_ticks);
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("supervised process has no stdout pipe"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("supervised process has no stderr pipe"))?;
-        let handle_record = self.handle_record_path(&format!("process-{output_id}"));
-        let running_snapshot = ProcessHandleSnapshot {
-            handle: format!("process-{output_id}"),
-            generation: self.generation,
-            status: "running".into(),
-            pid,
-            process_group_id: pid,
-            starttime_ticks,
-            output_path: output_path.to_string_lossy().into_owned(),
-            exit_code: None,
-            cancelled: false,
-            timed_out: false,
-            postcondition: None,
-            postcondition_reason: None,
-            output_truncated: false,
-            benign_exit: false,
-            orphaned: false,
-            path_evidence: initial_evidence.clone(),
-        };
-        if let Err(error) = persist_handle_snapshot(&handle_record, &running_snapshot) {
-            guard.terminate_sync();
-            let _ = child.start_kill();
-            return Err(error);
-        }
-        let stdout_task = tokio::spawn(capture_stream(stdout));
-        let stderr_task = tokio::spawn(capture_stream(stderr));
-        let deadline = timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
-        let wait_result = wait_for_child(&mut child, &guard, deadline, cancellation).await;
-        let capture = finish_capture_tasks(stdout_task, stderr_task, &guard).await;
-        if capture.is_err() {
-            let path_evidence = capture_final_evidence(&cited_paths, &initial_evidence);
-            let output =
-                "[uncertain: process output pipes did not drain; process group was reaped]";
-            tokio::fs::write(&output_path, output.as_bytes()).await?;
-            let outcome = ProcessOutcome {
-                exit_code: None,
-                cancelled: true,
-                timed_out: false,
-                postcondition: Postcondition::Unknown,
-                postcondition_reason: Some(
-                    "process output pipes did not drain; effects were not fully observed".into(),
-                ),
-                output_path: Some(output_path.to_string_lossy().into_owned()),
-                benign_exit: false,
-            };
-            persist_handle_snapshot(
-                &handle_record,
-                &snapshot_for_outcome(
-                    &format!("process-{output_id}"),
-                    self.generation,
-                    &output_path,
-                    &path_evidence,
-                    &outcome,
-                ),
-            )?;
-            return Ok(ProcessRun {
-                outcome,
-                output_excerpt: output.to_owned(),
-                stdout: output.into(),
-                stderr: String::new(),
-                output_path,
-                output_truncated: true,
-                excerpt_truncated: false,
-                benign_exit: false,
-                path_evidence,
-            });
-        }
-        let (stdout, stderr) = capture.expect("capture timeout checked");
-        // F.3 output truth: capture stays RAW. The serving policy applies once
-        // when the ToolResult is served; the on-disk artifact keeps the bytes
-        // the process produced (the oracle scrubs only known auth values there,
-        // a tracked residual outside this slice).
-        let stdout_text = String::from_utf8_lossy(&stdout.bytes).into_owned();
-        let stderr_text = String::from_utf8_lossy(&stderr.bytes).into_owned();
-        let output = format_capture(&stdout_text, &stderr_text);
-        tokio::fs::write(&output_path, output.as_bytes()).await?;
-        let output_truncated = stdout.truncated || stderr.truncated;
-        // CAP-03 pointer closure: the spill artifact was just written; verify
-        // it exists before advertising it, then embed the exact path plus a
-        // retrieval recipe in the served excerpt so the model can recover the
-        // truncated middle without re-running the command. The path is
-        // KEPIK_HOME scratch (no secret content); serving redaction still
-        // applies uniformly to the whole excerpt at the serving boundary.
-        let spill = tokio::fs::metadata(&output_path)
-            .await
-            .ok()
-            .map(|_| SpillPointer {
-                path: output_path.as_path(),
-                artifact_capped: output_truncated,
-            });
-        let excerpt_truncated = output.chars().count() > MAX_MODEL_OUTPUT_CHARS;
-        let path_evidence = capture_final_evidence(&cited_paths, &initial_evidence);
-        let (exit_code, cancelled, timed_out, postcondition, postcondition_reason, benign_exit) =
-            match wait_result? {
-                WaitResult::Exited(status) => {
-                    let benign_exit = status.code() == Some(1) && is_benign_exit_command(command);
-                    let (postcondition, reason) = classify_completed_postcondition(&path_evidence);
-                    (
-                        status.code(),
-                        false,
-                        false,
-                        postcondition,
-                        reason,
-                        benign_exit,
-                    )
-                }
-                WaitResult::Cancelled { status, timed_out } => {
-                    let (postcondition, reason) = classify_cancelled_postcondition(&path_evidence);
-                    (
-                        status.and_then(|status| status.code()),
-                        true,
-                        timed_out,
-                        postcondition,
-                        reason,
-                        false,
-                    )
-                }
-            };
-        let mut outcome = ProcessOutcome {
-            exit_code,
-            cancelled,
-            timed_out,
-            postcondition,
-            postcondition_reason,
-            output_path: Some(output_path.to_string_lossy().into_owned()),
-            benign_exit,
-        };
-        // A terminal record write failure must never turn a completed effect
-        // into an error that the caller reports as "not executed". The result
-        // is demoted to uncertain instead.
-        if let Err(error) = persist_handle_snapshot(
-            &handle_record,
-            &snapshot_for_outcome(
-                &format!("process-{output_id}"),
-                self.generation,
-                &output_path,
-                &path_evidence,
-                &outcome,
-            ),
-        ) {
-            outcome.postcondition = Postcondition::Unknown;
-            outcome.postcondition_reason = Some(format!(
-                "the process ran but its durable handle record could not be written: {error}"
-            ));
-        }
-        Ok(ProcessRun {
+        let launching = Instant::now();
+        let supervised = self.supervise(
+            command_for_plan(&plan)?,
+            format!("process-{output_id}"),
+            output_path.clone(),
+            outputs,
+        )?;
+        let supervising = Instant::now();
+        let CompletedCommand {
             outcome,
+            supervision_failed,
+            stdout_text,
+            stderr_text,
+            output,
+            output_truncated,
+            path_evidence,
+        } = supervised.wait(command, timeout, cancellation).await;
+        let supervision = supervising.elapsed();
+        // Redact before selecting excerpts. Splitting first can cut a
+        // protected span in half, and changes the offsets of later pages.
+        let excerpt_truncated = output.chars().count() > MAX_MODEL_OUTPUT_CHARS;
+        let output_sha256 = (excerpt_truncated && outcome.output_path.is_some())
+            .then(|| format!("{:x}", Sha256::digest(output.as_bytes())));
+        let output = if excerpt_truncated {
+            super::redact::redact_tool_text(&output).0
+        } else {
+            output
+        };
+        let spill = outcome.output_path.as_ref().map(|_| SpillPointer {
+            path: output_path.as_path(),
+            artifact_capped: output_truncated,
+        });
+        Ok(ProcessRun {
+            preflight: launching.duration_since(started),
+            launch: supervising.duration_since(launching),
+            supervision,
+            benign_exit: outcome.benign_exit,
+            outcome,
+            output_sha256,
+            supervision_failed,
             output_excerpt: bounded_excerpt_with_limit(
                 &output,
                 MAX_MODEL_OUTPUT_CHARS,
@@ -764,7 +553,6 @@ impl ProcessSupervisor {
             output_path,
             output_truncated,
             excerpt_truncated,
-            benign_exit,
             path_evidence,
         })
     }
@@ -779,198 +567,160 @@ impl BackgroundProcess {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("process started but supervision failed: {0}")]
+struct SupervisionSetupError(#[source] io::Error);
+
+pub(super) fn started_before_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SupervisionSetupError>())
+}
+
+struct SupervisedCommand {
+    child: Child,
+    guard: ProcessTreeGuard,
+    stdout_task: tokio::task::JoinHandle<io::Result<()>>,
+    stderr_task: tokio::task::JoinHandle<io::Result<()>>,
+    process: Arc<BackgroundProcess>,
+    outputs: CitedOutputs,
+    handle_record: PathBuf,
+    output_path: PathBuf,
+}
+
+struct CompletedCommand {
+    outcome: ProcessOutcome,
+    supervision_failed: bool,
+    stdout_text: String,
+    stderr_text: String,
+    output: String,
+    output_truncated: bool,
+    path_evidence: Vec<PathEvidence>,
+}
+
+impl SupervisedCommand {
+    /// Foreground and background commands share one terminal path. I/O errors
+    /// after launch are evidence gaps, never evidence that nothing happened.
+    async fn wait(
+        mut self,
+        command: &str,
+        timeout: Option<Duration>,
+        cancellation: &TurnCancellation,
+    ) -> CompletedCommand {
+        let wait = wait_for_child(
+            &mut self.child,
+            &self.guard,
+            timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT),
+            cancellation,
+        )
+        .await;
+        if matches!(
+            &wait,
+            Err(_) | Ok(WaitResult::Cancelled { status: Err(_), .. })
+        ) {
+            self.guard.terminate_sync();
+            let _ = self.child.start_kill();
+        }
+        let capture = finish_capture_tasks(self.stdout_task, self.stderr_task, &self.guard).await;
+        let (stdout_text, stderr_text, mut output_truncated) = {
+            let live = self
+                .process
+                .output
+                .lock()
+                .expect("process output lock poisoned");
+            (
+                String::from_utf8_lossy(&live.stdout).into_owned(),
+                String::from_utf8_lossy(&live.stderr).into_owned(),
+                live.truncated,
+            )
+        };
+        let output = format_capture(&stdout_text, &stderr_text);
+        let path_evidence = self.outputs.finish();
+        let mut supervision_failed = capture.is_err()
+            || matches!(
+                &wait,
+                Err(_) | Ok(WaitResult::Cancelled { status: Err(_), .. })
+            );
+        let mut outcome = ProcessOutcome::from_wait(wait, command, &stderr_text, &path_evidence);
+        if let Err(error) = capture {
+            output_truncated = true;
+            outcome.record_failure(format!("process output may be incomplete: {error}"));
+        }
+        match tokio::fs::write(&self.output_path, output.as_bytes()).await {
+            Ok(()) => outcome.output_path = Some(self.output_path.to_string_lossy().into_owned()),
+            Err(error) => {
+                output_truncated = true;
+                supervision_failed = true;
+                outcome.record_failure(format!("process output artifact unavailable: {error}"));
+            }
+        }
+        let mut snapshot = self.process.snapshot();
+        snapshot.path_evidence = path_evidence.clone();
+        snapshot.output_truncated = output_truncated;
+        snapshot.complete(&outcome);
+        if let Err(error) = persist_handle_snapshot(&self.handle_record, &snapshot) {
+            supervision_failed = true;
+            outcome.record_failure(format!("terminal process record unavailable: {error}"));
+            snapshot.complete(&outcome);
+        }
+        *self
+            .process
+            .snapshot
+            .lock()
+            .expect("process snapshot lock poisoned") = snapshot;
+        self.process.done.notify_waiters();
+        CompletedCommand {
+            outcome,
+            supervision_failed,
+            stdout_text,
+            stderr_text,
+            output,
+            output_truncated,
+            path_evidence,
+        }
+    }
+}
+
+impl ProcessHandleSnapshot {
+    fn complete(&mut self, outcome: &ProcessOutcome) {
+        self.status = outcome.classify_status().to_owned();
+        self.exit_code = outcome.exit_code;
+        self.cancelled = outcome.cancelled;
+        self.timed_out = outcome.timed_out;
+        self.benign_exit = outcome.benign_exit;
+        self.postcondition = Some(outcome.postcondition);
+        self.postcondition_reason
+            .clone_from(&outcome.postcondition_reason);
+        self.output_path = outcome.output_path.clone().unwrap_or_default();
+    }
+}
+
 #[derive(Debug)]
 enum WaitResult {
     Exited(std::process::ExitStatus),
     Cancelled {
-        status: Option<std::process::ExitStatus>,
+        status: io::Result<std::process::ExitStatus>,
         timed_out: bool,
     },
 }
 
-#[cfg(windows)]
-mod windows_job {
-    use std::ffi::c_void;
-    use std::io;
-    use std::mem::{size_of, zeroed};
-    use std::ptr::{null, null_mut};
-    use tokio::process::Child;
-
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-
-    #[repr(C)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    struct IoCounters {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
-
-    #[repr(C)]
-    struct JobObjectExtendedLimitInformation {
-        basic_limit_information: JobObjectBasicLimitInformation,
-        io_info: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
-        fn SetInformationJobObject(
-            h_job: *mut c_void,
-            job_object_information_class: u32,
-            lp_job_object_information: *const c_void,
-            cb_job_object_information_length: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
-        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> *mut c_void;
-        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
-    }
-
-    #[derive(Debug)]
-    pub(super) struct WindowsJobObject {
-        handle: *mut c_void,
-    }
-
-    // Win32 kernel Job Object handles are process-global and thread-safe to
-    // terminate or close from any thread.
-    unsafe impl Send for WindowsJobObject {}
-    unsafe impl Sync for WindowsJobObject {}
-
-    impl WindowsJobObject {
-        pub(super) fn new() -> io::Result<Self> {
-            let handle = unsafe { CreateJobObjectW(null_mut(), null()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let mut info: JobObjectExtendedLimitInformation = unsafe { zeroed() };
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = unsafe {
-                SetInformationJobObject(
-                    handle,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
-                    size_of::<JobObjectExtendedLimitInformation>() as u32,
-                )
-            };
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    CloseHandle(handle);
-                }
-                return Err(err);
-            }
-            Ok(Self { handle })
-        }
-
-        pub(super) fn assign_child(&self, child: &Child) -> io::Result<()> {
-            let Some(raw_process) = child.raw_handle() else {
-                return Ok(());
-            };
-            let ok = unsafe { AssignProcessToJobObject(self.handle, raw_process.cast::<c_void>()) };
-            if ok != 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            // If the child exited before assignment completed, nothing remains
-            // to contain. Otherwise fail closed so the caller kills the child.
-            let mut exit_code: u32 = STILL_ACTIVE;
-            let queried = unsafe {
-                GetExitCodeProcess(raw_process.cast::<c_void>(), &mut exit_code as *mut u32)
-            };
-            if queried != 0 && exit_code != STILL_ACTIVE {
-                return Ok(());
-            }
-            Err(err)
-        }
-
-        pub(super) fn terminate(&self) -> io::Result<()> {
-            let ok = unsafe { TerminateJobObject(self.handle, 1) };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        }
-    }
-
-    impl Drop for WindowsJobObject {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = TerminateJobObject(self.handle, 1);
-                let _ = CloseHandle(self.handle);
-            }
-        }
-    }
-
-    pub(super) fn pid_is_alive(pid: u32) -> bool {
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code: u32 = 0;
-        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code as *mut u32) };
-        unsafe {
-            CloseHandle(handle);
-        }
-        ok != 0 && exit_code == STILL_ACTIVE
-    }
-}
-
+#[cfg(not(windows))]
 struct ProcessTreeGuard {
     #[cfg(unix)]
     pid: Option<u32>,
-    #[cfg(windows)]
-    job: Option<Arc<windows_job::WindowsJobObject>>,
 }
 
+#[cfg(not(windows))]
 impl ProcessTreeGuard {
     fn terminate_sync(&self) {
         #[cfg(unix)]
         kill_process_group_sync(self.pid);
-        #[cfg(windows)]
-        if let Some(job) = &self.job {
-            let _ = job.terminate();
-        }
     }
 
     async fn terminate(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
             terminate_process_group_pid(self.pid).await
-        }
-        #[cfg(windows)]
-        {
-            if let Some(job) = &self.job {
-                job.terminate()?;
-            }
-            Ok(())
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -992,11 +742,11 @@ async fn wait_for_child(
         }
         if cancellation.is_cancelled() || Instant::now() >= deadline {
             let timed_out = !cancellation.is_cancelled();
-            guard.terminate().await?;
-            return Ok(WaitResult::Cancelled {
-                status: Some(child.wait().await?),
-                timed_out,
-            });
+            let status = match guard.terminate().await {
+                Ok(()) => child.wait().await,
+                Err(error) => Err(error),
+            };
+            return Ok(WaitResult::Cancelled { status, timed_out });
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(20)) => {},
@@ -1035,94 +785,44 @@ pub(crate) async fn terminate_process_group_pid(pid: Option<u32>) -> io::Result<
     Ok(())
 }
 
-async fn finish_live_capture_tasks(
+async fn finish_capture_tasks(
     mut stdout_task: tokio::task::JoinHandle<io::Result<()>>,
     mut stderr_task: tokio::task::JoinHandle<io::Result<()>>,
     guard: &ProcessTreeGuard,
 ) -> io::Result<()> {
-    let stdout = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stdout_task).await;
-    if stdout.is_err() {
-        let _ = guard.terminate().await;
+    // Drain both streams against one deadline. Their buffers survive a task
+    // error so an error in one stream doesn't discard the other's diagnostics.
+    let drained = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, async {
+        tokio::join!(&mut stdout_task, &mut stderr_task)
+    })
+    .await;
+    let Ok((stdout, stderr)) = drained else {
+        stdout_task.abort();
         stderr_task.abort();
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "stdout capture did not drain after process exit",
-        ));
-    }
-    let stderr = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stderr_task).await;
-    if stderr.is_err() {
         let _ = guard.terminate().await;
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "stderr capture did not drain after process exit",
+            "output pipes did not drain after process exit",
         ));
+    };
+    for (name, result) in [("stdout", stdout), ("stderr", stderr)] {
+        result
+            .map_err(io::Error::other)
+            .and_then(|r| r)
+            .map_err(|error| io::Error::other(format!("{name} capture failed: {error}")))?;
     }
-    stdout
-        .expect("stdout timeout checked")
-        .map_err(|error| io::Error::other(format!("stdout capture failed: {error}")))??;
-    stderr
-        .expect("stderr timeout checked")
-        .map_err(|error| io::Error::other(format!("stderr capture failed: {error}")))??;
     Ok(())
 }
 
-async fn finish_capture_tasks(
-    mut stdout_task: tokio::task::JoinHandle<io::Result<CapturedStream>>,
-    mut stderr_task: tokio::task::JoinHandle<io::Result<CapturedStream>>,
-    guard: &ProcessTreeGuard,
-) -> io::Result<(CapturedStream, CapturedStream)> {
-    let stdout = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stdout_task).await;
-    if stdout.is_err() {
-        let _ = guard.terminate().await;
-        stderr_task.abort();
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "stdout capture did not drain after process exit",
-        ));
-    }
-    let stderr = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, &mut stderr_task).await;
-    if stderr.is_err() {
-        let _ = guard.terminate().await;
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "stderr capture did not drain after process exit",
-        ));
-    }
-    let stdout = stdout
-        .expect("stdout timeout checked")
-        .map_err(|error| io::Error::other(format!("stdout capture failed: {error}")))??;
-    let stderr = stderr
-        .expect("stderr timeout checked")
-        .map_err(|error| io::Error::other(format!("stderr capture failed: {error}")))??;
-    Ok((stdout, stderr))
-}
-
+#[cfg(not(windows))]
 fn command_for_plan(plan: &super::sandbox::SandboxPlan) -> io::Result<(Child, ProcessTreeGuard)> {
-    #[cfg(windows)]
-    let job = windows_job::WindowsJobObject::new()?;
-
     let mut command = Command::new(&plan.program);
     configure_sandboxed_command(&mut command, plan);
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut child = command.spawn()?;
-
-    #[cfg(windows)]
-    {
-        if let Err(error) = job.assign_child(&child) {
-            let _ = child.start_kill();
-            return Err(error);
-        }
-        Ok((
-            child,
-            ProcessTreeGuard {
-                job: Some(Arc::new(job)),
-            },
-        ))
-    }
+    let child = command.spawn()?;
     #[cfg(unix)]
     {
         let pid = child.id();
@@ -1232,7 +932,7 @@ pub(crate) fn scrub_windows_environment(
 /// `command_for_plan` (env_clear + this allowlist); the future `py` port MUST
 /// route through the same constructor — an inherited-env spawn is the defect
 /// the Python oracle still has (kern/syscalls.py:2040 vs :1372-1402).
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 fn scrub_environment(
     plan: &super::sandbox::SandboxPlan,
     source: impl IntoIterator<Item = (String, String)>,
@@ -1277,115 +977,101 @@ fn denied_env_key(key: &str) -> bool {
         || key.ends_with("_KEY")
 }
 
-async fn capture_stream<R>(mut reader: R) -> io::Result<CapturedStream>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut bytes = Vec::new();
-    let mut buffer = vec![0; READ_CHUNK_BYTES];
-    let mut truncated = false;
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        let remaining = MAX_ARTIFACT_BYTES.saturating_sub(bytes.len());
-        if remaining > 0 {
-            bytes.extend_from_slice(&buffer[..read.min(remaining)]);
-        }
-        if read > remaining {
-            truncated = true;
-        }
-    }
-    Ok(CapturedStream { bytes, truncated })
+/// Keep the same workspace binding throughout a command. The displayed
+/// pathname in the receipt is never an authority for a later open.
+struct CitedOutputs {
+    root: RootedDir,
+    files: Vec<(String, PathEvidence)>,
 }
 
-fn resolve_cited_paths(root: &Path, paths: &[String]) -> io::Result<Vec<PathBuf>> {
-    let capability = PathCapability::workspace(root, Access::ReadWrite)?;
-    let mut resolved = Vec::new();
-    for path in paths {
-        if path.trim().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cited path must be non-empty",
+impl CitedOutputs {
+    fn observe(root: &Path, paths: &[String]) -> io::Result<Self> {
+        let capability = PathCapability::workspace(root, Access::Read)?;
+        let root = capability.bind_rooted_dir()?;
+        let mut files = Vec::new();
+        for path in paths {
+            if path.trim().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cited path must be non-empty",
+                ));
+            }
+            let relative = capability.evidence_relative(path)?;
+            if files.iter().any(|(key, _)| key == &relative) {
+                continue;
+            }
+            let display = root
+                .root_path()
+                .join(&relative)
+                .to_string_lossy()
+                .into_owned();
+            let before = capture_signature(&root, &relative, &display).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot check declared output {relative:?}: {error}"),
+                )
+            })?;
+            files.push((
+                relative,
+                PathEvidence {
+                    path: display,
+                    before,
+                    after: None,
+                    changed: None,
+                    error: None,
+                },
             ));
         }
-        let candidate = match capability.resolve_existing_absolute_in_root(path) {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                capability.resolve_create_absolute_in_root(path)?
-            }
-            Err(error) => return Err(error),
-        };
-        if !resolved.iter().any(|existing| existing == &candidate) {
-            resolved.push(candidate);
+        Ok(Self { root, files })
+    }
+
+    fn initial(&self) -> Vec<PathEvidence> {
+        self.files
+            .iter()
+            .map(|(_, evidence)| evidence.clone())
+            .collect()
+    }
+
+    fn finish(self) -> Vec<PathEvidence> {
+        self.files
+            .into_iter()
+            .map(|(relative, mut evidence)| {
+                // Validate every component again. New parents may have appeared,
+                // and existing ones may have changed while the command ran.
+                match capture_signature(&self.root, &relative, &evidence.path) {
+                    Ok(after) => {
+                        evidence.changed = Some(evidence.before != after);
+                        evidence.after = after;
+                    }
+                    Err(error) => evidence.error = Some(error.to_string()),
+                }
+                evidence
+            })
+            .collect()
+    }
+}
+
+fn capture_signature(
+    root: &RootedDir,
+    relative: &str,
+    display: &str,
+) -> io::Result<Option<FileSignature>> {
+    let Some(mut file) = root.open_evidence_file(relative)? else {
+        return Ok(None);
+    };
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    super::windows_exec::check_single_link(&file)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "declared output must have a single link",
+            ));
         }
     }
-    Ok(resolved)
-}
-
-fn capture_initial_evidence(paths: &[PathBuf]) -> io::Result<Vec<PathEvidence>> {
-    paths
-        .iter()
-        .map(|path| match capture_signature(path) {
-            Ok(signature) => Ok(PathEvidence {
-                path: path.to_string_lossy().into_owned(),
-                before: signature,
-                after: None,
-                changed: None,
-                error: None,
-            }),
-            Err(error) => Ok(PathEvidence {
-                path: path.to_string_lossy().into_owned(),
-                before: None,
-                after: None,
-                changed: None,
-                error: Some(error.to_string()),
-            }),
-        })
-        .collect()
-}
-
-fn capture_final_evidence(paths: &[PathBuf], initial: &[PathEvidence]) -> Vec<PathEvidence> {
-    paths
-        .iter()
-        .enumerate()
-        .map(|(index, path)| {
-            let mut evidence = initial.get(index).cloned().unwrap_or(PathEvidence {
-                path: path.to_string_lossy().into_owned(),
-                before: None,
-                after: None,
-                changed: None,
-                error: None,
-            });
-            match capture_signature(path) {
-                Ok(after) => {
-                    evidence.changed = Some(evidence.before != after);
-                    evidence.after = after;
-                }
-                Err(error) => evidence.error = Some(error.to_string()),
-            }
-            evidence
-        })
-        .collect()
-}
-
-fn capture_signature(path: &Path) -> io::Result<Option<FileSignature>> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !metadata.is_file() {
-        return Ok(Some(FileSignature {
-            path: path.to_string_lossy().into_owned(),
-            size: metadata.len(),
-            modified_ns: modified_ns(&metadata),
-            sha256: None,
-            hash_truncated: false,
-        }));
-    }
-    let mut file = fs::File::open(path)?;
     let mut bytes = Vec::new();
     use std::io::Read;
     file.by_ref()
@@ -1396,7 +1082,7 @@ fn capture_signature(path: &Path) -> io::Result<Option<FileSignature>> {
     let mut digest = Sha256::new();
     digest.update(&bytes);
     Ok(Some(FileSignature {
-        path: path.to_string_lossy().into_owned(),
+        path: display.to_owned(),
         size: metadata.len(),
         modified_ns: modified_ns(&metadata),
         sha256: Some(format!("sha256:{:x}", digest.finalize())),
@@ -1425,10 +1111,7 @@ fn classify_completed_postcondition(evidence: &[PathEvidence]) -> (Postcondition
     if evidence.is_empty() {
         return (
             Postcondition::Unknown,
-            Some(
-                "no cited path probe was provided; a clean exit is not proof that no effect landed"
-                    .into(),
-            ),
+            Some("no cited path probe was provided. File changes were not checked.".into()),
         );
     }
     if let Some(item) = evidence.iter().find(|item| item.error.is_some()) {
@@ -1454,7 +1137,7 @@ fn classify_completed_postcondition(evidence: &[PathEvidence]) -> (Postcondition
         return (
             Postcondition::Unknown,
             Some(
-                "not every cited path probe confirmed a change; a clean exit is not proof that no effect landed outside the cited paths"
+                "not every cited path probe confirmed a change. Other files were not checked."
                     .into(),
             ),
         );
@@ -1559,33 +1242,6 @@ fn persist_handle_snapshot(path: &Path, snapshot: &ProcessHandleSnapshot) -> io:
     persist_json_atomic(path, snapshot)
 }
 
-fn snapshot_for_outcome(
-    handle: &str,
-    generation: u64,
-    output_path: &Path,
-    path_evidence: &[PathEvidence],
-    outcome: &ProcessOutcome,
-) -> ProcessHandleSnapshot {
-    ProcessHandleSnapshot {
-        handle: handle.to_owned(),
-        generation,
-        status: outcome.classify_status().to_owned(),
-        pid: None,
-        process_group_id: None,
-        starttime_ticks: None,
-        output_path: output_path.to_string_lossy().into_owned(),
-        exit_code: outcome.exit_code,
-        cancelled: outcome.cancelled,
-        timed_out: outcome.timed_out,
-        postcondition: Some(outcome.postcondition),
-        postcondition_reason: outcome.postcondition_reason.clone(),
-        output_truncated: false,
-        benign_exit: outcome.benign_exit,
-        orphaned: false,
-        path_evidence: path_evidence.to_vec(),
-    }
-}
-
 fn handle_numeric_id(handle: &str) -> Option<u64> {
     handle.rsplit('-').next()?.parse::<u64>().ok()
 }
@@ -1614,7 +1270,7 @@ fn pid_is_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn pid_is_alive(pid: u32) -> bool {
-    windows_job::pid_is_alive(pid)
+    super::windows_exec::pid_is_alive(pid)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1736,12 +1392,6 @@ where
     }
 }
 
-#[derive(Debug)]
-struct CapturedStream {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
 fn format_capture(stdout: &str, stderr: &str) -> String {
     match (stdout.is_empty(), stderr.is_empty()) {
         (false, true) => stdout.into(),
@@ -1759,24 +1409,50 @@ struct SpillPointer<'a> {
     artifact_capped: bool,
 }
 
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+/// Numbered log rows stay bounded even for a single minified line. Use the
+/// same rows to calculate the continuation and to serve read windows.
+pub(crate) fn log_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n').flat_map(|mut line| {
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            if let Some((cut, _)) = line.char_indices().nth(2_000) {
+                let (head, rest) = line.split_at(cut);
+                line = rest;
+                Some(head)
+            } else {
+                done = true;
+                Some(line)
+            }
+        })
+    })
 }
 
-fn spill_marker(pointer: Option<&SpillPointer<'_>>) -> String {
+fn spill_marker(pointer: Option<&SpillPointer<'_>>, head: &str) -> String {
     let Some(pointer) = pointer else {
-        return "\n[... output truncated; full artifact retained on disk ...]\n".into();
+        return "\n[... output truncated; no completed artifact available ...]\n".into();
     };
     let path = pointer.path.to_string_lossy();
-    let quoted = shell_single_quote(&path);
+    let handle = pointer
+        .path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
     let cap_note = if pointer.artifact_capped {
-        " (artifact itself capped at 16 MiB; output beyond that is lost)"
+        " (incomplete capture, 16 MiB limit per stream)"
     } else {
         ""
     };
-    format!(
-        "\n[... output truncated; full output retained at {path}{cap_note}; retrieve without re-running the command: exec cat {quoted} (whole file), exec sed -n '1,200p' {quoted} (line window), or exec wc -c {quoted} (size) ...]\n"
-    )
+    if handle.starts_with("process-") {
+        let offset = log_lines(head).count();
+        format!(
+            "\n[... output truncated; retained at {path}{cap_note}; retrieve without re-running: read {{\"path\":\"kepik-output://{handle}\",\"offset\":{offset}}} ...]\n"
+        )
+    } else {
+        format!("\n[... output truncated; retained at {path}{cap_note} ...]\n")
+    }
 }
 
 fn bounded_excerpt_with_limit(
@@ -1784,32 +1460,40 @@ fn bounded_excerpt_with_limit(
     max_chars: usize,
     spill: Option<&SpillPointer<'_>>,
 ) -> String {
-    // F.3 output truth: the excerpt is the raw output, bounded only by length.
-    // Secret removal happens once at the serving boundary, not here.
-    let chars = text.chars().collect::<Vec<_>>();
-    if chars.len() <= max_chars {
+    // Keep the diagnostic tail even with a small limit. Skip construction of
+    // a Vec<char> for a potentially multi-megabyte log.
+    if text.chars().count() <= max_chars {
         return text.to_owned();
     }
-    let head = EXCERPT_HEAD_CHARS.min(max_chars);
-    let tail = EXCERPT_TAIL_CHARS.min(max_chars.saturating_sub(head));
-    let mut excerpt = chars[..head].iter().collect::<String>();
-    excerpt.push_str(&spill_marker(spill));
-    if tail > 0 {
-        excerpt.extend(chars[chars.len() - tail..].iter());
+    let tail = (max_chars / 3).max(1).min(max_chars);
+    let mut excerpt: String = text.chars().take(max_chars - tail).collect();
+    excerpt.push_str(&spill_marker(spill, &excerpt));
+    if let Some((start, _)) = tail
+        .checked_sub(1)
+        .and_then(|n| text.char_indices().rev().nth(n))
+    {
+        excerpt.push_str(&text[start..]);
     }
     excerpt
 }
 
 fn is_benign_exit_command(command: &str) -> bool {
-    let mut words = command.split_whitespace();
-    let first = words
-        .next()
-        .unwrap_or_default()
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    matches!(first, "grep" | "rg" | "find" | "diff" | "test" | "[")
-        || (first == "git" && matches!(words.next(), Some("diff" | "grep")))
+    // The first word cannot explain the exit status of a script, redirect
+    // or pipeline. Prefer an unclassified exit to a false no-match verdict.
+    if command.contains([
+        ';', '&', '|', '>', '<', '`', '$', '(', ')', '{', '}', '\r', '\n', '#',
+    ]) {
+        return false;
+    }
+    let mut words = command.split_ascii_whitespace();
+    match words.next() {
+        Some("grep" | "rg") => true,
+        Some("git") => matches!(words.next(), Some("diff" | "grep")),
+        // PowerShell aliases (notably diff) have different semantics. Unix
+        // find returns zero for no matches and nonzero for actual errors.
+        Some("diff" | "test" | "[") => cfg!(unix),
+        _ => false,
+    }
 }
 
 fn render_live_output(process: &BackgroundProcess) -> String {
@@ -1842,9 +1526,67 @@ pub struct ProcessOutcome {
     pub postcondition_reason: Option<String>,
     pub output_path: Option<String>,
     pub benign_exit: bool,
+    /// A capture/artifact/record failure after the process exited: the exit
+    /// code is known, but the observed output may be incomplete, so the run
+    /// must never classify as a clean success.
+    #[serde(default)]
+    pub supervision_failed: bool,
 }
 
 impl ProcessOutcome {
+    fn from_wait(
+        wait: io::Result<WaitResult>,
+        command: &str,
+        stderr: &str,
+        evidence: &[PathEvidence],
+    ) -> Self {
+        let (status, cancelled, timed_out) = match wait {
+            Ok(WaitResult::Exited(status)) => (Ok(status), false, false),
+            Ok(WaitResult::Cancelled { status, timed_out }) => (status, true, timed_out),
+            Err(error) => {
+                let timed_out = error.kind() == io::ErrorKind::TimedOut;
+                (Err(error), timed_out, timed_out)
+            }
+        };
+        let exit_code = status
+            .as_ref()
+            .ok()
+            .and_then(std::process::ExitStatus::code);
+        let (postcondition, postcondition_reason) = if cancelled {
+            classify_cancelled_postcondition(evidence)
+        } else {
+            classify_completed_postcondition(evidence)
+        };
+        let mut outcome = Self {
+            exit_code,
+            cancelled,
+            timed_out,
+            postcondition,
+            postcondition_reason,
+            output_path: None,
+            benign_exit: !cancelled
+                && exit_code == Some(1)
+                && stderr.is_empty()
+                && evidence.is_empty()
+                && is_benign_exit_command(command),
+            supervision_failed: false,
+        };
+        if let Err(error) = status {
+            outcome.record_failure(format!("process wait failed: {error}"));
+        }
+        outcome
+    }
+
+    fn record_failure(&mut self, detail: String) {
+        self.benign_exit = false;
+        self.supervision_failed = true;
+        self.postcondition = Postcondition::Unknown;
+        self.postcondition_reason = Some(match self.postcondition_reason.take() {
+            Some(reason) => format!("{detail}. {reason}"),
+            None => detail,
+        });
+    }
+
     pub fn classify_status(&self) -> &'static str {
         if self.cancelled {
             match self.postcondition {
@@ -1853,9 +1595,16 @@ impl ProcessOutcome {
             }
         } else if self.benign_exit {
             "benign_no_match"
-        } else if self.postcondition == Postcondition::Unknown {
+        } else if self.supervision_failed {
+            // The process exited, but its output/record may be incomplete:
+            // never report that as a clean success.
             "uncertain"
         } else if self.exit_code == Some(0) {
+            // A clean exit is a success. An unverified postcondition (no
+            // cited-path probe, or probes that did not all confirm a change)
+            // stays visible in `postcondition`/`postcondition_reason` meta;
+            // it must not downgrade the run to an error-flavored status,
+            // whose model-visible text taught re-verification loops.
             "succeeded"
         } else {
             "failed"
@@ -1867,6 +1616,7 @@ impl ProcessOutcome {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -1905,6 +1655,19 @@ mod tests {
     }
 
     #[test]
+    fn bounded_windows_preserve_the_tail_at_any_budget() {
+        let text = format!("{}🔚", "é".repeat(24000));
+        for size in [1, 100, 12000, 20000] {
+            let shown = bounded_excerpt_with_limit(&text, size, None);
+            assert!(shown.ends_with('🔚'));
+            assert_eq!(shown.matches('é').count(), size - 1);
+            assert!(!shown.contains("retained at"));
+        }
+        assert_eq!(log_lines("a\n\né").collect::<Vec<_>>(), ["a", "", "é"]);
+        assert_eq!(log_lines(&text).last(), Some("🔚"));
+    }
+
+    #[test]
     fn uncertain_postcondition_never_reports_success_after_cancel() {
         let outcome = ProcessOutcome {
             exit_code: None,
@@ -1914,6 +1677,7 @@ mod tests {
             postcondition_reason: None,
             output_path: None,
             benign_exit: false,
+            supervision_failed: false,
         };
         assert_eq!(outcome.classify_status(), "uncertain");
     }
@@ -1937,7 +1701,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(run.outcome.classify_status(), "uncertain");
+        assert_eq!(run.outcome.classify_status(), "succeeded");
         assert_eq!(run.outcome.exit_code, Some(0));
         assert_eq!(run.outcome.postcondition, Postcondition::Unknown);
         assert!(run
@@ -1991,6 +1755,185 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn only_simple_observations_can_be_benign() {
+        let (supervisor, _workspace, _home, _output) = fixture_supervisor();
+        for (command, paths) in [
+            ("find nonexistent-for-this-test", vec![]),
+            ("test -d .; false", vec![]),
+            ("test -d .\nfalse", vec![]),
+            ("grep no-match /dev/null | false", vec![]),
+            ("grep no-match /dev/null", vec!["file".into()]),
+        ] {
+            let run = supervisor
+                .run_shell_with_paths(
+                    command,
+                    Some(Duration::from_secs(2)),
+                    NetworkMode::Isolated,
+                    &TurnCancellation::default(),
+                    &paths,
+                )
+                .await
+                .unwrap();
+            assert_eq!(run.outcome.exit_code, Some(1), "{command}");
+            assert!(!run.benign_exit, "{command}");
+            assert_eq!(run.outcome.classify_status(), "failed", "{command}");
+        }
+        assert!(!is_benign_exit_command("find missing"));
+        assert!(!is_benign_exit_command("./scripts/test x"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_error_distinguishes_spawn_from_preflight() {
+        let (supervisor, _workspace, _home, _output) = fixture_supervisor();
+        let network = NetworkMode::Isolated;
+        let cancellation = TurnCancellation::default();
+        let preflight = supervisor
+            .run_shell_with_paths("true", None, network, &cancellation, &["../outside".into()])
+            .await
+            .unwrap_err();
+        assert!(!started_before_error(&preflight));
+        // A directory cannot be replaced with a regular file. Both children
+        // have already started by the time the initial record is published.
+        for handle in ["process-1", "proc-2"] {
+            fs::create_dir(supervisor.handle_record_path(handle)).unwrap();
+        }
+        let foreground = supervisor
+            .run_shell("true", None, network, &cancellation)
+            .await
+            .unwrap_err();
+        let background = supervisor.spawn_shell("true", None, network).unwrap_err();
+        for error in [foreground, background] {
+            assert!(started_before_error(&error), "{error}");
+            assert!(error.to_string().contains("initial handle record"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn artifact_failure_preserves_exit_output_and_workspace_evidence() {
+        let (supervisor, workspace, _home, output) = fixture_supervisor();
+        fs::create_dir(output.path().join("process-1.log")).unwrap();
+        let run = supervisor
+            .run_shell_with_paths(
+                "printf done > marker; printf message; printf warning >&2",
+                Some(Duration::from_secs(2)),
+                NetworkMode::Isolated,
+                &TurnCancellation::default(),
+                &["marker".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("marker")).unwrap(),
+            "done"
+        );
+        assert_eq!(run.path_evidence[0].changed, Some(true));
+        assert_eq!(run.stdout, "message");
+        assert_eq!(run.stderr, "warning");
+        assert_eq!(run.outcome.exit_code, Some(0));
+        assert!(!run.outcome.cancelled);
+        assert_eq!(run.outcome.classify_status(), "uncertain");
+        assert!(run.outcome.output_path.is_none());
+        assert!(run.supervision_failed);
+        assert!(run.output_truncated);
+        assert!(run
+            .outcome
+            .postcondition_reason
+            .unwrap()
+            .contains("artifact unavailable"));
+        let snapshot: ProcessHandleSnapshot =
+            read_json_if_exists(&supervisor.handle_record_path("process-1"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(snapshot.status, "uncertain");
+        assert!(snapshot.output_path.is_empty());
+        assert!(snapshot.output_truncated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_capture_keeps_exit_and_the_other_stream() {
+        let (supervisor, workspace, _home, output) = fixture_supervisor();
+        let command = "printf message; exit 17";
+        let plan = supervisor
+            .sandbox
+            .plan_exec(command, NetworkMode::Isolated)
+            .unwrap();
+        let mut supervised = supervisor
+            .supervise(
+                command_for_plan(&plan).unwrap(),
+                "process-1".into(),
+                output.path().join("process-1.log"),
+                CitedOutputs::observe(workspace.path(), &[]).unwrap(),
+            )
+            .unwrap();
+        supervised.stderr_task.abort();
+        supervised.stderr_task =
+            tokio::spawn(async { Err(io::Error::other("broken pipe fixture")) });
+        let result = supervised
+            .wait(command, None, &TurnCancellation::default())
+            .await;
+        assert_eq!(result.stdout_text, "message");
+        assert_eq!(result.outcome.exit_code, Some(17));
+        assert!(!result.outcome.cancelled);
+        assert_eq!(result.outcome.classify_status(), "uncertain");
+        assert!(result.output_truncated);
+        let reason = result.outcome.postcondition_reason.unwrap();
+        assert!(reason.contains("stderr capture failed") && reason.contains("broken pipe fixture"));
+    }
+
+    #[test]
+    fn wait_error_preserves_timeout_even_when_reaping_fails() {
+        let wait = Ok(WaitResult::Cancelled {
+            status: Err(io::Error::other("reap failure fixture")),
+            timed_out: true,
+        });
+        let outcome = ProcessOutcome::from_wait(wait, "test -d .", "", &[]);
+        assert!(outcome.timed_out && outcome.cancelled);
+        assert_eq!(outcome.exit_code, None);
+        assert_eq!(outcome.classify_status(), "uncertain");
+        assert!(outcome
+            .postcondition_reason
+            .unwrap()
+            .contains("reap failure fixture"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_record_failure_revokes_benign_no_match() {
+        let (supervisor, workspace, _home, output) = fixture_supervisor();
+        let command = "grep no-match /dev/null";
+        let plan = supervisor
+            .sandbox
+            .plan_exec(command, NetworkMode::Isolated)
+            .unwrap();
+        let mut supervised = supervisor
+            .supervise(
+                command_for_plan(&plan).unwrap(),
+                "process-1".into(),
+                output.path().join("process-1.log"),
+                CitedOutputs::observe(workspace.path(), &[]).unwrap(),
+            )
+            .unwrap();
+        supervised.handle_record = output.path().join("absent-parent/record.json");
+        let process = supervised.process.clone();
+        let result = supervised
+            .wait(command, None, &TurnCancellation::default())
+            .await;
+        assert_eq!(result.outcome.exit_code, Some(1));
+        assert!(!result.outcome.benign_exit);
+        assert_eq!(result.outcome.classify_status(), "uncertain");
+        assert_eq!(process.snapshot().status, "uncertain");
+        assert!(result
+            .outcome
+            .postcondition_reason
+            .unwrap()
+            .contains("terminal process record"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn large_output_keeps_head_and_tail_and_writes_full_artifact() {
         let (supervisor, _workspace, _kepik_home, _output) = fixture_supervisor();
         let secret = "sk-abcdefghijklmnop1234";
@@ -2003,9 +1946,9 @@ mod tests {
             )
             .await
             .unwrap();
-        // A clean exit without a cited-path probe is observable output, not a
-        // landed-effect claim: the status is uncertain, never success.
-        assert_eq!(run.outcome.classify_status(), "uncertain");
+        // A clean exit without a cited-path probe is a succeeded run, not a
+        // landed-effect claim: the postcondition stays Unknown in meta.
+        assert_eq!(run.outcome.classify_status(), "succeeded");
         assert_eq!(run.outcome.exit_code, Some(0));
         assert_eq!(run.outcome.postcondition, Postcondition::Unknown);
         assert!(run.stdout.contains("output truncated"));
@@ -2057,6 +2000,10 @@ mod tests {
         );
         let artifact = fs::read_to_string(&run.output_path).unwrap();
         assert_eq!(artifact.len(), 13_000, "artifact keeps the full output");
+        assert_eq!(
+            run.output_sha256,
+            Some(format!("{:x}", Sha256::digest(artifact.as_bytes())))
+        );
         assert!(artifact.chars().all(|c| c == 'x'));
     }
 
@@ -2077,6 +2024,11 @@ mod tests {
             .await
             .unwrap();
         assert!(run.output_truncated, "17 MB exceeds the artifact cap");
+        let snapshot: ProcessHandleSnapshot =
+            read_json_if_exists(&supervisor.handle_record_path("process-1"))
+                .unwrap()
+                .unwrap();
+        assert!(snapshot.output_truncated);
         let path = run.output_path.to_str().unwrap();
         assert!(run.stdout.contains(path));
         assert!(
@@ -2086,6 +2038,97 @@ mod tests {
         assert_eq!(
             fs::metadata(&run.output_path).unwrap().len(),
             (16 * 1024 * 1024) as u64
+        );
+    }
+
+    #[test]
+    fn nested_output_baseline_is_read_only() {
+        let root = tempdir().unwrap();
+        let paths = [
+            "new/sub/out.txt".into(),
+            "./new/sub/out.txt".into(),
+            "still/missing.txt".into(),
+        ];
+        let outputs = CitedOutputs::observe(root.path(), &paths).unwrap();
+        assert_eq!(outputs.initial().len(), 2);
+        assert!(outputs
+            .initial()
+            .iter()
+            .all(|e| e.before.is_none() && e.error.is_none()));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        fs::create_dir_all(root.path().join("new/sub")).unwrap();
+        fs::write(root.path().join("new/sub/out.txt"), b"done").unwrap();
+        let evidence = outputs.finish();
+        assert_eq!(evidence[0].changed, Some(true));
+        assert_eq!(evidence[0].after.as_ref().unwrap().size, 4);
+        assert_eq!(evidence[1].changed, Some(false));
+        assert!(!root.path().join("still").exists());
+        assert_eq!(
+            classify_completed_postcondition(&evidence).0,
+            Postcondition::Unknown
+        );
+    }
+
+    #[test]
+    fn nested_output_refuses_unsafe_or_replaced_paths() {
+        let root = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let outside = other.path().join("sample");
+        fs::write(&outside, b"private").unwrap();
+        fs::write(root.path().join("file"), b"not a directory").unwrap();
+        for path in ["missing/../../escape", "file/new/result", ""] {
+            assert!(CitedOutputs::observe(root.path(), &[path.into()]).is_err());
+        }
+        assert!(
+            CitedOutputs::observe(root.path(), &[outside.to_string_lossy().into_owned()]).is_err()
+        );
+        let target = ["new/sample".to_owned()];
+        let outputs = CitedOutputs::observe(root.path(), &target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.path(), root.path().join("new")).unwrap();
+        #[cfg(windows)]
+        {
+            fs::create_dir(root.path().join("new")).unwrap();
+            fs::hard_link(&outside, root.path().join("new/sample")).unwrap();
+        }
+        let evidence = outputs.finish();
+        assert!(evidence[0].error.is_some());
+        assert!(evidence[0].after.is_none() && evidence[0].changed.is_none());
+        assert_eq!(
+            classify_completed_postcondition(&evidence).0,
+            Postcondition::Unknown
+        );
+        assert!(CitedOutputs::observe(root.path(), &target).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nested_output_background_command_creates_its_own_parents() {
+        let (supervisor, workspace, _home, _output) = fixture_supervisor();
+        let initial = supervisor
+            .spawn_shell_with_paths(
+                "test ! -e logs && mkdir -p logs/build && printf done > logs/build/output.txt",
+                Some(Duration::from_secs(5)),
+                NetworkMode::Isolated,
+                &["logs/build/output.txt".into()],
+            )
+            .unwrap();
+        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = supervisor.status(&initial.handle).unwrap();
+                if current.status != "running" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(terminal.exit_code, Some(0));
+        assert_eq!(terminal.postcondition, Some(Postcondition::Landed));
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("logs/build/output.txt")).unwrap(),
+            "done"
         );
     }
 
@@ -2245,7 +2288,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(terminal.status, "uncertain");
+        assert_eq!(terminal.status, "succeeded");
         assert_eq!(terminal.exit_code, Some(0));
         assert_eq!(terminal.postcondition, Some(Postcondition::Unknown));
         assert!(!terminal.orphaned);
@@ -2349,6 +2392,7 @@ mod tests {
         assert!(!denied_env_key("PATH"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn scrub_environment_is_the_single_allowlist_policy_for_process_children() {
         // CAP-03 mutation pin (py_env_unscrubbed_vs_exec): the shared
@@ -2472,7 +2516,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(terminal.status, "uncertain");
+        assert_eq!(terminal.status, "succeeded");
         assert_eq!(terminal.postcondition, Some(Postcondition::Unknown));
         let logs = supervisor.logs(&background.handle, 100_000).unwrap();
         for text in [&run.stdout, &logs.text] {

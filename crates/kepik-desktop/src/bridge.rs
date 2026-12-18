@@ -1,9 +1,11 @@
 //! One desktop window owns one daemon. The worker is the sole websocket
 //! reader and writer, so requests never consume each other's events.
+use crate::preferences::{AccessLevel, Preferences};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -58,22 +60,93 @@ pub struct Bridge {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Startup-only preferences. Managed conversations require explicit network consent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchPrefs {
+    pub access: AccessLevel,
+    pub exec_net_full: Option<bool>,
+    pub exec_root_machine: bool,
+    pub subagents_enabled: Option<bool>,
+    pub context_spine_enabled: Option<bool>,
+}
+
+impl LaunchPrefs {
+    /// An unset preference only inherits an operator-supplied mode for
+    /// explicit projects. Folderless and read-only never grant a command.
+    pub(super) fn network_choice(self, project: Option<&Path>) -> Option<bool> {
+        if self.access == AccessLevel::ReadOnly || project.is_none() {
+            return Some(false);
+        }
+        self.exec_net_full
+            .or_else(|| project.is_some_and(crate::spaces::managed).then_some(false))
+    }
+
+    pub fn from_prefs(prefs: &Preferences) -> Self {
+        Self {
+            access: prefs.effective_access(),
+            exec_net_full: prefs.exec_net_full,
+            exec_root_machine: prefs.machine_commands(),
+            subagents_enabled: prefs.subagents_enabled,
+            context_spine_enabled: prefs.context_spine_enabled,
+        }
+    }
+}
+
 impl Bridge {
     #[cfg(test)]
     pub fn start(project: PathBuf, ctx: egui::Context) -> Self {
-        Self::open(Some(project), ctx)
+        Self::open(Some(project), ctx, LaunchPrefs::default())
     }
 
-    pub fn open(project: Option<PathBuf>, ctx: egui::Context) -> Self {
-        let daemon = std::env::current_exe()
-            .map(|exe| exe.with_file_name(format!("kepik-daemon{}", std::env::consts::EXE_SUFFIX)));
-        Self::launch(project, ctx, daemon.map(Command::new))
+    pub fn launch_prefs(prefs: &Preferences) -> LaunchPrefs {
+        LaunchPrefs::from_prefs(prefs)
     }
 
+    pub fn open(project: Option<PathBuf>, ctx: egui::Context, prefs: LaunchPrefs) -> Self {
+        Self::launch_configured(project, ctx, Self::daemon(), prefs, None)
+    }
+
+    fn daemon() -> std::io::Result<Command> {
+        std::env::current_exe().map(|exe| {
+            Command::new(
+                exe.with_file_name(format!("kepik-daemon{}", std::env::consts::EXE_SUFFIX)),
+            )
+        })
+    }
+
+    /// Retire the old connection immediately. Its bounded drain finishes on
+    /// the next worker before it opens the same journal, never on the UI thread.
+    pub fn relaunch(&mut self, project: Option<PathBuf>, ctx: egui::Context, prefs: LaunchPrefs) {
+        self.relaunch_with(project, ctx, Self::daemon(), prefs);
+    }
+
+    fn relaunch_with(
+        &mut self,
+        project: Option<PathBuf>,
+        ctx: egui::Context,
+        daemon: std::io::Result<Command>,
+        prefs: LaunchPrefs,
+    ) {
+        self.stop_worker();
+        let prior = self.worker.take();
+        *self = Self::launch_configured(project, ctx, daemon, prefs, prior);
+    }
+
+    #[allow(dead_code)]
     fn launch(
         project: impl Into<Option<PathBuf>>,
         ctx: egui::Context,
         daemon: std::io::Result<Command>,
+    ) -> Self {
+        Self::launch_configured(project, ctx, daemon, LaunchPrefs::default(), None)
+    }
+
+    fn launch_configured(
+        project: impl Into<Option<PathBuf>>,
+        ctx: egui::Context,
+        daemon: std::io::Result<Command>,
+        prefs: LaunchPrefs,
+        prior: Option<JoinHandle<()>>,
     ) -> Self {
         let project = project.into();
         let (requests, queue) = mpsc::channel(MAX_PENDING);
@@ -82,13 +155,16 @@ impl Bridge {
         let worker = thread::Builder::new()
             .name("kepik-bridge".into())
             .spawn(move || {
+                if let Some(worker) = prior {
+                    let _ = worker.join();
+                }
                 let ui = Desktop { notices, ctx };
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|_| "Could not start the desktop worker.".to_owned())
                     .and_then(|runtime| {
-                        runtime.block_on(supervise(daemon, project, queue, stopped, &ui))
+                        runtime.block_on(supervise(daemon, project, prefs, queue, stopped, &ui))
                     });
                 if let Err(message) = result {
                     let _ = ui.send(Notice::Offline(message));
@@ -184,37 +260,109 @@ impl Desktop {
     }
 }
 
-fn configure(command: &mut Command, project: Option<&Path>, control: &str) {
+const SUBAGENTS: &str = "KEPIK_SUBAGENTS";
+
+#[allow(dead_code, clippy::too_many_arguments)]
+fn configure(
+    command: &mut Command,
+    project: Option<&Path>,
+    control: &str,
+    subagents: Option<&OsStr>,
+    exec_net_inherited: Option<&OsStr>,
+) {
+    configure_with_scope(
+        command,
+        project,
+        control,
+        subagents,
+        exec_net_inherited,
+        LaunchPrefs::default(),
+    )
+}
+
+fn configure_with_scope(
+    command: &mut Command,
+    project: Option<&Path>,
+    control: &str,
+    subagents: Option<&OsStr>,
+    exec_net_inherited: Option<&OsStr>,
+    prefs: LaunchPrefs,
+) {
+    // Persisted choices win. A new private workspace inherits no ambient
+    // network grant, but an explicit setting works in either kind of project.
+    if let Some(enabled) = prefs.subagents_enabled {
+        command.env(SUBAGENTS, if enabled { "1" } else { "0" });
+    } else if !command.as_std().get_envs().any(|(key, _)| key == SUBAGENTS) {
+        command.env(SUBAGENTS, subagents.unwrap_or_else(|| OsStr::new("1")));
+    }
+    if let Some(full) = prefs.network_choice(project) {
+        command.env("KEPIK_EXEC_NET", if full { "full" } else { "isolated" });
+    } else if !command
+        .as_std()
+        .get_envs()
+        .any(|(k, _)| k == "KEPIK_EXEC_NET")
+    {
+        command.env(
+            "KEPIK_EXEC_NET",
+            exec_net_inherited.unwrap_or_else(|| OsStr::new("isolated")),
+        );
+    }
     command
         .env("KEPIK_DESKTOP_PIPE", "1")
         .env("KEPIK_DAEMON_BIND", "127.0.0.1:0")
         .env("KEPIK_UI_CONTROL", control)
         .env_remove("KEPIK_EFFECTS_POSTURE")
-        .env_remove("KEPIK_EFFECTS_WORKSPACE")
-        .env("KEPIK_EXEC_NET", "isolated")
+        .env_remove("KEPIK_EFFECTS_WORKSPACE");
+    command
         .env("KEPIK_READ_ONLY_SLICE", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     if let Some(path) = project {
-        if crate::spaces::managed(path) {
-            command.env("KEPIK_EXEC_NET", "isolated");
+        command.current_dir(path).env_remove("KEPIK_DESKTOP_CHAT");
+        match prefs.access {
+            // Read-only level: project observation only (never the
+            // folderless branch — the project binding stays attached).
+            AccessLevel::ReadOnly => {
+                command
+                    .env("KEPIK_EFFECTS", "off")
+                    .env("KEPIK_TOOLS", "read")
+                    .env(SUBAGENTS, "off")
+                    .env("KEPIK_READ_ONLY_SLICE", "1");
+            }
+            AccessLevel::Project => {
+                command
+                    .env("KEPIK_EFFECTS", "project")
+                    .env_remove("KEPIK_TOOLS");
+            }
+            AccessLevel::Machine => {
+                command
+                    .env("KEPIK_EFFECTS", "machine")
+                    .env_remove("KEPIK_TOOLS");
+            }
         }
-        command
-            .current_dir(path)
-            .env_remove("KEPIK_DESKTOP_CHAT")
-            .env("KEPIK_EFFECTS", "project")
-            .env_remove("KEPIK_TOOLS");
+        if let Some(spine) = prefs.context_spine_enabled {
+            command.env("KEPIK_CONTEXT_SPINE", if spine { "1" } else { "0" });
+        }
+        if cfg!(windows) && prefs.access == AccessLevel::Machine && prefs.exec_root_machine {
+            command.env("KEPIK_EXEC_ROOT", "machine");
+        } else {
+            command.env_remove("KEPIK_EXEC_ROOT");
+        }
     } else {
         // No project is represented by a null RPC field. Never resolve a
         // working directory or manufacture a path for a chat.
         command
             .env("KEPIK_DESKTOP_CHAT", "1")
+            .env("KEPIK_EXEC_NET", "isolated")
             .env("KEPIK_EFFECTS", "off")
             .env("KEPIK_TOOLS", "off")
             .env("KEPIK_SUBAGENTS", "off")
+            .env_remove("KEPIK_EXEC_ROOT")
             .env("KEPIK_CONTEXT_SPINE", "off");
+    }
+    if project.is_none() || prefs.access == AccessLevel::ReadOnly {
         for key in [
             "KEPIK_DEEPTHINK",
             "KEPIK_DEEPTHINK_EFFORT",
@@ -247,6 +395,7 @@ fn checked_project(path: &Path) -> Result<&str, &'static str> {
 async fn supervise(
     daemon: std::io::Result<Command>,
     project: Option<PathBuf>,
+    prefs: LaunchPrefs,
     queue: mpsc::Receiver<Request>,
     mut stopped: oneshot::Receiver<()>,
     ui: &Desktop,
@@ -254,7 +403,17 @@ async fn supervise(
     let cwd = project.as_deref().map(checked_project).transpose()?;
     let control = uuid::Uuid::new_v4().simple().to_string();
     let mut command = daemon.map_err(|_| "Could not locate the desktop executable.")?;
-    configure(&mut command, project.as_deref(), &control);
+    let subagents_inherited = std::env::var_os(SUBAGENTS);
+    let exec_net_inherited = std::env::var_os("KEPIK_EXEC_NET");
+    configure_with_scope(
+        &mut command,
+        project.as_deref(),
+        &control,
+        subagents_inherited.as_deref(),
+        exec_net_inherited.as_deref(),
+        prefs,
+    );
+    let expected = LaunchScope::configured(&command, prefs.access);
     let mut child = command
         .spawn()
         .map_err(|_| "Cannot start kepik-daemon. Install it next to kepik-desktop.")?;
@@ -267,7 +426,10 @@ async fn supervise(
         _ = &mut stopped => Ok(()),
         _ = child.wait() => Err("Kepik stopped. Check the state directory and provider configuration.".into()),
         result = async {
-            let mut socket = timeout(Duration::from_secs(20), handshake(output, cwd, &control))
+            let mut socket = timeout(
+                Duration::from_secs(20),
+                handshake(output, cwd, &control, expected),
+            )
                 .await
                 .map_err(|_| "Kepik startup timed out. Check that the daemon is up to date.")??;
             ui.send(Notice::Ready)?;
@@ -286,10 +448,60 @@ async fn supervise(
     result
 }
 
+#[derive(Clone, Copy, Default)]
+struct LaunchScope {
+    access: AccessLevel,
+    full_network: bool,
+    machine_commands: bool,
+}
+
+impl LaunchScope {
+    fn configured(command: &Command, access: AccessLevel) -> Self {
+        let is = |name: &str, value: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .any(|(key, v)| key == name && v.is_some_and(|s| s.eq_ignore_ascii_case(value)))
+        };
+        Self {
+            access,
+            full_network: is("KEPIK_EXEC_NET", "full"),
+            machine_commands: is("KEPIK_EXEC_ROOT", "machine"),
+        }
+    }
+
+    fn accepts(self, report: &Value, folderless: bool) -> bool {
+        if !scope_matches(report, folderless, self.access) {
+            return false;
+        }
+        let sandbox = &report["sandbox"];
+        let Some(enabled) = report["enabled_tools"].as_array() else {
+            return false;
+        };
+        let has_exec = enabled.iter().any(|t| t == "exec");
+        let root = if !has_exec {
+            "off"
+        } else if self.machine_commands {
+            "machine"
+        } else {
+            "project"
+        };
+        let network = if self.full_network {
+            "full"
+        } else {
+            "isolated"
+        };
+        sandbox["network"] == network
+            && sandbox["command_root"] == root
+            && (!has_exec || (!folderless && self.access != AccessLevel::ReadOnly))
+    }
+}
+
 async fn handshake(
     output: tokio::process::ChildStdout,
     cwd: Option<&str>,
     control: &str,
+    expected: LaunchScope,
 ) -> Result<Socket, String> {
     let mut line = String::new();
     BufReader::new(output)
@@ -318,7 +530,7 @@ async fn handshake(
     let version = probe(&mut socket, "version", json!({})).await?;
     if version["protocol"] != kepik_types::PROTOCOL
         || version["schema_version"] != kepik_types::SCHEMA_VERSION
-        || !scope_matches(
+        || !expected.accepts(
             &probe(&mut socket, "capabilities", json!({})).await?,
             cwd.is_none(),
         )
@@ -364,17 +576,33 @@ async fn probe(socket: &mut Socket, method: &str, params: Value) -> Result<Value
     Ok(reply["result"].take())
 }
 
-fn scope_matches(report: &Value, folderless: bool) -> bool {
+fn scope_matches(report: &Value, folderless: bool, access: AccessLevel) -> bool {
     if report["folderless"] != folderless {
         return false;
     }
-    if folderless {
-        report["effects_posture"] == "off"
-            && report["tools_posture"] == "off"
-            && report["enabled_tools"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-            && report["tools"].as_array().is_some_and(Vec::is_empty)
+    if folderless || access == AccessLevel::ReadOnly {
+        let expected_tools = if folderless {
+            report["tools_posture"] == "off"
+                && report["enabled_tools"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                && report["tools"].as_array().is_some_and(Vec::is_empty)
+        } else {
+            let allowed = ["read", "list_dir", "glob", "grep"];
+            report["tools_posture"] == "read"
+                && report["enabled_tools"].as_array().is_some_and(|names| {
+                    names.len() == allowed.len()
+                        && allowed.iter().all(|name| names.iter().any(|n| n == name))
+                })
+                && report["tools"].as_array().is_some_and(|tools| {
+                    tools.len() == allowed.len()
+                        && allowed
+                            .iter()
+                            .all(|name| tools.iter().any(|tool| tool["name"] == *name))
+                })
+        };
+        expected_tools
+            && report["effects_posture"] == "off"
             && report.get("effects_workspace") == Some(&Value::Null)
             && report["effectful_tools_enabled"] == false
             && report["deepthink"]["enabled"] == false
@@ -383,7 +611,7 @@ fn scope_matches(report: &Value, folderless: bool) -> bool {
                 .as_array()
                 .is_some_and(Vec::is_empty)
     } else {
-        report["effects_posture"] == "project"
+        report["effects_posture"] == access.effects_value()
     }
 }
 

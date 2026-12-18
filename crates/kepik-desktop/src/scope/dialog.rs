@@ -71,6 +71,8 @@ impl Desktop {
                         self.panel = None;
                         self.reference();
                     }
+                    // File-access level lives in Settings → Project and
+                    // tools (restarting there), not in this quick menu.
                 });
                 ui.add_space(8.);
                 panels::subtitle(
@@ -126,6 +128,7 @@ impl Desktop {
     }
 
     pub(crate) fn cancel_grant(&mut self) {
+        self.threads.expand_on_attach = None;
         self.library.reveal = None;
         self.panel = self.scope.proposal.take().and_then(|plan| plan.back);
         self.focus = self.panel.is_none();
@@ -156,7 +159,7 @@ impl Desktop {
                 tr("Add folder"),
             ),
             Destination::Continue(_) => (
-                if self.draft.is_empty() {
+                if self.draft.is_empty() || !self.can_carry_draft() {
                     tr("Continue in a copy. The original stays in your history.")
                 } else {
                     tr("Your draft moves to a copy of this conversation. The original stays in your history.")
@@ -166,7 +169,22 @@ impl Desktop {
         };
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
         ScrollArea::vertical().id_salt("grant-path").max_height((height - 72.).max(100.)).show(ui, |ui| {
-            location(ui, t, root, tr("You are allowing Kepik to read and change files in this folder without asking for each edit."));
+            let launch = self.launch_prefs();
+            location(ui, t, root, launch.access.description());
+            if launch.access != preferences::AccessLevel::ReadOnly {
+                if launch.access == preferences::AccessLevel::Machine {
+                    ui.add_space(6.);
+                    panels::subtitle(ui, t, if launch.exec_root_machine {
+                        tr("Commands start in the project and can change files in other local folders. Kepik state stays protected.")
+                    } else {
+                        tr("File tools can use other folders. Commands stay in the project.")
+                    });
+                }
+                let network = launch.network_choice(Some(root)).unwrap_or_else(||
+                    std::env::var_os("KEPIK_EXEC_NET").is_some_and(|mode| mode.eq_ignore_ascii_case("full")));
+                ui.add_space(6.);
+                panels::subtitle(ui, t, if network { tr("Commands can access the full network.") } else { tr("Commands have no network access.") });
+            }
             if matches!(plan.destination, Destination::Continue(_)) && self.text_only_connection() {
                 ui.add_space(6.);
                 Frame::NONE.fill(t.tertiary_container).inner_margin(12).corner_radius(shape::MEDIUM).show(ui, |ui| {

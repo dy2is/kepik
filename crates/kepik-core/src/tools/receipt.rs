@@ -215,6 +215,40 @@ pub(crate) fn settled_mutation<'a, E: RecoveryRecord>(
     linked_mutation_result(rows, call_id, tool, expected, turn_id, false)
 }
 
+/// A foreground command may have exited normally without establishing its
+/// filesystem postcondition. Verify the complete receipt chain, retaining
+/// the original uncertain verdict about the files. Never infer an exit
+/// from the status string, text, or the end of the enclosing turn alone.
+pub(crate) fn exited_exec<E: RecoveryRecord>(
+    rows: &[&E],
+    call_id: &str,
+    turn_id: Option<&str>,
+) -> bool {
+    let [action, _, result] = rows else {
+        return false;
+    };
+    if linked_mutation_result(rows, call_id, "exec", None, turn_id, true).is_none() {
+        return false;
+    }
+    let Some(meta) = result.get("meta") else {
+        return false;
+    };
+    let Some(code) = meta.get("exit_code").and_then(Value::as_i64) else {
+        return false;
+    };
+    i32::try_from(code).is_ok()
+        && result.get("exit_code") == meta.get("exit_code")
+        && result.get("executed") == Some(&Value::Bool(true))
+        && result.get("effect_id") == action.get("effect_id")
+        && result.get("attempt") == action.get("attempt")
+        && meta["postcondition"] == "unknown"
+        && ["timed_out", "cancelled"]
+            .iter()
+            .all(|key| meta[*key] == false && result.get(key) == Some(&Value::Bool(false)))
+        && meta.get("cancelled_after_action").is_none()
+        && meta.get("path_evidence").is_some_and(Value::is_array)
+}
+
 // A durable, explicitly uncertain result can be replayed verbatim to its
 // original caller without settling the effect in the engine's recovery view.
 fn linked_mutation_result<'a, E: RecoveryRecord>(
@@ -1143,7 +1177,7 @@ mod tests {
         ledger.result(&result, &action_id).unwrap();
         let events = journal.lock().unwrap().read_all().unwrap();
         let arguments = events[0].get("arguments").unwrap();
-        assert_eq!(arguments["api_key"], "[redacted-by-kern]");
+        assert_eq!(arguments["api_key"], "[redacted-by-kepik]");
         assert_eq!(arguments["short"], "sk-very-secret");
         assert_eq!(arguments["path"], "a.txt");
         // The file-truth exemption is knob-dependent; tolerate a concurrent

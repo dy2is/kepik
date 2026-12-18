@@ -274,7 +274,14 @@ fn extreme_model_window_keeps_maximum_derived_slots_and_stable_prompt_bytes() {
     assert_eq!(stats.budgets.recall_slot_chars, 1_350);
     let first = first.messages();
     assert_eq!(first[1].text, "System instructions stay fixed.");
-    assert!(first.last().unwrap().text.ends_with("</work-state>"));
+    // The work-state is the last TAIL slot; an active-instruction block
+    // may be seated after it as the final message.
+    assert!(first
+        .iter()
+        .find(|message| message.text.starts_with("<work-state>"))
+        .expect("work-state message")
+        .text
+        .ends_with("</work-state>"));
     assert_eq!(
         serde_json::to_vec(&first).unwrap(),
         serde_json::to_vec(&second.messages()).unwrap()

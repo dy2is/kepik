@@ -1044,9 +1044,7 @@ fn is_non_slice(text: &str) -> bool {
         || first.starts_with("[audio")
 }
 fn has_redaction(text: &str) -> bool {
-    text.contains("[redacted:secret-marked-by-user]")
-        || text.contains("[redacted-by-kern]")
-        || text.contains("[kern: served content was modified before delivery")
+    crate::storage::redaction::contains_redaction_marker(text)
 }
 fn hash(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))

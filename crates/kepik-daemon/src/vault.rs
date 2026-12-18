@@ -1,69 +1,30 @@
 //! Credentials belong to the daemon. Windows and WSL use Windows DPAPI,
 //! scoped to the signed-in user and bound to this state root and slot.
-//! Plaintext crosses anonymous pipes only. Never fall back to plaintext files.
-use base64::{engine::general_purpose::STANDARD, Engine};
+//! Windows uses DPAPI in-process. WSL uses a private interop pipe. Never
+//! fall back to plaintext files or a different account or machine scope.
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use zeroize::Zeroizing;
+
+#[cfg(not(windows))]
+mod interop;
+#[cfg(windows)]
+mod native;
 
 fn unavailable() -> io::Error {
     io::Error::other("Windows credential protection unavailable.")
 }
-fn program() -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    let path = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(unavailable)?)
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    #[cfg(not(windows))]
-    let path = PathBuf::from("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
-    if !path.is_file() {
-        return Err(unavailable());
-    }
-    Ok(path)
-}
 
 fn transform(home: &Path, slot: &str, data: &[u8], protect: bool) -> io::Result<Vec<u8>> {
     let canonical = home.canonicalize()?;
-    let mut command = Command::new(program()?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let script=r#"$ErrorActionPreference='Stop'
-Add-Type -AssemblyName System.Security
-$entropy=[Convert]::FromBase64String([Console]::ReadLine())
-$inputBytes=[Convert]::FromBase64String([Console]::ReadLine())
-$result=[System.Security.Cryptography.ProtectedData]::ACTION($inputBytes,$entropy,[System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-[Console]::Write([Convert]::ToBase64String($result))"#.replace("ACTION",if protect{"Protect"}else{"Unprotect"});
-    let mut child = command
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| unavailable())?;
+    // Preserve the v1 Windows and WSL bindings byte-for-byte.
     let entropy = Sha256::digest(format!("kepik-v1/{}/{slot}", canonical.display()).as_bytes());
-    let mut stdin = child.stdin.take().ok_or_else(unavailable)?;
-    let sent = writeln!(
-        stdin,
-        "{}\n{}",
-        STANDARD.encode(entropy),
-        STANDARD.encode(data)
-    );
-    drop(stdin);
-    let output = child.wait_with_output().map_err(|_| unavailable())?;
-    if sent.is_err() || !output.status.success() || output.stdout.is_empty() {
-        return Err(unavailable());
-    }
-    STANDARD.decode(output.stdout).map_err(|_| unavailable())
+    #[cfg(windows)]
+    return native::transform(&entropy, data, protect);
+    #[cfg(not(windows))]
+    interop::transform(&entropy, data, protect)
 }
 
 fn file(home: &Path, slot: &str) -> io::Result<PathBuf> {
@@ -75,6 +36,55 @@ fn file(home: &Path, slot: &str) -> io::Result<PathBuf> {
 pub fn exists(home: &Path, slot: &str) -> bool {
     file(home, slot).is_ok_and(|p| p.is_file())
 }
+
+/// Serialize updates across launchers, including the complete refresh-token
+/// exchange. The separate lock survives an atomic replacement of the vault.
+pub fn try_lock(home: &Path, slot: &str) -> io::Result<std::fs::File> {
+    let path = file(home, slot)?.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    lock.try_lock().map_err(|_| {
+        io::Error::other("Another account update is in progress. Try again shortly.")
+    })?;
+    Ok(lock)
+}
+
+/// Check a sign-out lease without creating a marker for every dispatch.
+/// The marker contains no data. An abandoned file holds no OS lock.
+pub fn ensure_idle(home: &Path, slot: &str) -> io::Result<()> {
+    let path = file(home, slot)?.with_extension("lock");
+    let lock = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    lock.try_lock_shared()
+        .map_err(|_| io::Error::other("This account is signing out."))
+}
+
+const MAX_BYTES: u64 = 1024 * 1024;
+fn ciphertext(home: &Path, slot: &str) -> io::Result<Vec<u8>> {
+    let path = file(home, slot)?;
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return Err(unavailable());
+    }
+    std::fs::read(path)
+}
+
+/// A cheap change detector over encrypted bytes only. Never fingerprint
+/// credentials or run DPAPI for an unchanged slot on the turn path.
+pub fn revision(home: &Path, slot: &str) -> io::Result<Option<[u8; 32]>> {
+    match ciphertext(home, slot) {
+        Ok(bytes) => Ok(Some(Sha256::digest(&bytes).into())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 pub fn clear(home: &Path, slot: &str) -> io::Result<()> {
     match std::fs::remove_file(file(home, slot)?) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -83,7 +93,15 @@ pub fn clear(home: &Path, slot: &str) -> io::Result<()> {
 }
 pub fn save(home: &Path, slot: &str, value: &impl Serialize) -> io::Result<()> {
     let dest = file(home, slot)?;
-    let bytes = transform(home, slot, &serde_json::to_vec(value)?, true)?;
+    let plain = Zeroizing::new(serde_json::to_vec(value)?);
+    let bytes = transform(home, slot, &plain, true)?;
+    drop(plain);
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Account vault is full.",
+        ));
+    }
     let tmp = home.join(format!(".vault-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -99,11 +117,7 @@ pub fn save(home: &Path, slot: &str, value: &impl Serialize) -> io::Result<()> {
     std::fs::rename(tmp, dest)
 }
 pub fn load<T: DeserializeOwned>(home: &Path, slot: &str) -> io::Result<T> {
-    let path = file(home, slot)?;
-    if std::fs::symlink_metadata(&path)?.len() > 1024 * 1024 {
-        return Err(unavailable());
-    }
-    let bytes = transform(home, slot, &std::fs::read(path)?, false)?;
+    let bytes = Zeroizing::new(transform(home, slot, &ciphertext(home, slot)?, false)?);
     serde_json::from_slice(&bytes).map_err(|_| unavailable())
 }
 
@@ -122,6 +136,13 @@ mod tests {
         assert_eq!(load::<String>(home, "one").unwrap(), value);
         std::fs::write(file(home, "two").unwrap(), bytes).unwrap();
         assert!(load::<String>(home, "two").is_err());
+        let other = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            file(home, "one").unwrap(),
+            file(other.path(), "one").unwrap(),
+        )
+        .unwrap();
+        assert!(load::<String>(other.path(), "one").is_err());
         clear(home, "one").unwrap();
         assert!(!exists(home, "one"));
         assert!(file(home, "../other").is_err());

@@ -289,6 +289,7 @@ const TEMP_ATTEMPTS: u32 = 128;
 pub struct FsTool {
     workspace_root: PathBuf,
     rooted: Arc<RootedDir>,
+    pub(super) exclusions: Option<Arc<super::machine::MachineAccess>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -296,6 +297,17 @@ pub struct EditResult {
     pub path: PathBuf,
     pub diff: String,
     pub bytes_written: usize,
+    pub(super) first_changed_line: usize,
+}
+
+// The search span can include arbitrarily long unchanged context for
+// uniqueness. Anchor the receipt to the first actual change for both tools.
+fn first_changed_line(before: &str, after: &str) -> usize {
+    before
+        .split_inclusive('\n')
+        .zip(after.split_inclusive('\n'))
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
 /// Publication occurred, but the operation could not confirm its final outcome.
@@ -339,7 +351,22 @@ impl FsTool {
         Ok(Self {
             workspace_root: root,
             rooted,
+            exclusions: None,
         })
+    }
+
+    fn check_path(&self, path: &Path) -> io::Result<()> {
+        if self
+            .exclusions
+            .as_ref()
+            .is_some_and(|grant| !grant.allows(path))
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Protected state is unavailable to file tools",
+            ));
+        }
+        Ok(())
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -469,6 +496,9 @@ impl FsTool {
         expected: &str,
         replacement: &str,
     ) -> io::Result<EditResult> {
+        if self.exclusions.is_some() {
+            self.check_path(&self.workspace_root.join(path))?;
+        }
         #[cfg(windows)]
         {
             self.edit_file_windows(path, expected, replacement)
@@ -521,6 +551,7 @@ impl FsTool {
                 path: resolved.display_path,
                 diff,
                 bytes_written: replacement.len(),
+                first_changed_line: first_changed_line(expected, replacement),
             })
         }
     }
@@ -533,11 +564,15 @@ impl FsTool {
         replacement: &str,
     ) -> io::Result<EditResult> {
         let resolved = resolve_windows_parent(&self.workspace_root, path)?;
+        self.check_path(&resolved.parent_dir.join(&resolved.name))?;
         let lock = windows_open_lock(&resolved)?;
         lock.lock_exclusive()?;
 
         let (old, existed) = match open_windows_regular_read(&resolved) {
             Ok(mut file) => {
+                if self.exclusions.is_some() {
+                    super::machine::check_file(&file)?;
+                }
                 let content = read_utf8(&mut file)?;
                 // Close the target handle before atomic replacement on Windows.
                 drop(file);
@@ -568,6 +603,7 @@ impl FsTool {
             path: resolved.display_path,
             diff,
             bytes_written: replacement.len(),
+            first_changed_line: first_changed_line(expected, replacement),
         })
     }
 
@@ -579,7 +615,7 @@ impl FsTool {
         path: &str,
         needle: &str,
         replacement: &str,
-    ) -> io::Result<EditResult> {
+    ) -> io::Result<(EditResult, String)> {
         if needle.is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -614,7 +650,9 @@ impl FsTool {
         updated.push_str(&original[..start]);
         updated.push_str(replacement);
         updated.push_str(&original[end..]);
-        self.edit_file(path, &original, &updated)
+        let edit = self.edit_file(path, &original, &updated)?;
+        // Return exactly the bytes committed under the lock, without reopening the path.
+        Ok((edit, updated))
     }
 
     pub fn read_file(&self, path: &str, max_lines: usize) -> io::Result<String> {
@@ -627,6 +665,16 @@ impl FsTool {
         offset: usize,
         max_lines: usize,
     ) -> io::Result<String> {
+        self.read_page_as(path, offset, max_lines, None)
+    }
+
+    pub(super) fn read_page_as(
+        &self,
+        path: &str,
+        offset: usize,
+        max_lines: usize,
+        label: Option<&str>,
+    ) -> io::Result<String> {
         if offset == 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -634,16 +682,33 @@ impl FsTool {
             ));
         }
         let (file, display_path) = self.open_read_target(path)?;
-        format_read_output(file, &display_path, offset, max_lines)
+        format_read_output(
+            file,
+            label.map(Path::new).unwrap_or(&display_path),
+            offset,
+            max_lines,
+        )
     }
 
     fn open_read_target(&self, path: &str) -> io::Result<(fs::File, PathBuf)> {
+        if self.exclusions.is_some() {
+            self.check_path(&self.workspace_root.join(path))?;
+        }
+        let (file, display) = self.open_rooted_file(path)?;
+        if self.exclusions.is_some() {
+            super::machine::check_file(&file)?;
+        }
+        Ok((file, display))
+    }
+
+    fn open_rooted_file(&self, path: &str) -> io::Result<(fs::File, PathBuf)> {
         #[cfg(windows)]
         {
             let resolved = match resolve_windows_parent(&self.workspace_root, path) {
                 Ok(resolved) => resolved,
                 Err(error) => return Err(read_error(path, error)),
             };
+            self.check_path(&resolved.parent_dir.join(&resolved.name))?;
             let file = match open_windows_regular_read(&resolved) {
                 Ok(file) => file,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -683,6 +748,19 @@ impl FsTool {
     }
 }
 
+/// Parse only the host's numbered page header, never file contents. The
+/// total may refer to a capped prefix, so it is not evidence of EOF.
+pub(crate) fn read_range(text: &str) -> Option<(usize, usize, usize)> {
+    let (_, suffix) = text.lines().next()?.rsplit_once("  (")?;
+    let (total, range) = suffix.split_once(" lines, showing ")?;
+    let total = total.parse::<usize>().ok()?;
+    let (lo, hi) = range.strip_suffix(')')?.split_once('-')?;
+    let lo = lo.parse::<usize>().ok()?;
+    let hi = hi.parse::<usize>().ok()?;
+    (lo > 0 && ((lo <= hi && hi <= total) || (lo, hi, total) == (1, 0, 0)))
+        .then_some((lo, hi, total))
+}
+
 fn format_read_output(
     file: fs::File,
     display_path: &Path,
@@ -696,26 +774,9 @@ fn format_read_output(
     if capped {
         bytes.truncate(MAX_READ_BYTES as usize);
     }
-    let mut invalid_at = None;
-    let content = match String::from_utf8(bytes) {
-        Ok(content) => content,
-        Err(error) if capped => {
-            let valid_bytes = error.utf8_error().valid_up_to();
-            // An incomplete code point at the cap is normal for UTF-8 text.
-            // A malformed sequence earlier in the file is a different limit.
-            if error.utf8_error().error_len().is_some() {
-                invalid_at = Some(valid_bytes);
-            }
-            String::from_utf8(error.into_bytes()[..valid_bytes].to_vec())
-                .expect("valid_up_to identifies a valid UTF-8 prefix")
-        }
-        Err(_) => {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "read target is not UTF-8",
-            ));
-        }
-    };
+    let decoded = super::text::decode(&bytes, capped)?;
+    let content = decoded.body;
+    let invalid_at = decoded.invalid_at;
     let text_boundary = invalid_at.map(|at| format!(
         "Text preview stopped at invalid UTF-8 at byte {at}. The read tool uses line offsets and cannot page past this point."
     ));
@@ -753,6 +814,9 @@ fn format_read_output(
             }
             output.push_str(&format!("{:>5}\t{line}", index + offset));
         }
+    }
+    if let Some(encoding) = decoded.encoding {
+        output.push_str(&format!("\n(text preview decoded as {encoding})"));
     }
     if let Some(reason) = text_boundary {
         output.push('\n');

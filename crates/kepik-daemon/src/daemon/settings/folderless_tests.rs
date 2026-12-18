@@ -31,6 +31,7 @@ fn folderless_daemon_refuses_any_workspace_authority() {
     let home = tempdir().unwrap();
     let project = tempdir().unwrap();
     let mut launch = DaemonConfig::loopback(home.path());
+    // An unbound effects-off daemon is not a read-only project.
     assert!(launch.validate_desktop_launch().is_err());
     launch.folderless = true;
     launch.validate_desktop_launch().unwrap();
@@ -104,9 +105,9 @@ async fn folderless_creation_replay_and_branching_keep_a_null_root() {
         .settings_request(&json!({"op":"reference","control":"test-ui","cwd":null}))
         .await
         .is_err());
-    for method in SWARM_RPC_METHODS {
+    for method in SWARM_RPC_METHODS.iter().copied().chain(["subagent_thread"]) {
         let r = d
-            .handle_request(RpcRequest::new("x", *method, json!({"session_id":sid})))
+            .handle_request(RpcRequest::new("x", method, json!({"session_id":sid})))
             .await;
         assert_eq!(r.error.unwrap().code, "no_project");
     }
@@ -141,15 +142,16 @@ async fn folderless_continuation_requires_pairing_project_and_idle_source() {
     let d = desktop(home.path(), None);
     let p = desktop(home.path(), Some(project.path()));
     for daemon in [&d, &p] {
-        daemon
-            .settings
-            .keys
-            .lock()
-            .unwrap()
-            .insert("go".into(), "fixture-key".into());
+        daemon.settings.fixture_key("go", "fixture-key");
     }
     let mut select =
         json!({"control":"test-ui","op":"connect","provider":"go","model":"fixture","cwd":null});
+    d.settings_request(&select).await.unwrap();
+    select["op"] = json!("start");
+    d.settings.fixture_key("go", "changed-after-catalog");
+    assert!(d.settings_request(&select).await.is_err());
+    assert!(d.sessions().is_empty());
+    select["op"] = json!("connect");
     d.settings_request(&select).await.unwrap();
     select["op"] = json!("start");
     let start = d.settings_request(&select).await.unwrap();
@@ -163,10 +165,13 @@ async fn folderless_continuation_requires_pairing_project_and_idle_source() {
         .open_client_journal(repeat["session_id"].as_str().unwrap())
         .unwrap();
     assert!(fresh.is_folderless().unwrap());
-    assert_eq!(
-        fresh.meta()["connection_identity"],
-        source.meta()["connection_identity"]
-    );
+    assert_eq!(fresh.meta(), source.meta());
+    assert_eq!(fresh.meta()["connection"], "go");
+    assert_eq!(fresh.meta()["model"], "fixture");
+    assert!(!fresh.events()[0].fields.contains_key("connection_identity"));
+    assert!(!source.events()[0]
+        .fields
+        .contains_key("connection_identity"));
 
     let root = project.path().canonicalize().unwrap();
     let mut request = json!({"op":"project_scope","cwd":root});
@@ -188,17 +193,12 @@ async fn folderless_continuation_requires_pairing_project_and_idle_source() {
     request["cwd"] = json!(wrong.path());
     assert!(p.settings_request(&request).await.is_err());
     request["cwd"] = json!(root);
-    p.settings
-        .keys
-        .lock()
-        .unwrap()
-        .insert("go".into(), "different-fixture-key".into());
+    // An unavailable profile may not borrow another provider's credentials.
+    // Keep an empty active entry so this fixture ignores environment keys.
+    p.settings.fixture_key("openai", "unrelated-fixture-key");
+    p.settings.fixture_key("go", "");
     assert!(p.settings_request(&request).await.is_err());
-    p.settings
-        .keys
-        .lock()
-        .unwrap()
-        .insert("go".into(), "fixture-key".into());
+    p.settings.fixture_key("go", "different-fixture-key");
     let busy = source.try_acquire_turn_lease().unwrap();
     assert!(p.settings_request(&request).await.is_err());
     drop(busy);
@@ -231,23 +231,20 @@ async fn folderless_continuation_requires_pairing_project_and_idle_source() {
     assert_eq!(meta["continued_event_count"], source.event_count());
     assert_eq!(meta["parent"], sid);
     assert!(!meta.contains_key("untrusted"));
-    for key in [
-        "model",
-        "connection",
-        "connection_identity",
-        "reasoning_effort",
-    ] {
+    assert!(!child.events()[0].fields.contains_key("connection_identity"));
+    for key in ["model", "connection", "reasoning_effort"] {
         assert_eq!(meta[key], source.meta()[key]);
     }
     assert!(p
         .selected_client(child_id, &meta, "fixture")
         .unwrap()
         .is_some());
-    p.settings
-        .keys
-        .lock()
+    p.settings.fixture_key("go", "rotated-fixture-key");
+    assert!(p
+        .selected_client(child_id, &meta, "fixture")
         .unwrap()
-        .insert("go".into(), "different-fixture-key".into());
+        .is_some());
+    p.settings.fixture_key("go", "");
     assert!(p.selected_client(child_id, &meta, "fixture").is_err());
     let rows = child.read_all().unwrap();
     assert_eq!(
@@ -267,8 +264,55 @@ async fn folderless_continuation_requires_pairing_project_and_idle_source() {
     request["session_id"] = json!(child_id);
     assert!(p.settings_request(&request).await.is_err());
     request["session_id"] = json!(sid);
+    p.settings.fixture_key("go", "fixture-key");
     source.emit("user", json!({"text":"unfinished"})).unwrap();
     assert!(p.settings_request(&request).await.is_err());
+}
+
+#[tokio::test]
+async fn folderless_continuation_rechecks_the_current_scope_and_model_before_account_selection() {
+    let home = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let d = desktop(home.path(), None);
+    let p = desktop(home.path(), Some(project.path()));
+    p.settings.fixture_key("go", "fixture-key");
+    p.settings.fixture_key("openai", "unrelated-fixture-key");
+    p.settings.fixture_key("openrouter", "another-profile");
+    let active = || p.provider_pool("go").unwrap().active.unwrap();
+    let original = active();
+    for (id, change) in [
+        ("missing", json!({"model":null})),
+        ("placeholder", json!({"model":"default"})),
+        ("rebound", json!({"cwd":project.path()})),
+        ("unknown", json!({"connection":"unknown-provider"})),
+        ("another", json!({"connection":"openrouter"})),
+        ("changed-model", json!({"model":"fixture-2"})),
+    ] {
+        let mut source = Journal::new(home.path(), id).unwrap();
+        source
+            .emit(
+                "meta",
+                json!({
+                    "cwd":null,"folderless":true,"connection":"go","model":"fixture"
+                }),
+            )
+            .unwrap();
+        completed_turn(&mut source);
+        d.attach(&json!({"session_id":id})).unwrap();
+        source.emit("meta", change).unwrap();
+        let before = std::fs::read(source.events_path()).unwrap();
+        assert!(d.open_client_journal(id).is_err());
+        let result = p
+            .settings_request(&json!({
+                "control":"test-ui","op":"continue_in_project",
+                "session_id":id,"cwd":project.path().canonicalize().unwrap()
+            }))
+            .await;
+        assert!(result.is_err(), "unexpected continuation for {id}");
+        assert_eq!(std::fs::read(source.events_path()).unwrap(), before);
+        assert!(p.sessions().is_empty());
+        assert_eq!(active(), original);
+    }
 }
 
 #[tokio::test]
@@ -311,6 +355,7 @@ async fn folderless_recovery_owns_the_turn_and_never_promotes_queued_work() {
         ("control", json!("wrong")),
         ("expected_turn_id", json!("t0")),
         ("expected_event_n", json!(event - 1)),
+        ("expected_last_event_n", json!(event - 1)),
         ("settlements", json!({"x":"unknown"})),
     ] {
         let mut bad = request.clone();
@@ -420,7 +465,10 @@ async fn folderless_scope_is_immutable_even_when_the_session_is_cached() {
         .send_actor_set_model(&sid, "fixture2".into())
         .await
         .is_err());
-    assert!(d.send_actor_chat(&sid, "ignored".into()).await.is_err());
+    assert!(d
+        .send_actor_chat(&sid, "ignored".into(), None, None, None)
+        .await
+        .is_err());
     assert_eq!(std::fs::read(journal.events_path()).unwrap(), before);
     for (id, meta) in [
         ("implicit", json!({"cwd":null})),

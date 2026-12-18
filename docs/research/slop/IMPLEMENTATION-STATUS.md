@@ -42,9 +42,12 @@ after compatibility and trust-boundary review; it is not treated as shipped.
    uncovered symptoms borrow coverage from covered ones (`H-04/H-06/H-07` from
    `H-01/H-02/H-03`; `I-04..I-07` from `I-03`).
 
-   Current honest counts over the 64 symptoms: 1 row `addressed`, 6 `partial`,
-   35 `deferred`, 1 `out-of-scope`. Every `addressed`/`partial` row names the
-   test that proves it and states its own limit.
+   Current honest counts: 44 disposition rows over 64 symptoms — 1 row
+   `addressed` (1 symptom), 7 rows `partial` (11 symptoms), 35 rows
+   `deferred` (45 symptoms), 1 row `out-of-scope` (7 symptoms). Every
+   `addressed`/`partial` row names the test that proves it and states its
+   own limit. M-06 is counted `partial` (manual operator recovery landed
+   2026-12-14; refusal occurrence/measurement remain unaddressed).
 3. **Q0.1 (K0.1) — clean-tree offline R1 lab**: `kepik-devtools r1-lab`
    (`crates/kepik-devtools/src/r1_lab.rs`, schema `kepik.r1-lab/1`) is
    implemented as pure offline measurement: it refuses dirty trees, pins
@@ -106,13 +109,14 @@ re-verifier re-runs a sample of those proofs independently.
 
 ## Measured cost of the mechanisms landed so far
 
-The user's constraint is that the harness solve these problems **without
-consuming more tokens or requests** — ideally fewer. Every mechanism below is a
-deterministic local check, so none adds a provider call. One removes them.
+The checks run locally. A blocked `exec` can use one ordinary continuation
+to change strategy, subject to the existing turn limits. An explicit
+operator override starts one user turn. Its provider request count depends
+on tool batches, retries and the normal turn budget.
 
 | Mechanism | Provider requests added | Measured effect |
 |---|---|---|
-| `engine.no_progress_detector` | 0 | **8 → 3 requests** on an exact-repeat loop (5 fewer, 62.5%). `engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress` asserts exactly 3; the negative control `changing_arguments_is_progress_not_a_loop` asserts a progressing turn still reaches its 8-step cap, so the saving is not bought by ending legitimate work early. |
+| `engine.no_progress_detector` | Up to 1 replan per turn for a blocked `exec` | **8 → 3 requests** for repeated identical edits in `engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress`. The control `changing_arguments_is_progress_not_a_loop` reaches its 8-step cap. For identical commands, `repeated_exec_stops_on_recurrence_without_a_third_dispatch` requires a stop on request 4 after only 2 dispatches. |
 | `quality.nonzero_collection` | 0 | Pure text predicate over an existing receipt. |
 | `quality.authoritative_exit_status` | 0 | Pure command-string predicate; no re-run of the command. |
 | `quality.change_set_and_receipt_freshness` | 0 | Pure deterministic journal fold over existing `write`/`edit` and `quality_check` rows; no model calls, no `exec`, no blocking gate. |
@@ -123,6 +127,8 @@ deterministic local check, so none adds a provider call. One removes them.
 | `sandbox.journal_write_boundary` | 0 | Test-time only; no runtime path. |
 | `quality.symptom_matrix` evidence rule | 0 | Test-time only. |
 | `daemon.request_not_lost_mid_turn` | 0 | Refusal plus a durable queue item; no extra turn. |
+| `engine.operator_override` | One turn per accepted action, variable requests | The Desktop loopback test uses five tool batches and one final answer in a single continuation turn. |
+| `daemon.terminal_publication` | One acknowledgement per foreground turn, up to two ordinary terminal frames | The actor mailbox test holds completion, observes streamed text, checks lease release and verifies ordered terminals during normal completion and drain. |
 
 **Scope of the measurement.** The 8 → 3 figure comes from one scripted-provider
 fixture with a fixed step cap, not from a distribution of live turns. It is a

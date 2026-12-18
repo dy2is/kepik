@@ -392,7 +392,11 @@ exit 0
         forged = quote_str(&forged),
         session_id = session_id,
     );
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&fixture.state, fixture.workspace.join("state-link")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&fixture.state, fixture.workspace.join("state-link"))
+        .unwrap();
     fixture.assert_success(&command);
 
     // The engine's bytes are unchanged, not merely "still parseable": a

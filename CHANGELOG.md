@@ -1,10 +1,19 @@
 # Changelog
 
-All notable changes to Kern are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
+All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- [Custom providers](docs/SETTINGS.md#custom-providers) support catalog previews, model details, editable visibility, per-provider keys and opt-in credit switching in Desktop and the terminal. The open model list checks for changes through the existing daemon.
+
+- Desktop and the terminal group account actions under each provider. Open **ChatGPT plan** to manage usage, add accounts or sign out individually. [Automatic switching](docs/SETTINGS.md#multiple-accounts) is optional. A confirmed allowance or credit refusal can move one unanswered request to another saved account on the same provider and model. See [account qualification](docs/qualification/KEPIK-PROVIDER-ACCOUNTS.md).
+
 - Desktop now uses interruptible Material 3 Expressive motion for the composer, drawer, settings and disclosures. Keyboard focus is visible on the main actions, the model picker is reachable directly from an unconfigured draft, and reduced motion keeps loading feedback still.
+
+- Use the `⋯` menu on the last assistant reply of the latest closed turn to ask again or add an operator note. Each accepted action starts one turn on the normal chat path. See [the decision](docs/decisions/005-operator-override.md).
+- Desktop shows tool calls and model requests during long investigations, preserves drafts after uncertain delivery and offers a reload. A ChatGPT usage limit links to the account's usage page and suspends automatic queue promotion.
+- The daemon releases a finished turn before announcing completion. Branching immediately after a reply can use the closed conversation. Editing history rechecks whether another queued turn has started.
+- Repeated inspections receive bounded feedback. Restored read pages and compacted references survive repeated observations. Supported stateless Responses requests mark reusable history before changing work state. See [continuation qualification](docs/qualification/KEPIK-TOOL-CONTINUATIONS.md).
 
 - The repository's evidence and qualification tooling is now Rust. Sixteen Python files and one Node script (5,378 lines) moved into a single development-only crate, `kern-devtools`, which is not a product surface and can never approve, waive, sign or promote a gate. `cargo run -p kern-devtools -- <subcommand>` exposes the same operations (`fixture-scan`, `evidence-summary`, `fixture-package-build`/`-verify`, `known-differences`, `release-manifest`, `french-run-record`/`-verify`, `ping-check`, `model-evidence`, the three install rehearsals, `pty-bench`, `chat-check`), and the `.agents` completion-claim guardrail is a `no-false-success` binary behind a launcher that fails closed when it is not built. `legacy/python/**` stays as the archived behaviour oracle, excluded from release inputs and never deleted.
 

@@ -1,6 +1,6 @@
 //! Live feedback only. Never queue text for playback or alter what can be copied.
 use super::{tr, ty, Theme};
-use egui::{pos2, text::LayoutJob, vec2, Align2, Color32, Sense, Stroke, Ui};
+use egui::{pos2, text::LayoutJob, vec2, Color32, Sense, Stroke, Ui};
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -81,9 +81,17 @@ impl Ink {
 
 // One uninterrupted stroke, like a row of quills. Animate the envelope
 // instead of moving the label or suggesting a percentage of completion.
-pub(super) fn working(ui: &mut Ui, t: Theme) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
-    let label = tr("Working");
+pub(super) fn working(ui: &mut Ui, t: Theme, progress: Option<&str>) {
+    let label = progress.unwrap_or(tr("Working"));
+    let width = ui.available_width();
+    let text = ui.painter().layout(
+        label.into(),
+        ty::label_large(),
+        t.muted,
+        (width - 57.).max(1.),
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, (text.size().y + 8.).max(32.)), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     if !ui.is_rect_visible(rect) {
         return;
@@ -91,13 +99,8 @@ pub(super) fn working(ui: &mut Ui, t: Theme) {
     let y = rect.center().y;
     let x = rect.left() + 2.;
     wave(ui, t, x, y, 42.);
-    ui.painter().text(
-        pos2(x + 55., y),
-        Align2::LEFT_CENTER,
-        label,
-        ty::label_large(),
-        t.muted,
-    );
+    ui.painter()
+        .galley(pos2(x + 55., y - text.size().y * 0.5), text, t.muted);
 }
 
 pub(super) fn wave(ui: &Ui, t: Theme, x: f32, y: f32, width: f32) {

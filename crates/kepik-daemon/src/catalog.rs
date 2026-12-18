@@ -180,7 +180,11 @@ pub(crate) fn merge_model_results(provider: &[ModelEntry], known: &[String]) -> 
 /// safe at this RPC boundary.
 pub(crate) fn catalog_failure_detail(error: &ProviderError) -> String {
     let detail = match error {
-        ProviderError::Http { status, .. } => {
+        ProviderError::Http { status, .. }
+        | ProviderError::UsageLimit {
+            status: Some(status),
+            ..
+        } => {
             format!("provider catalog request failed: HTTP {status}")
         }
         ProviderError::Transport(error) if error.is_timeout() => {
@@ -194,6 +198,7 @@ pub(crate) fn catalog_failure_detail(error: &ProviderError) -> String {
         ProviderError::Protocol(_) => "provider catalog response was invalid".into(),
         ProviderError::Incomplete(_)
         | ProviderError::Stall { .. }
+        | ProviderError::UsageLimit { status: None, .. }
         | ProviderError::Responses(_) => "provider catalog request failed".into(),
     };
     detail.chars().take(MAX_DETAIL_CHARS).collect()

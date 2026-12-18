@@ -12,6 +12,9 @@ fn cli(args: &[&str], envs: &[(&str, &str)]) -> Output {
         "KEPIK_APPROVAL_TIMEOUT_S",
         "KEPIK_EFFECTS",
         "KEPIK_EFFECTS_POSTURE",
+        "KEPIK_EXEC_ROOT",
+        "KEPIK_EXEC_NET",
+        "KEPIK_EFFECTS_WORKSPACE",
         "KEPIK_DEEPTHINK",
         "KEPIK_MODEL",
         "KEPIK_HOME",
@@ -32,6 +35,59 @@ fn json(output: &Output) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("JSON report")
+}
+
+#[test]
+fn command_scope_requires_both_grants_and_separate_network_consent() {
+    let report = json(&cli(&["status", "--json"], &[("KEPIK_EFFECTS", "machine")]));
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["configured_exec_root"], "project");
+    assert_eq!(report["configured_exec_net"], "isolated");
+    for effects in ["off", "project"] {
+        let report = json(&cli(
+            &["status", "--json"],
+            &[("KEPIK_EFFECTS", effects), ("KEPIK_EXEC_ROOT", "machine")],
+        ));
+        assert_eq!(report["ok"], false);
+        assert!(report["configuration_errors"]
+            .to_string()
+            .contains("requires KEPIK_EFFECTS=machine"));
+    }
+    for (key, value) in [("KEPIK_EXEC_ROOT", "unknown"), ("KEPIK_EXEC_NET", "allow")] {
+        assert_eq!(
+            json(&cli(&["status", "--json"], &[(key, value)]))["ok"],
+            false
+        );
+        let invalid = cli(&["launch", "--machine", "--dry-run"], &[(key, value)]);
+        assert!(!invalid.status.success());
+        assert!(invalid.stdout.is_empty());
+    }
+    let network = cli(
+        &["launch", "--machine", "--dry-run"],
+        &[("KEPIK_EXEC_NET", "full")],
+    );
+    let plan = String::from_utf8_lossy(&network.stdout);
+    for expected in [
+        "KEPIK_EFFECTS=machine",
+        "KEPIK_EXEC_ROOT=project",
+        "KEPIK_EXEC_NET=full",
+        "project workspace:",
+    ] {
+        assert!(plan.contains(expected), "{plan}");
+    }
+    let wide = cli(
+        &["launch", "--machine", "--dry-run"],
+        &[("KEPIK_EXEC_ROOT", "machine")],
+    );
+    assert_eq!(wide.status.success(), cfg!(windows));
+    if cfg!(windows) {
+        let plan = String::from_utf8_lossy(&wide.stdout);
+        assert!(
+            plan.contains("KEPIK_EXEC_ROOT=machine") && plan.contains("KEPIK_EXEC_NET=isolated")
+        );
+    } else {
+        assert!(String::from_utf8_lossy(&wide.stderr).contains("Windows MXC"));
+    }
 }
 
 #[test]
@@ -68,6 +124,10 @@ fn status_fails_closed_for_invalid_timeout_and_refused_effects() {
     let effects = cli(&["status", "--json"], &[("KEPIK_EFFECTS", "on")]);
     assert_eq!(effects.status.code(), Some(2));
     assert_eq!(json(&effects)["effects_posture"], "refused");
+
+    let machine = cli(&["status", "--json"], &[("KEPIK_EFFECTS", "machine")]);
+    assert_eq!(json(&machine)["effects_posture"], "machine");
+    assert_eq!(json(&machine)["ok"], true);
 }
 
 #[test]

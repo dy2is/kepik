@@ -36,8 +36,6 @@ const MAX_SCAN_ENTRIES: usize = 50_000;
 const MAX_WALK_DEPTH: usize = 12;
 /// Files larger than this are skipped by `grep` and counted in meta.
 const MAX_GREP_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// A NUL byte in the first 8 KiB marks a file as binary for `grep`.
-const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 /// Maximum rendered characters of one `grep` output line.
 const MAX_GREP_LINE_CHARS: usize = 512;
 const MAX_RESULT_LIMIT: usize = 200;
@@ -62,6 +60,8 @@ pub struct DiscoveryTool {
     root_display: PathBuf,
     #[cfg(any(target_os = "linux", windows))]
     rooted: Option<Arc<RootedDir>>,
+    #[cfg(any(target_os = "linux", windows))]
+    exclusions: Option<Arc<super::machine::MachineAccess>>,
 }
 
 /// One `list_dir` observation: text lines plus honest counters.
@@ -106,6 +106,8 @@ impl DiscoveryTool {
         Self {
             root_display: canonical,
             #[cfg(any(target_os = "linux", windows))]
+            exclusions: None,
+            #[cfg(any(target_os = "linux", windows))]
             rooted,
         }
     }
@@ -123,6 +125,8 @@ impl DiscoveryTool {
         Self {
             root_display: fs.workspace_root().to_path_buf(),
             #[cfg(any(target_os = "linux", windows))]
+            exclusions: fs.exclusions.clone(),
+            #[cfg(any(target_os = "linux", windows))]
             rooted,
         }
     }
@@ -130,6 +134,34 @@ impl DiscoveryTool {
     /// The canonical root every reported path is relative to.
     pub fn workspace_root(&self) -> &Path {
         &self.root_display
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn directory(&self, relative: &str) -> io::Result<WalkDir> {
+        if self
+            .exclusions
+            .as_ref()
+            .is_some_and(|grant| !grant.allows(&self.root_display.join(relative)))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let dir = open_relative_dir(self.pinned()?, relative)?;
+        #[cfg(windows)]
+        if self
+            .exclusions
+            .as_ref()
+            .is_some_and(|grant| !grant.allows(&dir))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(dir)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn visible(&self, prefix: &str, name: &std::ffi::OsStr) -> bool {
+        self.exclusions
+            .as_ref()
+            .is_none_or(|policy| policy.allows(&self.root_display.join(prefix).join(name)))
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -145,11 +177,10 @@ impl DiscoveryTool {
     /// [`MAX_LIST_ENTRIES`] with an honest truncation marker.
     #[cfg(any(target_os = "linux", windows))]
     pub fn list_dir(&self, path: &str) -> io::Result<DirListing> {
-        let rooted = self.pinned()?;
         let trimmed = normalize_relative(path)?;
-        let dir = open_relative_dir(rooted, &trimmed)?;
+        let dir = self.directory(&trimmed)?;
         let mut budget = ScanBudget::default();
-        let mut entries = read_dir_entries(&dir, &mut budget)?;
+        let mut entries = read_dir_entries(&dir, &mut budget, self, &trimmed)?;
         let mut truncated = budget.truncated;
         entries.sort_by(|left, right| {
             entry_rank(left.1)
@@ -211,9 +242,8 @@ impl DiscoveryTool {
     #[cfg(any(target_os = "linux", windows))]
     pub fn glob(&self, pattern: &str, path: &str, limit: usize) -> io::Result<GlobOutcome> {
         let parts = validate_pattern(pattern)?;
-        let rooted = self.pinned()?;
         let trimmed = normalize_relative(path)?;
-        let dir = open_relative_dir(rooted, &trimmed)?;
+        let dir = self.directory(&trimmed)?;
         let limit = limit.clamp(1, MAX_RESULT_LIMIT);
         let prefix = if trimmed == "." {
             String::new()
@@ -225,6 +255,7 @@ impl DiscoveryTool {
         let mut budget = ScanBudget::default();
         let slash_free = !pattern.contains('/');
         walk(
+            self,
             &dir,
             &prefix,
             0,
@@ -291,7 +322,6 @@ impl DiscoveryTool {
         max_matches: usize,
     ) -> io::Result<GrepOutcome> {
         validate_regex_pattern(pattern)?;
-        let rooted = self.pinned()?;
         let regex = regex::RegexBuilder::new(pattern)
             .case_insensitive(case_insensitive)
             .build()
@@ -301,7 +331,7 @@ impl DiscoveryTool {
             None => None,
         };
         let trimmed = normalize_relative(path)?;
-        let dir = open_relative_dir(rooted, &trimmed)?;
+        let dir = self.directory(&trimmed)?;
         let max_matches = max_matches.clamp(1, MAX_RESULT_LIMIT);
         let prefix = if trimmed == "." {
             String::new()
@@ -310,6 +340,7 @@ impl DiscoveryTool {
         };
         let include_slash_free = include.is_some_and(|filter| !filter.contains('/'));
         let mut state = GrepState {
+            exclude_hard_links: self.exclusions.is_some(),
             regex: &regex,
             include: include_parts.as_deref(),
             include_slash_free,
@@ -324,6 +355,7 @@ impl DiscoveryTool {
         };
         let mut budget = ScanBudget::default();
         walk(
+            self,
             &dir,
             &prefix,
             0,
@@ -467,7 +499,7 @@ fn normalize_relative(path: &str) -> io::Result<String> {
     {
         let components =
             crate::tools::fs::windows_containment::validate_windows_relative_path(trimmed)?;
-        return Ok(components.join("/"));
+        Ok(components.join("/"))
     }
     #[cfg(not(windows))]
     Ok(trimmed.to_owned())
@@ -683,6 +715,8 @@ fn open_child_dir(parent: &WalkDir, name: &std::ffi::OsStr) -> io::Result<WalkDi
 fn read_dir_entries(
     dir: &WalkDir,
     budget: &mut ScanBudget,
+    tool: &DiscoveryTool,
+    prefix: &str,
 ) -> io::Result<Vec<(std::ffi::OsString, EntryKind)>> {
     use std::os::fd::AsRawFd;
 
@@ -696,6 +730,9 @@ fn read_dir_entries(
             break;
         }
         let name = entry.file_name();
+        if !tool.visible(prefix, &name) {
+            continue;
+        }
         let Some(kind) = entry_kind(dir_fd, &name) else {
             continue;
         };
@@ -708,6 +745,8 @@ fn read_dir_entries(
 fn read_dir_entries(
     dir: &WalkDir,
     budget: &mut ScanBudget,
+    tool: &DiscoveryTool,
+    prefix: &str,
 ) -> io::Result<Vec<(std::ffi::OsString, EntryKind)>> {
     let listing = fs::read_dir(dir)?;
     let mut entries = Vec::new();
@@ -718,6 +757,9 @@ fn read_dir_entries(
             break;
         }
         let name = entry.file_name();
+        if !tool.visible(prefix, &name) {
+            continue;
+        }
         let Some(kind) = entry_kind_windows(&dir.join(&name)) else {
             continue;
         };
@@ -763,13 +805,14 @@ fn open_regular_file_in_dir(
 /// walk observes, it does not turn one bad entry into a failed observation.
 #[cfg(any(target_os = "linux", windows))]
 fn walk(
+    tool: &DiscoveryTool,
     dir: &WalkDir,
     prefix: &str,
     depth: usize,
     budget: &mut ScanBudget,
     visit: &mut dyn FnMut(&str, &WalkDir, &std::ffi::OsStr) -> bool,
 ) {
-    let Ok(raw_entries) = read_dir_entries(dir, budget) else {
+    let Ok(raw_entries) = read_dir_entries(dir, budget, tool, prefix) else {
         return;
     };
     let mut entries: Vec<(std::ffi::OsString, bool)> = raw_entries
@@ -792,7 +835,7 @@ fn walk(
                 continue;
             }
             if let Ok(child) = open_child_dir(dir, &name) {
-                walk(&child, &rel, depth + 1, budget, visit);
+                walk(tool, &child, &rel, depth + 1, budget, visit);
             }
         } else if !visit(&rel, dir, &name) {
             return;
@@ -802,6 +845,7 @@ fn walk(
 
 #[cfg(any(target_os = "linux", windows))]
 struct GrepState<'a> {
+    exclude_hard_links: bool,
     regex: &'a regex::Regex,
     include: Option<&'a [String]>,
     /// Slash-free include filters also match the basename (ripgrep-style).
@@ -848,6 +892,9 @@ impl<'a> GrepState<'a> {
             // entries are skips, never failures.
             Err(_) => return true,
         };
+        if self.exclude_hard_links && super::machine::check_file(&file).is_err() {
+            return true;
+        }
         let size = match file.metadata() {
             Ok(metadata) => metadata.len(),
             Err(_) => return true,
@@ -864,14 +911,12 @@ impl<'a> GrepState<'a> {
         {
             return true;
         }
-        let sniff_end = bytes.len().min(BINARY_SNIFF_BYTES);
-        if bytes[..sniff_end].contains(&0) {
+        let Ok(text) = super::text::decode(&bytes, false) else {
             self.files_skipped_binary += 1;
             return true;
-        }
+        };
         self.files_scanned += 1;
-        let text = String::from_utf8_lossy(&bytes);
-        for (index, line) in text.lines().enumerate() {
+        for (index, line) in text.body.lines().enumerate() {
             if !self.regex.is_match(line) {
                 continue;
             }
@@ -1051,6 +1096,42 @@ mod tests {
             vec!["keep.rs:1:needle"]
         );
         assert_eq!(hits.matches, 1);
+    }
+
+    #[test]
+    fn read_and_grep_agree_on_encoded_files() {
+        let (root, tool) = fixture();
+        let reader = crate::tools::FsTool::new(root.path()).unwrap();
+        for (width, le) in [(2, true), (2, false), (4, true), (4, false)] {
+            let source = "\u{feff}début\r\nété 🦔\rfin";
+            let bytes: Vec<u8> = if width == 2 {
+                source
+                    .encode_utf16()
+                    .flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })
+                    .collect()
+            } else {
+                source
+                    .chars()
+                    .flat_map(|c| {
+                        if le {
+                            (c as u32).to_le_bytes()
+                        } else {
+                            (c as u32).to_be_bytes()
+                        }
+                    })
+                    .collect()
+            };
+            let path = root.path().join("log");
+            fs::write(&path, &bytes).unwrap();
+            let page = reader.read_page("log", 2, 1).unwrap();
+            assert_eq!(crate::tools::fs::read_range(&page), Some((2, 2, 3)));
+            assert!(page.contains("    2\tété 🦔"));
+            assert!(page.contains("Next offset: 3"));
+            let hits = tool.grep("été", ".", None, false, 5).unwrap();
+            assert_eq!(hits.text, "log:2:été 🦔");
+            assert!(reader.edit_file("log", "été", "other").is_err());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ mod window;
 #[test]
 fn a_hit_in_the_open_thread_reloads_a_newer_turn_and_keeps_the_local_draft() {
     let (ctx, mut app, mut peer) = desktop();
-    let mut snap = json!({"session":{"session_id":"same","folderless":true,"cwd":"","model":"fixture"},"attached":true,"live_tail":[],"recovery_required":false,"running":false,"replay":[]});
+    let mut snap = json!({"session":{"session_id":"same","folderless":true,"cwd":"","model":"fixture"},"attached":true,"recovery_required":false,"live_tail":[],"running":false,"replay":[]});
     app.accept_snapshot(&snap, None, false);
     app.draft = "unsent here".into();
     app.select_result(

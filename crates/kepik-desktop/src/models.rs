@@ -3,6 +3,33 @@ use super::*;
 use design::{shape, type_scale, Kind};
 mod catalog;
 use crate::design::icons as ic;
+pub(crate) use catalog::preview;
+
+fn recent_models<'a>(sessions: &'a [Value], catalog: &[Value], source: &str) -> Vec<&'a str> {
+    let mut used = Vec::new();
+    for row in sessions {
+        if let Some(history) = row["recent_models"].as_array() {
+            for item in history {
+                if item["provider"] == source {
+                    if let Some(id) = item["model"].as_str() {
+                        used.push((item["at"].as_i64().unwrap_or_default(), id));
+                    }
+                }
+            }
+        }
+    }
+    used.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut recent = Vec::new();
+    for (_, id) in used {
+        if !recent.contains(&id) && catalog.iter().any(|m| m["id"] == id && m["chat"] != false) {
+            recent.push(id);
+        }
+        if recent.len() == 3 {
+            break;
+        }
+    }
+    recent
+}
 
 fn pretty(id: &str) -> String {
     let leaf = id.rsplit('/').next().unwrap_or(id);
@@ -142,10 +169,7 @@ impl Desktop {
             if p.id == "zai" {
                 continue;
             }
-            if (p.id == "chatgpt" && info["connected"] == true)
-                || (p.id == "openrouter" && info["router"] == true)
-                || panels::has(info, "keys", &p.id)
-            {
+            if panels::can_choose_models(info, &p.id) {
                 sources.push((p.id, p.label));
             }
         }
@@ -187,7 +211,14 @@ impl Desktop {
         let Some(source) = self.picker.source.as_deref() else {
             return;
         };
-        if self.locked() || !self.accounts.models.iter().any(|m| m["id"] == model) {
+        if self.locked()
+            || self.accounts.refreshing()
+            || !self
+                .accounts
+                .models
+                .iter()
+                .any(|m| m["id"] == model && m["chat"] != false)
+        {
             return;
         }
         if !source.is_empty() || (!self.session.is_empty() && self.route != "Default") {
@@ -232,7 +263,7 @@ impl Desktop {
         // On very small windows, preserve a useful name before the logo.
         // Two short lines let adjacent versions remain distinguishable.
         let show_label = w >= 88.;
-        let show_mark = !show_label || natural + 68. <= w;
+        let show_mark = !show_label || w >= 118.;
         let arrow = w >= 56.;
         if show_mark {
             mark(
@@ -287,17 +318,35 @@ impl Desktop {
         let active = if self.session.is_empty() && source.is_empty() {
             self.default_model()
         } else {
-            catalog::same_route(&self.accounts.info, &self.route, source)
-                .then_some(self.model.as_str())
+            self.matches_provider(source).then_some(self.model.as_str())
         };
-        catalog::show(ui, self.theme, &self.accounts.models, query, recent, active)
+        if !source.is_empty() && source == self.accounts.provider && self.accounts.is_custom() {
+            catalog::custom(
+                ui,
+                self.theme,
+                &self.accounts.models,
+                query,
+                recent,
+                active,
+                &self.accounts.watch.added,
+            )
+        } else {
+            catalog::show(ui, self.theme, &self.accounts.models, query, recent, active)
+        }
+    }
+
+    fn matches_provider(&self, source: &str) -> bool {
+        if source.starts_with("custom-") || self.custom_route.is_some() {
+            return self.custom_route.as_deref() == Some(source);
+        }
+        catalog::same_route(&self.accounts.info, &self.route, source)
     }
 
     pub(super) fn model_switch_hint(&self, ui: &mut Ui, source: &str) {
         if self.session.is_empty() {
             return;
         }
-        if !catalog::same_route(&self.accounts.info, &self.route, source) {
+        if !self.matches_provider(source) {
             panels::subtitle(
                 ui,
                 self.theme,
@@ -311,7 +360,7 @@ impl Desktop {
         let t = self.theme;
         let sources = self.model_sources();
         if self.picker.pending.is_some()
-            || self.accounts.request.is_some()
+            || self.accounts.request.is_some() && !self.accounts.refreshing()
             || self.picker.switching.is_some()
         {
             design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
@@ -383,6 +432,9 @@ impl Desktop {
             panels::subtitle(ui, t, label);
         }
         self.model_switch_hint(ui, &source);
+        if !source.is_empty() {
+            self.catalog_refresh(ui, &source, false);
+        }
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 48. - ui.spacing().item_spacing.x).max(100.);
             let search = ui
@@ -404,22 +456,17 @@ impl Desktop {
             )
             .clicked()
             {
-                self.fetch_models(&source);
+                if self.accounts.is_custom() && !source.is_empty() {
+                    self.settings(json!({"op":"connect","provider":source,"refresh":true,"manual_reload":true}));
+                } else {
+                    self.fetch_models(&source);
+                }
             }
         });
         let q = self.accounts.query.trim().to_lowercase();
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
-        let mut recent = Vec::new();
-        for session in &self.sessions {
-            if let Some(id) = session["model"].as_str() {
-                if !recent.contains(&id) && self.accounts.models.iter().any(|m| m["id"] == id) {
-                    recent.push(id);
-                }
-                if recent.len() >= 3 {
-                    break;
-                }
-            }
-        }
+        let recent = recent_models(&self.sessions, &self.accounts.models, &source);
+
         let picked = ScrollArea::vertical()
             .id_salt(("catalog", &source, &q))
             .animated(t.motion)
@@ -435,6 +482,31 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_models_use_actual_turns_on_the_selected_provider() {
+        let rows = [
+            json!({"recent_models":[{"provider":"custom-a","model":"a","at":1},{"provider":"custom-b","model":"b","at":3}]}),
+            json!({"recent_models":[{"provider":"custom-a","model":"c","at":2},{"provider":"custom-a","model":"c","at":4}]}),
+        ];
+        let catalog = [json!({"id":"a"}), json!({"id":"b"}), json!({"id":"c"})];
+        assert_eq!(recent_models(&rows, &catalog, "custom-a"), ["c", "a"]);
+        assert_eq!(brand("owner/kimi-k3.1-pro-long-name"), Some("kimi"));
+        assert_eq!(brand("org/deepseek-v4.1-flash"), Some("deepseek"));
+    }
+
+    #[test]
+    fn custom_provider_same_name_is_not_the_same_connection() {
+        let ctx = Context::default();
+        let (bridge, _) = crate::bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.route = "Custom · Lab".into();
+        app.accounts.info = json!({"presets":[{"id":"custom-new","label":"Lab","custom":true}]});
+        assert!(!app.matches_provider("custom-new"));
+        app.custom_route = Some("custom-old".into());
+        assert!(!app.matches_provider("custom-new"));
+        assert!(app.matches_provider("custom-old"));
+    }
 
     #[test]
     fn failed_model_creation_never_moves_the_draft_to_a_history_result() {

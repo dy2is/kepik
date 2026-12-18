@@ -424,10 +424,19 @@ impl Desktop {
         }
     }
 
+    fn return_to_root(&self, row: &Row) -> bool {
+        !row.id.is_empty()
+            && row.id == self.session
+            && self.project == row.cwd
+            && (self.threads.inspecting() || self.conversation.busy())
+            && row.turn_id.is_none()
+    }
+
     fn select_result(&mut self, ctx: &Context, row: &Row) {
-        if !self.can_navigate() {
+        if !self.can_navigate() && !self.return_to_root(row) {
             return;
         }
+        self.threads.expand_on_attach = None;
         self.library.inspected = (self.panel == Some(Panel::History)
             && !self.library.filter.query.trim().is_empty())
         .then(|| row.id.clone());

@@ -56,3 +56,17 @@ cargo test --locked -p kepik-desktop -p kepik-setup design::
 ```
 
 Check the installed text, visible baseline and stroke in addition to the existence of glyphs. Release archives should carry the notices with the binaries. See the [type and icon decisions](../../../docs/design/material-3/typography.md).
+
+## Text symbols
+
+DejaVuSans-Symbols.ttf is a subset of DejaVu Sans 2.37 from the Ubuntu
+fonts-dejavu-core package. It supplies 1,473 code points in U+2190–U+2BFF
+for text families, including arrows, mathematical notation, technical
+symbols and box drawing. The dedicated Material icon families and color
+emoji renderer remain separate. See [the font license](DejaVuSans-LICENSE.txt).
+
+Rebuild with FontTools using the original DejaVuSans.ttf.
+
+```sh
+pyftsubset DejaVuSans.ttf --unicodes=U+2190-2BFF --no-hinting --layout-features='' --drop-tables+=FFTM,MATH --output-file=DejaVuSans-Symbols.ttf
+```

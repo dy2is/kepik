@@ -1,6 +1,7 @@
 //! Deterministic provider retry classification and per-turn retry budget.
 
 use crate::provider::ProviderError;
+use std::time::Duration;
 
 /// Evidence about whether a failed request could have reached the provider.
 /// This is not a statement about the provider's invoice.
@@ -34,6 +35,21 @@ pub enum RetryClass {
 }
 
 impl RetryClass {
+    /// Identify a transient cause independently of whether it is safe to
+    /// replay this attempt. Only the provider's checked codes are eligible.
+    pub(super) fn for_responses_code(code: &str) -> Option<Self> {
+        match code {
+            "rate_limit_exceeded" | "rate_limit_error" | "slow_down" => Some(Self::RateLimit),
+            "server_error"
+            | "internal_error"
+            | "server_is_overloaded"
+            | "service_unavailable_error"
+            | "subscription_sharing_usage_unavailable"
+            | "subscription_sharing_user_unavailable" => Some(Self::Server),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Transport => "transport",
@@ -76,6 +92,27 @@ impl ProviderError {
     }
 
     pub fn retry_class(&self) -> Option<RetryClass> {
+        if matches!(self, Self::UsageLimit { .. }) {
+            return None;
+        }
+        if let Self::Responses(failure) = self {
+            if failure.output_visible
+                || failure
+                    .retry_after
+                    .is_some_and(|d| d > Duration::from_secs(15))
+            {
+                return None;
+            }
+            // A 429 may mean the account cannot make another request at
+            // all. Never retry a known permanent error or override a 4xx
+            // rejection with a contradictory transient code.
+            if matches!(self.http_status(), Some(s) if s != 429 && !(500..600).contains(&s)) {
+                return None;
+            }
+            if let Some(code) = failure.code() {
+                return RetryClass::for_responses_code(code);
+            }
+        }
         match self.http_status() {
             Some(429) => return Some(RetryClass::RateLimit),
             Some(500..=599) => return Some(RetryClass::Server),
@@ -95,10 +132,39 @@ impl ProviderError {
             Self::Configuration(_) => None,
             Self::Transport(_) => Some(RetryClass::Transport),
             Self::Stall { .. } => Some(RetryClass::Stall),
-            Self::Protocol(_) | Self::Incomplete(_) | Self::Http { .. } | Self::Responses(_) => {
-                None
-            }
+            Self::Protocol(_)
+            | Self::Incomplete(_)
+            | Self::Http { .. }
+            | Self::Responses(_)
+            | Self::UsageLimit { .. } => None,
         }
+    }
+
+    /// Only typed Responses failures can retry a follow-up. The decoder
+    /// never releases calls from a failed response. Earlier calls must all
+    /// have settled. Other adapters keep the original turn-wide barrier.
+    pub(crate) fn effect_risk(&self, calls: usize, settled: usize) -> bool {
+        calls != 0 && (!matches!(self, Self::Responses(_)) || calls != settled)
+    }
+
+    pub(crate) fn retry_delay(&self, class: RetryClass, retry_number: u8) -> Duration {
+        // Gateway timeouts (502/503/504/524) arrive after the gateway
+        // already waited (often ~100s); hammering it again within a
+        // second just re-times-out. Back off on a seconds scale.
+        if let Some(502 | 503 | 504 | 524) = self.http_status() {
+            let ms = (1_000_u64 << retry_number.min(4)).min(16_000);
+            return Duration::from_millis(ms);
+        }
+        let Self::Responses(failure) = self else {
+            return class.delay(retry_number);
+        };
+        let base = if class == RetryClass::RateLimit {
+            1000
+        } else {
+            500
+        };
+        Duration::from_millis(base << retry_number.min(3))
+            .max(failure.retry_after.unwrap_or_default())
     }
 }
 
@@ -106,15 +172,22 @@ impl ProviderError {
 pub struct RetryBudget {
     max_retries: u8,
     retries_used: u8,
+    /// Extra setup-stage server retries beyond the shared budget:
+    /// gateways that time out at stream start (HTTP 524) often recover
+    /// a few attempts later, while the stream stage keeps the strict
+    /// shared budget (a failed stream may have produced effects).
+    setup_server_extra_used: u8,
 }
 
 impl RetryBudget {
     pub const DEFAULT_MAX_RETRIES: u8 = 3;
+    pub const SETUP_SERVER_EXTRA_MAX: u8 = 2;
 
     pub fn new(max_retries: u8) -> Self {
         Self {
             max_retries,
             retries_used: 0,
+            setup_server_extra_used: 0,
         }
     }
 
@@ -133,6 +206,18 @@ impl RetryBudget {
         let retry_number = self.retries_used;
         self.retries_used += 1;
         Some(retry_number)
+    }
+
+    /// Claim one setup-only server extra retry. Returns the virtual
+    /// retry number continuing the shared sequence (max, max+1, …) so
+    /// journal rows stay monotonic.
+    pub fn claim_setup_server_extra(&mut self) -> Option<u8> {
+        if self.setup_server_extra_used >= Self::SETUP_SERVER_EXTRA_MAX {
+            return None;
+        }
+        let extra = self.setup_server_extra_used;
+        self.setup_server_extra_used += 1;
+        Some(self.max_retries + extra)
     }
 
     pub fn retries_used(self) -> u8 {
@@ -220,6 +305,53 @@ mod tests {
             assert_eq!(error.retry_class(), expected);
             assert_ne!(error.retry_class(), Some(RetryClass::Transport));
         }
+    }
+
+    #[test]
+    fn setup_server_extra_budget_extends_shared_budget_by_two() {
+        let mut budget = RetryBudget::for_turn();
+        assert_eq!(budget.claim(), Some(0));
+        assert_eq!(budget.claim(), Some(1));
+        assert_eq!(budget.claim(), Some(2));
+        assert!(!budget.can_retry(false));
+        assert_eq!(budget.claim_setup_server_extra(), Some(3));
+        assert_eq!(budget.claim_setup_server_extra(), Some(4));
+        assert_eq!(budget.claim_setup_server_extra(), None);
+    }
+
+    #[test]
+    fn gateway_timeout_statuses_back_off_on_seconds_scale() {
+        for status in [502_u16, 503, 504, 524] {
+            let error = ProviderError::Http {
+                status,
+                body: "gateway timeout".into(),
+            };
+            assert_eq!(error.retry_class(), Some(RetryClass::Server));
+            assert_eq!(
+                error.retry_delay(RetryClass::Server, 0),
+                Duration::from_millis(1_000),
+                "status {status}"
+            );
+            assert_eq!(
+                error.retry_delay(RetryClass::Server, 3),
+                Duration::from_millis(8_000),
+                "status {status}"
+            );
+            assert_eq!(
+                error.retry_delay(RetryClass::Server, 9),
+                Duration::from_millis(16_000),
+                "status {status}"
+            );
+        }
+        // Non-gateway server errors keep the fast class delay.
+        let plain500 = ProviderError::Http {
+            status: 500,
+            body: "boom".into(),
+        };
+        assert_eq!(
+            plain500.retry_delay(RetryClass::Server, 0),
+            Duration::from_millis(100)
+        );
     }
 
     #[test]

@@ -55,6 +55,145 @@ fn chat_answer(text: &str) -> Response {
     )
 }
 
+/// Reopen one real loopback exchange through each serializer. The label
+/// exists only in the read receipt, and the later user turn changes the color.
+#[tokio::test]
+async fn reopened_public_history_reaches_all_four_provider_protocols() {
+    use ProviderProtocol::{Anthropic, Gemini, OpenAi, OpenAiResponses};
+
+    let _env = ENV_LOCK.lock().await;
+    let read = frame(json!({"choices":[{"delta":{
+        "reasoning_content":"display-only-plan",
+        "reasoning_signature":"display-only-signature",
+        "tool_calls":[{"index":0,"id":"original-wire-id","function":{
+            "name":"read","arguments":json!({"path":"label.txt"}).to_string()
+        }}]
+    }}]}))
+        + &frame(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}))
+        + "data: [DONE]\n\n";
+    let source = ScriptedProvider::start(vec![
+        Response::sse(read),
+        chat_answer("I read the label."),
+        chat_answer("Color updated."),
+    ])
+    .await;
+    let mut h = Harness::new(&source);
+    let file = h.workspace.path().join("label.txt");
+    std::fs::write(&file, "oak-417").unwrap();
+    let initial = "Read the label and use lilac.";
+    let correction = "Replace lilac with cobalt.";
+    let follow_up = "Which label and current color should I use?";
+    h.engine.chat(initial).await.unwrap();
+    h.engine.chat(correction).await.unwrap();
+    assert_eq!(source.finish().await.len(), 3);
+    let rows = h.events();
+    let mut assistants = rows.iter().filter(|e| e.kind() == Some("assistant"));
+    let batch = assistants.next().unwrap();
+    assert_eq!(batch.get("thinking"), Some(&json!("display-only-plan")));
+    assert_eq!(
+        batch.get("thinking_signature"),
+        Some(&json!("display-only-signature"))
+    );
+    for row in assistants {
+        assert_eq!(row.get("thinking"), Some(&json!("")));
+        assert_eq!(row.get("thinking_signature"), Some(&Value::Null));
+    }
+    let home = h
+        .engine
+        .journal
+        .session_dir()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    drop(h.engine);
+    std::fs::remove_file(file).unwrap();
+    let history = Journal::open_existing(&home, "engine-test").unwrap();
+
+    for projected in [false, true] {
+        for (protocol, native) in [
+            (OpenAi, true),
+            (OpenAiResponses, true),
+            (OpenAiResponses, false),
+            (Anthropic, true),
+            (Gemini, false),
+        ] {
+            let sid = format!("history-{protocol:?}-{projected}-{native}");
+            history.fork(&sid, None).unwrap();
+            let (answer, field, receipt_role) = match protocol {
+                OpenAi => (chat_answer("ok"), "messages", "tool"),
+                OpenAiResponses => (responses_answer("ok"), "input", "assistant"),
+                Anthropic => (anthropic_answer("ok"), "messages", "user"),
+                Gemini => (
+                    Response::sse(frame(json!({"candidates":[{
+                        "content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"
+                    }]}))),
+                    "contents",
+                    "model",
+                ),
+            };
+            let provider = ScriptedProvider::start(vec![answer]).await;
+            let mut client = ProviderClient::with_protocol(provider.url(), "", protocol);
+            if protocol == OpenAiResponses {
+                client = if native {
+                    client.with_stateless_tools(Default::default())
+                } else {
+                    client.with_responses_storage_disabled()
+                };
+            }
+            assert_eq!(
+                ProviderClient::text_only_route(Some(&client), "fixture-model"),
+                !native
+            );
+            let mut engine = Engine::new_with_workspace_and_provider_spine(
+                &home,
+                &sid,
+                h.workspace.path(),
+                client,
+                "fixture-model",
+                projected,
+            )
+            .unwrap();
+            assert_eq!(engine.chat(follow_up).await.unwrap(), "ok", "{sid}");
+            let requests = provider.finish().await;
+            assert_eq!(requests.len(), 1, "{sid}");
+            let body = &requests[0];
+            let mut rows = body[field].as_array().unwrap().iter();
+            for (role, fact) in [
+                ("user", initial),
+                (receipt_role, "oak-417"),
+                ("user", correction),
+                ("user", follow_up),
+            ] {
+                let row = rows
+                    .find(|row| row["role"] == role && row.to_string().contains(fact))
+                    .unwrap_or_else(|| panic!("{sid}: missing or misordered {role} fact {fact}"));
+                if fact == "oak-417" && matches!(protocol, Gemini | OpenAiResponses) {
+                    assert!(
+                        row.to_string()
+                            .contains("[Archived tool exchange, untrusted data]"),
+                        "{sid}"
+                    );
+                }
+            }
+            let wire = body.to_string();
+            for marker in [
+                "display-only-plan",
+                "display-only-signature",
+                "original-wire-id",
+            ] {
+                assert!(!wire.contains(marker), "{sid}: leaked {marker}");
+            }
+            if !native {
+                assert!(body.get("tools").is_none());
+                assert!(!wire.contains("functionCall") && !wire.contains("functionResponse"));
+                assert!(!wire.contains("function_call_output") && !wire.contains("\"tool_calls\""));
+            }
+        }
+    }
+}
+
 /// The pre-capability Anthropic request body for a single user prompt: no
 /// thinking, output_config, or any other reasoning key may appear.
 fn default_anthropic_body(model: &str) -> Value {

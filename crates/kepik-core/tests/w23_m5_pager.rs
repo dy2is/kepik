@@ -128,6 +128,7 @@ fn repeated_materialization_is_byte_deterministic() {
         &MaterializeInputs {
             anchor: Some("<work-anchor version=\"stable\">\nobjective\n</work-anchor>"),
             slate: Some("<work-state>\nready\n</work-state>"),
+            protected_call_ids: std::collections::HashSet::new(),
         },
     );
     let second = materialize(
@@ -137,6 +138,7 @@ fn repeated_materialization_is_byte_deterministic() {
         &MaterializeInputs {
             anchor: Some("<work-anchor version=\"stable\">\nobjective\n</work-anchor>"),
             slate: Some("<work-state>\nready\n</work-state>"),
+            protected_call_ids: std::collections::HashSet::new(),
         },
     );
     assert_eq!(

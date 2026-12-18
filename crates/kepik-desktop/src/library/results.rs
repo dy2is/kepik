@@ -123,6 +123,59 @@ fn tooltip(row: &Row, metadata: &str) -> String {
 }
 
 impl Desktop {
+    // Replace the leading glyph instead of taking another 48 points from a
+    // compact title. A child disclosure never opens the parent options menu.
+    fn agent_disclosure(
+        &self,
+        ui: &mut Ui,
+        id: Id,
+        rect: Rect,
+        active: bool,
+        selected: bool,
+    ) -> bool {
+        let t = self.theme;
+        let expanded = active && self.threads.expanded;
+        let tip = if expanded {
+            tr("Hide sub-agents")
+        } else {
+            tr("Show sub-agents")
+        };
+        let hit = Rect::from_min_size(rect.left_top(), vec2(48., rect.height()));
+        let enabled = active || self.can_navigate();
+        let r = ui.interact(hit, id.with("agents"), Sense::click());
+        r.widget_info(|| {
+            WidgetInfo::selected(WidgetType::Button, r.enabled() && enabled, expanded, tip)
+        });
+        ui.ctx().accesskit_node_builder(r.id, |node| {
+            node.set_expanded(expanded);
+            if !enabled {
+                node.set_disabled();
+            }
+        });
+        if ui.is_rect_visible(hit) {
+            let ink = if selected { t.on_accent } else { t.muted };
+            let circle = Rect::from_center_size(hit.center() + vec2(3., 0.), Vec2::splat(36.));
+            let k = design::motion::Spring::FastSpatial.sample(
+                ui.ctx(),
+                r.id.with("disclosure"),
+                expanded,
+                t.motion,
+            );
+            if enabled {
+                Interaction::sample(&r, t).paint(ui.painter(), circle, 18.into(), ink, ink);
+            }
+            design::motion::chevron(ui.painter(), circle.center(), k, ink);
+        }
+        r.on_hover_cursor(if enabled {
+            CursorIcon::PointingHand
+        } else {
+            CursorIcon::NotAllowed
+        })
+        .on_hover_text(tip)
+        .clicked()
+            && enabled
+    }
+
     pub(super) fn rows(&mut self, ui: &mut Ui, full: bool, max_height: f32) {
         let t = self.theme;
         let entries = if full {
@@ -137,7 +190,9 @@ impl Desktop {
             return;
         }
         let mut pick = None;
-        let can_open = self.can_navigate();
+        let mut expand = false;
+        let mut child = None;
+        let can_switch = self.can_navigate();
         let mut previous = None;
         let plain = Query::default();
         let query = if full {
@@ -186,17 +241,28 @@ impl Desktop {
                     ui.scroll_to_rect(r, None);
                 }
                 // Visible rows and one neighbor on each side get hit targets.
-                if !ui.is_rect_visible(r.expand2(vec2(0., r.height() + 42.))) {
+                let chosen = row.id == self.session;
+                let can_open = can_switch || self.return_to_root(row);
+                let children = if chosen {
+                    !self.conversation.agents().is_empty()
+                } else {
+                    row.has_subagents
+                };
+                if !(ui.is_rect_visible(r.expand2(vec2(0., r.height() + 42.)))
+                    || (chosen && children && self.threads.expanded))
+                {
                     continue;
                 }
                 let id = ui.id().with(("row", &row.id));
                 let options = !row.id.starts_with('@');
                 let mut hit = r;
+                if children {
+                    hit.min.x += 48.;
+                }
                 if options {
                     hit.max.x -= 48.;
                 }
                 let response = ui.interact(hit, id, Sense::click());
-                let chosen = row.id == self.session;
                 let data = details(row, full);
                 let mut label = tooltip(row, &data);
                 if !can_open {
@@ -242,19 +308,21 @@ impl Desktop {
                 } else {
                     r.height() / 2.
                 };
-                p.text(
-                    r.min + vec2(28., line),
-                    Align2::CENTER_CENTER,
-                    glyph(row),
-                    icon,
-                    if selected {
-                        text
-                    } else if row.pinned {
-                        t.primary
-                    } else {
-                        t.muted
-                    },
-                );
+                if !children {
+                    p.text(
+                        r.min + vec2(28., line),
+                        Align2::CENTER_CENTER,
+                        glyph(row),
+                        icon,
+                        if selected {
+                            text
+                        } else if row.pinned {
+                            t.primary
+                        } else {
+                            t.muted
+                        },
+                    );
+                }
                 let content = Rect::from_min_max(r.min + vec2(50., 0.), hit.max - vec2(4., 0.));
                 let snippet = row.snippet.as_deref().filter(|_| full);
                 let mut y = match (data.is_empty(), snippet) {
@@ -309,6 +377,14 @@ impl Desktop {
                 if can_open && response.clicked() {
                     pick = Some(i);
                 }
+                if children && self.agent_disclosure(ui, id, r, chosen, selected) {
+                    if chosen {
+                        self.threads.expanded = !self.threads.expanded;
+                    } else {
+                        pick = Some(i);
+                        expand = true;
+                    }
+                }
                 if options {
                     let more = Rect::from_min_max(pos2(hit.right(), r.top()), r.max);
                     self.more_actions(ui, row, more, &response);
@@ -320,16 +396,30 @@ impl Desktop {
                         CursorIcon::NotAllowed
                     })
                     .on_hover_text(label);
+                if chosen && children && self.threads.expanded {
+                    child = ui
+                        .push_id(id.with("children"), |ui| self.agent_list(ui))
+                        .inner;
+                }
             }
         });
         if full {
             self.library.scroll_to_cursor = false;
         }
-        if let Some(i) = pick {
+        if let Some(n) = child {
+            self.open_agent(n, true);
+        } else if let Some(i) = pick {
             if full {
                 self.library.cursor = Some(i);
             }
-            self.select_result(ui.ctx(), &entries[i]);
+            if expand {
+                let row = &entries[i];
+                self.threads.expand_on_attach = Some(row.id.clone());
+                self.library.reveal = None;
+                self.resume(ui.ctx(), &row.id, row.cwd.clone());
+            } else {
+                self.select_result(ui.ctx(), &entries[i]);
+            }
         }
     }
 }

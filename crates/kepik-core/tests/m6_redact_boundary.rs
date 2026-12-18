@@ -106,8 +106,8 @@ fn live_read_view_equals_durable_replay_view() {
     let replay = journal.read_all().unwrap();
     let replay_text = replay[0].get("text").unwrap().as_str().unwrap();
     assert_eq!(replay_text, served.text);
-    assert!(replay_text.contains("[kern:possible-prompt-injection]"));
-    assert!(replay_text.contains("[kern:end-untrusted-tool-output"));
+    assert!(replay_text.contains("[kepik:possible-prompt-injection]"));
+    assert!(replay_text.contains("[kepik:end-untrusted-tool-output"));
     assert_eq!(
         replay[0].get("meta").unwrap()["untrusted"],
         Value::Bool(true)

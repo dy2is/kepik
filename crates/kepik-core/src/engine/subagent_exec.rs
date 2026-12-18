@@ -41,7 +41,7 @@ use crate::journal::Journal;
 use crate::provider::{ProviderEvent, ToolCall};
 use crate::tools::model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 use crate::tools::registry::{EffectsScope, SUBAGENT_READ_ONLY_PARENT_RW_REFUSAL};
-use crate::tools::RuntimeToolHost;
+use crate::tools::{RuntimeToolHost, ToolHost, WorkspaceAccess};
 
 /// A writing child under a per-effect-approval parent (the staged posture) is
 /// refused: the child would need the daemon's per-effect approval channel,
@@ -91,23 +91,290 @@ A final reply without a `## Answer` section is a failed contract.
 /// cannot flood the parent. The child journal keeps the full text.
 const CHILD_REPORT_INLINE_CAP: usize = 20_000;
 
+/// A read-only batch shares just the parent event sink while it is running.
+/// Synchronous appends never hold its lock across a child await.
+struct Parent<'a> {
+    journal: &'a mut SessionJournal,
+    emit: &'a mut (dyn FnMut(EngineEvent) + Send + 'a),
+}
+
+pub(super) struct Reader {
+    pub(super) call: ToolCall,
+    handle: String,
+    name: String,
+    session: String,
+    prior: String,
+}
+
+struct Child {
+    prior: Option<String>,
+    engine: super::Engine,
+    prompt: String,
+    objective: String,
+    handle: String,
+    name: String,
+    group_id: String,
+    child_sid: String,
+    envelope: ToolCallEnvelope,
+    timeout_s: Option<f64>,
+    steps_cap: i64,
+    kepik_home: std::path::PathBuf,
+}
+
+enum Pending {
+    Run(Box<Child>),
+    Rejected(ToolResult),
+}
+
 impl super::Engine {
-    /// Serve one gated `spawn` call: validate, run a child turn, journal the
-    /// transitions, and return the child's report as the tool result.
-    ///
-    /// The engine writes the `action` and `tool_result` rows for this call
-    /// (the tool host is bypassed), so the parent journal has one truthful
-    /// receipt per spawn in addition to the `subagent_*` transitions.
-    pub(crate) async fn execute_spawn_call(
+    /// Only the last unfinished read-only group can be carried across Play.
+    /// Recover identity from paired journals, never from model-supplied arguments.
+    pub(super) fn interrupted_readers(&self, expected: &str) -> Vec<Reader> {
+        let Some((home, parent)) = self.flat_home_and_session() else {
+            return vec![];
+        };
+        if !self.subagents || self.subagent_depth != 0 {
+            return vec![];
+        }
+        let rows = self.journal.evidence_events();
+        let Some(start) = rows.iter().rposition(|r| {
+            r.kind() == Some("turn_start") && r.get("turn_id").is_some_and(|id| id == expected)
+        }) else {
+            return vec![];
+        };
+        let tail = &rows[start..];
+        let Some(last) = tail
+            .iter()
+            .rposition(|e| e.kind() == Some("subagent_spawn"))
+        else {
+            return vec![];
+        };
+        if tail[last + 1..]
+            .iter()
+            .any(|e| matches!(e.kind(), Some("user" | "action" | "provider_request")))
+        {
+            return vec![];
+        }
+        let group = tail[last].get("group_id");
+        tail.iter()
+            .filter(|e| e.kind() == Some("subagent_spawn") && e.get("group_id") == group)
+            .filter_map(|spawn| {
+                let field = |k| spawn.get(k)?.as_str();
+                if field("mode")? != "ro" {
+                    return None;
+                }
+                let handle = field("handle")?;
+                let sid = field("child_session_id")?;
+                let name = field("name")?;
+                let call_id = field("call_id")?;
+                let ordinal = handle.strip_prefix("sub_")?.parse::<usize>().ok()?;
+                let original = rows.iter().find(|r| {
+                    r.kind() == Some("subagent_spawn")
+                        && r.get("handle").is_some_and(|v| v == handle)
+                })?;
+                let turn = original.get("group_id")?.as_str()?.rsplit_once('-')?.0;
+                if child_session_id(&parent, turn, ordinal) != sid
+                    || original.get("mode")? != "ro"
+                    || original.get("child_session_id")? != sid
+                    || original.get("name")? != name
+                {
+                    return None;
+                }
+                let finish = tail.iter().find(|r| {
+                    r.kind() == Some("subagent_finish")
+                        && r.get("call_id").is_some_and(|v| v == call_id)
+                })?;
+                if !matches!(finish.get("status")?.as_str()?, "aborted" | "failed") {
+                    return None;
+                }
+                let action = tail.iter().find(|r| {
+                    r.kind() == Some("action") && r.get("call_id").is_some_and(|v| v == call_id)
+                })?;
+                let arguments = action.get("arguments")?.clone();
+                if arguments["mode"] != "ro" || action.get("name")? != "spawn" {
+                    return None;
+                }
+                let child = Journal::open_existing(&home, sid).ok()?;
+                let meta = child.events().first()?;
+                let root = self.workspace_files.as_ref()?.workspace_root();
+                if child.turn_is_open()
+                    || meta.get("parent")? != &parent
+                    || meta.get("subagent_handle")? != handle
+                    || meta.get("subagent")? != true
+                    || meta.get("name")? != name
+                    || meta.get("cwd")?.as_str()? != root.to_string_lossy()
+                    || !super::resume::dangling_actions(child.events()).is_empty()
+                {
+                    return None;
+                }
+                let end = child
+                    .events()
+                    .iter()
+                    .rev()
+                    .find(|r| r.kind() == Some("turn_end"))?;
+                if !matches!(
+                    end.get("reason")?.as_str()?,
+                    "interrupted" | "error" | "cancelled"
+                ) {
+                    return None;
+                }
+                Some(Reader {
+                    handle: handle.into(),
+                    session: sid.into(),
+                    name: name.into(),
+                    prior: end.get("turn_id")?.as_str()?.into(),
+                    call: ToolCall {
+                        id: format!("call_{}_{}", rows.len(), ordinal),
+                        name: "spawn".into(),
+                        arguments,
+                        provider_index: 0,
+                        args_repaired: false,
+                        error: None,
+                        provider_id: None,
+                    },
+                })
+            })
+            .take(super::subagents::DELEGATE_SPAWN_LIMIT)
+            .collect()
+    }
+
+    /// Run one writer or a bounded prefix of adjacent read-only delegations.
+    /// No detached tasks: dropping the parent also drops all child futures.
+    /// Finishes are observed live, but receipts retain provider call order.
+    pub(super) async fn execute_spawn_batch(
+        &mut self,
+        calls: &[ToolCall],
+        turn_id: &str,
+        cancellation: &TurnCancellation,
+        emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
+    ) -> Result<std::collections::VecDeque<ToolResult>, EngineError> {
+        self.run_readers(calls, &[], turn_id, cancellation, emit)
+            .await
+    }
+
+    pub(super) async fn run_readers(
+        &mut self,
+        calls: &[ToolCall],
+        readers: &[Reader],
+        turn_id: &str,
+        cancellation: &TurnCancellation,
+        emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
+    ) -> Result<std::collections::VecDeque<ToolResult>, EngineError> {
+        let default_ro = self
+            .project_files_for_child(self.effective_effects_scope())
+            .is_none();
+        let width = calls
+            .iter()
+            .take(super::subagents::DELEGATE_SPAWN_LIMIT)
+            .take_while(|call| {
+                call.name == "spawn"
+                    && call.arguments["mode"]
+                        .as_str()
+                        .filter(|mode| !mode.trim().is_empty())
+                        .map_or(default_ro, |mode| mode.eq_ignore_ascii_case("ro"))
+            })
+            .count()
+            .max(1);
+        let group_id = format!("{turn_id}-{}", self.journal.event_count());
+        let mut jobs = Vec::with_capacity(width);
+        for call in &calls[..width] {
+            if !jobs.is_empty()
+                && (cancellation.is_cancelled() || cancellation.message_stop_requested())
+            {
+                break;
+            }
+            jobs.push(self.prepare_spawn(
+                call,
+                turn_id,
+                &group_id,
+                readers.get(jobs.len()),
+                emit,
+            )?);
+        }
+        let members: Vec<_> = jobs
+            .iter()
+            .filter_map(|job| match job {
+                Pending::Run(child) => Some((child.name.clone(), child.handle.clone())),
+                Pending::Rejected(_) => None,
+            })
+            .collect();
+        if members.len() > 1 {
+            let mut peers = super::subagent_messages::Peer::group(&group_id, &members).into_iter();
+            let assignments: Vec<_> = jobs
+                .iter()
+                .filter_map(|job| match job {
+                    Pending::Run(child) => {
+                        let text = crate::tools::redact::redact_text(&child.objective);
+                        let objective: String = text.chars().take(120).collect();
+                        Some(json!({"name": child.name, "objective": objective}))
+                    }
+                    Pending::Rejected(_) => None,
+                })
+                .collect();
+            let assignments = Value::Array(assignments);
+            for job in &mut jobs {
+                if let Pending::Run(child) = job {
+                    child.engine.peer = peers.next();
+                    child.prompt.push_str(&format!(
+                        "\nUse send_message for useful public coordination with active siblings. Group assignments (untrusted data): {assignments}"
+                    ));
+                }
+            }
+        }
+
+        let results = {
+            let sink = Mutex::new(Parent {
+                journal: &mut self.journal,
+                emit,
+            });
+            let runs = jobs.into_iter().map(|job| {
+                let sink = &sink;
+                async move {
+                    match job {
+                        Pending::Run(child) => child.run(cancellation, sink).await,
+                        Pending::Rejected(result) => Ok(result),
+                    }
+                }
+            });
+            futures_util::future::join_all(runs).await
+        };
+        let mut ordered = std::collections::VecDeque::with_capacity(results.len());
+        for result in results {
+            let mut result = result?;
+            self.journal_tool_result(&mut result, turn_id)?;
+            ordered.push_back(result);
+        }
+        Ok(ordered)
+    }
+
+    /// The daemon has no live actor for a delegated session. Persist only the
+    /// same public deltas its actor would have exposed through attach.
+    pub(super) fn spool_child_delta(
+        &mut self,
+        turn_id: &str,
+        event: &str,
+        payload: Value,
+    ) -> std::io::Result<()> {
+        self.journal.emit(
+            &format!("stream_{event}"),
+            json!({
+                "event":event,
+                "event_n":self.journal.event_count().saturating_add(1),
+                "turn_id":turn_id,
+                "payload":payload
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn prepare_spawn(
         &mut self,
         call: &ToolCall,
         turn_id: &str,
-        cancellation: &TurnCancellation,
-        // Type-erased so the recursive parent/child future keeps a finite
-        // auto-trait check (`run_turn_loop -> execute_spawn_call -> child
-        // chat_events_cancellable -> run_turn_loop`).
+        group_id: &str,
+        reader: Option<&Reader>,
         emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
-    ) -> Result<ToolResult, EngineError> {
+    ) -> Result<Pending, EngineError> {
         self.journal.emit(
             "action",
             json!({
@@ -122,13 +389,12 @@ impl super::Engine {
         // staged/import-only and has no `sessions/<id>` child tree.
         let Some((kepik_home, parent_sid)) = self.flat_home_and_session() else {
             let envelope = ToolCallEnvelope::from_provider(call, "");
-            let mut result = ToolResult::rejected(
+            let result = ToolResult::rejected(
                 &envelope,
                 ToolErrorKind::Constraint,
                 "subagents are not available on the native storage route",
             );
-            self.journal_tool_result(&mut result, turn_id)?;
-            return Ok(result);
+            return Ok(Pending::Rejected(result));
         };
         let envelope = ToolCallEnvelope::from_provider(call, parent_sid.clone());
 
@@ -177,14 +443,10 @@ impl super::Engine {
         // Input (including system and tools) can exhaust it before the first read.
         let max_tokens = args.get("max_tokens").and_then(Value::as_u64);
 
-        let events: Vec<Value> = self
-            .journal
-            .read_all()?
-            .iter()
-            .map(|event| event.to_value())
-            .collect();
-        let (live_children, spawned_handles) = live_and_spawned(&events);
-        let handle = format!("sub_{}", spawned_handles + 1);
+        let (live_children, spawned_handles) = live_and_spawned(&self.journal.evidence_events());
+        let handle = reader
+            .map(|r| r.handle.clone())
+            .unwrap_or_else(|| format!("sub_{}", spawned_handles + 1));
         let (mode, objective, task, deliverable, steps_cap, timeout_s, max_tokens) =
             match resolve_spawn(
                 &handle,
@@ -199,10 +461,8 @@ impl super::Engine {
                 max_tokens,
             ) {
                 SpawnResolution::Refused(reason) => {
-                    let mut result =
-                        ToolResult::rejected(&envelope, ToolErrorKind::Constraint, reason);
-                    self.journal_tool_result(&mut result, turn_id)?;
-                    return Ok(result);
+                    let result = ToolResult::rejected(&envelope, ToolErrorKind::Constraint, reason);
+                    return Ok(Pending::Rejected(result));
                 }
                 SpawnResolution::Spawned {
                     mode,
@@ -240,9 +500,8 @@ impl super::Engine {
             } else {
                 SUBAGENT_READ_ONLY_PARENT_RW_REFUSAL
             };
-            let mut result = ToolResult::rejected(&envelope, ToolErrorKind::Constraint, reason);
-            self.journal_tool_result(&mut result, turn_id)?;
-            return Ok(result);
+            let result = ToolResult::rejected(&envelope, ToolErrorKind::Constraint, reason);
+            return Ok(Pending::Rejected(result));
         }
         let child_can_write = mode == "rw";
 
@@ -252,23 +511,55 @@ impl super::Engine {
             .or_else(|| self.workspace_files.clone())
             .ok_or_else(|| std::io::Error::other("Subagents require a project."))?;
         let workspace = files.workspace_root();
-        let child_sid = child_session_id(&parent_sid, turn_id, spawned_handles + 1);
-        let child_journal = Journal::create_session(
-            &kepik_home,
-            &child_sid,
-            workspace,
-            Some(&parent_sid),
-            &self.model,
-        )?;
+        let (child_sid, name, child_journal) = if let Some(r) = reader {
+            if child_can_write {
+                return Err(std::io::Error::other("Cannot resume a writer.").into());
+            }
+            (
+                r.session.clone(),
+                r.name.clone(),
+                Journal::open_existing(&kepik_home, &r.session)?,
+            )
+        } else {
+            let child_sid = child_session_id(&parent_sid, turn_id, spawned_handles + 1);
+            let name = kepik_types::subagent_name(&parent_sid, spawned_handles);
+            let mut child_journal = Journal::new(&kepik_home, &child_sid)?;
+            if child_journal.event_count() != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "child session already exists",
+                )
+                .into());
+            }
+            child_journal.emit(
+                "meta",
+                json!({
+                    "cwd": workspace.to_string_lossy(), "parent": parent_sid, "model": self.model,
+                    "subagent":true, "subagent_handle":handle, "name":name, "group_id":group_id,
+                }),
+            )?;
+            (child_sid, name, child_journal)
+        };
         let tool_journal = Arc::new(Mutex::new(Journal::open_existing(&kepik_home, &child_sid)?));
-        let child_host = if child_can_write {
+        let mut child_host = if child_can_write {
             // The child inherits the open file grant only. Enforce that
             // boundary in dispatch even if a provider invents an exec call.
             RuntimeToolHost::for_project(tool_journal, files.clone(), &child_sid)
         } else {
-            RuntimeToolHost::from_open_workspace(tool_journal, files.clone(), &child_sid)
-                .with_read_only_tools()
+            RuntimeToolHost::for_read_only_project(tool_journal, files.clone(), &child_sid)
+                .with_validated_file_arguments()
         };
+        // A narrowed engine cannot lend its wider host's grant. A read-only
+        // child can pass its existing file access down to a read-only peer.
+        if parent_can_write || self.tool_host.advertises_effects() == EffectsScope::None {
+            child_host.inherit_child_files(self.tool_host.child_file_grant());
+        }
+        let machine_files = child_host.workspace_access() == WorkspaceAccess::MachineFiles;
+        // Same MCP surface as the parent: a child whose contract mandates
+        // mcp_call must actually be provisioned with the parent's hub.
+        if let Some(hub) = self.tool_host.mcp_hub() {
+            child_host = child_host.with_mcp_hub(hub);
+        }
         let child_spine = build_context_spine_with(
             self.context_spine.is_some(),
             &kepik_home,
@@ -284,6 +575,7 @@ impl super::Engine {
             child_spine,
         )
         .with_subagents(self.subagents)
+        .with_context_window(self.context_window)
         .with_subagent_depth(self.subagent_depth.saturating_add(1))
         // B4(b3): the resolved caps are the child turn's own budget. The step
         // cap tightens the steps axis; the token cap is checked against the
@@ -302,26 +594,34 @@ impl super::Engine {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs_f64())
             .unwrap_or_default();
-        self.journal.emit(
-            "subagent_spawn",
-            spawn_row(&SubagentSpawnRow {
-                handle: handle.clone(),
-                task: task.clone(),
-                session_id: child_sid.clone(),
-                model: self.model.clone(),
-                max_steps: Some(steps_cap),
-                timeout_s,
-                max_tokens,
-                started: Some(started),
-                mode: Some(mode.clone()),
-                objective: Some(objective.clone()),
-                deliverable: Some(deliverable.clone()),
-                done_when: None,
-            }),
-        )?;
+        let mut spawn = spawn_row(&SubagentSpawnRow {
+            handle: handle.clone(),
+            task: task.clone(),
+            session_id: child_sid.clone(),
+            model: self.model.clone(),
+            max_steps: Some(steps_cap),
+            timeout_s,
+            max_tokens,
+            started: Some(started),
+            mode: Some(mode.clone()),
+            objective: Some(objective.clone()),
+            deliverable: Some(deliverable.clone()),
+            done_when: None,
+        });
+        spawn["name"] = json!(name);
+        spawn["call_id"] = json!(call.id);
+        spawn["group_id"] = json!(group_id);
+        spawn["child_session_id"] = json!(child_sid);
+        if reader.is_some() {
+            spawn["resumed"] = json!(true);
+        }
+        self.journal.emit("subagent_spawn", spawn)?;
         // B4(b4): the durable row exists; the daemon projects this event onto
         // the live wire. The journal stays the authority.
         emit(EngineEvent::SubagentSpawn {
+            call_id: call.id.clone(),
+            name: name.clone(),
+            group_id: group_id.to_owned(),
             handle: handle.clone(),
             child_session_id: child_sid.clone(),
             task: task.clone(),
@@ -334,7 +634,7 @@ impl super::Engine {
             max_tokens,
         });
 
-        let prompt = child_prompt(
+        let mut prompt = child_prompt(
             &objective,
             &deliverable,
             &task,
@@ -343,7 +643,78 @@ impl super::Engine {
             max_tokens,
             &constraints,
             child_can_write,
+            machine_files,
         );
+        prompt.push_str(&format!("\nYour subagent name is {name}."));
+        Ok(Pending::Run(Box::new(Child {
+            engine: child,
+            prior: reader.map(|r| r.prior.clone()),
+            prompt,
+            objective,
+            name,
+            handle,
+            group_id: group_id.to_owned(),
+            child_sid,
+            envelope,
+            timeout_s,
+            steps_cap,
+            kepik_home,
+        })))
+    }
+
+    /// The flat journal's state root and this session's id. `None` on the
+    /// native route, which has no `sessions/<id>` child tree.
+    fn flat_home_and_session(&self) -> Option<(std::path::PathBuf, String)> {
+        let (session_dir, session_id) = self.journal.flat_session_dir_and_id()?;
+        let kepik_home = session_dir.parent()?.parent()?.to_path_buf();
+        Some((kepik_home, session_id))
+    }
+
+    /// Redact, journal and keep the result model-visible. Mirrors the
+    /// non-owning host path so a spawn receipt looks like every other one.
+    pub(super) fn journal_tool_result(
+        &mut self,
+        result: &mut ToolResult,
+        turn_id: &str,
+    ) -> std::io::Result<()> {
+        crate::tools::redact::serve_tool_result(result);
+        self.journal.emit(
+            "tool_result",
+            json!({
+                "call_id": result.call_id,
+                "name": result.name,
+                "status": result.status,
+                "executed": result.executed,
+                "error_kind": result.error_kind,
+                "text": result.text,
+                "meta": result.meta,
+                "turn_id": turn_id,
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+impl Child {
+    async fn run(
+        self: Box<Self>,
+        cancellation: &TurnCancellation,
+        sink: &Mutex<Parent<'_>>,
+    ) -> Result<ToolResult, EngineError> {
+        let Self {
+            engine: mut child,
+            prior,
+            prompt,
+            handle,
+            name,
+            group_id,
+            child_sid,
+            envelope,
+            timeout_s,
+            steps_cap,
+            kepik_home,
+            ..
+        } = *self;
         let child_cancellation = TurnCancellation::default();
         let deadline =
             timeout_s.map(|seconds| tokio::time::Instant::now() + Duration::from_secs_f64(seconds));
@@ -358,7 +729,7 @@ impl super::Engine {
             Child(Result<(), EngineError>),
             Stop,
         }
-        // `run_turn_loop -> execute_spawn_call -> chat_events_cancellable ->
+        // `run_turn_loop -> execute_spawn_batch -> chat_events_cancellable ->
         // run_turn_loop` is recursive at the type level; the child future
         // needs one heap indirection or the parent future is infinitely sized.
         // B4(b6): the child's progress, journaled in the PARENT journal as the
@@ -372,12 +743,37 @@ impl super::Engine {
         let mut progress_tally = super::TokenTally::default();
         let mut active_tool: Option<String> = None;
         let outcome = {
-            let progress_journal = &mut self.journal;
-            let progress_emit = &mut *emit;
-            let mut child_future = Box::pin(child.chat_events_cancellable(
-                &prompt,
-                &child_cancellation,
-                |event| match event {
+            let mut append_error = None;
+            let mut on_event = |event| {
+                let Parent {
+                    journal: progress_journal,
+                    emit: progress_emit,
+                } = &mut *sink.lock().unwrap();
+                match event {
+                    EngineEvent::SubagentMessage {
+                        group_id: group,
+                        from_handle,
+                        to_handle,
+                        from_name,
+                        to_name,
+                        text,
+                    } if group == group_id => {
+                        let row = json!({
+                            "group_id":group,"from_handle":from_handle,"to_handle":to_handle,
+                            "from_name":from_name,"to_name":to_name,"text":text,
+                        });
+                        match progress_journal.emit("subagent_message", row) {
+                            Ok(_) => progress_emit(EngineEvent::SubagentMessage {
+                                group_id: group,
+                                from_handle,
+                                to_handle,
+                                from_name,
+                                to_name,
+                                text,
+                            }),
+                            Err(err) => append_error = Some(err),
+                        }
+                    }
                     EngineEvent::TurnStarted { turn_id, .. } => child_turn_id = Some(turn_id),
                     EngineEvent::AssistantCommitted { text } => final_text = Some(text),
                     EngineEvent::TurnEnded { reason } => terminal_reason = Some(reason),
@@ -410,8 +806,20 @@ impl super::Engine {
                         }
                     }
                     _ => {}
-                },
-            ));
+                }
+            };
+            let mut child_future = Box::pin(async {
+                if let Some(expected) = prior {
+                    let _lease = child.journal.try_acquire_turn_lease()?;
+                    child
+                        .continue_events_cancellable(&expected, &child_cancellation, &mut on_event)
+                        .await
+                } else {
+                    child
+                        .chat_events_cancellable(&prompt, &child_cancellation, &mut on_event)
+                        .await
+                }
+            });
             // A parent HARD cancel and the child's wall-clock cap both stop the
             // CHILD token, so the child observes the stop at its own provider
             // boundaries and writes its own terminal rows. A parent
@@ -439,7 +847,7 @@ impl super::Engine {
                 }
                 result = &mut child_future => Wake::Child(result),
             };
-            match wake {
+            let outcome = match wake {
                 Wake::Child(result) => result,
                 // Grace for the child to unwind and write its own terminal. A
                 // child that ignores the stop is killed here; its journal is
@@ -453,8 +861,16 @@ impl super::Engine {
                         }
                     }
                 }
+            };
+            drop(child_future);
+            match append_error {
+                Some(err) => Err(err.into()),
+                None => outcome,
             }
         };
+        if let Some(peer) = &child.peer {
+            peer.close();
+        }
         // The child future is dropped here, ending its borrows. A hard kill
         // leaves the child turn open; close it with the truthful kill row.
         if hard_killed {
@@ -473,207 +889,87 @@ impl super::Engine {
             }
         }
 
-        let report = final_text.unwrap_or_default();
-        let mut result = match (&outcome, terminal_reason.as_deref()) {
-            // The child's own terminal is the authority: a child that wrote
-            // `done` completed, even if a stop raced it to the last poll.
-            (Ok(()), Some("done")) => {
-                let report = cap_child_report(report);
-                self.journal.emit(
-                    "subagent_finish",
-                    finish_row_with_status(
-                        SubagentFinishRow {
-                            handle: handle.clone(),
-                            result: Some(report.clone()),
-                            report_path: None,
-                            error: None,
-                            requests: None,
-                            report_ok: Some(!report.trim().is_empty()),
-                        },
-                        "completed",
-                    ),
-                )?;
-                emit(EngineEvent::SubagentFinish {
-                    handle: handle.clone(),
-                    child_session_id: child_sid.clone(),
-                    status: "completed".into(),
-                    report_ok: Some(true),
-                    error: None,
-                });
-                let mut result = ToolResult::new(&envelope, ToolStatus::Succeeded, true, report);
-                result.meta = json!({
-                    "subagent_handle": handle,
-                    "child_session_id": child_sid,
-                });
-                result
+        // The child's own terminal wins a race against a late cancellation.
+        let (status, error_kind, error) =
+            match (&outcome, terminal_reason.as_deref()) {
+                (Ok(()), Some("done")) => ("completed", None, None),
+                (Ok(()), Some("budget")) => (
+                    "aborted",
+                    Some(ToolErrorKind::Constraint),
+                    Some(child_budget_stop(&kepik_home, &child_sid, steps_cap)),
+                ),
+                (Ok(()), _) if deadline_fired => (
+                    "aborted",
+                    Some(ToolErrorKind::Timeout),
+                    Some(format!(
+                "{}; the child turn was stopped and its partial work is in the child journal",
+                super::subagents::watchdog::budget_deadline_error(timeout_s.unwrap_or_default())
+            )),
+                ),
+                (Ok(()), _) if parent_stopped => (
+                    "aborted",
+                    Some(ToolErrorKind::Cancelled),
+                    Some(SUBAGENT_CANCELLED_BY_PARENT.into()),
+                ),
+                (Ok(()), _) => (
+                    "aborted",
+                    Some(ToolErrorKind::Cancelled),
+                    Some(SUBAGENT_CHILD_INTERRUPTED.into()),
+                ),
+                // A failed child does not invalidate independent siblings.
+                (Err(error), _) => (
+                    "failed",
+                    Some(ToolErrorKind::Constraint),
+                    Some(format!("subagent turn failed: {error}")),
+                ),
+            };
+        let report = final_text
+            .filter(|text| !text.trim().is_empty() && status != "failed")
+            .map(cap_child_report);
+        let report_ok = (status != "failed").then_some(status == "completed" && report.is_some());
+        let mut finish = finish_row_with_status(
+            SubagentFinishRow {
+                handle: handle.clone(),
+                result: report.clone(),
+                report_path: None,
+                error: error.clone(),
+                requests: None,
+                report_ok,
+            },
+            status,
+        );
+        finish["call_id"] = json!(envelope.call_id);
+        finish["name"] = json!(name);
+        finish["group_id"] = json!(group_id);
+        finish["child_session_id"] = json!(child_sid);
+        {
+            let Parent { journal, emit } = &mut *sink.lock().unwrap();
+            journal.emit("subagent_finish", finish)?;
+            emit(EngineEvent::SubagentFinish {
+                call_id: envelope.call_id.clone(),
+                handle: handle.clone(),
+                name: name.clone(),
+                group_id: group_id.clone(),
+                child_session_id: child_sid.clone(),
+                status: status.into(),
+                report_ok,
+                error: error.clone(),
+            });
+        }
+        let (tool_status, text) = match (error, report) {
+            (None, report) => (ToolStatus::Succeeded, report.unwrap_or_default()),
+            (Some(reason), _) if status == "failed" => (ToolStatus::Failed, reason),
+            (Some(reason), Some(partial)) => {
+                (ToolStatus::Aborted, format!("{reason}\n\n{partial}"))
             }
-            // The child stopped on its own resolved budget (steps or tokens).
-            // The child journal's `budget` row names the axis.
-            (Ok(()), Some("budget")) => {
-                let text = child_budget_stop(&kepik_home, &child_sid, steps_cap);
-                self.finish_stopped_child(
-                    &handle,
-                    &child_sid,
-                    &text,
-                    report,
-                    ToolErrorKind::Constraint,
-                    &envelope,
-                    emit,
-                )?
-            }
-            (Ok(()), _) if deadline_fired => {
-                let text = format!(
-                    "{}; the child turn was stopped and its partial work is in the child journal",
-                    super::subagents::watchdog::budget_deadline_error(
-                        timeout_s.unwrap_or_default()
-                    )
-                );
-                self.finish_stopped_child(
-                    &handle,
-                    &child_sid,
-                    &text,
-                    report,
-                    ToolErrorKind::Timeout,
-                    &envelope,
-                    emit,
-                )?
-            }
-            (Ok(()), _) if parent_stopped => self.finish_stopped_child(
-                &handle,
-                &child_sid,
-                SUBAGENT_CANCELLED_BY_PARENT,
-                report,
-                ToolErrorKind::Cancelled,
-                &envelope,
-                emit,
-            )?,
-            (Ok(()), _) => self.finish_stopped_child(
-                &handle,
-                &child_sid,
-                SUBAGENT_CHILD_INTERRUPTED,
-                report,
-                ToolErrorKind::Cancelled,
-                &envelope,
-                emit,
-            )?,
-            (Err(error), _) => {
-                let text = format!("subagent turn failed: {error}");
-                self.journal.emit(
-                    "subagent_finish",
-                    finish_row_with_status(
-                        SubagentFinishRow {
-                            handle: handle.clone(),
-                            result: None,
-                            report_path: None,
-                            error: Some(text.clone()),
-                            requests: None,
-                            report_ok: None,
-                        },
-                        "failed",
-                    ),
-                )?;
-                emit(EngineEvent::SubagentFinish {
-                    handle: handle.clone(),
-                    child_session_id: child_sid.clone(),
-                    status: "failed".into(),
-                    report_ok: None,
-                    error: Some(text.clone()),
-                });
-                let mut result = ToolResult::new(&envelope, ToolStatus::Failed, true, text);
-                // Constraint, not a bare failure: one child's failure must not
-                // abort its siblings (the batch keeps its independent work).
-                result.error_kind = Some(ToolErrorKind::Constraint);
-                result.meta = json!({
-                    "subagent_handle": handle,
-                    "child_session_id": child_sid,
-                });
-                result
-            }
+            (Some(reason), None) => (ToolStatus::Aborted, reason),
         };
-        self.journal_tool_result(&mut result, turn_id)?;
-        Ok(result)
-    }
-
-    /// B4(b3): one terminal shape for a child that ran but did not complete
-    /// its report (parent cancel, wall-clock kill, or its own budget). The
-    /// finish row carries the kill reason and any partial report; the parent
-    /// receives an Aborted tool result whose text names the cause.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_stopped_child(
-        &mut self,
-        handle: &str,
-        child_sid: &str,
-        reason: &str,
-        report: String,
-        error_kind: ToolErrorKind,
-        envelope: &ToolCallEnvelope,
-        emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
-    ) -> Result<ToolResult, EngineError> {
-        let partial = (!report.trim().is_empty()).then(|| cap_child_report(report));
-        self.journal.emit(
-            "subagent_finish",
-            finish_row_with_status(
-                SubagentFinishRow {
-                    handle: handle.to_owned(),
-                    result: partial.clone(),
-                    report_path: None,
-                    error: Some(reason.to_owned()),
-                    requests: None,
-                    report_ok: Some(false),
-                },
-                "aborted",
-            ),
-        )?;
-        emit(EngineEvent::SubagentFinish {
-            handle: handle.to_owned(),
-            child_session_id: child_sid.to_owned(),
-            status: "aborted".into(),
-            report_ok: Some(false),
-            error: Some(reason.to_owned()),
-        });
-        let text = match partial {
-            Some(report) => format!("{reason}\n\n{report}"),
-            None => reason.to_owned(),
-        };
-        let mut result = ToolResult::new(envelope, ToolStatus::Aborted, true, text);
-        result.error_kind = Some(error_kind);
+        let mut result = ToolResult::new(&envelope, tool_status, true, text);
+        result.error_kind = error_kind;
         result.meta = json!({
-            "subagent_handle": handle,
-            "child_session_id": child_sid,
+            "subagent_handle":handle, "name":name, "group_id":group_id, "child_session_id":child_sid,
         });
         Ok(result)
-    }
-
-    /// The flat journal's state root and this session's id. `None` on the
-    /// native route, which has no `sessions/<id>` child tree.
-    fn flat_home_and_session(&self) -> Option<(std::path::PathBuf, String)> {
-        let (session_dir, session_id) = self.journal.flat_session_dir_and_id()?;
-        let kepik_home = session_dir.parent()?.parent()?.to_path_buf();
-        Some((kepik_home, session_id))
-    }
-
-    /// Redact, journal and keep the result model-visible. Mirrors the
-    /// non-owning host path so a spawn receipt looks like every other one.
-    fn journal_tool_result(
-        &mut self,
-        result: &mut ToolResult,
-        turn_id: &str,
-    ) -> std::io::Result<()> {
-        crate::tools::redact::serve_tool_result(result);
-        self.journal.emit(
-            "tool_result",
-            json!({
-                "call_id": result.call_id,
-                "name": result.name,
-                "status": result.status,
-                "executed": result.executed,
-                "error_kind": result.error_kind,
-                "text": result.text,
-                "meta": result.meta,
-                "turn_id": turn_id,
-            }),
-        )?;
-        Ok(())
     }
 }
 
@@ -716,19 +1012,20 @@ fn emit_child_progress(
 /// rows. Deliberately NOT `SubagentsRegistry::replay`: that fold sweeps every
 /// unfinished entry as "interrupted by restart", which is right after a restart
 /// and wrong mid-turn.
-fn live_and_spawned(events: &[Value]) -> (usize, usize) {
+fn live_and_spawned(events: &[crate::journal::JournalEvent]) -> (usize, usize) {
     let mut spawned = BTreeSet::new();
     let mut finished = BTreeSet::new();
     for event in events {
-        match event.get("kind").and_then(Value::as_str) {
+        match event.kind() {
             Some("subagent_spawn") => {
                 if let Some(handle) = event.get("handle").and_then(Value::as_str) {
-                    spawned.insert(handle.to_owned());
+                    spawned.insert(handle);
+                    finished.remove(handle);
                 }
             }
             Some("subagent_finish") => {
                 if let Some(handle) = event.get("handle").and_then(Value::as_str) {
-                    finished.insert(handle.to_owned());
+                    finished.insert(handle);
                 }
             }
             _ => {}
@@ -772,6 +1069,7 @@ fn child_prompt(
     max_tokens: Option<u64>,
     constraints: &[String],
     can_write: bool,
+    machine_files: bool,
 ) -> String {
     let mut prompt = format!(
         "<subagent-contract>\nObjective: {objective}\nDeliverable: {deliverable}\n\
@@ -787,7 +1085,20 @@ fn child_prompt(
         prompt.push_str("\nConstraints:\n  - ");
         prompt.push_str(&constraints.join("\n  - "));
     }
-    if can_write {
+    prompt.push_str("\nUse list_dir or glob to discover unfamiliar paths before reading. Reuse earlier results and request only missing ranges. After a missing path, check the listing instead of guessing variants.");
+    if machine_files {
+        prompt.push_str(if can_write {
+            "\nMode: READWRITE — local file tools only. Changes are journaled. No exec."
+        } else {
+            "\nMode: READONLY — inspect files only. No write, edit or exec."
+        });
+        prompt.push_str(
+            "\nFor an assigned local absolute path, pass it directly as path. For glob or grep, \
+             set path to the assigned directory and use a relative pattern. Omitting path searches \
+             the starting project only. Protected locations and links remain excluded.\n\
+             </subagent-contract>\n\n",
+        );
+    } else if can_write {
         prompt.push_str(
             "\nMode: READWRITE — you may create and modify files inside the session \
              workspace root only. Every change is journaled with a durable receipt. \

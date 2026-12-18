@@ -14,8 +14,9 @@ use kepik_core::engine::planned_main_request_effort;
 use kepik_core::provider::{ChatMessage, ProviderClient, ProviderEvent, ToolCall};
 use kepik_core::recovery::unverified_mutation_result_sequences;
 use kepik_core::tools::approval::ApprovalContext;
-use kepik_core::tools::registry::{builtin_descriptors_with, EffectsScope, ToolGates};
+use kepik_core::tools::registry::{builtin_descriptors_for_access, EffectsScope, ToolGates};
 use kepik_core::tools::scratch_cas::{ScratchLimits, SessionScratch};
+use kepik_core::tools::WorkspaceAccess;
 use kepik_core::tools::{PolicyContext, ToolErrorKind, ToolHost};
 use kepik_core::{
     recover_events, ApprovalBroker, ApprovalDecision, Engine, EngineEvent, FsTool, Journal,
@@ -87,6 +88,7 @@ pub(crate) const NOT_ATTACHED_CODE: &str = "not_attached";
 /// attached to the target session.
 pub(crate) const SESSION_MUTATING_METHODS: &[&str] = &[
     "chat",
+    "override_refusal",
     "fork_at_turn",
     "edit_turn",
     "queue",
@@ -103,6 +105,9 @@ pub(crate) const SESSION_MUTATING_METHODS: &[&str] = &[
     "subagent_progress",
     "subagent_report",
 ];
+/// Monotonic component of one-shot override submission ids minted by the
+/// daemon and deduplicated inside the session actor.
+static OVERRIDE_SUBMISSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const SWARM_RPC_METHODS: &[&str] = &[
     "subagent_spawn",
     "subagent_steer",
@@ -113,6 +118,7 @@ pub(crate) const READ_ONLY_SLICE_CODE: &str = "read_only_slice";
 
 mod reasoning;
 mod settings;
+mod subagent_thread;
 #[derive(Clone)]
 pub struct Daemon {
     settings: Arc<settings::Settings>,
@@ -648,7 +654,7 @@ impl Daemon {
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
         config.validate_chat_scope()?;
         std::fs::create_dir_all(config.kepik_home.join("sessions"))?;
-        let mcp_hub = if config.folderless {
+        let mcp_hub = if config.folderless || config.paired_read_only() {
             None
         } else {
             McpHttpHub::from_kepik_home(&config.kepik_home)
@@ -923,7 +929,8 @@ impl Daemon {
     }
 
     pub async fn handle_request(&self, request: RpcRequest) -> RpcResponse {
-        self.handle_request_from_socket(request, None, None).await
+        self.handle_request_from_socket(request, None, None, &mut None)
+            .await
     }
 
     #[cfg(test)]
@@ -977,6 +984,7 @@ impl Daemon {
         request: RpcRequest,
         connection_id: Option<u64>,
         accepted_replay: Option<&ReplayBatch>,
+        thread_root: &mut Option<Journal>,
     ) -> RpcResponse {
         #[cfg(test)]
         if let Some(response) = self.refuse_preview_rpc(&request) {
@@ -993,7 +1001,10 @@ impl Daemon {
                 "synthetic replay refusal",
             );
         }
-        if self.config.folderless && SWARM_RPC_METHODS.contains(&request.method.as_str()) {
+        if self.config.folderless
+            && (SWARM_RPC_METHODS.contains(&request.method.as_str())
+                || request.method == "subagent_thread")
+        {
             return RpcResponse::failure(&request, "no_project", "Subagents require a project.");
         }
         if SWARM_RPC_METHODS.contains(&request.method.as_str()) {
@@ -1015,6 +1026,22 @@ impl Daemon {
             return self.handle_swarm_request(&request).await;
         }
         match request.method.as_str() {
+            "subagent_thread" => {
+                let Some(root) = connection_id.and_then(|id| self.connections.attached_session(id))
+                else {
+                    return RpcResponse::failure(
+                        &request,
+                        NOT_ATTACHED_CODE,
+                        "Attach to the parent conversation first.",
+                    );
+                };
+                match self.subagent_thread(&root, &request.params, thread_root) {
+                    Ok(result) => RpcResponse::ok(&request, result),
+                    Err(error) => {
+                        RpcResponse::failure(&request, "subagent_thread", error.to_string())
+                    }
+                }
+            }
             "settings" => match self.settings_request(&request.params).await {
                 Ok(result) => RpcResponse::ok(&request, result),
                 Err(error) => RpcResponse::failure(&request, "settings", error.to_string()),
@@ -1161,6 +1188,10 @@ impl Daemon {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err(error) => RpcResponse::failure(&request, "chat", error.to_string()),
             },
+            "override_refusal" => match self.override_refusal(&request.params).await {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err(error) => RpcResponse::failure(&request, "override_refusal", error.to_string()),
+            },
             "queue" => match self.queue(&request.params).await {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err(error) => RpcResponse::failure(&request, "queue", error.to_string()),
@@ -1252,7 +1283,7 @@ impl Daemon {
     /// scoped tool host and the `capabilities` report read this value, so
     /// advertisement and construction cannot drift apart.
     pub(crate) fn effects_capabilities(&self) -> EffectsCapabilities {
-        EffectsCapabilities::for_posture(self.config.effects)
+        EffectsCapabilities::for_posture(self.config.effects, self.config.sandbox_exec_net())
     }
 
     pub(crate) fn composer_metadata<'a>(
@@ -1460,35 +1491,45 @@ impl Daemon {
                 .is_some()
         });
         let capabilities = if controller {
-            EffectsCapabilities::for_posture(EffectsPosture::Off)
+            EffectsCapabilities::for_posture(EffectsPosture::Off, kepik_core::NetworkMode::Isolated)
         } else {
             capabilities
         };
         let mutating = capabilities.is_mutating();
         let project = capabilities.posture() == EffectsPosture::Project;
+        let machine = capabilities.posture() == EffectsPosture::Machine;
         let read_only = !controller && self.config.read_only_slice && !mutating;
-        // In `off` the report keeps the full quarantined descriptor catalog so
-        // clients can show what exists but is withheld. In `read` the daemon
-        // advertises and executes `read` only. In `staged` and `project` it
-        // reads the canonical `EffectsScope::WriteEdit` descriptors and retains
-        // only the verified host capability set (`{read, edit, write}`).
-        // The subagent gate is resolved once at startup. It changes only the
-        // model-facing catalog: with it OFF `spawn` is absent everywhere; with
-        // it ON `spawn` is listed as a build capability and, in a live tool
-        // posture, as enabled (the host refuses the call until the executor
-        // slice lands).
+        // Keep the quarantined catalog for standalone diagnostics. Paired
+        // clients must see only the actual scope of this conversation.
+        let paired_read_only = read_only && self.config.paired_read_only();
         let gates = ToolGates {
             subagents: self.config.subagents,
         };
-        let mut tools = builtin_descriptors_with(capabilities.scope(), gates);
+        let access = self.config.workspace_access();
+        let mut tools = builtin_descriptors_for_access(
+            capabilities.scope(),
+            gates,
+            self.config.sandbox_exec_net(),
+            access,
+        );
+        let command_root = if !capabilities.allows("exec") {
+            "off"
+        } else {
+            access.command_root()
+        };
         if self.config.folderless {
             tools.clear();
+        } else if paired_read_only {
+            tools.retain(|tool| tool.available && EffectsScope::None.admits(tool));
         } else if mutating {
             tools.retain(|descriptor| {
                 capabilities.allows(&descriptor.name) || descriptor.name == "spawn"
             });
         }
-        let mut enabled_tools: Vec<&str> = if read_only {
+        // Mirror the same observation tools the engine sends to the provider.
+        let mut enabled_tools: Vec<&str> = if paired_read_only {
+            vec!["read", "glob", "grep", "list_dir"]
+        } else if read_only {
             vec!["read"]
         } else {
             capabilities.enabled_tools().to_vec()
@@ -1512,18 +1553,16 @@ impl Daemon {
         };
         json!({
             "folderless": self.config.folderless,
+            "subagents_enabled": gates.subagents,
+            "context_spine": self.config.context_spine,
             "tools": tools,
             "approval_timeout_s": self.config.approval_timeout_secs(),
             "effects_posture": capabilities.posture().as_str(),
             "tools_posture": tools_posture,
             "enabled_tools": enabled_tools,
             "approval_required_tools": capabilities.approval_required_tools(),
-            "effect_families": capabilities.effect_families(),
-            "effects_workspace": self
-                .config
-                .effects_workspace
-                .as_deref()
-                .map(|path| path.to_string_lossy().into_owned()),
+            "effect_families": capabilities.effect_families(access),
+            "effects_workspace": self.config.effects_workspace_report(),
             "effects_ready": mutating && scoped_effects_host_installable(),
             "effects_blocked_reason": if mutating && !scoped_effects_host_installable() {
                 Some(STAGED_EFFECTS_BLOCKED_REASON)
@@ -1537,7 +1576,12 @@ impl Daemon {
                 "kind": self.config.sandbox_status().kind,
                 "available": self.config.sandbox_status().available,
                 "network": self.config.sandbox_exec_net(),
-                "reason": "daemon effects remain quarantined until M6 gates pass",
+                "command_root": command_root,
+                "reason": match command_root {
+                    "machine" => "Bounded commands start in the project and may access other local folders",
+                    "project" => "Bounded commands have project file access",
+                    _ => "No command capability granted",
+                },
                 "status_reason": self.config.sandbox_status().reason,
             },
             "mcp": {
@@ -1563,14 +1607,36 @@ impl Daemon {
                 "Chat without a project. No file or tool access."
             } else if project && !capabilities.allows("exec") {
                 "project effects: rooted discovery, read, edit and write without per-command approval. Shell execution requires an isolated backend."
+            } else if machine {
+                match command_root {
+                    "machine" => "File tools and sandboxed commands can access local folders beyond the project. Relative paths start in the project.",
+                    "project" => "File tools accept absolute local paths. Commands stay in the project sandbox.",
+                    _ => "File tools accept absolute local paths. Commands are unavailable.",
+                }
             } else if project {
-                "project effects: rooted discovery, read, edit, write, and bounded bubblewrap-confined exec without per-command approval; network and outside paths are refused"
+                if self.config.sandbox_exec_net() == kepik_core::NetworkMode::Full {
+                    "project effects: rooted discovery, read, edit, write, and bounded sandboxed exec without per-command approval; network is enabled by operator configuration, outside paths are refused"
+                } else {
+                    "project effects: rooted discovery, read, edit, write, and bounded sandboxed exec without per-command approval; network and outside paths are refused"
+                }
+            } else if read_only {
+                "Read, list and search in the project only. No edits or commands."
             } else if mutating {
                 "staged effects: only read, edit, and write inside the disposable workspace; every write/edit requires approval"
             } else {
                 "M6 security gate not complete"
             },
         })
+    }
+
+    // Explicit inspection of a child must never promote it to a conversation.
+    fn remember_conversation(&self, summary: SessionSummary, meta: &Map<String, Value>) {
+        if !subagent_thread::is_child(&summary.session_id, meta) {
+            self.sessions
+                .write()
+                .expect("daemon session registry lock poisoned")
+                .insert(summary.session_id.clone(), summary);
+        }
     }
 
     fn sessions(&self) -> Vec<SessionSummary> {
@@ -1598,6 +1664,9 @@ impl Daemon {
                 }
                 if let Ok(journal) = self.open_client_journal(&session_id) {
                     let meta = journal.meta();
+                    if subagent_thread::is_child(&session_id, &meta) {
+                        continue;
+                    }
                     sessions.push(summary_from_journal(&session_id, &journal, &meta));
                 }
             }
@@ -1757,16 +1826,13 @@ impl Daemon {
         let unverified = unverified_mutation_result_sequences(&events);
         let replay = journal_replay(session_id, &events, since_event_n, &unverified, false);
         let context = current_context_projection(&events);
-        self.sessions
-            .write()
-            .expect("daemon session registry lock poisoned")
-            .insert(
-                session_id.to_owned(),
-                SessionSummary {
-                    running: running_now,
-                    ..summary.clone()
-                },
-            );
+        self.remember_conversation(
+            SessionSummary {
+                running: running_now,
+                ..summary.clone()
+            },
+            &meta,
+        );
         let live_tail = if running_now || recovery_required {
             // Spool rows share the exact durable prefix with replay/context.
             // The RAM tail can contain frames published AFTER `read_all()`;
@@ -1824,6 +1890,13 @@ impl Daemon {
         result["reasoning"] = reasoning;
         result["session"]["folderless"] = json!(self.config.folderless);
         result["connection_name"] = json!(self.settings.label(&meta));
+        if let Some(provider) = meta
+            .get("connection")
+            .and_then(Value::as_str)
+            .filter(|id| id.starts_with("custom-"))
+        {
+            result["custom_provider_id"] = json!(provider);
+        }
         result["turn_steps"] = json!(self.settings.steps());
         result["active_objective"] = serde_json::to_value(&active_objective).unwrap_or(Value::Null);
         result["objective_reconciliations"] =
@@ -2009,11 +2082,15 @@ impl Daemon {
             let (ack_tx, ack_rx) = oneshot::channel();
             if handle
                 .tx
-                .send(SessionActorCommand::Shutdown { ack: ack_tx })
+                .send(SessionActorCommand::ShutdownIfIdle { ack: ack_tx })
                 .await
-                .is_ok()
+                .is_err()
+                || ack_rx.await != Ok(true)
             {
-                let _ = ack_rx.await;
+                return Err((
+                    "turn_in_progress",
+                    format!("cannot confirm that session '{session_id}' is idle"),
+                ));
             }
             self.remove_actor_if_generation(session_id, handle.generation);
         }
@@ -2192,17 +2269,15 @@ impl Daemon {
             .expect("event sequence lock poisoned")
             .insert(session_id.to_owned(), last_event_n);
         self.rebuild_pending_gates(session_id, &remaining);
-        let summary = summary_from_journal(session_id, &journal, &journal.meta());
-        self.sessions
-            .write()
-            .expect("daemon session registry lock poisoned")
-            .insert(
-                session_id.to_owned(),
-                SessionSummary {
-                    running: false,
-                    ..summary
-                },
-            );
+        let meta = journal.meta();
+        let summary = summary_from_journal(session_id, &journal, &meta);
+        self.remember_conversation(
+            SessionSummary {
+                running: false,
+                ..summary
+            },
+            &meta,
+        );
         Ok(TurnTruncateOutcome {
             removed_turns,
             remaining_events: remaining.len(),
@@ -2403,6 +2478,9 @@ impl Daemon {
         let (mut sink, mut source) = socket.split();
         let mut event_rx = self.event_tx.subscribe();
         let mut attached_session: Option<String> = None;
+        // Keep at most one read projection for active child inspection on
+        // this socket. Even an idle inspector releases it at the next ping.
+        let mut thread_root = None;
         // Transport sequence of the newest broadcast event this socket
         // actually forwarded. Reported in the resync marker as diagnostics;
         // it is NOT a journal cursor and replay recovery never uses it.
@@ -2412,6 +2490,9 @@ impl Daemon {
         // Off-loop `models` requests (provider catalog fetches). Aborted when
         // the connection ends so they cannot hold the writer open.
         let mut model_requests = tokio::task::JoinSet::new();
+        // Only this socket can cancel its own catalog and interactive sign-in work.
+        let mut picker_stops =
+            std::collections::HashMap::<u64, oneshot::Sender<oneshot::Sender<()>>>::new();
         let mut library_requests = tokio::task::JoinSet::new();
         let mut heartbeat = tokio::time::interval(PING_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2467,6 +2548,19 @@ impl Daemon {
                             // req_id correlation makes out-of-order replies
                             // safe. This path never touches attach state.
                             if matches!(request_method.as_str(),"models"|"settings") {
+                                picker_stops.retain(|_, stop| !stop.is_closed());
+                                if request_method == "settings" && request.params["op"] == "cancel_pending" {
+                                    if let Some(stop) = request.params["request_id"].as_u64().and_then(|id| picker_stops.remove(&id)) {
+                                        let (done, wait) = oneshot::channel();
+                                        if stop.send(done).is_ok() {
+                                            let _ = wait.await;
+                                        }
+                                    }
+                                    let reply = RpcResponse::ok(&request, json!({}));
+                                    let frame = serde_json::to_string(&ServerFrame::response(reply)).map_err(io::Error::other)?;
+                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                    continue;
+                                }
                                 let (requests, limit, code, message) =
                                     if request_method == "settings" && request.params["op"] == "library" {
                                         (&mut library_requests, MAX_INFLIGHT_LIBRARY_REQUESTS,
@@ -2487,8 +2581,30 @@ impl Daemon {
                                 }
                                 let daemon = self.clone();
                                 let outgoing = outgoing_tx.clone();
+                                let cancellable = request_method == "models" || (matches!(request.params["op"].as_str(),Some("connect" | "add_account" | "preview_provider")) && !matches!(request.params["provider"].as_str(),Some("logout"|"forget_router")));
+                                let stop = request.correlation_id().and_then(Value::as_u64).filter(|_|cancellable).map(|id| {
+                                    let (send, receive) = oneshot::channel();
+                                    picker_stops.insert(id,send);
+                                    receive
+                                });
                                 requests.spawn(async move {
-                                    let response = daemon.handle_request(request).await;
+                                    let response = if let Some(stop) = stop {
+                                        let cancelled = RpcResponse::failure(&request, "cancelled","Request cancelled.");
+                                        let outcome = tokio::select! {
+                                            biased;
+                                            done = stop => Err(done),
+                                            result = daemon.handle_request(request) => Ok(result),
+                                        };
+                                        // The losing future, including the settings lock and
+                                        // login listener, has been dropped before acknowledging.
+                                        match outcome {
+                                            Ok(response) => response,
+                                            Err(done) => {
+                                                if let Ok(done) = done { let _ = done.send(()); }
+                                                cancelled
+                                            }
+                                        }
+                                    } else {daemon.handle_request(request).await};
                                     if let Ok(frame) = serde_json::to_string(&ServerFrame::response(response)) {
                                         // A closed or stalled client is handled
                                         // by the main loop and writer.
@@ -2557,7 +2673,7 @@ impl Daemon {
 
                             let replay_batch = replay_batch.and_then(Result::ok);
                             let response = self
-                                .handle_request_from_socket(request, Some(connection_id), replay_batch.as_ref())
+                                .handle_request_from_socket(request, Some(connection_id), replay_batch.as_ref(), &mut thread_root)
                                 .await;
                             // Dispatch refusal authorizes neither membership nor retained frames.
                             let replay_batch = replay_batch.filter(|_| response.error.is_none());
@@ -2600,6 +2716,7 @@ impl Daemon {
                                 connection_guard.registration.attach(attached_session.clone());
                             }
                             if previous_session != attached_session {
+                                thread_root = None;
                                 if let Some(previous) = previous_session {
                                     self.release_subagents_if_orphaned(&previous, "client_detach").await;
                                 }
@@ -2713,6 +2830,7 @@ impl Daemon {
                     }
                 }
                 _ = heartbeat.tick() => {
+                    thread_root = None;
                     enqueue_socket_message(&outgoing_tx, Message::Ping(Vec::new())).await?;
                 }
                 Some(_) = model_requests.join_next(), if !model_requests.is_empty() => {}
@@ -3265,10 +3383,200 @@ impl Daemon {
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("chat requires text"))?
             .to_owned();
+        if params["continue_turn"] == true {
+            let target = validate_override_turn_id(params["turn_id"].as_str().unwrap_or_default())?;
+            if !prompt.is_empty()
+                || self.config.deepthink_enabled()
+                || params.as_object().is_none_or(|o| {
+                    o.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "text" | "turn_id" | "session_id" | "continue_turn"
+                        )
+                    })
+                })
+            {
+                return Err(invalid(
+                    "Continuation needs a stopped turn and no new text.",
+                ));
+            }
+            return self
+                .send_actor_chat(&session_id, prompt, None, Some(target.to_owned()), None)
+                .await;
+        }
         if prompt.is_empty() {
             return Err(invalid("chat text is empty"));
         }
-        self.send_actor_chat(&session_id, prompt).await
+        self.send_actor_chat(&session_id, prompt, None, None, None)
+            .await
+    }
+
+    /// M-06 manual lane: re-ask the SAME session with an explicit operator
+    /// directive over the ordinary chat path. No model output is classified
+    /// here, and no false-positive detector can spend a request: only an
+    /// operator click on the Desktop action reaches this RPC. The required
+    /// `turn_id` targets one closed turn and is never rewritten in the
+    /// journal; the actor revalidates it before admission.
+    ///
+    /// Validation is strict: `turn_id` must have the engine's
+    /// `turn_<32 hex>` shape and name the latest uniquely closed turn in
+    /// this session's journal, reusing the fork boundary lookup.
+    /// Malformed, stale, cross-session, or open-turn ids are refused
+    /// before anything is journaled.
+    async fn override_refusal(&self, params: &Value) -> io::Result<Value> {
+        let session_id = session_id_from(params, "override_refusal")?.to_owned();
+        // Optional operator-chosen model switch, applied atomically by
+        // the actor before the chat starts (same refusal as `model`:
+        // pinned sessions refuse). Validated before anything journals.
+        let model: Option<String> = match params.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let model = raw.trim();
+                if model.is_empty() {
+                    return Err(invalid("override_refusal model must be non-empty"));
+                }
+                require_real_model(Some(model))?;
+                Some(model.to_owned())
+            }
+            Some(other) => {
+                return Err(invalid(format!(
+                    "override_refusal model must be a string; got {other}"
+                )))
+            }
+        };
+        if model.is_some()
+            && self
+                .open_client_journal(&session_id)?
+                .meta()
+                .contains_key("connection")
+        {
+            return Err(invalid(
+                "This model is pinned. Use /connect for a fresh session.",
+            ));
+        }
+        let note: Option<String> = match params.get("note") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let note = raw.trim();
+                if note.is_empty() || note.chars().count() > 4000 {
+                    return Err(invalid("override_refusal note must be 1..4000 chars"));
+                }
+                Some(note.to_owned())
+            }
+            Some(other) => {
+                return Err(invalid(format!(
+                    "override_refusal note must be a string; got {other}"
+                )))
+            }
+        };
+        // The target turn is mandatory: without it none of the
+        // latest-closed/dedupe safeguards can apply, and an attached
+        // client could spend unbounded generic directives.
+        let id = match params.get("turn_id") {
+            Some(Value::String(id)) => validate_override_turn_id(id)?,
+            _ => {
+                return Err(invalid(
+                    "override_refusal requires turn_id naming the latest closed turn",
+                ))
+            }
+        };
+        let mut excerpt: Option<String> = None;
+        {
+            if self.is_session_running(&session_id) {
+                return Err(invalid(
+                    "override_refusal cannot target a turn while a turn is in progress",
+                ));
+            }
+            let mut journal = self.open_client_journal(&session_id)?;
+            journal.refresh()?;
+            if journal.turn_is_open() {
+                return Err(invalid(
+                    "override_refusal cannot target a turn while a turn is open",
+                ));
+            }
+            let events = journal.read_all()?;
+            let boundary = json!({"turn_id": id, "boundary": "after"});
+            let after =
+                message_boundary(&events, &boundary).map_err(|(_, message)| invalid(message))?;
+            // The directive claims "continue the previous turn": only
+            // true when the target IS the latest closed turn.
+            let last_closed = events
+                .iter()
+                .rev()
+                .find(|event| event.kind() == Some("turn_end"))
+                .and_then(|event| event.get("turn_id").and_then(Value::as_str));
+            if last_closed != Some(id) {
+                return Err(invalid(
+                    "override_refusal must target the latest closed turn",
+                ));
+            }
+            // One override per target turn is enforced structurally:
+            // after the directive turn starts, the target is no longer
+            // latest-closed (and any re-click while it runs is refused
+            // as in-progress above), so no free-text stamp scan is
+            // needed — such a scan could false-fire on ordinary user
+            // text that merely ends with the stamp literal.
+            // Excerpt: the targeted turn's opening user text (previous
+            // directives inside the turn are skipped so directives
+            // never nest), bounded head+tail.
+            let start = events.iter().position(|event| {
+                event.kind() == Some("turn_start")
+                    && event.get("turn_id").and_then(Value::as_str) == Some(id)
+            });
+            if let Some(start) = start {
+                let opening = events[start..after]
+                    .iter()
+                    .filter(|event| event.kind() == Some("user"))
+                    .filter_map(|event| event.get("text").and_then(Value::as_str))
+                    .find(|text| !text.starts_with("<operator-override>"))
+                    .or_else(|| {
+                        // Chained override: the targeted turn is itself a
+                        // directive turn. Walk back to the most recent
+                        // ordinary operator request before it.
+                        events[..start]
+                            .iter()
+                            .rev()
+                            .filter(|event| event.kind() == Some("user"))
+                            .filter_map(|event| event.get("text").and_then(Value::as_str))
+                            .find(|text| !text.starts_with("<operator-override>"))
+                    });
+                excerpt = opening.map(|text| {
+                    let text = text.trim_end();
+                    if text.chars().count() <= 2000 {
+                        text.to_owned()
+                    } else {
+                        let head: String = text.chars().take(1500).collect();
+                        let tail: String = text.chars().skip(text.chars().count() - 500).collect();
+                        format!("{head}\n…[elided]…\n{tail}")
+                    }
+                });
+            }
+        }
+        let prompt =
+            kepik_core::operator_override::directive(Some(id), excerpt.as_deref(), note.as_deref());
+        let submission_id = format!(
+            "ov_{}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default(),
+            OVERRIDE_SUBMISSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut ack = self
+            .send_actor_chat(
+                &session_id,
+                prompt,
+                model.clone(),
+                Some(id.to_owned()),
+                Some(submission_id),
+            )
+            .await?;
+        if let Some(model) = &model {
+            if let Some(object) = ack.as_object_mut() {
+                object.insert("model".into(), json!(model));
+            }
+        }
+        Ok(ack)
     }
 
     async fn interrupt(&self, params: &Value) -> io::Result<Value> {
@@ -3291,7 +3599,7 @@ impl Daemon {
         let session_id = session_id_from(params, "recover")?.to_owned();
         // A paired chat can close only the exact reply the user reviewed.
         // Project recovery has its own existing operator settlement contract.
-        let expected = if self.config.folderless {
+        let expected_chat = if self.config.folderless {
             let control = self.settings.control.as_deref().filter(|s| !s.is_empty());
             if control.is_none()
                 || control != params["control"].as_str()
@@ -3322,8 +3630,21 @@ impl Daemon {
             return Err(invalid("recover reason must not be empty"));
         }
         let settlements = parse_recovery_settlements(params)?;
-        self.send_actor_recover(&session_id, reason, settlements, expected)
-            .await
+        let expected_last_event_n = params
+            .get("expected_last_event_n")
+            .map(|v| {
+                v.as_u64()
+                    .ok_or_else(|| invalid("expected_last_event_n must be an unsigned integer"))
+            })
+            .transpose()?;
+        self.send_actor_recover(
+            &session_id,
+            reason,
+            settlements,
+            expected_last_event_n,
+            expected_chat,
+        )
+        .await
     }
 
     async fn handle_swarm_request(&self, request: &RpcRequest) -> RpcResponse {
@@ -3514,7 +3835,15 @@ impl Daemon {
         )
     }
 
-    async fn send_actor_chat(&self, session_id: &str, prompt: String) -> io::Result<Value> {
+    async fn send_actor_chat(
+        &self,
+        session_id: &str,
+        prompt: String,
+        model: Option<String>,
+        override_target: Option<String>,
+        submission_id: Option<String>,
+    ) -> io::Result<Value> {
+        self.await_active_login(session_id).await?;
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
             let (response_tx, response_rx) = oneshot::channel();
@@ -3522,6 +3851,9 @@ impl Daemon {
                 .tx
                 .send(SessionActorCommand::Chat {
                     prompt: prompt.clone(),
+                    model: model.clone(),
+                    override_target: override_target.clone(),
+                    submission_id: submission_id.clone(),
                     response: response_tx,
                 })
                 .await
@@ -3669,7 +4001,8 @@ impl Daemon {
         session_id: &str,
         reason: String,
         settlements: BTreeMap<String, kepik_core::tools::receipt::SettlementDecision>,
-        expected: Option<(String, u64)>,
+        expected_last_event_n: Option<u64>,
+        expected_chat: Option<(String, u64)>,
     ) -> io::Result<Value> {
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
@@ -3677,9 +4010,10 @@ impl Daemon {
             if actor
                 .tx
                 .send(SessionActorCommand::Recover {
+                    expected_last_event_n,
                     reason: reason.clone(),
                     settlements: settlements.clone(),
-                    expected: expected.clone(),
+                    expected_chat: expected_chat.clone(),
                     response: response_tx,
                 })
                 .await
@@ -3706,7 +4040,7 @@ impl Daemon {
         &self,
         session_id: &str,
         model: String,
-        provider: Option<(String, Value)>,
+        provider: Option<String>,
     ) -> io::Result<Value> {
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
@@ -3921,6 +4255,7 @@ impl Daemon {
         &self,
         session_id: &str,
         prompt: String,
+        continuation: Option<String>,
         running_guard: RunningFlagGuard,
         actor_command_tx: mpsc::Sender<SessionActorCommand>,
         run_id: u64,
@@ -4049,6 +4384,10 @@ impl Daemon {
                 .config
                 .project_files_for(workspace()?)?
                 .map(ScopedEffectsRoot::Project),
+            EffectsPosture::Machine => self
+                .config
+                .project_files_for(workspace()?)?
+                .map(|files| ScopedEffectsRoot::Machine(files, self.config.workspace_access())),
             EffectsPosture::Off | EffectsPosture::On => None,
         };
         if let Some(root) = controller_scratch {
@@ -4086,18 +4425,24 @@ impl Daemon {
             let tool_journal = Arc::new(Mutex::new(journal));
             let thinking_locked =
                 self.config.deepthink_enabled() || self.is_deepthink_thinking_locked(session_id);
-            let scoped = build_scoped_effects_host(
+            let mut scoped = build_scoped_effects_host(
                 &root,
                 tool_journal,
                 session_id,
                 self.config.approval_timeout(),
                 &self.config.kepik_home,
+                self.config.sandbox_exec_net(),
             )?
             .with_mcp_hub(self.mcp_hub.clone())
             .with_deepthink_guard(
                 self.config.deepthink_enabled(),
                 self.deepthink_thinking_locks.clone(),
             );
+            if matches!(root, ScopedEffectsRoot::Project(_)) {
+                if let Some(folder) = self.settings.reference.lock().unwrap().as_ref() {
+                    scoped.inner.set_reference(folder);
+                }
+            }
             Some((scoped, root, thinking_locked))
         } else {
             None
@@ -4112,12 +4457,8 @@ impl Daemon {
         );
         let mut staged_broker: Option<ApprovalBroker> = None;
         let selected = self.selected_client(session_id, &meta, &model)?;
-        let text_only = selected.as_ref().is_some_and(|c| {
-            matches!(
-                c.resolved_protocol(&model),
-                Ok(kepik_core::provider::ProviderProtocol::Gemini)
-            )
-        });
+        let text_only =
+            kepik_core::provider::ProviderClient::text_only_route(selected.as_ref(), &model);
         if selected.is_some() && deepthink_controller_active {
             return Err(invalid("Direct providers require the standard chat loop."));
         }
@@ -4172,8 +4513,13 @@ impl Daemon {
                 &self.config.kepik_home,
                 session_id,
             )?));
-            let mut tool_host = RuntimeToolHost::new(tool_journal, workspace()?, session_id)?
-                .with_read_only_tools();
+            let mut tool_host = match self.config.project_files_for(workspace()?)? {
+                Some(files) => {
+                    RuntimeToolHost::for_read_only_project(tool_journal, files.clone(), session_id)
+                }
+                None => RuntimeToolHost::new(tool_journal, workspace()?, session_id)?
+                    .with_read_only_tools(),
+            };
             if let Some(hub) = &self.mcp_hub {
                 tool_host = tool_host.with_mcp_hub(hub.clone());
             }
@@ -4351,12 +4697,10 @@ impl Daemon {
         let terminal_latched_for_task = terminal_latched.clone();
         let stop_preserved = Arc::new(Mutex::new(Vec::new()));
         let stop_discarded = Arc::new(Mutex::new(Vec::new()));
-        let stop_preserved_for_task = stop_preserved.clone();
-        let stop_discarded_for_task = stop_discarded.clone();
         let mut accepted_event_tx = accepted_event_tx;
         let handle = tokio::spawn(async move {
+            let mut terminal = Vec::new();
             {
-                let _running_guard = running_guard;
                 let _turn_lease = turn_lease;
                 let _thinking_guard =
                     (deepthink.is_some() || deepthink_controller_active).then(|| {
@@ -4367,68 +4711,86 @@ impl Daemon {
                         }
                     });
                 let mut engine = engine;
-                let _ = engine
-                    .chat_events_cancellable(&prompt, &cancellation_for_task, |event| {
-                        if let EngineEvent::TurnStarted {
-                            turn_id: started, ..
-                        } = &event
-                        {
-                            *turn_id_for_task.lock().expect("turn id lock poisoned") =
-                                Some(started.clone());
+                let mut on_event = |event: EngineEvent| {
+                    if let EngineEvent::TurnStarted {
+                        turn_id: started,
+                        context_boundary_n,
+                    } = &event
+                    {
+                        if continuation.is_some() {
+                            if let Some(sender) = accepted_event_tx.take() {
+                                let _ = sender.send(*context_boundary_n);
+                            }
                         }
-                        let turn_id = turn_id_for_task
-                            .lock()
-                            .expect("turn id lock poisoned")
-                            .clone();
-                        if let Some((dt, turn)) = deepthink.as_mut().zip(turn_id.as_deref()) {
-                            if let Err(error) = dt.observe(&daemon, &session_id, turn, &event) {
-                                // Do not announce missing evidence as stored or turn a
-                                // completed provider response into a false failure.
-                                daemon.publish_live(WireEvent::live(
+                        *turn_id_for_task.lock().expect("turn id lock poisoned") =
+                            Some(started.clone());
+                    }
+                    let turn_id = turn_id_for_task
+                        .lock()
+                        .expect("turn id lock poisoned")
+                        .clone();
+                    if let Some((dt, turn)) = deepthink.as_mut().zip(turn_id.as_deref()) {
+                        if let Err(error) = dt.observe(&daemon, &session_id, turn, &event) {
+                            // Do not announce missing evidence as stored or turn a
+                            // completed provider response into a false failure.
+                            daemon.publish_live(WireEvent::live(
                                     &session_id, daemon.next_event_n(&session_id), "note",
                                     json!({"text": "DeepThink could not persist some run telemetry.", "turn_id": turn}),
                                 ));
-                                diagnostics::stderr(format_args!("kepik-daemon: DeepThink telemetry persistence failed ({:?})", error.kind()));
+                            diagnostics::stderr(format_args!(
+                                "kepik-daemon: DeepThink telemetry persistence failed ({:?})",
+                                error.kind()
+                            ));
+                        }
+                    }
+                    if let EngineEvent::UserAccepted { event_n, .. } = &event {
+                        if let Some(sender) = accepted_event_tx.take() {
+                            let _ = sender.send(*event_n);
+                        }
+                    }
+                    // Keep terminal events unnumbered until the actor has
+                    // restored any one-shot model and released its slot.
+                    // Ordinary text and tool activity stream immediately.
+                    if matches!(
+                        event,
+                        EngineEvent::Error { .. } | EngineEvent::TurnEnded { .. }
+                    ) {
+                        terminal_latched_for_task.store(true, Ordering::Release);
+                        terminal.push(event);
+                        return;
+                    }
+                    if let Some(mut wire) =
+                        event_to_wire(&session_id, event, &event_seq, turn_id.as_deref())
+                    {
+                        if continuation.is_some() && wire.event == "turn_start" {
+                            if let Some(n) = wire.payload["context_boundary_n"].as_u64() {
+                                wire.journal_n = Some(n);
+                                wire.server_event_id = Some(format!("e_journal_{session_id}_{n}"));
                             }
                         }
-                        if let EngineEvent::UserAccepted { event_n, .. } = &event {
-                            if let Some(sender) = accepted_event_tx.take() {
-                                let _ = sender.send(*event_n);
-                            }
+                        if stream_spool_kind(&wire.event).is_some() {
+                            let _ = persist_stream_projection(
+                                &daemon.config.kepik_home,
+                                &session_id,
+                                &wire,
+                            );
                         }
-                        if let Some(mut wire) =
-                            event_to_wire(&session_id, event, &event_seq, turn_id.as_deref())
-                        {
-                            if stream_spool_kind(&wire.event).is_some() {
-                                let _ = persist_stream_projection(
-                                    &daemon.config.kepik_home,
-                                    &session_id,
-                                    &wire,
-                                );
-                            }
-                            if wire.event == "turn_end" {
-                                if let Value::Object(payload) = &mut wire.payload {
-                                    payload.insert(
-                                        "preserved".into(),
-                                        json!(stop_preserved_for_task
-                                            .lock()
-                                            .expect("stop facts lock poisoned")
-                                            .clone()),
-                                    );
-                                    payload.insert(
-                                        "discarded".into(),
-                                        json!(stop_discarded_for_task
-                                            .lock()
-                                            .expect("stop facts lock poisoned")
-                                            .clone()),
-                                    );
-                                }
-                                terminal_latched_for_task.store(true, Ordering::Release);
-                            }
-                            daemon.publish_live(wire);
-                        }
-                    })
-                    .await;
+                        daemon.publish_live(wire);
+                    }
+                };
+                if let Some(expected) = continuation.as_deref() {
+                    let _ = engine
+                        .continue_events_cancellable(
+                            expected,
+                            &cancellation_for_task,
+                            &mut on_event,
+                        )
+                        .await;
+                } else {
+                    let _ = engine
+                        .chat_events_cancellable(&prompt, &cancellation_for_task, &mut on_event)
+                        .await;
+                }
                 if let Some(forwarder) = approval_forwarder {
                     daemon
                         .approval_brokers
@@ -4438,8 +4800,8 @@ impl Daemon {
                     forwarder.abort();
                 }
             }
-            let _ = actor_command_tx
-                .send(SessionActorCommand::TurnFinished { run_id })
+            running_guard
+                .finish(&actor_command_tx, run_id, terminal)
                 .await;
         });
         Ok(ActiveTurn {
@@ -4841,29 +5203,62 @@ pub(crate) fn queue_items_from_events(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectsCapabilities {
     posture: EffectsPosture,
+    /// Scope qualified for the configured exec network mode at
+    /// construction: the Project scope is probed for that mode, so the
+    /// advertised scope, the report, the wrapper, and the engine all
+    /// read the same decision.
+    scope: EffectsScope,
 }
 
 impl EffectsCapabilities {
-    pub(crate) const fn for_posture(posture: EffectsPosture) -> Self {
-        Self { posture }
+    pub(crate) fn for_posture(posture: EffectsPosture, network: kepik_core::NetworkMode) -> Self {
+        Self::for_posture_with_probe(posture, network, |mode| {
+            #[cfg(windows)]
+            {
+                kepik_core::SandboxStatus::windows_for_mode(mode).available
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = mode;
+                true
+            }
+        })
+    }
+
+    /// Probe-injected form of [`Self::for_posture`]: the Project scope is
+    /// qualified by asking `probe` about the configured mode specifically,
+    /// so divergent isolated/full probe results decide deterministically
+    /// in tests. `for_posture` is this function with the real probe.
+    pub(crate) fn for_posture_with_probe(
+        posture: EffectsPosture,
+        network: kepik_core::NetworkMode,
+        probe: impl Fn(kepik_core::NetworkMode) -> bool,
+    ) -> Self {
+        let scope = match posture {
+            // Machine shares project's probe-qualified scope: file
+            // families always, exec only when the sandbox probe and
+            // network ceiling qualify it. The host enforces the file grant.
+            EffectsPosture::Project | EffectsPosture::Machine => {
+                EffectsScope::project_for_with_probe(network, probe)
+            }
+            EffectsPosture::Staged => EffectsScope::WriteEdit,
+            EffectsPosture::Off | EffectsPosture::On => EffectsScope::None,
+        };
+        Self { posture, scope }
     }
 
     pub(crate) const fn posture(self) -> EffectsPosture {
         self.posture
     }
 
-    const fn scope(self) -> EffectsScope {
-        match self.posture {
-            EffectsPosture::Project => EffectsScope::project(),
-            EffectsPosture::Staged => EffectsScope::WriteEdit,
-            EffectsPosture::Off | EffectsPosture::On => EffectsScope::None,
-        }
+    fn scope(self) -> EffectsScope {
+        self.scope
     }
 
     /// Exact tool-name boundary. Order matches the canonical registry order.
     /// Slice 1.1: the read-only discovery family rides with `read` in every
     /// mutating posture; Off/On stay empty.
-    pub(crate) const fn enabled_tools(self) -> &'static [&'static str] {
+    pub(crate) fn enabled_tools(self) -> &'static [&'static str] {
         match self.scope() {
             EffectsScope::WriteEdit => &["read", "edit", "write", "glob", "grep", "list_dir"],
             EffectsScope::WriteEditExec => {
@@ -4878,11 +5273,26 @@ impl EffectsCapabilities {
     pub(crate) const fn approval_required_tools(self) -> &'static [&'static str] {
         match self.posture {
             EffectsPosture::Staged => &["edit", "write"],
-            EffectsPosture::Project | EffectsPosture::Off | EffectsPosture::On => &[],
+            EffectsPosture::Project
+            | EffectsPosture::Machine
+            | EffectsPosture::Off
+            | EffectsPosture::On => &[],
         }
     }
 
-    pub(crate) const fn effect_families(self) -> &'static [&'static str] {
+    fn effect_families(self, access: WorkspaceAccess) -> &'static [&'static str] {
+        if self.posture == EffectsPosture::Machine {
+            return match self.scope() {
+                EffectsScope::WriteEditExec if access == WorkspaceAccess::MachineCommands => {
+                    &["workspace:rw", "machine:rw", "machine:rw+process"]
+                }
+                EffectsScope::WriteEditExec => {
+                    &["workspace:rw", "machine:rw", "workspace:rw+process"]
+                }
+                EffectsScope::WriteEdit => &["workspace:rw", "machine:rw"],
+                EffectsScope::None => &[],
+            };
+        }
         match self.scope() {
             EffectsScope::WriteEdit => &["workspace:rw"],
             EffectsScope::WriteEditExec => &["workspace:rw", "workspace:rw+process"],
@@ -4914,13 +5324,14 @@ const STAGED_EFFECTS_BLOCKED_REASON: &str =
 enum ScopedEffectsRoot<'a> {
     Staged(PathBuf),
     Project(&'a FsTool),
+    Machine(&'a FsTool, WorkspaceAccess),
 }
 
 impl ScopedEffectsRoot<'_> {
     fn path(&self) -> &Path {
         match self {
             Self::Staged(root) => root,
-            Self::Project(files) => files.workspace_root(),
+            Self::Project(files) | Self::Machine(files, _) => files.workspace_root(),
         }
     }
 }
@@ -4941,6 +5352,7 @@ fn build_scoped_effects_host(
     session_id: &str,
     approval_timeout: std::time::Duration,
     kepik_home: &Path,
+    exec_network: kepik_core::NetworkMode,
 ) -> io::Result<ScopedEffectsToolHost> {
     let (posture, host) = match root {
         ScopedEffectsRoot::Staged(root) => {
@@ -4964,12 +5376,24 @@ fn build_scoped_effects_host(
                 FsTool::clone(files),
                 session_id,
                 kepik_home,
+                exec_network,
+            )?,
+        ),
+        ScopedEffectsRoot::Machine(files, access) => (
+            EffectsPosture::Machine,
+            RuntimeToolHost::for_workspace_with_exec(
+                journal,
+                FsTool::clone(files),
+                session_id,
+                kepik_home,
+                exec_network,
+                *access,
             )?,
         ),
     };
     Ok(ScopedEffectsToolHost {
         inner: host.with_approval_timeout(approval_timeout),
-        capabilities: EffectsCapabilities::for_posture(posture),
+        capabilities: EffectsCapabilities::for_posture(posture, exec_network),
         session_id: session_id.to_owned(),
         deepthink_read_only: false,
         deepthink_thinking_locks: None,
@@ -5082,6 +5506,18 @@ impl ScopedEffectsToolHost {
 }
 
 impl ToolHost for ScopedEffectsToolHost {
+    fn child_file_grant(&self) -> kepik_core::tools::runtime::ChildFileGrant {
+        if self.advertises_effects().admits_name("write") {
+            self.inner.child_file_grant()
+        } else {
+            Default::default()
+        }
+    }
+
+    fn reference_name(&self) -> Option<String> {
+        self.inner.reference_name()
+    }
+
     fn project_workspace(&self) -> Option<&FsTool> {
         self.inner.project_workspace()
     }
@@ -5103,6 +5539,14 @@ impl ToolHost for ScopedEffectsToolHost {
         // advertise read without the inner read-only flag (which would also
         // disable edit/write).
         self.capabilities.allows("read")
+    }
+
+    fn exec_network(&self) -> kepik_core::NetworkMode {
+        self.inner.exec_network()
+    }
+
+    fn workspace_access(&self) -> WorkspaceAccess {
+        self.inner.workspace_access()
     }
 
     fn advertises_effects(&self) -> EffectsScope {
@@ -5190,6 +5634,22 @@ struct TurnTruncateOutcome {
     removed_turns: usize,
     remaining_events: usize,
     file_mutations_present: bool,
+}
+
+/// Shape gate for an `override_refusal` target: the engine mints
+/// `turn_<uuid.simple()>`, so anything else (blank, oversized, embedded
+/// newlines) is refused before it can be stamped into a prompt. Existence
+/// and closure in this session are proven separately via `message_boundary`.
+fn validate_override_turn_id(id: &str) -> io::Result<&str> {
+    let hex = id
+        .strip_prefix("turn_")
+        .ok_or_else(|| invalid("override_refusal turn_id must have the form turn_<32 hex>"))?;
+    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid(
+            "override_refusal turn_id must have the form turn_<32 hex>",
+        ));
+    }
+    Ok(id)
 }
 
 // A branch is always a prefix of completed turns, even when a client
@@ -5363,6 +5823,7 @@ mod effects_host_tests {
             "s_staged",
             std::time::Duration::from_secs(300),
             state.path(),
+            kepik_core::NetworkMode::Isolated,
         )
         .unwrap();
         (host, state)
@@ -5596,9 +6057,87 @@ mod effects_host_tests {
             "s_project",
             std::time::Duration::from_secs(300),
             state.path(),
+            kepik_core::NetworkMode::Isolated,
         )
         .unwrap();
         (host, state)
+    }
+
+    /// Vertical proof: daemon-resolved Full network mode reaches an
+    /// ordinary exec (no per-call network argument) through the scoped
+    /// project host into the real MXC container on Windows.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn project_host_full_network_exec_reaches_loopback() {
+        if !kepik_core::SandboxStatus::windows_for_mode(kepik_core::NetworkMode::Full).available {
+            return;
+        }
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            // Bounded accept loop: a refused network must fail the test
+            // promptly, never park this thread (and the test) forever.
+            // The 30 s self-deadline also guarantees termination if the
+            // test panics before setting the stop flag.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !server_stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nmxc-network-ok",
+                        );
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let workspace = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(state.path(), "s_fullnet").unwrap()));
+        let files = FsTool::new(workspace.path()).unwrap();
+        let host = build_scoped_effects_host(
+            &ScopedEffectsRoot::Project(&files),
+            journal,
+            "s_fullnet",
+            std::time::Duration::from_secs(300),
+            state.path(),
+            kepik_core::NetworkMode::Full,
+        )
+        .unwrap();
+        let call = ToolCall {
+            id: "full-net-1".into(),
+            name: "exec".into(),
+            arguments: json!({"cmd": format!("$c=(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:{port}/).Content; if ($c -is [byte[]]) {{ [Console]::Write([Text.Encoding]::UTF8.GetString($c)) }} else {{ [Console]::Write($c) }}")}),
+            error: None,
+            args_repaired: false,
+            provider_id: None,
+            provider_index: 0,
+        };
+        let result = host
+            .execute_cancellable(&call, &TurnCancellation::default())
+            .await;
+        assert_eq!(
+            result.status,
+            kepik_core::ToolStatus::Succeeded,
+            "{result:?}"
+        );
+        assert!(
+            result.executed && result.text.contains("mxc-network-ok"),
+            "{result:?}"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 
     /// 2026-12-10 decision: in the project posture a write needs no per-effect
@@ -5610,7 +6149,7 @@ mod effects_host_tests {
         let (host, state) = project_host(workspace.path());
         assert_eq!(
             host.allowed_tools(),
-            if cfg!(target_os = "linux") {
+            if EffectsScope::project() == EffectsScope::WriteEditExec {
                 &["read", "edit", "write", "glob", "grep", "list_dir", "exec"][..]
             } else {
                 &["read", "edit", "write", "glob", "grep", "list_dir"][..]
@@ -5751,7 +6290,7 @@ mod effects_host_tests {
         assert_eq!(report["tools_posture"], json!("project"));
         assert_eq!(
             report["enabled_tools"],
-            if cfg!(target_os = "linux") {
+            if EffectsScope::project() == EffectsScope::WriteEditExec {
                 json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
             } else {
                 json!(["read", "edit", "write", "glob", "grep", "list_dir"])
@@ -5760,7 +6299,7 @@ mod effects_host_tests {
         assert_eq!(report["approval_required_tools"], json!([]));
         assert_eq!(
             report["effect_families"],
-            if cfg!(target_os = "linux") {
+            if EffectsScope::project() == EffectsScope::WriteEditExec {
                 json!(["workspace:rw", "workspace:rw+process"])
             } else {
                 json!(["workspace:rw"])
@@ -5801,6 +6340,7 @@ mod effects_host_tests {
             "s_diverge",
             std::time::Duration::from_secs(300),
             state.path(),
+            kepik_core::NetworkMode::Isolated,
         )
         .unwrap();
         let host_tools = host
@@ -5844,7 +6384,10 @@ mod effects_host_tests {
         );
         assert_eq!(report["approval_required_tools"], json!(["edit", "write"]));
 
-        let off = EffectsCapabilities::for_posture(EffectsPosture::Off);
+        let off = EffectsCapabilities::for_posture(
+            EffectsPosture::Off,
+            kepik_core::NetworkMode::Isolated,
+        );
         assert!(off.enabled_tools().is_empty());
         assert!(off.approval_required_tools().is_empty());
         let off_state = tempdir().unwrap();
@@ -5853,6 +6396,81 @@ mod effects_host_tests {
             off_daemon.capability_report_for(off)["enabled_tools"],
             json!([])
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_capabilities_query_the_probe_for_the_configured_mode() {
+        use kepik_core::NetworkMode;
+        // Only Full qualifies: a Full-configured daemon advertises exec;
+        // the same daemon configured Isolated does not.
+        let full_only = |mode: NetworkMode| mode == NetworkMode::Full;
+        assert_eq!(
+            EffectsCapabilities::for_posture_with_probe(
+                EffectsPosture::Project,
+                NetworkMode::Full,
+                full_only,
+            )
+            .scope(),
+            EffectsScope::WriteEditExec
+        );
+        assert_eq!(
+            EffectsCapabilities::for_posture_with_probe(
+                EffectsPosture::Project,
+                NetworkMode::Isolated,
+                full_only,
+            )
+            .scope(),
+            EffectsScope::WriteEdit
+        );
+        // Mirror image: only Isolated qualifies.
+        let isolated_only = |mode: NetworkMode| mode == NetworkMode::Isolated;
+        assert_eq!(
+            EffectsCapabilities::for_posture_with_probe(
+                EffectsPosture::Project,
+                NetworkMode::Full,
+                isolated_only,
+            )
+            .scope(),
+            EffectsScope::WriteEdit
+        );
+        assert_eq!(
+            EffectsCapabilities::for_posture_with_probe(
+                EffectsPosture::Project,
+                NetworkMode::Isolated,
+                isolated_only,
+            )
+            .scope(),
+            EffectsScope::WriteEditExec
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn machine_capabilities_match_project_scope_without_approvals() {
+        use kepik_core::NetworkMode;
+        // Machine shares project's probe-qualified scope: exec when the
+        // sandbox probe qualifies, file
+        // families always, and never per-write approvals.
+        let qualified = EffectsCapabilities::for_posture_with_probe(
+            EffectsPosture::Machine,
+            NetworkMode::Full,
+            |_| true,
+        );
+        assert_eq!(qualified.scope(), EffectsScope::WriteEditExec);
+        assert!(qualified.allows("exec"));
+        assert!(qualified.allows("read") && qualified.allows("write") && qualified.allows("edit"));
+        assert!(qualified.approval_required_tools().is_empty());
+        assert_eq!(qualified.posture().as_str(), "machine");
+
+        let full_only = |mode: NetworkMode| mode == NetworkMode::Full;
+        let isolated = EffectsCapabilities::for_posture_with_probe(
+            EffectsPosture::Machine,
+            NetworkMode::Isolated,
+            full_only,
+        );
+        assert_eq!(isolated.scope(), EffectsScope::WriteEdit);
+        assert!(!isolated.allows("exec"));
     }
 
     #[test]

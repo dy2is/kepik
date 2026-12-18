@@ -104,6 +104,17 @@ pub fn fonts(ctx: &Context) {
 
 pub fn font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
+    // Fill text gaps before egui's emoji fonts, including code blocks.
+    // Material icons use separate families below and never consult this face.
+    const SYMBOLS: &str = "DejaVu Sans Symbols";
+    defs.font_data.insert(
+        SYMBOLS.into(),
+        FontData::from_static(include_bytes!("../../assets/DejaVuSans-Symbols.ttf")).into(),
+    );
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        let fonts = defs.families.entry(family).or_default();
+        fonts.insert(1.min(fonts.len()), SYMBOLS.into());
+    }
     let fallback = defs.families[&FontFamily::Proportional].clone();
     for (name, bytes, family) in [
         (
@@ -175,6 +186,10 @@ fn hierarchy_uses_real_weights_and_keeps_body_readable() {
     fonts(&ctx);
     let _ = ctx.run(RawInput::default(), |ctx| {
         ctx.fonts(|fonts| {
+            assert!(
+                fonts.has_glyphs(&title_small(), "Bruno  →  Cleo"),
+                "missing subagent arrow"
+            );
             for f in [
                 body_medium(),
                 title_medium(),

@@ -9,7 +9,7 @@
 //!   * replay (attach/history)           -> never bell, never toast
 //!   * new gate (None->Some / different)  -> bell; same-gate resync -> no ring
 
-use kepik_tui::{ProjectionReducer, Theme, ViewState};
+use kepik_tui::{GenerationState, ProjectionReducer, Theme, ViewState};
 use kepik_types::WireEvent;
 use serde_json::{json, Value};
 
@@ -77,6 +77,52 @@ fn non_clean_turn_end_never_arms_bell_but_toasts() {
             "{reason:?} must still spawn the toast (failure is announced)"
         );
     }
+}
+
+/// The daemon sends a terminal error before turn_end. Seal text immediately,
+/// then announce the failed outcome once, including for a tool-only turn.
+#[test]
+fn terminal_error_then_turn_end_announces_failure_once() {
+    let (mut reducer, mut view, theme) = setup();
+    let live = |n, kind, payload| WireEvent::live("session", n, kind, payload);
+    for (n, turn, message) in [(1, "t1", "no progress"), (6, "t2", "usage limit")] {
+        reducer.reduce(
+            &live(n, "turn_start", json!({"turn_id":turn})),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.latest_error, None);
+        reducer.reduce(
+            &live(
+                n + 1,
+                "error",
+                json!({"turn_id":turn,"terminal":true,"message":message}),
+            ),
+            &mut view,
+            &theme,
+        );
+        reducer.reduce(
+            &live(
+                n + 2,
+                "text",
+                json!({"turn_id":turn,"text":"stale success"}),
+            ),
+            &mut view,
+            &theme,
+        );
+        assert!(!reducer.turn_toast_pending);
+        let end = json!({"turn_id":turn,"reason":"error","status":"error"});
+        reducer.reduce(&live(n + 3, "turn_end", end.clone()), &mut view, &theme);
+        assert_eq!(view.generation, GenerationState::Error);
+        assert_eq!(view.latest_error.as_deref(), Some(message));
+        assert!(reducer.turn_toast_pending);
+        assert!(!reducer.turn_toast_clean);
+        assert!(!reducer.should_emit_bell_on_turn_end);
+        reducer.turn_toast_pending = false;
+        reducer.reduce(&live(n + 4, "turn_end", end), &mut view, &theme);
+        assert!(!reducer.turn_toast_pending);
+    }
+    assert_eq!(view.entries.len(), 2);
 }
 
 /// A duplicate turn_end / resync re-delivery (prior turn_terminal already

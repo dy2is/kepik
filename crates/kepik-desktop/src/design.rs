@@ -23,6 +23,10 @@ pub fn notices(ui: &mut Ui, theme: Theme, heading: &str, desktop: bool) {
             "Material Symbols Rounded · Apache 2.0",
             include_str!("../assets/MaterialSymbols-LICENSE.txt"),
         ),
+        (
+            "DejaVu Sans Symbols · Bitstream Vera license",
+            include_str!("../assets/DejaVuSans-LICENSE.txt"),
+        ),
         ("DM Sans · SIL OFL 1.1", include_str!("../assets/OFL.txt")),
         ("Lobe Icons · MIT", include_str!("../assets/marks/LICENSE")),
     ];
@@ -35,7 +39,7 @@ pub fn notices(ui: &mut Ui, theme: Theme, heading: &str, desktop: bool) {
         CollapsingHeader::new(label)
             .id_salt("asset-credits")
             .show(ui, |ui| {
-                for &(name, body) in &licenses[..if desktop { 4 } else { 2 }] {
+                for &(name, body) in &licenses[..if desktop { licenses.len() } else { 3 }] {
                     ui.collapsing(name, |ui| {
                         if name.starts_with("Material Symbols") {
                             ui.label("Google LLC · Subset and static optical instances for Kepik.");
@@ -192,7 +196,20 @@ pub fn control(
     let radius = shape::button(kind, size.y, state.press);
     p.rect_filled(rect, radius, fill);
     state.paint(p, rect, radius, ink, focus);
-    if label.is_empty() {
+    if label.is_empty() && glyph == "▶" {
+        // Center the visible shape, independent of font baselines and bearings.
+        let center = rect.center();
+        let half = rect.width().min(rect.height()) * 0.19;
+        p.add(Shape::convex_polygon(
+            vec![
+                center + vec2(-half, -half),
+                center + vec2(half, 0.),
+                center + vec2(-half, half),
+            ],
+            ink,
+            Stroke::NONE,
+        ));
+    } else if label.is_empty() {
         p.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -351,6 +368,32 @@ pub fn toggle(ui: &mut Ui, t: Theme, on: &mut bool, label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn play_triangle_is_centered_in_the_send_control() {
+        for scale in [1.0, 1.125, 1.5, 2.0] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(scale);
+            let t = Theme::new(hex("#0470D1"), true, false);
+            let mut center = Pos2::ZERO;
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    center = icon_button(ui, t, "▶", "Resume", Kind::Primary, Vec2::splat(48.))
+                        .rect
+                        .center();
+                });
+            });
+            let tri = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Path(p) if p.points.len() == 3 => Some(Rect::from_points(&p.points)),
+                    _ => None,
+                })
+                .expect("play triangle");
+            assert!(tri.center().distance(center) < 0.001);
+        }
+    }
 
     #[test]
     fn french_folder_and_drawer_labels_fit_their_smallest_targets() {

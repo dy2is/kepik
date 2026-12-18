@@ -37,6 +37,11 @@ fn assemble(
             "",
             None,
             Some(journal),
+            crate::engine::context_pipeline::RouteIdentity {
+                model: "",
+                protocol: None,
+                route: None,
+            },
         )
         .unwrap()
 }
@@ -321,11 +326,32 @@ fn reopened_episode_rejects_missing_and_tampered_sources_for_evidence_and_pressu
         assert_eq!(rejected.stats.evidence, wide.stats.evidence);
         assert_eq!(next_fold(&fixture.home), Some((0, 6)));
         let pressured = fixture.reopen(6144);
-        assert_eq!(pressured.projection, narrow.projection);
-        assert_eq!(pressured.stats.pressure, narrow.stats.pressure);
-        assert!(pressured.stats.pressure.fold_proposal.is_none());
+        if bytes.is_none() {
+            // The spill is a cache of journal-derived bytes: a missing file
+            // is re-derived byte-identically under pressure (restart
+            // survival), so the fold proposal regenerates exactly as the
+            // control produced it.
+            assert_eq!(pressured.projection, narrow.projection);
+            assert_eq!(pressured.stats.pressure, narrow.stats.pressure);
+            assert!(pressured.stats.pressure.fold_proposal.is_some());
+            assert_eq!(
+                fs::read(&fixture.spill_path).ok().as_deref(),
+                Some(fixture.spill.as_slice())
+            );
+        } else {
+            // A present file is never overwritten: foreign bytes keep the
+            // fold blocked and stay byte-identical as tamper evidence; a
+            // correct file under a wrong-digest row still re-folds from the
+            // journal events (fresh generation, not reuse of the row).
+            assert_eq!(fs::read(&fixture.spill_path).ok().as_deref(), bytes);
+            let wrong_digest_row = row["source_sha256"] != fixture.episode["source_sha256"];
+            if wrong_digest_row {
+                assert!(pressured.stats.pressure.fold_proposal.is_some());
+            } else {
+                assert!(pressured.stats.pressure.fold_proposal.is_none());
+            }
+        }
         assert_eq!(fs::read(&fixture.events_path).unwrap(), journal_bytes);
-        assert_eq!(fs::read(&fixture.spill_path).ok().as_deref(), bytes);
     }
 }
 

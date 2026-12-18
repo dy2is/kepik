@@ -2711,6 +2711,9 @@ pub struct ProjectionReducer {
     assistant_seen_in_turn: bool,
     assistant_entry_id: Option<String>,
     turn_terminal: bool,
+    /// A terminal error seals the stream before the daemon sends turn_end.
+    /// Only turn_end carries the stop reason for the one-shot notification.
+    turn_end_seen: bool,
     /// Receipt-scoped response identity for unsequenced legacy streams. This is
     /// local projection state only; it is never emitted as a daemon ID.
     local_response_anchor: Option<String>,
@@ -3688,6 +3691,7 @@ impl ProjectionReducer {
                 event.event.as_str(),
                 "turn_start"
                     | "turn_end"
+                    | "error"
                     | "assistant"
                     | "assistant_committed"
                     | "assistant_delta"
@@ -3886,6 +3890,7 @@ impl ProjectionReducer {
                         .retain(|_, timing| matches!(timing, ToolTiming::Settled(_)));
                     self.refused_words.clear();
                     self.turn_terminal = false;
+                    self.turn_end_seen = false;
                     // A new turn owns its own outcome: the previous turn's
                     // STOP badge must not bleed into it, and the error band's
                     // cause is the failed turn's fact — the transcript keeps
@@ -3908,11 +3913,11 @@ impl ProjectionReducer {
                 view.set_generation(GenerationState::Suspended);
             }
             "turn_end" => {
-                // M3 Expressive rank 9: capture the terminal-edge guard BEFORE
-                // this event marks the turn terminal. A duplicate turn_end or
-                // a resync re-delivery (prior turn_terminal already true) must
-                // not re-ring the bell or re-spawn the toast.
-                let was_terminal = self.turn_terminal;
+                // A terminal error may have sealed the stream already. Its
+                // first turn_end still announces the failure exactly once.
+                let first_end = !self.turn_end_seen;
+                let terminal_error = first_end && self.turn_terminal;
+                self.turn_end_seen = true;
                 if let Some(usage) = turn_end_usage {
                     usage.apply(view);
                 }
@@ -3974,19 +3979,10 @@ impl ProjectionReducer {
                 // footer while the error band still showed the cause. The
                 // wire `status` is authoritative; the legacy `reason` is the
                 // fallback. The next turn_start clears the stop badge.
-                let failed = event
-                    .payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(|status| status == "error")
-                    .or_else(|| {
-                        event
-                            .payload
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .map(|reason| reason == "error")
-                    })
-                    .unwrap_or(false);
+                let outcome = ["status", "reason"]
+                    .into_iter()
+                    .find_map(|key| event.payload.get(key)?.as_str());
+                let failed = terminal_error || outcome == Some("error");
                 view.set_generation(if failed {
                     GenerationState::Error
                 } else {
@@ -3995,12 +3991,12 @@ impl ProjectionReducer {
                 // M3 Expressive rank 9 (bell policy + toast edge): arm the
                 // presentation signals ONLY on a live terminal edge. Replay
                 // (attach/history) never rings or toasts; a duplicate turn_end
-                // / resync re-delivery (was_terminal) never double-rings.
+                // / resync re-delivery never double-rings.
                 // The toast announces EVERY outcome (failure too); the bell is
                 // an accessibility alert reserved for a CONFIRMED clean Ok
                 // completion — refused/timeout/uncertain/interrupted/error
                 // never ring. Motion never lies; failure is never celebrated.
-                if !self.in_replay_mode && !was_terminal {
+                if !self.in_replay_mode && first_end {
                     self.turn_toast_pending = true;
                     // The authoritative confirmed-clean fact: identical to the
                     // bell condition. The toast's accent pulse reads this so it
@@ -4017,16 +4013,29 @@ impl ProjectionReducer {
                 }
             }
             "error" => {
-                let actual_error = event
-                    .payload
-                    .get("text")
-                    .or_else(|| event.payload.get("message"))
-                    .or_else(|| event.payload.get("error"))
-                    .and_then(Value::as_str);
+                let actual_error = ["text", "message", "error"]
+                    .into_iter()
+                    .find_map(|key| event.payload.get(key)?.as_str().filter(|s| !s.is_empty()));
+                let terminal = event.payload.get("terminal").and_then(Value::as_bool);
+                // Live errors and replayed journal rows share a checked code.
+                // Unknown wire values must never become terminal text.
+                let usage_code = event.payload["provider_code"].as_str().filter(|code| {
+                    terminal != Some(false) && kepik_types::is_provider_usage_limit(code)
+                });
+                let display_error = match usage_code {
+                    Some(code @ kepik_types::CHATGPT_USAGE_LIMIT) => Some(format!(
+                        "Usage limit reached. Check the active account at {} before continuing. ({code})",
+                        kepik_types::CHATGPT_USAGE_URL
+                    )),
+                    Some(code) => Some(format!(
+                        "Usage limit reached. Check the active account's usage before continuing. ({code})"
+                    )),
+                    _ => actual_error.map(sanitize_latest_error),
+                };
                 // Retain daemon-provided failure context before adding the
                 // diagnostic. A later successful event must not clear it.
-                if let Some(error) = actual_error {
-                    view.latest_error = Some(sanitize_latest_error(error));
+                if let Some(error) = &display_error {
+                    view.latest_error = Some(error.clone());
                 }
                 // Keep the existing diagnostic verbatim; only the persistent
                 // focus projection is sanitized and bounded.
@@ -4035,12 +4044,7 @@ impl ProjectionReducer {
                         .unwrap_or("daemon reported an error")
                         .to_owned(),
                 );
-                if event
-                    .payload
-                    .get("terminal")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
+                if terminal == Some(true) {
                     self.turn_terminal = true;
                 }
                 // A failed turn must leave a transcript row, not only a header
@@ -4049,7 +4053,7 @@ impl ProjectionReducer {
                 // Only terminal error frames (and the Python shape without the
                 // flag, whose error ends the turn) create the row; a
                 // terminal:false provider-stream error must not.
-                if event.payload.get("terminal").and_then(Value::as_bool) != Some(false) {
+                if terminal != Some(false) {
                     let turn_id = event
                         .turn_id
                         .clone()
@@ -4062,9 +4066,7 @@ impl ProjectionReducer {
                         })
                         .or_else(|| self.current_turn_id.clone())
                         .unwrap_or_else(|| "legacy".into());
-                    let text = actual_error
-                        .map(sanitize_latest_error)
-                        .unwrap_or_else(|| "daemon reported an error".into());
+                    let text = display_error.unwrap_or_else(|| "daemon reported an error".into());
                     view.push_activity(format!("turn-error:{turn_id}"), '!', text, "failed", theme);
                 }
                 view.set_generation(GenerationState::Error);
@@ -4382,15 +4384,11 @@ impl ProjectionReducer {
                     usage.apply(view);
                 }
             }
-            // Provider durability facts are journal-level truth, not
-            // transcript content: `artifact` carries opaque provider bytes,
-            // `finish_metadata` is adapter bookkeeping, and
-            // `provider_request`/`provider_done` are the engine's per-request
-            // lifecycle rows (request id, iteration, retry, finish reason).
-            // All of them used to fall through to the unknown-event path and
-            // paint a warning row mid-turn, making a normal answer look
-            // broken. They must stay invisible here.
-            "artifact" | "finish_metadata" => {}
+            // Replaying attempts and effect boundaries must not add warnings
+            // alongside a terminal error or receipt. Opaque artifacts and
+            // adapter metadata also stay out of the transcript.
+            "artifact" | "finish_metadata" | "provider_error" | "provider_cancelled" | "retry"
+            | "effect_started" => {}
             // P4: an engine-emitted announcement (a capability transition, a
             // telemetry persistence failure). It is not transcript content and
             // carries no receipt, so it is a quiet activity line — never a
@@ -5449,6 +5447,14 @@ mod tests {
             &mut view,
             &theme,
         );
+        reducer.reduce_replay(
+            &[
+                event(4, "effect_started", json!({"call_id":"c"})),
+                event(5, "provider_cancelled", json!({"request_id":"r"})),
+            ],
+            &mut view,
+            &theme,
+        );
         assert!(
             !view
                 .entries
@@ -5533,6 +5539,106 @@ mod tests {
             "lifecycle rows must not become transcript content: {:?}",
             view.entries
         );
+    }
+
+    #[test]
+    fn provider_usage_limit_is_actionable_live_and_on_replay() {
+        const CODE: &str = "subscription_sharing_usage_limit_exceeded";
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let live = WireEvent::live(
+            "session",
+            20,
+            "error",
+            json!({"turn_id":"t","message":"technical","terminal":true,"provider_code":CODE}),
+        );
+        reducer.reduce(&live, &mut view, &theme);
+        let notice = view.latest_error.clone().unwrap();
+        assert!(notice.contains("Check the active account") && notice.contains(CODE));
+        assert!(notice.contains("https://chatgpt.com/settings/usage"));
+        assert_eq!(view.entries[0].raw_text, notice);
+        assert_eq!(reducer.diagnostics, ["technical"]);
+
+        let mut replay = ProjectionReducer::default();
+        let mut restored = ViewState::new(80, 24);
+        replay.reduce_replay(
+            &[
+                event(1, "turn_start", json!({"turn_id":"t"})),
+                event(
+                    2,
+                    "provider_error",
+                    json!({"stage":"setup","error":"HTTP 500"}),
+                ),
+                event(3, "retry", json!({"class":"server","retry":1})),
+                event(4, "provider_error", json!({"stage":"stream"})),
+                event(
+                    5,
+                    "error",
+                    json!({"turn_id":"t","text":"technical","provider_code":CODE}),
+                ),
+                event(6, "turn_end", json!({"turn_id":"t","reason":"error"})),
+            ],
+            &mut restored,
+            &theme,
+        );
+        assert_eq!(restored.generation, GenerationState::Error);
+        assert_eq!(restored.latest_error.as_deref(), Some(notice.as_str()));
+        assert_eq!(restored.entries.len(), 1);
+        assert_eq!(restored.entries[0].raw_text, notice);
+        assert_eq!(replay.diagnostics, ["technical"]);
+        assert!(!replay.turn_toast_pending);
+        assert!(!replay.should_emit_bell_on_turn_end);
+    }
+
+    #[test]
+    fn stale_or_unrecognized_errors_cannot_fabricate_a_usage_limit() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        reducer.reduce(
+            &WireEvent::live("session", 5, "turn_start", json!({"turn_id":"new"})),
+            &mut view,
+            &theme,
+        );
+        reducer.reduce(
+            &WireEvent::live(
+                "session",
+                4,
+                "error",
+                json!({
+                    "turn_id":"old","terminal":true,"provider_code":"insufficient_quota"
+                }),
+            ),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.generation, GenerationState::Waiting);
+        assert_eq!(view.latest_error, None);
+        assert!(view.entries.is_empty());
+        for (n, code) in ["rate_limit_exceeded", "insufficient_quota\nprivate"]
+            .into_iter()
+            .enumerate()
+        {
+            reducer.reduce(
+                &WireEvent::live(
+                    "session",
+                    6 + n as u64,
+                    "error",
+                    json!({
+                        "turn_id":"new","terminal":true,"provider_code":code,
+                        "text":null,"message":"provider\nfailure"
+                    }),
+                ),
+                &mut view,
+                &theme,
+            );
+            assert_eq!(
+                view.latest_error.as_deref(),
+                Some("provider\u{fffd}failure")
+            );
+            assert_eq!(view.entries[0].raw_text, "provider\u{fffd}failure");
+        }
     }
 
     /// A failed turn must leave a transcript row (not just the header band):

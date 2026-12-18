@@ -10,7 +10,8 @@ use crate::design::{
 use crate::{emoji::label, tr};
 use egui::{
     pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
-    Layout, Margin, Rect, RichText, ScrollArea, Sense, TextFormat, Ui, WidgetInfo, WidgetType,
+    Layout, Margin, Popup, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, WidgetInfo,
+    WidgetType,
 };
 use std::time::Duration;
 
@@ -21,19 +22,27 @@ pub(super) use motion::Ink;
 pub(super) use reveal::Reveal;
 
 impl Conversation {
-    pub fn show(&mut self, ui: &mut Ui, theme: &Theme, can_branch: bool) -> Option<super::Branch> {
-        let mut branch = None;
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        theme: &Theme,
+        can_branch: bool,
+    ) -> Option<super::MessageAction> {
+        let mut action = None;
         let can_review = can_branch && self.can_review_reply();
         let can_branch = can_branch && !self.running && !self.blocked();
         let t = *theme;
-        let animate = self.options.smooth && t.motion && self.running && !self.blocked();
+        self.failed_commands();
+        let reveal = self.reveal_command.take();
+        let active = self.running && !self.blocked();
+        let animate = self.options.smooth && t.motion && active;
         self.ink
             .advance(ui.input(|i| i.time), animate && self.streaming.is_some());
         let scroll = ScrollArea::vertical()
             .id_salt(("transcript", self.session.clone()))
             // egui's sticky end otherwise overrides a search target when an
             // old transcript first opens, or when moving away from Latest.
-            .stick_to_bottom(self.reveal.is_none())
+            .stick_to_bottom(self.reveal.is_none() && reveal.is_none())
             .animated(t.motion)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -46,7 +55,13 @@ impl Conversation {
                             ui.set_width(width);
                             ui.spacing_mut().item_spacing.y = shape::GAP;
                             ui.add_space(if width < 500. { 3. } else { 16. });
+                            // Calls are announced as a batch before serial dispatch.
+                            // Only children with their own lifecycle can run together.
+                            let mut busy = false;
                             for i in 0..self.rows.len() {
+                                if reveal == Some(i) {
+                                    ui.scroll_to_cursor(Some(Align::TOP));
+                                }
                                 if !self.options.reasoning
                                     && matches!(self.rows[i], Row::Summary { .. })
                                 {
@@ -55,12 +70,20 @@ impl Conversation {
                                 let first = i == 0 || !matches!(self.rows[i - 1], Row::Activity(_));
                                 let last = !matches!(self.rows.get(i + 1), Some(Row::Activity(_)));
                                 let point = self.branch_points.get(&i).filter(|_| can_branch);
+                                // The override affordance exists only on
+                                // the latest closed turn; older branch
+                                // points keep copy/edit/branch only.
+                                let can_override = point.is_some_and(|id| {
+                                    self.latest_closed_turn() == Some(id.as_str())
+                                });
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
                                     Row::User(s) => {
                                         let bubble = user(ui, t, s);
                                         Reveal::mark(&mut self.reveal, ui, t, i, bubble);
-                                        if let Some(b) = actions(ui, t, bubble, s, true, point) {
-                                            branch = Some(b);
+                                        if let Some(a) =
+                                            actions(ui, t, bubble, s, true, point, false)
+                                        {
+                                            action = Some(a);
                                         }
                                     }
                                     Row::Assistant(s) if !s.is_empty() => {
@@ -75,31 +98,100 @@ impl Conversation {
                                             pos2(ui.max_rect().right(), ui.cursor().top()),
                                         );
                                         Reveal::mark(&mut self.reveal, ui, t, i, message);
-                                        if let Some(b) = actions(ui, t, message, s, false, point) {
-                                            branch = Some(b);
+                                        if let Some(a) =
+                                            actions(ui, t, message, s, false, point, can_override)
+                                        {
+                                            action = Some(a);
                                         }
                                     }
                                     Row::Assistant(_) => {}
-                                    Row::Summary { text, open } => summary(ui, t, text, open),
-                                    Row::Activity(item) => activity(ui, t, item, first, last),
-                                    Row::Error(s) => notice(ui, t.error, icon::WARNING, s),
+                                    Row::Assignment {
+                                        objective,
+                                        prompt,
+                                        open,
+                                    } => {
+                                        user(ui, t, objective);
+                                        disclosure(ui, t, tr("Full assignment"), open, |ui| {
+                                            plain(ui, prompt, ty::body_medium(), 20., t.muted);
+                                        });
+                                    }
+                                    Row::Summary { text, open } => {
+                                        disclosure(ui, t, tr("Reasoning summary"), open, |ui| {
+                                            prose::answer(ui, t, text);
+                                        })
+                                    }
+                                    Row::Activity(item) => {
+                                        let queued = busy && item.status == Status::Pending;
+                                        busy |= item.status == Status::Pending;
+                                        if let Some(n) = item.agent {
+                                            if spawn_row(
+                                                ui,
+                                                t,
+                                                &self.session,
+                                                n,
+                                                &self.agents[n],
+                                                item.status,
+                                                (first, last),
+                                            ) {
+                                                action = Some(super::MessageAction::OpenAgent(n));
+                                            }
+                                        } else {
+                                            activity(ui, t, item, first, last, active, queued)
+                                        }
+                                    }
+                                    Row::Exchange { from, to, text } => {
+                                        ui.add_space(5.);
+                                        ui.label(
+                                            RichText::new(format!("{from}  →  {to}"))
+                                                .font(ty::title_small())
+                                                .color(t.primary),
+                                        );
+                                        plain(ui, text, ty::body_large(), 24., t.text);
+                                        ui.add_space(5.);
+                                    }
+                                    Row::Error {
+                                        text,
+                                        chatgpt_usage,
+                                    } => {
+                                        notice(ui, t.error, icon::WARNING, text);
+                                        if *chatgpt_usage {
+                                            ui.hyperlink_to(
+                                                tr("Manage ChatGPT usage"),
+                                                kepik_types::CHATGPT_USAGE_URL,
+                                            );
+                                        }
+                                    }
                                     Row::Note(s) => notice(ui, t.muted, icon::INFO, s),
                                 });
+                            }
+                            if !self.thread_tail.is_empty() {
+                                prose::answer(ui, t, &self.thread_tail);
+                            }
+                            if let Some(index) = self.failure_link(ui, t) {
+                                self.reveal_failure(index);
+                                ui.ctx().request_repaint();
                             }
                             if self.can_review_reply() {
                                 self.recovery_ui.show(ui, t, can_review);
                             } else if let Some(reason) = self.blocked_reason() {
                                 notice(ui, t.error, icon::WARNING, reason);
-                            } else if self.running
-                                && !matches!(
+                            } else if self.running {
+                                let progress = self.tool_progress();
+                                if matches!(
                                     self.rows.last(),
                                     Some(Row::Activity(Activity {
                                         status: Status::Pending,
                                         ..
                                     }))
-                                )
-                            {
-                                motion::working(ui, t);
+                                ) {
+                                    // The pending row has its own indicator. Keep
+                                    // the counts without adding a second wave.
+                                    if let Some(label) = progress {
+                                        plain(ui, &label, ty::label_large(), 20., t.muted);
+                                    }
+                                } else {
+                                    motion::working(ui, t, progress.as_deref());
+                                }
                             }
                             ui.add_space(if width < 500. { 2. } else { 18. });
                             if std::mem::take(&mut self.jump) {
@@ -143,7 +235,68 @@ impl Conversation {
                 });
             }
         }
-        branch
+        action
+    }
+}
+
+impl Conversation {
+    fn failure_link(&self, ui: &mut Ui, t: Theme) -> Option<usize> {
+        use kepik_types::command::CommandOutcome;
+        let failures = self.command_failures.as_deref()?;
+        let first = failures.first()?;
+        let title = if failures.len() > 1 {
+            format!("{} · {}", tr("Failed commands"), failures.len())
+        } else {
+            match first.outcome {
+                CommandOutcome::Failed(code) => format!("{} · {code}", tr("Review failed command")),
+                CommandOutcome::Timeout => tr("Review timed-out command").into(),
+                CommandOutcome::Exited => return None,
+            }
+        };
+        let width = ui
+            .painter()
+            .layout_no_wrap(title.clone(), ty::emphasized(ty::label_large()), t.text)
+            .size()
+            .x
+            + 62.;
+        let size = vec2(width.min(ui.available_width()), 34.);
+        let link = control(ui, t, icon::WARNING, &title, Kind::Soft, size);
+        if failures.len() == 1 {
+            return link.clicked().then_some(first.at);
+        }
+        let mut selected = None;
+        egui::Popup::menu(&link)
+            .frame(
+                Frame::NONE
+                    .fill(t.container)
+                    .corner_radius(18)
+                    .inner_margin(6),
+            )
+            .show(|ui| {
+                ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                    for failure in failures {
+                        let Row::Activity(item) = &self.rows[failure.at] else {
+                            continue;
+                        };
+                        let status = match failure.outcome {
+                            CommandOutcome::Timeout => tr("Timed out").to_owned(),
+                            CommandOutcome::Failed(code) => code.to_string(),
+                            CommandOutcome::Exited => continue,
+                        };
+                        let title = format!(
+                            "{status} · {}",
+                            item.target.lines().next().unwrap_or_default()
+                        );
+                        if control(ui, t, icon::TERMINAL, &title, Kind::Plain, vec2(300., 36.))
+                            .clicked()
+                        {
+                            selected = Some(failure.at);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        selected
     }
 }
 
@@ -156,9 +309,20 @@ fn actions(
     text: &str,
     mine: bool,
     turn: Option<&String>,
-) -> Option<super::Branch> {
+    can_override: bool,
+) -> Option<super::MessageAction> {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
-    let width = if turn.is_some() { 68. } else { 34. };
+    // Slot 2 is the overflow menu; only an assistant message of a closed turn
+    // can be forced. A user row keeps copy + edit, and a row without a branch
+    // point keeps copy only.
+    let slots = if turn.is_none() {
+        1
+    } else if mine || !can_override {
+        2
+    } else {
+        3
+    };
+    let width = 34. * slots as f32;
     let left = if mine {
         row.right() - width
     } else {
@@ -175,11 +339,104 @@ fn actions(
     let copied = ui
         .data(|d| d.get_temp::<f64>(id))
         .is_some_and(|until| now < until);
-    let alpha = Spring::FastEffects.sample(ui.ctx(), id.with("hover"), hover, t.motion);
-    for second in [false, true] {
-        if second && turn.is_none() {
-            break;
+    // An open overflow popup counts as bar hover: the popup lives outside
+    // `bounds`, so without this the sibling buttons would fade mid-click.
+    let menu_open = Popup::is_id_open(ui.ctx(), id.with("overflow").with("popup"));
+    let alpha =
+        Spring::FastEffects.sample(ui.ctx(), id.with("hover"), hover || menu_open, t.motion);
+    let mut override_choice: Option<u8> = None;
+    for slot in 0..slots {
+        if slot == 2 {
+            // Overflow trigger: the same custom-paint pattern as Copy/Branch
+            // (explicit id, interact, alpha/focus-gated paint), with only the
+            // popup open/close behaviour delegated to egui Popup. Clicking the
+            // trigger toggles via Popup; clicking the item is the only action.
+            let r = Rect::from_min_size(bar.min + vec2(68., 0.), vec2(34., 34.));
+            let tip = tr("More actions");
+            let button = ui
+                .interact(r, id.with("overflow"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
+            let focus = button.has_focus();
+            let opacity = if focus || menu_open { 1. } else { alpha };
+            if opacity > 0. {
+                let hot = button.hovered() || focus || menu_open;
+                let p = ui.painter();
+                action_background(p, &button, menu_open, opacity, t);
+                let ink = if hot { t.primary } else { t.muted };
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    icon::DOTS_THREE,
+                    symbol(18.),
+                    ink.gamma_multiply(opacity),
+                );
+            }
+            if !menu_open {
+                button.clone().on_hover_text(tip);
+            }
+            Popup::menu(&button)
+                .gap(4.)
+                .frame(
+                    Frame::NONE
+                        .fill(t.container)
+                        .stroke(Stroke::new(1_f32, t.outline))
+                        .corner_radius(CornerRadius::same(shape::LARGE_PLUS))
+                        .inner_margin(Margin::symmetric(6, 6)),
+                )
+                .show(|ui| {
+                    let font = ty::emphasized(ty::label_large());
+                    let items = [
+                        tr("Force a response (override a refusal)"),
+                        tr("Force with an operator note…"),
+                    ];
+                    let w = items
+                        .iter()
+                        .map(|label| {
+                            ui.painter()
+                                .layout_no_wrap(label.to_string(), font.clone(), t.text)
+                                .size()
+                                .x
+                        })
+                        .fold(0_f32, f32::max)
+                        + 24.;
+                    // Keep the full action visible in a narrow, zoomed window.
+                    let w = w.min((ui.ctx().screen_rect().width() - 40.).max(48.));
+                    for (choice, label) in items.iter().enumerate() {
+                        let line =
+                            ui.painter()
+                                .layout((*label).into(), font.clone(), t.text, w - 24.);
+                        let size = vec2(w, (line.size().y + 16.).max(48.));
+                        let (item, resp) = ui.allocate_exact_size(size, Sense::click());
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(WidgetType::Button, resp.enabled(), label)
+                        });
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let p = ui.painter();
+                        Interaction::sample(&resp, t).paint(
+                            p,
+                            item,
+                            shape::MEDIUM.into(),
+                            t.text,
+                            t.primary,
+                        );
+                        p.galley_with_override_text_color(
+                            item.left_center() + vec2(12., -line.size().y * 0.5),
+                            line,
+                            if resp.hovered() || resp.has_focus() {
+                                t.primary
+                            } else {
+                                t.text
+                            },
+                        );
+                        if resp.clicked() {
+                            override_choice = Some(choice as u8);
+                        }
+                    }
+                });
+            continue;
         }
+        let second = slot == 1;
         let (glyph, tip) = match (second, mine, copied) {
             (false, _, true) => (icon::CHECK, tr("Copied")),
             (false, _, false) => (icon::COPY, tr("Copy")),
@@ -223,15 +480,28 @@ fn actions(
         }
         if button.on_hover_text(tip).clicked() {
             if second {
-                return Some(super::Branch {
+                return Some(super::MessageAction::Branch(super::Branch {
                     turn: turn?.clone(),
                     draft: mine.then(|| text.to_owned()),
-                });
+                }));
             }
             ui.ctx().copy_text(text.to_owned());
             ui.data_mut(|d| d.insert_temp(id, now + 1.4));
             ui.ctx().request_repaint_after(Duration::from_millis(1410));
         }
+    }
+    match override_choice {
+        Some(0) => {
+            return Some(super::MessageAction::OverrideRefusal {
+                turn: turn?.clone(),
+            })
+        }
+        Some(1) => {
+            return Some(super::MessageAction::OverrideWithNote {
+                turn: turn?.clone(),
+            })
+        }
+        _ => {}
     }
     None
 }
@@ -252,8 +522,7 @@ fn action_background(
     state.paint(p, rect, radius, t.primary.gamma_multiply(alpha), t.primary);
 }
 
-fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
-    let title = tr("Reasoning summary");
+fn disclosure(ui: &mut Ui, t: Theme, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
     let font = ty::emphasized(ty::label_large());
     let width = (ui
         .painter()
@@ -262,12 +531,14 @@ fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
         .x
         + 76.)
         .min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 48.), Sense::click());
     if response.clicked() {
         *open = !*open;
     }
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::Button, response.enabled(), *open, title));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(*open));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
     let state = Interaction::sample(&response, t);
@@ -302,9 +573,7 @@ fn summary(ui: &mut Ui, t: Theme, text: &str, open: &mut bool) {
                 top: 4,
                 bottom: 6,
             })
-            .show(ui, |ui| {
-                prose::answer(ui, t, text);
-            });
+            .show(ui, add);
         let rect = body.response.rect;
         rail(ui, rect, rect.left() + 9., t.outline);
         ui.add_space(6.);
@@ -366,6 +635,10 @@ fn notice(ui: &mut Ui, color: Color32, glyph: &str, text: &str) {
 }
 
 fn copy(ui: &mut Ui, t: Theme, content: &str) {
+    copy_button(ui, t, content, tr("Copy"), 112.);
+}
+
+fn copy_button(ui: &mut Ui, t: Theme, content: &str, label: &str, width: f32) {
     let id = ui.next_auto_id().with("copied");
     let now = ui.input(|i| i.time);
     let active = ui
@@ -374,12 +647,20 @@ fn copy(ui: &mut Ui, t: Theme, content: &str) {
     let (glyph, title) = if active {
         (icon::CHECK, tr("Copied"))
     } else {
-        (icon::COPY, tr("Copy"))
+        (icon::COPY, label)
     };
-    let response = if ui.available_width() < 112. {
+    let available = ui.available_width().max(1.);
+    let response = if available < 112. {
         crate::design::icon_button(ui, t, glyph, title, Kind::Plain, vec2(36., 36.))
     } else {
-        control(ui, t, glyph, title, Kind::Plain, vec2(112., 36.))
+        control(
+            ui,
+            t,
+            glyph,
+            title,
+            Kind::Plain,
+            vec2(width.min(available), 36.),
+        )
     };
     if response.clicked() {
         ui.ctx().copy_text(content.to_owned());
@@ -389,23 +670,152 @@ fn copy(ui: &mut Ui, t: Theme, content: &str) {
 }
 
 impl Status {
-    fn style(self, t: Theme) -> (&'static str, &'static str, Color32) {
+    pub(super) fn style(self, t: Theme) -> (&'static str, &'static str, Color32) {
         match self {
             Self::Pending => (tr("Running"), icon::HOURGLASS_SIMPLE, t.primary),
             Self::Succeeded => (tr("Succeeded"), icon::CHECK, t.success),
             Self::Failed => (tr("Failed"), icon::WARNING, t.error),
+            Self::NotStarted => (tr("Not started"), icon::WARNING, t.error),
             Self::Refused => (tr("Refused"), icon::MINUS_CIRCLE, t.error),
             Self::Skipped => (tr("Not executed"), icon::MINUS_CIRCLE, t.muted),
             Self::Cached => (tr("Cached"), icon::CLOCK, t.muted),
+            Self::Exited => (tr("Finished"), icon::TERMINAL, t.muted),
+            Self::CheckFiles => (tr("Check files"), icon::INFO, t.primary),
+            Self::NoMatch => (tr("No match"), icon::MAGNIFYING_GLASS, t.muted),
+            Self::Started => (tr("Started"), icon::CLOCK, t.muted),
+            Self::Interrupted => (tr("Interrupted"), icon::STOP, t.muted),
             Self::Timeout => (tr("Timed out"), icon::WARNING, t.error),
             Self::Unverified => (tr("Unverified"), icon::WARNING, t.error),
         }
     }
 }
 
+fn spawn_row(
+    ui: &mut Ui,
+    t: Theme,
+    seed: &str,
+    n: usize,
+    agent: &super::Agent,
+    status: Status,
+    (first, last): (bool, bool),
+) -> bool {
+    if first {
+        ui.add_space(4.);
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 62.), Sense::click());
+    let (label, glyph, color) = status.style(t);
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            response.enabled(),
+            format!("{} {}, {label}", tr("Sub-agent"), agent.name),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let state = Interaction::sample(&response, t);
+        let shape = state.list_radius(first, last);
+        p.rect_filled(rect, shape, t.container);
+        state.paint(p, rect, shape, t.text, t.primary);
+        let center = rect.left_center() + vec2(30., 0.);
+        crate::agent_mark::interactive(
+            p,
+            Rect::from_center_size(center, vec2(42., 42.)),
+            seed,
+            n,
+            t,
+            &response,
+        );
+        let x = rect.left() + 58.;
+        let y = rect.center().y;
+        p.text(
+            pos2(rect.right() - 19., y),
+            Align2::CENTER_CENTER,
+            icon::CARET_RIGHT,
+            symbol(16.),
+            t.muted,
+        );
+        let mut end = rect.right() - 38.;
+        if rect.width() > 365. {
+            end = p
+                .text(
+                    pos2(end, y),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    ty::label_large(),
+                    color,
+                )
+                .left()
+                - 6.;
+        }
+        end = p
+            .text(
+                pos2(end, y),
+                Align2::RIGHT_CENTER,
+                glyph,
+                symbol(16.),
+                color,
+            )
+            .left()
+            - 10.;
+        let w = (end - x).max(1.);
+        let name = elide(p, &agent.name, ty::emphasized(ty::title_medium()), w);
+        let right = p
+            .text(
+                pos2(x, y - 10.),
+                Align2::LEFT_CENTER,
+                name,
+                ty::emphasized(ty::title_medium()),
+                t.text,
+            )
+            .right();
+        let action = tr("spawn");
+        if end - right
+            > 12.
+                + p.layout_no_wrap(action.into(), ty::label_medium(), t.muted)
+                    .size()
+                    .x
+        {
+            p.text(
+                pos2(right + 9., y - 10.),
+                Align2::LEFT_CENTER,
+                action,
+                ty::label_medium(),
+                t.muted,
+            );
+        }
+        let objective = agent.objective.lines().next().unwrap_or_default();
+        let detail;
+        let subtitle = if status == Status::Pending && !agent.active_tool.is_empty() {
+            detail = format!("{} · {objective}", agent.active_tool);
+            detail.as_str()
+        } else {
+            objective
+        };
+        let f = ty::body_medium();
+        let line = elide(p, subtitle, f.clone(), w);
+        p.text(pos2(x, y + 11.), Align2::LEFT_CENTER, line, f, t.muted);
+    }
+    if last {
+        ui.add_space(4.);
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("{} · {label}\n{}", agent.name, agent.objective))
+        .clicked()
+}
+
 // Continuous segmented lists keep long tool runs scannable. Status gets its
 // own slot so even very long file names cannot hide a failure or refusal.
-fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool) {
+fn activity(
+    ui: &mut Ui,
+    t: Theme,
+    item: &mut Activity,
+    first: bool,
+    last: bool,
+    active: bool,
+    queued: bool,
+) {
     if first {
         ui.add_space(4.);
     }
@@ -413,7 +823,16 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
     let compact = width < 420.;
     let (rect, response) =
         ui.allocate_exact_size(vec2(width, if compact { 68. } else { 48. }), Sense::click());
-    let (status, glyph, tone) = item.status.style(t);
+    let (label, glyph, tone) = if queued {
+        (tr("Queued"), icon::CLOCK, t.muted)
+    } else {
+        item.status.style(t)
+    };
+    let status = match (item.status, item.command.and_then(|c| c.code)) {
+        (Status::Exited | Status::Failed, Some(code)) => format!("{label} · {code}"),
+        _ => label.to_owned(),
+    };
+    let multiline = item.label == "exec" && item.target.contains('\n');
     let action = match item.label.as_str() {
         "read" => tr("Read"),
         "write" => tr("Write"),
@@ -423,7 +842,19 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
         "search" | "grep" => tr("Search"),
         other => other,
     };
-    let title = format!("{action}   {}", item.target);
+    let summary;
+    let target = if multiline {
+        summary = format!(
+            "{} · {} {}",
+            tr("Command"),
+            item.target.lines().count(),
+            tr("lines")
+        );
+        summary.as_str()
+    } else {
+        item.target.as_str()
+    };
+    let title = format!("{action}   {target}");
     if response.clicked() {
         item.open = !item.open;
     }
@@ -435,6 +866,8 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
             format!("{title}, {status}"),
         )
     });
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(item.open));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -469,7 +902,7 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
         let font = ty::title_small();
         let label = elide(painter, action, font.clone(), (limit - start).max(1.));
         let complete = label == action;
-        if item.status == Status::Pending && t.motion {
+        if item.status == Status::Pending && !queued && t.motion && active {
             motion::wave(ui, t, rect.left() + 10., title_y, 24.);
         } else {
             painter.text(
@@ -488,17 +921,12 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
             t.text,
         );
         let target_x = label_rect.right() + 12.;
-        if complete && !item.target.is_empty() && limit - target_x > 24. {
+        if complete && !target.is_empty() && limit - target_x > 24. {
             let font = ty::body_medium();
             let target = if matches!(item.label.as_str(), "read" | "write" | "edit") {
-                crate::workspace::middle_elide(
-                    painter,
-                    &item.target,
-                    font.clone(),
-                    limit - target_x,
-                )
+                crate::workspace::middle_elide(painter, target, font.clone(), limit - target_x)
             } else {
-                elide(painter, &item.target, font.clone(), limit - target_x)
+                elide(painter, target, font.clone(), limit - target_x)
             };
             painter.text(
                 pos2(target_x, title_y),
@@ -511,7 +939,12 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
         painter.text(
             pos2(status_x, status_y),
             Align2::LEFT_CENTER,
-            status,
+            elide(
+                painter,
+                &status,
+                ty::label_large(),
+                if compact { width - 80. } else { 104. },
+            ),
             ty::label_large(),
             tone,
         );
@@ -524,29 +957,102 @@ fn activity(ui: &mut Ui, t: Theme, item: &mut Activity, first: bool, last: bool)
             .corner_radius(shape::list(false, last, 0., 0.))
             .show(ui, |ui| {
                 ui.set_width((width - 32.).max(1.));
-                if !item.target.is_empty() {
+                if multiline {
+                    ScrollArea::vertical()
+                        .id_salt(("command", response.id))
+                        .max_height(190.)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            plain(ui, &item.target, FontId::monospace(14.), 20., t.text);
+                        });
+                    copy(ui, t, &item.target);
+                } else if !item.target.is_empty() {
                     plain(ui, &item.target, ty::title_small(), 20., t.text);
                 }
-                if let Some(receipt) = &item.receipt {
-                    plain(
-                        ui,
-                        &format!("{} {receipt}", tr("Receipt")),
-                        ty::body_medium(),
-                        20.,
-                        t.muted,
-                    );
+                if let Some(command) = item.command {
+                    ui.add_space(4.);
+                    if let Some(code) = command.code {
+                        plain(
+                            ui,
+                            &format!("{} {code}", tr("Exit code")),
+                            ty::label_large(),
+                            20.,
+                            tone,
+                        );
+                    }
+                }
+                let receipt = |ui: &mut Ui| {
+                    if let Some(id) = &item.receipt {
+                        plain(
+                            ui,
+                            &format!("{} {id}", tr("Receipt")),
+                            ty::body_medium(),
+                            20.,
+                            t.muted,
+                        );
+                    }
+                };
+                if item.label != "exec" {
+                    receipt(ui);
                 }
                 if !item.output.is_empty() {
                     ui.add_space(6.);
-                    plain(ui, &item.output, FontId::monospace(14.), 20., t.text);
-                    copy(ui, t, &item.output);
+                    if item.label == "exec" {
+                        ScrollArea::vertical()
+                            .id_salt(("console", response.id))
+                            .max_height(240.)
+                            .stick_to_bottom(item.status == Status::Failed)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                plain(
+                                    ui,
+                                    item.displayed_output(),
+                                    FontId::monospace(14.),
+                                    20.,
+                                    t.text,
+                                );
+                            });
+                    } else {
+                        plain(
+                            ui,
+                            item.displayed_output(),
+                            FontId::monospace(14.),
+                            20.,
+                            t.text,
+                        );
+                    }
                 } else {
-                    let message = if item.status == Status::Pending {
+                    let message = if queued {
+                        tr("Queued")
+                    } else if item.status == Status::Pending {
                         tr("Waiting for a result")
                     } else {
                         tr("No output was supplied.")
                     };
                     plain(ui, message, ty::body_medium(), 20., t.muted);
+                }
+                if let Some(command) = item.command {
+                    ui.add_space(4.);
+                    if let Some([checks, launch, run]) = command.timings_ms {
+                        let times = format!(
+                            "{} {checks} ms · {} {launch} ms · {} {run} ms",
+                            tr("Preparation"),
+                            tr("Startup"),
+                            tr("Execution and cleanup"),
+                        );
+                        plain(ui, &times, ty::body_medium(), 20., t.muted);
+                    }
+                    plain(ui, command.detail(), ty::body_medium(), 20., t.muted);
+                }
+                if item.label == "exec" {
+                    receipt(ui);
+                }
+                if !item.output.is_empty() {
+                    if item.console.is_some() {
+                        copy_button(ui, t, &item.output, tr("Copy receipt"), 228.);
+                    } else {
+                        copy(ui, t, &item.output);
+                    }
                 }
             });
     }

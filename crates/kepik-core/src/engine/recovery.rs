@@ -309,6 +309,32 @@ impl<'a, E: RecoveryRecord> MutationReceipts<'a, E> {
         }
     }
 
+    fn exited_exec(&self, call_id: &str, turn_id: Option<&str>, terminal_n: u64) -> bool {
+        let Some(rows) = self.rows.get(call_id) else {
+            return false;
+        };
+        let [action, _, result] = rows.as_slice() else {
+            return false;
+        };
+        let Some(action_n) = action.n() else {
+            return false;
+        };
+        let Some(effect) = action.get("effect_id").and_then(Value::as_str) else {
+            return false;
+        };
+        let action_id = format!("ev:{action_n}");
+        result.n().is_some_and(|n| n < terminal_n)
+            && self
+                .links
+                .get(&("action_id", action_id.as_str()))
+                .is_some_and(|v| v.len() == 2)
+            && self
+                .links
+                .get(&("effect_id", effect))
+                .is_some_and(|v| v.len() == 3)
+            && crate::tools::receipt::exited_exec(rows, call_id, turn_id)
+    }
+
     fn check(
         &self,
         call_id: &str,
@@ -824,7 +850,11 @@ fn reduce_recovery_events<E: RecoveryRecord>(events: &[E]) -> io::Result<Recover
                     | "not_started"
                     | "aborted"
                     | "not_executed"
-            ) {
+            ) || (tool == "exec"
+                && status == "uncertain"
+                && terminal_event_n.is_some_and(|n| {
+                    mutation_receipts.exited_exec(&call_id, turn_id.as_deref(), n)
+                })) {
                 RecoveryDisposition::Completed
             } else {
                 RecoveryDisposition::Uncertain
@@ -1174,6 +1204,79 @@ mod tests {
         assert_eq!(settled.disposition, RecoveryDisposition::Interrupted);
         assert!(!settled.requires_operator_review());
         assert!(settled.completed_call_ids.is_empty());
+    }
+
+    #[test]
+    fn exited_exec_keeps_its_verdict_without_locking_closed_turns() {
+        use serde_json::json;
+        let home = tempdir().unwrap();
+        let mut j = Journal::new(home.path(), "exited").unwrap();
+        j.emit("turn_start", json!({"turn_id":"t"})).unwrap();
+        let action=j.emit("action",json!({"call_id":"c","tool":"exec","args_hash":"h","effect_id":"e","attempt":1,"executed":false})).unwrap();
+        let link = format!("ev:{}", action.n().unwrap());
+        j.emit("effect_started",json!({"call_id":"c","tool":"exec","action_id":link,"args_hash":"h","effect_id":"e","attempt":1,"executed":true})).unwrap();
+        j.emit("tool_result",json!({
+            "call_id":"c","tool":"exec","executed":true,"status":"uncertain","error_kind":"uncertain",
+            "action_id":link,"effect_id":"e","attempt":1,"cancelled":false,"timed_out":false,"exit_code":0,
+            "meta":{"exit_code":0,"cancelled":false,"timed_out":false,"postcondition":"unknown","path_evidence":[]}
+        })).unwrap();
+        assert!(recover_journal(&mut j).unwrap().requires_operator_review());
+        j.emit("turn_end", json!({"turn_id":"t","reason":"done"}))
+            .unwrap();
+        let rows = j.read_all().unwrap();
+        let summary = recover_events(&rows).unwrap();
+        assert!(!summary.requires_operator_review(), "{summary:?}");
+        assert_eq!(
+            summary.in_flight_effects[0].receipt_status.as_deref(),
+            Some("uncertain")
+        );
+        let mut failed = rows.clone();
+        failed[3].fields.insert("exit_code".into(), json!(1));
+        failed[3].fields.get_mut("meta").unwrap()["exit_code"] = json!(1);
+        assert!(!recover_events(&failed).unwrap().requires_operator_review());
+
+        for (field, bad) in [
+            ("executed", json!(false)),
+            ("exit_code", Value::Null),
+            ("action_id", json!("ev:9999")),
+            ("turn_id", json!("another")),
+            ("effect_id", json!("foreign")),
+            ("tool", json!("read")),
+            ("timed_out", json!(true)),
+            ("cancelled", json!(true)),
+            ("error_kind", Value::Null),
+        ] {
+            let mut disputed = rows.clone();
+            disputed[3].fields.insert(field.into(), bad);
+            assert!(
+                recover_events(&disputed)
+                    .unwrap()
+                    .requires_operator_review(),
+                "{field}"
+            );
+        }
+        for key in ["cancelled", "timed_out", "cancelled_after_action"] {
+            let mut disputed = rows.clone();
+            disputed[3].fields.get_mut("meta").unwrap()[key] = json!(true);
+            assert!(
+                recover_events(&disputed)
+                    .unwrap()
+                    .requires_operator_review(),
+                "{key}"
+            );
+        }
+        for index in [2, 3] {
+            let mut disputed = rows.clone();
+            disputed.remove(index);
+            assert!(recover_events(&disputed)
+                .unwrap()
+                .requires_operator_review());
+        }
+        let mut duplicate = rows.clone();
+        duplicate.insert(3, rows[3].clone());
+        assert!(recover_events(&duplicate)
+            .unwrap()
+            .requires_operator_review());
     }
 
     #[test]

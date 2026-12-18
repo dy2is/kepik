@@ -164,6 +164,7 @@ pub enum EngineEvent {
     },
     ToolResult(ToolResult),
     SteeringInjected {
+        event_n: Option<u64>,
         qid: String,
         text: String,
         seam: String,
@@ -191,6 +192,9 @@ pub enum EngineEvent {
     /// row remains the authority.
     SubagentSpawn {
         handle: String,
+        call_id: String,
+        name: String,
+        group_id: String,
         child_session_id: String,
         task: String,
         objective: String,
@@ -221,13 +225,26 @@ pub enum EngineEvent {
     /// `aborted`), never a success claim for a stopped child.
     SubagentFinish {
         handle: String,
+        call_id: String,
+        name: String,
+        group_id: String,
         child_session_id: String,
         status: String,
         report_ok: Option<bool>,
         error: Option<String>,
     },
+    /// A bounded public note queued between two live siblings.
+    SubagentMessage {
+        group_id: String,
+        from_handle: String,
+        to_handle: String,
+        from_name: String,
+        to_name: String,
+        text: String,
+    },
     Error {
         message: String,
+        provider_code: Option<String>,
     },
     TurnEnded {
         reason: String,

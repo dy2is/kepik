@@ -183,7 +183,7 @@ const FIRST_REPLY: &str = "The marker is copper.";
 const SECOND_PROMPT: &str = "What was the marker?";
 const SECOND_REPLY: &str = "Copper.";
 
-async fn read_request(
+pub(super) async fn read_request(
     listener: &TcpListener,
     expected_method_and_path: &str,
     key: &str,
@@ -217,7 +217,11 @@ async fn read_request(
     (request, length)
 }
 
-async fn write_response(request: &mut BufReader<TcpStream>, content_type: &str, body: &str) {
+pub(super) async fn write_response(
+    request: &mut BufReader<TcpStream>,
+    content_type: &str,
+    body: &str,
+) {
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
@@ -652,7 +656,7 @@ async fn native_responses_preview_keeps_same_route_and_model_bound_to_separate_a
         // Bypass both dispatchers. Loading A's journal must fail before B
         // publishes an actor for a session it did not admit.
         assert_eq!(
-            b.send_actor_chat(a_id, "internal mismatch".into())
+            b.send_actor_chat(a_id, "internal mismatch".into(), None, None, None)
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -667,7 +671,7 @@ async fn native_responses_preview_keeps_same_route_and_model_bound_to_separate_a
         let admitted = &b.account_preview().unwrap().created;
         let model = admitted.lock().unwrap().remove(b_id).unwrap();
         assert_eq!(
-            b.send_actor_chat(b_id, "revoked admission".into())
+            b.send_actor_chat(b_id, "revoked admission".into(), None, None, None)
                 .await
                 .unwrap_err()
                 .to_string(),

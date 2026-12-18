@@ -343,12 +343,12 @@ mod tests {
 
     fn snapshot() -> Value {
         json!({
-            "attached":true,"live_tail":[],"running":false,"view_only":false,"recovery_required":true,
+            "attached":true,"running":false,"view_only":false,"recovery_required":true,
             "session":{"folderless":true,"cwd":"","session_id":"chat","last_event_n":3,
                 "running":false,"view_only":false,"model":"fixture"},
             "recovery":{"turn_id":"t","last_event_n":3,"terminal_event_n":null,
                 "in_flight_effects":[],"steering_facts":[]},
-            "pending_gates":[],
+            "pending_gates":[], "live_tail":[],
             "replay":[
                 {"event":"turn_start","session":"chat","turn_id":"t","journal_n":1},
                 {"event":"user","session":"chat","text":"Original question","turn_id":"t","journal_n":2},

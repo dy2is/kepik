@@ -198,6 +198,33 @@ impl PathCapability {
         Ok(parent.display_path)
     }
 
+    /// Normalize a supervisor's evidence target. Existing callers may supply
+    /// absolute in-root paths. Validate the entire suffix before looking up
+    /// any component, including names below a directory that does not exist.
+    pub(super) fn evidence_relative(&self, path: &str) -> io::Result<String> {
+        if !self.access.can_read() {
+            return Err(capability_denied("capability does not grant read access"));
+        }
+        let relative = self.relative_checked(path, true)?;
+        #[cfg(windows)]
+        {
+            use crate::tools::fs::windows_containment::validate_windows_relative_path;
+            Ok(validate_windows_relative_path(&relative)?.join("\\"))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Path::new(&relative)
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name),
+                    _ => None,
+                })
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+
     fn relative_checked(&self, path: &str, allow_absolute: bool) -> io::Result<String> {
         let candidate = Path::new(path);
         let relative = if candidate.is_absolute() && allow_absolute {
@@ -417,6 +444,29 @@ impl RootedDir {
 
     pub(crate) fn root_path(&self) -> &Path {
         &self.root_path
+    }
+}
+
+impl RootedDir {
+    /// A missing parent and a missing leaf both mean that the proposed
+    /// output is absent. Never turn a different resolution error into absence.
+    pub(super) fn open_evidence_file(&self, relative: &str) -> io::Result<Option<fs::File>> {
+        let parent = match self.resolve_parent(relative) {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                #[cfg(windows)]
+                verify_windows_root_path(&self.root_path)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let file = match parent.open_existing() {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        self.ensure_resolved_parent_beneath_root(&parent)?;
+        Ok(file)
     }
 }
 

@@ -2,6 +2,120 @@ use super::*;
 use design::bold;
 
 #[test]
+fn access_level_defaults_and_legacy_machine_scope_migrates() {
+    // Fresh prefs default to the project level with env inheritance.
+    let fresh = Preferences::default();
+    assert_eq!(fresh.effective_access(), AccessLevel::Project);
+    assert_eq!(fresh.exec_net_full, None);
+    assert_eq!(fresh.subagents_enabled, None);
+    assert_eq!(fresh.context_spine_enabled, None);
+
+    // A prefs file written by the pre-enum build (machine_scope only)
+    // still resolves to Machine instead of silently downgrading.
+    let legacy: Preferences = serde_json::from_str(r#"{"machine_scope":true}"#).unwrap();
+    assert_eq!(legacy.effective_access(), AccessLevel::Machine);
+
+    // Setting a level keeps the legacy mirror in sync both ways.
+    let mut prefs = Preferences::default();
+    prefs.set_access(AccessLevel::ReadOnly);
+    assert!(!prefs.machine_scope);
+    assert_eq!(prefs.effective_access(), AccessLevel::ReadOnly);
+    prefs.set_access(AccessLevel::Machine);
+    assert!(prefs.machine_scope);
+    assert_eq!(prefs.effective_access(), AccessLevel::Machine);
+    prefs.set_access(AccessLevel::Project);
+    assert!(!prefs.machine_scope);
+
+    // Snake-case serde names are the on-disk contract.
+    let encoded = serde_json::to_string(&AccessLevel::ReadOnly).unwrap();
+    assert_eq!(encoded, "\"read_only\"");
+    assert_eq!(
+        serde_json::from_str::<AccessLevel>("\"machine\"").unwrap(),
+        AccessLevel::Machine
+    );
+}
+
+#[test]
+fn machine_commands_require_a_fresh_opt_in_after_a_downgrade() {
+    let mut prefs: Preferences = serde_json::from_str(
+        r#"{"access_level":"project","machine_scope":true,"exec_root_machine":true}"#,
+    )
+    .unwrap();
+    assert_eq!(prefs.effective_access(), AccessLevel::Project);
+    assert!(!prefs.machine_commands());
+    prefs.set_access(AccessLevel::Machine);
+    assert_eq!(prefs.exec_root_machine, None);
+    prefs.exec_root_machine = Some(true);
+    let restored: Preferences =
+        serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+    assert_eq!(restored.machine_commands(), cfg!(windows));
+    for level in [AccessLevel::Project, AccessLevel::ReadOnly] {
+        let mut narrowed = restored;
+        narrowed.set_access(level);
+        narrowed.set_access(AccessLevel::Machine);
+        assert_eq!(narrowed.exec_root_machine, None);
+    }
+}
+
+#[test]
+fn access_panel_preserves_inherited_values_until_a_real_click() {
+    use egui::accesskit::{Action, ActionRequest, Toggled};
+    let (bridge, _peer) = bridge::fixture::pair();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    design::fonts(&ctx);
+    let mut app = Desktop::with_bridge(
+        &ctx,
+        PathBuf::from("chosen"),
+        bridge,
+        Preferences::default(),
+    );
+    app.online = true;
+    app.capabilities_report = Some(json!({
+        "effects_posture":"project", "subagents_enabled":false, "context_spine":false,
+        "sandbox":{"available":true, "network":"full","command_root":"project","kind":"windows_mxc"}
+    }));
+    let before = app.prefs;
+    let mut click = None;
+    for frame in 0..4 {
+        let mut input = RawInput::default();
+        if let Some(target) = click.take() {
+            input
+                .events
+                .push(Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                }));
+        }
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.access_preferences(ui));
+        });
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let (id, network) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(tr("Allow commands full network access")))
+            .unwrap();
+        if frame <= 1 {
+            assert_eq!(network.toggled(), Some(Toggled::True));
+            assert_eq!(before, app.prefs);
+            assert!(!before.launch_differs(&app.prefs));
+            if frame == 1 {
+                click = Some(*id);
+            }
+        } else {
+            assert_eq!(network.toggled(), Some(Toggled::False));
+            assert_eq!(app.prefs.exec_net_full, Some(false));
+            assert_eq!(app.prefs.subagents_enabled, None);
+            assert_eq!(app.prefs.context_spine_enabled, None);
+            assert_eq!(app.prefs.exec_root_machine, None);
+            assert!(before.launch_differs(&app.prefs));
+        }
+    }
+}
+
+#[test]
 fn system_motion_and_local_preference_are_independent() {
     for reduced in [false, true] {
         let prefs = Preferences {
@@ -278,8 +392,9 @@ fn narrow_french_choices_keep_labels_check_and_hit_targets() {
                 Shape::Rect(r) if r.fill == t.high || r.fill == t.primary => {
                     if r.fill == t.primary {
                         assert_eq!(targets.len(), selected);
-                        assert_eq!(r.corner_radius, CornerRadius::same(20));
+                        assert_eq!(r.corner_radius, CornerRadius::same(24));
                     }
+                    assert_eq!(r.rect.height(), 48.);
                     targets.push(r.rect);
                 }
                 Shape::Text(text) => labels.push(text.galley.job.text.as_str()),
@@ -384,7 +499,20 @@ fn font_changes_keep_accents_icons_and_bold_text() {
         face.install(&ctx);
         let _ = ctx.run(RawInput::default(), |ctx| {
             ctx.fonts(|fonts| {
-                for font in [FontId::proportional(16.), bold(16.)] {
+                for font in [
+                    FontId::proportional(16.),
+                    design::type_scale::title_small(),
+                    bold(16.),
+                    design::type_scale::emphasized(design::type_scale::display_medium()),
+                    FontId::monospace(14.),
+                ] {
+                    for c in "→←↑↓↔↳⇒⇧⌘⌥⌫⏎↵•…—✓✔✗✘★☆⚠∞≠≤≥±∑√─│├└▶▸".chars()
+                    {
+                        assert!(
+                            fonts.has_glyph(&font, c) && fonts.glyph_width(&font, c) > 1.,
+                            "missing {c} in {face:?} {font:?}"
+                        );
+                    }
                     assert!(fonts.has_glyphs(&font, "Réglages français"));
                     assert!(fonts.has_glyphs(&design::symbol(16.), ic::CHECK));
                     for c in 'a'..='z' {

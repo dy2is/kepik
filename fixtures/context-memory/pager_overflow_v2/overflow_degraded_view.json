@@ -16,7 +16,7 @@
   {
    "origin": "banner",
    "role": "user",
-   "text": "<system-note>[kern context degradation: the 3 least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>"
+   "text": "<system-note>[kepik context degradation: the 3 least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>"
   },
   {
    "origin": "history",
@@ -26,7 +26,7 @@
   {
    "origin": "history",
    "role": "tool",
-   "text": "result block 10 start\nline 10-0000 payload payload payload payload payload payload \nline 10-0001 payload payload payload\n[kern context degradation: body truncated from <FROM> to 120 chars to fit the verified window. Full text: <SCRATCH>/deg6 - read(path) restores it.]\n"
+   "text": "result block 10 start\nline 10-0000 payload payload payload payload payload payload \nline 10-0001 payload payload payload\n[kepik context degradation: body truncated from <FROM> to 120 chars to fit the verified window. Full text: <SCRATCH>/deg6 - read(path) restores it.]\n"
   },
   {
    "origin": "history",
@@ -36,7 +36,7 @@
   {
    "origin": "history",
    "role": "tool",
-   "text": "result block 11 start\nline 11-0000 payload payload payload payload payload payload \nline 11-0001 payload payload payload\n[kern context degradation: body truncated from <FROM> to 120 chars to fit the verified window. Full text: <SCRATCH>/deg8 - read(path) restores it.]\n"
+   "text": "result block 11 start\nline 11-0000 payload payload payload payload payload payload \nline 11-0001 payload payload payload\n[kepik context degradation: body truncated from <FROM> to 120 chars to fit the verified window. Full text: <SCRATCH>/deg8 - read(path) restores it.]\n"
   },
   {
    "origin": "history",

@@ -130,6 +130,8 @@ exit 0
 }
 
 fn make_executable(path: &Path) {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -257,6 +259,26 @@ exit {code}
     .unwrap();
     make_executable(&script);
     script
+}
+
+#[test]
+fn launch_help_describes_the_operator_network_opt_in() {
+    let output = cli(&["launch", "--help"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("network-isolated unless KEPIK_EXEC_NET=full"),
+        "launch --help must describe the operator network opt-in:\n{stdout}"
+    );
+    let flattened = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !flattened.contains("exec and network stay refused"),
+        "launch --help must not claim exec/network are refused:\n{stdout}"
+    );
 }
 
 #[test]

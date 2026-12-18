@@ -85,6 +85,9 @@ pub(crate) enum EffectsPosture {
     Off,
     Staged,
     Project,
+    /// Relative paths and command cwd stay in the launch project. A separate
+    /// operator choice can extend Windows MXC to other local folders.
+    Machine,
     On,
 }
 
@@ -94,13 +97,14 @@ impl EffectsPosture {
             Self::Off => "off",
             Self::Staged => "staged",
             Self::Project => "project",
+            Self::Machine => "machine",
             Self::On => "on",
         }
     }
 
     /// Whether this posture installs a workspace mutation host at all.
     pub(crate) const fn is_mutating(self) -> bool {
-        matches!(self, Self::Staged | Self::Project)
+        matches!(self, Self::Staged | Self::Project | Self::Machine)
     }
 
     fn parse(value: &str) -> io::Result<Self> {
@@ -108,9 +112,10 @@ impl EffectsPosture {
             "off" => Ok(Self::Off),
             "staged" => Ok(Self::Staged),
             "project" => Ok(Self::Project),
+            "machine" => Ok(Self::Machine),
             "on" => Ok(Self::On),
             other => Err(invalid_startup(format!(
-                "KEPIK_EFFECTS must be one of off, staged, project, on; got {other:?}"
+                "KEPIK_EFFECTS must be one of off, staged, project, machine, on; got {other:?}"
             ))),
         }
     }
@@ -208,7 +213,7 @@ pub(crate) struct StartupConfig {
     pub approval_timeout: Duration,
     /// Network mode resolved once from `KEPIK_EXEC_NET` at startup.
     pub sandbox_exec_net: kepik_core::NetworkMode,
-    /// Snapshot of bubblewrap binary presence at startup.
+    /// Snapshot of platform sandbox availability at startup.
     pub sandbox_status: kepik_core::SandboxStatus,
     /// Always `true`; MCP stdio mounts are quarantined in this build.
     pub mcp_disabled: bool,
@@ -323,7 +328,7 @@ impl StartupConfig {
         };
         if effects == EffectsPosture::On {
             return Err(invalid_startup(
-                "KEPIK_EFFECTS=on is refused: the supported postures are off, staged (a dedicated disposable workspace, approval per write/edit), and project (the launch directory, no per-write approval); exec and network stay refused in every posture",
+                "KEPIK_EFFECTS=on is refused: the supported postures are off, staged (a dedicated disposable workspace, approval per write/edit), and project (the launch directory, no per-write approval); project commands require an isolated sandbox",
             ));
         }
         let effects_workspace = match effects {
@@ -350,6 +355,14 @@ impl StartupConfig {
                 if effects_workspace.is_some() {
                     return Err(invalid_startup(
                         "KEPIK_EFFECTS_WORKSPACE is not used by KEPIK_EFFECTS=project: the project posture grants the session workspace (the directory Kepik is opened in)",
+                    ));
+                }
+                None
+            }
+            EffectsPosture::Machine => {
+                if effects_workspace.is_some() {
+                    return Err(invalid_startup(
+                        "KEPIK_EFFECTS_WORKSPACE is not used by KEPIK_EFFECTS=machine: the machine posture uses the launch directory and permits explicit absolute paths",
                     ));
                 }
                 None
@@ -461,7 +474,7 @@ impl StartupConfig {
         let approval_timeout = parse_approval_timeout(approval_timeout_s)?;
 
         let sandbox_exec_net = resolve_exec_net(exec_net)?;
-        let sandbox_status = snapshot_sandbox_status();
+        let sandbox_status = snapshot_sandbox_status(sandbox_exec_net);
         let mcp_disabled = true;
 
         Ok(Self {
@@ -484,21 +497,8 @@ impl StartupConfig {
     }
 }
 
-/// Resolve the execution network mode from `KEPIK_EXEC_NET` exactly once, at
-/// startup.
-///
-/// The accepted values mirror [`kepik_core::NetworkMode::try_from_env`]:
-/// absent means `isolated`, and `isolated`/`full` are honored. Every other
-/// outcome refuses startup:
-///
-/// * an unknown or malformed value is refused with an error naming
-///   `KEPIK_EXEC_NET`, never silently reinterpreted as the default;
-/// * `allow` is refused because a host allowlist has no enforcement backend
-///   yet, so the requested mode cannot be truthfully enforced.
-///
-/// The resolution is deliberately explicit-argument based (the caller passes
-/// the raw environment value) so unit tests never depend on the developer's
-/// shell.
+/// Parse the operator's network ceiling once. Invalid values and unsupported
+/// allowlists are startup errors, never implicit grants or silent downgrades.
 fn resolve_exec_net(value: Option<OsString>) -> io::Result<kepik_core::NetworkMode> {
     let mode = kepik_core::NetworkMode::parse(
         value
@@ -540,7 +540,13 @@ fn raw_exec_net_reason(value: Option<&std::ffi::OsStr>) -> String {
 /// used to perform: presence is not a namespace/platform qualification. The
 /// snapshot is frozen in the config so the capability report never re-reads
 /// the environment and can only report what startup actually observed.
-fn snapshot_sandbox_status() -> kepik_core::SandboxStatus {
+#[cfg(windows)]
+fn snapshot_sandbox_status(mode: kepik_core::NetworkMode) -> kepik_core::SandboxStatus {
+    kepik_core::SandboxStatus::windows_for_mode(mode)
+}
+
+#[cfg(not(windows))]
+fn snapshot_sandbox_status(_mode: kepik_core::NetworkMode) -> kepik_core::SandboxStatus {
     let bwrap = std::env::var_os("KEPIK_BWRAP")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -936,18 +942,30 @@ fn resolve_startup_path_named(
     Ok(resolved)
 }
 
-fn verify_project_root(files: &kepik_core::FsTool, kepik_home: &Path) -> io::Result<()> {
+fn contains_path(root: &Path, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        kepik_core::tools::fs::windows_containment::is_contained_in_windows_root(
+            &root.to_string_lossy(),
+            &path.to_string_lossy(),
+        )
+    }
+    #[cfg(not(windows))]
+    path.starts_with(root)
+}
+
+fn verify_project_root(files: &kepik_core::FsTool, kepik_home: &Path) -> io::Result<PathBuf> {
     files.verify_root_path()?;
     // KEPIK_HOME may not exist yet. Resolve existing ancestors before checking
     // overlap so startup refuses before creating state inside the grant.
     let home = resolve_startup_path(kepik_home, |_| Ok(()))?;
     let root = files.workspace_root();
-    if root.starts_with(&home) || home.starts_with(root) {
+    if contains_path(&home, root) || contains_path(root, &home) {
         return Err(invalid_startup(
             "project effects require the launch directory to be outside the daemon state directory",
         ));
     }
-    Ok(())
+    Ok(home)
 }
 
 /// Compile-time Kepik repository root (`crates/kepik-daemon` -> `crates` ->
@@ -1430,6 +1448,8 @@ pub struct DaemonConfig {
     /// Execution network mode resolved once at startup. `Isolated` unless
     /// `KEPIK_EXEC_NET` explicitly selected another enforceable mode.
     pub(crate) sandbox_exec_net: kepik_core::NetworkMode,
+    /// An additional local-volume grant for MXC, independent of cwd and network.
+    pub(crate) sandbox_exec_root_machine: bool,
     /// Bubblewrap availability snapshot taken at startup. The capability
     /// report reads this snapshot instead of re-probing the environment.
     pub(crate) sandbox_status: kepik_core::SandboxStatus,
@@ -1534,11 +1554,25 @@ impl DaemonConfig {
             .enabled;
         config.effects = startup.effects;
         config.effects_workspace = startup.effects_workspace;
-        if config.effects == EffectsPosture::Project {
+        if matches!(
+            config.effects,
+            EffectsPosture::Project | EffectsPosture::Machine
+        ) {
             let cwd = std::env::current_dir().map_err(|error| {
                 invalid_startup(format!("project launch directory is unavailable: {error}"))
             })?;
-            config.enable_project_effects(cwd)?;
+            if config.effects == EffectsPosture::Machine {
+                config.enable_machine_effects(cwd)?;
+            } else {
+                config.enable_project_effects(cwd)?;
+            }
+        }
+        if config.read_only_slice
+            && !folderless
+            && std::env::var("KEPIK_DESKTOP_PIPE").as_deref() == Ok("1")
+        {
+            config.enable_project_binding(std::env::current_dir()?, EffectsPosture::Off)?;
+            config.subagents = false;
         }
         config.deepthink_enabled = startup.deepthink_enabled;
         config.deepthink_effort = startup.deepthink_effort;
@@ -1548,6 +1582,12 @@ impl DaemonConfig {
         config.deepthink_evidence_files = startup.deepthink_evidence_files;
         config.approval_timeout = startup.approval_timeout;
         config.sandbox_exec_net = startup.sandbox_exec_net;
+        config.sandbox_exec_root_machine = kepik_core::tools::WorkspaceAccess::resolve(
+            config.effects == EffectsPosture::Machine,
+            std::env::var_os("KEPIK_EXEC_ROOT").as_deref(),
+        )
+        .map_err(invalid_startup)?
+            == kepik_core::tools::WorkspaceAccess::MachineCommands;
         config.sandbox_status = startup.sandbox_status;
         config.mcp_disabled = startup.mcp_disabled;
         config.review_enabled = match std::env::var_os("KEPIK_REVIEW") {
@@ -1647,7 +1687,8 @@ impl DaemonConfig {
             // disabled. A fixture therefore cannot accidentally advertise an
             // open network mode or an enabled MCP mount.
             sandbox_exec_net: kepik_core::NetworkMode::Isolated,
-            sandbox_status: snapshot_sandbox_status(),
+            sandbox_exec_root_machine: false,
+            sandbox_status: snapshot_sandbox_status(kepik_core::NetworkMode::Isolated),
             mcp_disabled: true,
             review_enabled: false,
             review_model: None,
@@ -1666,6 +1707,14 @@ impl DaemonConfig {
         self.sandbox_exec_net
     }
 
+    /// Override the resolved exec network ceiling (programmatic fixtures
+    /// and tests; production startup resolves it once from
+    /// `KEPIK_EXEC_NET` and never re-reads the environment).
+    pub fn set_sandbox_exec_net(&mut self, mode: kepik_core::NetworkMode) {
+        self.sandbox_exec_net = mode;
+        self.sandbox_status = snapshot_sandbox_status(mode);
+    }
+
     /// Bubblewrap availability snapshot resolved at startup.
     pub fn sandbox_status(&self) -> &kepik_core::SandboxStatus {
         &self.sandbox_status
@@ -1677,11 +1726,18 @@ impl DaemonConfig {
     }
 
     /// The private desktop transport may own a verified project or an
-    /// explicitly paired dialogue. A raw effects-off daemon is neither.
+    /// explicitly paired dialogue. A project-bound effects-off daemon
+    /// (the Desktop read-only level) is the project case; a raw
+    /// effects-off daemon without a project is neither.
     pub fn validate_desktop_launch(&self) -> io::Result<()> {
         self.validate_chat_scope()?;
         if self.bind != "127.0.0.1:0"
-            || (!self.folderless && self.effects != EffectsPosture::Project)
+            || (!self.folderless
+                && (self.project_files.is_none()
+                    || !(matches!(
+                        self.effects,
+                        EffectsPosture::Project | EffectsPosture::Machine
+                    ) || self.paired_read_only())))
         {
             return Err(invalid_startup(
                 "Desktop requires a private port and a project or a paired chat.",
@@ -1690,7 +1746,27 @@ impl DaemonConfig {
         Ok(())
     }
 
+    pub(crate) fn paired_read_only(&self) -> bool {
+        self.effects == EffectsPosture::Off && self.read_only_slice && self.project_files.is_some()
+    }
+
+    pub(crate) fn workspace_access(&self) -> kepik_core::tools::WorkspaceAccess {
+        use kepik_core::tools::WorkspaceAccess;
+        match (self.effects, self.sandbox_exec_root_machine) {
+            (EffectsPosture::Machine, true) => WorkspaceAccess::MachineCommands,
+            (EffectsPosture::Machine, false) => WorkspaceAccess::MachineFiles,
+            _ => WorkspaceAccess::Project,
+        }
+    }
+
     pub(crate) fn validate_chat_scope(&self) -> io::Result<()> {
+        if self.sandbox_exec_root_machine
+            && (self.effects != EffectsPosture::Machine || !cfg!(windows))
+        {
+            return Err(invalid_startup(
+                "Machine commands require the machine posture on Windows",
+            ));
+        }
         if self.folderless
             && (self.effects != EffectsPosture::Off
                 || self.project_files.is_some()
@@ -1745,6 +1821,19 @@ impl DaemonConfig {
     /// Bind the project grant to an operator-selected directory. The binary
     /// passes its launch directory; in-process callers provide it explicitly.
     pub fn enable_project_effects(&mut self, workspace: impl AsRef<Path>) -> io::Result<()> {
+        self.enable_project_binding(workspace, EffectsPosture::Project)
+    }
+
+    /// Keep the project handle and permit explicit local absolute paths.
+    pub fn enable_machine_effects(&mut self, workspace: impl AsRef<Path>) -> io::Result<()> {
+        self.enable_project_binding(workspace, EffectsPosture::Machine)
+    }
+
+    fn enable_project_binding(
+        &mut self,
+        workspace: impl AsRef<Path>,
+        posture: EffectsPosture,
+    ) -> io::Result<()> {
         let files = kepik_core::FsTool::new(workspace).map_err(|error| {
             invalid_startup(format!(
                 "project launch directory cannot be opened: {error}"
@@ -1753,12 +1842,64 @@ impl DaemonConfig {
         if files.workspace_root().to_str().is_none() {
             return Err(invalid_startup("project launch directory must be UTF-8"));
         }
-        verify_project_root(&files, &self.kepik_home)?;
-        self.effects = EffectsPosture::Project;
+        let state = verify_project_root(&files, &self.kepik_home)?;
+        if posture == EffectsPosture::Machine {
+            kepik_core::tools::WorkspaceAccess::validate_machine_project(
+                files.workspace_root(),
+                &state,
+            )?;
+        }
+        self.effects = posture;
         self.effects_workspace = None;
-        self.read_only_slice = false;
+        self.read_only_slice = posture == EffectsPosture::Off;
         self.project_files = Some(files);
         Ok(())
+    }
+
+    /// A paired operator may share one separate local directory for observation.
+    /// Never add it to the process sandbox or the project's writable roots.
+    pub(crate) fn reference_files(
+        &self,
+        workspace: &Path,
+        path: &Path,
+    ) -> io::Result<kepik_core::FsTool> {
+        let denied = || {
+            invalid_startup("Select a separate local folder outside Kepik state and the project.")
+        };
+        let project = self.project_files_for(workspace)?.ok_or_else(denied)?;
+        if !path.is_absolute() || path.parent().is_none() {
+            return Err(denied());
+        }
+        let root = resolve_startup_path_named("Reference folder", path, |p| {
+            #[cfg(windows)]
+            if !matches!(p.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+            {
+                return Err(denied());
+            }
+            if p.components().any(|c| {
+                c.as_os_str().eq_ignore_ascii_case(NATIVE_HOME_NAME)
+                    || c.as_os_str().eq_ignore_ascii_case(LEGACY_HOME_NAME)
+            }) {
+                return Err(denied());
+            }
+            Ok(())
+        })?;
+        if root.parent().is_none()
+            || contains_path(&root, project.workspace_root())
+            || contains_path(project.workspace_root(), &root)
+            || env_home_os()
+                .and_then(|p| PathBuf::from(p).canonicalize().ok())
+                .is_some_and(|home| contains_path(&root, &home))
+        {
+            return Err(denied());
+        }
+        let files = kepik_core::FsTool::new(&root).map_err(|_| denied())?;
+        if files.workspace_root() != root {
+            return Err(denied());
+        }
+        verify_project_root(&files, &self.kepik_home)?;
+        Ok(files)
     }
 
     /// Session metadata can select a session, not a filesystem capability.
@@ -1767,7 +1908,11 @@ impl DaemonConfig {
         &self,
         workspace: &Path,
     ) -> io::Result<Option<&kepik_core::FsTool>> {
-        if self.effects != EffectsPosture::Project {
+        if !matches!(
+            self.effects,
+            EffectsPosture::Project | EffectsPosture::Machine
+        ) && !self.paired_read_only()
+        {
             return Ok(None);
         }
         let files = self.project_files.as_ref().ok_or_else(|| {
@@ -1782,7 +1927,7 @@ impl DaemonConfig {
         Ok(Some(files))
     }
 
-    /// Observable effects posture name (`off`, `staged`, `project`, or `on`).
+    /// Observable effects posture name (`off`, `staged`, `project`, `machine`, or `on`).
     pub fn effects_posture(&self) -> &'static str {
         self.effects.as_str()
     }
@@ -1790,6 +1935,13 @@ impl DaemonConfig {
     /// Verified disposable workspace root when the staged posture is selected.
     pub fn effects_workspace(&self) -> Option<&Path> {
         self.effects_workspace.as_deref()
+    }
+
+    /// Only a staged workspace is public. Project cwd uses the paired handshake.
+    pub fn effects_workspace_report(&self) -> Option<String> {
+        self.effects_workspace
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
     /// Explicitly configure DeepThink vNext on a programmatically constructed
@@ -2155,6 +2307,71 @@ mod effects_config_tests {
     }
 
     #[test]
+    fn paired_bindings_reject_mismatched_and_private_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("not-created");
+        let project = temp.path().join("project");
+        let other = temp.path().join("other");
+        let private = temp.path().join(".kepik");
+        for path in [&project, &other, &private] {
+            std::fs::create_dir(path).unwrap();
+        }
+        for level in [
+            EffectsPosture::Off,
+            EffectsPosture::Project,
+            EffectsPosture::Machine,
+        ] {
+            let mut cfg = DaemonConfig::loopback(&state);
+            assert!(cfg.enable_project_binding(temp.path(), level).is_err());
+            if level == EffectsPosture::Machine {
+                assert!(cfg.enable_machine_effects(&private).is_err());
+            }
+            cfg.enable_project_binding(&project, level).unwrap();
+            assert!(cfg.project_files_for(&other).is_err());
+            assert_eq!(
+                cfg.project_files_for(&project)
+                    .unwrap()
+                    .unwrap()
+                    .workspace_root(),
+                project.canonicalize().unwrap()
+            );
+        }
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn machine_posture_needs_no_workspace_and_refuses_one() {
+        let kepik_home = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let resolved = startup(
+            kepik_home.path(),
+            Some(home.path()),
+            None,
+            Some("machine"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.effects, EffectsPosture::Machine);
+        assert_eq!(resolved.effects_workspace, None);
+        assert!(resolved.effects.is_mutating());
+        let workspace = tempdir().unwrap();
+        let error = startup(
+            kepik_home.path(),
+            Some(home.path()),
+            None,
+            Some("machine"),
+            Some(workspace.path()),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("is not used by KEPIK_EFFECTS=machine"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn project_posture_refuses_contradictory_read_and_tool_flags() {
         let kepik_home = tempdir().unwrap();
         let home = tempdir().unwrap();
@@ -2469,6 +2686,12 @@ mod effects_config_tests {
     }
 
     #[test]
+    fn exec_net_full_is_accepted_on_all_platforms() {
+        let startup = startup_exec_net(Some("full")).unwrap();
+        assert_eq!(startup.sandbox_exec_net, kepik_core::NetworkMode::Full);
+    }
+
+    #[test]
     fn unknown_exec_net_value_refuses_startup() {
         let error = startup_exec_net(Some("maybe")).unwrap_err();
         let message = error.to_string();
@@ -2622,8 +2845,8 @@ mod effects_config_tests {
         assert!(config.mcp_disabled());
         assert_eq!(config.sandbox_exec_net(), kepik_core::NetworkMode::Isolated);
         #[cfg(windows)]
-        assert_eq!(config.sandbox_status().kind, "windows_job_object");
-        #[cfg(not(target_os = "linux"))]
+        assert_eq!(config.sandbox_status().kind, "windows_mxc");
+        #[cfg(not(any(windows, target_os = "linux")))]
         assert!(!config.sandbox_status().available);
         #[cfg(target_os = "linux")]
         assert_eq!(config.sandbox_status().kind, "bubblewrap");

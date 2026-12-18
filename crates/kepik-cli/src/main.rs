@@ -24,7 +24,7 @@
 //!   `identity_mismatch_count`, `denied_or_rejected_count`, `uncertain_count`,
 //!   `valid`.
 
-use kepik_core::{version_manifest, MANIFEST_VERSION};
+use kepik_core::{tools::WorkspaceAccess, version_manifest, NetworkMode, MANIFEST_VERSION};
 use kepik_types::{NATIVE_JOURNAL_ROLE, PROTOCOL, SCHEMA_VERSION, STORAGE_CONTRACT};
 use serde_json::{json, to_string_pretty, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -45,8 +45,8 @@ const DEFAULT_TAIL_LIMIT: usize = 20;
 const DEFAULT_MODEL: &str = "gemini-4-neon";
 const DEFAULT_APPROVAL_TIMEOUT_S: u64 = 300;
 const APPROVAL_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
-const STARTUP_HELP: &str = "Startup diagnostics (read-only):\n  status [--json]\n  doctor --json --startup\n  print-launch [--project | --staged <existing-empty-absolute-workspace>]\n  launch [--project | --staged <dir> | --read-only] [--dry-run] [--daemon-bin <path>] [--tui-bin <path>] [--bind <loopback-addr>]\n";
-const LAUNCH_HELP: &str = "Launch Kepik with one command (daemon + TUI client):\n  launch [--project | --staged <existing-empty-absolute-workspace> | --read-only]\n         [--dry-run] [--daemon-bin <path>] [--tui-bin <path>]\n         [--bind <127.0.0.1:port|[::1]:port>]\n\n  The default posture is --project: read, edit, and write in the directory\n  Kepik is launched from, without per-write approval; exec and network stay\n  refused. --staged keeps per-write approval inside a disposable workspace.\n  --read-only starts with effects off.\n\n  --bind sets the local daemon address used by the TUI, not the provider URL.\n  The daemon's provider endpoint is configured separately via KEPIK_BASE_URL.\n  Offline preview (no provider endpoint needed): kepik-cli launch --read-only --dry-run\n";
+const STARTUP_HELP: &str = "Startup diagnostics (read-only):\n  status [--json]\n  doctor --json --startup\n  print-launch [--project | --staged <existing-empty-absolute-workspace>]\n  launch [--project | --machine | --staged <dir> | --read-only] [--dry-run] [--daemon-bin <path>] [--tui-bin <path>] [--bind <loopback-addr>]\n";
+const LAUNCH_HELP: &str = "Launch Kepik with one command (daemon + TUI client):\n  launch [--project | --machine | --staged <existing-empty-absolute-workspace> | --read-only]\n         [--dry-run] [--daemon-bin <path>] [--tui-bin <path>]\n         [--bind <127.0.0.1:port|[::1]:port>]\n\n  The default posture is --project: read, edit, and write in the directory\n  Kepik is launched from, without per-write approval; exec runs in the\n  platform sandbox, network-isolated unless KEPIK_EXEC_NET=full is set\n  explicitly for the daemon. --machine also permits absolute file paths in\n  other local folders. Commands start in the project. On Windows, only\n  --machine with KEPIK_EXEC_ROOT=machine grants wider MXC file access.\n  --staged keeps per-write approval inside a\n  disposable workspace.\n  --read-only starts with effects off.\n\n  --bind sets the local daemon address used by the TUI, not the provider URL.\n  The daemon's provider endpoint is configured separately via KEPIK_BASE_URL.\n  Offline preview (no provider endpoint needed): kepik-cli launch --read-only --dry-run\n";
 const DEFAULT_LAUNCH_BIND: &str = "127.0.0.1:8791";
 const DAEMON_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const STDERR_CAPTURE_LIMIT: usize = 64 * 1024;
@@ -304,6 +304,21 @@ fn startup_configuration_error(report: &Value) -> io::Error {
     usage_error(problems)
 }
 
+fn launch_access(effects: &str) -> Result<WorkspaceAccess, &'static str> {
+    WorkspaceAccess::resolve(
+        effects == "machine",
+        env::var_os("KEPIK_EXEC_ROOT").as_deref(),
+    )
+}
+
+fn launch_network() -> Result<&'static str, &'static str> {
+    match NetworkMode::try_from_env() {
+        Ok(NetworkMode::Full) => Ok("full"),
+        Ok(NetworkMode::Isolated) => Ok("isolated"),
+        _ => Err("KEPIK_EXEC_NET must be isolated or full"),
+    }
+}
+
 fn startup_report() -> Value {
     let approval = match env::var("KEPIK_APPROVAL_TIMEOUT_S") {
         Err(env::VarError::NotPresent) => Some(DEFAULT_APPROVAL_TIMEOUT_S),
@@ -328,12 +343,13 @@ fn startup_report() -> Value {
         Ok(value) if value == "off" => "off",
         Ok(value) if value == "staged" => "staged",
         Ok(value) if value == "project" => "project",
+        Ok(value) if value == "machine" => "machine",
         Ok(value) if value == "on" => {
             errors.push("KEPIK_EFFECTS=on is refused; use staged (disposable workspace, approval per write/edit) or project (launch directory, no per-write approval)");
             "refused"
         }
         Ok(_) | Err(env::VarError::NotUnicode(_)) => {
-            errors.push("KEPIK_EFFECTS must be off, staged, project, or on");
+            errors.push("KEPIK_EFFECTS must be off, staged, project, machine, or on");
             "invalid"
         }
     };
@@ -348,10 +364,13 @@ fn startup_report() -> Value {
         "project" if workspace.is_some() => {
             errors.push("KEPIK_EFFECTS_WORKSPACE is not used by KEPIK_EFFECTS=project");
         }
+        "machine" if workspace.is_some() => {
+            errors.push("KEPIK_EFFECTS_WORKSPACE is not used by KEPIK_EFFECTS=machine");
+        }
         _ => {}
     }
     if matches!(env::var_os("KEPIK_READ_ONLY_SLICE").as_deref(), Some(value) if value == "1")
-        && matches!(effects, "staged" | "project")
+        && matches!(effects, "staged" | "project" | "machine")
     {
         errors.push(
             "KEPIK_READ_ONLY_SLICE=1 cannot be combined with a mutating KEPIK_EFFECTS posture",
@@ -369,6 +388,16 @@ fn startup_report() -> Value {
         }
         None => effects,
     };
+    let command_root = launch_access(effects)
+        .map(WorkspaceAccess::command_root)
+        .unwrap_or_else(|error| {
+            errors.push(error);
+            "invalid"
+        });
+    let network = launch_network().unwrap_or_else(|error| {
+        errors.push(error);
+        "invalid"
+    });
     let deepthink = bool_flag_status("KEPIK_DEEPTHINK");
     if deepthink == "invalid" {
         errors.push("KEPIK_DEEPTHINK must be one of 0, 1, false, true, off, on");
@@ -391,6 +420,8 @@ fn startup_report() -> Value {
         "approval_timeout_s": approval,
         "effects_posture": effects,
         "effects_workspace_qualified": false,
+        "configured_exec_root": command_root,
+        "configured_exec_net": network,
         "deepthink": deepthink,
         "model": if secret_bearing(model) { "[REDACTED]" } else { model },
         "model_source": if configured_model.is_some() { "environment" } else { "built-in" },
@@ -436,8 +467,10 @@ fn print_project_launch() -> io::Result<()> {
     print!(
         r#"# Use a POSIX shell with kepik-daemon and kepik-tui on PATH.
 # The project posture grants read/edit/write in the directory the daemon is
-# started in, without per-write approval. Exec, network, and paths outside that
-# directory stay refused; every effect keeps its durable receipt.
+# started in, without per-write approval. Exec runs in the platform sandbox;
+# its network stays isolated unless KEPIK_EXEC_NET=full is explicitly set for
+# the daemon, and paths outside that directory stay refused; every effect
+# keeps its durable receipt.
 # For model requests, replace the placeholder with your compatible provider URL:
 # export KEPIK_BASE_URL=https://provider.example
 # If required, export KEPIK_API_KEY privately. Daemon settings.json takes precedence.
@@ -462,6 +495,7 @@ fn print_project_launch() -> io::Result<()> {
 struct LaunchOptions {
     workspace: Option<PathBuf>,
     project: bool,
+    machine: bool,
     read_only: bool,
     dry_run: bool,
     daemon_bin: PathBuf,
@@ -472,6 +506,7 @@ struct LaunchOptions {
 fn parse_launch_args(args: &mut impl Iterator<Item = String>) -> io::Result<LaunchOptions> {
     let mut workspace = None;
     let mut project = false;
+    let mut machine = false;
     let mut read_only = false;
     let mut dry_run = false;
     let mut daemon_bin = PathBuf::from(format!("kepik-daemon{}", env::consts::EXE_SUFFIX));
@@ -487,17 +522,25 @@ fn parse_launch_args(args: &mut impl Iterator<Item = String>) -> io::Result<Laun
         }
         match arg.as_str() {
             "--project" => {
-                if read_only || workspace.is_some() {
+                if read_only || machine || workspace.is_some() {
                     return Err(usage_error(
-                        "choose only one of --project, --staged, and --read-only",
+                        "choose only one of --project, --machine, --staged, and --read-only",
                     ));
                 }
                 project = true;
             }
-            "--staged" => {
+            "--machine" => {
                 if read_only || project || workspace.is_some() {
                     return Err(usage_error(
-                        "choose only one of --project, --staged, and --read-only",
+                        "choose only one of --project, --machine, --staged, and --read-only",
+                    ));
+                }
+                machine = true;
+            }
+            "--staged" => {
+                if read_only || project || machine || workspace.is_some() {
+                    return Err(usage_error(
+                        "choose only one of --project, --machine, --staged, and --read-only",
                     ));
                 }
                 workspace = Some(PathBuf::from(
@@ -505,9 +548,9 @@ fn parse_launch_args(args: &mut impl Iterator<Item = String>) -> io::Result<Laun
                 ));
             }
             "--read-only" => {
-                if workspace.is_some() || project {
+                if workspace.is_some() || project || machine {
                     return Err(usage_error(
-                        "choose only one of --project, --staged, and --read-only",
+                        "choose only one of --project, --machine, --staged, and --read-only",
                     ));
                 }
                 read_only = true;
@@ -550,12 +593,13 @@ fn parse_launch_args(args: &mut impl Iterator<Item = String>) -> io::Result<Laun
         .map(|path| validate_disposable_workspace(&path))
         .transpose()?;
     // No posture flag means the product default: the project Kepik is opened in.
-    if workspace.is_none() && !read_only {
+    if workspace.is_none() && !read_only && !machine {
         project = true;
     }
     Ok(LaunchOptions {
         workspace,
         project,
+        machine,
         read_only,
         dry_run,
         daemon_bin,
@@ -589,11 +633,15 @@ fn launch(options: LaunchOptions) -> io::Result<()> {
         "staged"
     } else if options.read_only || auto_read_only {
         "off"
+    } else if options.machine {
+        "machine"
     } else if effective_project {
         "project"
     } else {
         return Err(usage_error("launch requires one effects posture"));
     };
+    let access = launch_access(effects).map_err(usage_error)?;
+    let network = launch_network().map_err(usage_error)?;
     if auto_read_only {
         let _ = writeln!(
             io::stderr().lock(),
@@ -610,7 +658,9 @@ fn launch(options: LaunchOptions) -> io::Result<()> {
         if let Some(workspace) = &options.workspace {
             println!("KEPIK_EFFECTS_WORKSPACE={}", diagnostic_path(workspace));
         }
-        if effective_project {
+        if effective_project || options.machine {
+            println!("KEPIK_EXEC_ROOT={}", access.command_root());
+            println!("KEPIK_EXEC_NET={network}");
             println!(
                 "project workspace: {}",
                 std::env::current_dir()
@@ -1481,6 +1531,15 @@ fn effects_posture_status() -> &'static str {
             "refused"
         }
         Some(value) if value == "project" => "project-requested",
+        Some(value)
+            if value == "machine"
+                && (read_only
+                    || env::var_os("KEPIK_EFFECTS_WORKSPACE").is_some()
+                    || launch_access("machine").is_err()) =>
+        {
+            "refused"
+        }
+        Some(value) if value == "machine" => "machine-requested",
         Some(value) if value == "on" => "refused",
         Some(_) => "invalid",
     }

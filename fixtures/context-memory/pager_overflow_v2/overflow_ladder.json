@@ -479,7 +479,7 @@
    "dropped-messages:3",
    "salience-evict"
   ],
-  "drop_banner": "<system-note>[kern context degradation: the 3 least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>",
+  "drop_banner": "<system-note>[kepik context degradation: the 3 least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>",
   "fits_after_ladder": true,
   "anchor_survives": true,
   "pins_survive": true,

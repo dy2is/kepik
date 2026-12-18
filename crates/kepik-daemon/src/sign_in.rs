@@ -42,6 +42,23 @@ struct Registration {
 }
 
 impl Registration {
+    // The host belongs to the installation. Credentials and the verified
+    // subject binding belong to an individual account in the protected vault.
+    fn for_account(mut self, previous: Option<&Account>, use_legacy: bool) -> Self {
+        if let Some(account) = previous {
+            self.identity = account.binding.clone().or_else(|| {
+                (self.client.as_ref() == Some(&account.client))
+                    .then_some(self.identity)
+                    .flatten()
+            });
+            self.client = Some(account.client.clone());
+        } else if !use_legacy {
+            self.client = None;
+            self.identity = None;
+        }
+        self
+    }
+
     fn load(home: &Path) -> io::Result<Self> {
         match std::fs::read(home.join("chatgpt-registration.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -228,16 +245,47 @@ struct Tokens {
     token_type: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Account {
-    pub(crate) identity: String,
     pub(crate) label: String,
     pub(crate) access: String,
     refresh: String,
     client: String,
     expires: SystemTime,
+    #[serde(default, alias = "identity")]
+    binding: Option<String>,
 }
 impl Account {
+    #[cfg(test)]
+    pub(crate) fn other_fixture() -> Self {
+        Self {
+            access: "second-access".into(),
+            refresh: "second-refresh".into(),
+            client: "second-client".into(),
+            binding: Some("second-binding".into()),
+            ..Self::fixture()
+        }
+    }
+
+    pub(crate) fn same_registration(&self, other: &Self) -> bool {
+        self.client == other.client
+    }
+    pub(crate) fn connected(&self) -> bool {
+        self.valid() || !self.refresh.is_empty()
+    }
+    pub(crate) fn signed_out(&self) -> Self {
+        Self {
+            label: self.label.clone(),
+            client: self.client.clone(),
+            binding: self.binding.clone(),
+            access: String::new(),
+            refresh: String::new(),
+            expires: SystemTime::UNIX_EPOCH,
+        }
+    }
+    pub(crate) fn needs_refresh(&self) -> bool {
+        !self.refresh.is_empty() && (!self.valid() || self.wait() <= Duration::from_secs(10))
+    }
     pub(crate) fn valid(&self) -> bool {
         SystemTime::now() < self.expires && !self.access.is_empty()
     }
@@ -286,22 +334,28 @@ impl Account {
         if self.refresh.is_empty() {
             return Err(fail("Revoke access in ChatGPT settings."));
         }
-        let response = http()?
-            .post("https://auth.openai.com/api/accounts/oauth/revoke")
-            .form(&[
-                ("client_id", self.client.as_str()),
-                ("token", self.refresh.as_str()),
-                ("token_type_hint", "refresh_token"),
-            ])
-            .send()
-            .await
-            .map_err(unavailable)?;
-        if response.status() != 200 {
-            return Err(fail(
-                "Signed out locally. Revoke access in ChatGPT settings.",
-            ));
+        let client = http()?;
+        for delay in [0, 1, 2] {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let response = client
+                .post("https://auth.openai.com/api/accounts/oauth/revoke")
+                .form(&[
+                    ("client_id", self.client.as_str()),
+                    ("token", self.refresh.as_str()),
+                    ("token_type_hint", "refresh_token"),
+                ])
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await;
+            match response {
+                Ok(r) if r.status() == 200 => return Ok(()),
+                Ok(r) if !r.status().is_server_error() => break,
+                _ => continue,
+            }
         }
-        Ok(())
+        Err(fail(
+            "Signed out locally. Revoke access in ChatGPT settings.",
+        ))
     }
 }
 fn http() -> io::Result<Client> {
@@ -313,6 +367,36 @@ fn http() -> io::Result<Client> {
         .build()
         .map_err(unavailable)
 }
+fn token_error(status: u16, error: &Value, refresh: bool) -> io::Error {
+    let code = error["error"]
+        .as_str()
+        .or_else(|| error["error"]["code"].as_str())
+        .or_else(|| error["code"].as_str());
+    if refresh
+        && matches!(status, 400 | 401 | 403)
+        && matches!(
+            code,
+            Some(
+                "invalid_grant"
+                    | "invalid_refresh_token"
+                    | "token_expired"
+                    | "refresh_token_expired"
+                    | "refresh_token_invalidated"
+                    | "refresh_token_reused"
+            )
+        )
+    {
+        return io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ChatGPT authorization expired or was rejected. Sign in again.",
+        );
+    }
+    if !refresh && matches!(status, 400 | 401 | 403) {
+        return fail("ChatGPT authorization expired or was rejected. Sign in again.");
+    }
+    unavailable(())
+}
+
 async fn token_request(params: &[(&str, &str)]) -> io::Result<Tokens> {
     let res = http()?
         .post(TOKEN)
@@ -321,16 +405,28 @@ async fn token_request(params: &[(&str, &str)]) -> io::Result<Tokens> {
         .await
         .map_err(unavailable)?;
     if !res.status().is_success() {
-        return Err(fail(
-            "ChatGPT authorization expired or was rejected. Sign in again.",
-        ));
+        let status = res.status().as_u16();
+        let refresh = params.contains(&("grant_type", "refresh_token"));
+        let body = if matches!(status, 400 | 401 | 403) && refresh {
+            res.json::<Value>().await.unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        return Err(token_error(status, &body, refresh));
     }
     res.json().await.map_err(unavailable)
 }
 
-pub(crate) async fn login(home: &Path) -> io::Result<Account> {
-    let mut registration = Registration::load(home)?;
-    registration.save(home)?;
+pub(crate) async fn login(
+    home: &Path,
+    previous: Option<&Account>,
+    use_legacy: bool,
+) -> io::Result<Account> {
+    let host = Registration::load(home)?;
+    if !home.join("chatgpt-registration.json").exists() {
+        host.save(home)?;
+    }
+    let registration = host.for_account(previous, use_legacy);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let attempt = Attempt::new(listener.local_addr()?.port());
     browser(attempt.url(&registration).as_str())?;
@@ -341,8 +437,6 @@ pub(crate) async fn login(home: &Path) -> io::Result<Account> {
     .await
     .map_err(|_| fail("Sign-in timed out. Try again."))??;
     drop(listener);
-    registration.client = Some(client.clone());
-    registration.save(home)?;
     let tokens = token_request(&[
         ("grant_type", "authorization_code"),
         ("code", &code),
@@ -377,23 +471,21 @@ pub(crate) async fn login(home: &Path) -> io::Result<Account> {
         .as_ref()
         .is_some_and(|saved| saved != &binding)
     {
-        return Err(fail("Different ChatGPT account. Sign out first."));
+        return Err(fail("Different ChatGPT account. Use Add account instead."));
     }
     let label = identity
         .email
         .filter(|s| s.len() <= 150 && !s.chars().any(char::is_control))
         .unwrap_or_else(|| "ChatGPT account".into());
     let mut account = Account {
-        identity: binding.clone(),
         client,
         label,
         access: String::new(),
         refresh: String::new(),
         expires: SystemTime::now(),
+        binding: Some(binding),
     };
     account.apply(tokens, true)?;
-    registration.identity = Some(binding);
-    registration.save(home)?;
     Ok(account)
 }
 
@@ -462,8 +554,11 @@ pub(crate) async fn openrouter() -> io::Result<String> {
         .ok_or_else(|| fail("OpenRouter returned no key."))
 }
 
-pub(crate) fn forget_registration(home: &Path) -> io::Result<()> {
+pub(crate) fn forget_registration(home: &Path, account: &Account) -> io::Result<()> {
     let mut reg = Registration::load(home)?;
+    if reg.client.as_ref() != Some(&account.client) {
+        return Ok(());
+    }
     reg.client = None;
     reg.identity = None;
     reg.save(home)
@@ -477,18 +572,102 @@ pub(crate) fn has_registration(home: &Path) -> bool {
 impl Account {
     pub(crate) fn fixture() -> Self {
         Self {
-            identity: "signed-in".into(),
             label: "Example".into(),
             access: "fixture-access".into(),
             client: "fixture-client".into(),
             refresh: "fixture-refresh".into(),
             expires: SystemTime::now() + Duration::from_secs(3600),
+            binding: Some("fixture-binding".into()),
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_refresh_preserves_sessions_on_transient_and_ambiguous_failures() {
+        let invalid = serde_json::json!({"error":"invalid_grant"});
+        for status in [302, 408, 429, 500, 502] {
+            assert_ne!(
+                token_error(status, &invalid, true).kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        for value in [
+            Value::Null,
+            serde_json::json!({"error":"temporarily_unavailable"}),
+            serde_json::json!({"error":{"message":"invalid_grant"}}),
+        ] {
+            assert_ne!(
+                token_error(400, &value, true).kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_ne!(
+            token_error(400, &invalid, false).kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        for value in [
+            invalid,
+            serde_json::json!({"error":{"code":"refresh_token_reused"}}),
+        ] {
+            assert_eq!(
+                token_error(400, &value, true).kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+    #[test]
+    fn account_registration_migrates_embedded_v1_identity_without_the_auxiliary_file() {
+        let home = tempfile::tempdir().unwrap();
+        let mut v1 = serde_json::to_value(Account::fixture()).unwrap();
+        v1["identity"] = v1.as_object_mut().unwrap().remove("binding").unwrap();
+        let prior: Account = serde_json::from_value(v1).unwrap();
+        let registration = Registration::load(home.path())
+            .unwrap()
+            .for_account(Some(&prior.signed_out()), false);
+        assert_eq!(registration.identity.as_deref(), Some("fixture-binding"));
+        assert_eq!(registration.client.as_deref(), Some("fixture-client"));
+    }
+    #[test]
+    fn account_registration_separates_same_email_and_keeps_only_binding_on_sign_out() {
+        let home = tempfile::tempdir().unwrap();
+        let original = Account::fixture();
+        let second = Account::other_fixture();
+        assert_eq!(original.label, second.label);
+        assert!(!original.same_registration(&second));
+        let mut legacy = Registration::load(home.path()).unwrap();
+        let host = legacy.host;
+        legacy.client = Some(original.client.clone());
+        legacy.identity = original.binding.clone();
+        legacy.save(home.path()).unwrap();
+        let fresh = Registration::load(home.path())
+            .unwrap()
+            .for_account(None, false);
+        assert!(fresh.client.is_none() && fresh.identity.is_none());
+        let start = Attempt::new(4444);
+        assert!(start.url(&fresh).as_str().contains(REGISTER));
+        assert_eq!(fresh.host, host);
+        let signed_out = second.signed_out();
+        assert!(!signed_out.valid() && !signed_out.connected());
+        let stored = serde_json::to_string(&signed_out).unwrap();
+        assert!(!stored.contains("second-access") && !stored.contains("second-refresh"));
+        let reconnect = legacy.for_account(Some(&signed_out), false);
+        assert_eq!(reconnect.host, host);
+        assert_eq!(reconnect.identity, second.binding);
+        let url = start.url(&reconnect);
+        assert!(url.as_str().contains("client_id=second-client"));
+        assert!(!url.as_str().contains("agent_name_hint"));
+        let wrong = format!(
+            "/auth/callback?state={}&code=abc&client_id=fixture-client",
+            start.state
+        );
+        assert!(start.callback(&wrong, reconnect.client.as_deref()).is_err());
+        assert_eq!(
+            Registration::load(home.path()).unwrap().client,
+            Some(original.client)
+        );
+    }
     #[test]
     fn login_checks_callback_state_and_client() {
         let a = Attempt::new(12345);
@@ -520,10 +699,12 @@ mod tests {
         assert!(!url.as_str().contains(&a.verifier));
         assert!(url.as_str().contains("code_challenge_method=S256"));
         assert!(url.as_str().contains("agent_name_hint=Kepik"));
-        reg.client = Some("issued".into());
+        reg.client = Some(Account::fixture().client);
         reg.save(temp.path()).unwrap();
         assert!(!a.url(&reg).as_str().contains("agent_name_hint"));
-        forget_registration(temp.path()).unwrap();
+        forget_registration(temp.path(), &Account::other_fixture()).unwrap();
+        assert_eq!(Registration::load(temp.path()).unwrap().client, reg.client);
+        forget_registration(temp.path(), &Account::fixture()).unwrap();
         let fresh = Registration::load(temp.path()).unwrap();
         assert_eq!(reg.host, fresh.host);
         assert!(fresh.client.is_none());

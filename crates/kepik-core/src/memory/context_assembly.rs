@@ -321,6 +321,18 @@ pub struct PressureSettings {
     /// M2: caller-resolved `KEPIK_DETERMINISTIC_DIGEST_CAP` (oracle default 24,
     /// clamped to `max(4)` at the digest). The pure layer reads no environment.
     pub deterministic_digest_cap: usize,
+    /// Caller-resolved `KEPIK_CONTEXT_TARGET_INPUT_TOKENS`: the economic
+    /// working-input ceiling (production default 65 536, resolved at the
+    /// pipeline boundary). `None` disables the economic policy entirely
+    /// (historical physical-only behavior). The pure layer reads no env.
+    pub target_input_tokens: Option<u64>,
+    /// Caller-resolved EFFECTIVE cache-read price: observed reuse ratio
+    /// `h` blended with the documented 0.1× read rate
+    /// (`1 − h×(1−0.1)`). `None` = unknown (treated as cold 1.0).
+    pub cache_read_price: Option<f64>,
+    /// Observed reuse ratio `h` itself (cached/total input over the last
+    /// comparable observations); `None` = never observed.
+    pub cache_observed_ratio: Option<f64>,
 }
 
 impl Default for PressureSettings {
@@ -331,6 +343,9 @@ impl Default for PressureSettings {
             image_token_estimate: 8192,
             fold_failures: 0,
             deterministic_digest_cap: 24,
+            target_input_tokens: None,
+            cache_read_price: None,
+            cache_observed_ratio: None,
         }
     }
 }
@@ -562,6 +577,10 @@ pub enum PressureOrigin {
     Keystone,
     /// The honest degradation banner inserted at the post-pins seat.
     Banner,
+    /// The authoritative active-turn instruction block, seated after the
+    /// volatile tail as the final message. Re-derived from the journal
+    /// on every assembly (never folded away); protected from every rung.
+    ActiveInstruction,
 }
 
 /// One rich pressure-view message: the serialized `PagerMessage` shape plus
@@ -595,6 +614,9 @@ impl PressureMessage {
     }
     pub fn keystone(text: impl Into<String>) -> Self {
         Self::wrap(PagerMessage::system(text), PressureOrigin::Keystone)
+    }
+    pub fn active_instruction(text: impl Into<String>) -> Self {
+        Self::wrap(PagerMessage::user(text), PressureOrigin::ActiveInstruction)
     }
     pub fn wrap(message: PagerMessage, origin: PressureOrigin) -> Self {
         Self { message, origin }
@@ -643,7 +665,15 @@ pub fn protected_indexes(view: &[PressureMessage]) -> std::collections::HashSet<
         out.insert(last);
     }
     for (index, message) in view.iter().enumerate() {
-        if is_pinned_block(&message.message.text) {
+        // The keystone and the active instruction are protected at ANY
+        // index: seating the active block last must not demote the
+        // work-state to shrinkable/evictable middle content.
+        if is_pinned_block(&message.message.text)
+            || matches!(
+                message.origin,
+                PressureOrigin::Keystone | PressureOrigin::ActiveInstruction
+            )
+        {
             out.insert(index);
         }
     }
@@ -794,8 +824,42 @@ pub struct MicroCompactStats {
     /// The G8 gate refused the clear (suffix re-prefill outweighed the saving).
     pub gated_by_amortization: bool,
     pub worthwhile: bool,
+    /// Tokens actually saved by committed clears (physical + economic).
     pub cleared_tokens: f64,
+    /// Physical candidate gain BEFORE the amortization decision (the
+    /// gated pass reports it here, never in `cleared_tokens`).
+    pub candidate_cleared_tokens: f64,
+    /// Estimator sizes immediately before/after the physical commit
+    /// (0 when the physical pass did not commit): the realized gain is
+    /// exactly their difference, placeholders included.
+    pub physical_before_tokens: u64,
+    pub physical_after_tokens: u64,
     pub rewrite_cost_tokens: f64,
+    /// Economic stage (target-input ceiling) telemetry, distinct from the
+    /// physical pass above: newly selected bodies this assembly and the
+    /// measured token saving. Zero when the target is disabled.
+    pub economic_cleared: usize,
+    pub economic_cleared_tokens: f64,
+    /// The working trigger that armed the economic stage (0 = disabled).
+    pub economic_threshold_tokens: u64,
+    /// Decision telemetry for the latest economic evaluation (0 = stage
+    /// never ran): protected-set size, adaptive band bounds, stable and
+    /// candidate sizes, marginal gain vs minimum, estimated lost suffix,
+    /// observed cache reuse ratio, and the capped horizon used.
+    pub economic_protected_tokens: u64,
+    pub economic_high_tokens: u64,
+    pub economic_low_tokens: u64,
+    pub economic_stable_tokens: u64,
+    pub economic_candidate_tokens: u64,
+    pub economic_marginal_gain: u64,
+    pub economic_minimum_gain: u64,
+    pub economic_lost_suffix_tokens: u64,
+    pub economic_cache_ratio: Option<f64>,
+    pub economic_remaining_requests: u64,
+    /// Bodies the PHYSICAL pass evicted despite economic protection
+    /// (only possible on the emergency over-window path; observable
+    /// derogation, never silent).
+    pub physical_evicted_protected: usize,
 }
 
 /// The full F4d pressure report. Telemetry/fold entries are PROPOSALS; the pure
@@ -818,6 +882,21 @@ pub struct PressureStats {
     pub degraded_event: Option<DegradedEventProposal>,
     pub metrics_event: Option<MetricsEventProposal>,
     pub fold_proposal: Option<FoldProposal>,
+    /// Economic selection after this assembly (sorted call ids), for the
+    /// engine to journal as a note when it changed. Empty when disabled.
+    pub economic_selection: Vec<String>,
+    /// The target that produced `economic_selection` (`None` = disabled).
+    pub economic_target: Option<u64>,
+    /// Why the economic stage did (not) extend this assembly:
+    /// below_threshold | protected_working_set | insufficient_gain |
+    /// cache_not_amortized | no_eligible_results | committed | reapplied.
+    /// Empty when the stage is disabled. Internal telemetry only.
+    pub economic_decision: String,
+    /// Truncated SHA-256 of the serialized tool schemas and of the
+    /// stable prefix (system + tools), for cache-break diagnostics.
+    /// Content-free hashes only.
+    pub economic_tools_hash: String,
+    pub economic_prefix_hash: String,
 }
 
 /// The pressure pass's external inputs (all pure; the caller injects events,
@@ -1124,6 +1203,310 @@ pub fn state_query(events: &[Value]) -> String {
 /// and `int()` digit rules. The `<` is mandatory; `events = 120`/`events 120`
 /// do NOT parse; a newline or U+001C between the tokens DOES; only the first
 /// matching occurrence wins (Python `search`), not the first `events` token.
+/// The last journaled economic selection for `target`: call ids from the
+/// newest `note` row carrying `economic_target == target`. Selection
+/// reconstruction is journal-derived, so resume/rewind/branch stay
+/// coherent (ids absent from the current events simply never match).
+/// Call ids whose bodies were recovered from scratch by the last 8 tool
+/// results. Provenance is the receipt META written by the scratch reader
+/// (`{handle: "t<n>-<sha24>.txt", scratch: true}`) — never free text.
+/// Handles resolve through BOTH numbering conventions in production:
+/// micro-compaction spills tag the ACTION event `n`, initial
+/// materialization spills tag the RESULT event `n`; either resolves to
+/// the same originating call. Handles must match the canonical scratch
+/// format the reader itself enforces (`tools/runtime/command.rs`).
+pub fn recovered_protected_ids(events: &[Value]) -> std::collections::HashSet<String> {
+    let mut by_action_n: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    let mut by_result_n: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    for event in events {
+        let (Some(call_id), Some(n)) = (
+            event.get("call_id").and_then(Value::as_str),
+            event.get("n").and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        match event.get("kind").and_then(Value::as_str) {
+            Some("action") => {
+                by_action_n.insert(n, call_id.to_owned());
+            }
+            Some("tool_result") => {
+                by_result_n.insert(n, call_id.to_owned());
+            }
+            _ => {}
+        }
+    }
+    let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut examined = 0_usize;
+    for event in events.iter().rev() {
+        if examined >= 8 {
+            break;
+        }
+        if event.get("kind").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        examined += 1;
+        let Some(meta) = event.get("meta") else {
+            continue;
+        };
+        if meta.get("scratch").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(handle) = meta.get("handle").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(stem) = handle.strip_suffix(".txt") else {
+            continue;
+        };
+        let Some((tag, sha24)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        if sha24.len() != 24 || !sha24.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(digits) = tag.strip_prefix('t') else {
+            continue;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(n) = digits.parse::<i64>() else {
+            continue;
+        };
+        if let Some(call_id) = by_action_n.get(&n).or_else(|| by_result_n.get(&n)) {
+            protected.insert(call_id.clone());
+        }
+    }
+    protected
+}
+
+/// The authoritative active-turn instruction block (objective continuity):
+/// when the current turn's user instruction differs from the anchored
+/// session objective (first user / explicit objective), the anchor alone
+/// would keep naming the FIRST task forever — and a physical fold can
+/// drop the later user turns from the dialogue and the digest. This
+/// block is re-derived from the journal on every assembly and seated as
+/// the final message, so the current instruction survives every fold.
+/// It carries the resolved substantive instructions of the active
+/// turn (mission first, corrections in order; bare continuations
+/// resolved, never erasing the mission). `None` when there is no
+/// superseding instruction: the anchor already names it.
+pub fn resolved_active_user_texts(events: &[Value], from_n: Option<i64>) -> Vec<String> {
+    let objective = pager::anchor_objective(events);
+    let has_objective = !objective.is_empty();
+    let substantive = |text: &str| {
+        !text.is_empty()
+            && !crate::memory::mission_packet::is_continuation_prompt(text, has_objective)
+    };
+    let user_text = |event: &Value| pager::py_strip(pager::text_of(event));
+    // Segment boundaries: each `turn_start` opens a segment; events
+    // before the first one form segment 0.
+    let mut bounds: Vec<usize> = vec![0];
+    for (index, event) in events.iter().enumerate() {
+        if index > 0 && event.get("kind").and_then(Value::as_str) == Some("turn_start") {
+            bounds.push(index);
+        }
+    }
+    // The active segment is the one containing `from_n` (review), else
+    // the last segment (assembly at the current turn). An explicit
+    // boundary SPLITS its containing segment: texts before the
+    // boundary form the carry-over history, texts after it are the
+    // active turn — a continuation-only active segment therefore
+    // still resolves against the mission that precedes it.
+    let active_segment = match from_n {
+        Some(boundary) => {
+            let at = events
+                .iter()
+                .position(|event| {
+                    event
+                        .get("n")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n >= boundary)
+                })
+                .unwrap_or(events.len());
+            if !bounds.contains(&at) {
+                bounds.push(at);
+                bounds.sort_unstable();
+            }
+            bounds.iter().position(|bound| *bound == at).unwrap_or(0)
+        }
+        None => bounds.len() - 1,
+    };
+    let seg_range = |segment: usize| {
+        let start = bounds[segment];
+        let end = bounds.get(segment + 1).copied().unwrap_or(events.len());
+        start..end
+    };
+    // Mission chain: a segment whose first user text is a bare
+    // continuation carries the previous mission forward and appends
+    // its substantive corrections; a segment opening with substantive
+    // text starts a new mission. Continuations never erase a mission.
+    let mut mission: Vec<String> = Vec::new();
+    for segment in 0..=active_segment {
+        let range = seg_range(segment);
+        let texts: Vec<String> = events[range]
+            .iter()
+            .filter(|event| event.get("kind").and_then(Value::as_str) == Some("user"))
+            .map(user_text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if texts.is_empty() {
+            continue;
+        }
+        let substantive_texts: Vec<String> = texts
+            .iter()
+            .filter(|text| substantive(text))
+            .cloned()
+            .collect();
+        if substantive_texts.is_empty() {
+            continue;
+        }
+        let opens_with_continuation = !substantive(&texts[0]) && !mission.is_empty();
+        if opens_with_continuation {
+            mission.extend(substantive_texts);
+        } else {
+            mission = substantive_texts;
+        }
+    }
+    mission
+}
+
+fn truncate_head_tail_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let marker = "\n…[middle elided; full text in journal]…\n";
+    let budget = max_bytes.saturating_sub(marker.len());
+    let head_budget = budget * 3 / 4;
+    let tail_budget = budget - head_budget;
+    let mut head = String::new();
+    for ch in text.chars() {
+        if head.len() + ch.len_utf8() > head_budget {
+            break;
+        }
+        head.push(ch);
+    }
+    let mut tail = String::new();
+    for ch in text.chars().rev() {
+        if tail.len() + ch.len_utf8() > tail_budget {
+            break;
+        }
+        tail.insert(0, ch);
+    }
+    format!("{head}{marker}{tail}")
+}
+
+pub(crate) const ACTIVE_INSTRUCTION_HEADER: &str =
+    "<active-instruction>\nCurrent instruction (supersedes earlier tasks above):\n";
+pub(crate) const ACTIVE_INSTRUCTION_FOOTER: &str = "\n</active-instruction>";
+/// Smallest budget that can seat a truncated block: wrapper + elision
+/// marker (45 bytes) + 64 substantive bytes.
+pub(crate) const ACTIVE_INSTRUCTION_MIN_BUDGET: usize =
+    ACTIVE_INSTRUCTION_HEADER.len() + ACTIVE_INSTRUCTION_FOOTER.len() + 45 + 64;
+
+pub fn active_instruction_block(
+    events: &[Value],
+    max_bytes: usize,
+    anchor_text: &str,
+) -> Option<String> {
+    let texts = resolved_active_user_texts(events, None);
+    if texts.is_empty() {
+        return None;
+    }
+    // Redundancy is DECIDED HEADER equality, never substring inclusion:
+    // a new instruction that happens to be a substring of the old
+    // objective (« modifier le toit » inside « …sans modifier le
+    // toit ») changes intent and must be emitted. The block is skipped
+    // only when the resolved mission is exactly the anchored objective
+    // AND survives rendering intact (short enough for the anchor cap
+    // and present verbatim in the rendered anchor).
+    let objective = pager::anchor_objective(events);
+    if texts.len() == 1
+        && texts[0] == objective
+        && objective.chars().count() <= 2000
+        && anchor_text.contains(texts[0].as_str())
+    {
+        return None;
+    }
+    const HEADER: &str = ACTIVE_INSTRUCTION_HEADER;
+    const FOOTER: &str = ACTIVE_INSTRUCTION_FOOTER;
+    let joined = texts.join("\n");
+    let body_budget = max_bytes.saturating_sub(HEADER.len() + FOOTER.len());
+    // A short mission that fits WHOLE needs no elision marker and is
+    // always seatable within its budget. A long mission whose
+    // truncation would not even hold marker + 64 substantive bytes
+    // must not emit a marker-only husk.
+    const MARKER_MIN: usize = 45 + 64;
+    if joined.len() > body_budget && body_budget < MARKER_MIN {
+        // No meaningful representation fits the residual budget; the
+        // anchor/work-state seats remain the mission carriers.
+        return None;
+    }
+    let body = truncate_head_tail_bytes(&joined, body_budget);
+    Some(format!("{HEADER}{body}{FOOTER}"))
+}
+
+pub fn economic_selection_from_events(
+    events: &[Value],
+    target: u64,
+) -> std::collections::HashSet<String> {
+    for event in events.iter().rev() {
+        if event.get("kind").and_then(Value::as_str) != Some("note") {
+            continue;
+        }
+        if event.get("economic_target").and_then(Value::as_u64) != Some(target) {
+            continue;
+        }
+        return event
+            .get("economic_cleared")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    std::collections::HashSet::new()
+}
+
+/// The most recently journaled economic selection (any target), sorted —
+/// the engine's change-detection baseline, found by reverse scan without
+/// cloning the journal.
+pub fn last_economic_selection(events: &[Value]) -> Vec<String> {
+    last_economic_selection_pair(events)
+        .map(|(_, selection)| selection)
+        .unwrap_or_default()
+}
+
+/// The most recent journaled `(target, selection)` pair. Selection
+/// identity is the PAIR: the same ids under a new target must journal a
+/// fresh note, or the next assembly (which reads target-scoped) would
+/// find no selection for the new target.
+pub fn last_economic_selection_pair(events: &[Value]) -> Option<(u64, Vec<String>)> {
+    for event in events.iter().rev() {
+        if event.get("kind").and_then(Value::as_str) != Some("note") {
+            continue;
+        }
+        if let Some(ids) = event.get("economic_cleared").and_then(Value::as_array) {
+            let mut selection: Vec<String> = ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            selection.sort();
+            return Some((
+                event
+                    .get("economic_target")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+                selection,
+            ));
+        }
+    }
+    None
+}
+
 pub fn micro_compact_upto(events: &[Value]) -> u64 {
     let mut hi: u64 = 0;
     for event in events {
@@ -1651,11 +2034,14 @@ fn digest_line(event: &Value) -> String {
 
 /// Port of `_digest_events` (`context.py:213-250`): priority-first with a
 /// strided sample of the rest, chronology restored, capped.
-fn digest_events(events: &[Value], cap: usize) -> String {
+fn digest_events(events: &[Value], cap: usize, envelope_chars: usize) -> String {
     let mut prio: Vec<&Value> = Vec::new();
     let mut rest: Vec<&Value> = Vec::new();
     for event in events {
         match event.get("kind").and_then(Value::as_str).unwrap_or("") {
+            // Economic-selection notes are machine accounting, not
+            // narrative: they join the strided sample, never the head.
+            "note" if event.get("economic_cleared").is_some() => rest.push(event),
             "user" | "objective" | "note" | "constraint_fired" => prio.push(event),
             "tool_result"
                 if py_truthy(event.get("error").unwrap_or(&Value::Null))
@@ -1666,19 +2052,101 @@ fn digest_events(events: &[Value], cap: usize) -> String {
             "assistant" | "tool_call" | "action" | "tool_result" | "todo" => rest.push(event),
             "task" | "attempt" | "hypothesis" | "decision" => rest.push(event),
             "held" | "wstate" => continue,
+            // Transport/bookkeeping rows are never narrative: streaming
+            // deltas, provider accounting and turn scaffolding must not
+            // occupy digest slots ahead of actual instructions.
+            "stream_text" | "stream_tool" | "stream_result" | "provider_request"
+            | "provider_done" | "turn_start" | "turn_end" | "meta" | "effect_started"
+            | "connection" => continue,
             // Quality rows are engine bookkeeping, never model context. The
             // prefix arm precedes the fallback so a new `quality_*` kind can
             // never leak its reasons or receipts into the episode digest.
             kind if crate::quality::is_quality_kind(kind) => continue,
-            _ => prio.push(event),
+            // Unknown kinds join the strided sample, never the priority
+            // head: an unclassified row cannot flood the cap.
+            _ => rest.push(event),
         }
     }
     let mut out: Vec<&Value> = Vec::new();
-    for event in &prio {
-        if out.len() >= cap {
-            break;
+    // The two latest user/objective rows are ALWAYS reserved at the
+    // end of the digest text (independent of the line cap): the
+    // pager's inline truncation keeps head+tail, so end placement is
+    // what guarantees their survival when CHARACTERS overflow even
+    // though lines fit.
+    let mut forced_events: Vec<&Value> = prio
+        .iter()
+        .rev()
+        .filter(|event| {
+            matches!(
+                event.get("kind").and_then(Value::as_str),
+                Some("user" | "objective")
+            )
+        })
+        .take(2)
+        .copied()
+        .collect();
+    forced_events.sort_by(|left, right| {
+        let value = |event: &Value| event.get("n").and_then(Value::as_f64).unwrap_or(0.0);
+        value(left).total_cmp(&value(right))
+    });
+    if prio.len() > cap {
+        // Reserve the tail of the priority queue: the latest user
+        // instructions and corrections are the most likely to be lost
+        // behind an early flood, so keep the head AND the tail. The
+        // last two user/objective rows are additionally forced in —
+        // even a flood of later notes/errors cannot expel them.
+        let head = cap / 2;
+        let tail = cap - head;
+        let mut indexes: Vec<usize> = (0..head).chain(prio.len() - tail..prio.len()).collect();
+        let forced: Vec<usize> = prio
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| {
+                matches!(
+                    event.get("kind").and_then(Value::as_str),
+                    Some("user" | "objective")
+                )
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .take(2)
+            .collect();
+        for &index in &forced {
+            if !indexes.contains(&index) {
+                indexes.push(index);
+            }
         }
-        out.push(event);
+        indexes.sort_unstable();
+        indexes.dedup();
+        while indexes.len() > cap {
+            // Shed the non-forced index CLOSEST to the head/tail seam:
+            // the largest head-segment index at/below the seam, else the
+            // smallest non-forced index overall. The digest opening
+            // (earliest priority rows) is never the first casualty.
+            let seam = head.saturating_sub(1);
+            let drop_at = indexes
+                .iter()
+                .enumerate()
+                .filter(|(_, index)| **index <= seam && !forced.contains(index))
+                .max_by_key(|(_, index)| **index)
+                .map(|(position, _)| position)
+                .or_else(|| indexes.iter().position(|index| !forced.contains(index)));
+            let Some(drop_at) = drop_at else {
+                break;
+            };
+            indexes.remove(drop_at);
+        }
+        out.extend(indexes.iter().map(|index| prio[*index]));
+        let mut forced_sorted: Vec<&Value> = forced.iter().map(|index| prio[*index]).collect();
+        forced_sorted.sort_by(|left, right| {
+            let value = |event: &Value| event.get("n").and_then(Value::as_f64).unwrap_or(0.0);
+            value(left).total_cmp(&value(right))
+        });
+        forced_events = forced_sorted;
+    } else {
+        out.extend(prio.iter().copied());
     }
     let stride = if rest.is_empty() {
         1
@@ -1699,18 +2167,56 @@ fn digest_events(events: &[Value], cap: usize) -> String {
         let value = |event: &Value| event.get("n").and_then(Value::as_f64).unwrap_or(0.0);
         value(left).total_cmp(&value(right))
     });
-    let mut lines: Vec<String> = out
+    // Chronological order is preserved while the digest fits the
+    // pager's inline cap untouched. Only when the projected prose
+    // WOULD be truncated do the forced instructions move to the very
+    // end (after the elision marker), where the head+tail truncation
+    // always keeps them.
+    let is_forced = |event: &Value| forced_events.iter().any(|f| std::ptr::eq(*f, event));
+    let chronological: Vec<String> = out
         .iter()
         .take(cap)
         .map(|event| digest_line(event))
         .collect();
-    if events.len() > cap {
-        lines.push(format!(
+    let marker = (events.len() > cap).then(|| {
+        format!(
             "... ({} further events elided; full journal at the episode source path)",
             events.len() - cap
-        ));
+        )
+    });
+    // Exactly the separators join() will render: n−1 between lines
+    // (none after the last), plus one before the marker when present.
+    let chronological_len: usize = chronological
+        .iter()
+        .map(|l| l.chars().count())
+        .sum::<usize>()
+        + chronological.len().saturating_sub(1)
+        + match &marker {
+            Some(m) if chronological.is_empty() => m.chars().count(),
+            Some(m) => m.chars().count() + 1,
+            None => 0,
+        };
+    // The caller passes the REAL envelope (digest header + ledger
+    // footer line as rendered by the pager), not an approximation.
+    if chronological_len + envelope_chars <= pager::EPISODE_INLINE_CAP || forced_events.is_empty() {
+        let mut lines = chronological;
+        if let Some(marker) = marker {
+            lines.push(marker);
+        }
+        lines.join("\n")
+    } else {
+        let mut lines: Vec<String> = out
+            .iter()
+            .take(cap)
+            .filter(|event| !is_forced(event))
+            .map(|event| digest_line(event))
+            .collect();
+        if let Some(marker) = marker {
+            lines.push(marker);
+        }
+        lines.extend(forced_events.iter().map(|event| digest_line(event)));
+        lines.join("\n")
     }
-    lines.join("\n")
 }
 
 /// Python `recall.extract_ledger` renders `text` with `str(ev.get("text", ""))`
@@ -1739,21 +2245,44 @@ fn ledger_text_stringified(span: &[Value]) -> Vec<Value> {
 /// `_structured_ledger` (`context.py:1927-1958`): the deterministic typed ledger
 /// from the RAW span (0 LLM calls). Assistant claims are recorded as CLAIMS only
 /// and are never promoted by this projection (F4 origin gate).
-fn structured_ledger(span: &[Value], start: u64, end: u64) -> Value {
-    let goal = span
-        .iter()
-        .find(|event| {
-            matches!(
-                event.get("kind").and_then(Value::as_str),
-                Some("user" | "objective")
-            ) && py_truthy_opt(event.get("text"))
-        })
-        .map(|event| {
-            // Python `str(_ev['text'])[:200]`: non-string text stringifies.
-            py_str_value(event.get("text").expect("checked truthy"))
-                .chars()
-                .take(200)
-                .collect::<String>()
+fn structured_ledger(span: &[Value], history: &[Value], start: u64, end: u64) -> Value {
+    // The segment goal is its latest RESOLVED instruction over the
+    // history available up to the span end: a span containing only a
+    // bare « Continue » still resolves to the substantive mission
+    // before the span. Fallback (no resolved text at all): the last
+    // truthy user/objective row in that history that is not itself a
+    // bare continuation.
+    let goal = resolved_active_user_texts(history, None)
+        .last()
+        .map(|text| text.chars().take(200).collect::<String>())
+        .or_else(|| {
+            let has_objective = !pager::anchor_objective(history).is_empty();
+            history
+                .iter()
+                .rev()
+                .filter(|event| {
+                    matches!(
+                        event.get("kind").and_then(Value::as_str),
+                        Some("user" | "objective")
+                    ) && py_truthy_opt(event.get("text"))
+                })
+                .find(|event| {
+                    event
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_none_or(|text| {
+                            !crate::memory::mission_packet::is_continuation_prompt(
+                                text,
+                                has_objective,
+                            )
+                        })
+                })
+                .map(|event| {
+                    py_str_value(event.get("text").expect("checked truthy"))
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                })
         })
         .unwrap_or_default();
     let entries = extract_ledger(&ledger_text_stringified(span), 600);
@@ -1879,11 +2408,30 @@ pub fn deterministic_episode(
         return None; // verified-spill precondition (I2): keep the view intact
     }
     let owned: Vec<Value> = span_events.into_iter().cloned().collect();
-    let structured = structured_ledger(&owned, span.start, span.end);
+    let history: Vec<Value> = events
+        .iter()
+        .enumerate()
+        .filter(|(index, event)| {
+            event
+                .get("n")
+                .and_then(Value::as_u64)
+                .unwrap_or(*index as u64)
+                < span.end
+        })
+        .map(|(_, event)| event.clone())
+        .collect();
+    let structured = structured_ledger(&owned, &history, span.start, span.end);
     // M2: `KEPIK_DETERMINISTIC_DIGEST_CAP` is caller-resolved; Python applies
     // `max(4, cap)` (`context.py:2008-2014`), so a malformed/0 value still
     // yields four digest lines.
-    let body = digest_events(&owned, digest_cap.max(4));
+    let footer = pager::episode_ledger_footer(&structured);
+    let envelope_chars = 71
+        + if footer.is_empty() {
+            0
+        } else {
+            footer.chars().count() + 1
+        };
+    let body = digest_events(&owned, digest_cap.max(4), envelope_chars);
     let mut payload = serde_json::Map::new();
     payload.insert("ledger".into(), structured);
     payload.insert(
@@ -1921,39 +2469,41 @@ fn shrink_message(
 
     let text = &message.message.text;
     let len = text.chars().count();
-    if len <= floor {
+    let tail_len = if floor >= 240 { floor / 2 } else { 0 };
+    let kept = floor.saturating_add(tail_len);
+    if len <= kept {
         return None;
     }
-    let head: String = text.chars().take(floor).collect();
-    let tail = if floor >= 240 {
-        let tail_len = 60_usize.max(floor / 2);
-        let start = len.saturating_sub(tail_len);
-        text.chars().skip(start).collect::<String>()
-    } else {
-        String::new()
-    };
-    let spill = spill_path
-        .get_or_init(|| {
-            scratch.offload(tag, text).filter(|path| {
-                super::tool_retention::spill_holds(scratch.stored_bytes(path), text.len() as u64)
-            })
-        })
-        .as_ref()
-        .map(|path| format!(" Full text: {path} - read(path) restores it."))
-        .unwrap_or_default();
-    let note = format!(
-        "\n[kern context degradation: body truncated from {} to {} chars to fit the verified window.{spill}]\n",
-        pager_char_count_thousands(len as u64),
-        pager_char_count_thousands((head.chars().count() + tail.chars().count()) as u64),
-    );
-    let mut preview = format!("{head}{note}{tail}");
+    let mut head: String = text.chars().take(floor).collect();
+    let mut tail: String = text.chars().skip(len - tail_len).collect();
     // The pager can append coverage or an artifact note after the footer.
     // Keep the marker whole even at the head-only floor.
-    if text.contains(UNTRUSTED_FOOTER) && !preview.ends_with(UNTRUSTED_FOOTER) {
-        preview = preview.replace(UNTRUSTED_FOOTER, "");
-        preview.push_str(UNTRUSTED_FOOTER);
+    if text.contains(UNTRUSTED_FOOTER) && !tail.ends_with(UNTRUSTED_FOOTER) {
+        head = head.replace(UNTRUSTED_FOOTER, "");
+        tail = tail.replace(UNTRUSTED_FOOTER, "");
+        tail.push_str(UNTRUSTED_FOOTER);
     }
-    if floor == 120 && preview.len() >= text.len() {
+    let mut preview = format!(
+        "{head}\n[kepik context degradation: body truncated from {} to {} chars to fit the verified window.",
+        pager_char_count_thousands(len as u64),
+        pager_char_count_thousands(kept as u64),
+    );
+    // Pressure is charged in UTF-8 bytes. Check the minimum preview before
+    // writing scratch, then include the actual restoration pointer in the cost.
+    const END: &str = "]\n";
+    if preview.len() + END.len() + tail.len() >= text.len() {
+        return None;
+    }
+    if let Some(path) = spill_path.get_or_init(|| {
+        scratch.offload(tag, text).filter(|path| {
+            super::tool_retention::spill_holds(scratch.stored_bytes(path), text.len() as u64)
+        })
+    }) {
+        preview.push_str(&format!(" Full text: {path} - read(path) restores it."));
+    }
+    preview.push_str(END);
+    preview.push_str(&tail);
+    if preview.len() >= text.len() {
         return None;
     }
     let mut shrunk = message.clone();
@@ -2002,12 +2552,11 @@ fn exchange_units(
             while j < n && view[j].message.role == "tool" {
                 j += 1;
             }
-            if j < n {
+            if j < n && !(index..j).any(|i| protected.contains(&i)) {
                 units.push((index, j));
-                index = j;
-                continue;
             }
-            index += 1;
+            // If the final result is protected, skip the *entire* exchange.
+            index = j;
             continue;
         }
         units.push((index, index + 1));
@@ -2551,7 +3100,7 @@ fn salience_scores(
 /// The honest drop banner (`context.py:2432-2439`), byte-identical.
 fn drop_banner(dropped: usize) -> String {
     format!(
-        "<system-note>[kern context degradation: the {dropped} least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>"
+        "<system-note>[kepik context degradation: the {dropped} least salient messages of this session were dropped to fit the verified window. Nothing was lost on disk: the full journal is in the session events.jsonl and the folded span is in scratch (see the episode source path). Verify state before assuming an old step is still visible.]</system-note>"
     )
 }
 
@@ -2688,6 +3237,39 @@ fn repair_view(view: &mut Vec<PressureMessage>) {
     *view = output;
 }
 
+/// Indices in the materialized dialogue only. A later user message closes
+/// the old batch. A tool without an assistant carrier is never reserved.
+fn active_exchange(view: &[PressureMessage]) -> std::collections::HashSet<usize> {
+    let mut active = std::collections::HashSet::new();
+    let Some(last) = view
+        .iter()
+        .rposition(|m| m.origin == PressureOrigin::History)
+    else {
+        return active;
+    };
+    if view[last].message.role != "tool" {
+        return active;
+    }
+    let Some(start) = view[..last].iter().rposition(|m| m.message.role != "tool") else {
+        return active;
+    };
+    if view[start].message.role == "assistant"
+        && view[start]
+            .message
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| calls.len() == last - start)
+    {
+        active.extend(start..=last);
+        active.extend(
+            view[..start]
+                .iter()
+                .rposition(|m| m.origin == PressureOrigin::History && m.message.role == "user"),
+        );
+    }
+    active
+}
+
 /// The bounded deterministic degradation ladder — a port of
 /// `ContextManager._degrade` (`context.py:2343-2566`). REDUCES, never raises;
 /// the only error signal is `static_floor_error` when the irreducible static
@@ -2787,6 +3369,24 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
 
     // ---- rung 2: body floors (2000 -> 800 -> 300 -> 120) ----------------
     let protected = protected_indexes(&view);
+    // Keep the active request and the newest tool batch intact when they
+    // fit alongside mandatory seats. Otherwise a 120-character preview
+    // can contain only a path and the provenance footer. Check feasibility
+    // before shrinking anything, using the same estimator as final eviction.
+    let active = active_exchange(&view);
+    let reserve = size > ctx.available && !active.is_empty() && {
+        let mut minimum = vec![PressureMessage::wrap(
+            PagerMessage::user(drop_banner(view.len())),
+            PressureOrigin::Banner,
+        )];
+        minimum.extend(
+            view.iter()
+                .enumerate()
+                .filter(|(i, _)| protected.contains(i) || active.contains(i) || i + 1 == view.len())
+                .map(|(_, m)| m.clone()),
+        );
+        estimate(&minimum) <= ctx.available
+    };
     let mut spills = vec![std::cell::OnceCell::new(); view.len()];
     for floor in [2000_usize, 800, 300, 120] {
         if size <= ctx.available {
@@ -2795,6 +3395,9 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
         let mut changed = false;
         let order: Vec<usize> = (0..view.len())
             .filter(|index| {
+                if reserve && active.contains(index) {
+                    return false;
+                }
                 if floor <= 800 {
                     !protected.contains(index)
                 } else {
@@ -2835,7 +3438,7 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
             }
             view[index].message.media = None;
             view[index].message.text.push_str(
-                "\n[kern context degradation: media payload dropped to fit the verified window; the original is in the journal event]",
+                "\n[kepik context degradation: media payload dropped to fit the verified window; the original is in the journal event]",
             );
             changed = true;
         }
@@ -2849,7 +3452,7 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
     if size > ctx.available {
         if let Some(index) = view
             .iter()
-            .position(|message| message.message.text.starts_with("<execution-evidence"))
+            .position(|message| message.origin == PressureOrigin::Evidence)
         {
             view.remove(index);
             size = estimate(&view);
@@ -2860,18 +3463,12 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
     // ---- rung 4b: complete-oldest-exchange eviction by salience/age -----
     let mut dropped = 0_usize;
     let mut banner_text: Option<String> = None;
-    let mut keep = protected_indexes(&view);
+    let keep = protected_indexes(&view);
     let mut note_at = if keep.contains(&0) { 1 } else { 0 };
     while note_at < view.len() && is_pinned_block(&view[note_at].message.text) {
         note_at += 1;
     }
     let banner_i = note_at;
-    let banner_tokens = estimate(&[PressureMessage::wrap(
-        PagerMessage::user(drop_banner(0)),
-        PressureOrigin::Banner,
-    )])
-    .saturating_sub(estimate(&[]));
-    keep = protected_indexes(&view);
     let units = exchange_units(&view, &keep);
     let scores = salience_scores(&view, &units, ctx);
     let mut use_salience = false;
@@ -2880,7 +3477,7 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
             use_salience = values.iter().sum::<f64>() / values.len() as f64 >= 0.05;
         }
     }
-    let order: Vec<usize> = if use_salience {
+    let mut order: Vec<usize> = if use_salience {
         let values = scores.as_ref().unwrap();
         let mut order: Vec<usize> = (0..units.len()).collect();
         order.sort_by(|left, right| {
@@ -2892,72 +3489,52 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
     } else {
         (0..units.len()).collect()
     };
-    let mut dead: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut pos = 0_usize;
-    while size > ctx.available && pos < order.len() {
-        let (a, b) = units[order[pos]];
-        dead.extend(a..b);
+    // On the next inference, a failed call often carries the only evidence
+    // of what to fix. Prefer the latest exchange and instruction over older
+    // high-scoring successes, even when a work-state suffix follows both.
+    // These are soft priorities: the verified window remains a hard cap.
+    let latest = |role: &str| {
+        view.iter()
+            .rposition(|m| m.origin == PressureOrigin::History && m.message.role == role)
+    };
+    let instruction = latest("user");
+    let result = latest("tool");
+    order.sort_by_key(|&i| {
+        let (start, end) = units[i];
+        if instruction.is_some_and(|j| (start..end).contains(&j)) {
+            2
+        } else {
+            u8::from(result.is_some_and(|j| (start..end).contains(&j)))
+        }
+    });
+    let mut dead = vec![false; view.len()];
+    let mut reduced = Vec::new();
+    for i in order {
+        if size <= ctx.available {
+            break;
+        }
+        let (a, b) = units[i];
+        dead[a..b].fill(true);
         dropped += b - a;
-        pos += 1;
-        let filtered: Vec<PressureMessage> = view
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !dead.contains(index))
-            .map(|(_, message)| message.clone())
-            .collect();
-        size = estimate(&filtered).saturating_add(banner_tokens);
-    }
-    if dropped > 0 {
-        view = view
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !dead.contains(index))
-            .map(|(_, message)| message.clone())
-            .collect();
+        reduced.clear();
+        reduced.extend(
+            view.iter()
+                .enumerate()
+                .filter(|(index, _)| !dead[*index])
+                .map(|(_, m)| m.clone()),
+        );
+        // Measure the exact banner on each pass. A second index-based trim
+        // after deletion could split calls and evict a protected message.
         let banner = drop_banner(dropped);
-        view.insert(
-            banner_i.min(view.len()),
+        reduced.insert(
+            banner_i.min(reduced.len()),
             PressureMessage::wrap(PagerMessage::user(banner.clone()), PressureOrigin::Banner),
         );
-        size = estimate(&view);
-        if size > ctx.available {
-            // Rare: the banner's digits tipped it over. Bounded AGE-order trim
-            // on the rebuilt view (indexes are remapped).
-            let protected2 = protected_indexes(&view);
-            let mut start = banner_i + 1;
-            while size > ctx.available && start < view.len().saturating_sub(1) {
-                if protected2.contains(&start) {
-                    start += 1;
-                    continue;
-                }
-                let has_calls = view[start]
-                    .message
-                    .tool_calls
-                    .as_ref()
-                    .map(|calls| !calls.is_empty())
-                    .unwrap_or(false);
-                if view[start].message.role == "assistant" && has_calls {
-                    let mut j = start + 1;
-                    while j < view.len() && view[j].message.role == "tool" {
-                        j += 1;
-                    }
-                    dropped += j - start;
-                    view.drain(start..j);
-                } else {
-                    view.remove(start);
-                    dropped += 1;
-                }
-                size = estimate(&view);
-            }
-            let refreshed = drop_banner(dropped);
-            if let Some(slot) = view.get_mut(banner_i) {
-                slot.message.text = refreshed.clone();
-            }
-            banner_text = Some(refreshed);
-            size = estimate(&view);
-        } else {
-            banner_text = Some(banner);
-        }
+        banner_text = Some(banner);
+        size = estimate(&reduced);
+    }
+    if dropped > 0 {
+        view = reduced;
         rungs.push(format!("dropped-messages:{dropped}"));
         rungs.push(if use_salience {
             "salience-evict".to_owned()
@@ -2992,8 +3569,9 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
         });
     let work_state_survives = !had_work_state
         || view.iter().any(|message| {
-            message.origin == PressureOrigin::Keystone
-                || is_work_state_message(&message.message.text)
+            (message.origin == PressureOrigin::Keystone
+                || is_work_state_message(&message.message.text))
+                && message.message.text.contains("</work-state>")
         });
     let degraded_event = if rungs.is_empty() {
         None
@@ -3283,6 +3861,10 @@ fn render_capped_keystone(
 ) -> KeystoneComposition {
     let scan = slate_legacy::scan_slate_inputs(events);
     let mut plan_lines = slate_legacy::slate_plan_lines(&scan);
+    // The legacy empty-plan hint advertises a tool outside the native catalog.
+    if inputs.command_receipts.is_some() {
+        plan_lines.retain(|line| line != SLATE_EMPTY_PLAN_LINE);
+    }
     // X6(a) is OVERFLOW-TRIGGERED (frozen `context_budget.rs:176-184` + PLAN
     // §4 X6): `trimmed_plan_lines` is computed only by the overflow rung
     // below, never up front.
@@ -4068,6 +4650,25 @@ impl ContextAssembler {
         inputs: AssembleInputs<'_>,
         mission_sources: Option<&MissionSources<'_>>,
     ) -> std::io::Result<(Projection, ContextStats)> {
+        let prefix_tools = inputs.settings.tools;
+        self.assemble_inner(inputs, mission_sources, prefix_tools)
+    }
+
+    /// The provider adapter sends the catalog separately. Budget the schemas
+    /// through settings.tools, without also echoing them in a system message.
+    pub(crate) fn assemble_with_native_tools(
+        &mut self,
+        inputs: AssembleInputs<'_>,
+    ) -> std::io::Result<(Projection, ContextStats)> {
+        self.assemble_inner(inputs, None, &[])
+    }
+
+    fn assemble_inner(
+        &mut self,
+        inputs: AssembleInputs<'_>,
+        mission_sources: Option<&MissionSources<'_>>,
+        prefix_tools: &[Value],
+    ) -> std::io::Result<(Projection, ContextStats)> {
         let AssembleInputs {
             events,
             task,
@@ -4098,6 +4699,10 @@ impl ContextAssembler {
             ));
         }
         let (_, available) = input_allowance(profile.window, profile.default_max_output)?;
+        // The economic working ceiling is derived inside the pressure
+        // pass from `available` and the protected working set; the
+        // physical window (retention derivation, degradation ladder)
+        // stays untouched here.
         let chars_per_token = resolve_chars_per_token(profile.chars_per_token);
         // The derived-budget calculator takes an i64 allowance. A window beyond
         // i64::MAX (a synthetic/overflowing profile) would wrap NEGATIVE and
@@ -4122,6 +4727,15 @@ impl ContextAssembler {
         // rendered bytes (H3) and the Known-slot O1 filter needs the visible
         // keystone as part of its context corpus (H2).
         let render_query = state_query(events);
+        let cutoff = pager::cutoff_n(events);
+        let observations = super::tool_observations::project(events, cutoff);
+        let native = events
+            .iter()
+            .any(|e| {
+                e["protocol"] == crate::tools::model::TOOL_RESULT_PROTOCOL
+                    || (e["kind"] == "turn_start" && e["turn_id"] == settings.turn_id)
+            })
+            .then_some(&observations);
         // H3b: the busiest keystone must survive `enforce_total_cap` BY
         // CONSTRUCTION. `render_state`'s soft cap appends the census after its
         // cut, so the wrapped keystone at the 4800 derived maximum would exceed
@@ -4137,7 +4751,10 @@ impl ContextAssembler {
             task,
             state_chars as usize,
             &render_query,
-            &settings.render,
+            &RenderInputs {
+                command_receipts: native.map(|view| &view.summarized),
+                ..settings.render
+            },
             events,
             &settings.slate,
             settings.now,
@@ -4173,7 +4790,7 @@ impl ContextAssembler {
             settings.constraints,
         );
         let prefix = StaticPrefix::new(
-            settings.tools,
+            prefix_tools,
             settings.system,
             &anchor_body,
             anchor_chars as usize,
@@ -4225,6 +4842,19 @@ impl ContextAssembler {
                 .tool_chars
             }
         };
+        let protected_ids = recovered_protected_ids(events);
+        let (fold_cutoff, groups) = event_groups(events);
+        let span = fold_span(events, fold_cutoff, &groups);
+        // The economic pass must see the same source bytes on replay. A
+        // retention spill or a repeat stub would replace its verified
+        // action-based placeholder. Only recovered reads remain protected
+        // from the economic pass itself.
+        let prior_selection = settings
+            .pressure
+            .target_input_tokens
+            .filter(|_| span.is_some_and(|span| span.end > 0))
+            .map(|target| economic_selection_from_events(events, target))
+            .unwrap_or_default();
         let history = pager::materialize(
             events,
             scratch,
@@ -4232,6 +4862,7 @@ impl ContextAssembler {
             &MaterializeInputs {
                 anchor: None,
                 slate: None,
+                protected_call_ids: protected_ids.union(&prior_selection).cloned().collect(),
             },
         );
 
@@ -4242,15 +4873,27 @@ impl ContextAssembler {
         // see the block exactly once. Evidence is deliberately NOT O1-filtered
         // (it is the safety block, C6); its order is `dialogue → evidence →
         // tail`, preserving Python's `evidence < recall < work-state`.
-        let evidence_render = evidence::evidence_block(
+        let mut evidence_render = evidence::render(
             events,
             &evidence::EvidenceInput {
                 journal: settings.journal_path,
-                visible_since: Some(pager::cutoff_n(events) as i64),
+                visible_since: Some(cutoff as i64),
                 scratch,
             },
+            native,
         );
+        // Historical user/tool data belongs in the pressure-aware evidence
+        // seat, never in the privileged system or known-context slots.
+        if !observations.text.is_empty() {
+            if !evidence_render.text.is_empty() {
+                evidence_render.text.push('\n');
+            }
+            evidence_render.text.push_str(&observations.text);
+        }
+        let index_start = evidence_render.text.len();
+        observations.append_index(&mut evidence_render.text, events, &history);
         if !evidence_render.text.is_empty() {
+            evidence_render.bytes = evidence_render.text.chars().count();
             projection.set_evidence(ContextMessage {
                 role: "user".into(),
                 text: evidence_render.text.clone(),
@@ -4508,6 +5151,49 @@ impl ContextAssembler {
         if !recall.block.is_empty() {
             projection.tail_mut().set(TailSlot::Recall, &recall.block);
         }
+        // Objective continuity: seat the active-turn instruction LAST
+        // (final message) whenever it supersedes the anchored objective.
+        // User authority stays user: the mapper seats it as
+        // ActiveInstruction with IR role `user`, never system/developer.
+        // The byte budget is RESIDUAL: the physical allowance minus the
+        // incompressible socle MEASURED with the pressure estimator
+        // over the real mandatory seats (anchor + pins + keystone,
+        // system/tools as estimator inputs), capped at a quarter of
+        // the allowance. A fixed cap would be incompressible mass on
+        // small windows.
+        let mandatory_slots: Vec<PressureMessage> =
+            std::iter::once(PressureMessage::anchor(anchor_text.clone()))
+                .chain(
+                    pin_message
+                        .iter()
+                        .map(|message| PressureMessage::pins(message.text.clone())),
+                )
+                .chain(std::iter::once(PressureMessage::keystone(keystone.clone())))
+                .collect();
+        let mandatory_tokens = estimate_pressure_view(
+            &mandatory_slots,
+            settings.system,
+            settings.tools,
+            settings.pressure.image_token_estimate,
+            Some(chars_per_token),
+        )
+        .unwrap_or(available);
+        let residual_tokens = available.saturating_sub(mandatory_tokens);
+        let by_allowance = (available as f64) * chars_per_token / 4.0;
+        let by_residual = (residual_tokens as f64) * chars_per_token / 2.0;
+        let active_budget_bytes = by_allowance.min(by_residual) as usize;
+        let active_budget_bytes = active_budget_bytes.clamp(0, 48_000);
+        if let Some(block) = active_instruction_block(events, active_budget_bytes, &anchor_text) {
+            projection.set_active_instruction(ContextMessage {
+                role: "user".into(),
+                text: block,
+                tool_calls: None,
+                tool_call_id: None,
+                media: None,
+                thinking: None,
+                thinking_signature: None,
+            });
+        }
         let mut recall_stats = recall.stats;
         if let Some(error) = &recall_stats.atom_store_error {
             gaps.push(format!(
@@ -4602,7 +5288,9 @@ impl ContextAssembler {
             tail_messages
         };
         for message in tail_messages {
-            let origin = if is_work_state_message(&message.text) {
+            let origin = if message.text.starts_with("<active-instruction>") {
+                PressureOrigin::ActiveInstruction
+            } else if is_work_state_message(&message.text) {
                 PressureOrigin::Keystone
             } else if message.text.starts_with("known:\n") {
                 PressureOrigin::Known
@@ -4631,15 +5319,334 @@ impl ContextAssembler {
             Some(chars_per_token),
         )?;
         let before_pressure = size;
-        let (cutoff, groups) = event_groups(events);
-        let span = fold_span(events, cutoff, &groups);
         let mut micro_stats = MicroCompactStats {
             threshold_tokens: thresholds.micro_compact,
             ..Default::default()
         };
         let mut micro_note: Option<MicroCompactNote> = None;
+        // Economic stage (KEPIK_CONTEXT_TARGET_INPUT_TOKENS): progressive,
+        // reversible reduction of old tool bodies with real hysteresis.
+        // The previous journaled selection reapplies first (forced set);
+        // an EXTENSION happens only when the already-compacted projection
+        // re-crosses the adaptive high threshold, clears at least the
+        // minimum marginal gain, and remains profitable under the
+        // route's cache economics. The high threshold floats up with the
+        // incompressible protected working set, so a large useful context
+        // is never hard-blocked by the nominal target. The historic
+        // amortization gate below still governs the PHYSICAL micro-compact;
+        // the destructive ladder stays keyed to `available`.
+        let mut economic_selection: Vec<String> = Vec::new();
+        let mut economic_target: Option<u64> = None;
+        let mut economic_decision = String::new();
+        let mut economic_tools_hash = String::new();
+        let mut economic_prefix_hash = String::new();
+        let mut economic_protected_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if let Some(target) = settings.pressure.target_input_tokens {
+            economic_target = Some(target);
+            economic_decision = "below_threshold".to_owned();
+            {
+                use sha2::Digest as _;
+                let tools_json = serde_json::to_string(settings.tools).unwrap_or_default();
+                let tools_digest = sha2::Sha256::digest(tools_json.as_bytes());
+                economic_tools_hash = tools_digest[..8]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let mut prefix_hasher = sha2::Sha256::new();
+                prefix_hasher.update(settings.system.as_bytes());
+                prefix_hasher.update(tools_json.as_bytes());
+                economic_prefix_hash = prefix_hasher.finalize()[..8]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+            }
+            // Stable size is observed even when no fold span exists yet:
+            // the journaled decision must never carry a zero size for a
+            // non-empty context.
+            micro_stats.economic_stable_tokens = size;
+            if !span.is_some_and(|span| span.end > 0) {
+                // No fold span yet (young journal): economic reduction is
+                // impossible, and the decision must say so instead of
+                // claiming below_threshold with zero thresholds.
+                let effective = target.min(available);
+                let nominal_high = available.min(effective);
+                micro_stats.economic_high_tokens = nominal_high;
+                micro_stats.economic_threshold_tokens = nominal_high;
+                micro_stats.economic_low_tokens =
+                    nominal_high.saturating_sub(effective.div_ceil(5));
+                economic_decision = "no_eligible_results".to_owned();
+            }
+            if let Some(span) = span.filter(|span| span.end > 0) {
+                let protect_n = span.end as i64;
+                // Desired selection = journaled ids still present in this
+                // history (rewind/branch safe). Realized clears may
+                // transiently miss a desired id (spill failure): the
+                // desired set is retained instead of shrinking.
+                let mut present_ids: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut action_n_by_call: std::collections::HashMap<String, i64> =
+                    std::collections::HashMap::new();
+                // Age proof mutualized with the pager: an action row's
+                // `n`, else the result row's own `n`. P protects exactly
+                // what the pager cannot clear for age reasons.
+                let mut result_n_by_call: std::collections::HashMap<String, i64> =
+                    std::collections::HashMap::new();
+                let mut call_by_n: std::collections::HashMap<i64, String> =
+                    std::collections::HashMap::new();
+                for event in events {
+                    let kind = event.get("kind").and_then(Value::as_str);
+                    if matches!(kind, Some("action" | "tool_result")) {
+                        if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
+                            present_ids.insert(call_id.to_owned());
+                            if kind == Some("action") {
+                                if let Some(n) = event.get("n").and_then(Value::as_i64) {
+                                    action_n_by_call.insert(call_id.to_owned(), n);
+                                    call_by_n.insert(n, call_id.to_owned());
+                                }
+                            } else if let Some(n) = event.get("n").and_then(Value::as_i64) {
+                                result_n_by_call.insert(call_id.to_owned(), n);
+                            }
+                        }
+                    }
+                }
+                let age_n = |id: &str| {
+                    action_n_by_call
+                        .get(id)
+                        .or_else(|| result_n_by_call.get(id))
+                };
+                let previous: std::collections::HashSet<String> = prior_selection
+                    .intersection(&present_ids)
+                    .cloned()
+                    .collect();
+                // Protected working set estimate: everything the economic
+                // stage may not evict, measured with the SAME estimator,
+                // system prompt and tool schemas as the main projection
+                // (the fixed socle is incompressible by definition).
+                // Small bodies at/below the clear floor count too: the
+                // pager can never evict them, so they floor the target.
+                let protected_slots: Vec<PressureMessage> =
+                    pressure_view
+                        .iter()
+                        .filter(|slot| {
+                            slot.origin != PressureOrigin::History
+                                || slot.message.media.is_some()
+                                || pager::body_structurally_unclearable(
+                                    &slot.message.text,
+                                    pager::MICRO_COMPACT_MIN_CHARS,
+                                )
+                                || slot.message.tool_call_id.as_ref().is_some_and(|id| {
+                                    age_n(id).is_none() && !present_ids.contains(id)
+                                })
+                                || slot
+                                    .message
+                                    .tool_call_id
+                                    .as_deref()
+                                    .is_some_and(|id| protected_ids.contains(id))
+                                || slot
+                                    .message
+                                    .tool_call_id
+                                    .as_ref()
+                                    .is_some_and(|id| age_n(id).is_some_and(|n| *n >= protect_n))
+                                || slot.message.tool_call_id.is_none()
+                        })
+                        .cloned()
+                        .collect();
+                let protected_tokens = estimate_pressure_view(
+                    &protected_slots,
+                    settings.system,
+                    settings.tools,
+                    image_tokens,
+                    Some(chars_per_token),
+                )?;
+                // Adaptive band (Codex comparative design): the nominal
+                // target floats up when incompressible work is large.
+                economic_protected_ids = protected_ids.clone();
+                // Effective target: models smaller than the nominal target
+                // scale the whole band by their real window, never the
+                // reverse — a 65 536 default must not impose 65k-scale
+                // hysteresis arithmetic on an 8k model.
+                let effective_target = target.min(available);
+                let band = effective_target.div_ceil(5);
+                let high =
+                    available.min(effective_target.max(protected_tokens.saturating_add(band)));
+                let low = protected_tokens.max(high.saturating_sub(band));
+                micro_stats.economic_threshold_tokens = high;
+                micro_stats.economic_protected_tokens = protected_tokens;
+                micro_stats.economic_high_tokens = high;
+                micro_stats.economic_low_tokens = low;
+                micro_stats.economic_cache_ratio = settings.pressure.cache_observed_ratio;
+                micro_stats.economic_stable_tokens = size;
+                if !previous.is_empty() || size > high {
+                    let mut trial: Vec<PagerMessage> = pressure_view
+                        .iter()
+                        .map(|slot| slot.message.clone())
+                        .collect();
+                    // Pass 1: previously journaled selection only
+                    // (stop at infinity skips every non-forced body).
+                    let mut outcome = pager::micro_compact_to_target(
+                        &mut trial,
+                        events,
+                        scratch,
+                        protect_n,
+                        pager::MICRO_COMPACT_MIN_CHARS,
+                        u64::MAX,
+                        &previous,
+                        &protected_ids,
+                    );
+                    let mut selection: std::collections::HashSet<String> = previous.clone();
+                    selection.extend(outcome.cleared_call_ids.iter().cloned());
+                    let measure = |trial: &[PagerMessage]| {
+                        let slots: Vec<PressureMessage> = pressure_view
+                            .iter()
+                            .cloned()
+                            .zip(trial.iter().cloned())
+                            .map(|(mut slot, message)| {
+                                slot.message = message;
+                                slot
+                            })
+                            .collect();
+                        estimate_pressure_view(
+                            &slots,
+                            settings.system,
+                            settings.tools,
+                            image_tokens,
+                            Some(chars_per_token),
+                        )
+                    };
+                    let mut trial_size = measure(&trial)?;
+                    micro_stats.economic_stable_tokens = trial_size;
+                    if trial_size > high {
+                        // Pass 2: the compacted projection re-crossed the
+                        // adaptive trigger — evaluate an extension toward
+                        // the low band under marginal-gain + cache rules.
+                        let stable_trial = trial.clone();
+                        let stable_size = trial_size;
+                        let current_bytes: u64 = trial.iter().map(|m| m.text.len() as u64).sum();
+                        let reduction_bytes =
+                            ((stable_size.saturating_sub(low)) as f64 * chars_per_token) as u64;
+                        let stop_bytes = current_bytes.saturating_sub(reduction_bytes);
+                        let ext = pager::micro_compact_to_target(
+                            &mut trial,
+                            events,
+                            scratch,
+                            protect_n,
+                            pager::MICRO_COMPACT_MIN_CHARS,
+                            stop_bytes,
+                            &selection,
+                            &protected_ids,
+                        );
+                        let candidate_size = measure(&trial)?;
+                        let gain = stable_size.saturating_sub(candidate_size);
+                        let minimum_gain = effective_target
+                            .div_ceil(16)
+                            .clamp(256, 4096)
+                            .min(band.max(1));
+                        let cache_price = settings.pressure.cache_read_price.unwrap_or(1.0);
+                        // Horizon: a bounded planning assumption (16), never
+                        // the raw turn-budget remainder.
+                        let remaining_requests = settings
+                            .slate
+                            .turn_budget
+                            .as_ref()
+                            .and_then(|tb| {
+                                if tb.requests_max > 0 {
+                                    Some(tb.requests_max.saturating_sub(tb.requests).max(1))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(16)
+                            .min(16);
+                        let first = ext.first_cleared.unwrap_or(trial.len());
+                        let lost_suffix_tokens = {
+                            // Only reusable HISTORY suffix counts: volatile
+                            // blocks (keystone/evidence/recall) re-render
+                            // every request regardless of eviction, so
+                            // their invalidation is not this change's cost.
+                            let suffix_slots: Vec<PressureMessage> = pressure_view
+                                .iter()
+                                .cloned()
+                                .zip(trial.iter().cloned())
+                                .skip(first)
+                                .filter(|(slot, _)| slot.origin == PressureOrigin::History)
+                                .map(|(mut slot, message)| {
+                                    slot.message = message;
+                                    slot
+                                })
+                                .collect();
+                            estimate_pressure_view(
+                                &suffix_slots,
+                                "",
+                                &[],
+                                image_tokens,
+                                Some(chars_per_token),
+                            )?
+                        };
+                        let cache_profitable = cache_price >= 1.0
+                            || (remaining_requests as f64) * cache_price * (gain as f64)
+                                > (lost_suffix_tokens as f64) * (1.0 - cache_price);
+                        micro_stats.economic_candidate_tokens = candidate_size;
+                        micro_stats.economic_marginal_gain = gain;
+                        micro_stats.economic_minimum_gain = minimum_gain;
+                        micro_stats.economic_lost_suffix_tokens = lost_suffix_tokens;
+                        micro_stats.economic_remaining_requests = remaining_requests;
+                        if ext.cleared == 0 {
+                            economic_decision = "no_eligible_results".to_owned();
+                        } else if gain < minimum_gain {
+                            economic_decision = "insufficient_gain".to_owned();
+                        } else if !cache_profitable {
+                            economic_decision = "cache_not_amortized".to_owned();
+                        }
+                        if ext.cleared > 0 && gain >= minimum_gain && cache_profitable {
+                            selection.extend(ext.cleared_call_ids.iter().cloned());
+                            outcome.cleared += ext.cleared;
+                            outcome.cleared_chars += ext.cleared_chars;
+                            outcome.placeholder_chars += ext.placeholder_chars;
+                            outcome.cleared_call_ids.extend(ext.cleared_call_ids);
+                            trial_size = candidate_size;
+                        } else {
+                            // Extension not justified: keep the stable
+                            // projection and its previous selection.
+                            trial = stable_trial;
+                        }
+                    }
+                    if outcome.cleared > 0 && trial_size < size {
+                        if economic_decision == "below_threshold" {
+                            // Forced reapplication of the previous selection
+                            // without any new extension is a reapply, not a
+                            // new commitment.
+                            economic_decision = if selection.difference(&previous).count() > 0 {
+                                "committed".to_owned()
+                            } else {
+                                "reapplied".to_owned()
+                            };
+                        }
+                        for (slot, message) in pressure_view.iter_mut().zip(trial) {
+                            slot.message = message;
+                        }
+                        micro_stats.economic_cleared = selection.difference(&previous).count();
+                        micro_stats.economic_cleared_tokens = (size - trial_size) as f64;
+                        micro_stats.cleared += outcome.cleared;
+                        micro_stats.cleared_chars += outcome.cleared_chars;
+                        micro_stats.cleared_tokens += (size - trial_size) as f64;
+                        micro_stats.worthwhile = true;
+                        size = trial_size;
+                        economic_selection = selection.into_iter().collect();
+                    } else {
+                        if economic_decision == "below_threshold" && !previous.is_empty() {
+                            economic_decision = "protected_working_set".to_owned();
+                        }
+                        economic_selection = previous.into_iter().collect();
+                    }
+                }
+            }
+        }
+        economic_selection.sort();
         if settings.pressure.micro_compact_fraction <= 0.0 || size <= thresholds.micro_compact {
-            micro_stats.below_threshold = settings.pressure.micro_compact_fraction > 0.0;
+            micro_stats.below_threshold = settings.pressure.micro_compact_fraction > 0.0
+                && micro_stats.economic_cleared == 0
+                && micro_stats.cleared == 0;
         } else if let Some(span) = span.filter(|span| span.end > 0) {
             // protect_n is the newest fold span end (working memory).
             let protect_n = span.end as i64;
@@ -4647,13 +5654,29 @@ impl ContextAssembler {
                 .iter()
                 .map(|message| message.message.clone())
                 .collect();
-            let outcome = pager::micro_compact(
+            // Physical pass respects economic protections while the
+            // projection fits the physical window; on genuine overflow
+            // (size > available) protection is explicitly derogated and
+            // the evicted-protected count is reported, never silent.
+            let emergency = size > available;
+            let empty_protected: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let phys_protected = if emergency {
+                &empty_protected
+            } else {
+                &economic_protected_ids
+            };
+            let outcome = pager::micro_compact_protected(
                 &mut trial,
                 events,
                 scratch,
                 protect_n,
                 pager::MICRO_COMPACT_MIN_CHARS,
+                phys_protected,
             );
+            // physical_evicted_protected is counted only after the
+            // amortization commit below: a refused candidate evicted
+            // nothing and must never be reported as a derogation.
             if outcome.cleared > 0 {
                 let first = outcome.first_cleared.unwrap_or(0);
                 // L4: price BYTES on both sides (the size model in
@@ -4674,16 +5697,17 @@ impl ContextAssembler {
                     .sum();
                 let amortization =
                     micro_compact_amortization(cleared_bytes, suffix_bytes, chars_per_token);
-                micro_stats.cleared_tokens = amortization.cleared_tokens as f64;
+                micro_stats.candidate_cleared_tokens = amortization.cleared_tokens as f64;
                 micro_stats.rewrite_cost_tokens = amortization.rewrite_cost_tokens;
-                micro_stats.worthwhile = amortization.worthwhile;
+                micro_stats.worthwhile = micro_stats.worthwhile || amortization.worthwhile;
                 if amortization.worthwhile {
+                    let size_before_physical = size;
                     // Commit in place: micro-compact never reorders messages.
                     for (slot, message) in pressure_view.iter_mut().zip(trial) {
                         slot.message = message;
                     }
-                    micro_stats.cleared = outcome.cleared;
-                    micro_stats.cleared_chars = outcome.cleared_chars;
+                    micro_stats.cleared += outcome.cleared;
+                    micro_stats.cleared_chars += outcome.cleared_chars;
                     size = estimate_pressure_view(
                         &pressure_view,
                         settings.system,
@@ -4691,6 +5715,18 @@ impl ContextAssembler {
                         image_tokens,
                         Some(chars_per_token),
                     )?;
+                    // Realized gain: measured estimator delta (placeholders
+                    // included), not the gross candidate mass.
+                    micro_stats.cleared_tokens += size_before_physical.saturating_sub(size) as f64;
+                    micro_stats.physical_before_tokens = size_before_physical;
+                    micro_stats.physical_after_tokens = size;
+                    if emergency {
+                        micro_stats.physical_evicted_protected += outcome
+                            .cleared_call_ids
+                            .iter()
+                            .filter(|id| economic_protected_ids.contains(*id))
+                            .count();
+                    }
                     // h194-v: announce the growth of the cleared set ONCE; the
                     // guard is journal-derived, and the note is a PROPOSAL.
                     let upto = micro_compact_upto(events);
@@ -4699,7 +5735,7 @@ impl ContextAssembler {
                             kind: "note",
                             mc_upto: span.end,
                             text: format!(
-                                "[kern micro-compact] {} tool results dropped from context (ev < {}); journal intact",
+                                "[kepik micro-compact] {} tool results dropped from context (ev < {}); journal intact",
                                 outcome.cleared, span.end
                             ),
                         });
@@ -4710,6 +5746,48 @@ impl ContextAssembler {
             }
         }
 
+        // Reapplying one old economic clearance must not hide every recent
+        // observation. Recheck the bounded candidates against the actual
+        // surviving bodies. On physical overflow, shed the optional index
+        // before any further shortening, keeping receipts and failures intact.
+        let refresh_index = evidence_render.text.len() > index_start
+            && (size > available || micro_stats.cleared > 0);
+        if refresh_index {
+            evidence_render.text.truncate(index_start);
+            if size <= available {
+                let surviving = pressure_view
+                    .iter()
+                    .filter(|slot| slot.origin == PressureOrigin::History)
+                    .map(|slot| &slot.message);
+                observations.append_index(&mut evidence_render.text, events, surviving);
+            }
+            evidence_render.bytes = evidence_render.text.chars().count();
+            pressure_view.retain_mut(|slot| {
+                if slot.origin != PressureOrigin::Evidence {
+                    return true;
+                }
+                slot.message.text.clone_from(&evidence_render.text);
+                !slot.message.text.is_empty()
+            });
+        }
+        // A later economic clearance can remove the only full copy. Collapse
+        // historical duplicates only after both passes, and only if there is
+        // no further physical degradation that could remove their targets.
+        let repetitions_compacted = size <= available
+            && observations.compact_repetitions(
+                events,
+                pressure_view.iter_mut().map(|slot| &mut slot.message),
+                &protected_ids,
+            );
+        if refresh_index || repetitions_compacted {
+            size = estimate_pressure_view(
+                &pressure_view,
+                settings.system,
+                settings.tools,
+                image_tokens,
+                Some(chars_per_token),
+            )?;
+        }
         let mut pressure_stats = PressureStats {
             available,
             effective_available: thresholds.effective_available,
@@ -4727,9 +5805,15 @@ impl ContextAssembler {
             degraded_event: None,
             metrics_event: None,
             fold_proposal: None,
+            economic_selection,
+            economic_target,
+            economic_decision,
+            economic_tools_hash,
+            economic_prefix_hash,
         };
         let mut final_view = pressure_view;
-        let mut pressure_changed = pressure_stats.micro_compact.cleared > 0;
+        let mut pressure_changed =
+            refresh_index || repetitions_compacted || pressure_stats.micro_compact.cleared > 0;
         if size > available {
             let objective = pager::anchor_objective(events);
             // M11(a): `pin_texts` is the raw-row echo built in Step 2 above.
@@ -4741,6 +5825,7 @@ impl ContextAssembler {
                     &MaterializeInputs {
                         anchor: None,
                         slate: None,
+                        protected_call_ids: protected_ids.clone(),
                     },
                 )
             };
@@ -4788,16 +5873,223 @@ impl ContextAssembler {
 
         // Rebuild the cache-stable Projection from the reduced result. The
         // anchor/pins/history order is preserved; the tail slots are re-seated
-        // in the original order. The immutable StaticPrefix always emits its
-        // three seats, so an anchor-drop is recorded in the report and the
-        // PRESSURE view (what h130 measures) is authoritative for it.
-        if pressure_changed {
-            let prefix = StaticPrefix::new(
-                settings.tools,
-                settings.system,
-                &anchor_body,
-                anchor_chars as usize,
-            );
+        // in the original order. When the ladder dropped the anchor, the
+        // rebuilt prefix omits it (StaticPrefix::without_anchor) so the
+        // sent projection matches the measured pressure view.
+        // Mission representation check, BEFORE the rebuild loop so
+        // every downstream observation (h130, degraded event, stats)
+        // reads the one final view. The FULL resolved sequence must
+        // survive degradation in a protected seat: the active block,
+        // the anchor under the strict equality gate (single text equal
+        // to the raw objective, within the anchor cap, present
+        // verbatim — never substring inclusion), or an in-order suffix
+        // of genuine user-role history rows. Runs regardless of
+        // pressure_changed: a fold can lose the mission while the
+        // ladder itself never fires.
+        let mission_texts = resolved_active_user_texts(events, None);
+        let objective_raw = pager::anchor_objective(events);
+        // Normalized with the SAME continuation semantics as the
+        // resolver: bare continuations are not mission texts on either
+        // side of the comparison.
+        let history_users: Vec<String> = final_view
+            .iter()
+            .filter(|slot| {
+                slot.origin == PressureOrigin::History
+                    && slot.message.role == "user"
+                    && slot.message.user_row
+            })
+            .map(|slot| pager::py_strip(&slot.message.text))
+            .filter(|text| {
+                !text.is_empty()
+                    && !crate::memory::mission_packet::is_continuation_prompt(
+                        text,
+                        !objective_raw.is_empty(),
+                    )
+            })
+            .collect();
+        let represented = mission_texts.is_empty()
+            || final_view
+                .iter()
+                .any(|slot| slot.origin == PressureOrigin::ActiveInstruction)
+            || (mission_texts.len() == 1
+                && mission_texts[0] == objective_raw
+                && objective_raw.chars().count() <= 2000
+                && final_view.iter().any(|slot| {
+                    slot.origin == PressureOrigin::Anchor
+                        && slot.message.text.contains(mission_texts[0].as_str())
+                }))
+            || (history_users.len() >= mission_texts.len()
+                && history_users[history_users.len() - mission_texts.len()..] == mission_texts[..]);
+        if pressure_changed || !represented {
+            if !represented {
+                // Budget on the REDUCED view (anchor excluded, banner
+                // and residual history counted by the real estimator).
+                // Half-residual is the preference; the full residual is
+                // the last resort before declaring the floor.
+                let without_anchor: Vec<PressureMessage> = final_view
+                    .iter()
+                    .filter(|slot| slot.origin != PressureOrigin::Anchor)
+                    .cloned()
+                    .collect();
+                let mandatory_tokens = estimate_pressure_view(
+                    &without_anchor,
+                    settings.system,
+                    settings.tools,
+                    settings.pressure.image_token_estimate,
+                    Some(chars_per_token),
+                )
+                .unwrap_or(available);
+                let residual = available.saturating_sub(mandatory_tokens);
+                let half_budget = (((available as f64) * chars_per_token / 4.0)
+                    .min((residual as f64) * chars_per_token / 2.0)
+                    as usize)
+                    .clamp(0, 48_000);
+                let full_budget = ((residual as f64) * chars_per_token) as usize;
+                let full_budget = full_budget.clamp(0, 48_000);
+                // Every candidate is measured with the real estimator
+                // (message envelope included) and accepted only when
+                // it fits; an over-budget candidate shrinks by the
+                // measured overshoot and retries before any floor is
+                // declared. The anchor is sacrificed only for a
+                // candidate that fits without it.
+                // Monotone measured search: half-residual preference,
+                // then the full residual once, then shrink by the
+                // MEASURED overshoot only (the estimator already
+                // includes the message envelope — no second deduction),
+                // with one explicit try at the minimum admissible
+                // budget before the floor is declared.
+                let mut seated = false;
+                let mut budget = half_budget;
+                let mut tried_full = false;
+                for _attempt in 0..10 {
+                    let Some(block) = active_instruction_block(events, budget, "") else {
+                        if !tried_full && budget < full_budget {
+                            budget = full_budget;
+                            tried_full = true;
+                            continue;
+                        }
+                        if budget > ACTIVE_INSTRUCTION_MIN_BUDGET {
+                            budget = ACTIVE_INSTRUCTION_MIN_BUDGET;
+                            continue;
+                        }
+                        break;
+                    };
+                    let mut measured = final_view.clone();
+                    measured.push(PressureMessage::active_instruction(block.clone()));
+                    let size_with_anchor = estimate_pressure_view(
+                        &measured,
+                        settings.system,
+                        settings.tools,
+                        settings.pressure.image_token_estimate,
+                        Some(chars_per_token),
+                    )
+                    .unwrap_or(u64::MAX);
+                    let has_anchor = final_view
+                        .iter()
+                        .any(|slot| slot.origin == PressureOrigin::Anchor);
+                    if size_with_anchor > available && has_anchor {
+                        let without: Vec<PressureMessage> = measured
+                            .iter()
+                            .filter(|slot| slot.origin != PressureOrigin::Anchor)
+                            .cloned()
+                            .collect();
+                        let size_without = estimate_pressure_view(
+                            &without,
+                            settings.system,
+                            settings.tools,
+                            settings.pressure.image_token_estimate,
+                            Some(chars_per_token),
+                        )
+                        .unwrap_or(u64::MAX);
+                        if size_without > available {
+                            let cut = ((size_without - available) as f64 * chars_per_token).ceil()
+                                as usize;
+                            let next = budget.saturating_sub(cut.max(1));
+                            if next < ACTIVE_INSTRUCTION_MIN_BUDGET {
+                                if budget > ACTIVE_INSTRUCTION_MIN_BUDGET {
+                                    budget = ACTIVE_INSTRUCTION_MIN_BUDGET;
+                                    continue;
+                                }
+                                break;
+                            }
+                            budget = next;
+                            continue;
+                        }
+                        // Sacrifice the anchor for this candidate.
+                        final_view.retain(|slot| slot.origin != PressureOrigin::Anchor);
+                        pressure_stats.anchor_dropped = true;
+                        if !pressure_stats
+                            .rungs
+                            .iter()
+                            .any(|rung| rung == "swap-anchor-for-active-instruction")
+                        {
+                            pressure_stats
+                                .rungs
+                                .push("swap-anchor-for-active-instruction".to_owned());
+                        }
+                    } else if size_with_anchor > available {
+                        let cut = ((size_with_anchor - available) as f64 * chars_per_token).ceil()
+                            as usize;
+                        let next = budget.saturating_sub(cut.max(1));
+                        if next < ACTIVE_INSTRUCTION_MIN_BUDGET {
+                            if budget > ACTIVE_INSTRUCTION_MIN_BUDGET {
+                                budget = ACTIVE_INSTRUCTION_MIN_BUDGET;
+                                continue;
+                            }
+                            break;
+                        }
+                        budget = next;
+                        continue;
+                    }
+                    final_view.push(PressureMessage::active_instruction(block));
+                    let size_with = estimate_pressure_view(
+                        &final_view,
+                        settings.system,
+                        settings.tools,
+                        settings.pressure.image_token_estimate,
+                        Some(chars_per_token),
+                    )
+                    .unwrap_or(u64::MAX);
+                    pressure_stats.final_tokens = size_with;
+                    pressure_stats.fits = size_with <= available;
+                    if let Some(ev) = &mut pressure_stats.degraded_event {
+                        let before = ev.before;
+                        ev.after = size_with;
+                        ev.rungs = pressure_stats.rungs.clone();
+                        ev.text = format!(
+                            "context degraded to fit the window: {before} -> {size_with} tokens (allowance {available}); rungs: {}",
+                            pressure_stats.rungs.join(", ")
+                        );
+                    }
+                    seated = true;
+                    break;
+                }
+                if !seated {
+                    // Even the reduced view cannot seat the mission:
+                    // fail honestly instead of sending a projection
+                    // whose only objective seat names a superseded task.
+                    pressure_stats.fits = false;
+                    if pressure_stats.static_floor_error.is_none() {
+                        pressure_stats.static_floor_error = Some(format!(
+                            "context needs approximately {} tokens; input allowance {available}. The mission could not be seated after degradation within the residual budget.",
+                            pressure_stats.final_tokens
+                        ));
+                    }
+                }
+            }
+            // Sent == measured: when the ladder dropped the anchor to
+            // fit, the rebuilt prefix omits it instead of silently
+            // re-seating a block the size validation excluded.
+            let prefix = if pressure_stats.anchor_dropped {
+                StaticPrefix::without_anchor(prefix_tools, settings.system)
+            } else {
+                StaticPrefix::new(
+                    prefix_tools,
+                    settings.system,
+                    &anchor_body,
+                    anchor_chars as usize,
+                )
+            };
             let mut rebuilt = Projection::new(prefix);
             *rebuilt.tail_mut() = VolatileTail::with_budgets(
                 KNOWN_SLOT_CHARS,
@@ -4808,6 +6100,7 @@ impl ContextAssembler {
             let mut known_seat: Option<String> = None;
             let mut recall_seat: Option<String> = None;
             let mut keystone_seat: Option<String> = None;
+            let mut active_seat: Option<ContextMessage> = None;
             for message in &final_view {
                 match message.origin {
                     PressureOrigin::Anchor => {}
@@ -4825,6 +6118,17 @@ impl ContextAssembler {
                     PressureOrigin::Known => known_seat = Some(message.message.text.clone()),
                     PressureOrigin::Recall => recall_seat = Some(message.message.text.clone()),
                     PressureOrigin::Keystone => keystone_seat = Some(message.message.text.clone()),
+                    PressureOrigin::ActiveInstruction => {
+                        active_seat = Some(ContextMessage {
+                            role: message.message.role.clone(),
+                            text: message.message.text.clone(),
+                            tool_calls: message.message.tool_calls.clone(),
+                            tool_call_id: message.message.tool_call_id.clone(),
+                            media: message.message.media.clone(),
+                            thinking: message.message.thinking.clone(),
+                            thinking_signature: message.message.thinking_signature.clone(),
+                        })
+                    }
                     // A surviving evidence message is re-seated as the single
                     // volatile message; a dropped one never reaches this arm.
                     PressureOrigin::Evidence => rebuilt.set_evidence(ContextMessage {
@@ -4846,6 +6150,9 @@ impl ContextAssembler {
             }
             if let Some(text) = &recall_seat {
                 rebuilt.tail_mut().set(TailSlot::Recall, text);
+            }
+            if let Some(active) = active_seat {
+                rebuilt.set_active_instruction(active);
             }
             projection = rebuilt;
         }
@@ -5015,8 +6322,10 @@ impl ContextAssembler {
                 .into(),
         );
         gaps.push(
-            "anchor-drop cannot remove the immutable StaticPrefix seat from the returned \
-             Projection; ContextStats.pressure and the h130 view carry the dropped form"
+            "anchor-drop rebuilds a two-seat StaticPrefix (the swap seats a compact \
+             active instruction when none exists) so the returned Projection matches \
+             the measured pressure view; ContextStats.pressure and the h130 view \
+             carry the same final form"
                 .into(),
         );
         gaps.push(
@@ -5358,7 +6667,7 @@ mod tests {
             json!({"kind": "quality_plan", "n": 3, "tier": "T4"}),
             json!({"kind": "assistant", "n": 4, "text": "visible answer"}),
         ];
-        let digest = digest_events(&events, 16);
+        let digest = digest_events(&events, 16, 128);
         assert!(digest.contains("visible task"), "{digest}");
         assert!(digest.contains("visible answer"), "{digest}");
         assert!(
@@ -6058,6 +7367,12 @@ mod tests {
                 no_effect_max: Some(40),
                 steps_since_todo: 2,
                 plan_stale_max: 0,
+                observed_input_tokens: None,
+                observed_cache_read_tokens: None,
+                observed_output_tokens: None,
+                observed_requests: 0,
+                observed_partial: false,
+                progress_hint: None,
             }),
             ..slate_legacy::SlateRuntimeView::default()
         };
@@ -7168,7 +8483,10 @@ mod tests {
         assert_eq!(stats.budgets.state_chars, 4095);
         assert_eq!(stats.budgets.keystone_cap, 4095);
         let view = projection.messages();
-        let keystone = view.last().unwrap();
+        let keystone = view
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("work-state message");
         assert!(keystone.text.starts_with("<work-state>"));
         // H3: the cap always covers the WRAPPED bytes (27-char wrapper + any
         // census the renderer appended), so the seated message is intact.
@@ -7346,7 +8664,10 @@ mod tests {
         let mut assembler = ContextAssembler::new();
         let (projection, stats) = assemble_with(&mut assembler, &events, &memory, None, "t1");
         let view = projection.messages();
-        let keystone = view.last().unwrap();
+        let keystone = view
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("work-state message");
         assert!(keystone.text.starts_with("<work-state>"));
         assert!(
             keystone.text.contains(shared),
@@ -8309,9 +9630,14 @@ mod tests {
         assert_eq!(view[3].role, "user");
         assert!(view[2].text.starts_with("<work-anchor"));
         assert!(view[3].text.chars().count() <= PIN_BLOCK_CHARS + 40);
-        // The keystone is LAST and the pins are protected at their seat (the
+        // The keystone is the last TAIL slot (an active-instruction block
+        // may follow it) and the pins are protected at their seat (the
         // seat the F4d ladder shields at every rung; ladder interaction F4d).
-        assert!(view.last().unwrap().text.starts_with("<work-state>"));
+        assert!(
+            view.iter()
+                .any(|message| message.text.starts_with("<work-state>")),
+            "work-state seated in the tail"
+        );
         // Wiring pin cap: a 9th pin is refused by set_pinned(cap=8).
         let staged = memory.stage(&root.path().join("staged")).unwrap();
         let ninth = json!({
@@ -8466,8 +9792,9 @@ mod tests {
         assert_eq!(stats.budgets.recall_slot_chars, recall_cap as u64);
         let view = projection.messages();
         assert!(
-            view.last().unwrap().text.starts_with("<work-state>"),
-            "keystone LAST"
+            view.iter()
+                .any(|message| message.text.starts_with("<work-state>")),
+            "keystone is the last tail slot"
         );
         let known_chars = view
             .iter()
@@ -8477,7 +9804,11 @@ mod tests {
         let recall_chars = recall_slot_text(&projection)
             .map(|t| t.chars().count())
             .unwrap_or(0);
-        let keystone_chars = view.last().unwrap().text.chars().count();
+        let keystone_chars = view
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .map(|message| message.text.chars().count())
+            .unwrap_or(0);
         let tail_chars = known_chars + recall_chars + keystone_chars;
         assert!(
             tail_chars <= TAIL_TOTAL_CHARS,
@@ -9379,7 +10710,11 @@ mod tests {
         // The rest of the projection is intact (anchor + keystone).
         let view = projection.messages();
         assert!(view[2].text.starts_with("<work-anchor"));
-        assert!(view.last().unwrap().text.starts_with("<work-state>"));
+        assert!(
+            view.iter()
+                .any(|message| message.text.starts_with("<work-state>")),
+            "keystone seated"
+        );
     }
 
     #[test]
@@ -9866,9 +11201,20 @@ mod tests {
             episodes.text
         );
         // The keystone dead-end membership follows the LAST user: the cooking
-        // attempts rank into the top 6, the fold attempts do not.
-        let keystone = view.last().unwrap();
-        assert!(keystone.text.starts_with("<work-state>"));
+        // attempts rank into the top 6, the fold attempts do not. The
+        // keystone is no longer the final message: the active-instruction
+        // block (latest user != anchored objective) seats after the tail.
+        let keystone = view
+            .iter()
+            .find(|m| m.text.starts_with("<work-state>"))
+            .expect("work-state message");
+        let last = view.last().unwrap();
+        assert!(
+            last.text.starts_with("<active-instruction>")
+                && last.text.contains("cooking recipes pasta dinner"),
+            "the last user supersedes the anchor as final message: {}",
+            last.text
+        );
         assert!(
             keystone
                 .text
@@ -10403,10 +11749,15 @@ mod tests {
             stats.recall.block_chars > 28,
             "pre-seat block must exceed the shed"
         );
-        // The seat is the penultimate tail message (Keystone is LAST) and the
-        // shed cut it below the full header — it no longer starts with it.
+        // The seat is the recall tail message (the keystone follows it,
+        // and an active-instruction block may follow the keystone); the
+        // shed cut it below the full header.
         let view = projection.messages();
-        let seat = &view[view.len() - 2];
+        let seat = view
+            .iter()
+            .rev()
+            .find(|message| message.text.starts_with("<recalled memory"))
+            .expect("recall seat");
         assert!(seat.text.starts_with("<recalled memory"));
         assert!(
             seat.text.chars().count() < DEFAULT_RECALL_HEADER.len() + 2,
@@ -10695,7 +12046,13 @@ mod tests {
                 settings: &settings("t1"),
             })
             .unwrap();
-        let keystone_text = projection.messages().last().unwrap().text.clone();
+        let keystone_text = projection
+            .messages()
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("work-state message")
+            .text
+            .clone();
         assert!(
             keystone_text.contains("keystone_only_probe.py"),
             "the typed keystone really shows the file: {keystone_text}"
@@ -11760,7 +13117,10 @@ mod tests {
             "the cap covers the rendered block"
         );
         let view = projection.messages();
-        let keystone = view.last().unwrap();
+        let keystone = view
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("work-state message");
         assert_eq!(
             keystone.text, expected_keystone,
             "the keystone survives the total-cap shed BYTE-IDENTICALLY"
@@ -12154,7 +13514,7 @@ mod tests {
         // after the second floor WITHOUT reaching eviction, so the pointer is
         // still in the final view (C13: every replaced body resolves).
         let scratch = MemoryScratch::new();
-        let body = "z".repeat(3000);
+        let body = "z".repeat(6000);
         let view = vec![
             PressureMessage::anchor(
                 "<work-anchor version=\"000000000000\">\nobjective: shrink\n</work-anchor>",
@@ -12172,13 +13532,13 @@ mod tests {
         let objective = String::new();
         let system = "system";
         let tools: Vec<Value> = Vec::new();
-        let base = estimate_pressure_view(&view, system, &tools, 8192, Some(3.0)).unwrap();
         let context = PressureContext {
             events: &[],
             system,
             tools: &tools,
             scratch: &scratch,
-            available: base.saturating_sub(1),
+            // The 3,000 retained characters alone exceed this budget.
+            available: 900,
             chars_per_token: 3.0,
             image_token_estimate: 8192,
             objective: &objective,
@@ -12284,6 +13644,14 @@ mod tests {
             gated.pressure.micro_compact
         );
         assert_eq!(gated.pressure.micro_compact.cleared, 0);
+        // Candidate gain is reported separately; realized gain stays zero
+        // when the gate refuses (never the candidate mass).
+        assert!(
+            gated.pressure.micro_compact.candidate_cleared_tokens > 0.0,
+            "the refused candidate mass is still reported: {:?}",
+            gated.pressure.micro_compact
+        );
+        assert_eq!(gated.pressure.micro_compact.cleared_tokens, 0.0);
         assert!(
             projection
                 .messages()
@@ -12300,6 +13668,19 @@ mod tests {
         assert!(
             cleared.pressure.micro_compact.cleared > 0,
             "tiny suffix: the pass clears"
+        );
+        // Realized gain is EXACTLY the measured estimator delta at the
+        // physical commit (placeholders deducted), strictly below the
+        // gross candidate mass.
+        let stats = &cleared.pressure.micro_compact;
+        assert_eq!(
+            stats.cleared_tokens,
+            (stats.physical_before_tokens - stats.physical_after_tokens) as f64,
+            "realized gain equals the before/after estimator delta: {stats:?}"
+        );
+        assert!(
+            stats.cleared_tokens > 0.0 && stats.cleared_tokens < stats.candidate_cleared_tokens,
+            "realized gain is the net delta, not the gross candidate: {stats:?}"
         );
         assert!(projection
             .messages()
@@ -12413,12 +13794,17 @@ mod tests {
         assert_eq!(s1.h130.messages, 0, "first observe has no previous prefix");
         assert_eq!(s1.h130.prefix_chars, 0);
         assert_eq!(s1.h130.prefix_ratio, 0.0);
+        // The active-instruction seat (latest user supersedes the anchor
+        // in these fixtures) is one more Rust-side message beyond the
+        // oracle seats.
+        let active1 = p1.active_instruction().is_some() as u64;
         assert_eq!(
             s1.h130.total_messages as u64,
-            reports[0]["total_messages"].as_u64().unwrap() + seat_messages as u64,
-            "Rust view = oracle view + seat_offset.messages"
+            reports[0]["total_messages"].as_u64().unwrap() + seat_messages as u64 + active1,
+            "Rust view = oracle view + seat_offset.messages + active seat"
         );
         let (p2, s2) = assemble_with(&mut assembler, &events2, &memory, None, "t2");
+        let active2 = p2.active_instruction().is_some() as u64;
         let oracle_stable = reports[1]["messages"].as_u64().unwrap() as usize;
         let oracle_chars = reports[1]["prefix_chars"].as_u64().unwrap() as usize;
         assert_eq!(
@@ -12438,11 +13824,13 @@ mod tests {
         );
         assert_eq!(
             s2.h130.total_messages as u64,
-            reports[1]["total_messages"].as_u64().unwrap() + seat_messages as u64
+            reports[1]["total_messages"].as_u64().unwrap() + seat_messages as u64 + active2
         );
         // L1: the ratio is DILUTED by the hoisted seats — the denominator is
-        // the whole view (including the two seats), so Rust reports 0.779 where
-        // the oracle reports 0.777. Documented in the F4d h130 bullet.
+        // the whole view (including the two seats and, when seated, the
+        // trailing active-instruction block), so Rust reports 0.693
+        // where the pre-active-seat Rust view reported 0.779 and the
+        // oracle 0.777. Documented in the F4d h130 bullet.
         let rust_total_chars: usize = p2
             .messages()
             .iter()
@@ -12459,8 +13847,8 @@ mod tests {
             "ratio = stable chars / ALL view chars"
         );
         assert_eq!(
-            s2.h130.prefix_ratio, 0.779,
-            "the documented Rust-side ratio (+{seat_messages} seats/+{seat_chars} chars)"
+            s2.h130.prefix_ratio, 0.693,
+            "the documented Rust-side ratio (+{seat_messages} seats/+{seat_chars} chars, +active seat chars in the denominator)"
         );
         assert_ne!(
             s2.h130.prefix_ratio,
@@ -12787,6 +14175,497 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let memory = MemoryStore::open(&home, &cwd).unwrap();
         (root, memory)
+    }
+
+    #[test]
+    fn repeated_directory_listing_keeps_changed_versions_and_every_call_pair() {
+        use crate::memory::tool_observations::SAME_DISCOVERY;
+        let (_root, memory) = empty_memory();
+        let mut events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","text":"Check this project."}),
+        ];
+        let first = "a".repeat(111);
+        let changed = "b".repeat(122);
+        for i in 0..9_u64 {
+            let n = 3 + i * 3;
+            let args = json!({"path":"src"});
+            events.push(json!({"n": n-1, "kind":"assistant","text":"","tool_calls":[
+                {"id":format!("c{n}"),"name":"list_dir","arguments":args}]}));
+            events.extend(crate::memory::tool_observations::tests::workspace(
+                n,
+                "list_dir",
+                args,
+                if i < 2 { &first } else { &changed },
+            ));
+        }
+        let before = events.clone();
+        let (view, stats) = assemble_evidence(
+            &events,
+            &evidence_large_profile(),
+            &memory,
+            KnownState::default(),
+            &MemoryScratch::new(),
+            false,
+        );
+        let request =
+            crate::engine::context_pipeline::map_projection(&view.messages(), &stats).unwrap();
+        let tools: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tools.len(), 9);
+        assert_eq!(tools[1].content, first);
+        assert_eq!(tools[8].content, changed);
+        assert_eq!(tools[0].content, SAME_DISCOVERY);
+        assert!(tools[2..8].iter().all(|m| m.content == SAME_DISCOVERY));
+        assert!(
+            tools.iter().map(|m| m.content.len()).sum::<usize>()
+                < 2 * first.len() + 7 * changed.len()
+        );
+        for pair in request
+            .messages
+            .windows(2)
+            .filter(|pair| pair[1].role == "tool")
+        {
+            let call = &pair[0].tool_calls.as_ref().unwrap()[0];
+            assert_eq!(call.name, "list_dir");
+            assert_eq!(Some(&call.id), pair[1].tool_call_id.as_ref());
+        }
+        assert_eq!(
+            view.evidence()
+                .unwrap()
+                .text
+                .matches(r#"list_dir "src""#)
+                .count(),
+            1
+        );
+        assert_eq!(events, before);
+    }
+
+    #[test]
+    fn mixed_discovery_is_historical_and_never_points_to_a_cleared_result() {
+        use crate::memory::tool_observations::tests::{exec, workspace};
+        let (_root, memory) = empty_memory();
+        let mut events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","text":"Inspect the project."}),
+        ];
+        let body = format!("assets/\n{} (125 bytes)", "long_path/".repeat(150));
+        let mut listings = Vec::new();
+        // Nine identical listings interspersed with thirty commands and
+        // six remote calls. None of those calls proves the tree unchanged.
+        for i in 0..9 {
+            let n = events.len() as u64 + 1;
+            listings.push(format!("c{n}"));
+            events.push(json!({"n":n-1,"kind":"assistant","tool_calls":[
+                {"id":format!("c{n}"),"name":"list_dir","arguments":{"path":"src"}}]}));
+            events.extend(workspace(n, "list_dir", json!({"path":"src"}), &body));
+            let commands = if i == 8 { 6 } else { 3 };
+            for _ in 0..commands {
+                let n = events.len() as u64 + 1;
+                let cmd = format!("probe {n}");
+                events.push(json!({"n":n-1,"kind":"assistant","tool_calls":[
+                    {"id":format!("c{n}"),"name":"exec","arguments":{"cmd":cmd}}]}));
+                events.extend(exec(n, &cmd, 0));
+            }
+            if i >= 3 {
+                let n = events.len() as u64 + 1;
+                let id = format!("m{n}");
+                events.push(json!({"n":n-1,"kind":"assistant","tool_calls":[
+                    {"id":id,"name":"mcp_call","arguments":{}}]}));
+                events.push(json!({"n":n,"kind":"action","protocol":"kepik.receipt.v1",
+                    "tool":"mcp_call","call_id":id,"arguments":{}}));
+                events.push(json!({"n":n+1,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,
+                    "tool":"mcp_call","call_id":id,"action_id":format!("ev:{n}"),"status":"succeeded",
+                    "executed":true,"text":"remote result","meta":{"remote_read_only":false}}));
+            }
+        }
+        let render = |events: &[Value]| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let mut settings = local_settings("t1");
+            settings.pressure.target_input_tokens = Some(65_536);
+            let (view, stats) = ContextAssembler::new()
+                .assemble_with_native_tools(AssembleInputs {
+                    events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &MemoryScratch::new(),
+                    staged: None,
+                    profile: &evidence_large_profile(),
+                    settings: &settings,
+                })
+                .unwrap();
+            assert!(view
+                .evidence()
+                .is_none_or(|m| !m.text.contains(r#"list_dir "src""#)));
+            let request =
+                crate::engine::context_pipeline::map_projection(&view.messages(), &stats).unwrap();
+            let outputs: Vec<_> = request
+                .messages
+                .into_iter()
+                .filter(|m| {
+                    m.tool_call_id
+                        .as_ref()
+                        .is_some_and(|id| listings.contains(id))
+                })
+                .map(|m| m.content)
+                .collect();
+            assert_eq!(outputs.len(), 9);
+            outputs
+        };
+        let normal = render(&events);
+        assert!(normal[..8]
+            .iter()
+            .all(|text| text.starts_with("[Identical historical output")));
+        assert_eq!(normal[8], body);
+        events.push(
+            json!({"n":events.len(),"kind":"note","economic_target":65_536,
+            "economic_cleared":[listings[8]]}),
+        );
+        let resumed = render(&events);
+        assert!(resumed[8].contains(pager::MARK_CLEARED));
+        assert_eq!(resumed[7], body);
+        assert_eq!(&resumed[..7], &normal[..7]);
+        events.push(
+            json!({"n":events.len(),"kind":"note","economic_target":65_536,
+            "economic_cleared":listings[1..]}),
+        );
+        let last_copy = render(&events);
+        assert_eq!(last_copy[0], body);
+        assert!(last_copy[1..]
+            .iter()
+            .all(|text| text.contains(pager::MARK_CLEARED)));
+    }
+
+    #[test]
+    fn persisted_read_placeholder_is_stable_across_repeats_and_retention_eviction() {
+        let (_root, memory) = empty_memory();
+        let mut events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","text":"Inspect this project."}),
+        ];
+        let append_read = |events: &mut Vec<Value>, path: &str, body: &str| {
+            let n = events.len() as u64 + 1;
+            let id = format!("c{n}");
+            let text = format!("{path}  (1 lines, showing 1-1)\n    1\t{body}");
+            events.push(json!({"n":n-1,"kind":"assistant","tool_calls":[
+                {"id":id,"name":"read","arguments":{"path":path}}]}));
+            events.push(json!({"n":n,"kind":"action","protocol":"kepik.receipt.v1",
+                "call_id":id,"tool":"read","arguments":{"path":path}}));
+            events.push(json!({"n":n+1,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id":id,"tool":"read","action_id":format!("ev:{n}"),"status":"succeeded","text":text}));
+        };
+        let body = "source text ".repeat(310);
+        append_read(&mut events, "doc", &body);
+        for i in 0..5 {
+            append_read(&mut events, &format!("other{i}"), "small");
+        }
+        events.push(
+            json!({"n":events.len(),"kind":"note","economic_target":65_536,
+            "economic_cleared":["c3"]}),
+        );
+        let render = |events: &[Value], target| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let mut settings = local_settings("t1");
+            settings.tool_budget = Some(6_000);
+            settings.pressure.target_input_tokens = target;
+            let (view, stats) = ContextAssembler::new()
+                .assemble_with_native_tools(AssembleInputs {
+                    events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &MemoryScratch::new(),
+                    staged: None,
+                    profile: &evidence_large_profile(),
+                    settings: &settings,
+                })
+                .unwrap();
+            assert!(stats.pressure.fits);
+            crate::engine::context_pipeline::map_projection(&view.messages(), &stats)
+                .unwrap()
+                .messages
+        };
+        let original = render(&events, Some(65_536));
+        let old_body = |messages: &[crate::provider::ChatMessage]| {
+            messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some("c3"))
+                .unwrap()
+                .content
+                .clone()
+        };
+        let placeholder = old_body(&original);
+        assert!(placeholder.contains(pager::MARK_CLEARED) && placeholder.contains("ev:3"));
+        assert!(!placeholder.contains(&body));
+        for next in [body.clone(), body.replace("source", "update")] {
+            let mut extended = events.clone();
+            append_read(&mut extended, "doc", &next);
+            let after = render(&extended, Some(65_536));
+            assert_eq!(
+                old_body(&after),
+                placeholder,
+                "already compacted prefix changed"
+            );
+            assert!(after
+                .iter()
+                .any(|m| m.role == "tool" && m.content.ends_with(&next)));
+            assert!(after
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains(r#"read "doc" L1-1"#)));
+            assert_ne!(
+                old_body(&render(&extended, Some(32_768))),
+                placeholder,
+                "a different target must not inherit a prior selection"
+            );
+        }
+    }
+
+    #[test]
+    fn economic_clear_and_replay_keep_only_surviving_observation_hints() {
+        let (_root, memory) = empty_memory();
+        let mut events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","text":"Inspect the project."}),
+        ];
+        for i in 0..8_u64 {
+            let n = 3 + i * 3;
+            let id = format!("c{n}");
+            let path = format!("page{i}");
+            let body = format!(
+                "{path}  (1 lines, showing 1-1)\n    1\t{}",
+                "x".repeat(3800)
+            );
+            events.push(json!({"n":n-1,"kind":"assistant","tool_calls":[
+                {"id":id,"name":"read","arguments":{"path":path}}]}));
+            events.push(json!({"n":n,"kind":"action","protocol":"kepik.receipt.v1",
+                "call_id":id,"tool":"read","arguments":{"path":path}}));
+            events.push(json!({"n":n+1,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id":id,"tool":"read","action_id":format!("ev:{n}"),"status":"succeeded","text":body}));
+        }
+        let render = |events: &[Value], target| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let mut settings = local_settings("t1");
+            settings.pressure.micro_compact_fraction = 0.0;
+            settings.pressure.target_input_tokens = target;
+            ContextAssembler::new()
+                .assemble_with_native_tools(AssembleInputs {
+                    events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &MemoryScratch::new(),
+                    staged: None,
+                    profile: &evidence_large_profile(),
+                    settings: &settings,
+                })
+                .unwrap()
+        };
+        let (full, before) = render(&events, None);
+        assert!(full
+            .evidence()
+            .unwrap()
+            .text
+            .contains(r#"read "page0" L1-1"#));
+        let target = 4096;
+        let (initial, first) = render(&events, Some(target));
+        assert!(first.pressure.micro_compact.economic_cleared > 0);
+        events.push(json!({"n":26,"kind":"note","economic_target":target,
+            "economic_cleared":first.pressure.economic_selection}));
+        let (resumed, replay) = render(&events, Some(target));
+        assert_eq!(replay.pressure.micro_compact.economic_cleared, 0);
+        assert_eq!(
+            first.pressure.economic_selection,
+            replay.pressure.economic_selection
+        );
+        for (view, stats) in [(initial, first), (resumed, replay)] {
+            assert!(stats.pressure.micro_compact.cleared > 0);
+            assert!(stats.pressure.fits);
+            assert!(stats.pressure.final_tokens < before.pressure.final_tokens);
+            let hints = &view.evidence().unwrap().text;
+            assert!(hints.contains(r#"read "page7" L1-1"#));
+            assert!(!hints.contains(r#"read "page0" L1-1"#));
+            assert_eq!(stats.evidence.bytes, hints.chars().count());
+            let request =
+                crate::engine::context_pipeline::map_projection(&view.messages(), &stats).unwrap();
+            assert!(request
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content == *hints));
+            let results: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|m| m.role == "tool")
+                .collect();
+            assert_eq!(results.len(), 8);
+            for (i, result) in results.into_iter().enumerate() {
+                let cleared = result.content.contains(pager::MARK_CLEARED);
+                assert_eq!(hints.contains(&format!("read \"page{i}\" L1-1")), !cleared);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_exec_preserves_both_receipts_and_one_full_console_body() {
+        let (_root, memory) = empty_memory();
+        let body = "large visible output\n".repeat(300);
+        let mut events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","text":"Check the data."}),
+        ];
+        for n in [3, 7] {
+            events.push(json!({"n": n-1, "kind":"assistant","tool_calls":[
+                {"id":format!("c{n}"),"name":"exec","arguments":{"cmd":"probe"}}]}));
+            let mut rows = crate::memory::tool_observations::tests::exec(n, "probe", 0);
+            rows[2]["text"] = json!(body);
+            events.extend(rows);
+        }
+        let view = assemble_evidence(
+            &events,
+            &evidence_large_profile(),
+            &memory,
+            KnownState::default(),
+            &MemoryScratch::new(),
+            false,
+        )
+        .0;
+        let tools: Vec<_> = view
+            .messages()
+            .into_iter()
+            .filter(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert!(tools[0]
+            .text
+            .contains("Identical console output in later run ev:9"));
+        assert_eq!(tools[1].text, body);
+        assert_eq!(events[5]["text"], body);
+    }
+
+    #[test]
+    fn provider_indexes_only_intact_read_pages() {
+        let (_root, memory) = empty_memory();
+        let read = |width: usize| {
+            let mut body = "demo  (120 lines, showing 1-120)".to_owned();
+            for n in 1..=120 {
+                body.push_str(&format!("\n{n:>5}\t{}", "x".repeat(width)));
+            }
+            vec![
+                json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+                json!({"n":1,"kind":"user","text":"Check demo."}),
+                json!({"n":2,"kind":"assistant","tool_calls":[
+                    {"id":"r","name":"read","arguments":{"path":"demo"}}]}),
+                json!({"n":3,"kind":"action","protocol":"kepik.receipt.v1","call_id":"r",
+                    "tool":"read","arguments":{"path":"demo"}}),
+                json!({"n":4,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,
+                    "call_id":"r","tool":"read","action_id":"ev:3","status":"slate","text":body}),
+            ]
+        };
+        let render = |events: &[Value], profile: &ModelProfile| {
+            assemble_evidence(
+                events,
+                profile,
+                &memory,
+                KnownState::default(),
+                &MemoryScratch::new(),
+                false,
+            )
+            .0
+        };
+        let large = evidence_large_profile();
+        let intact = read(80);
+        let original = render(&intact, &large);
+        let hint = r#"read "demo" L1-120"#;
+        assert!(original.evidence().unwrap().text.contains(hint));
+        let reduced = render(&intact, &evidence_small_profile());
+        assert!(reduced.evidence().is_none());
+
+        // A shortened newest page carries a continuation, and a later
+        // exchange can spill that page entirely. Neither is L1-120.
+        let mut events = read(400);
+        let paged = render(&events, &large);
+        assert!(paged.evidence().is_none());
+        assert!(paged
+            .messages()
+            .iter()
+            .any(|m| m.role == "tool" && m.text.contains("Next offset:")));
+        events.push(json!({"n":5,"kind":"assistant","tool_calls":[
+            {"id":"c6","name":"exec","arguments":{"cmd":"build"}}]}));
+        events.extend(crate::memory::tool_observations::tests::exec(
+            6, "build", 17,
+        ));
+        let spilled = render(&events, &large);
+        assert!(spilled
+            .messages()
+            .iter()
+            .any(|m| m.role == "tool" && m.text.contains("old tool result cleared")));
+        let evidence = &spilled.evidence().unwrap().text;
+        assert!(evidence.contains("exec exit 17"));
+        assert!(!evidence.contains(hint));
+    }
+
+    #[test]
+    fn provider_keeps_real_failure_separate_from_successful_probes() {
+        let (_root, memory) = empty_memory();
+        let mut events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","text":"Build and verify."}),
+        ];
+        let mut capture = |cmd: &str, code: i32, tracked: bool| {
+            let n = events.len() as u64 + 1;
+            events.push(json!({"n":n-1,"kind":"assistant","text":"","tool_calls":[
+                {"id":format!("c{n}"),"name":"exec","arguments":{"cmd":cmd}}]}));
+            let mut rows = crate::memory::tool_observations::tests::exec(n, cmd, code);
+            if tracked {
+                rows[2]["meta"]["path_evidence"] = json!([{"path":"artifact","changed":false}]);
+            }
+            events.extend(rows);
+            let (projection, _) = assemble_evidence(
+                &events,
+                &evidence_large_profile(),
+                &memory,
+                KnownState::default(),
+                &MemoryScratch::new(),
+                false,
+            );
+            let messages = projection.messages();
+            assert!(messages
+                .iter()
+                .any(|m| m.role == "tool" && m.text.contains("untrusted fake success")));
+            messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(capture("build", 17, false).contains("exec exit 17"));
+        let body = capture("check", 0, false);
+        assert_eq!(body.matches("exec exit 17").count(), 1);
+        for absent in [
+            "-> uncertain",
+            "INCONCLUSIVE",
+            "dead-ends",
+            "todo()",
+            "memory(action",
+            "untrusted fake success",
+        ] {
+            assert!(!body.contains(absent), "{body}");
+        }
+        let body = capture("build", 0, false);
+        assert!(!body.contains("Command failures this turn"), "{body}");
+        let body = capture("compile", 42, true);
+        assert!(
+            body.contains("exec exit 42") && body.contains("file changes unverified"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("FAILED (exit=42)") && !body.contains("-> uncertain"),
+            "{body}"
+        );
     }
 
     // T25
@@ -13145,19 +15024,60 @@ mod tests {
         let (_root, memory) = empty_memory();
 
         // (a) forced over budget: the ladder must drop the produced block.
+        // Window at the 2048 floor (allowance clamped to 1024) plus bulk
+        // history in this arm only: the deterministic digest is smaller
+        // since transport rows left the selection, so the old fixture
+        // alone fit after the shrink floors.
         let scratch = MemoryScratch::new();
         let mut drop_settings = settings("t1");
         drop_settings.journal_path = Some(EVIDENCE_JOURNAL);
         let mut assembler = ContextAssembler::new();
+        let drop_profile = ModelProfile {
+            window: 2048,
+            default_max_output: 512,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let mut events_a = events.clone();
+        {
+            let mut bulk_n = events_a
+                .iter()
+                .filter_map(|event| event["n"].as_u64())
+                .max()
+                .unwrap_or(0);
+            for i in 0..30_u64 {
+                bulk_n += 1;
+                events_a.push(json!({"n": bulk_n, "kind": "assistant", "text": format!("bulk {i}"), "tool_calls": [
+                    {"id": format!("bulk{i}"), "name": "exec", "arguments": {"cmd": "x"}}
+                ]}));
+                bulk_n += 1;
+                events_a.push(json!({"n": bulk_n, "kind": "action", "call_id": format!("bulk{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+                bulk_n += 1;
+                events_a.push(json!({"n": bulk_n, "kind": "tool_result", "call_id": format!("bulk{i}"), "name": "exec", "status": "succeeded", "text": "b".repeat(4000)}));
+            }
+            // Uncertain receipts (action without result) grow the
+            // evidence block itself, which no shrink rung touches: the
+            // post-shrink size stays over the allowance until rung 4a
+            // drops the block. This is the mass rung 4a exists for.
+            for i in 0..40_u64 {
+                bulk_n += 1;
+                events_a.push(json!({"n": bulk_n, "kind": "assistant", "text": format!("uncertain {i}"), "tool_calls": [
+                    {"id": format!("unc{i}"), "name": "edit", "arguments": {"path": format!("src/file{i}.rs")}}
+                ]}));
+                bulk_n += 1;
+                events_a.push(json!({"n": bulk_n, "kind": "action", "call_id": format!("unc{i}"), "name": "edit", "arguments": {"path": format!("src/file{i}.rs")}}));
+            }
+        }
+        let task_a = TaskProjection::reduce(&native_events(&events_a)).unwrap();
         let (projection, stats) = assembler
             .assemble(AssembleInputs {
-                events: &events,
-                task: &task,
+                events: &events_a,
+                task: &task_a,
                 memory: &memory,
                 known: KnownState::default(),
                 scratch: &scratch,
                 staged: None,
-                profile: &evidence_small_profile(),
+                profile: &drop_profile,
                 settings: &drop_settings,
             })
             .unwrap();
@@ -13548,7 +15468,8 @@ mod tests {
             {"n": 1, "kind": "objective", "text": {"b": 1, "a": 2}},
             {"n": 2, "kind": "assistant", "text": "done"}
         ]);
-        let ledger = structured_ledger(repro.as_array().unwrap(), 0, 100);
+        let ledger =
+            structured_ledger(repro.as_array().unwrap(), repro.as_array().unwrap(), 0, 100);
         assert_eq!(
             ledger["goal"],
             json!("{'b': 1, 'a': 2}"),
@@ -13614,7 +15535,12 @@ mod tests {
             ),
         ];
         for (name, events, expected_json) in cases {
-            let ledger = structured_ledger(events.as_array().unwrap(), 0, 100);
+            let ledger = structured_ledger(
+                events.as_array().unwrap(),
+                events.as_array().unwrap(),
+                0,
+                100,
+            );
             let expected: Value = serde_json::from_str(expected_json)
                 .unwrap_or_else(|error| panic!("case {name}: bad expectation: {error}"));
             for key in ["decisions", "claims", "artifacts", "open_threads"] {
@@ -13628,7 +15554,8 @@ mod tests {
             {"n": 2, "kind": "user", "text": null},
             {"n": 3, "kind": "assistant", "text": "done"}
         ]);
-        let ledger = structured_ledger(bools.as_array().unwrap(), 0, 100);
+        let ledger =
+            structured_ledger(bools.as_array().unwrap(), bools.as_array().unwrap(), 0, 100);
         assert_eq!(ledger["goal"], json!("True"), "goal is str(True)");
         for key in ["decisions", "claims", "artifacts", "open_threads"] {
             assert_eq!(ledger[key], json!([]), "bool/null text: {key}");
@@ -13652,7 +15579,7 @@ mod tests {
                 .filter(|event| event.get("kind").and_then(Value::as_str) != Some("episode"))
                 .cloned()
                 .collect();
-            let ledger = structured_ledger(&span, 0, 100);
+            let ledger = structured_ledger(&span, &span, 0, 100);
             assert_eq!(
                 serde_json::to_string(ledger["decisions"].as_array().unwrap()).unwrap(),
                 serde_json::to_string(case["ledger"]["decisions"].as_array().unwrap()).unwrap(),
@@ -13705,7 +15632,13 @@ mod tests {
             edge["body"].as_str().unwrap(),
             "the default cap (24) is the oracle's unset-env behavior"
         );
-        assert_eq!(default_body.lines().count(), 16, "16 span events < cap 24");
+        // 16 span events, 15 narrative lines: the meta row is transport
+        // scaffolding and never enters the digest selection.
+        assert_eq!(
+            default_body.lines().count(),
+            15,
+            "15 narrative lines < cap 24"
+        );
         let cap4 = body_for(4);
         assert_eq!(
             cap4,
@@ -13746,7 +15679,7 @@ mod tests {
             }),
             PressureMessage::history(pager::PagerMessage {
                 role: "tool".into(),
-                text: "z".repeat(3000),
+                text: "z".repeat(4000),
                 tool_call_id: Some("ca".into()),
                 ..Default::default()
             }),
@@ -14232,10 +16165,13 @@ mod tests {
         assert_eq!(metrics.prefix_stable, stats.h130);
         // The rebuild re-seats the tail and exposes the episode prose.
         let messages = projection.messages();
-        let last = messages.last().expect("keystone");
+        let keystone = messages
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("keystone");
         assert!(
-            last.text.starts_with("<work-state>"),
-            "the rebuilt tail keeps Keystone LAST"
+            keystone.text.starts_with("<work-state>"),
+            "the rebuilt tail keeps Keystone as the last tail slot"
         );
         assert!(
             messages.iter().any(|message| {
@@ -14662,11 +16598,155 @@ mod tests {
         degrade(view, &context)
     }
 
+    #[test]
+    fn pressure_preserves_payload_when_shortening_older_rows_is_enough() {
+        let history = PressureMessage::history;
+        let mut view = vec![PressureMessage::anchor("<work-anchor>")];
+        for _ in 0..8 {
+            view.push(history(PagerMessage {
+                role: "assistant".into(),
+                text: "older example ".repeat(100),
+                ..Default::default()
+            }));
+        }
+        let current = vec![
+            history(PagerMessage::user("request ".repeat(125))),
+            history(PagerMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![
+                    serde_json::json!({"id":"first","name":"read","arguments":{}}),
+                    serde_json::json!({"id":"second","name":"read","arguments":{}}),
+                ]),
+                ..Default::default()
+            }),
+            history(PagerMessage {
+                role: "tool".into(),
+                tool_call_id: Some("first".into()),
+                text: "first file ".repeat(130),
+                ..Default::default()
+            }),
+            history(PagerMessage {
+                role: "tool".into(),
+                tool_call_id: Some("second".into()),
+                text: "second file ".repeat(110),
+                ..Default::default()
+            }),
+        ];
+        view.extend(current.clone());
+        view.push(PressureMessage::keystone("<work-state>"));
+        let reduced = run_shrink_ladder(&MemoryScratch::new(), view.clone(), 2450);
+        assert!(reduced.size < reduced.before && reduced.size <= reduced.available);
+        assert!(reduced
+            .view
+            .windows(current.len())
+            .any(|rows| rows == current));
+        let tight = run_shrink_ladder(&MemoryScratch::new(), view, 750);
+        assert!(tight.size <= tight.available);
+        assert!(!tight
+            .view
+            .windows(current.len())
+            .any(|rows| rows == current));
+    }
+
+    #[test]
+    fn pressure_keeps_the_current_request_and_latest_batch_ahead_of_similar_history() {
+        let history = PressureMessage::history;
+        let mut view = vec![PressureMessage::anchor("<work-anchor>")];
+        for _ in 0..15 {
+            view.push(history(PagerMessage {
+                role: "assistant".into(),
+                text: "verify regression details ".repeat(4),
+                ..Default::default()
+            }));
+        }
+        let request = history(PagerMessage::user("verify regression details"));
+        let exchange = vec![
+            history(PagerMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![
+                    serde_json::json!({"id":"a","name":"read","arguments":{}}),
+                    serde_json::json!({"id":"b","name":"exec","arguments":{}}),
+                ]),
+                ..Default::default()
+            }),
+            history(PagerMessage {
+                role: "tool".into(),
+                tool_call_id: Some("a".into()),
+                text: "42".into(),
+                ..Default::default()
+            }),
+            history(PagerMessage {
+                role: "tool".into(),
+                tool_call_id: Some("b".into()),
+                text: "command failed".into(),
+                ..Default::default()
+            }),
+        ];
+        view.push(request.clone());
+        view.extend(exchange.clone());
+        view.push(PressureMessage::keystone("<work-state>"));
+        let reduced = run_shrink_ladder(&MemoryScratch::new(), view, 340);
+        assert!(reduced.size <= 340 && reduced.banner.is_some());
+        assert!(reduced.view.contains(&request));
+        assert!(reduced.view.windows(exchange.len()).any(|w| w == exchange));
+        // Without a suffix the last result cannot be dropped. Its siblings
+        // must never become individually droppable orphan messages either.
+        assert!(exchange_units(&exchange, &Default::default()).is_empty());
+    }
+
     fn shrink_pointer(text: &str) -> Option<String> {
         let pointer = regex::Regex::new(r"Full text: (\S+) - read\(path\)").unwrap();
         pointer
             .captures(text)
             .map(|capture| capture.get(1).unwrap().as_str().to_owned())
+    }
+
+    #[test]
+    fn shrink_message_skips_overlap_and_notice_overhead_before_spilling() {
+        let scratch = MemoryScratch::new();
+        for (floor, kept) in [(2000, 3000), (800, 1200), (300, 450), (120, 120)] {
+            for len in [floor + 1, kept, kept + 1] {
+                let row = PressureMessage::history(PagerMessage::user("é".repeat(len)));
+                let mut spill = std::cell::OnceCell::new();
+                assert!(shrink_message(&row, floor, &scratch, "skip", &mut spill).is_none());
+                assert!(spill.get().is_none());
+            }
+        }
+        assert!(scratch.offload_tags().is_empty());
+    }
+
+    #[test]
+    fn shrink_message_counts_verified_pointer_before_replacing_body() {
+        let row = PressureMessage::history(PagerMessage::user("x".repeat(600)));
+        let mut spill = std::cell::OnceCell::new();
+        let short = shrink_message(&row, 300, &NoScratch, "skip", &mut spill).unwrap();
+        assert!(short.message.text.len() < row.message.text.len());
+
+        // The notice alone fits. With a pointer this floor would grow the
+        // body, so keep the original and reuse its spill at the next floor.
+        let scratch = MemoryScratch::new();
+        let mut spill = std::cell::OnceCell::new();
+        assert!(shrink_message(&row, 300, &scratch, "row", &mut spill).is_none());
+        let next = shrink_message(&row, 120, &scratch, "row", &mut spill).unwrap();
+        let path = shrink_pointer(&next.message.text).unwrap();
+        assert_eq!(scratch.offload_tags(), vec!["row"]);
+        assert_eq!(scratch.stored_text(&path), Some(row.message.text));
+    }
+
+    #[test]
+    fn shrink_message_preserves_unicode_edges_and_untrusted_footer() {
+        use crate::tools::redact::UNTRUSTED_FOOTER;
+        let head = "é".repeat(300);
+        let tail = "界".repeat(150);
+        let body = format!("{head}{}{UNTRUSTED_FOOTER}{tail}", "🦔".repeat(70));
+        let row = PressureMessage::history(PagerMessage::user(body));
+        let mut spill = std::cell::OnceCell::new();
+        let short = shrink_message(&row, 300, &NoScratch, "utf8", &mut spill).unwrap();
+        let text = short.message.text;
+        assert!(text.starts_with(&head));
+        assert!(text.ends_with(&format!("{tail}{UNTRUSTED_FOOTER}")));
+        assert_eq!(text.matches(UNTRUSTED_FOOTER).count(), 1);
+        assert!(text.len() < row.message.text.len());
     }
 
     #[test]
@@ -14893,7 +16973,7 @@ mod tests {
         assert_eq!(first_note.mc_upto, 7, "span.end for 6 exchanges");
         assert_eq!(
             first_note.text,
-            "[kern micro-compact] 2 tool results dropped from context (ev < 7); journal intact"
+            "[kepik micro-compact] 2 tool results dropped from context (ev < 7); journal intact"
         );
         assert_eq!(stats1.pressure.micro_compact.cleared, 2);
         assert!(
@@ -14907,7 +16987,7 @@ mod tests {
             projection1
                 .messages()
                 .iter()
-                .all(|message| !message.text.contains("[kern micro-compact]")),
+                .all(|message| !message.text.contains("[kepik micro-compact]")),
             "the note is a PROPOSAL, never seated in the view"
         );
         assert_eq!(
@@ -14941,9 +17021,2266 @@ mod tests {
         assert_eq!(third.mc_upto, 13);
         assert_eq!(
             third.text,
-            "[kern micro-compact] 2 tool results dropped from context (ev < 13); journal intact"
+            "[kepik micro-compact] 2 tool results dropped from context (ev < 13); journal intact"
         );
         assert_eq!(stats3.pressure.micro_compact.cleared, 2);
+    }
+
+    #[test]
+    fn economic_target_clears_old_bodies_and_keeps_recent_work() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        for exchange in 0..8_u64 {
+            let body = format!("{}{}", (b'a' + exchange as u8) as char, "x".repeat(3999));
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {exchange}"), "tool_calls": [{"id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{exchange}"), "name": "exec", "status": "succeeded", "text": body}));
+            n += 1;
+        }
+        let run = |target: Option<u64>| -> (Projection, ContextStats) {
+            let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+            let mut settings = local_settings("t1");
+            settings.tool_budget = Some(1_000_000);
+            settings.pressure = PressureSettings {
+                micro_compact_fraction: 0.0,
+                target_input_tokens: target,
+                ..PressureSettings::default()
+            };
+            let scratch = MemoryScratch::new();
+            ContextAssembler::new()
+                .assemble(AssembleInputs {
+                    events: &events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &scratch,
+                    staged: None,
+                    profile: &profile(),
+                    settings: &settings,
+                })
+                .unwrap()
+        };
+        let (historical, hist_stats) = run(None);
+        assert!(
+            !historical
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED)),
+            "target disabled: no economic eviction"
+        );
+        let (economic, econ_stats) = run(Some(4096));
+        assert!(
+            econ_stats.pressure.before_tokens > 4096,
+            "above the economic target: {}",
+            econ_stats.pressure.before_tokens
+        );
+        assert!(
+            econ_stats.pressure.micro_compact.economic_threshold_tokens > 4096,
+            "the trigger adapts upward with the protected working set: {}",
+            econ_stats.pressure.micro_compact.economic_threshold_tokens
+        );
+        assert!(
+            economic
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED)),
+            "old eligible bodies are spilled+placeholdered"
+        );
+        assert!(
+            econ_stats.pressure.final_tokens < hist_stats.pressure.final_tokens,
+            "economic projection strictly smaller: {} < {}",
+            econ_stats.pressure.final_tokens,
+            hist_stats.pressure.final_tokens
+        );
+        let newest_body = format!("h{}", "x".repeat(3999));
+        assert!(
+            economic
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(&newest_body)),
+            "the newest tool body is never economically cleared"
+        );
+        let (again, _) = run(Some(4096));
+        let texts = |p: &Projection| {
+            p.messages()
+                .iter()
+                .map(|m| m.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(&economic),
+            texts(&again),
+            "deterministic reapplication on unchanged history"
+        );
+    }
+
+    #[test]
+    fn economic_target_bounds_cumulative_growth_across_a_growing_history() {
+        // Comparative trajectory: the same growing history assembled 40
+        // times, spine active in both arms. The economic arm (production
+        // default 65 536) must strictly bound cumulative serialized size
+        // versus the historical physical-only arm, with a monotonic
+        // journaled selection and at least one calm iteration (no new
+        // evictions while the compacted projection stays under the
+        // trigger — the hysteresis the stop band alone cannot give).
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let big_profile = ModelProfile {
+            window: 1_048_576,
+            default_max_output: 8192,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let exchange = |n: &mut u64, i: u64, events: &mut Vec<Value>| {
+            // Exchanges 10..13 are multibyte: byte-based stopping matters.
+            let body = if (10..13).contains(&i) {
+                "é".repeat(4000)
+            } else {
+                format!("e{i:02}{}", "x".repeat(7996))
+            };
+            events.push(json!({"n": *n, "kind": "assistant", "text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            *n += 1;
+            events.push(json!({"n": *n, "kind": "action", "call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            *n += 1;
+            events.push(json!({"n": *n, "kind": "tool_result", "call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": body}));
+            *n += 1;
+        };
+        let run_arm = |target: Option<u64>| -> (u64, Vec<Vec<String>>, Vec<u64>) {
+            let mut events =
+                vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+            let mut n = 1_u64;
+            let mut cumulative_bytes = 0_u64;
+            let mut selections: Vec<Vec<String>> = Vec::new();
+            let mut finals: Vec<u64> = Vec::new();
+            for i in 0..128_u64 {
+                exchange(&mut n, i, &mut events);
+                let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+                let mut settings = local_settings("t1");
+                settings.tool_budget = Some(1_000_000);
+                settings.pressure = PressureSettings {
+                    micro_compact_fraction: 0.0,
+                    target_input_tokens: target,
+                    ..PressureSettings::default()
+                };
+                let scratch = MemoryScratch::new();
+                let (projection, stats) = ContextAssembler::new()
+                    .assemble(AssembleInputs {
+                        events: &events,
+                        task: &task,
+                        memory: &memory,
+                        known: KnownState::default(),
+                        scratch: &scratch,
+                        staged: None,
+                        profile: &big_profile,
+                        settings: &settings,
+                    })
+                    .unwrap();
+                cumulative_bytes += projection
+                    .messages()
+                    .iter()
+                    .map(|m| m.text.len() as u64)
+                    .sum::<u64>();
+
+                finals.push(stats.pressure.final_tokens);
+                let selection = stats.pressure.economic_selection.clone();
+                selections.push(selection.clone());
+                // Mirror the engine: journal the selection when it changed.
+                if let Some(t) = target {
+                    if !selection.is_empty() {
+                        let prev = economic_selection_from_events(&events, t);
+                        let changed = selection.len() != prev.len()
+                            || selection.iter().any(|id| !prev.contains(id));
+                        if changed {
+                            events.push(json!({
+                                "n": n, "kind": "note",
+                                "economic_cleared": selection,
+                                "economic_target": t,
+                            }));
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            (cumulative_bytes, selections, finals)
+        };
+        let (bytes_off, _, finals_off) = run_arm(None);
+        let (bytes_on, selections, finals_on) = run_arm(Some(65_536));
+        // Comparative arms (Codex validation matrix): smaller nominal
+        // targets must not serialize more than larger ones on this
+        // trajectory, and none may exceed the historical arm.
+        let (bytes_32k, _, _) = run_arm(Some(32_768));
+        let (bytes_131k, selections_131k, finals_131k) = run_arm(Some(131_072));
+        assert!(
+            bytes_32k <= bytes_on && bytes_on <= bytes_131k && bytes_131k <= bytes_off,
+            "cumulative bytes must order by target: 32k={bytes_32k} 65k={bytes_on} 131k={bytes_131k} off={bytes_off}"
+        );
+        // The 131k arm must ACTUALLY activate on this trajectory: a
+        // non-empty journaled selection and a strict reduction versus
+        // the disabled arm. (bytes_131k == bytes_off would pass the
+        // ordering above vacuously; these assertions forbid it.)
+        let last_131k = selections_131k.last().expect("131k trajectory");
+        assert!(
+            !last_131k.is_empty(),
+            "131k arm must cross its threshold and select evictions: {last_131k:?}"
+        );
+        assert!(
+            bytes_131k < bytes_off,
+            "131k arm strictly reduces cumulative bytes: {bytes_131k} < {bytes_off}"
+        );
+        assert!(
+            *finals_131k.last().expect("131k finals") < *finals_off.last().expect("off finals"),
+            "131k arm strictly reduces the final projection"
+        );
+        // Measured on this trajectory: cumulative ratio ≈0.80 (crossing
+        // happens ~60% through), end-of-trajectory size ratio ≈0.54.
+        assert!(
+            bytes_on < bytes_off * 5 / 6,
+            "economic arm cumulative serialized bytes {bytes_on} must be materially below historical {bytes_off}"
+        );
+        assert!(
+            finals_on.iter().sum::<u64>() < finals_off.iter().sum::<u64>() * 5 / 6,
+            "cumulative final tokens: on {} vs off {}",
+            finals_on.iter().sum::<u64>(),
+            finals_off.iter().sum::<u64>()
+        );
+        let last_on = *finals_on.last().expect("trajectory non-empty");
+        let last_off = *finals_off.last().expect("trajectory non-empty");
+        assert!(
+            last_on <= 65_536 && last_on < last_off * 2 / 3,
+            "end-of-trajectory projection bounded by the target: on {last_on} vs off {last_off}"
+        );
+        // Monotonic selection across the whole trajectory.
+        for pair in selections.windows(2) {
+            let (prev, next) = (&pair[0], &pair[1]);
+            assert!(
+                prev.iter().all(|id| next.contains(id)),
+                "selection must never shrink: {prev:?} -> {next:?}"
+            );
+        }
+        // Hysteresis: after the first crossing, at least one calm
+        // iteration reuses the previous selection unchanged.
+        let first_nonempty = selections
+            .iter()
+            .position(|s| !s.is_empty())
+            .expect("crossing");
+        assert!(
+            selections[first_nonempty + 1] == selections[first_nonempty],
+            "the iteration after crossing must not extend: {:?} -> {:?}",
+            selections[first_nonempty],
+            selections[first_nonempty + 1]
+        );
+    }
+
+    #[test]
+    fn economic_selection_survives_transient_spill_failure() {
+        struct FailTagScratch {
+            inner: MemoryScratch,
+            fail_tag: String,
+        }
+        impl ScratchWriter for FailTagScratch {
+            fn offload(&self, tag: &str, content: &str) -> Option<String> {
+                if tag == self.fail_tag {
+                    None
+                } else {
+                    self.inner.offload(tag, content)
+                }
+            }
+            fn stored_bytes(&self, path: &str) -> Option<u64> {
+                self.inner.stored_bytes(path)
+            }
+        }
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        for exchange in 0..8_u64 {
+            let body = format!("{}{}", (b'a' + exchange as u8) as char, "x".repeat(3999));
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {exchange}"), "tool_calls": [{"id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{exchange}"), "name": "exec", "status": "succeeded", "text": body}));
+            n += 1;
+        }
+        // Journaled desired selection from a previous assembly.
+        events.push(json!({
+            "n": n, "kind": "note",
+            "economic_cleared": ["c0", "c1", "c2", "c3"],
+            "economic_target": 4096,
+        }));
+        let run = |scratch: &dyn ScratchWriter| -> (Projection, ContextStats) {
+            let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+            let mut settings = local_settings("t1");
+            settings.tool_budget = Some(1_000_000);
+            settings.pressure = PressureSettings {
+                micro_compact_fraction: 0.0,
+                target_input_tokens: Some(4096),
+                ..PressureSettings::default()
+            };
+            ContextAssembler::new()
+                .assemble(AssembleInputs {
+                    events: &events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch,
+                    staged: None,
+                    profile: &profile(),
+                    settings: &settings,
+                })
+                .unwrap()
+        };
+        // c2's spill tag is its action n (exchange 2 -> action n = 8).
+        let failing = FailTagScratch {
+            inner: MemoryScratch::new(),
+            fail_tag: "t8".to_owned(),
+        };
+        let (degraded, degraded_stats) = run(&failing);
+        let c2_body = format!("c{}", "x".repeat(3999));
+        assert!(
+            degraded
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(&c2_body)),
+            "spill failure keeps the body inline (fail-open)"
+        );
+        assert!(
+            degraded_stats
+                .pressure
+                .economic_selection
+                .contains(&"c2".to_owned()),
+            "desired selection retains c2 despite the transient spill failure: {:?}",
+            degraded_stats.pressure.economic_selection
+        );
+        assert!(
+            degraded
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED)),
+            "other selected bodies still clear"
+        );
+        let healthy = MemoryScratch::new();
+        let (recovered, _) = run(&healthy);
+        assert!(
+            recovered
+                .messages()
+                .iter()
+                .any(|m| m.text.contains("ev:8") && m.text.contains(pager::MARK_CLEARED)),
+            "once scratch recovers, c2 clears from the retained selection"
+        );
+    }
+
+    #[test]
+    fn economic_selection_pair_identity_tracks_target_changes() {
+        let events = vec![
+            json!({"kind":"note","economic_cleared":["c0","c1"],"economic_target":4096}),
+            json!({"kind":"note","economic_cleared":["c0","c1"],"economic_target":8192}),
+        ];
+        assert_eq!(
+            last_economic_selection_pair(&events),
+            Some((8192, vec!["c0".to_owned(), "c1".to_owned()])),
+            "identity is the (target, selection) pair"
+        );
+        assert_eq!(economic_selection_from_events(&events, 4096).len(), 2);
+        assert!(economic_selection_from_events(&events, 16_384).is_empty());
+    }
+
+    #[test]
+    fn economic_target_change_rederives_selection_under_the_new_target() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        for exchange in 0..8_u64 {
+            let body = format!("{}{}", (b'a' + exchange as u8) as char, "x".repeat(3999));
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {exchange}"), "tool_calls": [{"id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{exchange}"), "name": "exec", "status": "succeeded", "text": body}));
+            n += 1;
+        }
+        // Selection journaled under the OLD target only.
+        events.push(json!({
+            "n": n, "kind": "note",
+            "economic_cleared": ["c0", "c1", "c2", "c3"],
+            "economic_target": 4096,
+        }));
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let mut settings = local_settings("t1");
+        settings.tool_budget = Some(1_000_000);
+        settings.pressure = PressureSettings {
+            micro_compact_fraction: 0.0,
+            target_input_tokens: Some(8192),
+            ..PressureSettings::default()
+        };
+        let scratch = MemoryScratch::new();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &profile(),
+                settings: &settings,
+            })
+            .unwrap();
+        assert_eq!(stats.pressure.economic_target, Some(8192));
+        assert!(
+            projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED)),
+            "selection re-derived under the new target clears old bodies"
+        );
+        assert!(
+            !stats.pressure.economic_selection.is_empty(),
+            "a fresh selection is produced for the new target"
+        );
+    }
+
+    #[test]
+    fn economic_extension_obeys_cache_economics() {
+        // Previous selection {c0} reapplies forced; c1 is a big eligible
+        // body whose extension gain clears the minimum. Under a measured
+        // hot cache with one request left, the extension is refused
+        // (cache_not_amortized); under a cold cache it commits. The same
+        // fixture therefore isolates the cache gate from the gain gate.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        let bodies: Vec<String> = vec![
+            format!("a{}", "x".repeat(3999)),
+            format!("b{}", "x".repeat(3999)),
+            format!("c{}", "x".repeat(19999)),
+            format!("d{}", "x".repeat(19999)),
+            format!("e{}", "x".repeat(19999)),
+            format!("f{}", "x".repeat(19999)),
+        ];
+        for (exchange, body) in bodies.iter().enumerate() {
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {exchange}"), "tool_calls": [{"id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{exchange}"), "name": "exec", "status": "succeeded", "text": body}));
+            n += 1;
+        }
+        events.push(json!({
+            "n": n, "kind": "note",
+            "economic_cleared": ["c0"],
+            "economic_target": 4096,
+        }));
+        let run = |events: &[Value],
+                   cache_read_price: Option<f64>,
+                   cache_ratio: Option<f64>,
+                   remaining: bool,
+                   gross_volatile: bool,
+                   target: u64| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let mut settings = local_settings("t1");
+            settings.tool_budget = Some(1_000_000);
+            settings.pressure = PressureSettings {
+                micro_compact_fraction: 0.0,
+                target_input_tokens: Some(target),
+                cache_read_price,
+                cache_observed_ratio: cache_ratio,
+                ..PressureSettings::default()
+            };
+            if remaining {
+                settings.slate.turn_budget = Some(crate::memory::slate_legacy::TurnBudgetView {
+                    requests: 9,
+                    requests_max: 10,
+                    ..Default::default()
+                });
+            }
+            let repeated: Vec<(String, u64, String, String)> = if gross_volatile {
+                (0..200_u64)
+                    .map(|i| (format!("k{i}"), 3, format!("{i}"), "v".repeat(400)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            settings.render.repeated_failures = &repeated;
+            let scratch = MemoryScratch::new();
+            ContextAssembler::new()
+                .assemble(AssembleInputs {
+                    events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &scratch,
+                    staged: None,
+                    profile: &profile(),
+                    settings: &settings,
+                })
+                .unwrap()
+        };
+        // Cold route (same horizon as the hot arm): the extension
+        // economics pass and c1 is evicted.
+        let (cold_projection, cold_stats) = run(&events, None, None, true, false, 4096);
+        let cold_micro = &cold_stats.pressure.micro_compact;
+        assert!(
+            cold_micro.economic_stable_tokens > cold_micro.economic_high_tokens,
+            "pass 2 must actually be entered: stable {} > high {}",
+            cold_micro.economic_stable_tokens,
+            cold_micro.economic_high_tokens
+        );
+        assert!(
+            cold_micro.economic_marginal_gain >= cold_micro.economic_minimum_gain,
+            "cold fixture gain clears the minimum: {cold_micro:?}"
+        );
+        assert_eq!(cold_stats.pressure.economic_decision, "committed");
+        assert!(
+            cold_projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED) && m.text.contains("ev:5")),
+            "cold route: c1 (action ev:5) is evicted"
+        );
+        // Hot route, one request left: same gain and horizon, refused on
+        // cache math at the production-derived effective price for
+        // h=0.9 (1 − 0.9×(1−0.1) = 0.19).
+        let (hot_projection, hot_stats) = run(&events, Some(0.19), Some(0.9), true, false, 4096);
+        let hot_micro = &hot_stats.pressure.micro_compact;
+        assert_eq!(hot_stats.pressure.economic_decision, "cache_not_amortized");
+        assert!(
+            hot_micro.economic_marginal_gain >= hot_micro.economic_minimum_gain,
+            "the refusal is the cache gate, not the gain gate: {hot_micro:?}"
+        );
+        assert!(hot_micro.economic_lost_suffix_tokens > 0);
+        assert_eq!(hot_micro.economic_remaining_requests, 1);
+        assert!(
+            hot_projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(&bodies[1])),
+            "hot route: c1 stays inline when the extension is refused"
+        );
+        assert!(
+            hot_projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED) && m.text.contains("ev:2")),
+            "the previously selected body still reapplies (forced pass)"
+        );
+        // Arm C (marginal-gain negative control): same shape, but the
+        // extension candidate c1 is small — its gain is positive yet
+        // below the minimum, so a cold route must still refuse with
+        // insufficient_gain and keep the previous selection. Removing
+        // the gain gate would commit here and fail this arm.
+        let mut small_events =
+            vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut sn = 1_u64;
+        let small_bodies: Vec<String> = vec![
+            format!("a{}", "x".repeat(3999)),
+            format!("b{}", "x".repeat(699)),
+            format!("c{}", "x".repeat(19999)),
+            format!("d{}", "x".repeat(19999)),
+            format!("e{}", "x".repeat(19999)),
+            format!("f{}", "x".repeat(19999)),
+        ];
+        for (exchange, body) in small_bodies.iter().enumerate() {
+            small_events.push(json!({"n": sn, "kind": "assistant", "text": format!("step {exchange}"), "tool_calls": [{"id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            sn += 1;
+            small_events.push(json!({"n": sn, "kind": "action", "call_id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            sn += 1;
+            small_events.push(json!({"n": sn, "kind": "tool_result", "call_id": format!("c{exchange}"), "name": "exec", "status": "succeeded", "text": body}));
+            sn += 1;
+        }
+        small_events.push(json!({
+            "n": sn, "kind": "note",
+            "economic_cleared": ["c0"],
+            "economic_target": 1024,
+        }));
+        // Narrow-band target (1024): the band is 205 tokens and the
+        // minimum gain with it, so a single small eligible body can
+        // cross the trigger (stable > high) while its realized gain
+        // (body minus placeholder) stays below the minimum.
+        let (small_projection, small_stats) = run(&small_events, None, None, true, false, 1024);
+        let small_micro = &small_stats.pressure.micro_compact;
+        assert!(
+            small_micro.economic_stable_tokens > small_micro.economic_high_tokens,
+            "pass 2 must be entered: stable {} > high {}",
+            small_micro.economic_stable_tokens,
+            small_micro.economic_high_tokens
+        );
+        assert!(
+            small_micro.economic_marginal_gain > 0
+                && small_micro.economic_marginal_gain < small_micro.economic_minimum_gain,
+            "gain positive but below minimum: gain {} minimum {}",
+            small_micro.economic_marginal_gain,
+            small_micro.economic_minimum_gain
+        );
+        assert_eq!(small_stats.pressure.economic_decision, "insufficient_gain");
+        assert_eq!(
+            small_stats.pressure.economic_selection,
+            vec!["c0".to_owned()],
+            "previous selection unchanged when the gain gate refuses"
+        );
+        assert!(
+            small_projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(&small_bodies[1])),
+            "c1 stays inline: the extension was refused on gain"
+        );
+        // Arm D (volatile neutrality): grossing only the volatile
+        // work-state must not inflate the lost-suffix cost — volatile
+        // blocks re-render every request regardless of eviction.
+        let (_, gross_stats) = run(&events, None, None, true, true, 4096);
+        let gross_micro = &gross_stats.pressure.micro_compact;
+        assert!(
+            gross_micro.economic_stable_tokens > cold_micro.economic_stable_tokens,
+            "volatile grossing actually entered the projection: {} > {}",
+            gross_micro.economic_stable_tokens,
+            cold_micro.economic_stable_tokens
+        );
+        assert_eq!(
+            gross_micro.economic_lost_suffix_tokens, cold_micro.economic_lost_suffix_tokens,
+            "lost suffix counts reusable history only, never volatile blocks"
+        );
+    }
+
+    #[test]
+    fn economic_protected_set_counts_old_placeholders_and_full_socle() {
+        // A1: bodies already rendered as cleared placeholders are
+        // structurally non-evictable (the pager refuses to re-clear a
+        // pointer), so the protected-set estimate P must count them —
+        // together with the full system+tools socle — instead of
+        // treating them as compressible mass the trigger can chase.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        for i in 0..20_u64 {
+            // >480 chars each and already a pointer: pager-ineligible.
+            let body = format!("{} ev-{i} {}", pager::MARK_CLEARED, "x".repeat(600));
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": body}));
+            n += 1;
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let big_system = "s".repeat(4000);
+        let big_tools = vec![json!({
+            "name": "exec",
+            "description": "d".repeat(2000),
+            "input_schema": {"type": "object"},
+        })];
+        let mut settings = local_settings("t1");
+        settings.tool_budget = Some(1_000_000);
+        settings.system = &big_system;
+        settings.tools = &big_tools;
+        settings.pressure = PressureSettings {
+            micro_compact_fraction: 0.0,
+            target_input_tokens: Some(65_536),
+            ..PressureSettings::default()
+        };
+        let scratch = MemoryScratch::new();
+        let (_, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &profile(),
+                settings: &settings,
+            })
+            .unwrap();
+        let protected = stats.pressure.micro_compact.economic_protected_tokens;
+        // Socle alone: 4000 system chars + ~2000 tool chars at 3 cpt
+        // ≈ 2000 tokens. Placeholders: 20 × ~630 chars ≈ 4200 tokens.
+        // Excluding either term drops P below this bound.
+        assert!(
+            protected > 4000,
+            "protected set counts socle + old placeholders: {protected}"
+        );
+        assert!(
+            stats.pressure.micro_compact.economic_high_tokens >= protected,
+            "adaptive trigger never sits below the incompressible set: high {} protected {protected}",
+            stats.pressure.micro_compact.economic_high_tokens
+        );
+    }
+
+    #[test]
+    fn economic_decision_without_span_is_no_eligible_results() {
+        // A young journal has no fold span: economic reduction is
+        // impossible, and the journaled decision must say so (with the
+        // observed stable size and nominal thresholds) instead of
+        // claiming below_threshold over a large context.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        for i in 0..3_u64 {
+            events.push(json!({"n": n, "kind": "assistant", "text": "step", "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": format!("{}{}", (b'a' + i as u8) as char, "x".repeat(19999))}));
+            n += 1;
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let mut settings = local_settings("t1");
+        settings.tool_budget = Some(1_000_000);
+        settings.pressure = PressureSettings {
+            micro_compact_fraction: 0.0,
+            target_input_tokens: Some(2048),
+            ..PressureSettings::default()
+        };
+        let scratch = MemoryScratch::new();
+        let (_, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &profile(),
+                settings: &settings,
+            })
+            .unwrap();
+        let micro = &stats.pressure.micro_compact;
+        assert_eq!(stats.pressure.economic_decision, "no_eligible_results");
+        assert!(
+            micro.economic_stable_tokens > 2048,
+            "stable {} over target",
+            micro.economic_stable_tokens
+        );
+        assert!(micro.economic_high_tokens > 0, "nominal high recorded");
+        assert_eq!(micro.economic_threshold_tokens, micro.economic_high_tokens);
+    }
+
+    #[test]
+    fn economic_protected_set_matches_pager_clearability() {
+        // P must represent exactly what the pager cannot clear, under
+        // the SHARED effective floor (max(240, 480) — below it the
+        // placeholder cannot pass the ratio gate): a 300-char body is
+        // protected on both sides, a 700-char body is clearable on
+        // both, and a result whose action row is missing still carries
+        // age proof from its own row number.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        let exchange = |events: &mut Vec<Value>,
+                        n: &mut u64,
+                        id: &str,
+                        body: String,
+                        with_action: bool| {
+            events.push(json!({"n": *n, "kind": "assistant", "text": "step", "tool_calls": [{"id": id, "name": "exec", "arguments": {"cmd": "x"}}]}));
+            *n += 1;
+            if with_action {
+                events.push(json!({"n": *n, "kind": "action", "call_id": id, "name": "exec", "arguments": {"cmd": "x"}}));
+                *n += 1;
+            }
+            events.push(json!({"n": *n, "kind": "tool_result", "call_id": id, "name": "exec", "status": "succeeded", "text": body}));
+            *n += 1;
+        };
+        exchange(
+            &mut events,
+            &mut n,
+            "c0",
+            format!("a{}", "x".repeat(3999)),
+            true,
+        );
+        exchange(
+            &mut events,
+            &mut n,
+            "c1",
+            format!("b{}", "x".repeat(299)),
+            true,
+        );
+        exchange(
+            &mut events,
+            &mut n,
+            "c1x",
+            format!("B{}", "x".repeat(699)),
+            true,
+        );
+        // Result-only: no action row; age comes from the result row.
+        exchange(
+            &mut events,
+            &mut n,
+            "c2",
+            format!("c{}", "x".repeat(3999)),
+            false,
+        );
+        for (id, ch) in [
+            ("c3", 'd'),
+            ("c4", 'e'),
+            ("c5", 'f'),
+            ("c6", 'g'),
+            ("c7", 'h'),
+        ] {
+            exchange(
+                &mut events,
+                &mut n,
+                id,
+                format!("{ch}{}", "x".repeat(19999)),
+                true,
+            );
+        }
+        events.push(json!({
+            "n": n, "kind": "note",
+            "economic_cleared": ["c0"],
+            "economic_target": 4096,
+        }));
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let mut settings = local_settings("t1");
+        settings.tool_budget = Some(1_000_000);
+        settings.pressure = PressureSettings {
+            micro_compact_fraction: 0.0,
+            target_input_tokens: Some(4096),
+            ..PressureSettings::default()
+        };
+        let scratch = MemoryScratch::new();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &profile(),
+                settings: &settings,
+            })
+            .unwrap();
+        let selection = &stats.pressure.economic_selection;
+        // The 300-char body sits below the mutualized effective floor
+        // (ratio gate): neither P nor the pager may treat it clearable.
+        assert!(
+            !selection.contains(&"c1".to_owned()),
+            "300-char body is below the shared clearability floor: {selection:?}"
+        );
+        assert!(
+            selection.contains(&"c1x".to_owned()),
+            "700-char body is pager-clearable and selected: {selection:?}"
+        );
+        assert!(
+            selection.contains(&"c2".to_owned()),
+            "result-only body carries age proof and is selected: {selection:?}"
+        );
+        assert!(
+            projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED) && m.text.contains("ev:8")),
+            "c1x placeholder rendered (ev:8)"
+        );
+        // Measured differential: with the 300-char body grown to 700
+        // chars (clearable on both sides), P drops by roughly that
+        // body's whole estimate — the floor is what keeps it in P.
+        let mut events_b = events.clone();
+        for event in events_b.iter_mut() {
+            if event.get("call_id").and_then(Value::as_str) == Some("c1") {
+                event["text"] = json!(format!("b{}", "x".repeat(699)));
+            }
+        }
+        let task_b = TaskProjection::reduce(&native_events(&events_b)).unwrap();
+        let scratch_b = MemoryScratch::new();
+        let (_, stats_b) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events_b,
+                task: &task_b,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch_b,
+                staged: None,
+                profile: &profile(),
+                settings: &settings,
+            })
+            .unwrap();
+        assert!(
+            stats.pressure.micro_compact.economic_protected_tokens
+                > stats_b.pressure.micro_compact.economic_protected_tokens,
+            "P counts the sub-floor body ({} > {})",
+            stats.pressure.micro_compact.economic_protected_tokens,
+            stats_b.pressure.micro_compact.economic_protected_tokens
+        );
+    }
+
+    #[test]
+    fn active_instruction_supersedes_anchor_and_survives_folds() {
+        // P0 objective continuity: three turns (test → build → interior).
+        // The anchor keeps the FIRST user as session objective, so without
+        // the active-instruction block the current turn's instruction is
+        // only a dialogue row a fold can drop. The block is re-derived
+        // from the raw journal, seated last, and present exactly when
+        // the active instruction differs from the anchor.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events: Vec<Value> = Vec::new();
+        let mut n = 0_u64;
+        let mut push = |events: &mut Vec<Value>, row: Value| {
+            let mut row = row;
+            row["n"] = json!(n);
+            n += 1;
+            events.push(row);
+        };
+        push(
+            &mut events,
+            json!({"kind": "meta", "cwd": cwd.to_string_lossy()}),
+        );
+        push(&mut events, json!({"kind": "turn_start", "turn_id": "t1"}));
+        push(
+            &mut events,
+            json!({"kind": "user", "text": "Tu peux tester le MCP Blender?", "turn_id": "t1"}),
+        );
+        push(
+            &mut events,
+            json!({"kind": "turn_end", "reason": "done", "turn_id": "t1"}),
+        );
+        push(&mut events, json!({"kind": "turn_start", "turn_id": "t2"}));
+        push(
+            &mut events,
+            json!({"kind": "user", "text": "Fait moi une magnifique maison", "turn_id": "t2"}),
+        );
+        push(
+            &mut events,
+            json!({"kind": "turn_end", "reason": "done", "turn_id": "t2"}),
+        );
+        push(&mut events, json!({"kind": "turn_start", "turn_id": "t3"}));
+        push(
+            &mut events,
+            json!({"kind": "user", "text": "Mtn fait son intérieur", "turn_id": "t3"}),
+        );
+        // Steering correction inside the active turn: both rows belong to
+        // the authoritative block, in order.
+        push(
+            &mut events,
+            json!({"kind": "user", "text": "La cuisine d'abord, pas de nouveau test.", "turn_id": "t3"}),
+        );
+        // A folded episode covering the turn-3 instruction must not
+        // affect the derivation: it reads the raw journal rows.
+        push(
+            &mut events,
+            json!({"kind": "episode", "start": 0, "end": 9, "text": "earlier work summarized"}),
+        );
+        let block = active_instruction_block(&events, 48_000, "").expect("superseding instruction");
+        assert!(block.starts_with("<active-instruction>"));
+        assert!(block.contains("Mtn fait son intérieur"), "{block}");
+        assert!(block.contains("La cuisine d'abord"), "{block}");
+        assert!(
+            block.find("intérieur").unwrap() < block.find("cuisine").unwrap(),
+            "active-turn rows keep their order: {block}"
+        );
+        // Assembly seats it as the final message.
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let settings = local_settings("t3");
+        let scratch = MemoryScratch::new();
+        let (projection, _) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &profile(),
+                settings: &settings,
+            })
+            .unwrap();
+        let view = projection.messages();
+        let last = view.last().expect("non-empty view");
+        assert!(
+            last.text.starts_with("<active-instruction>")
+                && last.text.contains("Mtn fait son intérieur"),
+            "active instruction is the final message: {}",
+            last.text
+        );
+        assert!(projection.active_instruction().is_some());
+        // Single-turn journal: latest user == anchor objective → no block.
+        let single = vec![
+            json!({"n": 0, "kind": "turn_start", "turn_id": "t1"}),
+            json!({"n": 1, "kind": "user", "text": "only task", "turn_id": "t1"}),
+        ];
+        assert!(active_instruction_block(&single, 48_000, "objective: only task").is_none());
+        // A bare continuation resolves to the last substantive instruction.
+        let continued = vec![
+            json!({"n": 0, "kind": "turn_start", "turn_id": "t1"}),
+            json!({"n": 1, "kind": "user", "text": "Tu peux tester le MCP Blender?", "turn_id": "t1"}),
+            json!({"n": 2, "kind": "turn_end", "reason": "done", "turn_id": "t1"}),
+            json!({"n": 3, "kind": "turn_start", "turn_id": "t2"}),
+            json!({"n": 4, "kind": "user", "text": "Fait moi une magnifique maison", "turn_id": "t2"}),
+            json!({"n": 5, "kind": "turn_end", "reason": "done", "turn_id": "t2"}),
+            json!({"n": 6, "kind": "turn_start", "turn_id": "t3"}),
+            json!({"n": 7, "kind": "user", "text": "continue", "turn_id": "t3"}),
+        ];
+        let block = active_instruction_block(&continued, 48_000, "")
+            .expect("continued instruction resolves");
+        assert!(block.contains("Fait moi une magnifique maison"), "{block}");
+        // A later bare continuation (steering) never erases the turn's
+        // substantive mission: T2 aménage + steering « Continue » keeps
+        // the interior instruction even though the anchor is the T1 test.
+        let steer_continue = vec![
+            json!({"n": 0, "kind": "turn_start", "turn_id": "t1"}),
+            json!({"n": 1, "kind": "user", "text": "Tu peux tester le MCP Blender?", "turn_id": "t1"}),
+            json!({"n": 2, "kind": "turn_end", "reason": "done", "turn_id": "t1"}),
+            json!({"n": 3, "kind": "turn_start", "turn_id": "t2"}),
+            json!({"n": 4, "kind": "user", "text": "Mtn fait son intérieur", "turn_id": "t2"}),
+            json!({"n": 5, "kind": "user", "text": "Continue", "turn_id": "t2", "steer": true}),
+        ];
+        let block = active_instruction_block(&steer_continue, 48_000, "")
+            .expect("mission survives a steering continuation");
+        assert!(block.contains("Mtn fait son intérieur"), "{block}");
+        // Continuation-first turn: T3 opens with « Continue » then a
+        // substantive steering precision. The T2 mission carries over
+        // and the precision appends — neither is lost.
+        let continue_first = vec![
+            json!({"n": 0, "kind": "turn_start", "turn_id": "t1"}),
+            json!({"n": 1, "kind": "user", "text": "Tu peux tester le MCP Blender?", "turn_id": "t1"}),
+            json!({"n": 2, "kind": "turn_end", "reason": "done", "turn_id": "t1"}),
+            json!({"n": 3, "kind": "turn_start", "turn_id": "t2"}),
+            json!({"n": 4, "kind": "user", "text": "Construis et aménage la maison", "turn_id": "t2"}),
+            json!({"n": 5, "kind": "turn_end", "reason": "done", "turn_id": "t2"}),
+            json!({"n": 6, "kind": "turn_start", "turn_id": "t3"}),
+            json!({"n": 7, "kind": "user", "text": "Continue", "turn_id": "t3"}),
+            json!({"n": 8, "kind": "user", "text": "Commence par la cuisine", "turn_id": "t3", "steer": true}),
+        ];
+        let block = active_instruction_block(&continue_first, 48_000, "")
+            .expect("carried mission plus precision");
+        assert!(block.contains("Construis et aménage la maison"), "{block}");
+        assert!(block.contains("Commence par la cuisine"), "{block}");
+        assert!(
+            block.find("Construis").unwrap() < block.find("cuisine").unwrap(),
+            "mission precedes its correction: {block}"
+        );
+        // Byte budget: a small allowance truncates head+tail with the
+        // marker inside the budget, preserving the late correction.
+        let long_events = vec![
+            json!({"n": 0, "kind": "turn_start", "turn_id": "t1"}),
+            json!({"n": 1, "kind": "user", "text": "first task", "turn_id": "t1"}),
+            json!({"n": 2, "kind": "turn_end", "reason": "done", "turn_id": "t1"}),
+            json!({"n": 3, "kind": "turn_start", "turn_id": "t2"}),
+            json!({"n": 4, "kind": "user", "text": format!("mission {}", "é".repeat(4000)), "turn_id": "t2"}),
+            json!({"n": 5, "kind": "user", "text": "correction finale", "turn_id": "t2"}),
+        ];
+        let block = active_instruction_block(&long_events, 1024, "").expect("budgeted block");
+        assert!(
+            block.len() <= 1024,
+            "byte-bounded incl. wrapper: {}",
+            block.len()
+        );
+        assert!(
+            block.contains("correction finale"),
+            "tail preserved: {block}"
+        );
+        assert!(block.contains("full text in journal"), "{block}");
+    }
+
+    #[test]
+    fn vertical_fold_preserves_workstate_and_active_instruction_at_user_role() {
+        // Codex §7 vertical: three turns (test → build → interior),
+        // correction then bare continuation steering, a real fold +
+        // degradation under physical pressure, work-state intact, the
+        // final instruction at IR role `user` through the mapper, and
+        // byte-identical reconstruction after journal reopen.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events: Vec<Value> = Vec::new();
+        let mut n = 0_u64;
+        let push = |events: &mut Vec<Value>, n: &mut u64, row: Value| {
+            let mut row = row;
+            row["n"] = json!(*n);
+            *n += 1;
+            events.push(row);
+        };
+        let exchange = |events: &mut Vec<Value>,
+                        n: &mut u64,
+                        turn: &str,
+                        i: u64,
+                        body_len: usize| {
+            events.push(json!({"kind": "assistant", "text": format!("step {i}"), "turn_id": turn, "tool_calls": [{"id": format!("{turn}c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            events.last_mut().unwrap()["n"] = json!(*n);
+            *n += 1;
+            events.push(json!({"kind": "action", "call_id": format!("{turn}c{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            events.last_mut().unwrap()["n"] = json!(*n);
+            *n += 1;
+            events.push(json!({"kind": "tool_result", "call_id": format!("{turn}c{i}"), "name": "exec", "status": "succeeded", "text": format!("body-{turn}-{i}-{}", "x".repeat(body_len))}));
+            events.last_mut().unwrap()["n"] = json!(*n);
+            *n += 1;
+        };
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_start", "turn_id": "t1"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "user", "text": "Tu peux tester le MCP Blender?", "turn_id": "t1"}),
+        );
+        exchange(&mut events, &mut n, "t1", 0, 500);
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_end", "reason": "done", "turn_id": "t1"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_start", "turn_id": "t2"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "user", "text": "Fait moi une magnifique maison", "turn_id": "t2"}),
+        );
+        for i in 0..4_u64 {
+            exchange(&mut events, &mut n, "t2", i, 6000);
+        }
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_end", "reason": "done", "turn_id": "t2"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_start", "turn_id": "t3"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "user", "text": "Mtn fait son intérieur", "turn_id": "t3"}),
+        );
+        // Volume concentrated in the recent (fold-protected) exchanges:
+        // physical micro-compact cannot clear them, so the full
+        // degradation ladder must fire.
+        for i in 0..4_u64 {
+            exchange(&mut events, &mut n, "t3", i, 20000);
+        }
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "user", "text": "La cuisine d'abord", "turn_id": "t3", "steer": true}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "user", "text": "Continue", "turn_id": "t3", "steer": true}),
+        );
+        for i in 4..6_u64 {
+            exchange(&mut events, &mut n, "t3", i, 20000);
+        }
+        let small_profile = ModelProfile {
+            window: 8192,
+            default_max_output: 4096,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let run = |events: &[Value]| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let mut settings = local_settings("t3");
+            settings.tool_budget = Some(1_000_000);
+            let scratch = MemoryScratch::new();
+            ContextAssembler::new()
+                .assemble(AssembleInputs {
+                    events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &scratch,
+                    staged: None,
+                    profile: &small_profile,
+                    settings: &settings,
+                })
+                .unwrap()
+        };
+        let (projection, stats) = run(&events);
+        assert!(
+            stats.pressure.rungs[0].starts_with("deterministic-episode:"),
+            "the fold rung fired: {:?}",
+            stats.pressure.rungs
+        );
+        assert!(
+            stats
+                .pressure
+                .rungs
+                .iter()
+                .any(|rung| rung.starts_with("shrink-bodies:")),
+            "body-shrink rungs fired under the fold: {:?}",
+            stats.pressure.rungs
+        );
+        let view = projection.messages();
+        // Work-state integral: complete wrapper, within its derived cap.
+        let work_state = view
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("work-state survives degradation");
+        assert!(
+            work_state.text.ends_with("</work-state>"),
+            "work-state closing tag intact"
+        );
+        assert!(
+            work_state.text.chars().count() <= stats.budgets.keystone_cap,
+            "work-state {} chars <= cap {}",
+            work_state.text.chars().count(),
+            stats.budgets.keystone_cap
+        );
+        assert!(stats.pressure.work_state_survives);
+        // Content integrity, not just tags: every line of the degraded
+        // work-state appears in the unpressured rendering of the same
+        // journal (a wider window admits strictly more keystone).
+        let wide_profile = ModelProfile {
+            window: 1_048_576,
+            default_max_output: 4096,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let wide_task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let wide_settings = {
+            let mut s = local_settings("t3");
+            s.tool_budget = Some(1_000_000);
+            s
+        };
+        let wide_scratch = MemoryScratch::new();
+        let (wide_projection, _) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &wide_task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &wide_scratch,
+                staged: None,
+                profile: &wide_profile,
+                settings: &wide_settings,
+            })
+            .unwrap();
+        let wide_view = wide_projection.messages();
+        let wide_state = wide_view
+            .iter()
+            .find(|message| message.text.starts_with("<work-state>"))
+            .expect("unpressured work-state");
+        let degraded_lines: Vec<&str> = work_state
+            .text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let wide_lines: Vec<&str> = wide_state
+            .text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert!(
+            wide_lines.len() >= degraded_lines.len()
+                && wide_lines[..degraded_lines.len()] == degraded_lines[..],
+            "degraded work-state is an ordered prefix of the unpressured render: {degraded_lines:?}"
+        );
+        // Active instruction: final message, mission + correction, role user.
+        let last = view.last().expect("non-empty view");
+        assert_eq!(last.role, "user");
+        assert!(
+            last.text.starts_with("<active-instruction>"),
+            "{}",
+            last.text
+        );
+        assert!(
+            last.text.contains("Mtn fait son intérieur"),
+            "{}",
+            last.text
+        );
+        assert!(last.text.contains("La cuisine d'abord"), "{}", last.text);
+        // Mapper keeps user authority at the IR/wire boundary.
+        let projected = crate::engine::context_pipeline::map_projection(&view, &stats).unwrap();
+        let wire_last = projected.messages.last().expect("wire messages");
+        assert_eq!(wire_last.role, "user");
+        assert!(wire_last.content.contains("La cuisine d'abord"));
+        // Chat wire shape: the serialized last message is role `user`
+        // (Responses mapping of `user` stays `user` — covered by the
+        // stateless history unit test).
+        let wire_json = serde_json::to_value(&projected.messages).unwrap();
+        let wire_last_json = wire_json.as_array().unwrap().last().unwrap();
+        assert_eq!(wire_last_json["role"], "user");
+        assert!(wire_last_json["content"]
+            .as_str()
+            .unwrap()
+            .contains("La cuisine d'abord"));
+        // Journal reopen: persist rows verbatim, re-read, reassemble.
+        let journal_dir = home.join("sessions/s1");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        let journal_path = journal_dir.join("events.jsonl");
+        let blob = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&journal_path, format!("{blob}\n")).unwrap();
+        let reopened: Vec<Value> = std::fs::read_to_string(&journal_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let (projection2, _) = run(&reopened);
+        let texts1: Vec<String> = view.iter().map(|m| m.text.clone()).collect();
+        let view2 = projection2.messages();
+        let texts2: Vec<String> = view2.iter().map(|m| m.text.clone()).collect();
+        assert_eq!(
+            texts1, texts2,
+            "identical reconstruction after journal reopen"
+        );
+    }
+
+    #[test]
+    fn anchor_drop_replaces_anchor_with_compact_active_instruction() {
+        // Floor case: the mission equals the anchored objective, so no
+        // active block is seated initially; the ladder then drops the
+        // anchor to fit. The rebuild must swap in a compact active
+        // instruction (mission survives in a protected seat) and the
+        // re-measured projection must fit.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![
+            json!({"n": 0, "kind": "objective", "text": "keep working memory"}),
+            json!({"n": 1, "kind": "user", "text": "keep working memory"}),
+        ];
+        let mut n = 2_u64;
+        for i in 0..8_u64 {
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": format!("body{i}-{}", "x".repeat(19990))}));
+            n += 1;
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let big_system: &'static str = Box::leak("s".repeat(1900).into_boxed_str());
+        let big_constraints: &'static [String] = Box::leak(
+            (0..10)
+                .map(|i| format!("constraint-{i}-{}", "c".repeat(190)))
+                .collect(),
+        );
+        let mut settings = local_settings("t1");
+        settings.system = big_system;
+        settings.constraints = big_constraints;
+        settings.tool_budget = Some(1_000_000);
+        let tiny_profile = ModelProfile {
+            window: 2048,
+            default_max_output: 1024,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let scratch = MemoryScratch::new();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &tiny_profile,
+                settings: &settings,
+            })
+            .unwrap();
+        assert!(
+            stats.pressure.anchor_dropped,
+            "the ladder reached the anchor drop: {:?}",
+            stats.pressure.rungs
+        );
+        assert!(stats.pressure.fits, "re-measured projection fits");
+        let view = projection.messages();
+        assert!(
+            !view
+                .iter()
+                .any(|message| message.text.starts_with("<work-anchor")),
+            "anchor absent from the sent projection"
+        );
+        let last = view.last().expect("non-empty view");
+        assert!(
+            last.text.starts_with("<active-instruction>")
+                && last.text.contains("keep working memory"),
+            "mission survives in the compact active seat: {}",
+            &last.text[..last.text.len().min(200)]
+        );
+    }
+
+    #[test]
+    fn anchor_drop_swap_recomputes_budget_after_drop() {
+        // Zero initial residual: with the anchor seated, the mandatory
+        // socle already exceeds the allowance, so the seat-time budget
+        // is zero and NO block can be emitted. After the ladder drops
+        // the anchor, the freed space must be re-measured and the
+        // compact replacement seated within it — reusing the stale
+        // zero budget would lose the mission.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![
+            json!({"n": 0, "kind": "objective", "text": "keep working memory"}),
+            json!({"n": 1, "kind": "user", "text": "keep working memory"}),
+        ];
+        let mut n = 2_u64;
+        for i in 0..8_u64 {
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": format!("body{i}-{}", "x".repeat(19990))}));
+            n += 1;
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let big_system: &'static str = Box::leak("s".repeat(2200).into_boxed_str());
+        let big_constraints: &'static [String] = Box::leak(
+            (0..10)
+                .map(|i| format!("constraint-{i}-{}", "c".repeat(190)))
+                .collect(),
+        );
+        let mut settings = local_settings("t1");
+        settings.system = big_system;
+        settings.constraints = big_constraints;
+        settings.tool_budget = Some(1_000_000);
+        let tiny_profile = ModelProfile {
+            window: 2048,
+            default_max_output: 1024,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let scratch = MemoryScratch::new();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &tiny_profile,
+                settings: &settings,
+            })
+            .unwrap();
+        assert!(
+            stats.pressure.anchor_dropped,
+            "ladder reached anchor drop: {:?}",
+            stats.pressure.rungs
+        );
+        assert!(
+            stats.pressure.fits,
+            "recomputed budget seats the replacement within allowance: final={} avail={}",
+            stats.pressure.final_tokens, stats.budgets.available
+        );
+        let last = projection
+            .messages()
+            .last()
+            .expect("non-empty view")
+            .clone();
+        assert!(
+            last.text.starts_with("<active-instruction>")
+                && last.text.contains("keep working memory"),
+            "mission seated from freed anchor space: {}",
+            &last.text[..last.text.len().min(200)]
+        );
+    }
+
+    #[test]
+    fn mission_survives_when_anchor_survives_but_user_row_evicted() {
+        // Inverse floor case: the seat-time budget cannot seat the
+        // superseding instruction (residual too small), the ladder
+        // evicts the user's own row while the anchor SURVIVES (no
+        // drop-anchor rung), and the mission would vanish with only
+        // the stale objective remaining. The representation check must
+        // seat a compact block on the reduced view.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events: Vec<Value> = Vec::new();
+        let mut n = 0_u64;
+        let push = |events: &mut Vec<Value>, n: &mut u64, row: Value| {
+            let mut row = row;
+            row["n"] = json!(*n);
+            *n += 1;
+            events.push(row);
+        };
+        let exchange = |events: &mut Vec<Value>, n: &mut u64, tag: &str, body: String| {
+            events.push(json!({"n": *n, "kind": "assistant", "text": "step", "tool_calls": [{"id": tag, "name": "exec", "arguments": {"cmd": "x"}}]}));
+            *n += 1;
+            events.push(json!({"n": *n, "kind": "action", "call_id": tag, "name": "exec", "arguments": {"cmd": "x"}}));
+            *n += 1;
+            events.push(json!({"n": *n, "kind": "tool_result", "call_id": tag, "name": "exec", "status": "succeeded", "text": body}));
+            *n += 1;
+        };
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_start", "turn_id": "t1"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "user", "text": "Tu peux tester le MCP Blender?", "turn_id": "t1"}),
+        );
+        exchange(
+            &mut events,
+            &mut n,
+            "t1c0",
+            format!("seed{}", "x".repeat(19990)),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_end", "reason": "done", "turn_id": "t1"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "turn_start", "turn_id": "t2"}),
+        );
+        push(
+            &mut events,
+            &mut n,
+            json!({"kind": "user", "text": "Aménage entièrement l'intérieur de la maison, en commençant par la cuisine équipée et le salon.", "turn_id": "t2"}),
+        );
+        for i in 0..6_u64 {
+            exchange(
+                &mut events,
+                &mut n,
+                &format!("t2c{i}"),
+                format!("body{i}-{}", "y".repeat(19990)),
+            );
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let big_system: &'static str = Box::leak("s".repeat(1860).into_boxed_str());
+        let big_constraints: &'static [String] = Box::leak(
+            (0..10)
+                .map(|i| format!("constraint-{i}-{}", "c".repeat(190)))
+                .collect(),
+        );
+        let mut settings = local_settings("t2");
+        settings.system = big_system;
+        settings.constraints = big_constraints;
+        settings.tool_budget = Some(1_000_000);
+        let tiny_profile = ModelProfile {
+            window: 2048,
+            default_max_output: 1024,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let scratch = MemoryScratch::new();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &tiny_profile,
+                settings: &settings,
+            })
+            .unwrap();
+        let view = projection.messages();
+        let last = view.last().expect("non-empty view");
+        assert!(
+            last.text.starts_with("<active-instruction>")
+                && last
+                    .text
+                    .contains("Aménage entièrement l'intérieur de la maison"),
+            "superseding mission seated on the reduced view: {}",
+            &last.text[..last.text.len().min(200)]
+        );
+        // Inverse preconditions, observable in the durable rungs: the
+        // ladder never dropped the anchor (no ladder drop-anchor
+        // rung) — the swap sacrificed it to seat the mission.
+        assert!(
+            stats.pressure.anchor_dropped,
+            "anchor sacrificed at the swap: {:?}",
+            stats.pressure.rungs
+        );
+        assert!(
+            stats
+                .pressure
+                .rungs
+                .contains(&"swap-anchor-for-active-instruction".to_owned()),
+            "swap rung present: {:?}",
+            stats.pressure.rungs
+        );
+        assert!(
+            !stats.pressure.rungs.contains(&"drop-anchor".to_owned()),
+            "ladder never dropped the anchor: {:?}",
+            stats.pressure.rungs
+        );
+        assert!(
+            stats.pressure.fits,
+            "final view fits after seating: final={} avail={} rungs={:?}",
+            stats.pressure.final_tokens, stats.budgets.available, stats.pressure.rungs
+        );
+    }
+
+    #[test]
+    fn anchor_drop_swap_fits_tight_residual_and_fails_honestly_when_impossible() {
+        // Tight residual: after the anchor drop only ~100 tokens
+        // remain. The half-budget candidate cannot derive; the full
+        // residual candidate measures over (message envelope incl.)
+        // and must shrink by the measured overshoot until it fits —
+        // declaring the floor here would refuse a seatable mission.
+        // Impossible residual: even the minimum admissible block does
+        // not fit — explicit static floor error, no silent send.
+        let run_case = |system_len: usize| {
+            let root = tempdir().unwrap();
+            let home = root.path().join("home");
+            let cwd = root.path().join("cwd");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&cwd).unwrap();
+            let memory = seed_store(&home, &cwd, &[], &[]);
+            let mission = format!("mission-objectif {}", "m".repeat(390));
+            let mut events = vec![
+                json!({"n": 0, "kind": "objective", "text": mission.clone()}),
+                json!({"n": 1, "kind": "user", "text": mission.clone()}),
+            ];
+            let mut n = 2_u64;
+            for i in 0..8_u64 {
+                events.push(json!({"n": n, "kind": "assistant", "text": format!("step {i}"), "tool_calls": [{"id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+                n += 1;
+                events.push(json!({"n": n, "kind": "action", "call_id": format!("c{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+                n += 1;
+                events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{i}"), "name": "exec", "status": "succeeded", "text": format!("body{i}-{}", "x".repeat(19990))}));
+                n += 1;
+            }
+            let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+            let big_system: &'static str = Box::leak("s".repeat(system_len).into_boxed_str());
+            let big_constraints: &'static [String] = Box::leak(
+                (0..10)
+                    .map(|i| format!("constraint-{i}-{}", "c".repeat(190)))
+                    .collect(),
+            );
+            let mut settings = local_settings("t1");
+            settings.system = big_system;
+            settings.constraints = big_constraints;
+            settings.tool_budget = Some(1_000_000);
+            let tiny_profile = ModelProfile {
+                window: 2048,
+                default_max_output: 1024,
+                chars_per_token: Some(3.0),
+                model: "",
+            };
+            let scratch = MemoryScratch::new();
+            match ContextAssembler::new().assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &tiny_profile,
+                settings: &settings,
+            }) {
+                Ok((projection, stats)) => Ok((projection, stats, mission)),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        // Tight but seatable.
+        let (projection, stats, mission) = run_case(2250).expect("tight case assembles");
+        assert!(
+            stats.pressure.anchor_dropped && stats.pressure.fits,
+            "tight residual seats after measured shrink: final={} avail={} rungs={:?}",
+            stats.pressure.final_tokens,
+            stats.budgets.available,
+            stats.pressure.rungs
+        );
+        let last = projection
+            .messages()
+            .last()
+            .expect("non-empty view")
+            .clone();
+        assert!(
+            last.text.starts_with("<active-instruction>") && last.text.contains("mission-objectif"),
+            "tight-residual block seated: {}",
+            &last.text[..last.text.len().min(160)]
+        );
+        let _ = mission;
+        // Measured-shrink discrimination (~80-token residual): the
+        // full-residual candidate measures over by the message
+        // envelope; shrinking by the measured overshoot only lands
+        // strictly above the minimum admissible budget with the
+        // truncation marker present. Reintroducing a second envelope
+        // deduction (+20) pushes the search to the minimum (or floor)
+        // and fails these assertions.
+        let (projection, stats, _) = run_case(2380).expect("80-token residual assembles");
+        assert!(
+            stats.pressure.fits && stats.pressure.final_tokens <= stats.budgets.available,
+            "tight-residual swap fits: final={} avail={}",
+            stats.pressure.final_tokens,
+            stats.budgets.available
+        );
+        let block = projection
+            .messages()
+            .last()
+            .expect("non-empty view")
+            .text
+            .clone();
+        assert!(
+            block.len() > ACTIVE_INSTRUCTION_MIN_BUDGET,
+            "block above minimum admissible (not min-rescued): {} bytes",
+            block.len()
+        );
+        assert!(
+            block.contains("middle elided"),
+            "truncation marker present in measured-shrink block: {}",
+            &block[..block.len().min(160)]
+        );
+        // Impossible: even the minimum admissible block exceeds the
+        // residual after the anchor drop — explicit floor error from
+        // the swap, never a silent send without a mission seat.
+        let error = run_case(2550).expect_err("impossible residual must refuse");
+        assert!(
+            error.contains("could not be seated"),
+            "explicit mission floor error: {error}"
+        );
+    }
+
+    #[test]
+    fn digest_keeps_latest_instruction_behind_transport_flood() {
+        // P0 digest: streaming/accounting rows must not occupy the cap,
+        // and when priority rows alone overflow it, the latest user
+        // instructions survive (head + tail reserve). The structured
+        // ledger goal is the segment's latest instruction.
+        let mut events: Vec<Value> = Vec::new();
+        let mut n = 0_u64;
+        let mut push = |events: &mut Vec<Value>, row: Value| {
+            let mut row = row;
+            row["n"] = json!(n);
+            n += 1;
+            events.push(row);
+        };
+        push(
+            &mut events,
+            json!({"kind": "user", "text": "Tu peux tester le MCP Blender?"}),
+        );
+        for i in 0..120_u64 {
+            push(
+                &mut events,
+                json!({"kind": "stream_text", "text": format!("delta {i}")}),
+            );
+            push(
+                &mut events,
+                json!({"kind": "provider_done", "request_id": format!("r{i}")}),
+            );
+            push(
+                &mut events,
+                json!({"kind": "effect_started", "call_id": format!("c{i}")}),
+            );
+        }
+        push(
+            &mut events,
+            json!({"kind": "user", "text": "Fait moi une magnifique maison"}),
+        );
+        for i in 0..120_u64 {
+            push(
+                &mut events,
+                json!({"kind": "stream_tool", "text": format!("tool delta {i}")}),
+            );
+        }
+        push(
+            &mut events,
+            json!({"kind": "user", "text": "Mtn fait son intérieur"}),
+        );
+        // A later flood of priority-class notes must not expel the
+        // latest instruction from the reserved tail either.
+        for i in 0..40_u64 {
+            push(
+                &mut events,
+                json!({"kind": "note", "text": format!("telemetry note {i}")}),
+            );
+        }
+        let digest = digest_events(&events, 24, 128);
+        assert!(
+            digest.contains("Mtn fait son intérieur"),
+            "latest instruction survives the digest: {digest}"
+        );
+        assert!(
+            digest.contains("Tu peux tester le MCP Blender?"),
+            "{digest}"
+        );
+        assert!(
+            !digest.contains("stream_text"),
+            "transport rows excluded: {digest}"
+        );
+        assert!(!digest.contains("provider_done"), "{digest}");
+        let ledger = structured_ledger(&events, &events, 0, n);
+        assert_eq!(ledger["goal"], json!("Mtn fait son intérieur"));
+        // Bilateral flood: priority notes BEFORE and AFTER the last two
+        // instructions push them out of both the head and the tail
+        // naturally — only the forcing reserve keeps them. Removing
+        // the forcing would leave this digest without either user row.
+        let mut events2: Vec<Value> = Vec::new();
+        let mut n2 = 0_u64;
+        let mut push2 = |events: &mut Vec<Value>, row: Value| {
+            let mut row = row;
+            row["n"] = json!(n2);
+            n2 += 1;
+            events.push(row);
+        };
+        for i in 0..20_u64 {
+            push2(
+                &mut events2,
+                json!({"kind": "note", "text": format!("early note {i}")}),
+            );
+        }
+        push2(
+            &mut events2,
+            json!({"kind": "user", "text": "Fait moi une magnifique maison"}),
+        );
+        push2(
+            &mut events2,
+            json!({"kind": "user", "text": "Mtn fait son intérieur"}),
+        );
+        for i in 0..20_u64 {
+            push2(
+                &mut events2,
+                json!({"kind": "note", "text": format!("late note {i}")}),
+            );
+        }
+        let digest2 = digest_events(&events2, 24, 128);
+        assert!(
+            digest2.contains("Mtn fait son intérieur"),
+            "forced latest instruction survives bilateral flood: {digest2}"
+        );
+        assert!(
+            digest2.contains("Fait moi une magnifique maison"),
+            "forced second-latest instruction survives: {digest2}"
+        );
+        assert!(
+            digest2.contains("early note 0"),
+            "head still opens the digest: {digest2}"
+        );
+        // The projected episode prose keeps the tail: materializing an
+        // episode whose digest tail carries the instruction renders it
+        // inline despite the 1200-char cap.
+        let long_digest = format!(
+            "{}\n99 user: Mtn fait son intérieur",
+            (0..60_u64)
+                .map(|i| format!("{i} note: filler line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let episode_events = vec![
+            json!({"n": 0, "kind": "objective", "text": "Mtn fait son intérieur"}),
+            json!({"n": 1, "kind": "episode", "start": 0, "end": 2, "source": "journal", "text": long_digest}),
+            json!({"n": 2, "kind": "user", "text": "Mtn fait son intérieur"}),
+        ];
+        // Full path on the SAME bilateral shape with 200-char notes, in
+        // both overflow dimensions (lines > cap, and lines <= cap but
+        // chars >> 1200): deterministic_episode -> materialize must
+        // keep both forced instructions in the projected prose.
+        for (before, after) in [(20_u64, 20_u64), (10_u64, 10_u64)] {
+            let mut corpus: Vec<Value> = Vec::new();
+            let mut cn = 0_u64;
+            for i in 0..before {
+                corpus.push(json!({"n": cn, "kind": "note", "text": format!("early {i} {}", "y".repeat(190))}));
+                cn += 1;
+            }
+            corpus.push(json!({"n": cn, "kind": "user", "text": "Fait moi une magnifique maison"}));
+            cn += 1;
+            corpus.push(json!({"n": cn, "kind": "user", "text": "Mtn fait son intérieur"}));
+            cn += 1;
+            for i in 0..after {
+                corpus.push(json!({"n": cn, "kind": "note", "text": format!("late {i} {}", "z".repeat(190))}));
+                cn += 1;
+            }
+            let span = FoldSpan {
+                start: 0,
+                end: cn,
+                event_count: cn as usize,
+            };
+            let proposal = deterministic_episode(&corpus, &span, &MemoryScratch::new(), 24)
+                .expect("episode spills");
+            let mut with_episode = corpus.clone();
+            with_episode.push(json!({
+                "n": cn, "kind": "episode", "start": 0, "end": cn,
+                "source": proposal.source.clone(),
+                "text": proposal.text.clone(),
+            }));
+            let projected = pager::materialize(
+                &with_episode,
+                &MemoryScratch::new(),
+                None,
+                &MaterializeInputs::default(),
+            );
+            let block = projected
+                .iter()
+                .find(|message| message.text.contains("<historical-episodes"))
+                .expect("episode block renders");
+            assert!(
+                block.text.contains("Fait moi une magnifique maison"),
+                "first forced instruction projected ({before}/{after}): {}",
+                &block.text[..block.text.len().min(200)]
+            );
+            assert!(
+                block.text.contains("Mtn fait son intérieur"),
+                "second forced instruction projected ({before}/{after})"
+            );
+            // Ledger goal through the same path: latest resolved text.
+            let payload: Value = serde_json::from_str(&proposal.text).unwrap();
+            assert_eq!(payload["ledger"]["goal"], json!("Mtn fait son intérieur"));
+        }
+        let history = pager::materialize(
+            &episode_events,
+            &MemoryScratch::new(),
+            None,
+            &MaterializeInputs::default(),
+        );
+        let block = history
+            .iter()
+            .find(|message| message.text.contains("<historical-episodes"))
+            .expect("episode block renders");
+        assert!(
+            block.text.contains("Mtn fait son intérieur"),
+            "forced instruction survives the 1200-char inline cap: {}",
+            &block.text[..block.text.len().min(300)]
+        );
+        // Ledger goal across span boundaries: the span contains only a
+        // bare continuation; the mission before the span is the goal.
+        let history = vec![
+            json!({"n": 1, "kind": "user", "text": "Construis et aménage la maison"}),
+            json!({"n": 40, "kind": "user", "text": "Continue"}),
+        ];
+        let span_only = vec![history[1].clone()];
+        let ledger = structured_ledger(&span_only, &history, 40, 41);
+        assert_eq!(ledger["goal"], json!("Construis et aménage la maison"));
+        // Envelope threshold: chronological prose fits 1200 chars but
+        // the final episode prose (71-char header included) does not —
+        // the forced-move decision must use the enveloped length.
+        let mut env_events: Vec<Value> = Vec::new();
+        let mut en = 0_u64;
+        for i in 0..3_u64 {
+            env_events.push(
+                json!({"n": en, "kind": "note", "text": format!("avant {i} {}", "y".repeat(122))}),
+            );
+            en += 1;
+        }
+        env_events.push(json!({"n": en, "kind": "user", "text": "cuisine"}));
+        en += 1;
+        env_events.push(json!({"n": en, "kind": "user", "text": "garage"}));
+        en += 1;
+        for i in 0..4_u64 {
+            env_events.push(
+                json!({"n": en, "kind": "note", "text": format!("apres {i} {}", "z".repeat(150))}),
+            );
+            en += 1;
+        }
+        // Discrimination pin: chronological prose must land strictly
+        // between (cap − header − footer) and (cap − header] so that
+        // removing EITHER envelope term flips the move decision.
+        let chrono_len = digest_events(&env_events, 24, 128).chars().count();
+        assert!(
+            (1072..=1129).contains(&chrono_len),
+            "envelope fixture chronological length in discriminating window: {chrono_len}"
+        );
+        let env_span = FoldSpan {
+            start: 0,
+            end: en,
+            event_count: en as usize,
+        };
+        let env_proposal = deterministic_episode(&env_events, &env_span, &MemoryScratch::new(), 24)
+            .expect("episode spills");
+        let mut env_with_episode = env_events.clone();
+        env_with_episode.push(json!({
+            "n": en, "kind": "episode", "start": 0, "end": en,
+            "source": env_proposal.source.clone(),
+            "text": env_proposal.text.clone(),
+        }));
+        let env_projected = pager::materialize(
+            &env_with_episode,
+            &MemoryScratch::new(),
+            None,
+            &MaterializeInputs::default(),
+        );
+        let env_block = env_projected
+            .iter()
+            .find(|message| message.text.contains("<historical-episodes"))
+            .expect("episode block renders");
+        assert!(
+            env_block.text.contains("cuisine") && env_block.text.contains("garage"),
+            "envelope-overflow keeps forced instructions: {}",
+            &env_block.text[..env_block.text.len().min(200)]
+        );
+    }
+
+    #[test]
+    fn economic_selection_protects_recently_recovered_bodies_only() {
+        // Provenance is the receipt meta written by the scratch reader,
+        // never free text: a real meta.scratch read protects its source
+        // body for the next 8 tool results; spoofed "ev:" text and
+        // expired reads protect nothing.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let bodies: Vec<String> = (0..8_u64)
+            .map(|i| format!("{}{}", (b'a' + i as u8) as char, "x".repeat(3999)))
+            .collect();
+        let base_events = |extra: Vec<Value>| -> Vec<Value> {
+            let mut events =
+                vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+            let mut n = 1_u64;
+            for (exchange, body) in bodies.iter().enumerate() {
+                let exchange = exchange as u64;
+                events.push(json!({"n": n, "kind": "assistant", "text": format!("step {exchange}"), "tool_calls": [{"id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+                n += 1;
+                events.push(json!({"n": n, "kind": "action", "call_id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}));
+                n += 1;
+                events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{exchange}"), "name": "exec", "status": "succeeded", "text": body}));
+                n += 1;
+            }
+            for row in extra {
+                let mut row = row;
+                row["n"] = json!(n);
+                n += 1;
+                events.push(row);
+            }
+            events.push(json!({
+                "n": n, "kind": "note",
+                "economic_cleared": ["c0", "c1", "c2", "c3"],
+                "economic_target": 4096,
+            }));
+            events
+        };
+        let run = |events: &[Value]| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let mut settings = local_settings("t1");
+            settings.tool_budget = Some(1_000_000);
+            settings.pressure = PressureSettings {
+                micro_compact_fraction: 0.0,
+                target_input_tokens: Some(4096),
+                ..PressureSettings::default()
+            };
+            let scratch = MemoryScratch::new();
+            ContextAssembler::new()
+                .assemble(AssembleInputs {
+                    events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &scratch,
+                    staged: None,
+                    profile: &profile(),
+                    settings: &settings,
+                })
+                .unwrap()
+        };
+        let has_body = |projection: &Projection, idx: usize| {
+            projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(&bodies[idx]))
+        };
+        let has_placeholder = |projection: &Projection, ev: &str| {
+            projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED) && m.text.contains(ev))
+        };
+        // A. Real scratch read (meta.scratch) protects c0 (handle t2).
+        let real_read = vec![json!({
+            "kind": "tool_result", "call_id": "read1", "name": "read",
+            "status": "succeeded",
+            "text": "[t2-0123456789abcdef01234567.txt from line 1, end of retained output]",
+            "meta": {"handle": "t2-0123456789abcdef01234567.txt", "scratch": true, "offset": 1},
+        })];
+        let (projection, stats) = run(&base_events(real_read));
+        assert!(
+            has_body(&projection, 0),
+            "a genuine recent scratch read protects its source body"
+        );
+        assert!(
+            stats.pressure.economic_selection.contains(&"c0".to_owned()),
+            "desired selection retains the protected body: {:?}",
+            stats.pressure.economic_selection
+        );
+        assert!(has_placeholder(&projection, "ev:5"), "c1 still clears");
+        // B. Free text mentioning ev:2 without meta protects nothing.
+        let fake_read = vec![json!({
+            "kind": "tool_result", "call_id": "read1", "name": "exec",
+            "status": "succeeded", "text": "log line mentioning ev:2 in passing",
+        })];
+        let (projection, _) = run(&base_events(fake_read));
+        assert!(
+            has_placeholder(&projection, "ev:2"),
+            "spoofed ev: text grants no protection"
+        );
+        assert!(!has_body(&projection, 0));
+        // C. Expiry: the real read falls out of the last-8 window after
+        // eight subsequent tool results.
+        let mut expired = vec![json!({
+            "kind": "tool_result", "call_id": "read1", "name": "read",
+            "status": "succeeded",
+            "text": "[t2-0123456789abcdef01234567.txt from line 1, end of retained output]",
+            "meta": {"handle": "t2-0123456789abcdef01234567.txt", "scratch": true, "offset": 1},
+        })];
+        for i in 0..8_u64 {
+            expired.push(json!({"kind": "assistant", "text": format!("small {i}"), "tool_calls": [{"id": format!("s{i}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            expired.push(json!({"kind": "action", "call_id": format!("s{i}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            expired.push(json!({"kind": "tool_result", "call_id": format!("s{i}"), "name": "exec", "status": "succeeded", "text": "y".repeat(100)}));
+        }
+        let (projection, _) = run(&base_events(expired));
+        assert!(
+            has_placeholder(&projection, "ev:2"),
+            "protection expires after eight subsequent tool results"
+        );
+        // D. Materialization-origin handle (t<result_n>-<sha24>.txt)
+        // resolves through the result map to the same originating call.
+        let materialized_read = vec![json!({
+            "kind": "tool_result", "call_id": "read1", "name": "read",
+            "status": "succeeded",
+            "text": "[t3-0123456789abcdef76543210.txt from line 1, end of retained output]",
+            "meta": {"handle": "t3-0123456789abcdef76543210.txt", "scratch": true, "offset": 1},
+        })];
+        let (projection, stats) = run(&base_events(materialized_read));
+        assert!(
+            has_body(&projection, 0),
+            "a materialization-origin handle protects its source body too"
+        );
+        assert!(
+            stats.pressure.economic_selection.contains(&"c0".to_owned()),
+            "desired selection retained for materialization-origin handle"
+        );
+        // E. Non-canonical handle (short sha) is refused by the same
+        // validation the scratch reader applies: no protection.
+        let malformed = vec![json!({
+            "kind": "tool_result", "call_id": "read1", "name": "read",
+            "status": "succeeded",
+            "text": "[t2-abc.txt from line 1, end of retained output]",
+            "meta": {"handle": "t2-abc.txt", "scratch": true, "offset": 1},
+        })];
+        let (projection, _) = run(&base_events(malformed));
+        assert!(
+            has_placeholder(&projection, "ev:2"),
+            "a non-canonical handle grants no protection"
+        );
+    }
+
+    #[test]
+    fn economic_policy_scales_down_to_a_small_window() {
+        // A nominal 65 536 target on an 8k-window model must behave like
+        // a window-relative policy: thresholds never exceed the physical
+        // allowance, and the physical ladder still fits the projection.
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n": 0, "kind": "objective", "text": "keep working memory"})];
+        let mut n = 1_u64;
+        for exchange in 0..8_u64 {
+            let body = format!("{}{}", (b'a' + exchange as u8) as char, "x".repeat(3999));
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("step {exchange}"), "tool_calls": [{"id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": format!("c{exchange}"), "name": "exec", "arguments": {"cmd": "x"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": format!("c{exchange}"), "name": "exec", "status": "succeeded", "text": body}));
+            n += 1;
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let mut settings = local_settings("t1");
+        settings.tool_budget = Some(1_000_000);
+        settings.pressure = PressureSettings {
+            target_input_tokens: Some(65_536),
+            ..PressureSettings::default()
+        };
+        let small_profile = ModelProfile {
+            window: 8192,
+            default_max_output: 1024,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let scratch = MemoryScratch::new();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &small_profile,
+                settings: &settings,
+            })
+            .unwrap();
+        // input_allowance(8192, 1024) = 8192 - (1024 + 1024) = 6144.
+        assert_eq!(
+            stats.pressure.micro_compact.economic_threshold_tokens, 6144,
+            "economic trigger sits exactly at the small physical allowance"
+        );
+        assert!(
+            stats.pressure.final_tokens <= 6144,
+            "projection fits the small window (or the ladder reports it): final={} static_error={:?}",
+            stats.pressure.final_tokens,
+            stats.pressure.static_floor_error
+        );
+        assert!(
+            projection
+                .messages()
+                .iter()
+                .any(|m| m.text.contains(pager::MARK_CLEARED)),
+            "old bodies were evicted to fit the small window"
+        );
     }
 
     #[test]
@@ -15046,11 +19383,17 @@ mod tests {
     }
 
     fn keystone_of(projection: &Projection) -> String {
-        projection
-            .messages()
-            .last()
+        // The work-state is the last TAIL slot but no longer the final
+        // message when an active-instruction block is seated after it.
+        let view = projection.messages();
+        view.iter()
+            .find(|message| message.text.starts_with("<work-state>"))
             .map(|message| message.text.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                view.last()
+                    .map(|message| message.text.clone())
+                    .unwrap_or_default()
+            })
     }
 
     /// Unbounded repeated-failure rows push `render_state` past its SOFT

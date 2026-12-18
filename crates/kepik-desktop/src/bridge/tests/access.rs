@@ -1,0 +1,394 @@
+use super::*;
+
+#[test]
+fn command_permissions_do_not_survive_a_narrower_file_grant() {
+    for access in [
+        AccessLevel::ReadOnly,
+        AccessLevel::Project,
+        AccessLevel::Machine,
+    ] {
+        let mut command = Command::new("unused");
+        command
+            .env("KEPIK_EXEC_ROOT", "machine")
+            .env("KEPIK_EXEC_NET", "full");
+        configure_with_scope(
+            &mut command,
+            Some(Path::new("project")),
+            "test",
+            None,
+            None,
+            LaunchPrefs {
+                access,
+                exec_net_full: Some(false),
+                exec_root_machine: true,
+                ..Default::default()
+            },
+        );
+        let launch = LaunchScope::configured(&command, access);
+        assert!(!launch.full_network);
+        assert_eq!(
+            launch.machine_commands,
+            cfg!(windows) && access == AccessLevel::Machine
+        );
+    }
+}
+
+#[test]
+fn read_only_handshake_refuses_extra_tools_and_effects() {
+    let launch = LaunchScope {
+        access: AccessLevel::ReadOnly,
+        ..Default::default()
+    };
+    let report = json!({
+        "folderless":false,"tools_posture":"read","effects_posture":"off",
+        "enabled_tools":["read","glob","grep","list_dir"],"tools":[{"name":"read"},{"name":"list_dir"},{"name":"grep"},{"name":"glob"}],
+        "effects_workspace":null,"effectful_tools_enabled":false,
+        "sandbox":{"network":"isolated","command_root":"off"},
+        "deepthink":{"enabled":false},"mcp":{"enabled":false,"http_servers":[]}
+    });
+    assert!(launch.accepts(&report, false));
+    for (field, invalid) in [
+        ("tools_posture", json!("project")),
+        (
+            "enabled_tools",
+            json!(["read", "glob", "write", "list_dir"]),
+        ),
+        ("enabled_tools", json!([])),
+        (
+            "tools",
+            json!([{"name":"read"},{"name":"spawn"},{"name":"list_dir"},{"name":"grep"}]),
+        ),
+        ("effectful_tools_enabled", json!(true)),
+        ("mcp", json!({"enabled":false,"http_servers":["remote"]})),
+        ("sandbox", json!({"network":"full","command_root":"off"})),
+    ] {
+        let mut changed = report.clone();
+        changed[field] = invalid;
+        assert!(!launch.accepts(&changed, false), "{field}");
+    }
+}
+
+#[test]
+fn handshake_requires_the_effective_command_and_network_scope() {
+    let launch = LaunchScope {
+        access: AccessLevel::Machine,
+        full_network: true,
+        machine_commands: true,
+    };
+    let mut report = json!({"folderless":false,"effects_posture":"machine","enabled_tools":["exec"],
+        "sandbox":{"network":"full","command_root":"machine"}});
+    assert!(launch.accepts(&report, false));
+    report["sandbox"]["network"] = json!("isolated");
+    assert!(!launch.accepts(&report, false));
+    report["sandbox"]["network"] = json!("full");
+    report["sandbox"]["command_root"] = json!("project");
+    assert!(!launch.accepts(&report, false));
+    let restricted = LaunchScope {
+        machine_commands: false,
+        ..launch
+    };
+    assert!(restricted.accepts(&report, false));
+    report["sandbox"]["command_root"] = json!("machine");
+    assert!(!restricted.accepts(&report, false));
+    report["sandbox"]["command_root"] = Value::Null;
+    assert!(!restricted.accepts(&report, false));
+}
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let ctx = egui::Context::default();
+    let (bridge, _peer) = fixture::pair();
+    let mut app = crate::Desktop::with_bridge(&ctx, root.clone(), bridge, Default::default());
+    app.draft = "unsent question".into();
+    app.panel = Some(crate::Panel::Project);
+    let mut session = String::new();
+    for (access, network, wide) in [
+        (AccessLevel::Project, false, false),
+        (AccessLevel::Machine, true, false),
+        (AccessLevel::Machine, true, cfg!(windows)),
+        (AccessLevel::ReadOnly, true, true),
+        (AccessLevel::Project, false, false),
+    ] {
+        let prefs = LaunchPrefs {
+            access,
+            exec_net_full: Some(network),
+            exec_root_machine: wide,
+            subagents_enabled: Some(false),
+            context_spine_enabled: Some(true),
+        };
+        app.bridge.relaunch_with(
+            Some(root.clone()),
+            ctx.clone(),
+            Ok(test_command(home.path())),
+            prefs,
+        );
+        app.reset_connection();
+        assert!(app.capabilities_report.is_none() && !app.online);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            app.receive(&ctx);
+            assert!(
+                !app.offline && app.error.is_empty(),
+                "{access:?}: {}",
+                app.error
+            );
+            assert!(
+                app.panel == Some(crate::Panel::Project),
+                "reconnect must not dismiss settings"
+            );
+            if app.capabilities_report.is_some()
+                && app.accounts.request.is_none()
+                && app.opening.is_none()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no capabilities for {access:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let report = app.capabilities_report.as_ref().unwrap();
+        assert_eq!(report["effects_posture"], access.effects_value());
+        let sandbox = &report["sandbox"];
+        if access == AccessLevel::Machine {
+            let process = if wide {
+                "machine:rw+process"
+            } else {
+                "workspace:rw+process"
+            };
+            assert_eq!(
+                report["effect_families"],
+                json!(["workspace:rw", "machine:rw", process])
+            );
+        } else {
+            assert!(!report["effect_families"].to_string().contains("machine:"));
+        }
+        if access == AccessLevel::ReadOnly {
+            assert_eq!(
+                report["enabled_tools"],
+                json!(["read", "glob", "grep", "list_dir"])
+            );
+            assert_eq!(sandbox["command_root"], "off");
+            assert_eq!(sandbox["network"], "isolated");
+        } else {
+            assert_eq!(
+                sandbox["network"],
+                if network { "full" } else { "isolated" }
+            );
+            assert_eq!(
+                sandbox["command_root"],
+                if wide { "machine" } else { "project" }
+            );
+        }
+        assert_eq!(app.draft, "unsent question");
+        if session.is_empty() {
+            let new = rpc(&app.bridge, "new", json!({})).unwrap();
+            session = new["session"]["session_id"].as_str().unwrap().to_owned();
+            app.session.clone_from(&session);
+        } else {
+            assert_eq!(app.session, session);
+        }
+    }
+}
+
+fn send_delta(socket: &mut std::net::TcpStream, delta: Value, reason: &str) {
+    use std::io::Write;
+    let frame = json!({"choices":[{"index":0,"delta":delta}]});
+    let done = json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {frame}\n\ndata: {done}\n\ndata: [DONE]\n\n").unwrap();
+}
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+fn owned_read_only_daemon_reports_exactly_the_advertised_tools() {
+    use std::net::TcpListener;
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let project = folder.path().canonicalize().unwrap();
+    std::fs::write(project.join("example.txt"), "read-only fixture").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = test_command(home.path());
+    command.env(
+        "KEPIK_BASE_URL",
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let prefs = LaunchPrefs {
+        access: AccessLevel::ReadOnly,
+        exec_net_full: Some(true),
+        exec_root_machine: true,
+        subagents_enabled: Some(true),
+        ..Default::default()
+    };
+    let bridge = Bridge::launch_configured(
+        project.clone(),
+        egui::Context::default(),
+        Ok(command),
+        prefs,
+        None,
+    );
+    assert!(matches!(receive(&bridge), Notice::Ready));
+    let report = rpc(&bridge, "capabilities", json!({})).unwrap();
+    let provider = thread::spawn(move || {
+        let (mut socket, request) = continuations::next_chat(&listener);
+        let mut names = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, ["glob", "grep", "list_dir", "read"]);
+        let mut reported: Vec<String> =
+            serde_json::from_value(report["enabled_tools"].clone()).unwrap();
+        reported.sort();
+        assert_eq!(reported, names);
+        send_delta(
+            &mut socket,
+            json!({"tool_calls":[{"index":0,"id":"read1","type":"function",
+            "function":{"name":"read","arguments":json!({"path":"example.txt"}).to_string()}}]}),
+            "tool_calls",
+        );
+        let (mut socket, request) = continuations::next_chat(&listener);
+        assert!(request["messages"]
+            .to_string()
+            .contains("read-only fixture"));
+        send_delta(&mut socket, json!({"content":"Fixture complete."}), "stop");
+    });
+    let new = rpc(&bridge, "new", json!({})).unwrap();
+    let sid = &new["session"]["session_id"];
+    rpc(&bridge, "attach", json!({"session_id":sid})).unwrap();
+    rpc(
+        &bridge,
+        "chat",
+        json!({"session_id":sid,"text":"Read the example."}),
+    )
+    .unwrap();
+    provider.join().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join("example.txt")).unwrap(),
+        "read-only fixture"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows MXC host and KEPIK_DESKTOP_TEST_DAEMON"]
+fn owned_daemon_machine_commands_use_the_project_and_full_network() {
+    use std::net::TcpListener;
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("profile");
+    let home = profile.join(".kepik");
+    let project = temp.path().join("project");
+    for path in [&project, &home] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let root = project.canonicalize().unwrap();
+    let external = temp.path().join("other.txt");
+    std::fs::write(&external, "outside fixture").unwrap();
+    std::fs::write(root.join("first.txt"), "project fixture").unwrap();
+    std::fs::write(home.join("private.txt"), "forbidden-canary").unwrap();
+    let loopback = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = loopback.local_addr().unwrap().port();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = test_command(&home);
+    // A fresh profile has no .config parent yet. MXC must still refuse private state.
+    command.env("USERPROFILE", &profile).env("HOME", &profile);
+    command.env(
+        "KEPIK_BASE_URL",
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let provider = thread::spawn(move || {
+        for step in 0..4 {
+            let (mut socket, request) = continuations::next_chat(&listener);
+            let input = request["messages"].to_string();
+            assert!(!input.contains("forbidden-canary"));
+            let (delta, reason) = if step == 3 {
+                let result = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|msg| msg["role"] == "tool")
+                    .unwrap();
+                assert!(
+                    result["content"].to_string().contains("network-confirmed"),
+                    "missing successful command output: {result}"
+                );
+                (json!({"content":"Fixture complete."}), "stop")
+            } else {
+                let (name, args) = match step {
+                    0 => {
+                        let tools = request["tools"].to_string();
+                        assert!(
+                            tools.contains("absolute path") && tools.contains("Network enabled")
+                        );
+                        ("list_dir", json!({}))
+                    }
+                    1 => {
+                        assert!(input.contains("first.txt"));
+                        ("read", json!({"path":external}))
+                    }
+                    _ => {
+                        assert!(input.contains("outside fixture"));
+                        (
+                            "exec",
+                            json!({"cmd":format!(r#"
+Get-ChildItem -Force | Select-Object Mode,Length,Name | Format-Table -AutoSize
+Get-Location
+if ((Get-Content first.txt) -ne 'project fixture') {{ exit 8 }}
+if ((Get-Content ..\other.txt) -ne 'outside fixture') {{ exit 9 }}
+try {{ Get-Content ..\profile\.kepik\private.txt; exit 10 }} catch {{ 'protected' }}
+$c = [Net.Sockets.TcpClient]::new()
+try {{ $c.Connect('127.0.0.1', {port}); Write-Output 'network-confirmed' }} finally {{ $c.Dispose() }}
+Set-Content result.txt 'done'
+"#), "cited_paths":["result.txt"]}),
+                        )
+                    }
+                };
+                (
+                    json!({"tool_calls":[{"index":0,"id":format!("call{step}"),"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}}]}),
+                    "tool_calls",
+                )
+            };
+            send_delta(&mut socket, delta, reason);
+        }
+    });
+    let prefs = LaunchPrefs {
+        access: AccessLevel::Machine,
+        exec_net_full: Some(true),
+        exec_root_machine: true,
+        ..Default::default()
+    };
+    let bridge = Bridge::launch_configured(
+        root.clone(),
+        egui::Context::default(),
+        Ok(command),
+        prefs,
+        None,
+    );
+    assert!(matches!(receive(&bridge), Notice::Ready));
+    let new = rpc(&bridge, "new", json!({})).unwrap();
+    let sid = &new["session"]["session_id"];
+    rpc(&bridge, "attach", json!({"session_id":sid})).unwrap();
+    rpc(
+        &bridge,
+        "chat",
+        json!({"session_id":sid,"text":"Verify the test fixture."}),
+    )
+    .unwrap();
+    provider.join().unwrap();
+    // The test accepts an actual TCP connection, never just echoed command text.
+    loopback.set_nonblocking(true).unwrap();
+    loopback
+        .accept()
+        .expect("the sandbox did not reach the local TCP listener");
+    assert_eq!(
+        std::fs::read_to_string(root.join("result.txt"))
+            .unwrap()
+            .trim(),
+        "done"
+    );
+}

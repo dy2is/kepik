@@ -9,7 +9,7 @@
 //! 2. `write` inside the launch directory executes without an approval gate
 //!    and records truthful journal receipts (`action` -> `effect_started` ->
 //!    `tool_result`, `executed: true`).
-//! 3. `exec` is refused before policy: `action` + `tool_result`
+//! 3. `fetch` is refused before policy: `action` + `tool_result`
 //!    (`executed: false`), with no effect-start or approval rows.
 //! 4. A different workspace is refused on creation and on resuming a session.
 
@@ -205,7 +205,7 @@ async fn project_write_needs_no_approval_and_records_receipts() {
     assert_eq!(caps["tools_posture"], json!("project"));
     assert_eq!(
         caps["enabled_tools"],
-        if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux") || (cfg!(windows) && caps["sandbox"]["available"] == true) {
             json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
         } else {
             json!(["read", "edit", "write", "glob", "grep", "list_dir"])
@@ -214,7 +214,7 @@ async fn project_write_needs_no_approval_and_records_receipts() {
     assert_eq!(caps["approval_required_tools"], json!([]));
     assert_eq!(
         caps["effect_families"],
-        if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux") || (cfg!(windows) && caps["sandbox"]["available"] == true) {
             json!(["workspace:rw", "workspace:rw+process"])
         } else {
             json!(["workspace:rw"])
@@ -361,13 +361,13 @@ async fn project_fetch_is_refused_before_policy_with_no_effect_and_no_gate() {
         !events
             .iter()
             .any(|event| event.kind() == Some("effect_started")),
-        "forbidden exec must emit zero effect_started rows"
+        "forbidden fetch must emit zero effect_started rows"
     );
     assert!(
         !events
             .iter()
             .any(|event| event.kind() == Some("approve_request")),
-        "forbidden exec must be refused before policy/approval"
+        "forbidden fetch must be refused before policy/approval"
     );
 
     let receipt_kinds: Vec<&str> = events
@@ -461,4 +461,213 @@ async fn project_refuses_to_run_a_session_from_another_workspace() {
         .unwrap();
     assert_eq!(rows.len(), 1, "refusal must not start a turn");
     assert_eq!(rows[0].kind(), Some("meta"));
+}
+
+/// A real tool round-trip, without a remote model or credentials.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_project_exec_reaches_model_and_returns_a_receipt() {
+    let status = kepik_core::SandboxStatus::windows();
+    if !status.available {
+        assert!(
+            std::env::var_os("KEPIK_MXC_REQUIRED").is_none(),
+            "{status:?}"
+        );
+        return;
+    }
+    let state = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let (base_url, provider) = spawn_mock_provider(vec![
+        tool_call_sse("prov-mxc", "exec", &json!({
+            "cmd":"Set-Content -Encoding ASCII -Path result.txt -Value (6*7); Get-Content result.txt",
+            "cited_paths":["result.txt"]
+        })),
+        answer_sse("The result is 42."),
+    ]).await;
+    let daemon = Daemon::new(project_daemon_config(
+        state.path(),
+        project.path(),
+        &base_url,
+    ))
+    .unwrap();
+    let caps = daemon.capabilities_report();
+    assert_eq!(caps["sandbox"]["kind"], "windows_mxc");
+    assert_eq!(caps["sandbox"]["network"], "isolated");
+    let session = daemon
+        .handle_request(RpcRequest::new(
+            "new-mxc",
+            "new",
+            json!({"cwd":project.path(), "model":"fixture-model"}),
+        ))
+        .await
+        .result
+        .unwrap();
+    let sid = session["session"]["session_id"].as_str().unwrap();
+    let response = daemon
+        .handle_request(RpcRequest::new(
+            "chat-mxc",
+            "chat",
+            json!({"session_id":sid,"text":"Calculate 6 times 7 in the project."}),
+        ))
+        .await;
+    assert!(response.error.is_none(), "{response:?}");
+    let bodies = tokio::time::timeout(Duration::from_secs(30), provider)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = poll_turn_end(state.path(), sid).await;
+    assert!(bodies[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "exec"
+            && t["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("PowerShell")));
+    assert!(bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("42")));
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("result.txt"))
+            .unwrap()
+            .trim(),
+        "42"
+    );
+    // Same exact terminal-receipt matching as the network test: a failed
+    // result also carries executed=true, so match the exec receipt fully.
+    assert!(events.iter().any(|e| {
+        e.kind() == Some("tool_result")
+            && e.get("tool") == Some(&json!("exec"))
+            && e.get("status") == Some(&json!("succeeded"))
+            && e.get("executed") == Some(&json!(true))
+            && e.get("exit_code") == Some(&json!(0))
+            && e.get("meta").and_then(|meta| meta.get("exit_code")) == Some(&json!(0))
+            && e.get("timed_out") == Some(&json!(false))
+            && e.get("cancelled") == Some(&json!(false))
+            && e.get("meta").and_then(|meta| meta.get("timed_out")) == Some(&json!(false))
+            && e.get("meta").and_then(|meta| meta.get("cancelled")) == Some(&json!(false))
+    }));
+}
+
+/// Vertical network proof: a daemon configured KEPIK_EXEC_NET=full
+/// advertises the enabled network to the model, and an ordinary exec
+/// (no per-call network argument) reaches a loopback server inside the
+/// real MXC container. The loopback server terminates on a stop flag so
+/// a refused network can never hang the test.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_project_full_network_exec_reaches_loopback() {
+    let status = kepik_core::SandboxStatus::windows_for_mode(kepik_core::NetworkMode::Full);
+    if !status.available {
+        assert!(
+            std::env::var_os("KEPIK_MXC_REQUIRED").is_none(),
+            "{status:?}"
+        );
+        return;
+    }
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc as StdArc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = StdArc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        // 30 s self-deadline: termination is guaranteed even if the test
+        // panics before setting the stop flag.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !server_stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nmxc-network-ok",
+                    );
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let state = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let (base_url, provider) = spawn_mock_provider(vec![
+        tool_call_sse("prov-fullnet", "exec", &json!({
+            "cmd": format!("$c=(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:{port}/).Content; if ($c -is [byte[]]) {{ [Console]::Write([Text.Encoding]::UTF8.GetString($c)) }} else {{ [Console]::Write($c) }}")
+        })),
+        answer_sse("The loopback marker came back."),
+    ]).await;
+    let mut config = project_daemon_config(state.path(), project.path(), &base_url);
+    config.set_sandbox_exec_net(kepik_core::NetworkMode::Full);
+    let daemon = Daemon::new(config).unwrap();
+    let caps = daemon.capabilities_report();
+    assert_eq!(caps["sandbox"]["network"], "full");
+    assert!(
+        caps["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("network is enabled"),
+        "{caps:?}"
+    );
+    let session = daemon
+        .handle_request(RpcRequest::new(
+            "new-fullnet",
+            "new",
+            json!({"cwd": project.path(), "model": "fixture-model"}),
+        ))
+        .await
+        .result
+        .unwrap();
+    let sid = session["session"]["session_id"].as_str().unwrap();
+    let response = daemon
+        .handle_request(RpcRequest::new(
+            "chat-fullnet",
+            "chat",
+            json!({"session_id": sid, "text": "Fetch the loopback marker."}),
+        ))
+        .await;
+    assert!(response.error.is_none(), "{response:?}");
+    let bodies = tokio::time::timeout(Duration::from_secs(30), provider)
+        .await
+        .unwrap()
+        .unwrap();
+    let events = poll_turn_end(state.path(), sid).await;
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+    assert!(bodies[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["function"]["name"] == "exec"
+            && t["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("network enabled by operator configuration")));
+    assert!(bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("mxc-network-ok")));
+    // The terminal receipt must be the exec's own succeeded receipt —
+    // a failed result also carries executed=true, so match it exactly.
+    assert!(events.iter().any(|e| {
+        e.kind() == Some("tool_result")
+            && e.get("tool") == Some(&json!("exec"))
+            && e.get("status") == Some(&json!("succeeded"))
+            && e.get("executed") == Some(&json!(true))
+            && e.get("exit_code") == Some(&json!(0))
+            && e.get("meta").and_then(|meta| meta.get("exit_code")) == Some(&json!(0))
+            && e.get("timed_out") == Some(&json!(false))
+            && e.get("cancelled") == Some(&json!(false))
+            && e.get("meta").and_then(|meta| meta.get("timed_out")) == Some(&json!(false))
+            && e.get("meta").and_then(|meta| meta.get("cancelled")) == Some(&json!(false))
+    }));
 }

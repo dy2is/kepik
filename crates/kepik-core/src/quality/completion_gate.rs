@@ -14,9 +14,12 @@
 //!   [`CompletionHonestyOutcome::Unverified`] with exact machine reasons and a
 //!   deterministically downgraded narrative — at zero extra provider requests.
 
+use crate::journal::JournalEvent;
 use crate::memory::evidence::claims_successful_completion;
 use crate::quality::change_set::ChangeSet;
-use crate::quality::check_receipt::{CheckReceipt, CompletionEvidenceVerdict, SessionEvidenceFold};
+use crate::quality::check_receipt::{
+    fold_check_receipts, CheckReceipt, CompletionEvidenceVerdict, SessionEvidenceFold,
+};
 use serde::{Deserialize, Serialize};
 
 /// Deterministic outcome of evaluating completion honesty against durable
@@ -103,13 +106,16 @@ impl CompletionHonestyDecision {
     }
 
     /// Effective final narrative after deterministic downgrade (if any).
-    pub fn effective_narrative<'a>(&'a self, original: &'a str) -> &'a str {
+    pub fn effective_narrative<'a>(&'a self, original: &'a str) -> std::borrow::Cow<'a, str> {
         match &self.outcome {
+            CompletionHonestyOutcome::Blocked { .. } => {
+                format!("[Blocked] File changes remain uncertain.\n\n{original}").into()
+            }
             CompletionHonestyOutcome::Unverified {
                 downgraded_narrative,
                 ..
-            } => downgraded_narrative.as_str(),
-            _ => original,
+            } => downgraded_narrative.as_str().into(),
+            _ => original.into(),
         }
     }
 }
@@ -118,6 +124,29 @@ impl CompletionHonestyDecision {
 pub struct CompletionHonestyGate;
 
 impl CompletionHonestyGate {
+    /// Evaluate the open turn before its `turn_end`. A resumed turn or a
+    /// mid-turn user message retains all effects since the previous terminal.
+    /// Only current checks can verify a new mutation, and they must cover the
+    /// cumulative workspace, including any earlier unresolved effects.
+    pub fn evaluate_turn(
+        events: &[JournalEvent],
+        final_narrative: &str,
+    ) -> CompletionHonestyDecision {
+        let start = events
+            .iter()
+            .rposition(|event| event.kind() == Some("turn_end"))
+            .map_or(0, |index| index + 1);
+        let turn = &events[start..];
+        let mut changes = ChangeSet::from_journal_events(turn);
+        if changes.is_empty() {
+            return Self::evaluate(&changes, &[], final_narrative);
+        }
+        if start > 0 {
+            changes = ChangeSet::from_journal_events(events);
+        }
+        Self::evaluate_fold(&fold_check_receipts(changes, turn), final_narrative)
+    }
+
     /// Deterministically evaluate completion honesty from a [`ChangeSet`],
     /// engine-owned [`CheckReceipt`]s, and the candidate final narrative.
     pub fn evaluate(
@@ -207,8 +236,99 @@ fn downgrade_unverified_narrative(original: &str, reasons: &[String]) -> String 
             "[Unverified] Completion cannot be verified without a fresh authoritative check receipt ({reason_summary})."
         )
     } else {
-        format!(
-            "[Unverified] Completion claim downgraded — no fresh authoritative check receipt for current ChangeSet ({reason_summary}).\n\nOriginal response:\n{trimmed}"
-        )
+        format!("[Unverified] Changes lack a current check ({reason_summary}).\n\n{trimmed}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quality::fold_session_evidence;
+    use serde_json::{json, Value};
+
+    fn row(value: Value) -> JournalEvent {
+        JournalEvent {
+            fields: value.as_object().unwrap().clone(),
+        }
+    }
+
+    fn write(call: &str) -> [JournalEvent; 2] {
+        [
+            row(json!({
+                "kind": "action", "call_id": call, "tool": "write",
+                "arguments": {"path": "src/lib.rs", "content": call}
+            })),
+            row(json!({
+                "kind": "tool_result", "call_id": call, "tool": "write",
+                "status": "succeeded", "executed": true
+            })),
+        ]
+    }
+
+    fn check(changes: &ChangeSet) -> JournalEvent {
+        row(json!({
+            "kind": "quality_check", "check_id": "unit", "command": "cargo test",
+            "change_set_sha256": changes.digest(), "exit_code": 0,
+            "collected_count": 1, "authoritative_exit_status": true
+        }))
+    }
+
+    #[test]
+    fn read_only_follow_up_inherits_neither_downgrade_nor_verification() {
+        for checked in [false, true] {
+            let mut events = write("first").to_vec();
+            if checked {
+                events.push(check(&ChangeSet::from_journal_events(&events)));
+            }
+            events.push(row(json!({"kind": "turn_end"})));
+            events.push(row(json!({"kind": "turn_start"})));
+            events.push(row(
+                json!({"kind": "action", "call_id": "r", "tool": "read"}),
+            ));
+            let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+            assert!(decision.is_not_applicable());
+            assert_eq!(decision.matched_receipt_count, 0);
+            assert_eq!(decision.stop_reason(), None);
+            assert_eq!(decision.effective_narrative("Done!"), "Done!");
+        }
+    }
+
+    #[test]
+    fn active_turn_checks_must_cover_cumulative_changes_across_steering() {
+        let mut events = write("first").to_vec();
+        events.push(row(json!({"kind": "quality_check"})));
+        events.push(row(json!({"kind": "turn_end"})));
+        events.push(row(json!({"kind": "turn_start"})));
+        let next = write("second");
+        let partial = ChangeSet::from_journal_events(&next);
+        events.extend(next);
+        events.push(row(json!({"kind": "user", "text": "Continue"})));
+        let cumulative = ChangeSet::from_journal_events(&events);
+        events.push(check(&partial));
+        let stale = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(stale.is_unverified());
+        assert_eq!(stale.change_set_sha256, cumulative.digest());
+        assert_eq!(stale.matched_receipt_count, 0);
+
+        events.push(check(&cumulative));
+        let verified = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(verified.is_verified());
+        assert_eq!(verified.matched_receipt_count, 1);
+        assert_eq!(fold_session_evidence(&events).malformed_check_count, 1);
+        events.push(row(json!({"kind": "quality_check"})));
+        let malformed = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(malformed.is_unverified());
+        assert_eq!(malformed.reasons(), &["malformed_check_receipt:1"]);
+    }
+
+    #[test]
+    fn prior_uncertain_mutation_still_blocks_new_writes() {
+        let [action, _] = write("unresolved");
+        let mut events = vec![action, row(json!({"kind": "turn_end"}))];
+        events.extend(write("second"));
+        events.push(check(&ChangeSet::from_journal_events(&events)));
+        let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(decision.is_blocked());
+        assert_eq!(decision.reasons(), &["uncertain_mutation:src/lib.rs"]);
     }
 }

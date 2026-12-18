@@ -277,6 +277,10 @@ fn normalize_flat(events: &[JournalEvent]) -> Vec<NormalizedRow> {
             fields.remove("n");
             fields.remove("ts");
             fields.remove("kind");
+            // Route fingerprint derives from the ephemeral test-server
+            // endpoint (different port per side): environment identity,
+            // not journal contract.
+            fields.remove("route");
             (
                 event.n().unwrap(),
                 event.kind().unwrap().to_owned(),
@@ -290,7 +294,11 @@ fn normalize_native(events: &[NativeEvent]) -> Vec<NormalizedRow> {
     let mut canon = IdCanon::default();
     events
         .iter()
-        .map(|event| (event.seq, event.kind.clone(), canon.map(&event.payload)))
+        .map(|event| {
+            let mut payload = event.payload.clone();
+            payload.remove("route");
+            (event.seq, event.kind.clone(), canon.map(&payload))
+        })
         .collect()
 }
 

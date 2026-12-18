@@ -43,6 +43,8 @@ use std::collections::{BTreeMap, HashSet};
 pub type FreshnessFn<'a> = &'a dyn Fn(&str) -> Option<(i64, i64)>;
 
 pub struct RenderInputs<'a> {
+    /// Native provider view. Its command summary already covers these receipts.
+    pub command_receipts: Option<&'a HashSet<u64>>,
     /// Opt-in compass synthesis (oracle `compass_enabled()`, default OFF).
     pub compass_enabled: bool,
     /// Relevance-window recency floor (oracle `KEPIK_WS_RECENT_EVENTS`, 1500).
@@ -59,6 +61,7 @@ pub struct RenderInputs<'a> {
 impl Default for RenderInputs<'_> {
     fn default() -> Self {
         Self {
+            command_receipts: None,
             compass_enabled: false,
             recent_events_cap: 1500,
             freshness: None,
@@ -329,10 +332,20 @@ fn targets_unchanged(
     true
 }
 
+/// A process-only exit or a separately summarized failure must not
+/// compete with real outstanding operations for the six available slots.
+fn dead_end(a: &AttemptProjectionRecord, inputs: &RenderInputs) -> bool {
+    matches!(a.verdict.as_str(), "failed" | "inconclusive")
+        && !(a.tool == "exec"
+            && inputs
+                .command_receipts
+                .is_some_and(|ids| ids.contains(&a.last_ev)))
+}
+
 /// All-time census line (workstate.py:1480-1497). Appended AFTER the overflow cut,
 /// so it carries the watermark and the relevance bound. Counts only — MW-04 held
 /// completeness is deferred but `len(held)` + stale counts are present.
-fn render_census(state: &TaskProjection, recent_events_cap: u64) -> String {
+fn render_census(state: &TaskProjection, inputs: &RenderInputs) -> String {
     let tasks_open = state
         .tasks
         .values()
@@ -342,7 +355,7 @@ fn render_census(state: &TaskProjection, recent_events_cap: u64) -> String {
     let dead = state
         .attempts
         .values()
-        .filter(|a| a.verdict == "failed" || a.verdict == "inconclusive")
+        .filter(|a| dead_end(a, inputs))
         .count();
     let hyps_open = state
         .hypotheses
@@ -372,7 +385,7 @@ fn render_census(state: &TaskProjection, recent_events_cap: u64) -> String {
     }
     bits.push(format!(
         "current ≥ ev:{}",
-        relevance_since(state, recent_events_cap)
+        relevance_since(state, inputs.recent_events_cap)
     ));
     format!(
         "wstate: {} · watermark {}",
@@ -630,7 +643,7 @@ impl TaskProjection {
         let mut all_dead: Vec<&AttemptProjectionRecord> = self
             .attempts
             .values()
-            .filter(|a| a.verdict == "failed" || a.verdict == "inconclusive")
+            .filter(|a| dead_end(a, inputs))
             .collect();
         all_dead.sort_by(|a, b| a.id.cmp(&b.id));
         let cur_dead: Vec<&AttemptProjectionRecord> = all_dead
@@ -703,10 +716,12 @@ impl TaskProjection {
             .filter(|a| !shown_ids.contains(&a.id))
             .collect();
         if !lines.is_empty() {
-            out.push(
+            let heading = if inputs.command_receipts.is_some() {
+                "Failed or inconclusive attempts. Check actual state before retrying."
+            } else {
                 "dead-ends (already tried — a bit-identical rerun is blocked unless the targets changed):"
-                    .to_owned(),
-            );
+            };
+            out.push(heading.into());
             out.extend(lines.iter().map(|l| truncate_chars(&format!(" {l}"), 170)));
         }
         for (_key, n, evs, sample) in inputs.repeated_failures {
@@ -973,7 +988,7 @@ impl TaskProjection {
                 Some(index) => cut[..index].to_owned(),
                 None => cut,
             };
-            text = format!("{head}\n{}", render_census(self, inputs.recent_events_cap));
+            text = format!("{head}\n{}", render_census(self, inputs));
         }
         text
     }
@@ -1014,10 +1029,7 @@ impl TaskProjection {
         let dead: Vec<&AttemptProjectionRecord> = self
             .attempts
             .values()
-            .filter(|a| {
-                (a.verdict == "failed" || a.verdict == "inconclusive")
-                    && is_current_attempt(a, since, &cur)
-            })
+            .filter(|a| dead_end(a, inputs) && is_current_attempt(a, since, &cur))
             .collect();
         if !dead.is_empty() {
             let linked: Vec<&AttemptProjectionRecord> = dead

@@ -12,9 +12,41 @@ arrow keys and Enter. Esc goes back. When space permits, click the settings hint
   set `KEPIK_MAX_STEPS` before launch. A single step can call several tools.
   Workspace permissions and child budgets stay unchanged.
 - **Accounts** also opens with `/connect`. Type to filter providers or models.
-  Backspace edits the filter. Esc clears it. Select a provider, then select
-  a model to start a new conversation in this project. The previous chat
+  Backspace edits the filter. Esc clears it. Select a provider to manage
+  its accounts or choose a model for a new conversation. The previous chat
   remains available through the session picker. Clear any draft first.
+
+## Desktop file and command access
+
+Open **Settings → Project and tools → Access and sandbox**. The project is
+either the folder you selected or the managed folder for the conversation.
+All relative paths and commands start there. A chat with no folder has no tools.
+
+| File access | What the model can do | Command access |
+| --- | --- | --- |
+| Read only | Read, list and search in the project | Off, including subagents |
+| Project folder (default) | Also edit and write inside the project without asking for each change | Project sandbox when available |
+| Whole PC | Also use absolute paths to read and change files in other local folders without asking | Project sandbox until you enable **Allow commands outside the project folder** on Windows |
+
+**Allow commands full network access** is independent of file access. Leave
+it off to isolate commands from the network and host loopback. Enabling it
+allows commands to communicate with other machines and local services.
+This switch governs the command sandbox. Model connections and configured
+integrations have their own settings. File content can reach a provider even
+when command networking is isolated.
+
+Changes are saved on this device. While idle, the window reconnects to its
+paired daemon and keeps the conversation, draft and settings page open.
+The status below the switches shows the daemon-confirmed command scope and
+network after reconnection. Other open windows keep their current connection.
+Leaving Whole PC clears the additional command grant. Selecting it again
+requires a new opt-in. The network preference is remembered during read-only
+mode and applies when commands are enabled again.
+
+On Linux and WSL, commands stay inside the project. On Windows, Whole PC
+means eligible local folders on fixed drives. Protected state, system policy,
+permissions and link restrictions still apply. Use a project grant when
+working with untrusted prompts or files. See the [technical boundaries](decisions/006-workspace-access.md).
 
 ## Connecting
 
@@ -27,12 +59,119 @@ arrow keys and Enter. Esc goes back. When space permits, click the settings hint
 | Anthropic API | Add a key or set `ANTHROPIC_API_KEY` | API billing. [Claude subscription credentials are restricted](https://code.claude.com/docs/en/legal-and-compliance). |
 | [Subscription presets](PLANS.md) | Select the service and region and enter a dedicated plan key | Check plan limits and overage settings before use. |
 | Compatible API | Set `KEPIK_BASE_URL` and optionally `KEPIK_API_KEY` before launch. Daemon settings take precedence. | Configured OpenAI Chat Completions server, including local services |
+| Custom provider | Enter a name, API base and optional key, then preview and save. | Separate Chat Completions destinations with their own model lists and account choices |
 
 For a key-based provider, click **Add key** or press **F3** on its row.
 Paste a single key into the masked field, then click **Save** or press Enter.
-Only enter keys in this field. Select the row again to load models. Press
-**Delete** on a saved row to forget its local key. Environment variables
-remain available. A saved key takes priority over an environment key.
+Only enter keys in this field. Each new key becomes a separate active entry.
+Select an individual entry to remove it. Environment variables remain
+available when no saved keys remain. A saved key takes priority.
+
+### Custom providers
+
+Open **Accounts & models → Add custom provider** in Desktop or **/connect →
+Add custom provider** in the terminal. Give each service a distinct name.
+Enter its complete Chat Completions API base, such as
+`https://gateway.example/team/v1`. A bare origin defaults to `/v1`.
+Keep custom prefixes such as `/gateway/v4`. Leave off `/models` and
+`/chat/completions`. Use HTTPS for remote servers. Local services may use
+HTTP on a loopback address. Put credentials only in the masked key field.
+
+Choose the catalog format that matches the server.
+
+| Format | Requests made during discovery |
+| --- | --- |
+| Standard | Reads `GET {base}/models`, including supported cursor pages. On [OpenRouter](https://openrouter.ai/docs/guides/overview/models#output_modalities) it requests all output modalities. |
+| Ollama | With a base such as `http://localhost:11434/v1`, reads [tags](https://docs.ollama.com/api/tags) and [model details](https://docs.ollama.com/api-reference/show-model-details). The open picker can reuse details for unchanged digests. |
+| LM Studio | With a base such as `http://localhost:1234/v1`, reads [the local catalog](https://lmstudio.ai/docs/developer/rest/list) at `/api/v1/models`. |
+
+For servers that publish separate [model cards](https://docs.mistral.ai/api/endpoint/models),
+turn on **Read individual model details** in Standard mode. Kepik can read
+up to 24 extra `GET {base}/models/{id}` pages per check for missing facts.
+It accepts a response only for the exact ID and keeps explicit list values.
+The option starts off. Automatic checks reuse individual detail results for
+known IDs in the open catalog. Reload manually to request fresh details.
+
+**Preview models** sends the entered key to the selected server if supplied.
+Discovery never sends a prompt. Add comma-separated manual model IDs when
+the list is incomplete or unavailable. Access denials still require a valid
+key. Manual entries have no verified capabilities.
+
+Select a row in the preview to inspect input and output formats, context
+window, input and output token limits, vision, video, audio, tools,
+reasoning, streaming and structured output. An absent value stays unknown.
+These are provider declarations. Kepik sends text through these connections.
+Models explicitly marked as incompatible with text chat are for inspection
+only. In the preview, turn off **Show in model picker** to hide an ID.
+New IDs appear by default. Choose **Save provider** after review. Leaving
+the form without saving keeps the previous configuration.
+
+To change it later, open the provider and choose **Edit provider**.
+Renaming keeps its keys. Replacing the destination or catalog format requires
+another preview and explicit confirmation. No saved key is sent to the new
+destination. Replacement retires the old connection, so previous chats
+require an explicit model change. Removal also clears that provider's local
+keys. In **Compatible API**, **Set up saved accounts** copies the configured
+address into a new form. Enter the key separately.
+
+Each time you open a custom model list, Kepik reads the server again.
+While the list is visible, the client can check once a minute through the
+existing daemon. Desktop waits until the window has focus and marks new
+IDs. Use **Reload** in Desktop or **F5** in the terminal for an immediate
+check. **F6** shows details in the terminal. The confirmation preview stays
+fixed. If a refresh fails, the picker keeps its last list, even when the
+provider has manual IDs. No additional service runs. Catalogs have time, size and pagination
+limits. A partial result is labeled. Refresh never selects a model for you.
+
+### Multiple accounts
+
+Open **ChatGPT plan** for **Manage usage**, **Add account**, model selection
+and individual account actions. OpenRouter also uses the browser. Each new
+login becomes active. Choose a saved account to change the selection. Its
+number remains stable when another account is removed, even when two
+registrations have the same email address. Signing out of ChatGPT keeps the
+registration for reconnection. **Remove** forgets a signed-out registration.
+If you remove the active account, select another before sending a message.
+
+**Auto-switch accounts** in the terminal and **Switch accounts automatically**
+in Desktop are off by default. Choose an active account and connect at least
+two accounts on the same provider to enable this option. It authorizes
+Kepik to send the prompt, conversation history and public tool observations
+to another saved account for that provider. Usage is charged to that account
+under its own terms. Only enable this for accounts authorized for the same
+work. The [ChatGPT plan](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+and OpenAI API remain separate. Environment keys stay outside the pool.
+For a configured compatible endpoint, create a saved custom provider from
+its address, then add each key to that provider.
+
+Kepik recognizes an explicit credit balance refusal, an
+[OpenRouter credit refusal](https://openrouter.ai/blog/tutorials/llm-api-rate-limits/)
+or a [ChatGPT usage limit](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)
+on the selected registration. This last signal can be specific to the app.
+It does not establish a remaining balance or reset time. Check
+[ChatGPT usage](https://chatgpt.com/settings/usage) before resuming the account.
+Generic 402 or 429 responses, temporary rate limits, authentication errors
+and [key, project or organization spending caps](https://developers.openai.com/api/docs/guides/error-codes)
+do not switch accounts. A provider with no precise signal requires manual
+selection.
+
+For compatible APIs, the exact `credit_balance_exhausted` code is a
+recognized signal. The built-in checks also distinguish
+[Mistral wallet depletion](https://docs.mistral.ai/resources/error-glossary)
+from billing caps, [Gemini prepayment depletion](https://discuss.ai.google.dev/t/api-update-depleted-prepay-credits-now-return-http-402-instead-of-429/183654)
+from throttling, and specific balance errors on
+[DeepSeek](https://api-docs.deepseek.com/quick_start/error_codes) and
+[MiniMax](https://platform.minimax.io/docs/api-reference/errorcode).
+Vendor-specific codes are accepted only on their documented origins.
+
+Before any output from the refused request, and only after all prior tools
+have settled, Kepik can retry that request using the next eligible account in
+list order. It keeps the same model, provider, conversation and turn budgets.
+A note identifies the old and new account numbers. Completed tools stay
+completed. Private Responses replay items stay with their issuing account.
+The replacement stays active for future turns on that provider. Paused
+accounts remain out of rotation until explicitly selected again. If no
+eligible account remains, the turn stops and queued work stays on hold.
 
 For compatible servers without a model catalog, press **F4** on the
 provider row and enter the exact model ID supplied by the provider. This
@@ -106,18 +245,28 @@ browser must be able to reach the daemon's loopback address.
 
 On Windows and WSL with Windows interop, the daemon encrypts browser grants
 and keys entered in Settings using Windows DPAPI for the current Windows
-user. The encrypted files live under `KEPIK_HOME` and are bound to that
-directory. Windows and WSL normally have separate state roots. Other software
-running as the same Windows user can also use DPAPI. The public ChatGPT
-registration contains a host UUID, public client ID and an account digest.
+user. On Windows the daemon calls [CryptProtectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
+and [CryptUnprotectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptunprotectdata)
+in process. WSL uses a private pipe to Windows PowerShell for DPAPI calls.
+The encrypted files live under `KEPIK_HOME` and are bound to that directory
+and their original slot. Windows and WSL normally have separate state roots. Other software
+running as the same Windows user can also use DPAPI. A public ChatGPT
+registration file retains the installation UUID. Older files may also
+contain a public client ID and account digest. New client bindings live
+inside the protected account list. Older single-account vaults are read
+in place and upgraded on the first update to that slot, including a token
+refresh. Binary rollback leaves account storage untouched. Older builds
+cannot read upgraded slots. Use the updated launcher and daemon together
+before editing saved credentials.
+
 If protection is unavailable, the UI warns and new credentials can be used
 only in memory. Expiry, revocation or a changed profile can require sign-in
-again. ChatGPT grants refresh in the background. Sign out removes the local
-grant and requests revocation. Disconnecting OpenRouter removes the local
+again. ChatGPT grants refresh in the background. Sign out attempts remote
+revocation and clears the local grant. Disconnecting OpenRouter removes the local
 copy. Revoke the key separately in [OpenRouter](https://openrouter.ai/settings/keys).
 
-Each chosen provider and model belongs to the new session. Changes of
-credential or endpoint can require a new session. A denied ChatGPT grant
+Each session keeps its provider and model. The selected account applies to
+subsequent requests on that provider. A denied ChatGPT grant
 does not switch to billed API usage. Kepik never imports browser cookies,
 Codex credentials or ChatGPT conversations. The [ChatGPT preview](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 uses streaming requests with storage disabled. Exact Responses tool batches

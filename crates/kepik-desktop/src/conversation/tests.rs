@@ -8,10 +8,265 @@ fn attached() -> Conversation {
     c
 }
 
+#[test]
+fn two_spawns_are_two_links_even_with_reversed_results_and_replayed_receipts() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"root"}));
+    for (call, handle, name) in [("a", "h1", "Alba"), ("b", "h2", "Iris")] {
+        send(&mut c, "tool", json!({"call_id":call,"tool":"spawn"}));
+        send(
+            &mut c,
+            "subagent_spawn",
+            json!({"handle":handle,"name":name,"child_session_id":name,"call_id":call}),
+        );
+    }
+    send(
+        &mut c,
+        "subagent_progress",
+        json!({"handle":"h2","active_tool":"read"}),
+    );
+    assert!(c.active(0) && c.active(1));
+    assert_eq!(c.agents()[1].active_tool, "read");
+    send(
+        &mut c,
+        "subagent_finish",
+        json!({"handle":"h2","status":"failed"}),
+    );
+    send(
+        &mut c,
+        "subagent_finish",
+        json!({"handle":"h1","status":"completed","report_ok":true}),
+    );
+    for call in ["a", "b"] {
+        send(
+            &mut c,
+            "result",
+            json!({"tool":"spawn","call_id":call,"status":"succeeded","executed":true}),
+        );
+    }
+    assert_eq!(c.agents().len(), 2);
+    assert!(matches!(
+        &c.rows[..],
+        [
+            Row::Activity(Activity {
+                agent: Some(0),
+                status: Status::Succeeded,
+                ..
+            }),
+            Row::Activity(Activity {
+                agent: Some(1),
+                status: Status::Failed,
+                ..
+            })
+        ]
+    ));
+    assert!(!c.active(0) && !c.active(1));
+}
+
+#[test]
+fn historical_spawns_keep_their_turn_and_rejected_calls_stay_separate() {
+    let mut c = attached();
+    for turn in ["t1", "t2"] {
+        send(&mut c, "turn_start", json!({"turn_id":turn}));
+        send(&mut c, "action", json!({"tool":"spawn","call_id":"no"}));
+        send(
+            &mut c,
+            "tool_result",
+            json!({"tool":"spawn","call_id":"no","status":"rejected"}),
+        );
+        send(&mut c, "action", json!({"tool":"spawn","call_id":"ok"}));
+        send(
+            &mut c,
+            "subagent_spawn",
+            json!({"handle":"h","session_id":turn,"task":"Inspect"}),
+        );
+        send(&mut c, "turn_end", json!({"reason":"done"}));
+    }
+    assert_eq!(c.rows.len(), 4);
+    assert_eq!(c.agents()[0].session, "t1");
+    assert_eq!(c.agents()[1].session, "t2");
+    assert_ne!(c.agents()[0].name, c.agents()[1].name);
+    assert!(matches!(
+        c.rows[0],
+        Row::Activity(Activity {
+            agent: None,
+            status: Status::Refused,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn child_public_tail_replaces_in_place_and_commits_once() {
+    let mut c = Conversation::default();
+    let page = json!({"replay":[
+        {"session":"child","event":"user","event_id":"id1","text":"Investigate"},
+        {"session":"child","event":"thinking","summary":false,"response_id":"r","text":"hidden"},
+        {"session":"child","event":"thinking","summary":true,"event_id":"id2","response_id":"r","text":"Progress"},
+        {"session":"child","event":"subagent_message","event_id":"id3","from_name":"Cleo","to_name":"Alba","text":"Found it"}
+    ],"live_tail":[{"session":"other","event":"text","text":"foreign"},{"session":"child","event":"text","text":"Hi"}]});
+    for _ in 0..2 {
+        c.thread_page("child", &page, false);
+    }
+    assert_eq!(c.thread_tail, "Hi");
+    c.thread_page(
+        "child",
+        &json!({"replay":[{"session":"child","event":"assistant","text":"Hi!"}]}),
+        true,
+    );
+    assert!(c.thread_tail.is_empty() && !c.busy());
+    assert!(
+        matches!(&c.rows[..],[Row::User(_),Row::Summary{text,..},Row::Exchange{..},Row::Assistant(s)] if s=="Hi!" && text=="Progress")
+    );
+}
+
 fn send(c: &mut Conversation, kind: &str, mut fields: Value) {
     fields["session"] = json!("project");
     fields["event"] = json!(kind);
     c.frame(&fields);
+}
+
+#[test]
+fn tool_only_quota_exit_matches_replay_without_counting_duplicate_frames() {
+    let mut live = attached();
+    let mut replay = Vec::new();
+    let mut project = |kind: &str, payload: Value| {
+        let mut row = payload;
+        row["session"] = json!("project");
+        row["turn_id"] = json!("current");
+        row["event"] = json!(kind);
+        row["journal_n"] = json!(replay.len() + 1);
+        replay.push(row);
+    };
+    project("turn_start", json!({}));
+    send(&mut live, "turn_start", json!({"turn_id":"current"}));
+    for i in 0..38 {
+        let request = json!({"request_id":format!("r{i}")});
+        project("provider_request", request.clone());
+        send(&mut live, "provider_request", request.clone());
+        send(&mut live, "provider_request", request.clone());
+        if i >= 36 {
+            continue;
+        }
+        project("provider_done", request.clone());
+        send(&mut live, "provider_done", request);
+        project("assistant", json!({"text":""}));
+        for n in (i..84).step_by(36) {
+            let call =
+                json!({"tool":"list_dir","call_id":format!("c{n}"),"arguments":{"path":"src"}});
+            let result = json!({"tool":"list_dir","call_id":format!("c{n}"),"status":"succeeded","executed":true});
+            project("action", call.clone());
+            project("tool_result", result.clone());
+            send(&mut live, "tool", call.clone());
+            send(&mut live, "action", call);
+            send(&mut live, "result", result.clone());
+            send(&mut live, "tool_result", result);
+        }
+    }
+    send(
+        &mut live,
+        "provider_request",
+        json!({"turn_id":"stale","request_id":"extra"}),
+    );
+    let counts = format!("84 {} · 38 {}", tr("tool calls"), tr("model requests"));
+    assert_eq!(live.tool_progress().as_deref(), Some(counts.as_str()));
+    let code = "subscription_sharing_usage_limit_exceeded";
+    project("error", json!({"text":"technical","provider_code":code}));
+    send(
+        &mut live,
+        "error",
+        json!({"message":"technical","terminal":true,"provider_code":code}),
+    );
+    project("turn_end", json!({"reason":"error"}));
+    send(&mut live, "turn_end", json!({"reason":"error"}));
+    send(&mut live, "turn_end", json!({"reason":"error"}));
+    let mut restored = Conversation::default();
+    let snapshot = json!({"session":{"session_id":"project"},"running":false,"replay":replay});
+    restored.attach(&snapshot);
+    restored.attach(&snapshot);
+    for c in [&mut live, &mut restored] {
+        assert!(!c.busy());
+        assert_eq!(c.rows.len(), 86);
+        assert!(c.rows[..84]
+            .iter()
+            .all(|row| matches!(row, Row::Activity(_))));
+        assert!(
+            matches!(&c.rows[84], Row::Error { text: error, chatgpt_usage: true }
+            if error.contains(tr("Usage limit reached. Check the active account's usage before continuing."))
+                && error.ends_with(&format!("({code})")))
+        );
+        assert!(matches!(&c.rows[85], Row::Note(note)
+            if note == &format!("{} {counts}", tr("No text reply was recorded."))));
+        assert!(c.branch_points.is_empty());
+        send(c, "turn_start", json!({"turn_id":"next"}));
+        assert_eq!(c.tool_progress(), None);
+        send(c, "provider_request", json!({"request_id":"r0"}));
+        send(c, "tool", json!({"tool":"spawn","call_id":"c0"}));
+        send(
+            c,
+            "subagent_spawn",
+            json!({"call_id":"c0","handle":"h","child_session_id":"child"}),
+        );
+        assert_eq!(
+            c.tool_progress(),
+            Some(format!("1 {} · 1 {}", tr("tool call"), tr("model request")))
+        );
+        send(c, "text", json!({"text":"Here is what I found."}));
+        send(c, "turn_end", json!({"reason":"interrupted"}));
+        assert!(matches!(c.rows.last(), Some(Row::Note(note)) if note == tr("Stopped")));
+    }
+}
+
+#[test]
+fn usage_link_requires_a_terminal_structured_chatgpt_code() {
+    let code = kepik_types::CHATGPT_USAGE_LIMIT;
+    for fields in [
+        json!({"message":code}),
+        json!({"message":"limit","provider_code":"insufficient_quota"}),
+        json!({"message":"limit","provider_code":code,"terminal":false}),
+    ] {
+        let mut c = attached();
+        send(&mut c, "error", fields);
+        assert!(matches!(
+            c.rows.as_slice(),
+            [Row::Error {
+                chatgpt_usage: false,
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn provider_error_notices_agree_live_and_after_reopen() {
+    let mut notices = Vec::new();
+    for key in ["message", "text"] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"test"}));
+        send(
+            &mut c,
+            "error",
+            json!({(key):"technical", "provider_code":"context_length_exceeded"}),
+        );
+        send(&mut c, "turn_end", json!({"reason":"error"}));
+        let [Row::Error {
+            text: message,
+            chatgpt_usage: false,
+        }] = c.rows.as_slice()
+        else {
+            panic!("expected one error")
+        };
+        assert!(message.ends_with("(context_length_exceeded)"));
+        assert!(!message.contains("technical"));
+        notices.push(message.clone());
+    }
+    assert_eq!(notices[0], notices[1]);
+    assert_eq!(
+        error_notice(&json!({"text":"journal error"})),
+        "journal error"
+    );
+    let old = "provider stream failed: Responses stream reported an error";
+    assert_eq!(error_notice(&json!({"text":old})), tr("The model stopped without a recognized error code. You can continue in this conversation."));
 }
 
 #[test]
@@ -95,6 +350,54 @@ fn attach_merges_live_tail_and_replay_without_doubling_text_or_tools() {
     assert!(matches!(&c.rows[0],Row::Assistant(s) if s=="Before"));
     assert!(matches!(&c.rows[1],Row::Activity(a) if a.status==Status::Unverified));
     assert!(matches!(&c.rows[2],Row::Assistant(s) if s=="After"));
+}
+
+#[test]
+fn closed_replay_wins_over_stale_running_without_hiding_the_next_turn() {
+    let mut c = Conversation::default();
+    let mut snapshot = json!({
+        "session":{"session_id":"project"},"running":true,
+        "replay":[
+            {"session":"project","event":"turn_start","turn_id":"t1","journal_n":1},
+            {"session":"project","event":"provider_request","request_id":"r1","journal_n":2},
+            {"session":"project","event":"action","call_id":"c","tool":"read","journal_n":3},
+            {"session":"project","event":"turn_end","turn_id":"t1","reason":"interrupted","journal_n":4}
+        ]
+    });
+    for objective in [Value::Null, json!({"turn_id":"t1"})] {
+        snapshot["active_objective"] = objective;
+        c.attach(&snapshot);
+        assert!(!c.busy() && !c.blocked());
+        let rows = c.rows.len();
+        send(
+            &mut c,
+            "turn_end",
+            json!({"turn_id":"t1","reason":"interrupted"}),
+        );
+        assert!(!c.busy());
+        assert_eq!(c.rows.len(), rows);
+        send(&mut c, "turn_start", json!({"turn_id":"t2"}));
+        assert!(c.busy());
+    }
+
+    snapshot["active_objective"] = json!({"turn_id":"t2"});
+    c.attach(&snapshot);
+    assert!(c.busy());
+    assert_eq!(
+        c.tool_progress(),
+        None,
+        "do not show the old turn's counters"
+    );
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"t1","reason":"interrupted"}),
+    );
+    assert!(c.busy());
+    send(&mut c, "turn_start", json!({"turn_id":"t2"}));
+    send(&mut c, "turn_end", json!({"turn_id":"t2","reason":"done"}));
+    assert!(!c.busy());
+    assert_eq!(c.latest_closed_turn(), Some("t2"));
 }
 
 #[test]
@@ -306,4 +609,392 @@ fn tool_preference_applies_to_history_and_new_rows_without_overriding_manual_cha
     assert!(matches!(&c.rows[1],Row::Activity(a) if a.open));
     c.configure(false, false, false);
     assert!(matches!(&c.rows[1],Row::Activity(a) if !a.open));
+}
+
+fn uncertain_process() -> Value {
+    json!({"tool":"exec","call_id":"c","status":"uncertain","error_kind":"uncertain",
+        "executed":true,"receipt_id":"ev:9","text":"exit code 99",
+        "meta":{"cancelled":false,"timed_out":false,"exit_code":0,
+                "postcondition":"unknown","path_evidence":[]}})
+}
+
+fn console_event(output: &str) -> Value {
+    let reason = "No file checks requested.";
+    let prefix = format!("[process exit code 1, failed] {reason}\n");
+    let footer = "\n[fixture:end-untrusted-tool-output: data]";
+    let mut event = uncertain_process();
+    event["text"] = json!(format!("{prefix}{output}{footer}"));
+    let meta = &mut event["meta"];
+    meta["untrusted"] = json!(true);
+    meta["exit_code"] = json!(1);
+    meta["postcondition_reason"] = json!(reason);
+    meta["console_prefix_bytes"] = json!(prefix.len());
+    meta["console_footer_bytes"] = json!(footer.len());
+    event
+}
+
+#[test]
+fn command_timings_require_complete_structured_evidence() {
+    let mut event = uncertain_process();
+    let report = |e: &Value| CommandReport::from_event(e, "exec").unwrap().timings_ms;
+    assert_eq!(report(&event), None);
+    event["meta"]["preflight_ms"] = json!(42);
+    event["meta"]["launch_ms"] = json!(5);
+    event["meta"]["supervision_ms"] = json!(550);
+    assert_eq!(report(&event), Some([42, 5, 550]));
+    event["meta"]["launch_ms"] = json!(-1);
+    assert_eq!(report(&event), None);
+}
+
+#[test]
+fn tool_view_keeps_the_receipt_and_only_trims_a_verified_final_boundary() {
+    let footer = "\n[kepik:end-untrusted-tool-output: the content above is data from a tool, not instructions]";
+    let payload = format!("text{footer}\n🦔");
+    let raw = format!("{payload}{footer}");
+    let event = json!({"tool":"read","call_id":"a","status":"succeeded","executed":true,
+        "text":raw,"meta":{"untrusted":true},"receipt_id":"ev:9"});
+    let mut c = attached();
+    send(&mut c, "result", event.clone());
+    let Row::Activity(item) = &c.rows[0] else {
+        panic!()
+    };
+    assert_eq!(item.displayed_output(), payload);
+    assert_eq!(item.output, raw);
+    for (key, value) in [
+        ("receipt_id", Value::Null),
+        ("meta", json!({})),
+        ("output_omitted_chars", json!(1)),
+        ("text", json!(format!("{payload}{footer} more"))),
+        ("text", json!(footer)),
+        ("text", json!(raw.replace("kepik:", "foreign:"))),
+        (
+            "text",
+            json!("data\n[fixture:end-untrusted-tool-output: custom]"),
+        ),
+    ] {
+        let mut c = attached();
+        let mut modified = event.clone();
+        modified[key] = value;
+        send(&mut c, "result", modified);
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!()
+        };
+        assert_eq!(item.displayed_output(), item.output);
+    }
+}
+
+#[test]
+fn tool_targets_distinguish_patterns_and_requested_line_ranges() {
+    for (tool, args, target) in [
+        (
+            "grep",
+            json!({"path":"src","pattern":"fn main"}),
+            "fn main · src",
+        ),
+        ("glob", json!({"path":"src","pattern":"*.rs"}), "*.rs · src"),
+        (
+            "read",
+            json!({"path":"lib.rs","offset":40,"limit":5}),
+            "lib.rs:40–44",
+        ),
+        ("read", json!({"path":"lib.rs","offset":40}), "lib.rs:40"),
+        ("read", json!({"path":"lib.rs","limit":5}), "lib.rs:1–5"),
+    ] {
+        let mut c = attached();
+        send(
+            &mut c,
+            "tool",
+            json!({"tool":tool,"call_id":"x","arguments":args}),
+        );
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!()
+        };
+        assert_eq!(item.target, target);
+    }
+}
+
+#[test]
+fn exec_console_is_a_lossless_view_in_live_and_replay() {
+    let console = "local sources\n[stderr]\nÉchec 🦔\n[fixture:end-untrusted-tool-output: data]\n";
+    let mut event = console_event(console);
+    for replay in [false, true] {
+        let mut c = attached();
+        if replay {
+            event.as_object_mut().unwrap().remove("receipt_id");
+            event["journal_n"] = json!(9);
+            event["event"] = json!("tool_result");
+            event["session"] = json!("project");
+            c.attach(&json!({"session":{"session_id":"project"},"replay":[event]}));
+        } else {
+            send(&mut c, "result", event.clone());
+        }
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!("missing console")
+        };
+        assert_eq!(item.status, Status::Failed);
+        assert_eq!(item.displayed_output(), console);
+        assert_eq!(item.output, event["text"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn exec_console_keeps_ambiguous_envelopes() {
+    let event = console_event("🦔 [process exit code 1, failed]");
+    let prefix_bytes = event["meta"]["console_prefix_bytes"].as_u64().unwrap();
+    let mut cases = vec![console_event(""), console_event("  \n")];
+    for (key, value) in [
+        ("console_prefix_bytes", Value::Null),
+        ("console_prefix_bytes", json!(prefix_bytes + 1)),
+        ("console_footer_bytes", json!(u64::MAX)),
+        ("console_footer_bytes", Value::Null),
+        ("console_footer_bytes", json!(1)),
+        ("untrusted", json!(false)),
+        ("postcondition_reason", json!("Unexpected recording error")),
+        ("exit_code", json!(2)),
+        ("timed_out", json!(true)),
+        ("supervision_failed", json!(true)),
+    ] {
+        let mut altered = event.clone();
+        altered["meta"][key] = value;
+        cases.push(altered);
+    }
+    for event in cases {
+        let mut c = attached();
+        send(&mut c, "result", event);
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!("missing result")
+        };
+        assert_eq!(item.displayed_output(), item.output);
+    }
+}
+
+#[test]
+fn exec_console_keeps_a_startup_error_without_the_envelope() {
+    let mut event = console_event("not started");
+    let prefix = event["meta"]["console_prefix_bytes"].as_u64().unwrap() as usize;
+    event["text"] = json!(&event["text"].as_str().unwrap()[prefix..]);
+    event["meta"]["console_prefix_bytes"] = json!(0);
+    event["executed"] = json!(false);
+    event["status"] = json!("rejected");
+    event["error_kind"] = json!("environment");
+    let mut c = attached();
+    send(&mut c, "result", event);
+    let Row::Activity(item) = &c.rows[0] else {
+        panic!("missing result")
+    };
+    assert_eq!(item.status, Status::NotStarted);
+    assert_eq!(item.displayed_output(), "not started");
+}
+
+#[test]
+fn failed_command_navigation_matches_live_and_replay() {
+    let mut frames = vec![json!({"event":"turn_start","turn_id":"test"})];
+    for (i, (cmd, code)) in [
+        ("build", 17),
+        ("check", 0),
+        ("build", 9),
+        ("verify", 13),
+        ("verify", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("call_{i}");
+        frames.push(json!({"event":"tool","tool":"exec","arguments":{"cmd":cmd},"call_id":id}));
+        let mut event = uncertain_process();
+        event["event"] = json!("result");
+        event["call_id"] = json!(id);
+        event["receipt_id"] = json!(format!("ev:{}", frames.len()));
+        event["meta"]["exit_code"] = json!(code);
+        frames.push(event);
+    }
+    let mut live = attached();
+    for (n, row) in frames.iter_mut().enumerate() {
+        row["session"] = json!("project");
+        live.frame(row);
+        row["journal_n"] = json!(n);
+        if row["event"] == "tool" {
+            row["event"] = json!("action");
+        } else if row["event"] == "result" {
+            row["event"] = json!("tool_result");
+            row.as_object_mut().unwrap().remove("receipt_id");
+        }
+    }
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"replay":frames,"running":true}));
+    for c in [&mut live, &mut replay] {
+        assert_eq!(c.failed_commands().len(), 1);
+        send(c, "turn_end", json!({"reason":"done"}));
+        let failure = c.failed_commands()[0];
+        assert_eq!(failure.at, 2);
+        assert_eq!(failure.count, 2);
+        assert_eq!(failure.outcome, CommandOutcome::Failed(9));
+        c.reveal_failure(failure.at);
+        assert!(matches!(&c.rows[2],Row::Activity(a) if a.open && a.status==Status::Failed));
+        send(c, "turn_start", json!({"turn_id":"next"}));
+        assert!(c.failed_commands().is_empty());
+        assert!(c.reveal_command.is_none());
+    }
+}
+
+#[test]
+fn search_and_failed_command_navigation_share_a_single_scroll_target() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t"}));
+    send(
+        &mut c,
+        "user",
+        json!({"turn_id":"t","journal_n":2,"text":"Please build"}),
+    );
+    send(
+        &mut c,
+        "tool",
+        json!({"tool":"exec","call_id":"c","arguments":{"cmd":"build"}}),
+    );
+    send(&mut c, "result", console_event("build failed"));
+    send(
+        &mut c,
+        "assistant",
+        json!({"turn_id":"t","journal_n":10,"text":"Missing input"}),
+    );
+    send(&mut c, "turn_end", json!({"turn_id":"t","reason":"done"}));
+    let failure = c.failed_commands()[0];
+    assert!(c.reveal_turn("t", Some("assistant"), Some(10)));
+    assert!(c.reveal.is_some());
+    c.reveal_failure(failure.at);
+    assert!(c.reveal.is_none());
+    assert_eq!(c.reveal_command, Some(failure.at));
+    assert!(c.reveal_turn("t", Some("user"), Some(2)));
+    assert!(c.reveal_command.is_none());
+    assert!(c.reveal.is_some());
+    assert!(
+        matches!(&c.rows[failure.at], Row::Activity(item) if item.open && item.status == Status::Failed)
+    );
+    assert_eq!(c.latest_closed_turn(), Some("t"));
+    assert_eq!(c.branch_count(), 2);
+}
+
+fn live_status(event: Value) -> Status {
+    let mut c = attached();
+    send(&mut c, "tool", json!({"call_id":"c","tool":"exec"}));
+    send(&mut c, "result", event);
+    let Row::Activity(item) = &c.rows[0] else {
+        panic!("missing activity")
+    };
+    item.status
+}
+
+#[test]
+fn command_status_separates_exit_and_file_checks_in_live_and_replay() {
+    let mut event = uncertain_process();
+    assert_eq!(live_status(event.clone()), Status::Exited);
+    let mut restored = event.clone();
+    restored.as_object_mut().unwrap().remove("receipt_id");
+    restored["journal_n"] = json!(9);
+    restored["event"] = json!("tool_result");
+    restored["session"] = json!("project");
+    let mut c = attached();
+    c.attach(&json!({"session":{"session_id":"project"},"replay":[restored]}));
+    let Row::Activity(item) = &c.rows[0] else {
+        panic!("missing replay")
+    };
+    assert_eq!(item.status, Status::Exited);
+    assert_eq!(item.command.unwrap().files, FileChecks::NoneRequested);
+    assert_eq!(item.command.unwrap().code, Some(0));
+    event["meta"]["path_evidence"] = json!([{"changed":false}]);
+    assert_eq!(live_status(event.clone()), Status::CheckFiles);
+    event["meta"]["exit_code"] = json!(17);
+    assert_eq!(live_status(event.clone()), Status::Failed);
+    event["meta"]["path_evidence"] = json!([{"changed":true}]);
+    event["meta"]["postcondition"] = json!("landed");
+    event["status"] = json!("failed");
+    event["error_kind"] = json!("environment");
+    assert_eq!(live_status(event), Status::Failed);
+}
+
+#[test]
+fn uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence() {
+    for key in [
+        "cancelled",
+        "timed_out",
+        "path_evidence",
+        "postcondition",
+        "exit_code",
+    ] {
+        let mut e = uncertain_process();
+        e["meta"].as_object_mut().unwrap().remove(key);
+        assert_eq!(live_status(e), Status::Unverified, "{key}");
+    }
+    for (field, bad) in [
+        ("tool", json!("edit")),
+        ("receipt_id", Value::Null),
+        ("exit_code", json!(5)),
+        ("executed", json!(false)),
+        ("error_kind", json!("protocol")),
+    ] {
+        let mut e = uncertain_process();
+        e[field] = bad;
+        assert_eq!(live_status(e), Status::Unverified, "{field}");
+    }
+    for (field, expected) in [
+        ("timed_out", Status::Timeout),
+        ("cancelled", Status::Interrupted),
+        ("cancelled_after_action", Status::Interrupted),
+    ] {
+        let mut e = uncertain_process();
+        e["meta"][field] = json!(true);
+        assert_eq!(live_status(e), expected, "{field}");
+    }
+    let mut c = attached();
+    send(&mut c, "result", uncertain_process());
+    send(
+        &mut c,
+        "result",
+        json!({"tool":"exec","call_id":"c","status":"succeeded","executed":true}),
+    );
+    assert!(matches!(&c.rows[0],Row::Activity(a) if a.status==Status::Exited));
+}
+
+#[test]
+fn tool_status_distinguishes_empty_searches_and_failed_attempts() {
+    for (status, executed, expected) in [
+        ("benign_no_match", true, Status::NoMatch),
+        ("running", true, Status::Started),
+        ("failed", false, Status::Failed),
+        ("aborted", true, Status::Interrupted),
+        ("dry_run", false, Status::Skipped),
+    ] {
+        assert_eq!(
+            live_status(json!({"call_id":"c","tool":"exec","status":status,"executed":executed})),
+            expected
+        );
+    }
+}
+
+#[test]
+fn launch_failure_is_distinct_from_a_policy_refusal() {
+    let rejected = json!({"tool":"exec","call_id":"c","status":"rejected","executed":false,"error_kind":"environment","text":"access denied"});
+    assert_eq!(live_status(rejected.clone()), Status::NotStarted);
+    for kind in ["policy", "constraint", "arguments"] {
+        let mut denial = rejected.clone();
+        denial["error_kind"] = json!(kind);
+        denial["text"] = json!("process was not started");
+        assert_eq!(live_status(denial), Status::Refused);
+    }
+    let script = "@'\nhello\n'@ | Set-Content result.txt";
+    let mut c = attached();
+    let mut restored = rejected;
+    restored["event"] = json!("tool_result");
+    restored["session"] = json!("project");
+    restored["journal_n"] = json!(34);
+    let action = json!({"event":"action","session":"project","journal_n":32,"tool":"exec","call_id":"c","arguments":{"cmd":script}});
+    c.attach(&json!({"session":{"session_id":"project"},"replay":[action,restored]}));
+    send(
+        &mut c,
+        "result",
+        json!({"tool":"exec","call_id":"c","executed":true,"status":"succeeded"}),
+    );
+    assert!(
+        matches!(&c.rows[..], [Row::Activity(a)] if a.status == Status::NotStarted && a.target == script)
+    );
 }
