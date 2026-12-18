@@ -1852,6 +1852,17 @@ pub fn complete_exchanges(messages: Vec<PagerMessage>) -> Vec<PagerMessage> {
                 }
             }
             i = j;
+        } else if msg.role == "assistant"
+            && msg.text.is_empty()
+            && msg.media.is_none()
+            && msg.thinking.is_none()
+            && msg.thinking_signature.is_none()
+        {
+            // A stopped stream can leave only journal metadata after the
+            // engine removes display fields. It still delimits the previous
+            // exchange, but has no message to budget or mark for caching.
+            // Call carriers and their receipts were handled together above.
+            i += 1;
         } else {
             let mut m = msg.clone();
             if m.role == "tool" {
@@ -2510,6 +2521,38 @@ mod tests {
             texts.iter().all(|t| t.contains("BODY-")),
             "all bodies kept inline"
         );
+    }
+
+    #[test]
+    fn journal_only_assistant_still_separates_tool_exchanges() {
+        let carrier = PagerMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![
+                serde_json::json!({"id":"first","name":"read","arguments":{}}),
+            ]),
+            ..Default::default()
+        };
+        let empty = PagerMessage {
+            role: "assistant".into(),
+            ..Default::default()
+        };
+        let staged = PagerMessage {
+            thinking: Some("retained outside the engine projection".into()),
+            ..empty.clone()
+        };
+        let history = complete_exchanges(vec![
+            carrier,
+            empty.clone(),
+            PagerMessage::tool("first", "late receipt"),
+            staged.clone(),
+            empty,
+        ]);
+        assert_eq!(history.len(), 4);
+        assert!(history[0].tool_calls.is_some());
+        assert_eq!(history[1].tool_call_id.as_deref(), Some("first"));
+        assert!(history[1].text.contains(NO_RECEIPT));
+        assert_eq!(history[2].text, "[historical receipt] late receipt");
+        assert_eq!(history[3], staged);
     }
 
     #[test]

@@ -191,7 +191,7 @@ fn tool_only_quota_exit_matches_replay_without_counting_duplicate_frames() {
             .iter()
             .all(|row| matches!(row, Row::Activity(_))));
         assert!(
-            matches!(&c.rows[84], Row::Error { text: error, chatgpt_usage: true }
+            matches!(&c.rows[84], Row::Error { text: error, chatgpt_usage: true, .. }
             if error.contains(tr("Usage limit reached. Check the active account's usage before continuing."))
                 && error.ends_with(&format!("({code})")))
         );
@@ -252,6 +252,7 @@ fn provider_error_notices_agree_live_and_after_reopen() {
         let [Row::Error {
             text: message,
             chatgpt_usage: false,
+            ..
         }] = c.rows.as_slice()
         else {
             panic!("expected one error")
@@ -1181,4 +1182,109 @@ fn launch_failure_is_distinct_from_a_policy_refusal() {
     assert!(
         matches!(&c.rows[..], [Row::Activity(a)] if a.status == Status::NotStarted && a.target == script)
     );
+}
+
+#[test]
+fn identical_failed_resumes_share_a_notice_and_keep_the_latest_play_target() {
+    let events = [
+        json!({"event":"turn_start","turn_id":"original"}),
+        json!({"event":"turn_end","turn_id":"original","reason":"interrupted"}),
+        json!({"event":"turn_start","turn_id":"retry","continued_from_turn":"original"}),
+        json!({"event":"error","turn_id":"retry","stage":"context_spine","classification":"engine","text":"projection failed"}),
+        json!({"event":"turn_end","turn_id":"retry","reason":"error"}),
+        json!({"event":"turn_start","turn_id":"last","continued_from_turn":"retry"}),
+        json!({"event":"error","turn_id":"last","stage":"context_spine","classification":"engine","text":"projection failed"}),
+        json!({"event":"turn_end","turn_id":"last","reason":"error"}),
+    ];
+    let mut live = attached();
+    let mut history = Vec::new();
+    for (idx, mut row) in events.into_iter().enumerate() {
+        row["session"] = json!("project");
+        row["event_id"] = json!(format!("e_journal_project_{idx}"));
+        row["journal_n"] = json!(idx);
+        history.push(row.clone());
+        if row["event"] == "error" {
+            row["terminal"] = json!(true);
+            row["message"] = row["text"].take();
+            row["journal_n"] = Value::Null;
+        }
+        live.frame(&row);
+        live.frame(&history[idx]); // A late replay of the same event adds no attempt.
+    }
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"replay":history}));
+    for mut c in [live, replay] {
+        assert!(
+            matches!(&c.rows[..], [Row::Note(_), Row::Error{attempts:2, issue:Some(issue),text,..}]
+            if issue.detail == "projection failed" && text == tr("Could not prepare conversation history"))
+        );
+        assert!(c.can_resume("project"));
+        assert_eq!(c.latest_closed_turn(), Some("last"));
+        assert_eq!(c.latest_turn(), Some("last"));
+        assert!(!c.reveal_turn("last", None, None));
+        send(
+            &mut c,
+            "turn_start",
+            json!({"turn_id":"success","continued_from_turn":"last"}),
+        );
+        send(&mut c, "assistant", json!({"text":"Ready"}));
+        send(&mut c, "turn_end", json!({"reason":"done"}));
+        assert!(c.reveal_turn("success", Some("assistant"), None));
+        assert!(!c.reveal_turn("last", None, None));
+        assert!(!c.can_resume("project"));
+    }
+}
+
+#[test]
+fn independent_or_distinct_failures_are_never_collapsed() {
+    let original =
+        json!({"stage":"context_spine","classification":"engine","text":"first failure"});
+    for variant in [
+        "unlinked",
+        "other_parent",
+        "stage",
+        "classification",
+        "provider_code",
+        "text",
+        "nonterminal",
+        "request",
+        "anonymous_request",
+        "user",
+        "missing",
+    ] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"original"}));
+        send(&mut c, "error", original.clone());
+        send(&mut c, "turn_end", json!({"reason":"error"}));
+        let mut start = json!({"turn_id":"next","continued_from_turn":"original"});
+        match variant {
+            "unlinked" => start["continued_from_turn"] = Value::Null,
+            "other_parent" => start["continued_from_turn"] = json!("earlier"),
+            _ => {}
+        }
+        send(&mut c, "turn_start", start);
+        let mut current = original.clone();
+        match variant {
+            "stage" | "classification" | "provider_code" | "text" => {
+                current[variant] = json!("different")
+            }
+            "nonterminal" => current["terminal"] = json!(false),
+            "request" => send(&mut c, "provider_request", json!({"request_id":"r"})),
+            "anonymous_request" => send(&mut c, "provider_request", json!({})),
+            "user" => send(&mut c, "user", json!({"text":"Different work"})),
+            _ => {}
+        }
+        if variant != "missing" {
+            send(&mut c, "error", current);
+        }
+        send(&mut c, "turn_end", json!({"reason":"error"}));
+        assert_eq!(
+            c.rows
+                .iter()
+                .filter(|row| matches!(row, Row::Error { attempts: 1, .. }))
+                .count(),
+            2,
+            "{variant}"
+        );
+    }
 }

@@ -4762,7 +4762,11 @@ impl Daemon {
                     if let Some(mut wire) =
                         event_to_wire(&session_id, event, &event_seq, turn_id.as_deref())
                     {
-                        if continuation.is_some() && wire.event == "turn_start" {
+                        if let Some(previous) = continuation
+                            .as_deref()
+                            .filter(|_| wire.event == "turn_start")
+                        {
+                            wire.payload["continued_from_turn"] = json!(previous);
                             if let Some(n) = wire.payload["context_boundary_n"].as_u64() {
                                 wire.journal_n = Some(n);
                                 wire.server_event_id = Some(format!("e_journal_{session_id}_{n}"));

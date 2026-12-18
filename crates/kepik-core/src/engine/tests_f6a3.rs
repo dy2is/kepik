@@ -990,6 +990,74 @@ fn display_only_fields_do_not_displace_projected_context() {
 }
 
 #[test]
+fn journal_only_assistants_never_become_context_breakpoints() {
+    let dir = TempDir::new().unwrap();
+    let assemble = |events: Vec<Value>| {
+        spine_for(dir.path(), "journal-only")
+            .assemble(
+                ContextJournalSnapshot::without_episodes(events, "/tmp/journal/events.jsonl"),
+                "resume",
+                &[],
+                "",
+                None,
+                None,
+                crate::engine::context_pipeline::RouteIdentity {
+                    model: "fixture",
+                    protocol: None,
+                    route: None,
+                },
+            )
+            .unwrap()
+    };
+    for batches in [0, 1, 19, 29] {
+        let mut rows = vec![json!({"n":0,"kind":"user","text":"Inspect the folder."})];
+        for i in 0..batches {
+            let id = format!("request-{i}");
+            rows.push(json!({"n":rows.len(),"kind":"assistant","text":"",
+                "tool_calls":[{"id":id,"name":"read","arguments":{"path":format!("{i}.txt")}}]}));
+            rows.push(json!({"n":rows.len(),"kind":"tool_result","call_id":id,
+                "tool":"read","text":"","status":"succeeded","executed":true}));
+        }
+        let baseline = assemble(rows.clone());
+        for facts in [
+            json!({"thinking":"private","thinking_signature":"sig","interrupted":true}),
+            json!({"usage":{"total_tokens":17},"interrupted":false}),
+            json!({"finish_metadata":{"reason":"error"}}),
+            json!({"provider_artifacts":[{"status":"not_retained"}]}),
+        ] {
+            let mut rows = rows.clone();
+            let mut facts = facts;
+            facts["kind"] = json!("assistant");
+            facts["text"] = json!("");
+            facts["partial"] = json!(true);
+            facts["n"] = json!(rows.len());
+            rows.push(facts);
+            let resumed = assemble(rows);
+            assert_eq!(baseline.projection.messages, resumed.projection.messages);
+            assert_eq!(
+                baseline.projection.cache_breakpoints,
+                resumed.projection.cache_breakpoints
+            );
+            assert_eq!(
+                baseline.stats.pressure.before_tokens,
+                resumed.stats.pressure.before_tokens
+            );
+            assert_eq!(
+                baseline.stats.breakpoints.volatile_tail_start,
+                resumed.stats.breakpoints.volatile_tail_start
+            );
+            if batches > 0 {
+                let seat = *resumed.projection.cache_breakpoints.last().unwrap();
+                let last = &resumed.projection.messages[seat];
+                assert_eq!(last.role, "tool");
+                assert_eq!(last.tool_call_id, Some(format!("request-{}", batches - 1)));
+                assert!(last.content.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn red2_assemble_projects_invariants() {
     let dir = TempDir::new().unwrap();
     let _home = dir.path().join("home");

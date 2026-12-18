@@ -245,6 +245,10 @@ pub enum EngineEvent {
     Error {
         message: String,
         provider_code: Option<String>,
+        stage: crate::engine_error::ErrorStage,
+        classification: crate::engine_error::ErrorClassification,
+        /// Same durable identity when the terminal is seen again on attach.
+        journal_n: Option<u64>,
     },
     TurnEnded {
         reason: String,

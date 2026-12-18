@@ -3161,6 +3161,10 @@ impl Engine {
                     self.announce_account(*from, *to, &mut emit)?;
                 }
                 let setup = tokio::select! {
+                    // A latched immediate stop wins over a ready provider, even
+                    // if more frames are already buffered. Message stops still
+                    // wait for the boundary of the current message.
+                    biased;
                     _ = cancellation.now_cancelled() => {
                         self.record_provider_cancelled(&request_id, turn_id, "setup")?;
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
@@ -3330,6 +3334,8 @@ impl Engine {
                 finish_reason = None;
                 loop {
                     let event = tokio::select! {
+                        // Use the same immediate-stop precedence as setup.
+                        biased;
                         _ = cancellation.now_cancelled() => {
                             self.record_provider_cancelled(&request_id, turn_id, "stream")?;
                             return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
@@ -5104,7 +5110,7 @@ impl Engine {
         if let Some(code) = &provider_code {
             terminal["provider_code"] = Value::String(code.clone());
         }
-        self.journal.emit("error", terminal)?;
+        let journal_n = self.journal.emit("error", terminal)?.n();
         // H1 observation: the terminal is decided; Closing precedes turn_end.
         self.observe_phase(emit, TurnPhase::Closing, receipts)?;
         self.journal.emit(
@@ -5114,6 +5120,9 @@ impl Engine {
         emit(EngineEvent::Error {
             message: message.to_owned(),
             provider_code,
+            stage: error.stage(),
+            classification: error.classification(),
+            journal_n,
         });
         emit(EngineEvent::TurnEnded {
             reason: "error".into(),

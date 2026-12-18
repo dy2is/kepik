@@ -892,3 +892,45 @@ fn overflow_stays_hidden_while_running_blocked_or_unavailable() {
         "the trigger returns on hover once the gate clears"
     );
 }
+
+#[test]
+fn context_notice_keeps_technical_detail_collapsed_and_copies_it_exactly() {
+    let ctx = context();
+    let mut c = attached();
+    let raw = "context-spine projection failed: cache seat points at a dropped message";
+    for i in 1..=2 {
+        send(
+            &mut c,
+            "turn_start",
+            json!({"turn_id":i.to_string(),"continued_from_turn":(i-1).to_string()}),
+        );
+        send(
+            &mut c,
+            "error",
+            json!({"text":raw,"stage":"context_spine","classification":"engine"}),
+        );
+        send(&mut c, "turn_end", json!({"reason":"error"}));
+    }
+    show(&ctx, &mut c, 0., false, None);
+    let out = show(&ctx, &mut c, 0.1, false, None);
+    let label = format!(
+        "{} · 2 {}",
+        crate::tr("Could not prepare conversation history"),
+        crate::tr("attempts")
+    );
+    assert_eq!(centers(&out, &label).len(), 1);
+    assert!(painted(&out, raw).is_none());
+    let details = center(&out, crate::tr("Technical details")).unwrap();
+    show_at(&ctx, &mut c, 0.2, false, Some(true), details);
+    show_at(&ctx, &mut c, 0.3, false, Some(false), details);
+    let out = show(&ctx, &mut c, 0.4, false, None);
+    assert!(painted(&out, raw).is_some());
+    let copy = center(&out, crate::tr("Copy")).unwrap();
+    show_at(&ctx, &mut c, 0.5, false, Some(true), copy);
+    let copied = show_at(&ctx, &mut c, 0.6, false, Some(false), copy);
+    assert!(copied
+        .platform_output
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == raw)));
+}

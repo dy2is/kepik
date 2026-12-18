@@ -598,3 +598,88 @@ async fn account_switch_from_a_sibling_refuses_an_unsettled_effect() {
         );
     }
 }
+
+/// A stop can preserve provider facts without producing an answer. Play has no
+/// new user row, so the last history message must still be the settled receipt.
+#[tokio::test]
+async fn play_after_reasoning_only_stop_keeps_the_receipt_across_a_model_change() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool("read_once", "read", json!({"path":"entry.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        Response::sse(
+            frame(json!({"choices":[{"delta":{"reasoning_content":"private fixture"}}]}))
+                + &frame(json!({"choices":[{"delta":{},"finish_reason":"stop"}]}))
+                + "data: [DONE]\n\n",
+        ),
+        answer("Recovered."),
+    ])
+    .await;
+    let mut h = Harness::new(&provider);
+    std::fs::write(h.workspace.path().join("entry.txt"), "settled observation").unwrap();
+    enable_test_spine(&mut h);
+    let cancel = TurnCancellation::default();
+    h.engine
+        .chat_events_cancellable("Check the entry.", &cancel, |event| {
+            if matches!(event, EngineEvent::Provider(ProviderEvent::Thinking { .. })) {
+                cancel.cancel();
+            }
+        })
+        .await
+        .unwrap();
+    let before = h.events();
+    let last = before
+        .iter()
+        .rev()
+        .find(|r| r.kind() == Some("assistant"))
+        .unwrap();
+    assert_eq!(last.get("thinking"), Some(&json!("private fixture")));
+    assert_eq!(last.get("text"), Some(&json!("")));
+    assert_eq!(last.get("interrupted"), Some(&json!(true)));
+    let stopped = before
+        .last()
+        .unwrap()
+        .get("turn_id")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    h.engine.model = "replacement-model".to_owned();
+    h.engine
+        .continue_events_cancellable(stopped, &TurnCancellation::default(), |_| {})
+        .await
+        .unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2]["model"], "replacement-model");
+    let history = requests[2]["messages"].as_array().unwrap();
+    assert!(!requests[2].to_string().contains("private fixture"));
+    assert!(history.iter().any(|m| m["content"] == "Check the entry."));
+    let receipts: Vec<_> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "tool")
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    let (index, receipt) = receipts[0];
+    assert!(receipt["content"]
+        .as_str()
+        .unwrap()
+        .contains("settled observation"));
+    assert_eq!(
+        history[index - 1]["tool_calls"][0]["id"],
+        receipt["tool_call_id"]
+    );
+    assert!(history
+        .iter()
+        .all(|m| m["role"] != "assistant" || m["tool_calls"].is_array()));
+    let after = h.events();
+    assert_eq!(&after[..before.len()], &before);
+    for kind in ["action", "tool_result", "user"] {
+        assert_eq!(after.iter().filter(|r| r.kind() == Some(kind)).count(), 1);
+    }
+    assert!(after
+        .iter()
+        .any(|r| r.get("text") == Some(&json!("Recovered."))));
+}

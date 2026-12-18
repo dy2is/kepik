@@ -111,15 +111,27 @@ impl Conversation {
                                         open,
                                     } => {
                                         user(ui, t, objective);
-                                        disclosure(ui, t, tr("Full assignment"), open, |ui| {
-                                            plain(ui, prompt, ty::body_medium(), 20., t.muted);
-                                        });
+                                        disclosure(
+                                            ui,
+                                            t,
+                                            icon::DRAFT,
+                                            tr("Full assignment"),
+                                            open,
+                                            |ui| {
+                                                plain(ui, prompt, ty::body_medium(), 20., t.muted);
+                                            },
+                                        );
                                     }
-                                    Row::Summary { text, open } => {
-                                        disclosure(ui, t, tr("Reasoning summary"), open, |ui| {
+                                    Row::Summary { text, open } => disclosure(
+                                        ui,
+                                        t,
+                                        icon::PATH,
+                                        tr("Reasoning summary"),
+                                        open,
+                                        |ui| {
                                             prose::answer(ui, t, text);
-                                        })
-                                    }
+                                        },
+                                    ),
                                     Row::Activity(item) => {
                                         let queued = busy && item.status == Status::Pending;
                                         busy |= item.status == Status::Pending;
@@ -152,8 +164,38 @@ impl Conversation {
                                     Row::Error {
                                         text,
                                         chatgpt_usage,
+                                        issue,
+                                        attempts,
+                                        expanded,
                                     } => {
-                                        notice(ui, t.error, icon::WARNING, text);
+                                        if *attempts > 1 {
+                                            let label =
+                                                format!("{text} · {attempts} {}", tr("attempts"));
+                                            notice(ui, t.error, icon::WARNING, &label);
+                                        } else {
+                                            notice(ui, t.error, icon::WARNING, text);
+                                        }
+                                        if let Some(issue) =
+                                            issue.as_deref().filter(|i| i.is_context())
+                                        {
+                                            disclosure(
+                                                ui,
+                                                t,
+                                                icon::INFO,
+                                                tr("Technical details"),
+                                                expanded,
+                                                |ui| {
+                                                    plain(
+                                                        ui,
+                                                        &issue.detail,
+                                                        ty::body_medium(),
+                                                        20.,
+                                                        t.muted,
+                                                    );
+                                                    copy(ui, t, &issue.detail);
+                                                },
+                                            );
+                                        }
                                         if *chatgpt_usage {
                                             ui.hyperlink_to(
                                                 tr("Manage ChatGPT usage"),
@@ -522,7 +564,14 @@ fn action_background(
     state.paint(p, rect, radius, t.primary.gamma_multiply(alpha), t.primary);
 }
 
-fn disclosure(ui: &mut Ui, t: Theme, title: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
+fn disclosure(
+    ui: &mut Ui,
+    t: Theme,
+    glyph: &str,
+    title: &str,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) {
     let font = ty::emphasized(ty::label_large());
     let width = (ui
         .painter()
@@ -550,7 +599,7 @@ fn disclosure(ui: &mut Ui, t: Theme, title: &str, open: &mut bool, add: impl FnO
     p.text(
         pos2(rect.left() + 18., y),
         Align2::CENTER_CENTER,
-        icon::PATH,
+        glyph,
         symbol(20.),
         t.tertiary,
     );

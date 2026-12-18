@@ -669,7 +669,12 @@ async fn engine_responses_usage_limit_ends_once_without_retry_or_commit() {
                     EngineEvent::Error {
                         message,
                         provider_code,
+                        classification,
+                        journal_n,
+                        ..
                     } => {
+                        assert_eq!(*classification, ErrorClassification::RateLimit);
+                        assert!(journal_n.is_some());
                         assert_eq!(provider_code.as_deref(), Some(USAGE_LIMIT));
                         Some(message.as_str())
                     }

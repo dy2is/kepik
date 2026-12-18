@@ -753,6 +753,32 @@
       "removal_condition": "Remove only when an equivalent fail-closed capability policy is engine-owned, tested, and the read-only default is no longer a product safety boundary."
     },
     {
+      "id": "context.interrupted_exchange",
+      "owner": "kepik-core + kepik-daemon + kepik-desktop",
+      "contract": "Give an already requested immediate stop precedence over buffered provider events. Keep partial facts in the journal. Pair tool exchanges before omitting an assistant with no transmissible payload from history and cache accounting. Retain the strict projection check. Preserve terminal error identity across delivery modes and combine only adjacent identical failures of linked retries before dispatch. Play still targets the latest closed turn.",
+      "paths": [
+        "crates/kepik-core/src/memory/pager.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/engine_event.rs",
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-desktop/src/conversation.rs",
+        "crates/kepik-desktop/src/conversation/render.rs"
+      ],
+      "tests": [
+        "engine::tests::continuations::play_after_reasoning_only_stop_keeps_the_receipt_across_a_model_change",
+        "engine::tests_f6a3::journal_only_assistants_never_become_context_breakpoints",
+        "memory::pager::tests::journal_only_assistant_still_separates_tool_exchanges",
+        "wire::tests::terminal_error_has_one_identity_across_live_and_replay",
+        "conversation::tests::identical_failed_resumes_share_a_notice_and_keep_the_latest_play_target",
+        "conversation::tests::interaction::context_notice_keeps_technical_detail_collapsed_and_copies_it_exactly"
+      ],
+      "negative_control": "Omitting the history filter yields DroppedSeat on a reasoning-only stop. Retaining a late result as the receipt of a prior exchange fails the pairing test. independent_or_distinct_failures_are_never_collapsed rejects grouping across a provider request, including requests without IDs.",
+      "cost": "S",
+      "removal_condition": "Retire the filter when history construction guarantees a transmissible payload for every cache candidate and still respects receipt boundaries. Retire presentation grouping when a common incident view preserves per-turn identities and distinct failures."
+    },
+    {
       "id": "context.spine_default",
       "owner": "kepik-core",
       "contract": "The context and memory spine is enabled by default and remains bounded against the flat-history baseline.",

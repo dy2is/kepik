@@ -79,6 +79,27 @@ authorize an account change. Cancellation interrupts backoff. A retry of
 a follow-up request keeps the existing tool results. The engine never
 lengthens a command deadline automatically or changes the chosen model.
 
+## Resuming a stopped stream
+
+An immediate stop can arrive alongside an already buffered provider frame.
+Check the immediate stop first during both setup and streaming, using
+[Tokio's explicit polling order](https://docs.rs/tokio/1.53.3/tokio/macro.select.html#fairness).
+A stop at a message boundary keeps its existing behavior.
+
+The journal can retain partial provider facts even when a stream produced
+no answer. A turn boundary still separates a call from a late receipt.
+Pair exchanges first. Once display fields have been removed, exclude an
+assistant without any payload before computing history costs and cache
+breakpoints. Keep tool calls and empty tool results. The final projection
+still rejects an invalid breakpoint. Play uses the same history on existing
+sessions without rewriting the journal or replaying effects.
+
+A terminal error has one identity in a live stream and on replay. A second
+Play attempt creates its own turn. When it fails identically before a model
+request and adds no other content, the desktop can show one notice with
+an attempt count. The technical diagnostic stays available for copying.
+Play continues from the most recent closed turn.
+
 ## Design references
 
 * [Codex shell environment policy](https://developers.openai.com/codex/config-reference/) separates baseline inheritance, filters and explicit values. Kepik uses a fixed allowlist in MXC.

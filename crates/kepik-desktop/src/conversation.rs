@@ -13,12 +13,43 @@ pub(crate) use agents::Agent;
 #[cfg(test)]
 mod tests;
 
-fn error_notice(event: &Value) -> String {
+fn error_detail(event: &Value) -> Option<&str> {
     // Live frames use "message", durable error rows use "text".
-    let detail = ["message", "error", "text"]
+    ["message", "error", "text"]
         .into_iter()
         .find_map(|key| event[key].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or(tr("The daemon reported an error."));
+}
+
+#[derive(PartialEq)]
+struct TerminalIssue {
+    stage: String,
+    classification: String,
+    provider_code: Option<String>,
+    detail: String,
+}
+
+impl TerminalIssue {
+    fn from_event(event: &Value) -> Option<Self> {
+        if event["terminal"] == false {
+            return None;
+        }
+        Some(Self {
+            stage: event["stage"].as_str()?.into(),
+            classification: event["classification"].as_str()?.into(),
+            provider_code: event["provider_code"].as_str().map(str::to_owned),
+            detail: error_detail(event)?.into(),
+        })
+    }
+
+    fn is_context(&self) -> bool {
+        self.stage == "context_spine"
+            && self.classification == "engine"
+            && self.provider_code.is_none()
+    }
+}
+
+fn error_notice(event: &Value) -> String {
+    let detail = error_detail(event).unwrap_or(tr("The daemon reported an error."));
     let Some(code) = event["provider_code"].as_str() else {
         return match detail {
             "provider stream failed: Responses stream reported an error"
@@ -79,6 +110,7 @@ pub struct Conversation {
     session: String,
     turn: Option<String>,
     turn_start: usize,
+    can_group_retry: bool,
     running: bool,
     ended: bool,
     view_only: bool,
@@ -150,6 +182,9 @@ enum Row {
     Error {
         text: String,
         chatgpt_usage: bool,
+        issue: Option<Box<TerminalIssue>>,
+        attempts: usize,
+        expanded: bool,
     },
 }
 
@@ -747,6 +782,33 @@ impl Conversation {
         }
     }
 
+    /// Two Play attempts are distinct turns. Only combine their presentation
+    /// if the new turn failed before dispatch and added no other content.
+    /// The latest closed turn remains the target of Play.
+    fn group_failed_continuation(&mut self) {
+        if !self.can_group_retry {
+            return;
+        }
+        let (before, current) = self.rows.split_at_mut(self.turn_start);
+        let (
+            Some(Row::Error {
+                issue: Some(prior),
+                attempts,
+                ..
+            }),
+            [Row::Error {
+                issue: Some(next), ..
+            }],
+        ) = (before.last_mut(), current)
+        else {
+            return;
+        };
+        if prior == next {
+            *attempts += 1;
+            self.rows.pop();
+        }
+    }
+
     pub fn frame(&mut self, event: &Value) {
         if self.session.is_empty() || event["session"].as_str() != Some(&self.session) {
             return;
@@ -776,6 +838,12 @@ impl Conversation {
                 self.command_failures = None;
                 self.reveal_command = None;
                 self.summaries.clear();
+                self.can_group_retry = self.resumable
+                    && event["continued_from_turn"].as_str().is_some_and(|id| {
+                        !id.is_empty()
+                            && Some(id) == self.latest_closed_turn()
+                            && Some(id) == self.latest_turn()
+                    });
                 self.turn = turn.map(str::to_owned);
                 self.resumable = false;
                 self.turn_start = self.rows.len();
@@ -793,10 +861,19 @@ impl Conversation {
                 self.pending_gates.remove(gate_id(event));
             }
             "error" => {
+                let issue = TerminalIssue::from_event(event).map(Box::new);
+                let text = if issue.as_deref().is_some_and(TerminalIssue::is_context) {
+                    tr("Could not prepare conversation history").to_owned()
+                } else {
+                    error_notice(event)
+                };
                 self.rows.push(Row::Error {
-                    text: error_notice(event),
+                    text,
                     chatgpt_usage: event["provider_code"] == kepik_types::CHATGPT_USAGE_LIMIT
                         && event["terminal"] != false,
+                    issue,
+                    attempts: 1,
+                    expanded: false,
                 });
                 if event["terminal"] == true {
                     self.running = false;
@@ -838,14 +915,20 @@ impl Conversation {
                         }
                         "budget" => self.rows.push(Row::Note(tr("Turn limit reached").into())),
                         "unverified" => self.rows.push(Row::Note(tr("Kepik could not verify the reported result. Check it before relying on it.").into())),
-                        _ if matches!(self.rows.last(), Some(Row::Error { .. })) => {}
+                        _ if matches!(self.rows[self.turn_start..].last(), Some(Row::Error { .. })) => {}
                         "" => self
                             .rows
                             .push(Row::Note(tr("Turn ended without a reason").into())),
                         other => self.rows.push(Row::Error {
                             text: format!("{} · {other}", tr("Turn ended")),
                             chatgpt_usage: false,
+                            issue: None,
+                            attempts: 1,
+                            expanded: false,
                         }),
+                    }
+                    if reason == "error" {
+                        self.group_failed_continuation();
                     }
                     // This is a local status, never an assistant message or a
                     // claim that any file changed. Legacy child-only activity
@@ -878,6 +961,8 @@ impl Conversation {
                 self.rows.push(row);
             }
             "provider_request" => {
+                // Older requests may have no ID. Dispatch still separates attempts.
+                self.can_group_retry = false;
                 let id = field(event, "request_id");
                 if id.is_empty() || self.requests.insert(id.into()) {
                     self.streaming = None;

@@ -81,6 +81,7 @@ pub(crate) fn event_to_wire(
     sequence: &Mutex<BTreeMap<String, u64>>,
     turn_id: Option<&str>,
 ) -> Option<WireEvent> {
+    let mut error_row = None;
     let (kind, mut payload) = match event {
         EngineEvent::TurnStarted {
             turn_id,
@@ -298,8 +299,13 @@ pub(crate) fn event_to_wire(
         EngineEvent::Error {
             message,
             provider_code,
+            stage,
+            classification,
+            journal_n,
         } => {
-            let mut payload = json!({"message": message, "terminal": true});
+            error_row = journal_n;
+            let mut payload = json!({"message": message, "terminal": true,
+                "stage":stage.as_str(),"classification":classification.as_str()});
             if let Some(code) = provider_code {
                 payload["provider_code"] = json!(code);
             }
@@ -385,7 +391,13 @@ pub(crate) fn event_to_wire(
             return Some(wire);
         }
     }
-    Some(WireEvent::live(session_id, n, kind, payload))
+    let mut wire = WireEvent::live(session_id, n, kind, payload);
+    // A reconnect can replay the error before its delayed live broadcast.
+    // Share its identity without advancing the live consumer's replay cursor.
+    if let Some(row) = error_row {
+        wire.server_event_id = Some(format!("e_journal_{session_id}_{row}"));
+    }
+    Some(wire)
 }
 
 /// F6a4 — the provider attempt that is CURRENT at attach time, projected from
@@ -1725,6 +1737,44 @@ mod tests {
         ];
         let projection = current_context_projection(&valid).unwrap();
         assert_eq!(projection["context_usage"]["input_tokens"], 100);
+    }
+
+    #[test]
+    fn terminal_error_has_one_identity_across_live_and_replay() {
+        use kepik_core::engine_error::{ErrorClassification, ErrorStage};
+
+        let sequence = Mutex::new(BTreeMap::new());
+        let live = event_to_wire(
+            "s",
+            EngineEvent::Error {
+                message: "projection failed".into(),
+                provider_code: None,
+                stage: ErrorStage::ContextSpine,
+                classification: ErrorClassification::Engine,
+                journal_n: Some(57),
+            },
+            &sequence,
+            Some("turn"),
+        )
+        .unwrap();
+        let row = JournalEvent {
+            fields: json!({"n":57,"kind":"error","text":"projection failed",
+                "turn_id":"turn","stage":"context_spine","classification":"engine"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let replay = journal_replay("s", &[row], None, &BTreeSet::new(), true);
+        assert_eq!(live.server_event_id, replay[0].server_event_id);
+        assert!(
+            live.journal_n.is_none(),
+            "a live error cannot advance the replay cursor"
+        );
+        assert_eq!(replay[0].journal_n, Some(57));
+        assert_eq!(live.payload["message"], replay[0].payload["text"]);
+        for key in ["stage", "classification"] {
+            assert_eq!(live.payload[key], replay[0].payload[key]);
+        }
     }
 
     #[test]
