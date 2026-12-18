@@ -2,13 +2,22 @@ name: Windows preview
 on:
   push:
     branches: [main]
-    paths: ['release/preview.txt']
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'release/**'
+      - '!release/preview.txt'
+      - '.github/workflows/preview.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-preview
+  # A retry cannot replace a different push waiting for a runner.
+  group: windows-preview-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -53,7 +62,9 @@ jobs:
         shell: pwsh
         run: |
           try {
-            ./release/New-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview"
+            # run_number remains stable across attempts. Builds 1–4 were manual.
+            $number = [long]$env:GITHUB_RUN_NUMBER + 4
+            ./release/New-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview" -BuildNumber $number
           } catch {
             Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
             throw
@@ -72,6 +83,7 @@ jobs:
           name: windows-preview
           path: ${{ runner.temp }}/preview/*
           if-no-files-found: error
+          overwrite: true
           retention-days: 2
           compression-level: 0
 

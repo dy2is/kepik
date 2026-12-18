@@ -4,7 +4,9 @@ set -euo pipefail
 trap 'echo "::error::Preview publication stopped at line $LINENO"' ERR
 repo=dy2is/kepik
 api="repos/$repo"
-tag=$(<release/preview.txt)
+[[ $GITHUB_RUN_NUMBER =~ ^[1-9][0-9]*$ ]]
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+tag="preview-$version.$((GITHUB_RUN_NUMBER + 4))"
 [[ $GITHUB_REPOSITORY == "$repo" && $GITHUB_REF == refs/heads/main ]]
 [[ $tag =~ ^preview-[0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*$ ]]
 cd preview
@@ -25,7 +27,20 @@ for i in {1..90}; do
     esac
 done
 [[ $status == success ]]
-[[ $(gh api "$api/commits/main" --jq .sha) == "$GITHUB_SHA" ]]
+# Documentation pushes have no preview job of their own. Never publish an
+# older product tree or a commit that is no longer on main. The compare API
+# truncates files at 300, so fail closed rather than trust a partial list.
+require_current_product() {
+    local head
+    head=$(gh api "$api/commits/main" --jq .sha)
+    if [[ $head != "$GITHUB_SHA" ]]; then
+        gh api "$api/compare/$GITHUB_SHA...$head" | jq -e '
+          .status=="ahead" and (.files|type=="array" and length<300) and
+          all(.files[]; .status!="renamed" and
+            (.filename|startswith("docs/") or test("^[^/]+[.]md$")))' >/dev/null
+    fi
+}
+require_current_product
 if gh api "$api/git/ref/tags/$tag" >/dev/null 2>&1; then
     echo "::error::Preview tag already exists"; exit 1
 fi
@@ -41,6 +56,7 @@ for file in "${files[@]}"; do
     jq -e --arg f "$file" --arg d "sha256:$digest" \
       '[.assets[]|select(.name==$f and .state=="uploaded" and .digest==$d)]|length==1' <<< "$draft"
 done
+require_current_product
 gh api "$api/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
 gh api -X PATCH "$api/releases/$id" -F draft=false -F prerelease=true -f make_latest=false \
     | jq -e 'select(.draft==false and .prerelease==true) | .html_url'

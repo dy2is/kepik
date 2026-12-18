@@ -378,18 +378,18 @@ fn action_labels_and_progress_fit_both_languages() {
     for (stage, en, fr) in [
         (
             Stage::Install,
-            concat!("Install v", env!("CARGO_PKG_VERSION")),
-            concat!("Installer v", env!("CARGO_PKG_VERSION")),
+            &format!("Install v{}", kepik_updates::build_version())[..],
+            &format!("Installer v{}", kepik_updates::build_version())[..],
         ),
         (
             Stage::Update,
-            concat!("Update v", env!("CARGO_PKG_VERSION")),
-            concat!("Mettre à jour v", env!("CARGO_PKG_VERSION")),
+            &format!("Update v{}", kepik_updates::build_version())[..],
+            &format!("Mettre à jour v{}", kepik_updates::build_version())[..],
         ),
         (
             Stage::Repair,
-            concat!("Repair v", env!("CARGO_PKG_VERSION")),
-            concat!("Réparer v", env!("CARGO_PKG_VERSION")),
+            &format!("Repair v{}", kepik_updates::build_version())[..],
+            &format!("Réparer v{}", kepik_updates::build_version())[..],
         ),
         (Stage::Current, "Open Kepik", "Ouvrir Kepik"),
         (Stage::Current, "Create shortcuts", "Créer les raccourcis"),

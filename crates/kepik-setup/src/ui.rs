@@ -34,8 +34,8 @@ pub fn show(ctx: &Context, v: &mut View) -> Option<Action> {
                 ui.painter().rect_filled(
                     content,
                     CornerRadius {
-                        nw: 40,
-                        sw: 40,
+                        nw: shape::XXL,
+                        sw: shape::XXL,
                         ne: 0,
                         se: 0,
                     },
@@ -156,9 +156,9 @@ fn segments(
         let k = Spring::FastEffects.sample(ui.ctx(), b.id.with("checked"), on, t.motion);
         let radius = shape::connected(i == 0, i == 1, track.height(), k, state.press);
         let (fill, ink, focus) = if on {
-            (t.primary, t.on_primary, t.on_primary)
+            (t.accent, t.on_accent, t.on_accent)
         } else {
-            (t.high, t.text, t.primary)
+            (t.container, t.text, t.primary)
         };
         p.rect_filled(b.rect, radius, fill);
         state.paint(p, b.rect, radius, ink, focus);
@@ -185,10 +185,10 @@ fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
     let t = v.theme;
     let bar = Rect::from_min_size(bounds.min, vec2(bounds.width(), 56.));
     let languages = [("EN", "English"), ("FR", "Français")];
-    let width = pair_width(ui, languages);
+    let width = pair_width(ui, languages).max(110.);
     let track = Rect::from_center_size(
         bar.right_center() - vec2(116. + width * 0.5, 0.),
-        vec2(width, 40.),
+        vec2(width, 48.),
     );
     let drag = Rect::from_min_max(bar.min, pos2(track.left() - 12., bar.bottom()));
     let title = ui.interact(drag, ui.id().with("drag"), Sense::drag());
@@ -213,17 +213,35 @@ fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
     }
     segments(ui, t, track, languages, &mut v.fr);
     let busy = matches!(v.stage, Stage::Working(_) | Stage::Downloading(_));
-    let controls = Rect::from_center_size(bar.right_center() - vec2(54., 0.), vec2(88., 40.));
+    let controls = Rect::from_center_size(bar.right_center() - vec2(54., 0.), vec2(100., 48.));
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(controls)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            if crate::design::icon(ui, t, ic::MINUS, tr(v.fr, "Minimize", "Réduire")).clicked() {
+            ui.spacing_mut().item_spacing.x = 4.;
+            if crate::design::icon_button(
+                ui,
+                t,
+                ic::MINUS,
+                tr(v.fr, "Minimize", "Réduire"),
+                Kind::Plain,
+                Vec2::splat(48.),
+            )
+            .clicked()
+            {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
             }
             ui.add_enabled_ui(!busy, |ui| {
-                crate::design::icon(ui, t, ic::X, tr(v.fr, "Close", "Fermer")).clicked()
+                crate::design::icon_button(
+                    ui,
+                    t,
+                    ic::X,
+                    tr(v.fr, "Close", "Fermer"),
+                    Kind::Plain,
+                    Vec2::splat(48.),
+                )
+                .clicked()
             })
             .inner
         },
@@ -241,18 +259,18 @@ fn heading(ui: &mut Ui, v: &View) {
         ),
         Install => (
             tr(fr, "Install Kepik", "Installer Kepik"),
-            tr(fr, "Install the desktop app and command-line tools for this Windows account.",
-                "Installez l’application et les outils en ligne de commande pour ce compte Windows."),
+            tr(fr, "Add the desktop app and command-line tools to your Windows account.",
+                "Ajoutez l’application et les outils en ligne de commande à votre compte Windows."),
         ),
         Update => (
             tr(fr, "Update Kepik", "Mettre à jour Kepik"),
             tr(fr, "Close Kepik before updating. Your settings and conversations will stay in place.",
-                "Fermez Kepik avant la mise à jour. Vos réglages et conversations seront conservés."),
+                "Fermez Kepik avant la mise à jour. Vous garderez vos réglages et conversations."),
         ),
         Repair => (
             tr(fr, "Repair Kepik", "Réparer Kepik"),
             tr(fr, "Close Kepik to restore missing or changed files. Your settings and conversations will stay in place.",
-                "Fermez Kepik pour restaurer les fichiers manquants ou modifiés. Vos réglages et conversations seront conservés."),
+                "Fermez Kepik pour restaurer les fichiers. Vos réglages et conversations seront conservés."),
         ),
         Current => (
             tr(fr, "Kepik is installed", "Kepik installé"),
@@ -290,11 +308,35 @@ fn heading(ui: &mut Ui, v: &View) {
         _ => (ic::WINDOWS_LOGO, t.primary),
     };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(glyph).font(symbol(19.)).color(ink));
+        let (badge, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
+        let (fill, foreground) = if ink == t.error {
+            (t.error_container, t.on_error_container)
+        } else {
+            (t.primary_container, t.on_primary_container)
+        };
+        ui.painter().rect_filled(
+            badge,
+            CornerRadius {
+                nw: 13,
+                ne: 13,
+                sw: 13,
+                se: 4,
+            },
+            fill,
+        );
+        ui.painter().text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            symbol(20.),
+            foreground,
+        );
         let local = tr(fr, "Local package", "Version locale");
-        let version = env!("CARGO_PKG_VERSION");
+        let version = kepik_updates::build_version();
         let units = tr(fr, "MB", "Mo");
-        let summary = if matches!(v.stage, Downloading(_)) {
+        let summary = if matches!(v.stage, Incomplete) {
+            tr(fr, "Incomplete package", "Installation incomplète").to_owned()
+        } else if matches!(v.stage, Downloading(_)) {
             match &v.online {
                 Online::Ahead(version) | Online::Newer(version) => {
                     format!("GitHub    ·    {version}")
@@ -315,6 +357,7 @@ fn heading(ui: &mut Ui, v: &View) {
         ui.label(RichText::new(shown).font(bold(14.)).color(ink))
             .on_hover_text(summary);
     });
+    ui.add_space(6.);
     let natural = ui
         .painter()
         .layout_no_wrap(title.into(), bold(39.), t.text)
@@ -382,16 +425,18 @@ fn folder(ui: &mut Ui, v: &View) -> bool {
         response
     };
     let p = ui.painter();
-    let hot = editable && (b.hovered() || b.has_focus());
-    let amount = ui.ctx().animate_bool(b.id, hot);
-    p.rect_filled(r, (20. - 6. * amount) as u8, t.container);
-    p.rect_filled(
-        r,
-        (20. - 6. * amount) as u8,
-        t.primary.gamma_multiply(0.06 * amount),
-    );
-    if b.has_focus() {
-        p.rect_stroke(r, 14, Stroke::new(2.0f32, t.primary), StrokeKind::Inside);
+    let state = Interaction::sample(&b, t);
+    let joined = has_shortcut(v.stage);
+    let radius = shape::list(true, !joined, state.hover, state.press);
+    p.rect_filled(r, radius, t.container);
+    ui.ctx().accesskit_node_builder(b.id, |node| {
+        node.set_description(format!("{label} · {path}"));
+    });
+    if editable {
+        state.paint(p, r, radius, t.text, t.primary);
+        if b.gained_focus() {
+            b.scroll_to_me(None);
+        }
     }
     let left = r.left_center();
     p.text(
@@ -513,7 +558,7 @@ fn releases(ui: &mut Ui, v: &mut View) -> bool {
         .layout(channel.into(), type_scale::title_medium(), t.text, width);
     let stacked = title.size().x + 16. + pair > width;
     let extra = if stacked { title.size().y + 8. } else { 0. };
-    let (row, response) = ui.allocate_exact_size(vec2(width, 40. + extra), Sense::hover());
+    let (row, response) = ui.allocate_exact_size(vec2(width, 48. + extra), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, channel));
     let start = if stacked {
         row.min
@@ -533,7 +578,7 @@ fn releases(ui: &mut Ui, v: &mut View) -> bool {
         row.max,
     );
     let changed = segments(ui, t, track, labels, &mut v.nightly);
-    ui.add_space(6.);
+    ui.add_space(shape::GAP);
     // The parent starts the new query after this frame. Never offer the previous
     // channel's download against a newly selected channel.
     let online = if changed {
@@ -626,13 +671,13 @@ fn releases(ui: &mut Ui, v: &mut View) -> bool {
                 ic::ARROW_SQUARE_OUT,
                 &label,
                 Kind::Tonal,
-                vec2(ui.available_width(), 42.),
+                vec2(ui.available_width(), 48.),
             )
             .on_hover_text(format!("{tip}\n{version}"))
             .clicked();
         }
     };
-    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
     let p = ui.painter();
     p.text(
         row.left_center() + vec2(10., 0.),
@@ -650,8 +695,16 @@ fn releases(ui: &mut Ui, v: &mut View) -> bool {
         font,
         ink,
     );
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &status));
     response.on_hover_text(status);
     false
+}
+
+fn has_shortcut(stage: Stage) -> bool {
+    matches!(
+        stage,
+        Stage::Install | Stage::Repair | Stage::Update | Stage::Current
+    )
 }
 
 fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
@@ -706,7 +759,11 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
     if folder(ui, v) {
         return Some(Action::Browse);
     }
-    ui.add_space(12.);
+    ui.add_space(if has_shortcut(v.stage) {
+        shape::GAP
+    } else {
+        12.
+    });
     match v.stage {
         Checking => {
             if t.motion {
@@ -722,16 +779,22 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
         }
         Incomplete | Error | Finished => {}
         _ => {
-            toggle(
-                ui,
-                t,
-                &mut v.desktop,
-                tr(
-                    fr,
-                    "Create a desktop shortcut",
-                    "Créer un raccourci sur le Bureau",
-                ),
-            );
+            Frame::NONE
+                .fill(t.container)
+                .corner_radius(shape::list(false, true, 0., 0.))
+                .inner_margin(Margin::symmetric(16, 4))
+                .show(ui, |ui| {
+                    toggle(
+                        ui,
+                        t,
+                        &mut v.desktop,
+                        tr(
+                            fr,
+                            "Create a desktop shortcut",
+                            "Créer un raccourci sur le Bureau",
+                        ),
+                    );
+                });
         }
     }
     gap(ui, height - 92.);
@@ -760,10 +823,36 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
         Incomplete | Checking | Working(_) | Downloading(_) => unreachable!(),
     };
     let label = if matches!(v.stage, Install | Update | Repair) {
-        format!("{label} v{}", env!("CARGO_PKG_VERSION"))
+        format!("{label} v{}", kepik_updates::build_version())
     } else {
         label.to_owned()
     };
+    if v.stage == Current && ui.available_width() < 390. {
+        let secondary = tr(fr, "Create shortcuts", "Créer les raccourcis");
+        if control(
+            ui,
+            t,
+            "",
+            secondary,
+            Kind::Tonal,
+            vec2(ui.available_width(), 48.),
+        )
+        .clicked()
+        {
+            return Some(Action::Apply);
+        }
+        ui.add_space(8.);
+        return control(
+            ui,
+            t,
+            glyph,
+            &label,
+            Kind::Primary,
+            vec2(ui.available_width(), 56.),
+        )
+        .clicked()
+        .then_some(action);
+    }
     ui.horizontal(|ui| {
         if v.stage == Current {
             let secondary = tr(fr, "Create shortcuts", "Créer les raccourcis");

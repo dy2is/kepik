@@ -7,7 +7,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::path::{Component, Path};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = kepik_updates::build_version();
 const MARKER: &str = ".kepik-version";
 const LOCK: &str = ".kepik-setup.lock";
 
@@ -40,6 +40,20 @@ pub fn installed_version(target: &Path) -> io::Result<Option<Version>> {
 }
 
 pub fn verify_source(source: &Path) -> io::Result<()> {
+    if !crate::EMBEDDED.is_empty() {
+        if crate::EMBEDDED.len() != NAMES.len()
+            || PACKAGE.len() != NAMES.len()
+            || crate::EMBEDDED
+                .iter()
+                .zip(PACKAGE)
+                .any(|(bytes, &(len, hash))| {
+                    bytes.len() as u64 != len || format!("{:x}", Sha256::digest(bytes)) != hash
+                })
+        {
+            return Err(invalid("Invalid embedded preview"));
+        }
+        return Ok(());
+    }
     Package(PACKAGE).verify(source)
 }
 
@@ -49,7 +63,7 @@ pub fn apply(
     expected_mode: Mode,
     progress: impl FnMut(f32),
 ) -> io::Result<()> {
-    Package(PACKAGE).apply(source, target, expected_mode, progress)
+    Package(PACKAGE).apply_from(source, target, expected_mode, progress, crate::EMBEDDED)
 }
 
 #[derive(Debug)]
@@ -193,7 +207,21 @@ impl Package<'_> {
         self.check_pins()?;
         // Changing channels never authorizes a downgrade. SemVer ignores build
         // metadata but orders numeric nightly identifiers numerically.
-        let version = installed_version(target)?.map(|v| v.cmp_precedence(release));
+        let version = installed_version(target)?.map(|v| {
+            let build = |value: &Version| {
+                value
+                    .build
+                    .as_str()
+                    .strip_prefix("preview.")?
+                    .parse::<u64>()
+                    .ok()
+            };
+            v.cmp_precedence(release)
+                .then_with(|| match (build(&v), build(release)) {
+                    (Some(old), Some(new)) => old.cmp(&new),
+                    _ => Ordering::Equal,
+                })
+        });
         if version == Some(Ordering::Greater) {
             return Err(Error::new(ErrorKind::InvalidData, Failure::Newer));
         }
@@ -214,15 +242,31 @@ impl Package<'_> {
         })
     }
 
+    #[cfg(test)]
     fn apply(
         &self,
         source: &Path,
         target: &Path,
         expected: Mode,
+        progress: impl FnMut(f32),
+    ) -> io::Result<()> {
+        self.apply_from(source, target, expected, progress, &[])
+    }
+
+    fn apply_from(
+        &self,
+        source: &Path,
+        target: &Path,
+        expected: Mode,
         mut progress: impl FnMut(f32),
+        embedded: &[&[u8]],
     ) -> io::Result<()> {
         self.check_pins()?;
-        check_directory(source)?;
+        if embedded.is_empty() {
+            check_directory(source)?;
+        } else if embedded.len() != NAMES.len() {
+            return Err(invalid("Incomplete preview"));
+        }
         check_directory(target)?;
         fs::create_dir_all(target)?;
         check_directory(target)?;
@@ -240,17 +284,21 @@ impl Package<'_> {
                 .tempdir_in(target)?;
             let total = self.0.iter().map(|pin| pin.0).sum::<u64>();
             let mut copied = 0;
-            for (name, &(length, _)) in NAMES.into_iter().zip(self.0) {
-                check_directory(source)?;
+            for (index, (name, &(length, _))) in NAMES.into_iter().zip(self.0).enumerate() {
                 check_directory(stage.path())?;
-                let path = source.join(name);
-                if file_info(&path)?.is_none() {
-                    return Err(Error::new(ErrorKind::NotFound, name));
-                }
-                let mut src = File::open(path)?.take(length + 1);
                 let mut dst = File::create_new(stage.path().join(name))?;
-                if io::copy(&mut src, &mut dst)? != length {
-                    return Err(invalid("Unexpected setup file length"));
+                if let Some(bytes) = embedded.get(index) {
+                    dst.write_all(bytes)?;
+                } else {
+                    check_directory(source)?;
+                    let path = source.join(name);
+                    if file_info(&path)?.is_none() {
+                        return Err(Error::new(ErrorKind::NotFound, name));
+                    }
+                    let mut src = File::open(path)?.take(length + 1);
+                    if io::copy(&mut src, &mut dst)? != length {
+                        return Err(invalid("Unexpected setup file length"));
+                    }
                 }
                 dst.sync_all()?;
                 copied += length;

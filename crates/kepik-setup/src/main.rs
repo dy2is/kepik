@@ -235,7 +235,8 @@ fn run(task: Task, target: &Path, mut progress: impl FnMut(f32)) -> Result<Event
         Task::Check => {
             install::verify_source(&source).map_err(|_| Problem::Package)?;
             install::check_directory(target).map_err(Problem::from_io)?;
-            if target.try_exists().map_err(Problem::from_io)?
+            if EMBEDDED.is_empty()
+                && target.try_exists().map_err(Problem::from_io)?
                 && fs::canonicalize(target).map_err(Problem::from_io)?
                     == fs::canonicalize(&source).map_err(Problem::from_io)?
             {

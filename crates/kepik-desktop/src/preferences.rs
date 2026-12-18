@@ -507,7 +507,7 @@ impl Desktop {
         if cfg!(windows) {
             heading(ui, t, ic::DOWNLOAD_SIMPLE, tr("Kepik updates"));
             group(ui, t, |ui| {
-                ui.label(format!("Kepik v{}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("Kepik v{}", kepik_updates::build_version()));
                 self.updates.settings(ui, t, &mut self.prefs.channel);
             });
             ui.add_space(12.);

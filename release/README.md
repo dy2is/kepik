@@ -1,8 +1,12 @@
 # Windows x64 releases
 
-## Manual previews
+## Automatic Windows previews
 
-The [preview workflow](../.github/workflows/preview.yml) publishes only **Pre-release** entries, separate from the signed update channels. Change `release/preview.txt` on main to a fresh `preview-X.Y.Z.N` matching the workspace version to request one. The Windows job tests setup, verifies the ZIP and scans all binaries with Defender. An isolated job signs provenance through GitHub. Publication requires independent workspace checks, verified attestations bound to this workflow and commit, and matching GitHub asset digests. A failure can leave an unpublished draft. Never promote it manually.
+A product push to `main` starts the [preview workflow](../.github/workflows/preview.yml). Local edits and commits alone do not reach GitHub. Each successful publication creates a **Pre-release** with the exact source commit and leaves signed update channels unchanged. Documentation-only changes under `docs/` or in root Markdown files do not trigger builds.
+
+The tag is `preview-X.Y.Z.N`. Cargo supplies the shared workspace version and N is the workflow run number plus four, reserving the original manual numbers. A rerun keeps its number and cannot overwrite a published tag. Failed and superseded builds can leave gaps. The old `release/preview.txt` is historical only. For a local Windows rehearsal from the repository root, run `./release/New-WindowsPreview.ps1 -Directory C:\Temp\kepik-preview -BuildNumber 5` with a fresh directory. This exports `KEPIK_PREVIEW_BUILD` to Cargo for the application, setup and tests. It never publishes.
+
+The Windows job tests setup, verifies the ZIP and scans all binaries with Defender. An isolated job signs provenance through GitHub. Publication requires independent workspace checks, verified attestations bound to this workflow and commit, and matching GitHub asset digests. A failure can leave an unpublished draft. Never promote it manually.
 
 See [installation and verification](preview.md). Windows may warn about an unknown publisher. The GitHub signature verifies where the files came from. It does not confer Windows publisher trust.
 

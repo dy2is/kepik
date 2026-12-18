@@ -47,6 +47,12 @@ impl Release {
     }
 }
 
+/// Keep signed channel comparisons on the package version. Manual Windows
+/// previews carry a separate monotonically increasing build identifier.
+pub const fn build_version() -> &'static str {
+    env!("KEPIK_DISPLAY_VERSION")
+}
+
 pub fn version() -> Version {
     Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version")
 }

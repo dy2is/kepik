@@ -300,6 +300,7 @@ fn stable_and_nightly_follow_semver_without_cross_channel_downgrades() {
     let nightly = "0.7.0-nightly.20261214.1";
     for (older, newer) in [
         ("0.6.0", nightly),
+        ("0.6.0+preview.9", "0.6.0+preview.10"),
         (nightly, "0.7.0"),
         ("0.7.0-nightly.20261214.9", "0.7.0-nightly.20261214.10"),
         ("0.7.0-nightly.20261214.10", "0.7.0-nightly.20261215.1"),
@@ -310,5 +311,45 @@ fn stable_and_nightly_follow_semver_without_cross_channel_downgrades() {
     assert_eq!(
         inspect("0.7.0-nightly.20261214.1+windows", nightly).unwrap(),
         Mode::Repair
+    );
+}
+
+#[test]
+fn standalone_preview_checks_bytes_before_publishing() {
+    let f = Fixture::new();
+    let pins = f.pins();
+    let package = Package(&pins);
+    let absent = f.source.join("absent");
+    let mut bytes = [CONTENT; 4];
+    bytes[1] = b"MZinvalid fixture";
+    assert!(package
+        .apply_from(&absent, &f.target, Mode::Install, |_| {}, &bytes)
+        .is_err());
+    assert!(!f.target.join(NAMES[0]).exists());
+    bytes[1] = CONTENT;
+    package
+        .apply_from(&absent, &f.target, Mode::Install, |_| {}, &bytes)
+        .unwrap();
+    assert_eq!(f.inspect().unwrap(), Mode::Current);
+}
+
+#[test]
+fn full_preview_installs_offline_and_repairs_without_sibling_files() {
+    if crate::EMBEDDED.is_empty() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let absent = root.path().join("no-app");
+    let target = root.path().join("Kepik");
+    verify_source(&absent).unwrap();
+    apply(&absent, &target, Mode::Install, |_| {}).unwrap();
+    assert_eq!(inspect(&target).unwrap(), Mode::Current);
+    fs::write(target.join(NAMES[0]), b"damaged").unwrap();
+    assert_eq!(inspect(&target).unwrap(), Mode::Repair);
+    apply(&absent, &target, Mode::Repair, |_| {}).unwrap();
+    assert_eq!(inspect(&target).unwrap(), Mode::Current);
+    assert_eq!(
+        installed_version(&target).unwrap().unwrap().to_string(),
+        VERSION
     );
 }

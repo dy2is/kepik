@@ -10,7 +10,7 @@
 
 A personal agent harness written in Rust — daemon-first, journaled, receipt-verified, anti-slop, with a Material 3 Expressive terminal client for **Windows** and **Linux / WSL**.
 
-**[Windows x64 previews on GitHub](https://github.com/dy2is/kepik/releases)** · Download **Kepik-windows-x64.zip** and extract it before running **KepikSetup.exe**. Manual previews have GitHub provenance and no Windows publisher signature. [Verification and installation](release/README.md)
+**[Windows x64 previews on GitHub](https://github.com/dy2is/kepik/releases)** · Download the standalone **KepikSetup.exe** from a new preview. Older previews through build 4 require the full ZIP. Previews have GitHub provenance and no Windows publisher signature. [Verification and installation](release/README.md)
 
 ## Highlights
 

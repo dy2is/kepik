@@ -1,15 +1,20 @@
 #Requires -Version 7.4
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Directory)
+param(
+    [Parameter(Mandatory)][string]$Directory,
+    [Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]*$')][string]$BuildNumber
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $env:CARGO_TERM_COLOR = 'never'
-$tag = (Get-Content -Raw "$PSScriptRoot/preview.txt").Trim()
+$env:KEPIK_PREVIEW_BUILD = $BuildNumber
 $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
-if ($LASTEXITCODE -or $tag -cnotmatch '^preview-(\d+\.\d+\.\d+)\.[1-9]\d*$' -or
-    @($metadata.packages.version | Where-Object { $_ -cne $Matches[1] }).Count) {
-    throw 'Preview tag must match the workspace version and include a positive build number.'
+if ($LASTEXITCODE) { throw 'Cannot read workspace metadata.' }
+$versions = @($metadata.packages.version | Sort-Object -Unique)
+if ($versions.Count -ne 1 -or $versions[0] -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    throw 'Preview builds require one shared X.Y.Z workspace version.'
 }
+Write-Host "Building preview-$($versions[0]).$BuildNumber"
 if ($env:KEPIK_RELEASE_CERT_SHA256 -or $env:KEPIK_SETUP_SOURCE) {
     throw 'Expected a fresh preview build environment.'
 }

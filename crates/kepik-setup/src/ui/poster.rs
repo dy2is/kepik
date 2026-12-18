@@ -23,74 +23,70 @@ impl Poster {
         ));
     }
 
-    fn sky(&self) {
-        let mut mesh = Mesh::default();
-        for (i, (y, c)) in [
-            (0., "#212040"),
-            (83., "#433D78"),
-            (144., "#955D95"),
-            (201., "#F4897B"),
-            (253., "#FFBD7C"),
-            (353., "#DC7C85"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            mesh.colored_vertex(self.at(0., y), hex(c));
-            mesh.colored_vertex(self.at(420., y), hex(c));
-            if i > 0 {
-                let n = 2 * i as u32;
-                mesh.add_triangle(n - 2, n - 1, n);
-                mesh.add_triangle(n - 1, n + 1, n);
+    // A soft scalloped sun in daylight, a halo and crescent after dark.
+    // Keep the horizon fixed when the system changes appearance.
+    fn sky(&self, t: Theme) {
+        let p = &self.p;
+        let scale = (self.frame.width() / 360.).min(self.frame.height() / 520.);
+        let sky = if t.dark {
+            hex("#252243")
+        } else {
+            t.primary_container
+        };
+        let light = if t.dark {
+            hex("#FFE7B3")
+        } else {
+            hex("#FFAE45")
+        };
+        let ink = if t.dark {
+            hex("#FFEBD2")
+        } else {
+            t.on_primary_container
+        };
+        p.rect_filled(self.frame.expand2(vec2(56., 0.)), 0, sky);
+        let sun = self.at(217., 157.);
+        let unit = 60. * scale;
+        if t.dark {
+            for (r, alpha) in [(1.48, 10), (1.22, 18)] {
+                p.circle_filled(
+                    sun,
+                    unit * r,
+                    Color32::from_rgba_unmultiplied(255, 230, 167, alpha),
+                );
             }
+            p.circle_filled(sun, unit, light);
+            p.circle_filled(sun + vec2(0.38, -0.32) * unit, unit * 0.86, sky);
+        } else {
+            for i in 0..12 {
+                let v = Vec2::angled(std::f32::consts::TAU * i as f32 / 12.);
+                p.circle_filled(sun + v * (unit * 0.82), unit * 0.31, light);
+            }
+            p.circle_filled(sun, unit * 0.94, light);
+            p.circle_filled(sun, unit * 0.76, hex("#FFDC85"));
         }
-        self.p.add(mesh);
-
-        let unit = self.frame.width().min(self.frame.height()) / 360.;
         for (x, y, r) in [
-            (38., 92., 1.),
-            (73., 134., 1.4),
-            (108., 82., 4.),
-            (122., 112., 0.9),
-            (148., 35., 1.4),
-            (174., 68., 1.),
-            (206., 46., 4.7),
-            (245., 66., 1.1),
-            (284., 31., 1.),
-            (301., 99., 6.),
-            (323., 55., 1.6),
-            (351., 77., 0.9),
-            (274., 132., 1.),
-            (47., 154., 4.6),
-            (180., 95., 1.3),
+            (46., 140., 7.),
+            (104., 88., 4.),
+            (147., 112., 6.),
+            (242., 49., 5.),
+            (304., 94., 9.),
+            (316., 117., 3.),
         ] {
-            let cream = hex("#FFEECF");
-            if r < 2. {
-                self.p.circle_filled(self.at(x, y), r * unit, cream);
-            } else {
-                for (w, h) in [(0.23 * r, r), (r * 0.85, 0.23 * r)] {
-                    self.polygon(&[(x - w, y), (x, y - h), (x + w, y), (x, y + h)], cream);
-                }
+            for (w, h) in [(0.23 * r, r), (r * 0.85, 0.23 * r)] {
+                self.polygon(&[(x - w, y), (x, y - h), (x + w, y), (x, y + h)], ink);
             }
         }
-        let moon = self.at(212., 169.);
-        for (r, alpha) in [(76., 12), (64., 24), (53., 255)] {
-            self.p.circle_filled(
-                moon,
-                r * unit,
-                Color32::from_rgba_unmultiplied(255, 230, 167, alpha),
-            );
-        }
-        for (x, y, w, h) in [
-            (20., 177., 78., 3.),
-            (69., 184., 109., 4.),
-            (219., 197., 64., 3.),
-            (261., 152., 65., 2.),
+        let cloud = if t.dark { hex("#60537F") } else { t.surface };
+        for (x, y, width) in [
+            (23., 174., 118.),
+            (79., 162., 41.),
+            (229., 184., 93.),
+            (282., 145., 64.),
         ] {
-            self.p.rect_filled(
-                Rect::from_min_max(self.at(x, y), self.at(x + w, y + h)),
-                4,
-                hex("#FFB68D"),
+            p.rect_filled(
+                Rect::from_min_max(self.at(x, y), self.at(x + width, y + 8.)),
+                20,
+                cloud,
             );
         }
     }
@@ -343,18 +339,22 @@ pub(super) fn paint(ui: &mut Ui, frame: Rect, t: Theme) {
         p: ui.painter_at(frame.expand2(vec2(60., 0.))),
         frame,
     };
-    poster.sky();
+    poster.sky(t);
     poster.valley();
     poster.meadow();
     poster.p.text(
         poster.at(30., 39.),
         Align2::LEFT_CENTER,
         "Kepik",
-        bold(29.),
-        hex("#FFF6EB"),
+        bold(34.),
+        if t.dark {
+            hex("#FFF6EB")
+        } else {
+            t.on_primary_container
+        },
     );
     let scale = (frame.width() / 360.).min(frame.height() / 520.);
-    let size = 1.38 * scale;
+    let size = 1.49 * scale;
     let feet = poster.at(178., 422.);
     illustration::mascot(ui, feet - vec2(0., 44. * size), size, t, true, false);
     for (x, y, r) in [
