@@ -89,6 +89,10 @@ pub(crate) enum SessionActorCommand {
         effort: String,
         response: oneshot::Sender<io::Result<Value>>,
     },
+    SetPermissionMode {
+        mode: String,
+        response: oneshot::Sender<io::Result<Value>>,
+    },
     SetModel {
         model: String,
         provider: Option<String>,
@@ -1085,6 +1089,10 @@ impl SessionActor {
                     let result = self.set_effort(effort);
                     let _ = response.send(result);
                 }
+                SessionActorCommand::SetPermissionMode { mode, response } => {
+                    let result = self.set_permission_mode(mode);
+                    let _ = response.send(result);
+                }
                 SessionActorCommand::SetModel {
                     model,
                     provider,
@@ -1553,6 +1561,21 @@ impl SessionActor {
             &self.session_id,
             self.daemon.next_event_n(&self.session_id),
             "reasoning",
+            state.clone(),
+        ));
+        Ok(state)
+    }
+
+    fn set_permission_mode(&mut self, mode: String) -> io::Result<Value> {
+        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
+        let mut meta = journal.meta();
+        meta.insert("permission_mode".into(), json!(mode));
+        let state = self.daemon.permissions_state(&self.session_id, &meta);
+        journal.emit("meta", json!({"permission_mode": mode}))?;
+        self.daemon.publish_live(WireEvent::live(
+            &self.session_id,
+            self.daemon.next_event_n(&self.session_id),
+            "permissions",
             state.clone(),
         ));
         Ok(state)

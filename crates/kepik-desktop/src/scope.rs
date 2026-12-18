@@ -268,6 +268,10 @@ impl Desktop {
             .into();
         self.custom_route = snapshot["custom_provider_id"].as_str().map(str::to_owned);
         self.effort = effort::Effort::from_snapshot(&snapshot["reasoning"]);
+        self.permissions = permissions::SessionPermissions::from_snapshot(
+            &snapshot["permissions"],
+            self.prefs.permission_mode,
+        );
         self.threads.attached(&self.session);
         self.conversation.attach(snapshot);
         self.reconcile_follow_up(snapshot);
@@ -454,6 +458,8 @@ impl Desktop {
         self.route.clear();
         self.custom_route = None;
         self.effort = Default::default();
+        self.permissions =
+            permissions::SessionPermissions::with_default(self.prefs.permission_mode);
         self.conversation = Default::default();
         self.threads = Default::default();
         self.review = None;
@@ -478,6 +484,8 @@ impl Desktop {
         self.capabilities_report = None;
         self.sessions.clear();
         self.effort = Default::default();
+        self.permissions =
+            permissions::SessionPermissions::with_default(self.prefs.permission_mode);
         self.submitting = None;
         self.opening = None;
         self.send_on_attach = false;

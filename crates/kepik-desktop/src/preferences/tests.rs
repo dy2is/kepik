@@ -71,6 +71,7 @@ fn access_panel_preserves_inherited_values_until_a_real_click() {
         Preferences::default(),
     );
     app.online = true;
+    app.advanced_access_open = true;
     app.capabilities_report = Some(json!({
         "effects_posture":"project", "subagents_enabled":false, "context_spine":false,
         "sandbox":{"available":true, "network":"full","command_root":"project","kind":"windows_mxc"}
@@ -95,7 +96,7 @@ fn access_panel_preserves_inherited_values_until_a_real_click() {
         let (id, network) = tree
             .nodes
             .iter()
-            .find(|(_, n)| n.label() == Some(tr("Allow commands full network access")))
+            .find(|(_, n)| n.label() == Some(tr("Allow network access in Auto mode")))
             .unwrap();
         if frame <= 1 {
             assert_eq!(network.toggled(), Some(Toggled::True));

@@ -19,6 +19,7 @@ mod keys;
 mod library;
 mod models;
 mod panels;
+mod permissions;
 mod recovery;
 mod review;
 mod scope;
@@ -152,6 +153,8 @@ struct Desktop {
     from_picker: bool,
     sheet: keys::Sheet,
     effort: effort::Effort,
+    permissions: permissions::SessionPermissions,
+    advanced_access_open: bool,
     importing: Option<spaces::Import>,
     error: String,
     review: Option<review::Review>,
@@ -280,6 +283,8 @@ impl Desktop {
             from_picker: false,
             sheet: Default::default(),
             effort: Default::default(),
+            permissions: permissions::SessionPermissions::with_default(prefs.permission_mode),
+            advanced_access_open: false,
             importing: None,
             error: String::new(),
             review: None,
@@ -716,7 +721,11 @@ impl Desktop {
             return;
         }
         if method == "reasoning" {
-            self.effort_reply(id, result);
+            if self.permissions.pending == Some(id) {
+                self.permissions_reply(id, result);
+            } else {
+                self.effort_reply(id, result);
+            }
             return;
         }
         if method == "models" {
@@ -938,6 +947,15 @@ impl Desktop {
                         && self.effort.pending.is_none()
                     {
                         self.effort = effort::Effort::from_snapshot(&value);
+                    }
+                    if value["event"] == "permissions"
+                        && value["session_id"] == self.session
+                        && self.permissions.pending.is_none()
+                    {
+                        self.permissions = permissions::SessionPermissions::from_snapshot(
+                            &value,
+                            self.prefs.permission_mode,
+                        );
                     }
                     let busy = self.conversation.busy();
                     self.conversation.frame(&value);

@@ -37,7 +37,7 @@ pub(super) fn translate(label: &str) -> &str {
     }
 }
 
-fn french(label: &str) -> &str {
+pub(crate) fn french(label: &str) -> &str {
     match label {
         "Read individual model details" => "Lire les fiches des modèles",
         "Reads up to 24 extra model pages per check. No prompts are sent." => "Jusqu’à 24 fiches supplémentaires par actualisation. Aucun message envoyé.",
@@ -670,6 +670,24 @@ fn french(label: &str) -> &str {
         "The conversation changed. Review your draft before sending it again." => "La conversation a changé. Vérifiez votre brouillon avant de le renvoyer.",
         "Cancel override" => "Annuler l’outrepassement",
         "Access and sandbox" => "Accès et bac à sable",
+        "Permissions" => "Permissions",
+        "Ask" => "Demander",
+        "Auto" => "Auto",
+        "Full access" => "Accès complet",
+        "Full" => "Complet",
+        "Ask before workspace edits, writes, and commands." => "Demander confirmation avant les modifications de fichiers et les commandes.",
+        "Run workspace edits and sandboxed commands automatically; ask before crossing the sandbox." => "Exécuter automatiquement les modifications dans le projet et les commandes isolées ; demander avant de dépasser le bac à sable.",
+        "Direct host execution and full file access without container friction." => "Exécution directe sur l’hôte et accès complet aux fichiers sans friction de conteneur.",
+        "Default mode for new conversations. You can override it per chat in the composer." => "Mode par défaut pour les nouvelles conversations. Modifiable par discussion dans la barre de saisie.",
+        "Advanced" => "Avancé",
+        "Allow network access in Auto mode" => "Autoriser le réseau en mode Auto",
+        "Allow reading files outside the project" => "Autoriser la lecture de fichiers hors du projet",
+        "Approval required" => "Approbation requise",
+        "Allow once" => "Autoriser une fois",
+        "Always allow" => "Toujours autoriser",
+        "Always allow similar (session)" => "Toujours autoriser similaire (session)",
+        "Switch to Full access" => "Passer en Accès complet",
+        "Deny" => "Refuser",
         "Kepik can read and change files in other local folders." => "Kepik peut lire et modifier des fichiers dans d’autres dossiers locaux.",
         "Commands are off." => "Commandes désactivées.",
         "Sandbox unavailable. Commands are off." => "Bac à sable indisponible. Commandes désactivées.",

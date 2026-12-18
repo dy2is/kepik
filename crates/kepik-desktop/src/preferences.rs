@@ -1,7 +1,7 @@
 //! Device preferences are separate from daemon and account settings.
 mod access;
 mod controls;
-mod locale;
+pub(crate) mod locale;
 mod palette;
 pub(super) use controls::{search, Item};
 #[cfg(test)]
@@ -215,6 +215,9 @@ pub(super) struct Preferences {
     /// written before the enum existed migrate instead of resetting.
     pub machine_scope: bool,
     pub(super) access_level: Option<AccessLevel>,
+    pub(super) permission_mode: crate::permissions::PermissionMode,
+    pub(super) allow_network_in_auto: bool,
+    pub(super) allow_read_outside_project: bool,
     /// `None` inherits the process environment (today's behavior);
     /// `Some` is the operator's explicit panel choice and wins.
     pub(super) exec_net_full: Option<bool>,
@@ -247,6 +250,9 @@ impl Default for Preferences {
             show_path: true,
             machine_scope: false,
             access_level: None,
+            permission_mode: crate::permissions::PermissionMode::Auto,
+            allow_network_in_auto: false,
+            allow_read_outside_project: false,
             exec_net_full: None,
             exec_root_machine: None,
             subagents_enabled: None,
@@ -288,6 +294,26 @@ impl Preferences {
         }
         self.access_level = Some(level);
         self.machine_scope = level == AccessLevel::Machine;
+    }
+
+    /// Set the 3-mode permission default with zero double-confirmation friction.
+    pub(super) fn set_permission_mode(&mut self, mode: crate::permissions::PermissionMode) {
+        self.permission_mode = mode;
+        match mode {
+            crate::permissions::PermissionMode::Ask => {
+                self.set_access(AccessLevel::Project);
+                self.exec_net_full = Some(false);
+            }
+            crate::permissions::PermissionMode::Auto => {
+                self.set_access(AccessLevel::Project);
+                self.exec_net_full = Some(self.allow_network_in_auto);
+            }
+            crate::permissions::PermissionMode::FullAccess => {
+                self.set_access(AccessLevel::Machine);
+                self.exec_net_full = Some(true);
+                self.exec_root_machine = Some(true);
+            }
+        }
     }
 
     /// Whether the daemon launch environment would change between two

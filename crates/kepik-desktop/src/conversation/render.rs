@@ -215,6 +215,10 @@ impl Conversation {
                             }
                             if self.can_review_reply() {
                                 self.recovery_ui.show(ui, t, can_review);
+                            } else if !self.pending_approvals.is_empty() {
+                                if let Some(a) = self.render_approval_cards(ui, t) {
+                                    action = Some(a);
+                                }
                             } else if let Some(reason) = self.blocked_reason() {
                                 notice(ui, t.error, icon::WARNING, reason);
                             } else if self.running {
@@ -282,6 +286,167 @@ impl Conversation {
 }
 
 impl Conversation {
+    fn render_approval_cards(&self, ui: &mut Ui, t: Theme) -> Option<super::MessageAction> {
+        let mut chosen = None;
+        for gate in &self.pending_approvals {
+            Frame::NONE
+                .fill(t.raised)
+                .stroke(Stroke::new(1.0_f32, t.primary.gamma_multiply(0.35)))
+                .corner_radius(shape::LARGE)
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.;
+                        ui.label(
+                            RichText::new(icon::LOCK)
+                                .font(crate::design::symbol(20.))
+                                .color(t.primary),
+                        );
+                        ui.label(
+                            RichText::new(tr("Approval required"))
+                                .font(ty::emphasized(ty::title_medium()))
+                                .color(t.text),
+                        );
+                    });
+                    ui.add_space(6.);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&gate.description)
+                                .font(ty::body_medium())
+                                .color(t.text),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(preview) = gate.preview.as_deref() {
+                        ui.add_space(6.);
+                        Frame::NONE
+                            .fill(t.surface)
+                            .corner_radius(shape::MEDIUM)
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(preview)
+                                            .font(FontId::monospace(12.5))
+                                            .color(t.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    ui.add_space(10.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        let allow_label = tr("Allow once");
+                        let allow_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                allow_label.into(),
+                                ty::emphasized(ty::label_large()),
+                                t.text,
+                            )
+                            .size()
+                            .x
+                            + 44.;
+                        if control(
+                            ui,
+                            t,
+                            icon::CHECK,
+                            allow_label,
+                            Kind::Primary,
+                            vec2(allow_w, 36.),
+                        )
+                        .clicked()
+                        {
+                            chosen = Some(super::MessageAction::ApproveGate {
+                                gate_id: gate.gate_id.clone(),
+                            });
+                        }
+
+                        if let Some(scope_label) = gate.scope_label.as_deref() {
+                            let similar_label = format!("{} ({scope_label})", tr("Always allow"));
+                            let similar_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    similar_label.clone(),
+                                    ty::emphasized(ty::label_large()),
+                                    t.text,
+                                )
+                                .size()
+                                .x
+                                + 44.;
+                            if control(
+                                ui,
+                                t,
+                                icon::CHECK_CIRCLE,
+                                &similar_label,
+                                Kind::Tonal,
+                                vec2(similar_w, 36.),
+                            )
+                            .on_hover_text(format!(
+                                "{} · {scope_label}",
+                                tr("Always allow similar (session)")
+                            ))
+                            .clicked()
+                            {
+                                chosen = Some(super::MessageAction::ApproveSimilarGate {
+                                    gate_id: gate.gate_id.clone(),
+                                });
+                            }
+                        }
+
+                        let full_label = tr("Switch to Full access");
+                        let full_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                full_label.into(),
+                                ty::emphasized(ty::label_large()),
+                                t.text,
+                            )
+                            .size()
+                            .x
+                            + 44.;
+                        if control(
+                            ui,
+                            t,
+                            icon::TERMINAL,
+                            full_label,
+                            Kind::Tonal,
+                            vec2(full_w, 36.),
+                        )
+                        .clicked()
+                        {
+                            chosen = Some(super::MessageAction::SwitchFullAccessAndApprove {
+                                gate_id: gate.gate_id.clone(),
+                            });
+                        }
+
+                        let deny_label = tr("Deny");
+                        let deny_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                deny_label.into(),
+                                ty::emphasized(ty::label_large()),
+                                t.text,
+                            )
+                            .size()
+                            .x
+                            + 36.;
+                        if control(ui, t, icon::X, deny_label, Kind::Plain, vec2(deny_w, 36.))
+                            .clicked()
+                        {
+                            chosen = Some(super::MessageAction::DenyGate {
+                                gate_id: gate.gate_id.clone(),
+                            });
+                        }
+                    });
+                });
+        }
+        chosen
+    }
+
     fn failure_link(&self, ui: &mut Ui, t: Theme) -> Option<usize> {
         use kepik_types::command::CommandOutcome;
         let failures = self.command_failures.as_deref()?;

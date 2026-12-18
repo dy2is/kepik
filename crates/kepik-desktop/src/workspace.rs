@@ -380,6 +380,20 @@ impl Desktop {
                                 ui.ctx().request_repaint();
                             }
                         }
+                        crate::conversation::MessageAction::ApproveGate { gate_id } => {
+                            self.respond_approval(&gate_id, "allow");
+                        }
+                        crate::conversation::MessageAction::ApproveSimilarGate { gate_id } => {
+                            self.respond_approval(&gate_id, "allow_similar");
+                        }
+                        crate::conversation::MessageAction::SwitchFullAccessAndApprove {
+                            gate_id,
+                        } => {
+                            self.switch_full_access_and_approve(&gate_id);
+                        }
+                        crate::conversation::MessageAction::DenyGate { gate_id } => {
+                            self.respond_approval(&gate_id, "deny");
+                        }
                     }
                 }
             });
@@ -823,22 +837,36 @@ impl Desktop {
                     return;
                 }
                 ui.add_enabled_ui(can_choose, |ui| {
-                    let compact = room < 484.;
-                    let reserve = if self.has_effort() {
+                    let compact = room < 560.;
+                    let has_perms = self.project.is_some();
+                    let perm_reserve = if has_perms {
                         if compact {
-                            54.
+                            154.
                         } else {
-                            132.
+                            214.
                         }
                     } else {
                         0.
                     };
+                    let reserve = perm_reserve
+                        + if self.has_effort() {
+                            if compact {
+                                54.
+                            } else {
+                                132.
+                            }
+                        } else {
+                            0.
+                        };
                     self.model_button(
                         ui,
-                        (room - if busy { 114. } else { 60. } - reserve).min(246.),
+                        (room - if busy { 114. } else { 60. } - reserve).clamp(96., 246.),
                     );
                     if self.has_effort() {
                         self.effort_button(ui, compact);
+                    }
+                    if has_perms {
+                        self.permission_selector(ui, compact);
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

@@ -1,5 +1,7 @@
-//! Launch choices and daemon-confirmed access for the current conversation.
+//! Clean 3-mode permission settings (`Ask` / `Auto` / `Full access`) with
+//! a collapsible Advanced drawer and zero double-confirmation friction.
 use super::*;
+use crate::permissions::PermissionMode;
 
 fn sandbox_summary(report: &Value) -> String {
     let sandbox = &report["sandbox"];
@@ -41,7 +43,7 @@ impl Desktop {
     pub(super) fn access_preferences(&mut self, ui: &mut Ui) {
         let t = self.theme;
         group(ui, t, |ui| {
-            heading(ui, t, ic::LOCK, tr("Access and sandbox"));
+            heading(ui, t, ic::LOCK, tr("Permissions"));
             if self.project.is_none() {
                 subtitle(
                     ui,
@@ -53,82 +55,172 @@ impl Desktop {
             subtitle(
                 ui,
                 t,
-                tr("Changes apply to this window and future chats on this device."),
+                tr("Default mode for new conversations. You can override it per chat in the composer."),
             );
             let editable = self.can_change_access();
-            let report = self.capabilities_report.as_ref().filter(|_| self.online);
+            let report = self
+                .capabilities_report
+                .as_ref()
+                .filter(|_| self.online)
+                .cloned();
+            let mut sync_needed = false;
+
             ui.add_enabled_ui(editable, |ui| {
-                let mut level = self.prefs.effective_access();
-                segments(ui, t, &mut level, [
-                    (AccessLevel::ReadOnly, tr("Read only")),
-                    (AccessLevel::Project, tr("Project folder")),
-                    (AccessLevel::Machine, tr("Whole PC")),
-                ]);
-                if level != self.prefs.effective_access() {
-                    self.prefs.set_access(level);
+                let mut mode = self.prefs.permission_mode;
+                segments(
+                    ui,
+                    t,
+                    &mut mode,
+                    [
+                        (PermissionMode::Ask, PermissionMode::Ask.label()),
+                        (PermissionMode::Auto, PermissionMode::Auto.label()),
+                        (
+                            PermissionMode::FullAccess,
+                            PermissionMode::FullAccess.label(),
+                        ),
+                    ],
+                );
+                if mode != self.prefs.permission_mode {
+                    // 1-click switch with ZERO double-confirmation dialog.
+                    self.prefs.set_permission_mode(mode);
+                    sync_needed = true;
                 }
                 ui.add_space(4.);
-                if level==AccessLevel::Machine {
-                    // Show the wider grant next to the selection, separately
-                    // from the daemon's confirmed sandbox state below.
-                    Frame::NONE.fill(t.tertiary_container).corner_radius(shape::MEDIUM)
-                        .inner_margin(12).show(ui,|ui|{
+                if mode == PermissionMode::FullAccess {
+                    Frame::NONE
+                        .fill(t.tertiary_container)
+                        .corner_radius(shape::MEDIUM)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal_top(|ui|{
-                                let (r,_)=ui.allocate_exact_size(Vec2::splat(22.),Sense::hover());
-                                ui.painter().text(r.center(),Align2::CENTER_CENTER,ic::WARNING,design::symbol(20.),t.on_tertiary_container);
-                                ui.add(Label::new(RichText::new(level.description()).font(type_scale::body_medium()).color(t.on_tertiary_container)).wrap());
+                            ui.horizontal_top(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+                                ui.painter().text(
+                                    r.center(),
+                                    Align2::CENTER_CENTER,
+                                    ic::TERMINAL,
+                                    design::symbol(20.),
+                                    t.on_tertiary_container,
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(mode.description())
+                                            .font(type_scale::body_medium())
+                                            .color(t.on_tertiary_container),
+                                    )
+                                    .wrap(),
+                                );
                             });
                         });
                 } else {
-                    subtitle(ui, t, level.description());
+                    subtitle(ui, t, mode.description());
                 }
-                ui.add_space(4.);
+                ui.add_space(6.);
 
-                // Rendering an inherited value must never save an override.
-                let can_run = level != AccessLevel::ReadOnly;
-                let mut network = can_run && self.prefs.exec_net_full
-                    .unwrap_or_else(|| report.is_some_and(|r| r["sandbox"]["network"] == "full"));
-                ui.add_enabled_ui(can_run, |ui| {
-                    if toggle(ui, t, &mut network, tr("Allow commands full network access")) {
-                        self.prefs.exec_net_full = Some(network);
+                // Collapsible "Advanced" drawer so power-user toggles never clutter the 3-mode selector.
+                let caret = if self.advanced_access_open {
+                    ic::CARET_DOWN
+                } else {
+                    ic::CARET_RIGHT
+                };
+                let adv_row = ui.horizontal(|ui| {
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+                    if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(r, shape::SMALL, t.primary.gamma_multiply(0.06));
                     }
+                    ui.painter().text(
+                        pos2(r.left() + 12., r.center().y),
+                        Align2::CENTER_CENTER,
+                        caret,
+                        design::symbol(18.),
+                        t.muted,
+                    );
+                    ui.painter().text(
+                        pos2(r.left() + 28., r.center().y),
+                        Align2::LEFT_CENTER,
+                        tr("Advanced"),
+                        type_scale::emphasized(type_scale::label_large()),
+                        t.text,
+                    );
+                    resp
                 });
-                if cfg!(windows) {
-                    let mut machine = self.prefs.machine_commands();
-                    ui.add_enabled_ui(level == AccessLevel::Machine, |ui| {
-                        if toggle(ui, t, &mut machine, tr("Allow commands outside the project folder")) {
-                            self.prefs.exec_root_machine = Some(machine);
-                        }
-                    });
-                    if machine {
-                        subtitle(ui, t, tr("Commands start in the project and can change files in other local folders. Kepik state stays protected."));
-                    } else if level == AccessLevel::Machine {
-                        subtitle(ui, t, tr("File tools can use other folders. Commands stay in the project."));
-                    } else if can_run {
-                        subtitle(ui, t, tr("Select Whole PC to allow commands outside the project."));
-                    }
-                } else if level == AccessLevel::Machine {
-                    subtitle(ui, t, tr("On this platform, commands stay in the project."));
+                if adv_row.inner.clicked() {
+                    self.advanced_access_open = !self.advanced_access_open;
                 }
-                let mut children = can_run && self.prefs.subagents_enabled.unwrap_or_else(||
-                    report.and_then(|r| r["subagents_enabled"].as_bool()).unwrap_or(true));
-                ui.add_enabled_ui(can_run, |ui| {
-                    if toggle(ui, t, &mut children, tr("Allow sub-agents")) {
-                        self.prefs.subagents_enabled = Some(children);
-                    }
-                });
-                let mut spine = self.prefs.context_spine_enabled.unwrap_or_else(||
-                    report.and_then(|r| r["context_spine"].as_bool()).unwrap_or(true));
-                if toggle(ui, t, &mut spine, tr("Context spine (advanced)")) {
-                    self.prefs.context_spine_enabled = Some(spine);
+
+                if self.advanced_access_open {
+                    ui.add_space(4.);
+                    Frame::NONE
+                        .fill(t.raised)
+                        .corner_radius(shape::MEDIUM)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut net_auto = self.prefs.allow_network_in_auto
+                                || (self.prefs.exec_net_full.is_none()
+                                    && report
+                                        .as_ref()
+                                        .is_some_and(|r| r["sandbox"]["network"] == "full"));
+                            if toggle(
+                                ui,
+                                t,
+                                &mut net_auto,
+                                tr("Allow network access in Auto mode"),
+                            ) {
+                                self.prefs.allow_network_in_auto = net_auto;
+                                if self.prefs.permission_mode == PermissionMode::Auto {
+                                    self.prefs.exec_net_full = Some(net_auto);
+                                }
+                                sync_needed = true;
+                            }
+                            let mut read_outside = self.prefs.allow_read_outside_project;
+                            if toggle(
+                                ui,
+                                t,
+                                &mut read_outside,
+                                tr("Allow reading files outside the project"),
+                            ) {
+                                self.prefs.allow_read_outside_project = read_outside;
+                                sync_needed = true;
+                            }
+                            let can_run = self.prefs.effective_access() != AccessLevel::ReadOnly;
+                            let mut children = can_run
+                                && self.prefs.subagents_enabled.unwrap_or_else(|| {
+                                    report
+                                        .as_ref()
+                                        .and_then(|r| r["subagents_enabled"].as_bool())
+                                        .unwrap_or(true)
+                                });
+                            ui.add_enabled_ui(can_run, |ui| {
+                                if toggle(ui, t, &mut children, tr("Allow sub-agents")) {
+                                    self.prefs.subagents_enabled = Some(children);
+                                }
+                            });
+                            let mut spine = self.prefs.context_spine_enabled.unwrap_or_else(|| {
+                                report
+                                    .as_ref()
+                                    .and_then(|r| r["context_spine"].as_bool())
+                                    .unwrap_or(true)
+                            });
+                            if toggle(ui, t, &mut spine, tr("Context spine (advanced)")) {
+                                self.prefs.context_spine_enabled = Some(spine);
+                            }
+                        });
                 }
             });
+
+            if sync_needed {
+                self.sync_global_permissions();
+            }
+
             ui.add_space(4.);
             ui.separator();
             if self.offline {
                 subtitle(ui, t, tr("Disconnected. Access is unconfirmed."));
-            } else if let Some(report) = report {
+            } else if let Some(report) = report.as_ref() {
                 subtitle(ui, t, &sandbox_summary(report));
                 if !editable && self.locked() {
                     subtitle(

@@ -380,7 +380,11 @@ impl RuntimeToolHost {
             .session_dir()
             .join("processes");
         let project = host.fs.workspace_root();
-        let mut sandbox = super::sandbox::SandboxConfig::detect(project, home, network)?;
+        let mut sandbox = if access == WorkspaceAccess::MachineCommands {
+            super::sandbox::SandboxConfig::detect_trusted_host(project, home)?
+        } else {
+            super::sandbox::SandboxConfig::detect(project, home, network)?
+        };
         if access == WorkspaceAccess::MachineCommands {
             let grant = host.machine_access().ok_or_else(|| {
                 io::Error::new(

@@ -28,7 +28,7 @@ use kepik_types::{
     SubagentSpawnEvent, WireEvent,
 };
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +99,8 @@ pub(crate) const SESSION_MUTATING_METHODS: &[&str] = &[
     "answer",
     "model",
     "reasoning",
+    "permissions",
+    "set_session_permissions",
     "recover",
     "subagent_spawn",
     "subagent_steer",
@@ -116,6 +118,7 @@ const SWARM_RPC_METHODS: &[&str] = &[
 ];
 pub(crate) const READ_ONLY_SLICE_CODE: &str = "read_only_slice";
 
+mod permissions;
 mod reasoning;
 mod settings;
 mod subagent_thread;
@@ -150,6 +153,7 @@ pub struct Daemon {
     bound_approvals: Arc<Mutex<BTreeMap<String, BoundApprovalBinding>>>,
     live_tail: Arc<Mutex<BTreeMap<String, Vec<WireEvent>>>>,
     approval_brokers: Arc<Mutex<BTreeMap<String, ApprovalBroker>>>,
+    session_allowlist: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
     connections: Arc<ConnectionMembership>,
     model_catalog: Arc<ModelCatalog>,
     mcp_hub: Option<Arc<McpHttpHub>>,
@@ -687,6 +691,7 @@ impl Daemon {
             bound_approvals: Arc::new(Mutex::new(BTreeMap::new())),
             live_tail: Arc::new(Mutex::new(BTreeMap::new())),
             approval_brokers: Arc::new(Mutex::new(BTreeMap::new())),
+            session_allowlist: Arc::new(Mutex::new(BTreeMap::new())),
             connections: Arc::new(ConnectionMembership::default()),
             // Unit tests never inherit a developer shell's KEPIK_BASE_URL or
             // KEPIK_API_KEY: the test-daemon policy ignores the process
@@ -1208,6 +1213,14 @@ impl Daemon {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err(error) => RpcResponse::failure(&request, "reasoning", error.to_string()),
             },
+            "permissions" | "set_session_permissions" => {
+                match self.permissions_request(&request.params).await {
+                    Ok(value) => RpcResponse::ok(&request, value),
+                    Err(error) => {
+                        RpcResponse::failure(&request, &request.method, error.to_string())
+                    }
+                }
+            }
             "model" => match self.set_model(&request.params).await {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err(error) => RpcResponse::failure(&request, "model", error.to_string()),
@@ -1844,14 +1857,28 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        let pending_gates = self
-            .pending_gates
-            .lock()
-            .expect("pending gate lock poisoned")
-            .values()
-            .filter(|gate| gate.session_id == session_id)
-            .filter_map(|gate| serde_json::to_value(gate).ok())
-            .collect::<Vec<_>>();
+        let pending_gates =
+            self.pending_gates
+                .lock()
+                .expect("pending gate lock poisoned")
+                .values()
+                .filter(|gate| gate.session_id == session_id)
+                .filter_map(|gate| {
+                    let mut value = serde_json::to_value(gate).ok()?;
+                    if gate.kind == GateKind::Approval {
+                        if let Some(scope) =
+                            permissions::ApprovalScopeKey::from_description_and_preview(
+                                &gate.description,
+                                gate.preview.as_deref(),
+                            )
+                        {
+                            value["scope_key"] = json!(scope.key);
+                            value["scope_label"] = json!(scope.label);
+                        }
+                    }
+                    Some(value)
+                })
+                .collect::<Vec<_>>();
         let attached_clients = self.attached_clients(session_id);
         // Read the selection boundary from the full prefix, not the replay
         // suffix; the client may already have acknowledged this journal row.
@@ -1888,6 +1915,7 @@ impl Daemon {
             }
         }
         result["reasoning"] = reasoning;
+        result["permissions"] = self.permissions_state(session_id, &meta);
         result["session"]["folderless"] = json!(self.config.folderless);
         result["connection_name"] = json!(self.settings.label(&meta));
         if let Some(provider) = meta
@@ -2956,7 +2984,7 @@ impl Daemon {
                 ));
             }
             let approval = match decision {
-                "allow" => ApprovalDecision::Allow,
+                "allow" | "allow_similar" => ApprovalDecision::Allow,
                 "allow_family" => ApprovalDecision::AllowFamily,
                 "deny" => ApprovalDecision::Deny,
                 "deny_family" => ApprovalDecision::DenyFamily,
@@ -3001,14 +3029,34 @@ impl Daemon {
                 .expect("pending gate lock poisoned")
                 .remove(gate_id)
                 .ok_or_else(|| invalid("gate already resolved or unknown"))?;
+            let mut remembered_scope: Option<String> = None;
+            if decision == "allow_similar" {
+                if let Some(scope) = permissions::ApprovalScopeKey::from_description_and_preview(
+                    &gate.description,
+                    gate.preview.as_deref(),
+                ) {
+                    self.remember_session_scope(&gate.session_id, scope.key.clone());
+                    remembered_scope = Some(scope.key);
+                }
+            }
             let event_n = self.next_event_n(&gate.session_id);
+            let mut event_payload = json!({"approval_id": gate_id, "decision": decision});
+            let mut response = json!({
+                "accepted": true,
+                "gate_id": gate_id,
+                "decision": decision,
+            });
+            if let Some(scope) = remembered_scope {
+                event_payload["remembered_scope"] = json!(scope);
+                response["remembered_scope"] = json!(scope);
+            }
             self.publish_live(WireEvent::live(
                 &gate.session_id,
                 event_n,
                 "approve_response",
-                json!({"approval_id": gate_id, "decision": decision}),
+                event_payload,
             ));
-            return Ok(json!({"accepted": true, "gate_id": gate_id, "decision": decision}));
+            return Ok(response);
         }
 
         let gate = {
@@ -3208,6 +3256,55 @@ impl Daemon {
                 );
         }
         let request_id = request.approval_id.clone();
+        let scope = permissions::ApprovalScopeKey::from_description_and_preview(
+            &request.description,
+            request.preview.as_deref(),
+        );
+        if let Some(ref scope) = scope {
+            if self.is_session_scope_allowed(session_id, &scope.key) {
+                let broker = self
+                    .approval_brokers
+                    .lock()
+                    .expect("approval broker lock poisoned")
+                    .get(session_id)
+                    .cloned();
+                if let Some(broker) = broker {
+                    let binding = self
+                        .bound_approvals
+                        .lock()
+                        .expect("bound approvals lock poisoned")
+                        .remove(&request_id);
+                    let resolved = if let Some(binding) = binding {
+                        broker
+                            .respond_bound(
+                                &request_id,
+                                ApprovalDecision::Allow,
+                                &binding.context_digest,
+                                &binding.context,
+                            )
+                            .unwrap_or(false)
+                    } else {
+                        broker
+                            .respond(&request_id, ApprovalDecision::Allow)
+                            .unwrap_or(false)
+                    };
+                    if resolved {
+                        let event_n = self.next_event_n(session_id);
+                        self.publish_live(WireEvent::live(
+                            session_id,
+                            event_n,
+                            "approve_response",
+                            json!({
+                                "approval_id": request_id,
+                                "decision": "allow_similar_cached",
+                                "remembered_scope": scope.key,
+                            }),
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
         let gate = PendingGate {
             gate_id: request.approval_id.clone(),
             session_id: session_id.to_owned(),
@@ -3223,12 +3320,17 @@ impl Daemon {
             .lock()
             .expect("pending gate lock poisoned")
             .insert(gate.gate_id.clone(), gate.clone());
+        let mut payload = serde_json::to_value(gate).expect("pending gate is serializable");
+        if let Some(scope) = scope {
+            payload["scope_key"] = json!(scope.key);
+            payload["scope_label"] = json!(scope.label);
+        }
         let event_n = self.next_event_n(session_id);
         self.publish_live(WireEvent::live(
             session_id,
             event_n,
             "approve_request",
-            serde_json::to_value(gate).expect("pending gate is serializable"),
+            payload,
         ));
         self.watch_approval_timeout(session_id.to_owned(), request_id);
     }
@@ -3814,6 +3916,15 @@ impl Daemon {
         if request.method == "queue" && request.params.get("text").is_none() {
             return None;
         }
+        // Global or read-only `permissions` queries do not target a session mutation.
+        if matches!(
+            request.method.as_str(),
+            "permissions" | "set_session_permissions"
+        ) && (request.params.get("scope").and_then(Value::as_str) == Some("global")
+            || request.params.get("mode").is_none())
+        {
+            return None;
+        }
         if matches!(request.method.as_str(), "approve" | "answer") {
             let gate_id = request
                 .params
@@ -4360,25 +4471,57 @@ impl Daemon {
                 .map_or_else(workspace, |files| Ok(files.workspace_root()))
         };
 
+        let session_permission_override = Self::session_permission_override(&meta);
+        let effective_posture = if self.config.folderless || self.config.read_only_slice {
+            EffectsPosture::Off
+        } else if let Some(mode) = session_permission_override {
+            mode.to_effects_posture()
+        } else {
+            self.config.effects
+        };
+        let effective_workspace_access =
+            if session_permission_override == Some(permissions::PermissionMode::FullAccess) {
+                WorkspaceAccess::MachineCommands
+            } else {
+                self.config.workspace_access()
+            };
+        let effective_network = if session_permission_override
+            == Some(permissions::PermissionMode::FullAccess)
+            || (session_permission_override == Some(permissions::PermissionMode::Auto)
+                && self.settings.permission_settings().allow_network_in_auto)
+        {
+            kepik_core::NetworkMode::Full
+        } else {
+            self.config.sandbox_exec_net()
+        };
+
         // The mutating workspace boundary also applies to read-only controller
         // turns, even though those turns install no scoped host or broker.
-        let effects_root = match self.config.effects {
+        let effects_root = match effective_posture {
             EffectsPosture::Staged => {
-                let root = self
-                    .config
-                    .effects_workspace()
-                    .ok_or_else(|| invalid("staged effects require a verified effects workspace"))?
-                    .canonicalize()
-                    .map_err(|_| invalid("staged effects workspace cannot be resolved"))?;
-                let session_workspace = turn_workspace()?
-                    .canonicalize()
-                    .map_err(|_| invalid("session workspace cannot be resolved"))?;
-                if !session_workspace.starts_with(&root) {
+                if let Some(ws) = self.config.effects_workspace() {
+                    let root = ws
+                        .canonicalize()
+                        .map_err(|_| invalid("staged effects workspace cannot be resolved"))?;
+                    let session_workspace = turn_workspace()?
+                        .canonicalize()
+                        .map_err(|_| invalid("session workspace cannot be resolved"))?;
+                    if !session_workspace.starts_with(&root) {
+                        return Err(invalid(
+                            "staged effects require the session workspace to be inside the disposable effects workspace",
+                        ));
+                    }
+                    Some(ScopedEffectsRoot::Staged(root))
+                } else if session_permission_override == Some(permissions::PermissionMode::Ask) {
+                    let session_workspace = turn_workspace()?
+                        .canonicalize()
+                        .map_err(|_| invalid("session workspace cannot be resolved"))?;
+                    Some(ScopedEffectsRoot::Staged(session_workspace))
+                } else {
                     return Err(invalid(
-                        "staged effects require the session workspace to be inside the disposable effects workspace",
+                        "staged effects require a verified effects workspace",
                     ));
                 }
-                Some(ScopedEffectsRoot::Staged(root))
             }
             EffectsPosture::Project => self
                 .config
@@ -4387,7 +4530,7 @@ impl Daemon {
             EffectsPosture::Machine => self
                 .config
                 .project_files_for(workspace()?)?
-                .map(|files| ScopedEffectsRoot::Machine(files, self.config.workspace_access())),
+                .map(|files| ScopedEffectsRoot::Machine(files, effective_workspace_access)),
             EffectsPosture::Off | EffectsPosture::On => None,
         };
         if let Some(root) = controller_scratch {
@@ -4431,7 +4574,7 @@ impl Daemon {
                 session_id,
                 self.config.approval_timeout(),
                 &self.config.kepik_home,
-                self.config.sandbox_exec_net(),
+                effective_network,
             )?
             .with_mcp_hub(self.mcp_hub.clone())
             .with_deepthink_guard(
@@ -4489,11 +4632,11 @@ impl Daemon {
             let effective_scope = if thinking_locked {
                 EffectsScope::None
             } else {
-                self.configured_effects_scope()
+                EffectsCapabilities::for_posture(effective_posture, effective_network).scope()
             };
             // Only the staged posture publishes approval gates; the project
             // posture has none to publish, so no broker is registered.
-            if self.config.effects == EffectsPosture::Staged {
+            if effective_posture == EffectsPosture::Staged {
                 staged_broker = Some(scoped_host.approvals());
             }
             Engine::new_with_scoped_tool_host_and_steering_spine(

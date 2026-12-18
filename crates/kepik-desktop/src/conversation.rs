@@ -102,6 +102,64 @@ pub enum MessageAction {
     OverrideWithNote {
         turn: String,
     },
+    ApproveGate {
+        gate_id: String,
+    },
+    ApproveSimilarGate {
+        gate_id: String,
+    },
+    SwitchFullAccessAndApprove {
+        gate_id: String,
+    },
+    DenyGate {
+        gate_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub gate_id: String,
+    pub kind: String,
+    pub description: String,
+    pub preview: Option<String>,
+    pub scope_key: Option<String>,
+    pub scope_label: Option<String>,
+}
+
+impl PendingApproval {
+    fn from_value(v: &Value) -> Option<Self> {
+        let id = gate_id(v);
+        if id.is_empty() {
+            return None;
+        }
+        let kind = v["kind"].as_str().unwrap_or("approval").to_owned();
+        let description = v["description"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Action")
+            .to_owned();
+        let preview = v["preview"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let scope_key = v["scope_key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let scope_label = v["scope_label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Some(Self {
+            gate_id: id.to_owned(),
+            kind,
+            description,
+            preview,
+            scope_key,
+            scope_label,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +177,7 @@ pub struct Conversation {
     pub(crate) recovery_ui: crate::recovery::Recovery,
     resync: bool,
     pending_gates: HashSet<String>,
+    pending_approvals: Vec<PendingApproval>,
     seen: HashSet<String>,
     rows: Vec<Row>,
     branch_points: HashMap<usize, String>,
@@ -769,6 +828,12 @@ impl Conversation {
             .flatten()
             .map(|gate| gate_id(gate).to_owned())
             .collect();
+        self.pending_approvals = result["pending_gates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(PendingApproval::from_value)
+            .collect();
     }
 
     fn finish_pending(&mut self) {
@@ -855,10 +920,22 @@ impl Conversation {
                 self.running = true;
             }
             "approve_request" | "ask_request" => {
-                self.pending_gates.insert(gate_id(event).into());
+                let id = gate_id(event);
+                self.pending_gates.insert(id.into());
+                if let Some(item) = PendingApproval::from_value(event) {
+                    if !self
+                        .pending_approvals
+                        .iter()
+                        .any(|g| g.gate_id == item.gate_id)
+                    {
+                        self.pending_approvals.push(item);
+                    }
+                }
             }
             "approve_response" | "ask_response" => {
-                self.pending_gates.remove(gate_id(event));
+                let id = gate_id(event);
+                self.pending_gates.remove(id);
+                self.pending_approvals.retain(|g| g.gate_id != id);
             }
             "error" => {
                 let issue = TerminalIssue::from_event(event).map(Box::new);

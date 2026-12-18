@@ -119,6 +119,17 @@ impl Settings {
     fn remember(&self, slot: &str, value: &impl serde::Serialize) {
         vault::save(&self.home, slot, value).unwrap();
     }
+    pub(super) fn permission_settings(&self) -> permissions::PersistedPermissionSettings {
+        permissions::load_permission_settings(&self.home)
+    }
+
+    pub(super) fn set_permission_settings(
+        &self,
+        updated: permissions::PersistedPermissionSettings,
+    ) -> io::Result<permissions::PersistedPermissionSettings> {
+        permissions::save_permission_settings(&self.home, updated)
+    }
+
     pub fn steps(&self) -> u32 {
         let selected = self.steps.load(Ordering::Relaxed);
         if selected > 0 {
