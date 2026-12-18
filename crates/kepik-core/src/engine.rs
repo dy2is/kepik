@@ -2732,7 +2732,11 @@ impl Engine {
         // Only retain canonical digests, never a second copy of tool arguments.
         // None means the call was accepted but never reached dispatch.
         let mut seen_call_ids = std::collections::HashMap::<String, Option<String>>::new();
-        let mut identity_replanned = false;
+        // A successful tool between two malformed batches is real progress.
+        // Never retry consecutive bad batches, or grow the turn without bound.
+        let identity_limit = if self.subagent_depth == 0 { 3 } else { 1 };
+        let mut identity_repairs = 0;
+        let mut awaiting_valid_result = false;
         let mut settled_calls = 0_usize;
         // A-03: command counts and the single replan allowance span this turn.
         let mut no_progress = no_progress::NoProgress::new();
@@ -3663,7 +3667,7 @@ impl Engine {
             }) {
                 // Discard the whole batch. Distinguish broken correlation for
                 // new work from a replay of already dispatched intents. Neither
-                // is executable, but new work can be requested afresh once.
+                // is executable, but new work can be requested afresh after progress.
                 let can_replan = if self.subagent_depth == 0 {
                     tool_calls.iter().any(|call| {
                         !matches!(seen_call_ids.get(&call.id), Some(Some(prior))
@@ -3673,7 +3677,8 @@ impl Engine {
                     self.effective_effects_scope() == EffectsScope::None
                 };
                 if can_replan
-                    && !identity_replanned
+                    && !awaiting_valid_result
+                    && identity_repairs < identity_limit
                     && settled_calls > 0
                     && seen_call_ids.len() == settled_calls
                     && facts.artifacts.is_empty()
@@ -3699,11 +3704,12 @@ impl Engine {
                     }
                     facts.commit();
                     self.emit_note(
-                        "Discarded a batch with missing or repeated tool call IDs. Requesting a new plan once.",
+                        "Discarded a batch with missing or repeated tool call IDs. Requesting a new plan.",
                         &mut emit,
                     )?;
-                    identity_replanned = true;
-                    next_hint = Some("The last batch had missing or repeated tool call IDs. None of its calls ran. Use existing receipts, check for partial effects before retrying failed work and do not repeat completed actions. Request only remaining work with fresh unique IDs.".into());
+                    identity_repairs += 1;
+                    awaiting_valid_result = true;
+                    next_hint = Some("The last batch had missing or repeated tool call IDs. None of its calls ran. Use existing receipts, check for partial effects before retrying failed work and do not repeat completed actions. Request just one remaining tool call with a fresh unique ID.".into());
                     continue;
                 }
                 return self.fail_turn_with_artifacts(
@@ -3997,6 +4003,9 @@ impl Engine {
                         } else {
                             abort_siblings = true;
                         }
+                    }
+                    if result.status == crate::ToolStatus::Succeeded {
+                        awaiting_valid_result = false;
                     }
                     no_progress.after_result(&key, &result);
                     emit(EngineEvent::ToolResult(result));

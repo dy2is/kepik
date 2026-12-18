@@ -1679,3 +1679,66 @@ fn additive_fields_are_unknown_field_tolerant_in_python_shaped_readers() {
         assert!(!old.id.is_empty());
     }
 }
+
+#[tokio::test]
+async fn parent_identity_repair_requires_intervening_success_and_has_a_turn_limit() {
+    for (success, collisions, recovered) in [(true, 2, true), (false, 2, false), (true, 4, false)] {
+        let mut script = Vec::new();
+        for i in 0..collisions {
+            let path = if i == 0 || success {
+                format!("{i}.txt")
+            } else {
+                "missing.txt".into()
+            };
+            script.push(Response::sse(tool_stream(
+                vec![tool(&format!("id{i}"), "read", json!({"path":path}))],
+                "tool_calls",
+                true,
+            )));
+            script.push(Response::sse(tool_stream(
+                vec![
+                    tool(
+                        &format!("unused{i}"),
+                        "write",
+                        json!({"path":"discarded.txt","content":"bad"}),
+                    ),
+                    tool("id0", "read", json!({"path":"discarded.txt"})),
+                ],
+                "tool_calls",
+                true,
+            )));
+        }
+        if recovered {
+            script.push(answer("Done."));
+        }
+        let provider = ScriptedProvider::start(script).await;
+        let mut harness = Harness::new(&provider);
+        harness.engine = harness.engine.with_step_cap(12);
+        for i in 0..collisions {
+            std::fs::write(
+                harness.workspace.path().join(format!("{i}.txt")),
+                format!("receipt-{i}"),
+            )
+            .unwrap();
+        }
+        let result = run_turn(&mut harness.engine).await;
+        if recovered {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().as_case(), ErrorCase::ToolCallIdentity);
+        }
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 2 * collisions + usize::from(recovered));
+        if recovered {
+            let context = requests.last().unwrap()["messages"].to_string();
+            assert!(context.contains("receipt-0") && context.contains("receipt-1"));
+            assert!(!context.contains("discarded.txt"));
+        }
+        let events = harness.events();
+        let count = |kind| events.iter().filter(|e| e.kind() == Some(kind)).count();
+        assert_eq!(count("note"), collisions - usize::from(!recovered));
+        assert_eq!(count("action"), collisions);
+        assert_eq!(count("tool_result"), collisions);
+        assert!(!harness.workspace.path().join("discarded.txt").exists());
+    }
+}
