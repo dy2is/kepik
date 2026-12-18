@@ -4133,3 +4133,58 @@ async fn operator_override_is_an_ordinary_durable_user_turn() {
         "tag-looking ordinary text passes through verbatim: {user_rows:?}"
     );
 }
+
+#[tokio::test]
+async fn numbered_chat_slots_correlate_distinct_requests_and_refuse_old_replays() {
+    let read = |path: &str| {
+        Response::sse(tool_stream(
+            vec![tool("read_12", "read", json!({"path": path}))],
+            "tool_calls",
+            true,
+        ))
+    };
+    let provider = ScriptedProvider::start(vec![read("a.txt"), read("b.txt"), read("a.txt")]).await;
+    let mut harness = Harness::new(&provider);
+    for path in ["a.txt", "b.txt"] {
+        std::fs::write(harness.workspace.path().join(path), path).unwrap();
+    }
+    let (result, _) = harness.run().await;
+    assert!(result.unwrap_err().contains("repeated tool call id"));
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    let messages = requests[2]["messages"].as_array().unwrap();
+    let calls: Vec<_> = messages
+        .iter()
+        .filter_map(|m| m["tool_calls"][0]["id"].as_str())
+        .collect();
+    let results: Vec<_> = messages
+        .iter()
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0], calls[1]);
+    assert_eq!(calls, results);
+    let events = harness.events();
+    for kind in ["action", "tool_result"] {
+        assert_eq!(events.iter().filter(|e| e.kind() == Some(kind)).count(), 2);
+    }
+    assert!(!events.iter().any(|e| e.kind() == Some("note")));
+}
+
+#[tokio::test]
+async fn numbered_chat_slots_never_disambiguate_siblings() {
+    let provider = ScriptedProvider::start(vec![Response::sse(tool_stream(
+        vec![
+            tool("read_12", "read", json!({"path": "a.txt"})),
+            tool("read_12", "read", json!({"path":"b.txt"})),
+        ],
+        "tool_calls",
+        true,
+    ))])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let (result, _) = harness.run().await;
+    assert!(result.unwrap_err().contains("repeated tool call id"));
+    assert_eq!(provider.finish().await.len(), 1);
+    assert!(!harness.events().iter().any(|e| e.kind() == Some("action")));
+}

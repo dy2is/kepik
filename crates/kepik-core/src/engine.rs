@@ -376,6 +376,34 @@ fn independent_reader(call: &ToolCall, host: &dyn ToolHost, subagents: bool) -> 
         })
 }
 
+/// Chat Completions gateways sometimes number calls as `<tool>_<slot>`
+/// starting over in later responses. Such a slot correlates siblings, not
+/// the whole turn. The journal and subsequent tool messages use unique
+/// engine IDs. Retain every dispatched intent so A -> B -> A cannot replay A.
+#[derive(Default)]
+struct ProviderSlot {
+    numbered: bool,
+    intents: HashSet<String>,
+}
+
+impl ProviderSlot {
+    fn numbered(protocol: ProviderProtocol, call: &crate::provider::ToolCall) -> bool {
+        protocol == ProviderProtocol::OpenAi
+            && !call.name.is_empty()
+            && call.id.rsplit_once('_').is_some_and(|(name, index)| {
+                name == call.name && !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+            })
+    }
+
+    fn dispatched(&self, call: &crate::provider::ToolCall) -> bool {
+        self.intents
+            .contains(&crate::tools::model::canonical_intent_fingerprint(
+                &call.name,
+                &call.arguments,
+            ))
+    }
+}
+
 /// An unknown file postcondition does not erase a known process failure.
 /// Stop the batch without changing the receipt or inferring anything from logs.
 ///
@@ -2729,9 +2757,9 @@ impl Engine {
         let mut completed = false;
         let mut boundary_final = false;
         let mut final_text = String::new();
-        // Only retain canonical digests, never a second copy of tool arguments.
-        // None means the call was accepted but never reached dispatch.
-        let mut seen_call_ids = std::collections::HashMap::<String, Option<String>>::new();
+        // Settlement counts calls, not distinct provider labels.
+        let mut accepted_calls = 0_usize;
+        let mut seen_call_ids = std::collections::HashMap::<String, ProviderSlot>::new();
         // A successful tool between two malformed batches is real progress.
         // Never retry consecutive bad batches, or grow the turn without bound.
         let identity_limit = if self.subagent_depth == 0 { 3 } else { 1 };
@@ -2995,7 +3023,7 @@ impl Engine {
             // A transport retry is still the same logical request. Never
             // hand partial output from a previous attempt to a new account.
             let mut may_have_output = false;
-            let request_id = 'request: loop {
+            let (request_id, protocol) = 'request: loop {
                 if cancellation.is_now() {
                     return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                 }
@@ -3081,7 +3109,7 @@ impl Engine {
                     &self.messages,
                     None,
                     !may_have_output
-                        && seen_call_ids.len() == settled_calls
+                        && accepted_calls == settled_calls
                         && !cancellation.is_cancelled()
                         && !cancellation.message_stop_requested(),
                 );
@@ -3174,7 +3202,7 @@ impl Engine {
                         if !may_have_output
                             && !cancellation.is_cancelled()
                             && !cancellation.message_stop_requested()
-                            && seen_call_ids.len() == settled_calls
+                            && accepted_calls == settled_calls
                             && self.switch_after_refusal(&error, &mut emit)?
                         {
                             continue 'request;
@@ -3209,7 +3237,7 @@ impl Engine {
                                 // barrier is unsettled prior calls —
                                 // unlike the stream stage, where the
                                 // blanket non-Responses barrier stays.
-                                seen_call_ids.len() != settled_calls,
+                                accepted_calls != settled_calls,
                                 true,
                                 cancellation,
                                 turn_id,
@@ -3282,7 +3310,7 @@ impl Engine {
                             )?;
                             if !may_have_output
                                 && !cancellation.message_stop_requested()
-                                && seen_call_ids.len() == settled_calls
+                                && accepted_calls == settled_calls
                                 && self.switch_after_refusal(&error, &mut emit)?
                             {
                                 continue 'request;
@@ -3310,7 +3338,7 @@ impl Engine {
                                     error.stream_retry_billing_risk(),
                                     error.retry_delay(class, retry_budget.retries_used()),
                                     &mut retry_budget,
-                                    error.effect_risk(seen_call_ids.len(), settled_calls),
+                                    error.effect_risk(accepted_calls, settled_calls),
                                     false,
                                     cancellation,
                                     turn_id,
@@ -3432,7 +3460,7 @@ impl Engine {
                                 RetryBillingRisk::Unknown,
                                 RetryClass::Server.delay(retry_budget.retries_used()),
                                 &mut retry_budget,
-                                !seen_call_ids.is_empty(),
+                                accepted_calls != 0,
                                 false,
                                 cancellation,
                                 turn_id,
@@ -3492,7 +3520,7 @@ impl Engine {
                     self.record_provider_cancelled(&request_id, turn_id, "stream")?;
                     return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                 }
-                break request_id;
+                break (request_id, protocol);
             };
             if !finished {
                 self.journal.emit(
@@ -3662,16 +3690,23 @@ impl Engine {
             let mut batch_ids = HashSet::with_capacity(tool_calls.len());
             if tool_calls.iter().any(|call| {
                 call.id.trim().is_empty()
-                    || seen_call_ids.contains_key(&call.id)
                     || !batch_ids.insert(call.id.clone())
+                    || seen_call_ids.get(&call.id).is_some_and(|prior| {
+                        accepted_calls != settled_calls
+                            || !prior.numbered
+                            || !ProviderSlot::numbered(protocol, call)
+                            || prior.intents.is_empty()
+                            || prior.dispatched(call)
+                    })
             }) {
                 // Discard the whole batch. Distinguish broken correlation for
                 // new work from a replay of already dispatched intents. Neither
                 // is executable, but new work can be requested afresh after progress.
                 let can_replan = if self.subagent_depth == 0 {
                     tool_calls.iter().any(|call| {
-                        !matches!(seen_call_ids.get(&call.id), Some(Some(prior))
-                            if prior == &crate::tools::model::canonical_intent_fingerprint(&call.name, &call.arguments))
+                        !seen_call_ids
+                            .get(&call.id)
+                            .is_some_and(|prior| prior.dispatched(call))
                     })
                 } else {
                     self.effective_effects_scope() == EffectsScope::None
@@ -3680,7 +3715,7 @@ impl Engine {
                     && !awaiting_valid_result
                     && identity_repairs < identity_limit
                     && settled_calls > 0
-                    && seen_call_ids.len() == settled_calls
+                    && accepted_calls == settled_calls
                     && facts.artifacts.is_empty()
                     && !cancellation.is_cancelled()
                     && !cancellation.message_stop_requested()
@@ -3723,7 +3758,15 @@ impl Engine {
                     &mut emit,
                 );
             }
-            seen_call_ids.extend(batch_ids.into_iter().map(|id| (id, None)));
+            accepted_calls += tool_calls.len();
+            for call in &tool_calls {
+                seen_call_ids
+                    .entry(call.id.clone())
+                    .or_insert_with(|| ProviderSlot {
+                        numbered: ProviderSlot::numbered(protocol, call),
+                        intents: HashSet::new(),
+                    });
+            }
             if cancellation.message_stop_requested() {
                 let discarded = tool_calls
                     .iter()
@@ -3894,7 +3937,7 @@ impl Engine {
                         .as_ref()
                         .and_then(|id| seen_call_ids.get_mut(id))
                     {
-                        *slot = Some(key.clone());
+                        slot.intents.insert(key.clone());
                     }
                     // B4(b2): a gated spawn is served by the engine itself (a
                     // nested child turn), not by the tool host, so the engine
