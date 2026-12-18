@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, io::Write, path::PathBuf};
 #[path = "../kepik-desktop/build.rs"]
 mod mark;
 include!("src/files.rs");
@@ -28,14 +28,20 @@ fn main() {
         for name in NAMES {
             let path = PathBuf::from(&dir).join(name);
             println!("cargo:rerun-if-changed={}", path.display());
+            let bytes = fs::read(path).expect("setup input missing");
             if preview.is_some() {
-                let input = path.canonicalize().expect("preview input");
+                let input = out.join(format!("{name}.zlib"));
+                let mut encoder = flate2::write::ZlibEncoder::new(
+                    fs::File::create(&input).expect("create preview payload"),
+                    flate2::Compression::default(),
+                );
+                encoder.write_all(&bytes).expect("compress preview payload");
+                encoder.finish().expect("finish preview payload");
                 embedded.push_str(&format!(
                     "include_bytes!({:?}),",
                     input.to_str().expect("UTF-8 build path")
                 ));
             }
-            let bytes = fs::read(path).expect("setup input missing");
             assert!(bytes.starts_with(b"MZ"), "expected a Windows executable");
             list.push_str(&format!(
                 "({}, \"{:x}\"),",

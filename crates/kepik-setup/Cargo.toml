@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+flate2 = "1"
 kepik-updates = { path = "../kepik-updates" }
 eframe = { version = "0.32.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
 egui = "0.32.3"
@@ -19,6 +20,7 @@ tempfile.workspace = true
 fs2.workspace = true
 
 [build-dependencies]
+flate2 = "1"
 winresource = "0.1"
 sha2.workspace = true
 

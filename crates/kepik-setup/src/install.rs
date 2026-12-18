@@ -39,18 +39,31 @@ pub fn installed_version(target: &Path) -> io::Result<Option<Version>> {
         .map_err(|_| invalid("Invalid installed version"))
 }
 
+// Bound inflation by the length pinned at build time. Never use a filename
+// or a size supplied by the compressed stream.
+fn unpack(data: &[u8], length: u64, output: &mut impl Write) -> io::Result<()> {
+    let decoder = flate2::bufread::ZlibDecoder::new(data);
+    let mut bounded = decoder.take(length + 1);
+    if io::copy(&mut bounded, output)? != length
+        || bounded.into_inner().total_in() != data.len() as u64
+    {
+        return Err(invalid("Unexpected embedded file length"));
+    }
+    Ok(())
+}
+
 pub fn verify_source(source: &Path) -> io::Result<()> {
     if !crate::EMBEDDED.is_empty() {
-        if crate::EMBEDDED.len() != NAMES.len()
-            || PACKAGE.len() != NAMES.len()
-            || crate::EMBEDDED
-                .iter()
-                .zip(PACKAGE)
-                .any(|(bytes, &(len, hash))| {
-                    bytes.len() as u64 != len || format!("{:x}", Sha256::digest(bytes)) != hash
-                })
-        {
-            return Err(invalid("Invalid embedded preview"));
+        Package(PACKAGE).check_pins()?;
+        if crate::EMBEDDED.len() != NAMES.len() {
+            return Err(invalid("Incomplete preview"));
+        }
+        for (bytes, &(len, hash)) in crate::EMBEDDED.iter().zip(PACKAGE) {
+            let mut digest = Sha256::new();
+            unpack(bytes, len, &mut digest)?;
+            if format!("{:x}", digest.finalize()) != hash {
+                return Err(invalid("Invalid embedded preview"));
+            }
         }
         return Ok(());
     }
@@ -288,7 +301,7 @@ impl Package<'_> {
                 check_directory(stage.path())?;
                 let mut dst = File::create_new(stage.path().join(name))?;
                 if let Some(bytes) = embedded.get(index) {
-                    dst.write_all(bytes)?;
+                    unpack(bytes, length, &mut dst)?;
                 } else {
                     check_directory(source)?;
                     let path = source.join(name);

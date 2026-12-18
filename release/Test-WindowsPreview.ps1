@@ -22,6 +22,7 @@ foreach ($name in $files + $archive) {
     $hashes[$name] = (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
     if ($lines -cnotcontains "$($hashes[$name])  $name") { throw "Checksum mismatch for $name" }
 }
+& "$PSScriptRoot/Test-RuntimeImports.ps1" -Directory $root
 $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $root $archive))
 try {
     if ($zip.Entries.Count -ne $files.Count) { throw 'Unexpected ZIP contents.' }

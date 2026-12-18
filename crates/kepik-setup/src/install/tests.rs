@@ -320,13 +320,24 @@ fn standalone_preview_checks_bytes_before_publishing() {
     let pins = f.pins();
     let package = Package(&pins);
     let absent = f.source.join("absent");
-    let mut bytes = [CONTENT; 4];
-    bytes[1] = b"MZinvalid fixture";
+    let compress = |data: &[u8]| {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    };
+    let valid = compress(CONTENT);
+    let altered = compress(b"MZinvalid fixture");
+    let mut bytes = [valid.as_slice(); 4];
+    bytes[1] = &altered;
     assert!(package
         .apply_from(&absent, &f.target, Mode::Install, |_| {}, &bytes)
         .is_err());
     assert!(!f.target.join(NAMES[0]).exists());
-    bytes[1] = CONTENT;
+    let mut bounded = Vec::new();
+    assert!(unpack(&valid, 3, &mut bounded).is_err());
+    assert!(bounded.len() <= 4);
+    bytes[1] = &valid;
     package
         .apply_from(&absent, &f.target, Mode::Install, |_| {}, &bytes)
         .unwrap();

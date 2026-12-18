@@ -68,6 +68,7 @@ try {
     } finally { $env:KEPIK_SETUP_SOURCE = $previous }
 
     Copy-SignedExecutable 'kepik-setup.exe' 'KepikSetup.exe'
+    & "$PSScriptRoot/Test-RuntimeImports.ps1" -Directory $root
     $setup = Get-VerifiedHashes Installer 'KepikSetup.exe'
     $streams[$setup.File] = [IO.File]::OpenRead((Join-Path $root $setup.File))
     $zipName = 'Kepik-windows-x64.zip'
