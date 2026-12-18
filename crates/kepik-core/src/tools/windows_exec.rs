@@ -256,15 +256,35 @@ fn quote(s: &str) -> String {
     arg
 }
 
-// Windows PowerShell 5.1 does not apply ErrorActionPreference to native
-// exit codes. Ask its parser for statement boundaries inside the container.
-// Keep one script scope and one execution. Never split command text, inspect
-// stderr, or insert a check between a command and its explicit status test.
-// ScriptBlock.ToString excludes the braces. Offsets and StringBuilder both
-// count UTF-16 units. Apply insertions backwards to preserve source locations.
-const CHECK_NATIVE_STEPS: &str = r#"{
-    param([scriptblock] $program)
-    $ast = $program.Ast
+// Keep the wrapper constant. MXC supplies the program as data and the shell
+// removes it before parsing so children cannot inherit the command text.
+// PowerShell initializes its automatic home and drive provider from the
+// disposable startup profile. Align both with the persistent project home.
+const EXEC_SOURCE: &str = "KEPIK_EXEC_SOURCE";
+const POWERSHELL_RUNNER: &str = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$OutputEncoding=[Console]::OutputEncoding
+$env:USERPROFILE=$env:HOME
+$env:APPDATA=$env:HOME+'\AppData\Roaming'
+$env:LOCALAPPDATA=$env:HOME+'\AppData\Local'
+Set-Variable -Name HOME -Scope Global -Value $env:HOME -Force
+(Get-PSProvider FileSystem).Home=$env:HOME
+
+$private:program = & {
+    $source = $env:KEPIK_EXEC_SOURCE
+    $env:KEPIK_EXEC_SOURCE = $null
+    if ([string]::IsNullOrWhiteSpace($source)) { throw 'Missing command input' }
+    $issues = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$issues)
+    if ($issues.Count) {
+        $issue = $issues[0]
+        [Console]::Error.WriteLine("[PowerShell parse, line $($issue.Extent.StartLineNumber), column $($issue.Extent.StartColumnNumber), $($issue.ErrorId)] No statements ran.")
+        return
+    }
+    # PowerShell 5.1 does not stop on native exit codes. Use parser boundaries,
+    # leaving a command with an explicit status check to its own handler.
+    # Both the parser and StringBuilder count UTF-16 units from source start.
     $blocks = $ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.NamedBlockAst] -or
@@ -283,18 +303,33 @@ const CHECK_NATIVE_STEPS: &str = r#"{
                 $node -is [System.Management.Automation.Language.VariableExpressionAst] -and
                 $node.VariablePath.UserPath -in '?','LASTEXITCODE','global:LASTEXITCODE'
             }, $false)) { continue }
-            $checks[$step.Extent.EndOffset - $ast.Extent.StartOffset - 1] = $step.Extent.StartLineNumber - $ast.Extent.StartLineNumber
+            $checks[$step.Extent.EndOffset] = $step.Extent.StartLineNumber
         }
     }
-    if (!$checks.Count) { return $program }
-    $text = [System.Text.StringBuilder]::new($program.ToString())
+    if (!$checks.Count) { return $ast.GetScriptBlock() }
+    $text = [System.Text.StringBuilder]::new($source)
     for ($i = $checks.Count - 1; $i -ge 0; $i--) {
         $line = $checks.Values[$i]
         $guard = ';if (!$? -and $LASTEXITCODE) { [Console]::Error.WriteLine("Stopped after native failure on line ' + $line + ' (exit $LASTEXITCODE)."); exit $LASTEXITCODE }'
         [void]$text.Insert($checks.Keys[$i], $guard)
     }
     [scriptblock]::Create($text.ToString())
-}"#;
+}
+if ($null -eq $private:program) { exit 1 }
+try {
+    & $private:program
+} catch {
+    # Never format the full ErrorRecord or its source excerpt. The exception
+    # message is ordinary untrusted stderr and goes through the normal redactor.
+    $code = ($_.FullyQualifiedErrorId -split ',', 2)[0]
+    if ($code -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,79}$') { $code = $_.Exception.GetType().Name }
+    $detail = ($_.Exception.Message -split '[\r\n]', 2)[0]
+    $detail = $detail.Substring(0, [Math]::Min(1024, $detail.Length))
+    [Console]::Error.WriteLine("[PowerShell runtime, line $($_.InvocationInfo.ScriptLineNumber), $($_.CategoryInfo.Category), $code] $detail")
+    exit 1
+}
+if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
+"#;
 
 /// Only accept versioned editor installations explicitly on the user's PATH.
 /// Never export PATH itself, the Hub, a parent folder or a profile directory.
@@ -481,17 +516,12 @@ pub(super) fn plan(
     // scratch files must stay disposable. Publish the project data paths
     // to the command only after the container has initialized. The workspace
     // name never becomes PowerShell source.
-    let script = format!(
-        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; \
-        $env:USERPROFILE=$env:HOME; $env:APPDATA=$env:HOME+'\\AppData\\Roaming'; $env:LOCALAPPDATA=$env:HOME+'\\AppData\\Local'; \
-        & (& {CHECK_NATIVE_STEPS} {{\n{command}\n}})\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
-    );
     let line = format!(
         "{} -NoLogo -NoProfile -NonInteractive -Command {}",
         quote(&ps),
-        quote(&script)
+        quote(POWERSHELL_RUNNER)
     );
-    if line.encode_utf16().count() >= 32767 {
+    if line.encode_utf16().count() + command.encode_utf16().count() >= 32767 {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "Windows command line too long. Write a project script first.",
@@ -652,6 +682,7 @@ pub(super) fn plan(
     let home = path(&super::sandbox::project_home(root)?)?;
     request.filesystem = Some(policy);
     request.environment = Some(vec![
+        (EXEC_SOURCE.into(), command.into()),
         ("SystemRoot".into(), win.clone()),
         ("WINDIR".into(), win),
         ("ComSpec".into(), format!(r"{system}\cmd.exe")),

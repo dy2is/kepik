@@ -8,6 +8,116 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> ToolResult {
+    let status = match run.outcome.classify_status() {
+        "succeeded" => ToolStatus::Succeeded,
+        "benign_no_match" => ToolStatus::BenignNoMatch,
+        "uncertain" => ToolStatus::Uncertain,
+        "aborted" => ToolStatus::Aborted,
+        _ => ToolStatus::Failed,
+    };
+    // The provider receives only the receipt text. Keep the process
+    // exit distinct from evidence about workspace effects.
+    let mut prefix_bytes = 0;
+    let silent = !run.supervision_failed
+        && !run.output_truncated
+        && run.stdout.trim().is_empty()
+        && run.stderr.trim().is_empty();
+    let mut text = run.output_excerpt;
+    if status != ToolStatus::Succeeded || text.is_empty() || !run.path_evidence.is_empty() {
+        let exit = run.outcome.exit_code.map_or_else(
+            || "no exit code".to_owned(),
+            |code| format!("exit code {code}"),
+        );
+        let reason = run
+            .outcome
+            .postcondition_reason
+            .as_deref()
+            .unwrap_or_default();
+        // A non-zero exit, a timeout and missing file evidence convey
+        // different facts. Keep the durable status conservative.
+        let verdict = if run.outcome.timed_out {
+            "timed out"
+        } else if run.outcome.cancelled {
+            "cancelled"
+        } else if run.supervision_failed {
+            "supervision incomplete"
+        } else if run.benign_exit {
+            "benign_no_match"
+        } else if run.outcome.exit_code.is_some_and(|code| code != 0) {
+            "failed"
+        } else if status == ToolStatus::Uncertain && run.outcome.exit_code == Some(0) {
+            "completed, file changes unverified"
+        } else {
+            run.outcome.classify_status()
+        };
+        let mut summary = format!("[process {exit}, {verdict}] {reason}");
+        // The supervisor de-duplicates citations in request order. Keep
+        // paths and untrusted command text out of the observation labels.
+        use kepik_types::command::{file_observation, file_summary};
+        summary.push_str(&file_summary(run.path_evidence.iter().map(|file| {
+            file_observation(
+                file.before.is_some(),
+                file.after.as_ref().map(|after| after.size),
+                file.changed,
+                file.error.is_some(),
+            )
+        })));
+        if verdict == "failed" && silent {
+            summary.push_str(
+                " No console output captured. The exit code alone does not identify the cause.",
+            );
+        }
+        text = if text.is_empty() {
+            summary.trim_end().to_owned()
+        } else {
+            if !run.outcome.cancelled
+                && run.outcome.exit_code.is_some()
+                && !run.output_truncated
+                && !run.supervision_failed
+                && !reason.contains(['\n', '\r'])
+                && !text.trim().is_empty()
+            {
+                prefix_bytes = summary.trim_end().len() + 1;
+            }
+            format!("{}\n{text}", summary.trim_end())
+        };
+    }
+    let mut result = ToolResult::new(call, status, true, text);
+    result.error_kind = match status {
+        _ if run.outcome.timed_out => Some(ToolErrorKind::Timeout),
+        ToolStatus::Succeeded | ToolStatus::BenignNoMatch => None,
+        ToolStatus::Uncertain => Some(ToolErrorKind::Uncertain),
+        ToolStatus::Aborted => Some(ToolErrorKind::Cancelled),
+        _ => Some(ToolErrorKind::Environment),
+    };
+    result.meta = serde_json::json!({
+        "exit_code": run.outcome.exit_code,
+        "preflight_ms": run.preflight.as_millis(),
+        "launch_ms": run.launch.as_millis(),
+        "supervision_ms": run.supervision.as_millis(),
+        "cancelled": run.outcome.cancelled,
+        "timed_out": run.outcome.timed_out,
+        "postcondition": run.outcome.postcondition,
+        "postcondition_reason": run.outcome.postcondition_reason,
+        "output_path": run.outcome.output_path,
+        "console_prefix_bytes": prefix_bytes,
+        "output_truncated": run.output_truncated,
+        "console_silent": silent,
+        "excerpt_truncated": run.excerpt_truncated,
+        "benign_exit": run.benign_exit,
+        "path_evidence": run.path_evidence,
+    });
+    if let Some(digest) = run.output_sha256 {
+        result.meta["output_sha256"] = digest.into();
+        result.meta["output_handle"] = run.output_path.file_stem().and_then(|v| v.to_str()).into();
+    }
+    if run.supervision_failed {
+        result.meta["supervision_failed"] = true.into();
+    }
+    result
+}
+
 pub(super) fn supervision_error(call: &ToolCallEnvelope, error: io::Error) -> ToolResult {
     if process::started_before_error(&error) {
         let mut result = ToolResult::new(call, ToolStatus::Uncertain, true, error.to_string());

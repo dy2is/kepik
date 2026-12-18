@@ -390,3 +390,44 @@ async fn none_and_staged_scopes_refuse_exec_before_spawn() {
         assert!(!workspace.path().join("nope").exists());
     }
 }
+
+#[tokio::test]
+async fn foreground_observations_distinguish_exit_streams_and_cited_files() {
+    let (host, journal, _home, workspace) = host();
+    std::fs::write(workspace.path().join("old"), "old").unwrap();
+    let mut request = call("observations", "unused", None);
+    request.arguments = json!({
+        "cmd":"printf ok; printf test > new; : > empty",
+        "cited_paths":["new","new","old","missing","empty"]
+    });
+    let receipt = host.execute(&request).await;
+    assert_eq!(receipt.status, ToolStatus::Succeeded);
+    assert_eq!(receipt.meta["postcondition"], "unknown");
+    assert!(
+        receipt
+            .text
+            .contains("created, unchanged, absent, created empty."),
+        "{receipt:?}"
+    );
+    let start = receipt.meta["console_prefix_bytes"].as_u64().unwrap() as usize;
+    let suffix = receipt.meta["console_footer_bytes"].as_u64().unwrap() as usize;
+    assert_eq!(&receipt.text[start..receipt.text.len() - suffix], "ok");
+    assert_eq!(rows(&journal).last().unwrap()["text"], receipt.text);
+    for (id, command, silent) in [
+        ("silent", "exit 37", true),
+        ("loud", "printf 'No console output' >&2; exit 37", false),
+    ] {
+        let mut request = call(id, command, None);
+        request.arguments = json!({"cmd":command});
+        let receipt = host.execute(&request).await;
+        assert_eq!(receipt.status, ToolStatus::Failed);
+        assert_eq!(receipt.meta["console_silent"], silent);
+        assert_eq!(receipt.text.contains("exit code alone"), silent);
+        assert!(!receipt.text.contains("read the project log"));
+    }
+    let mut request = call("missing", "unused", None);
+    request.name = "read".to_owned();
+    request.arguments = json!({"path":"missing"});
+    let receipt = host.execute(&request).await;
+    assert_eq!(receipt.meta["input_missing"], true, "{receipt:?}");
+}

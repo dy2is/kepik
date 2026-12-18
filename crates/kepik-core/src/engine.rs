@@ -404,6 +404,56 @@ impl ProviderSlot {
     }
 }
 
+/// Disposition for a command that needs replanning. Unlike the history
+/// ledger, the dispatch boundary also sees pre-launch refusals, lost
+/// supervision and old receipts with incomplete fields. Never parse stderr.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandFailure {
+    NotStarted,
+    Exited,
+    Deadline,
+    UnknownEffects,
+}
+
+impl CommandFailure {
+    fn from_result(result: &crate::tools::ToolResult) -> Option<Self> {
+        use crate::tools::{ToolErrorKind, ToolStatus};
+        if result.name != "exec" {
+            return None;
+        }
+        if !result.executed {
+            return matches!(result.status, ToolStatus::Rejected | ToolStatus::Denied)
+                .then_some(Self::NotStarted);
+        }
+        let meta = &result.meta;
+        if result.error_kind == Some(ToolErrorKind::Timeout) && meta["timed_out"] == true {
+            return Some(Self::Deadline);
+        }
+        if meta["supervision_failed"] == true {
+            return Some(Self::UnknownEffects);
+        }
+        if matches!(result.status, ToolStatus::Failed | ToolStatus::Uncertain)
+            && meta["exit_code"].as_i64().is_some_and(|code| code != 0)
+            && meta["benign_exit"] != true
+            && meta["cancelled"] != true
+            && meta["timed_out"] != true
+            && meta["cancelled_after_action"] != true
+        {
+            return Some(
+                if result.status == ToolStatus::Failed
+                    && meta["cancelled"] == false
+                    && meta["timed_out"] == false
+                {
+                    Self::Exited
+                } else {
+                    Self::UnknownEffects
+                },
+            );
+        }
+        None
+    }
+}
+
 /// An unknown file postcondition does not erase a known process failure.
 /// Stop the batch without changing the receipt or inferring anything from logs.
 ///
@@ -433,6 +483,9 @@ fn aborts_tool_batch(result: &crate::tools::ToolResult) -> bool {
     if result.name == "mcp_call" && result.status == ToolStatus::Failed && !result.executed {
         return true;
     }
+    if CommandFailure::from_result(result).is_some() {
+        return true;
+    }
     if !result.executed
         || matches!(
             result.error_kind,
@@ -458,22 +511,6 @@ fn aborts_tool_batch(result: &crate::tools::ToolResult) -> bool {
         && result.meta["remote_dispatch"] == "responded";
     if qualified_search || qualified_call {
         return false;
-    }
-    // A process deadline also marks the child cancelled. It does not cancel
-    // the whole turn, so stop dependent siblings and let the agent replan.
-    if result.name == "exec"
-        && result.error_kind == Some(ToolErrorKind::Timeout)
-        && result.meta["timed_out"] == true
-    {
-        return true;
-    }
-    if result.name == "exec" && result.status == ToolStatus::Uncertain {
-        let meta = &result.meta;
-        return meta["exit_code"].as_i64().is_some_and(|code| code != 0)
-            && meta["benign_exit"] != true
-            && meta["cancelled"] != true
-            && meta["timed_out"] != true
-            && meta["cancelled_after_action"] != true;
     }
     result.status == ToolStatus::Failed
 }
@@ -4034,13 +4071,10 @@ impl Engine {
                         // Keep a barrier even after the next success. Never skip
                         // over a writer to read what it was supposed to change.
                         // Timeouts and unknown effects still stop the entire tail.
-                        let exited = call.name == "exec"
-                            && result.status == crate::ToolStatus::Failed
-                            && result.meta["exit_code"].as_i64().is_some_and(|c| c != 0)
-                            && result.meta["cancelled"] == false
-                            && result.meta["timed_out"] == false;
-                        if exited
-                            || independent_reader(call, self.tool_host.as_ref(), self.subagents)
+                        if matches!(
+                            CommandFailure::from_result(&result),
+                            Some(CommandFailure::Exited | CommandFailure::NotStarted)
+                        ) || independent_reader(call, self.tool_host.as_ref(), self.subagents)
                         {
                             readers_only = true;
                         } else {

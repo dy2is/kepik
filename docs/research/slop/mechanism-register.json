@@ -5,9 +5,11 @@
     {
       "id": "tools.workspace_access",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-cli",
-      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Enforce exclusions on discovery and direct tools. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell.",
+      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell.",
       "paths": [
         "crates/kepik-core/src/tools/machine.rs",
+        "crates/kepik-core/src/tools/fs.rs",
+        "crates/kepik-core/src/tools/registry.rs",
         "crates/kepik-core/src/tools/runtime.rs",
         "crates/kepik-core/src/tools/windows_exec.rs",
         "crates/kepik-core/tests/machine_files.rs",
@@ -26,6 +28,8 @@
         "bridge::tests::access::read_only_handshake_refuses_extra_tools_and_effects",
         "bridge::tests::folderless::managed_project_honors_an_explicit_network_choice_only",
         "config::effects_config_tests::paired_bindings_reject_mismatched_and_private_directories",
+        "tools::fs::tests::missing_file_suggestions_preserve_absolute_labels_and_machine_exclusions",
+        "tools::registry::tests::exec_contract_tracks_command_authority_independently_of_files_and_network",
         "machine_files_filter_protected_state_from_direct_and_recursive_access",
         "machine_commands_start_in_the_project_and_keep_state_private",
         "machine_commands_decline_external_aliases_of_state_before_launch",
@@ -221,9 +225,12 @@
     },
     {
       "id": "core.exec_results",
-      "owner": "kepik-core",
-      "contract": "Separate process launch, exit, file effects and output retention. Stop sequential project commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema.",
+      "owner": "kepik-core + kepik-types + kepik-desktop",
+      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema.",
       "paths": [
+        "crates/kepik-types/src/command.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/memory/tool_observations.rs",
         "crates/kepik-core/src/tools/windows_exec.rs",
         "crates/kepik-core/src/tools/sandbox.rs",
         "crates/kepik-core/src/tools/process.rs",
@@ -235,6 +242,12 @@
         "crates/kepik-desktop/src/conversation.rs"
       ],
       "tests": [
+        "command::tests::current_and_legacy_exits_require_all_requested_checks_to_retire_a_failure",
+        "project_exec::foreground_observations_distinguish_exit_streams_and_cited_files",
+        "engine::tests::incomplete_supervision_and_preflight_refusal_never_dispatch_a_dependent_change",
+        "engine::no_progress::tests::recovery_uses_typed_evidence_and_never_promotes_console_text",
+        "windows_exec::powershell_diagnostics_distinguish_parse_errors_from_runtime_failures",
+        "conversation::tests::exec_console_needs_a_matching_header_for_current_file_checks",
         "project_exec::project_reads_a_redacted_log_window_without_reexecution",
         "project_exec::bash_preserves_unhandled_failures_and_explicit_recovery",
         "windows_exec::native_failure_stops_the_sequence_and_reaches_the_receipt",

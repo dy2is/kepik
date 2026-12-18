@@ -1,6 +1,8 @@
 //! Project the daemon's transcript without opening local journals or calling providers.
 use crate::tr;
-use kepik_types::command::{failures, process_meta, CommandOutcome, Failure, FileChecks};
+use kepik_types::command::{
+    failures, file_observation, file_summary, process_meta, CommandOutcome, Failure, FileChecks,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -239,19 +241,43 @@ impl Activity {
         }
         if start > 0 {
             let report = self.command?;
-            let code = report.code?;
             let header = self.output.get(..start)?.strip_suffix('\n')?;
             let reason = meta["postcondition_reason"].as_str()?;
-            if !matches!(
-                self.status,
-                Status::Exited | Status::Failed | Status::CheckFiles | Status::NoMatch
-            ) || report.files == FileChecks::Unavailable
-                || !header.starts_with(&format!("[process exit code {code}, "))
-                || header.contains(['\n', '\r'])
+            if header.contains(['\n', '\r'])
                 || reason.is_empty()
-                || !header.contains(reason)
+                || report.files == FileChecks::Unavailable
             {
                 return None;
+            }
+            let code = report.code?;
+            let verdict = match (self.status, code) {
+                (Status::Succeeded | Status::CheckFiles, 0) if event["status"] == "succeeded" => {
+                    "succeeded"
+                }
+                (Status::Exited | Status::CheckFiles, 0) if event["status"] == "uncertain" => {
+                    "completed, file changes unverified"
+                }
+                (Status::Failed, c) if c != 0 => "failed",
+                (Status::NoMatch, _) => "benign_no_match",
+                _ => return None,
+            };
+            let suffix =
+                header.strip_prefix(&format!("[process exit code {code}, {verdict}] {reason}"))?;
+            // Older receipts have no citation summary. A new success prefix
+            // only exists when the daemon actually checked cited files.
+            if !suffix.is_empty() || verdict == "succeeded" {
+                let paths = meta["path_evidence"].as_array()?;
+                let expected = file_summary(paths.iter().map(|file| {
+                    file_observation(
+                        !file["before"].is_null(),
+                        file["after"]["size"].as_u64(),
+                        file["changed"].as_bool(),
+                        !file["error"].is_null(),
+                    )
+                }));
+                if expected.is_empty() || suffix != expected {
+                    return None;
+                }
             }
         }
         // Never hide the only explanation for a failed or incomplete command.
@@ -334,13 +360,11 @@ impl CommandReport {
         if meta["supervision_failed"] == true {
             return Status::Unverified;
         }
-        if event["status"] != "uncertain" || event["error_kind"] != "uncertain" {
-            return original;
-        }
-        match (self.code, self.files) {
-            (Some(0), FileChecks::NoneRequested) => Status::Exited,
-            (Some(0), FileChecks::Incomplete) => Status::CheckFiles,
-            (Some(code), _) if code != 0 => Status::Failed,
+        match (CommandOutcome::from_process(event), self.files) {
+            (Some(CommandOutcome::Exited), FileChecks::NoneRequested) => Status::Exited,
+            (Some(CommandOutcome::Exited), FileChecks::Incomplete) => Status::CheckFiles,
+            (Some(CommandOutcome::Exited), FileChecks::Unavailable) => Status::Unverified,
+            (Some(CommandOutcome::Failed(_)), _) => Status::Failed,
             _ => original,
         }
     }

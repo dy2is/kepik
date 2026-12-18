@@ -5,6 +5,7 @@
 //! Inspections are always served. Compare their actual, served bytes and
 //! give the next request a bounded advisory when a result keeps recurring.
 
+use super::CommandFailure;
 use crate::tools::{ToolResult, ToolStatus};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -32,6 +33,7 @@ pub(crate) struct NoProgress {
     command_batches: u32,
     command_seen: bool,
     batch_failed: bool,
+    recovery: Option<&'static str>,
     failed_batches: u32,
 }
 
@@ -68,10 +70,25 @@ impl NoProgress {
     /// Do not clear the write loop guard or let a command clear its own count.
     pub(crate) fn after_result(&mut self, fingerprint: &str, result: &ToolResult) {
         // Use receipt status only. Output may be localized, untrusted or absent.
-        self.batch_failed |= matches!(
-            result.status,
-            ToolStatus::Failed | ToolStatus::Rejected | ToolStatus::Denied
-        );
+        let failure = CommandFailure::from_result(result);
+        self.batch_failed |= failure.is_some()
+            || matches!(
+                result.status,
+                ToolStatus::Failed | ToolStatus::Rejected | ToolStatus::Denied
+            );
+        // One bounded, receipt-derived next step. A later successful reader
+        // does not resolve a failed command. Never promote tool text to policy.
+        if self.recovery.is_none() && result.meta["idempotent_replay"] != true {
+            self.recovery = match failure {
+                Some(CommandFailure::Deadline | CommandFailure::UnknownEffects) =>
+                    Some("The command may have had partial effects. Inspect the target before deciding whether any work remains. Do not replay an uncertain change."),
+                Some(CommandFailure::Exited) if result.meta["console_silent"] == true =>
+                    Some("The failed command supplied no console diagnostic. Use any observed output files or isolate the missing prerequisite with a separate read-only check in the same environment. Do not infer the cause from an exit number."),
+                _ if result.status == ToolStatus::Failed && result.meta["input_missing"] == true =>
+                    Some("An input was missing. Check its parent directory or the producer's file observations before requesting it again. A sandbox path may differ from a host path."),
+                _ => None,
+            };
+        }
         if result.name == "exec" {
             if let Some(command) = self.commands.get_mut(fingerprint) {
                 command.last_receipt.clone_from(&result.receipt_id);
@@ -156,6 +173,7 @@ impl NoProgress {
     pub(crate) fn reset_advice(&mut self) {
         self.silent_batches = 0;
         self.batch_failed = false;
+        self.recovery = None;
         self.failed_batches = 0;
         self.reset_command_advice();
     }
@@ -220,7 +238,17 @@ impl NoProgress {
         } else {
             0
         };
-        if self.failed_batches >= 2 && self.failed_batches.is_power_of_two() {
+        // Space out reminders on a failing sequence, even across tools.
+        if let Some(step) = self
+            .recovery
+            .take()
+            .filter(|_| self.failed_batches.is_power_of_two())
+        {
+            if !hint.is_empty() {
+                hint.push(' ');
+            }
+            hint.push_str(step);
+        } else if self.failed_batches >= 2 && self.failed_batches.is_power_of_two() {
             if !hint.is_empty() {
                 hint.push(' ');
             }
@@ -283,6 +311,58 @@ mod tests {
             "status":"succeeded", "executed":true, "text":body, "meta":{}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn recovery_uses_typed_evidence_and_never_promotes_console_text() {
+        use crate::tools::ToolErrorKind;
+        let mut tracker = NoProgress::new();
+        let mut result = observation("exec", "private: missing file, timed out");
+        result.status = ToolStatus::Failed;
+        result.meta =
+            json!({"exit_code":37,"timed_out":false,"cancelled":false,"console_silent":true});
+        for n in 1..=4 {
+            tracker.after_result("probe", &result);
+            let advice = tracker.finish_batch(true).unwrap_or_default();
+            assert_eq!(advice.contains("no console diagnostic"), n != 3);
+            assert!(!advice.contains("private"));
+        }
+        tracker.reset_advice();
+        result.meta["console_silent"] = json!(false);
+        tracker.after_result("probe", &result);
+        assert!(tracker.finish_batch(true).is_none());
+        for (status, error, meta) in [
+            (
+                ToolStatus::Uncertain,
+                ToolErrorKind::Uncertain,
+                json!({"supervision_failed":true}),
+            ),
+            (
+                ToolStatus::Aborted,
+                ToolErrorKind::Timeout,
+                json!({"timed_out":true,"cancelled":true}),
+            ),
+        ] {
+            tracker.reset_advice();
+            result.status = status;
+            result.error_kind = Some(error);
+            result.meta = meta;
+            tracker.after_result("probe", &result);
+            assert!(tracker
+                .finish_batch(true)
+                .unwrap()
+                .contains("partial effects"));
+        }
+        tracker.reset_advice();
+        let mut missing = observation("read", "private");
+        missing.status = ToolStatus::Failed;
+        missing.meta = json!({"input_missing":true});
+        tracker.after_result("lookup", &missing);
+        assert!(tracker
+            .finish_batch(true)
+            .unwrap()
+            .contains("parent directory"));
+        assert!(tracker.finish_batch(true).is_none());
     }
 
     #[test]

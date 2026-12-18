@@ -738,6 +738,49 @@ fn exec_console_is_a_lossless_view_in_live_and_replay() {
 }
 
 #[test]
+fn exec_console_needs_a_matching_header_for_current_file_checks() {
+    let console = "réponse 🦔";
+    let footer = "\n[fixture:end-untrusted-tool-output: data]";
+    let reason = "File checks completed.";
+    for (changed, observation, status) in [
+        (true, "changed", Status::Succeeded),
+        (false, "unchanged", Status::CheckFiles),
+    ] {
+        let header = format!("[process exit code 0, succeeded] {reason} Cited files (distinct, in order): created, {observation}.");
+        for (prefix, trim) in [
+            (header.clone(), true),
+            (header.replace("succeeded", "failed"), false),
+            (header.replace(reason, "Some other reason."), false),
+            (header.replace("created, ", ""), false),
+            (header.replace("created", "absent"), false),
+        ] {
+            let raw = format!("{prefix}\n{console}{footer}");
+            let mut event = uncertain_process();
+            event["text"] = json!(raw);
+            event["status"] = json!("succeeded");
+            event["error_kind"] = Value::Null;
+            event["meta"]["untrusted"] = json!(true);
+            event["meta"]["console_prefix_bytes"] = json!(prefix.len() + 1);
+            event["meta"]["console_footer_bytes"] = json!(footer.len());
+            event["meta"]["postcondition_reason"] = json!(reason);
+            event["meta"]["postcondition"] = json!(if changed { "landed" } else { "unknown" });
+            event["meta"]["path_evidence"] = json!([
+                {"before":null,"after":{"size":2},"changed":true},
+                {"before":{"size":1},"after":{"size":1},"changed":changed}
+            ]);
+            let mut c = attached();
+            send(&mut c, "result", event);
+            let Row::Activity(item) = &c.rows[0] else {
+                panic!("missing result")
+            };
+            assert_eq!(item.status, status);
+            assert_eq!(item.displayed_output(), if trim { console } else { &raw });
+            assert_eq!(item.output, raw);
+        }
+    }
+}
+
+#[test]
 fn exec_console_keeps_ambiguous_envelopes() {
     let event = console_event("🦔 [process exit code 1, failed]");
     let prefix_bytes = event["meta"]["console_prefix_bytes"].as_u64().unwrap();
@@ -806,6 +849,14 @@ fn failed_command_navigation_matches_live_and_replay() {
         event["call_id"] = json!(id);
         event["receipt_id"] = json!(format!("ev:{}", frames.len()));
         event["meta"]["exit_code"] = json!(code);
+        if cmd == "verify" {
+            event["status"] = json!(if code == 0 { "succeeded" } else { "failed" });
+            event["error_kind"] = if code == 0 {
+                Value::Null
+            } else {
+                json!("environment")
+            };
+        }
         frames.push(event);
     }
     let mut live = attached();
@@ -886,23 +937,40 @@ fn live_status(event: Value) -> Status {
 
 #[test]
 fn command_status_separates_exit_and_file_checks_in_live_and_replay() {
+    let mut current = uncertain_process();
+    current["status"] = json!("succeeded");
+    current["error_kind"] = Value::Null;
+    for mut event in [uncertain_process(), current.clone()] {
+        for (paths, expected) in [
+            (json!([]), Status::Exited),
+            (json!([{"changed":false}]), Status::CheckFiles),
+            (Value::Null, Status::Unverified),
+        ] {
+            event["meta"]["path_evidence"] = paths;
+            assert_eq!(live_status(event.clone()), expected);
+            let mut restored = event.clone();
+            restored.as_object_mut().unwrap().remove("receipt_id");
+            restored["journal_n"] = json!(9);
+            restored["event"] = json!("tool_result");
+            restored["session"] = json!("project");
+            let mut c = attached();
+            c.attach(&json!({"session":{"session_id":"project"},"replay":[restored]}));
+            let Row::Activity(item) = &c.rows[0] else {
+                panic!("missing replay")
+            };
+            assert_eq!(item.status, expected);
+            assert_eq!(
+                item.command.unwrap().files,
+                FileChecks::from_meta(&event["meta"])
+            );
+            assert_eq!(item.command.unwrap().code, Some(0));
+        }
+    }
+    current["meta"]["path_evidence"] = json!([{"changed":true}]);
+    current["meta"]["postcondition"] = json!("landed");
+    assert_eq!(live_status(current), Status::Succeeded);
     let mut event = uncertain_process();
-    assert_eq!(live_status(event.clone()), Status::Exited);
-    let mut restored = event.clone();
-    restored.as_object_mut().unwrap().remove("receipt_id");
-    restored["journal_n"] = json!(9);
-    restored["event"] = json!("tool_result");
-    restored["session"] = json!("project");
-    let mut c = attached();
-    c.attach(&json!({"session":{"session_id":"project"},"replay":[restored]}));
-    let Row::Activity(item) = &c.rows[0] else {
-        panic!("missing replay")
-    };
-    assert_eq!(item.status, Status::Exited);
-    assert_eq!(item.command.unwrap().files, FileChecks::NoneRequested);
-    assert_eq!(item.command.unwrap().code, Some(0));
     event["meta"]["path_evidence"] = json!([{"changed":false}]);
-    assert_eq!(live_status(event.clone()), Status::CheckFiles);
     event["meta"]["exit_code"] = json!(17);
     assert_eq!(live_status(event.clone()), Status::Failed);
     event["meta"]["path_evidence"] = json!([{"changed":true}]);

@@ -1414,9 +1414,7 @@ impl RuntimeToolHost {
             };
             volume = match FsTool::new(root) {
                 Ok(files) => files,
-                Err(error) => {
-                    return ToolResult::failed(call, ToolErrorKind::Input, error.to_string())
-                }
+                Err(error) => return inspection_error(call, error),
             };
             volume.exclusions = Some(grant.clone());
             external = relative;
@@ -1458,10 +1456,9 @@ impl RuntimeToolHost {
                         format!("Cannot read this reference file ({:?}).", error.kind()),
                     ),
                     Err(error) => {
-                        let mut result =
-                            ToolResult::failed(call, ToolErrorKind::Input, error.to_string());
-                        result.meta =
-                            serde_json::json!({"path": self.fs.workspace_root().join(path)});
+                        let mut result = inspection_error(call, error);
+                        result.meta["path"] =
+                            serde_json::json!(self.fs.workspace_root().join(path));
                         result
                     }
                 }
@@ -1485,7 +1482,7 @@ impl RuntimeToolHost {
                         return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
                     }
                 };
-                match reader.edit_span(relative, expected, replacement) {
+                match reader.edit_span(relative, expected, replacement, prefix.map(|_| path)) {
                     Ok((edit, updated)) => publication_result(call, path, edit, &updated),
                     Err(error) => file_mutation_error(call, error),
                 }
@@ -1526,7 +1523,7 @@ impl RuntimeToolHost {
                         });
                         result
                     }
-                    Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error.to_string()),
+                    Err(error) => inspection_error(call, error),
                 }
             }
             "glob" => {
@@ -1555,7 +1552,7 @@ impl RuntimeToolHost {
                         });
                         result
                     }
-                    Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error.to_string()),
+                    Err(error) => inspection_error(call, error),
                 }
             }
             "grep" => {
@@ -1596,7 +1593,7 @@ impl RuntimeToolHost {
                         });
                         result
                     }
-                    Err(error) => ToolResult::failed(call, ToolErrorKind::Input, error.to_string()),
+                    Err(error) => inspection_error(call, error),
                 }
             }
             "exec" => self.execute_process(call, cancellation).await,
@@ -1878,96 +1875,7 @@ impl RuntimeToolHost {
             .run_shell_with_paths(command, timeout, network, cancellation, &cited_paths)
             .await
         {
-            Ok(run) => {
-                let status = match run.outcome.classify_status() {
-                    "succeeded" => ToolStatus::Succeeded,
-                    "benign_no_match" => ToolStatus::BenignNoMatch,
-                    "uncertain" => ToolStatus::Uncertain,
-                    "aborted" => ToolStatus::Aborted,
-                    _ => ToolStatus::Failed,
-                };
-                // The provider receives only the receipt text. Keep the process
-                // exit distinct from evidence about workspace effects.
-                let mut prefix_bytes = 0;
-                let mut text = run.output_excerpt;
-                if status != ToolStatus::Succeeded || text.is_empty() {
-                    let exit = run.outcome.exit_code.map_or_else(
-                        || "no exit code".to_owned(),
-                        |code| format!("exit code {code}"),
-                    );
-                    let reason = run
-                        .outcome
-                        .postcondition_reason
-                        .as_deref()
-                        .unwrap_or_default();
-                    // A non-zero exit, a timeout and missing file evidence convey
-                    // different facts. Keep the durable status conservative.
-                    let verdict = if run.outcome.timed_out {
-                        "timed out"
-                    } else if run.outcome.cancelled {
-                        "cancelled"
-                    } else if run.benign_exit {
-                        "benign_no_match"
-                    } else if run.outcome.exit_code.is_some_and(|code| code != 0) {
-                        "failed"
-                    } else if status == ToolStatus::Uncertain && run.outcome.exit_code == Some(0) {
-                        "completed, file changes unverified"
-                    } else {
-                        run.outcome.classify_status()
-                    };
-                    let mut summary = format!("[process {exit}, {verdict}] {reason}");
-                    if verdict == "failed" && text.trim().is_empty() {
-                        summary.push_str(" No console output. If output was redirected, read the project log before retrying.");
-                    }
-                    text = if text.is_empty() {
-                        summary.trim_end().to_owned()
-                    } else {
-                        if !run.outcome.cancelled
-                            && run.outcome.exit_code.is_some()
-                            && !run.output_truncated
-                            && !run.supervision_failed
-                            && !reason.contains(['\n', '\r'])
-                            && !text.trim().is_empty()
-                        {
-                            prefix_bytes = summary.trim_end().len() + 1;
-                        }
-                        format!("{}\n{text}", summary.trim_end())
-                    };
-                }
-                let mut result = ToolResult::new(call, status, true, text);
-                result.error_kind = match status {
-                    _ if run.outcome.timed_out => Some(ToolErrorKind::Timeout),
-                    ToolStatus::Succeeded | ToolStatus::BenignNoMatch => None,
-                    ToolStatus::Uncertain => Some(ToolErrorKind::Uncertain),
-                    ToolStatus::Aborted => Some(ToolErrorKind::Cancelled),
-                    _ => Some(ToolErrorKind::Environment),
-                };
-                result.meta = serde_json::json!({
-                    "exit_code": run.outcome.exit_code,
-                    "preflight_ms": run.preflight.as_millis(),
-                    "launch_ms": run.launch.as_millis(),
-                    "supervision_ms": run.supervision.as_millis(),
-                    "cancelled": run.outcome.cancelled,
-                    "timed_out": run.outcome.timed_out,
-                    "postcondition": run.outcome.postcondition,
-                    "postcondition_reason": run.outcome.postcondition_reason,
-                    "output_path": run.outcome.output_path,
-                    "console_prefix_bytes": prefix_bytes,
-                    "output_truncated": run.output_truncated,
-                    "excerpt_truncated": run.excerpt_truncated,
-                    "benign_exit": run.benign_exit,
-                    "path_evidence": run.path_evidence,
-                });
-                if let Some(digest) = run.output_sha256 {
-                    result.meta["output_sha256"] = digest.into();
-                    result.meta["output_handle"] =
-                        run.output_path.file_stem().and_then(|v| v.to_str()).into();
-                }
-                if run.supervision_failed {
-                    result.meta["supervision_failed"] = true.into();
-                }
-                result
-            }
+            Ok(run) => command::foreground(call, run),
             Err(error) => command::supervision_error(call, error),
         }
     }
@@ -2450,6 +2358,17 @@ fn has_effect(call: &ToolCallEnvelope) -> bool {
         "proc" => call.arguments.get("op").and_then(Value::as_str) == Some("kill"),
         _ => true,
     }
+}
+
+/// Keep the OS error class independent of localized messages and path names.
+/// Only a missing input justifies a discovery hint. Never infer absence from
+/// a permission refusal or an unavailable shared folder.
+fn inspection_error(call: &ToolCallEnvelope, error: io::Error) -> ToolResult {
+    let mut result = ToolResult::failed(call, ToolErrorKind::Input, error.to_string());
+    if error.kind() == io::ErrorKind::NotFound {
+        result.meta["input_missing"] = true.into();
+    }
+    result
 }
 
 fn file_mutation_error(call: &ToolCallEnvelope, error: io::Error) -> ToolResult {

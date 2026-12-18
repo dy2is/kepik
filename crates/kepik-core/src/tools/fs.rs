@@ -615,6 +615,7 @@ impl FsTool {
         path: &str,
         needle: &str,
         replacement: &str,
+        label: Option<&str>,
     ) -> io::Result<(EditResult, String)> {
         if needle.is_empty() {
             return Err(io::Error::new(
@@ -622,7 +623,7 @@ impl FsTool {
                 "old_str cannot be empty",
             ));
         }
-        let (mut file, _) = self.open_read_target(path)?;
+        let (mut file, _) = self.open_read_target(path, label.unwrap_or(path))?;
         let original = read_utf8(&mut file)?;
         drop(file);
         let start = original.find(needle).ok_or_else(|| {
@@ -681,7 +682,7 @@ impl FsTool {
                 "read offset starts at 1",
             ));
         }
-        let (file, display_path) = self.open_read_target(path)?;
+        let (file, display_path) = self.open_read_target(path, label.unwrap_or(path))?;
         format_read_output(
             file,
             label.map(Path::new).unwrap_or(&display_path),
@@ -690,53 +691,138 @@ impl FsTool {
         )
     }
 
-    fn open_read_target(&self, path: &str) -> io::Result<(fs::File, PathBuf)> {
+    fn open_read_target(&self, path: &str, display: &str) -> io::Result<(fs::File, PathBuf)> {
         if self.exclusions.is_some() {
             self.check_path(&self.workspace_root.join(path))?;
         }
-        let (file, display) = self.open_rooted_file(path)?;
+        // A display label may be absolute or an alias. Only the relative
+        // path can participate in capability resolution.
+        #[cfg(windows)]
+        let resolved = resolve_windows_parent(&self.workspace_root, path);
+        #[cfg(not(windows))]
+        let resolved = self.rooted.resolve_parent(path);
+        let resolved = resolved.map_err(|error| read_error(display, error))?;
+
+        #[cfg(windows)]
+        let opened = {
+            self.check_path(&resolved.parent_dir.join(&resolved.name))?;
+            open_windows_regular_read(&resolved)
+        };
+        #[cfg(not(windows))]
+        let opened = open_regular_read_handle(&resolved);
+
+        let file = match opened {
+            Ok(file) => file,
+            #[cfg(any(target_os = "linux", windows))]
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // Inspect only the resolved parent, never a guessed ancestor.
+                #[cfg(target_os = "linux")]
+                let listing = {
+                    use std::os::fd::AsRawFd;
+                    self.rooted
+                        .ensure_resolved_parent_beneath_root(&resolved)
+                        .and_then(|_| {
+                            fs::read_dir(format!(
+                                "/proc/self/fd/{}",
+                                resolved.directory.as_raw_fd()
+                            ))
+                        })
+                };
+                #[cfg(windows)]
+                let listing =
+                    ensure_windows_parent_contained(&self.workspace_root, &resolved.parent_dir)
+                        .and_then(|_| fs::read_dir(&resolved.parent_dir));
+                let suggestions = listing
+                    .map(|entries| {
+                        self.rank_suggestions(entries, Path::new(path), Path::new(display))
+                    })
+                    .unwrap_or_default();
+                if suggestions.is_empty() {
+                    return Err(read_error(display, error));
+                }
+                return Err(io::Error::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "error: no such file: {display}\ndid you mean: {}",
+                        suggestions.join(", ")
+                    ),
+                ));
+            }
+            Err(error) => return Err(read_error(display, error)),
+        };
         if self.exclusions.is_some() {
             super::machine::check_file(&file)?;
         }
-        Ok((file, display))
+        #[cfg(not(windows))]
+        reject_hard_link_for_mutation(&file, HardLinkUse::Read)?;
+        Ok((file, resolved.display_path))
     }
 
-    fn open_rooted_file(&self, path: &str) -> io::Result<(fs::File, PathBuf)> {
-        #[cfg(windows)]
-        {
-            let resolved = match resolve_windows_parent(&self.workspace_root, path) {
-                Ok(resolved) => resolved,
-                Err(error) => return Err(read_error(path, error)),
-            };
-            self.check_path(&resolved.parent_dir.join(&resolved.name))?;
-            let file = match open_windows_regular_read(&resolved) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Err(windows_missing_file_error(&resolved));
-                }
-                Err(error) => return Err(error),
-            };
-            Ok((file, resolved.display_path))
+    /// Siblings share their entire directory prefix, so it is never evidence
+    /// of similarity. Keep both the scan and the number of handle probes small.
+    #[cfg(any(target_os = "linux", windows))]
+    fn rank_suggestions(
+        &self,
+        listing: fs::ReadDir,
+        requested: &Path,
+        display: &Path,
+    ) -> Vec<String> {
+        const MAX_ENTRIES: usize = 512;
+        const MAX_PROBES: usize = 12;
+        const MAX_RESULTS: usize = 3;
+        let Some(name) = requested.file_name().and_then(|name| name.to_str()) else {
+            return Vec::new();
+        };
+        // A common extension alone is also a poor reason to suggest a file.
+        let stem = requested
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(name);
+        let limit = (stem.chars().count() * 2 / 5).min(3);
+        if limit == 0 || name.chars().count() > 255 {
+            return Vec::new();
         }
-        #[cfg(not(windows))]
-        {
-            let resolved = match self.rooted.resolve_parent(path) {
-                Ok(resolved) => resolved,
-                Err(error) => return Err(read_error(path, error)),
-            };
-            let file = match open_regular_read_handle(&resolved) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Err(missing_file_error(&resolved));
+        let mut near = listing
+            .take(MAX_ENTRIES)
+            .flatten()
+            .filter_map(|entry| {
+                let candidate = entry.file_name().into_string().ok()?;
+                if candidate == name
+                    || candidate.chars().any(char::is_control)
+                    || candidate.starts_with('.') != name.starts_with('.')
+                {
+                    return None;
                 }
-                Err(error) => return Err(error),
-            };
-            reject_hard_link_for_mutation(&file, HardLinkUse::Read)?;
-
-            // The opened descriptor is the authority. Parent and final-component
-            // symlink swaps cannot redirect a read after this point.
-            Ok((file, resolved.display_path))
-        }
+                let distance = edit_distance(name, &candidate, limit)?;
+                let relative = requested.with_file_name(&candidate);
+                self.check_path(&self.workspace_root.join(&relative)).ok()?;
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
+                }
+                Some((distance, candidate))
+            })
+            .collect::<Vec<_>>();
+        near.sort_unstable();
+        near.into_iter()
+            .take(MAX_PROBES)
+            .filter_map(|(_, candidate)| {
+                let relative = requested.with_file_name(&candidate);
+                let label = display.with_file_name(&candidate);
+                // Recheck the entry with the same rooted walker. No file
+                // contents are read and a vanished sibling cannot recurse.
+                if let Some(grant) = &self.exclusions {
+                    if label.is_absolute() {
+                        grant.target(label.to_str()?).ok()?;
+                    }
+                }
+                let file = self.rooted.open_evidence_file(relative.to_str()?).ok()??;
+                if self.exclusions.is_some() {
+                    super::machine::check_file(&file).ok()?;
+                }
+                label.into_os_string().into_string().ok()
+            })
+            .take(MAX_RESULTS)
+            .collect()
     }
 
     pub fn default_read_limit() -> usize {
@@ -843,85 +929,30 @@ fn read_error(path: &str, error: io::Error) -> io::Error {
     }
 }
 
-/// Build a missing-file error with near matches listed from the pinned parent
-/// directory. Listing is done through the held directory fd, so it cannot be
-/// redirected by a later rename or symlink swap of the parent path.
-#[cfg(not(windows))]
-fn missing_file_error(resolved: &ResolvedParent) -> io::Error {
-    let requested = &resolved.display_path;
-    let mut message = format!("error: no such file: {}", requested.display());
-    let suggestions = list_suggestions(resolved, requested);
-    if !suggestions.is_empty() {
-        message.push_str(&format!("\ndid you mean: {}", suggestions.join(", ")));
-    }
-    io::Error::new(ErrorKind::NotFound, message)
-}
-
-#[cfg(not(windows))]
-fn list_suggestions(resolved: &ResolvedParent, requested: &Path) -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-
-        let parent = match requested.parent() {
-            Some(parent) => parent,
-            None => return Vec::new(),
-        };
-        let listing =
-            match fs::read_dir(format!("/proc/self/fd/{}", resolved.directory.as_raw_fd())) {
-                Ok(listing) => listing,
-                Err(_) => return Vec::new(),
-            };
-        rank_suggestions(listing, parent, requested)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (resolved, requested);
-        Vec::new()
-    }
-}
-
+/// Levenshtein distance over scalar values. Only cells within the allowed
+/// edit band can be part of a match, even for long, almost identical names.
 #[cfg(any(target_os = "linux", windows))]
-fn rank_suggestions(listing: fs::ReadDir, parent: &Path, requested: &Path) -> Vec<String> {
-    let path_len = requested.to_string_lossy().len().max(1);
-    let mut near = listing
-        .filter_map(Result::ok)
-        .map(|entry| {
-            let candidate = parent.join(entry.file_name());
-            let distance =
-                edit_distance(&requested.to_string_lossy(), &candidate.to_string_lossy());
-            (distance, candidate)
-        })
-        .filter(|(distance, _)| 1.0 - (*distance as f64 / path_len as f64) >= 0.6)
-        .collect::<Vec<_>>();
-    near.sort_by(|(left_distance, left_path), (right_distance, right_path)| {
-        left_distance
-            .cmp(right_distance)
-            .then_with(|| right_path.cmp(left_path))
-    });
-    near.into_iter()
-        .take(3)
-        .map(|(_, candidate)| candidate.to_string_lossy().into_owned())
-        .collect()
-}
-
-#[cfg(any(target_os = "linux", windows))]
-fn edit_distance(left: &str, right: &str) -> usize {
+fn edit_distance(left: &str, right: &str, limit: usize) -> Option<usize> {
+    let len = left.chars().count();
     let right = right.chars().collect::<Vec<_>>();
-    let mut previous = (0..=right.len()).collect::<Vec<_>>();
-    for (row, left_char) in left.chars().enumerate() {
-        let mut current = vec![row + 1];
-        for (column, right_char) in right.iter().enumerate() {
-            let cost = usize::from(left_char != *right_char);
-            current.push(
-                (current[column] + 1)
-                    .min(previous[column + 1] + 1)
-                    .min(previous[column] + cost),
-            );
-        }
-        previous = current;
+    if len.abs_diff(right.len()) > limit {
+        return None;
     }
-    previous[right.len()]
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    let mut current = vec![limit + 1; previous.len()];
+    for (row, left_char) in left.chars().enumerate() {
+        let start = row.saturating_sub(limit);
+        let end = (row + limit + 1).min(right.len());
+        current[start] = if start == 0 { row + 1 } else { limit + 1 };
+        for column in start..end {
+            let cost = usize::from(left_char != right[column]);
+            current[column + 1] = (current[column] + 1)
+                .min(previous[column + 1] + 1)
+                .min(previous[column] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    (previous[right.len()] <= limit).then_some(previous[right.len()])
 }
 
 #[cfg(not(windows))]
@@ -1578,20 +1609,6 @@ fn windows_atomic_replace(
     result
 }
 
-#[cfg(windows)]
-fn windows_missing_file_error(resolved: &WindowsResolvedParent) -> io::Error {
-    let requested = &resolved.display_path;
-    let mut message = format!("error: no such file: {}", requested.display());
-    let suggestions = match (requested.parent(), fs::read_dir(&resolved.parent_dir)) {
-        (Some(parent), Ok(listing)) => rank_suggestions(listing, parent, requested),
-        _ => Vec::new(),
-    };
-    if !suggestions.is_empty() {
-        message.push_str(&format!("\ndid you mean: {}", suggestions.join(", ")));
-    }
-    io::Error::new(ErrorKind::NotFound, message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1801,6 +1818,101 @@ mod tests {
         assert!(message.contains("no such file"));
         assert!(message.contains("did you mean"));
         assert!(message.contains("report.md"));
+    }
+
+    #[test]
+    fn missing_file_suggestions_are_relative_and_ignore_common_directories() {
+        let root = tempdir().unwrap();
+        let directory = Path::new("projects/archives/drafts/long-prefix");
+        fs::create_dir_all(root.path().join(directory)).unwrap();
+        fs::write(root.path().join(directory).join("unrelated.md"), "").unwrap();
+        let tool = FsTool::new(root.path()).unwrap();
+        let missing = directory.join("reprot.md");
+        let read = || {
+            tool.read_file(missing.to_str().unwrap(), 1)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            read(),
+            format!("error: no such file: {}", missing.display())
+        );
+        let neighbor = directory.join("report.md");
+        fs::write(root.path().join(&neighbor), "").unwrap();
+        assert_eq!(
+            read(),
+            format!(
+                "error: no such file: {}\ndid you mean: {}",
+                missing.display(),
+                neighbor.display()
+            )
+        );
+    }
+
+    #[test]
+    fn missing_file_suggestions_preserve_absolute_labels_and_machine_exclusions() {
+        let root = tempdir().unwrap();
+        let mut tool = FsTool::new(root.path()).unwrap();
+        let grant = super::super::machine::MachineAccess {
+            roots: vec![tool.workspace_root().to_owned()],
+            denied: vec![tool.workspace_root().join("report1.md")],
+        };
+        tool.exclusions = Some(Arc::new(grant));
+        fs::write(root.path().join("report1.md"), "").unwrap();
+        fs::create_dir(root.path().join("report2.md")).unwrap();
+        fs::write(root.path().join("report3.md"), "").unwrap();
+        fs::hard_link(root.path().join("report3.md"), root.path().join("other.md")).unwrap();
+        fs::write(root.path().join("report4.md"), "").unwrap();
+        let missing = root.path().join("report.md");
+        let label = missing.to_str().unwrap();
+        let expected = format!(
+            "error: no such file: {label}\ndid you mean: {}",
+            root.path().join("report4.md").display()
+        );
+        let read = tool
+            .read_page_as("report.md", 1, 1, Some(label))
+            .unwrap_err();
+        let edit = tool
+            .edit_span("report.md", "old", "new", Some(label))
+            .unwrap_err();
+        assert_eq!(read.to_string(), expected);
+        assert_eq!(edit.to_string(), expected);
+        let label = root.path().join("absent").join("report.md");
+        let error = tool
+            .read_page_as("absent/report.md", 1, 1, label.to_str())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("error: no such file: {}", label.display())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_file_suggestions_skip_unsafe_or_lossy_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempdir().unwrap();
+        let tool = FsTool::new(root.path()).unwrap();
+        fs::write(root.path().join("report\n.md"), "").unwrap();
+        fs::write(
+            root.path()
+                .join(std::ffi::OsStr::from_bytes(b"report\xff.md")),
+            "",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("missing.md", root.path().join("reports.md")).unwrap();
+        let error = tool.read_file("report.md", 1).unwrap_err();
+        assert_eq!(error.to_string(), "error: no such file: report.md");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn missing_file_distance_has_a_unicode_character_budget() {
+        assert_eq!(edit_distance("résumé.md", "resume.md", 2), Some(2));
+        assert_eq!(edit_distance("résumé.md", "resume.md", 1), None);
+        assert_eq!(edit_distance("doc.md", "docs.md", 1), Some(1));
+        assert_eq!(edit_distance("docs.md", "doc.md", 1), Some(1));
+        assert_eq!(edit_distance("doc.md", "dossier.md", 1), None);
     }
 
     #[test]

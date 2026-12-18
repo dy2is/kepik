@@ -313,6 +313,8 @@ async fn project_tools_share_home_but_not_scratch_or_host_paths() {
             r#"
         if ($env:HOME -ne $env:USERPROFILE -or $env:HOME -eq $env:TEMP) { exit 3 }
         if ($env:PATH.Contains($env:HOME)) { exit 4 }
+        if ($env:KEPIK_EXEC_SOURCE) { exit 7 }
+        if ($HOME -ne $env:HOME -or (Get-PSProvider FileSystem).Home -ne $env:HOME) { exit 8 }
         foreach ($dir in @($env:HOME,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP)) {
             [IO.Directory]::CreateDirectory($dir) | Out-Null
             Set-Content -LiteralPath (Join-Path $dir fixture) -Value local
@@ -326,6 +328,7 @@ async fn project_tools_share_home_but_not_scratch_or_host_paths() {
         foreach ($dir in @($env:HOME,$env:APPDATA,$env:LOCALAPPDATA)) {
             if (-not (Test-Path -LiteralPath (Join-Path $dir fixture))) { exit 6 }
         }
+        if ((Get-Content -Path '~/fixture') -ne 'local') { exit 9 }
     "#;
     let fresh = p.run(check).await;
     assert_eq!(fresh.outcome.exit_code, Some(0), "{fresh:?}");
@@ -480,6 +483,56 @@ exit 63
         .await;
     assert_eq!(warning.outcome.exit_code, Some(0), "{warning:?}");
     assert!(warning.stdout.contains("still ran") && warning.stderr.contains("ERROR: warning"));
+}
+
+#[tokio::test]
+async fn powershell_diagnostics_distinguish_parse_errors_from_runtime_failures() {
+    if !supported() {
+        return;
+    }
+    let p = Project::new();
+    let before = p.root.join("before.txt");
+    let invalid = p
+        .supervisor
+        .spawn_shell(
+            "Add-Content before.txt once\0exit 2",
+            None,
+            NetworkMode::Isolated,
+        )
+        .unwrap_err();
+    assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!before.exists());
+    let parse = p.run("Add-Content before.txt once\n} # do-not-echo").await;
+    assert_eq!(parse.outcome.exit_code, Some(1), "{parse:?}");
+    assert!(
+        parse
+            .stderr
+            .contains("[PowerShell parse, line 2, column 1,"),
+        "{parse:?}"
+    );
+    assert!(!parse.stderr.contains("do-not-echo") && !before.exists());
+
+    let runtime = p
+        .run("Add-Content before.txt once\nGet-Content -LiteralPath absent-file # do-not-echo")
+        .await;
+    assert_eq!(runtime.outcome.exit_code, Some(1), "{runtime:?}");
+    assert!(
+        runtime
+            .stderr
+            .contains("[PowerShell runtime, line 2, ObjectNotFound, PathNotFound]"),
+        "{runtime:?}"
+    );
+    assert!(runtime.stderr.contains("absent-file") && !runtime.stderr.contains("do-not-echo"));
+    assert_eq!(fs::read_to_string(before).unwrap().trim(), "once");
+
+    let handled = p
+        .run("try { Get-Content absent-file } catch { 'handled' }")
+        .await;
+    assert_eq!(handled.outcome.exit_code, Some(0), "{handled:?}");
+    assert!(
+        handled.stdout.contains("handled") && handled.stderr.is_empty(),
+        "{handled:?}"
+    );
 }
 
 #[tokio::test]
@@ -757,7 +810,7 @@ async fn process_exit_and_redirected_file_changes_are_independent() {
             json!({"cmd":r#"cmd.exe /d /c "echo sample > test.log 2>&1 & exit /b 17""#,"cited_paths":["test.log"]}),
             ToolStatus::Failed,
             17,
-            "read the project log",
+            "created",
         ),
     ] {
         let call = ToolCall {

@@ -319,7 +319,6 @@ fn commands(events: &[Value], actions: &HashMap<u64, &Value>) -> Observations {
                 // No file check was requested. Keep the actual receipt in the
                 // dialogue without repeating it as an outstanding mutation.
                 if FileChecks::from_meta(&event["meta"]) == FileChecks::NoneRequested
-                    && event["status"] == "uncertain"
                     && outcome != CommandOutcome::Timeout
                 {
                     view.process_only.insert(n);
@@ -792,9 +791,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn current_retry_retires_only_the_matching_failure_without_unchecked_files() {
+        let mut events = exec(1, "build", 17).to_vec();
+        events[2]["status"] = json!("failed");
+        events[2]["error_kind"] = json!("environment");
+        let mut retry = exec(4, "build", 0);
+        retry[2]["status"] = json!("succeeded");
+        retry[2]["error_kind"] = Value::Null;
+        events.extend(retry);
+        let view = project(&events, 0);
+        assert!(view.text.is_empty());
+        assert!(view.process_only.contains(&6));
+        events[5]["meta"]["path_evidence"] = json!([{"changed":false}]);
+        let view = project(&events, 0);
+        assert!(view.text.contains("ev:3 exec exit 17"));
+        assert!(!view.process_only.contains(&6));
+    }
+
+    #[test]
     fn repeated_exec_keeps_changed_failed_partial_and_hidden_results() {
         let mut events = exec(1, "probe", 0).to_vec();
         events.extend(exec(4, "probe", 0));
+        // A session can contain both an old and a current runtime receipt.
+        events[5]["status"] = json!("succeeded");
+        events[5]["error_kind"] = Value::Null;
         for n in [2, 5] {
             events[n]["text"] = json!("data".repeat(250));
         }

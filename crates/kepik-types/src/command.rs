@@ -41,6 +41,36 @@ impl FileChecks {
     }
 }
 
+/// Describe one cited file without disclosing paths or file contents.
+/// Missing or inconsistent evidence never establishes a change.
+pub fn file_observation(
+    before_present: bool,
+    after_size: Option<u64>,
+    changed: Option<bool>,
+    error: bool,
+) -> &'static str {
+    match (before_present, after_size, changed) {
+        _ if error => "unverified",
+        (false, None, Some(false)) => "absent",
+        (true, None, Some(true)) => "removed",
+        (false, Some(0), Some(true)) => "created empty",
+        (false, Some(_), Some(true)) => "created",
+        (true, Some(0), Some(true)) => "changed to empty",
+        (true, Some(_), Some(true)) => "changed",
+        (true, Some(_), Some(false)) => "unchanged",
+        _ => "unverified",
+    }
+}
+
+/// Keep the daemon prefix and the desktop's envelope check byte-identical.
+pub fn file_summary<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    let labels = labels.collect::<Vec<_>>();
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!(" Cited files (distinct, in order): {}.", labels.join(", "))
+}
+
 /// Check the redundant fields shared by live events and durable receipts.
 /// A live event can omit the top-level copies, but they must agree if present.
 pub fn process_meta(row: &Value) -> Option<&Value> {
@@ -56,8 +86,24 @@ pub fn process_meta(row: &Value) -> Option<&Value> {
 }
 
 impl CommandOutcome {
-    /// Callers establish the receipt identity. Console output is never evidence.
+    /// Outcome eligible for the failure ledger. A clean process exit can
+    /// retire an older failure only when every requested file check passed.
     pub fn from_receipt(row: &Value) -> Option<Self> {
+        let outcome = Self::from_process(row)?;
+        if outcome == Self::Exited
+            && !matches!(
+                FileChecks::from_meta(&row["meta"]),
+                FileChecks::Confirmed | FileChecks::NoneRequested
+            )
+        {
+            return None;
+        }
+        Some(outcome)
+    }
+
+    /// The observed process result, independently of any requested file
+    /// checks. Callers establish the receipt identity. Ignore console text.
+    pub fn from_process(row: &Value) -> Option<Self> {
         let meta = process_meta(row)?;
         if meta["cancelled_after_action"] == true
             || meta["supervision_failed"] == true
@@ -78,21 +124,15 @@ impl CommandOutcome {
             return None;
         }
         let code = i32::try_from(meta["exit_code"].as_i64()?).ok()?;
-        let unknown = status == "uncertain"
+        // Older runtimes marked an unverified file postcondition as
+        // uncertain even when the process itself returned an exit code.
+        let legacy = status == "uncertain"
             && row["error_kind"] == "uncertain"
             && meta["postcondition"] == "unknown";
         if code != 0 {
-            return (unknown || status == "failed").then_some(Self::Failed(code));
+            return (legacy || status == "failed").then_some(Self::Failed(code));
         }
-        // Do not clear an older failure on a partial retry, a skipped call,
-        // or a command whose requested file checks did not pass.
-        match FileChecks::from_meta(meta) {
-            FileChecks::Confirmed if status == "succeeded" && row["error_kind"].is_null() => {
-                Some(Self::Exited)
-            }
-            FileChecks::NoneRequested if unknown => Some(Self::Exited),
-            _ => None,
-        }
+        (legacy || (status == "succeeded" && row["error_kind"].is_null())).then_some(Self::Exited)
     }
 }
 
@@ -132,6 +172,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn file_summary_keeps_citation_order_and_unknowns() {
+        assert!(file_summary(std::iter::empty()).is_empty());
+        let observations = [
+            (false, Some(1), Some(true), false),
+            (false, None, Some(false), false),
+            (false, Some(0), Some(true), false),
+            (true, Some(0), Some(true), false),
+            (true, None, Some(true), false),
+            (true, Some(1), Some(false), false),
+            (true, Some(1), Some(true), false),
+            (true, Some(1), Some(true), true),
+            (true, Some(1), None, false),
+            (false, None, Some(true), false),
+        ];
+        let summary = file_summary(observations.into_iter().map(
+            |(before, after, changed, error)| file_observation(before, after, changed, error),
+        ));
+        assert_eq!(summary, " Cited files (distinct, in order): created, absent, created empty, changed to empty, removed, unchanged, changed, unverified, unverified, unverified.");
+    }
+
+    #[test]
     fn only_a_matching_exit_retires_a_failure() {
         use CommandOutcome::*;
         let cmd = "probe 'a  b'";
@@ -166,6 +227,37 @@ mod tests {
         row["meta"]["timed_out"] = json!(false);
         row["error_kind"] = json!("cancelled");
         assert_eq!(CommandOutcome::from_receipt(&row), None);
+    }
+
+    #[test]
+    fn current_and_legacy_exits_require_all_requested_checks_to_retire_a_failure() {
+        for (status, error) in [
+            ("succeeded", Value::Null),
+            ("uncertain", json!("uncertain")),
+        ] {
+            let mut row = json!({"tool":"exec","executed":true,"status":status,"error_kind":error,
+                "meta":{"exit_code":0,"timed_out":false,"cancelled":false,
+                        "postcondition":"unknown","path_evidence":[]}});
+            assert_eq!(
+                CommandOutcome::from_receipt(&row),
+                Some(CommandOutcome::Exited)
+            );
+            for evidence in [
+                json!([{"changed":false}]),
+                json!([{"changed":true},{"error":"unavailable"}]),
+                Value::Null,
+            ] {
+                row["meta"]["path_evidence"] = evidence;
+                assert_eq!(
+                    CommandOutcome::from_process(&row),
+                    Some(CommandOutcome::Exited)
+                );
+                assert_eq!(CommandOutcome::from_receipt(&row), None);
+            }
+            row["meta"]["path_evidence"] = json!([]);
+            row["error_kind"] = json!("protocol");
+            assert_eq!(CommandOutcome::from_process(&row), None);
+        }
     }
 
     #[test]

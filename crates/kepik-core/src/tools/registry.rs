@@ -35,18 +35,14 @@ impl ToolEffect {
 
 /// The explicit, closed set of effect families a session may enable.
 ///
-/// There are exactly two variants and no others: the default [`Self::None`]
-/// (read-only) and [`Self::WriteEdit`] (the user-authorized second slice:
-/// `write` and `edit` only). There is deliberately no `All`, no shell/process
-/// variant, and no configuration string that parses into a broader scope.
 /// A scope is selected by the trusted daemon boundary, never derived from
 /// untrusted model output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EffectsScope {
-    /// Read-only: only the `read` tool may be advertised or dispatched.
+    /// Read-only file and directory inspection.
     #[default]
     None,
-    /// The second slice: `read`, `write`, and `edit` only.
+    /// Read-only inspection plus rooted writes and edits.
     WriteEdit,
     /// Project effects: rooted filesystem effects plus bounded isolated exec.
     WriteEditExec,
@@ -242,11 +238,8 @@ pub fn validate_builtin_arguments(name: &str, arguments: &Value) -> Result<(), S
 /// Return the one canonical descriptor source for provider advertisement,
 /// capability reporting, and boundary validation.
 ///
-/// Availability is a pure function of the explicit [`EffectsScope`]: `read` is
-/// always available, `write` and `edit` are available only in
-/// [`EffectsScope::WriteEdit`], and every other family stays unavailable in
-/// every scope. There is no configuration string or scope variant that widens
-/// beyond that closed set.
+/// The default catalog assumes project file access and isolated networking.
+/// Hosts with explicit grants use [`builtin_descriptors_for_access`].
 pub fn builtin_descriptors(scope: impl Into<EffectsScope>) -> Vec<ToolDescriptor> {
     builtin_descriptors_with(
         scope,
@@ -401,38 +394,7 @@ pub fn builtin_descriptors_for_access(
             true,
             (!write_edit).then(|| GATE_INCOMPLETE.to_owned()),
         ),
-        descriptor(
-            "exec",
-            if cfg!(windows) {
-                if network == crate::tools::sandbox::NetworkMode::Full {
-                    "Windows PowerShell 5.1, network enabled by operator configuration. Use relative paths. No profile or Git metadata writes. Unhandled failures stop the sequence. Missing here does not mean absent on the PC. Fix blockers before retrying. Verify requested outputs before finishing."
-                } else {
-                    "Windows PowerShell 5.1, offline project only. Use relative paths. No profile or Git metadata writes. Unhandled failures stop the sequence. Missing here does not mean absent on the PC. Fix blockers before retrying. Verify requested outputs before finishing."
-                }
-            } else if network == crate::tools::sandbox::NetworkMode::Full {
-                "Foreground Bash (-e -o pipefail), network enabled by operator configuration. Fix blockers before retrying. Verify requested outputs before finishing."
-            } else {
-                "Foreground Bash (-e -o pipefail), offline project only. Fix blockers before retrying. Verify requested outputs before finishing."
-            },
-            object_schema(
-                &["cmd"],
-                json!({
-                    "cmd": bounded_string(1, 256 * 1024, "Shell command to supervise."),
-                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
-                    "cited_paths": {
-                        "description": "For commands that modify files, list only files expected to change, including redirected logs. Omit for read-only commands; omission does not mark a clean exit as failed (the file-change postcondition is reported in result metadata). Exit codes and file changes are reported separately.",
-                        "type": "array",
-                        "items": bounded_string(1, 4096, "Project-relative output path. With machine command access, a local absolute path in a writable folder is also accepted."),
-                        "maxItems": 32
-                    }
-                }),
-            ),
-            tool_result_schema(),
-            ToolEffect::Process,
-            exec,
-            true,
-            (!exec).then(|| "bounded exec is available only in project effects".into()),
-        ),
+        exec_descriptor(exec, network, access),
         descriptor(
             "proc",
             "Inspect or stop a session-owned supervised process handle.",
@@ -519,29 +481,75 @@ pub fn builtin_descriptors_for_access(
                 "spawn" => {
                     tool.description.push_str(" Children inherit local file access without a shell. Give them the exact absolute directory when the work is outside the project.");
                 }
-                "exec" if access == super::WorkspaceAccess::MachineCommands => {
-                    let connectivity = if network == super::NetworkMode::Full {
-                        "Network enabled by operator configuration."
-                    } else {
-                        "Offline."
-                    };
-                    tool.description = format!(
-                        "Windows PowerShell 5.1 in MXC. Starts in the project. Use absolute paths for other local folders. Kepik state is denied and the project's .git is read-only. {connectivity} Unhandled failures stop the sequence. Verify outputs."
-                    );
-                }
                 _ => {}
             }
         }
     }
-    if cfg!(windows) || access == super::WorkspaceAccess::MachineCommands {
-        if let Some(command) = descriptors
-            .iter_mut()
-            .find(|d| d.name == "exec" && d.available)
-        {
-            command.description.push_str(" Each command starts a new sandbox. For file discovery use list_dir, scoped glob, grep or read instead of recursive PowerShell. Run independent reads before slow commands.");
-        }
-    }
     descriptors
+}
+
+/// Describe only the environment of the command itself. An independent grant
+/// to the file tools changes neither the shell's view nor its output probes.
+fn exec_descriptor(
+    available: bool,
+    network: super::NetworkMode,
+    access: super::WorkspaceAccess,
+) -> ToolDescriptor {
+    let machine = access == super::WorkspaceAccess::MachineCommands;
+    let (shell, profile) = if cfg!(windows) || machine {
+        (
+            "Windows PowerShell 5.1 in MXC",
+            "HOME, USERPROFILE and AppData are sandbox paths. Host services, credentials and tools may be unavailable. Check the target directly before inferring absence.",
+        )
+    } else {
+        (
+            "Bash (-e -o pipefail)",
+            "HOME is project-specific. Host profiles and services may be unavailable.",
+        )
+    };
+    let connectivity = match network {
+        super::NetworkMode::Full => "network enabled by operator configuration",
+        super::NetworkMode::Isolated if !machine => "offline project only",
+        super::NetworkMode::Isolated => "offline",
+        super::NetworkMode::Allow | super::NetworkMode::Invalid => "unsupported network policy",
+    };
+    let (files, output) = if machine {
+        (
+            "Use absolute paths for other permitted local folders. Kepik state is denied.",
+            "Project-relative path or absolute path in a writable local folder.",
+        )
+    } else {
+        (
+            "Keep commands in the project.",
+            "Project-relative file path.",
+        )
+    };
+    let description = format!(
+        "{shell}, {connectivity}. Each call starts a fresh shell in the project. {profile} \
+         {files} Keep project .git read-only. Use list_dir, scoped glob, grep or read before slow commands."
+    );
+    descriptor(
+        "exec",
+        &description,
+        object_schema(
+            &["cmd"],
+            json!({
+                "cmd": bounded_string(1, 256 * 1024, "Issue independent checks in separate batches. A failure can skip later commands in the batch. Verify partial effects before retrying."),
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+                "cited_paths": {
+                    "description": "Only expected file changes, including redirected logs. Omit for read-only checks. Paths are validated before launch. File changes and exit status are reported separately.",
+                    "type": "array",
+                    "items": bounded_string(1, 4096, output),
+                    "maxItems": 32
+                }
+            }),
+        ),
+        tool_result_schema(),
+        ToolEffect::Process,
+        available,
+        true,
+        (!available).then(|| "bounded exec is available only in project effects".into()),
+    )
 }
 
 pub fn builtin_descriptor(name: &str) -> Option<ToolDescriptor> {
@@ -861,6 +869,55 @@ mod tests {
             .description
             .contains("list_dir, scoped glob, grep or read"));
         assert!(exec.description.contains("before slow commands"));
+    }
+
+    #[test]
+    fn exec_contract_tracks_command_authority_independently_of_files_and_network() {
+        use crate::tools::{NetworkMode, WorkspaceAccess};
+        let advertised = |access, network| {
+            builtin_descriptors_for_access(
+                EffectsScope::WriteEditExec,
+                ToolGates::default(),
+                network,
+                access,
+            )
+            .into_iter()
+            .find(|tool| tool.name == "exec" && tool.available)
+            .unwrap()
+            .provider_schema()
+        };
+        for mode in [NetworkMode::Isolated, NetworkMode::Full] {
+            let project = advertised(WorkspaceAccess::Project, mode);
+            let files = advertised(WorkspaceAccess::MachineFiles, mode);
+            let machine = advertised(WorkspaceAccess::MachineCommands, mode);
+            assert_eq!(files.description, project.description);
+            assert_eq!(files.input_schema, project.input_schema);
+            assert!(files.description.contains("Keep commands in the project"));
+            assert!(machine.description.contains("absolute paths"));
+            assert!(machine.description.contains("USERPROFILE"));
+            assert!(machine.description.contains("services"));
+            assert_eq!(
+                machine.description.contains("offline"),
+                mode == NetworkMode::Isolated
+            );
+            assert!(!machine.description.contains("offline project only"));
+            for schema in [&project, &machine] {
+                assert!(schema.description.contains("HOME"));
+                assert!(schema.description.contains("fresh shell in the project"));
+                let fields = &schema.input_schema["properties"];
+                let output = fields["cited_paths"]["items"]["description"]
+                    .as_str()
+                    .unwrap();
+                assert_eq!(
+                    output.contains("absolute path"),
+                    schema.description.contains("absolute paths")
+                );
+                assert!(fields["cmd"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("separate batches"));
+            }
+        }
     }
 
     #[test]

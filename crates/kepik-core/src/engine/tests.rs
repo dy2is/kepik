@@ -1462,6 +1462,84 @@ async fn completed_command_failure_keeps_a_reader_but_never_the_next_command() {
 }
 
 #[tokio::test]
+async fn incomplete_supervision_and_preflight_refusal_never_dispatch_a_dependent_change() {
+    use crate::tools::{ToolCallEnvelope, ToolErrorKind, ToolResult};
+    struct Host(bool);
+    impl ToolHost for Host {
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async move {
+                let envelope = ToolCallEnvelope::from_provider(call, "fixture");
+                if call.name == "read" && !self.0 {
+                    return ToolResult::new(&envelope, ToolStatus::Succeeded, true, "file".into());
+                }
+                assert_eq!(call.arguments["cmd"], "probe");
+                if !self.0 {
+                    return ToolResult::rejected(
+                        &envelope,
+                        ToolErrorKind::Environment,
+                        "not started",
+                    );
+                }
+                let mut result =
+                    ToolResult::new(&envelope, ToolStatus::Uncertain, true, "lost".into());
+                result.error_kind = Some(ToolErrorKind::Uncertain);
+                result.meta = json!({"supervision_failed":true,"postcondition":"unknown"});
+                result
+            })
+        }
+    }
+    for started in [false, true] {
+        let provider = ScriptedProvider::start(vec![
+            Response::sse(tool_stream(
+                vec![
+                    tool("probe", "exec", json!({"cmd":"probe"})),
+                    tool("lookup", "read", json!({"path":"log.txt"})),
+                    tool("blocked", "exec", json!({"cmd":"publish"})),
+                ],
+                "tool_calls",
+                true,
+            )),
+            answer("Check the probe."),
+        ])
+        .await;
+        let mut harness = Harness::with_host(&provider, |_| Box::new(Host(started)));
+        let (result, output) = harness.run().await;
+        result.unwrap();
+        let statuses: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::ToolResult(r) => Some(r.status),
+                _ => None,
+            })
+            .collect();
+        let expected = if started {
+            [
+                ToolStatus::Uncertain,
+                ToolStatus::NotExecuted,
+                ToolStatus::NotExecuted,
+            ]
+        } else {
+            [
+                ToolStatus::Rejected,
+                ToolStatus::Succeeded,
+                ToolStatus::NotExecuted,
+            ]
+        };
+        assert_eq!(statuses, expected);
+        let requests = provider.finish().await;
+        assert_eq!(
+            serde_json::to_string(&requests[1])
+                .unwrap()
+                .contains("Do not replay an uncertain change"),
+            started
+        );
+    }
+}
+
+#[tokio::test]
 async fn nonzero_exec_aborts_siblings_even_when_file_changes_are_uncertain() {
     use crate::tools::{ToolCallEnvelope, ToolErrorKind, ToolResult};
 
