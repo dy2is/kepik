@@ -13,6 +13,10 @@
 //!    (`executed: false`), with no effect-start or approval rows.
 //! 4. A different workspace is refused on creation and on resuming a session.
 
+#[cfg(windows)]
+#[path = "../../test-support/windows_loopback.rs"]
+mod windows_loopback;
+
 use futures_util::{SinkExt, StreamExt};
 use kepik_core::journal::Journal;
 use kepik_daemon::{Daemon, DaemonConfig};
@@ -555,8 +559,7 @@ async fn windows_project_exec_reaches_model_and_returns_a_receipt() {
 /// Vertical network proof: a daemon configured KEPIK_EXEC_NET=full
 /// advertises the enabled network to the model, and an ordinary exec
 /// (no per-call network argument) reaches a loopback server inside the
-/// real MXC container. The loopback server terminates on a stop flag so
-/// a refused network can never hang the test.
+/// real MXC container. The loopback fixture enforces its own deadline.
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_project_full_network_exec_reaches_loopback() {
@@ -568,43 +571,14 @@ async fn windows_project_full_network_exec_reaches_loopback() {
         );
         return;
     }
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc as StdArc;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let stop = StdArc::new(AtomicBool::new(false));
-    let server_stop = stop.clone();
-    let server = std::thread::spawn(move || {
-        // 30 s self-deadline: termination is guaranteed even if the test
-        // panics before setting the stop flag.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !server_stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nmxc-network-ok",
-                    );
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    let probe = windows_loopback::Probe::start().await;
     let state = tempdir().unwrap();
     let project = tempdir().unwrap();
     let (base_url, provider) = spawn_mock_provider(vec![
-        tool_call_sse("prov-fullnet", "exec", &json!({
-            "cmd": format!("$c=(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:{port}/).Content; if ($c -is [byte[]]) {{ [Console]::Write([Text.Encoding]::UTF8.GetString($c)) }} else {{ [Console]::Write($c) }}")
-        })),
+        tool_call_sse("prov-fullnet", "exec", &json!({"cmd": probe.command()})),
         answer_sse("The loopback marker came back."),
-    ]).await;
+    ])
+    .await;
     let mut config = project_daemon_config(state.path(), project.path(), &base_url);
     config.set_sandbox_exec_net(kepik_core::NetworkMode::Full);
     let daemon = Daemon::new(config).unwrap();
@@ -640,8 +614,7 @@ async fn windows_project_full_network_exec_reaches_loopback() {
         .unwrap()
         .unwrap();
     let events = poll_turn_end(state.path(), sid).await;
-    stop.store(true, Ordering::SeqCst);
-    let _ = server.join();
+    probe.finish().await;
     assert!(bodies[0]["tools"]
         .as_array()
         .unwrap()

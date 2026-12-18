@@ -5795,6 +5795,10 @@ fn turn_summaries(
     (turns, total_turns)
 }
 
+#[cfg(all(test, windows))]
+#[path = "../../test-support/windows_loopback.rs"]
+mod windows_loopback;
+
 #[cfg(test)]
 mod effects_host_tests {
     use super::*;
@@ -6072,36 +6076,7 @@ mod effects_host_tests {
         if !kepik_core::SandboxStatus::windows_for_mode(kepik_core::NetworkMode::Full).available {
             return;
         }
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = stop.clone();
-        let server = std::thread::spawn(move || {
-            // Bounded accept loop: a refused network must fail the test
-            // promptly, never park this thread (and the test) forever.
-            // The 30 s self-deadline also guarantees termination if the
-            // test panics before setting the stop flag.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while !server_stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
-                        let _ = stream.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nmxc-network-ok",
-                        );
-                        break;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let probe = windows_loopback::Probe::start().await;
         let workspace = tempdir().unwrap();
         let state = tempdir().unwrap();
         let journal = Arc::new(Mutex::new(Journal::new(state.path(), "s_fullnet").unwrap()));
@@ -6118,7 +6093,7 @@ mod effects_host_tests {
         let call = ToolCall {
             id: "full-net-1".into(),
             name: "exec".into(),
-            arguments: json!({"cmd": format!("$c=(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:{port}/).Content; if ($c -is [byte[]]) {{ [Console]::Write([Text.Encoding]::UTF8.GetString($c)) }} else {{ [Console]::Write($c) }}")}),
+            arguments: json!({"cmd": probe.command()}),
             error: None,
             args_repaired: false,
             provider_id: None,
@@ -6136,8 +6111,7 @@ mod effects_host_tests {
             result.executed && result.text.contains("mxc-network-ok"),
             "{result:?}"
         );
-        stop.store(true, Ordering::SeqCst);
-        let _ = server.join();
+        probe.finish().await;
     }
 
     /// 2026-12-10 decision: in the project posture a write needs no per-effect

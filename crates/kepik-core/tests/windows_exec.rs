@@ -1,5 +1,8 @@
 //! Run with KEPIK_MXC_REQUIRED=1 to require native execution on a qualified host.
 #![cfg(windows)]
+#[path = "../../test-support/windows_loopback.rs"]
+mod windows_loopback;
+
 use kepik_core::{
     provider::ToolCall, tools::ToolHost, FsTool, Journal, NetworkMode, ProcessSupervisor,
     RuntimeToolHost, SandboxConfig, SandboxStatus, TurnCancellation,
@@ -1017,6 +1020,21 @@ async fn nested_output_validation_checks_all_components_before_spawn() {
     }
 }
 
+#[tokio::test]
+async fn loopback_server_waits_for_the_last_header_byte() {
+    use tokio::io::AsyncWriteExt;
+    let (mut client, stream) = tokio::io::duplex(128);
+    let mut server = std::pin::pin!(windows_loopback::serve_get(stream));
+    assert!(futures_util::poll!(&mut server).is_pending());
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r")
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut server).is_pending());
+    client.write_all(b"\n").await.unwrap();
+    assert!(futures_util::poll!(&mut server).is_ready());
+}
+
 /// Operator-configured Full mode: the same MXC container, with host
 /// networking, reaches a loopback server; per-call escalation beyond the
 /// configured mode still refuses.
@@ -1031,47 +1049,13 @@ async fn full_network_mode_reaches_loopback_server() {
         );
         return;
     }
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let server_stop = stop.clone();
-    let server_accepted = accepted.clone();
-    let server = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        use std::sync::atomic::Ordering;
-        // Bounded accept loop: serves any number of connections until
-        // told to stop or the 30 s self-deadline passes (panic-safe).
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !server_stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    server_accepted.fetch_add(1, Ordering::SeqCst);
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nmxc-network-ok",
-                    );
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    let probe = windows_loopback::Probe::start().await;
     let p = Project::with_network(NetworkMode::Full);
-    let run = p
-        .run_with(
-            &format!(
-                "$c=(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:{port}/).Content; if ($c -is [byte[]]) {{ [Console]::Write([Text.Encoding]::UTF8.GetString($c)) }} else {{ [Console]::Write($c) }}"
-            ),
-            NetworkMode::Full,
-        )
-        .await;
+    let run = p.run_with(&probe.command(), NetworkMode::Full).await;
     assert_eq!(run.outcome.exit_code, Some(0), "{run:?}");
     assert!(run.stdout.contains("mxc-network-ok"), "{run:?}");
+
+    let listener = probe.finish().await;
 
     // Downgrade: the same Full-configured project running an isolated
     // request executes isolated — the command completes normally, hits
@@ -1079,12 +1063,12 @@ async fn full_network_mode_reaches_loopback_server() {
     // The positive proof needs the isolated probe on this machine; where
     // only Full qualifies, the planner must refuse the isolated request
     // as Unsupported instead (still no execution, still no connection).
-    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     if SandboxStatus::windows_for_mode(NetworkMode::Isolated).available {
         // Bounded TcpClient probe (same pattern as no_host_loopback): in
         // the isolated container the connect attempt can hang on a
         // blackholed SYN, so the wait is capped and both outcomes print
         // a marker.
+        let port = listener.local_addr().unwrap().port();
         let downgraded = p
             .run_with(
                 &format!(
@@ -1102,7 +1086,6 @@ async fn full_network_mode_reaches_loopback_server() {
             !downgraded.stdout.contains("unexpected-ok"),
             "{downgraded:?}"
         );
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     } else {
         let refusal = p
             .supervisor
@@ -1117,10 +1100,8 @@ async fn full_network_mode_reaches_loopback_server() {
             matches!(&refusal, Err(error) if error.kind() == std::io::ErrorKind::Unsupported),
             "{refusal:?}"
         );
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = server.join();
+    windows_loopback::assert_no_connection(&listener);
 
     // Without the configured ceiling (isolated project), a Full request
     // is refused before anything runs.
