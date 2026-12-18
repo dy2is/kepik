@@ -116,10 +116,62 @@ pub(super) fn status_for(mode: NetworkMode) -> SandboxStatus {
 }
 
 pub(super) struct Plan {
+    machine: Option<super::machine::MachineAccess>,
     request: ContainerRequest,
     // Prevent renames while resolving the permitted root and running the process.
     root: File,
     profile: Arc<tempfile::TempDir>,
+}
+
+impl Plan {
+    /// Use the exact policy sent to MXC. A file-only grant cannot reach here.
+    pub(super) fn output_scope(&self) -> Option<OutputScope<'_>> {
+        Some(OutputScope {
+            grant: self.machine.as_ref()?,
+            policy: self.request.filesystem.as_ref()?,
+        })
+    }
+}
+
+pub(super) struct OutputScope<'a> {
+    pub(super) grant: &'a super::machine::MachineAccess,
+    pub(super) policy: &'a FilesystemPolicy,
+}
+
+impl OutputScope<'_> {
+    pub(super) fn resolve(
+        &self,
+        project: &super::capability::PathCapability,
+        input: &str,
+    ) -> io::Result<(PathBuf, String)> {
+        use super::fs::windows_containment::is_contained_in_windows_root as contains;
+        // Only a fully qualified caller path can select another volume.
+        let absolute = if Path::new(input).is_absolute() {
+            input.to_owned()
+        } else {
+            path(&project.root.join(project.evidence_relative(input)?))?
+        };
+        let (volume, relative) = self.grant.target(&absolute)?;
+        let target = path(&volume.join(&relative))?;
+        let includes = |roots: &[String]| roots.iter().any(|root| contains(root, &target));
+        if relative == "."
+            || !includes(&self.policy.readwrite_paths)
+            || includes(&self.policy.denied_paths)
+            || self
+                .policy
+                .readonly_paths
+                .iter()
+                .any(|root| Path::new(root).parent().is_some() && contains(root, &target))
+        {
+            return Err(denied(
+                "Declared output is outside the command's writable folders",
+            ));
+        }
+        if contains(&path(&project.root)?, &target) {
+            return Ok((project.root.clone(), project.evidence_relative(&target)?));
+        }
+        Ok((volume.to_owned(), relative))
+    }
 }
 
 fn path(p: &Path) -> io::Result<String> {
@@ -617,6 +669,7 @@ pub(super) fn plan(
     ]);
     request.timeout_ms = Some(305_000);
     Ok(Plan {
+        machine: machine.cloned(),
         profile,
         request,
         root: pinned,

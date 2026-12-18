@@ -109,7 +109,7 @@ async fn machine_commands_start_in_the_project_and_keep_state_private() {
             Some(Duration::from_secs(15)),
             NetworkMode::Isolated,
             &TurnCancellation::default(),
-            &["result.txt".into()],
+            &["result.txt".into(), sibling.to_string_lossy().into_owned()],
         )
         .await
         .unwrap();
@@ -119,6 +119,7 @@ async fn machine_commands_start_in_the_project_and_keep_state_private() {
         "{run:?}"
     );
     assert_eq!(run.path_evidence[0].changed, Some(true));
+    assert_eq!(run.path_evidence[1].changed, Some(true));
     assert_eq!(fs::read_to_string(&sibling).unwrap().trim(), "changed");
     assert_eq!(
         fs::read_to_string(p.root.join("result.txt"))

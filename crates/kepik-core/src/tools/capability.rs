@@ -460,6 +460,19 @@ impl RootedDir {
             }
             Err(error) => return Err(error),
         };
+        // A volume-rooted observation must not follow an alias into a
+        // different directory, even when both names are on the same drive.
+        #[cfg(windows)]
+        if !parent
+            .parent_dir
+            .join(&parent.name)
+            .as_os_str()
+            .eq_ignore_ascii_case(parent.display_path.as_os_str())
+        {
+            return Err(capability_denied(
+                "declared output resolves through an alias",
+            ));
+        }
         let file = match parent.open_existing() {
             Ok(file) => Some(file),
             Err(error) if error.kind() == ErrorKind::NotFound => None,

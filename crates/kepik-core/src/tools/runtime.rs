@@ -353,7 +353,7 @@ impl RuntimeToolHost {
         )
     }
 
-    /// A machine grant is additive. Relative tools, command cwd, cited output
+    /// A machine grant is additive. Relative tools, command cwd, relative output
     /// evidence and the project handle inherited by children keep the same root.
     pub fn for_workspace_with_exec(
         journal: Arc<Mutex<Journal>>,

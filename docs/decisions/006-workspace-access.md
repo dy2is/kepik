@@ -7,7 +7,7 @@ Implemented on 2026-12-17 for the opt-in Desktop and terminal settings.
 ## Launch contract
 
 A session has one verified project. Relative file operations, command cwd,
-command scratch and cited output paths use that project. Changing the file
+command scratch and relative cited output paths use that project. Changing the file
 grant must never select a volume root as the project.
 
 * The standalone daemon starts with effects off. The launcher defaults to
@@ -52,8 +52,10 @@ provide a snapshot of the disk.
 Wider access is a high-trust setting. Other local files, installed software
 and sensitive material outside the protected paths may be readable or
 writable. Use project mode for untrusted tasks. Shell output evidence
-collected through `cited_paths` covers project-relative files only.
-Check other outputs separately through file tools.
+collected through `cited_paths` follows the command grant. Relative paths
+stay in the project. Only machine commands can cite absolute files outside
+it, within writable local folders in the actual MXC plan. File access alone
+never grants command access. Omit citations for read-only commands.
 
 ## Reconnection and evidence
 

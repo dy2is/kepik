@@ -420,9 +420,9 @@ pub fn builtin_descriptors_for_access(
                     "cmd": bounded_string(1, 256 * 1024, "Shell command to supervise."),
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
                     "cited_paths": {
-                        "description": "For commands that modify files, list only project files expected to change, including redirected logs. Omit for read-only commands; omission does not mark a clean exit as failed (the file-change postcondition is reported in result metadata). Exit codes and file changes are reported separately.",
+                        "description": "For commands that modify files, list only files expected to change, including redirected logs. Omit for read-only commands; omission does not mark a clean exit as failed (the file-change postcondition is reported in result metadata). Exit codes and file changes are reported separately.",
                         "type": "array",
-                        "items": bounded_string(1, 4096, "Workspace-relative path to observe."),
+                        "items": bounded_string(1, 4096, "Project-relative output path. With machine command access, a local absolute path in a writable folder is also accepted."),
                         "maxItems": 32
                     }
                 }),

@@ -249,7 +249,12 @@ impl ProcessSupervisor {
         cited_paths: &[String],
     ) -> io::Result<ProcessHandleSnapshot> {
         let plan = self.sandbox.plan_exec(command, network)?;
-        let outputs = CitedOutputs::observe(self.sandbox.workspace(), cited_paths)?;
+        let outputs = CitedOutputs::for_command(
+            self.sandbox.workspace(),
+            cited_paths,
+            #[cfg(windows)]
+            plan.output_scope(),
+        )?;
         let output_id = self.reserve_handle_id()?;
         let handle = format!("proc-{output_id}");
         let output_path = self.output_dir.join(format!("{handle}.log"));
@@ -492,7 +497,12 @@ impl ProcessSupervisor {
             }
             plan
         };
-        let outputs = CitedOutputs::observe(self.sandbox.workspace(), cited_paths)?;
+        let outputs = CitedOutputs::for_command(
+            self.sandbox.workspace(),
+            cited_paths,
+            #[cfg(windows)]
+            plan.output_scope(),
+        )?;
         let output_id = self.reserve_handle_id()?;
         let output_path = self.output_dir.join(format!("process-{output_id}.log"));
         let launching = Instant::now();
@@ -977,18 +987,37 @@ fn denied_env_key(key: &str) -> bool {
         || key.ends_with("_KEY")
 }
 
-/// Keep the same workspace binding throughout a command. The displayed
-/// pathname in the receipt is never an authority for a later open.
+/// Keep each validated root and its suffix together for both observations.
+/// A display path in a receipt never grants authority for a later open.
+struct CitedFile {
+    root: Arc<RootedDir>,
+    relative: String,
+    evidence: PathEvidence,
+}
+
 struct CitedOutputs {
-    root: RootedDir,
-    files: Vec<(String, PathEvidence)>,
+    files: Vec<CitedFile>,
 }
 
 impl CitedOutputs {
+    #[cfg(test)]
     fn observe(root: &Path, paths: &[String]) -> io::Result<Self> {
-        let capability = PathCapability::workspace(root, Access::Read)?;
-        let root = capability.bind_rooted_dir()?;
-        let mut files = Vec::new();
+        Self::for_command(
+            root,
+            paths,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    fn for_command(
+        workspace: &Path,
+        paths: &[String],
+        #[cfg(windows)] scope: Option<super::windows_exec::OutputScope<'_>>,
+    ) -> io::Result<Self> {
+        let project = PathCapability::workspace(workspace, Access::Read)?;
+        let mut roots = HashMap::new();
+        let mut files = Vec::<CitedFile>::new();
         for path in paths {
             if path.trim().is_empty() {
                 return Err(io::Error::new(
@@ -996,57 +1025,85 @@ impl CitedOutputs {
                     "cited path must be non-empty",
                 ));
             }
-            let relative = capability.evidence_relative(path)?;
-            if files.iter().any(|(key, _)| key == &relative) {
-                continue;
-            }
+            let project_target = || {
+                project
+                    .evidence_relative(path)
+                    .map(|name| (project.root.clone(), name))
+            };
+            #[cfg(windows)]
+            let target = match &scope {
+                Some(scope) => scope.resolve(&project, path),
+                None => project_target(),
+            };
+            #[cfg(not(windows))]
+            let target = project_target();
+            let (base, relative) = target
+                .map_err(|e| io::Error::new(e.kind(), format!("invalid cited_paths entry: {e}")))?;
+            let root = match roots.entry(base) {
+                std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let root = Arc::new(RootedDir::new(entry.key().clone())?);
+                    entry.insert(root.clone());
+                    root
+                }
+            };
             let display = root
                 .root_path()
                 .join(&relative)
                 .to_string_lossy()
                 .into_owned();
+            if files.iter().any(|file| file.evidence.path == display) {
+                continue;
+            }
             let before = capture_signature(&root, &relative, &display).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("cannot check declared output {relative:?}: {error}"),
                 )
             })?;
-            files.push((
+            files.push(CitedFile {
+                root,
                 relative,
-                PathEvidence {
+                evidence: PathEvidence {
                     path: display,
                     before,
                     after: None,
                     changed: None,
                     error: None,
                 },
-            ));
+            });
         }
-        Ok(Self { root, files })
+        Ok(Self { files })
     }
 
     fn initial(&self) -> Vec<PathEvidence> {
         self.files
             .iter()
-            .map(|(_, evidence)| evidence.clone())
+            .map(|file| file.evidence.clone())
             .collect()
     }
 
     fn finish(self) -> Vec<PathEvidence> {
         self.files
             .into_iter()
-            .map(|(relative, mut evidence)| {
-                // Validate every component again. New parents may have appeared,
-                // and existing ones may have changed while the command ran.
-                match capture_signature(&self.root, &relative, &evidence.path) {
-                    Ok(after) => {
-                        evidence.changed = Some(evidence.before != after);
-                        evidence.after = after;
+            .map(
+                |CitedFile {
+                     root,
+                     relative,
+                     mut evidence,
+                 }| {
+                    // Validate every component again. New parents may have appeared,
+                    // and existing ones may have changed while the command ran.
+                    match capture_signature(&root, &relative, &evidence.path) {
+                        Ok(after) => {
+                            evidence.changed = Some(evidence.before != after);
+                            evidence.after = after;
+                        }
+                        Err(error) => evidence.error = Some(error.to_string()),
                     }
-                    Err(error) => evidence.error = Some(error.to_string()),
-                }
-                evidence
-            })
+                    evidence
+                },
+            )
             .collect()
     }
 }
@@ -2039,6 +2096,69 @@ mod tests {
             fs::metadata(&run.output_path).unwrap().len(),
             (16 * 1024 * 1024) as u64
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn machine_citations_require_both_command_policy_and_file_grant() {
+        use crate::tools::{machine::MachineAccess, windows_exec::OutputScope};
+        use mxc_sdk::v1::FilesystemPolicy;
+        let temp = tempdir().unwrap();
+        let base =
+            super::super::sandbox::normalize_windows_cwd(&temp.path().canonicalize().unwrap())
+                .unwrap();
+        let project = base.join("project");
+        let state = base.join("private");
+        let logs = base.join("diagnostics");
+        for folder in [&project, &state, &logs] {
+            fs::create_dir(folder).unwrap();
+        }
+        let grant = MachineAccess::new(&state).unwrap();
+        let name = |p: &Path| p.to_str().unwrap().to_owned();
+        let policy = FilesystemPolicy {
+            readwrite_paths: vec![name(&project), name(&logs), name(&state)],
+            denied_paths: vec![name(&logs.join("excluded"))],
+            readonly_paths: vec![name(&logs.join("readonly"))],
+            ..Default::default()
+        };
+        let observe = |paths: &[String]| {
+            CitedOutputs::for_command(
+                &project,
+                paths,
+                Some(OutputScope {
+                    grant: &grant,
+                    policy: &policy,
+                }),
+            )
+        };
+        let outside = logs.join("out.log");
+        let paths = [
+            "out.log".into(),
+            name(&outside),
+            name(&project.join("out.log")),
+        ];
+        assert!(CitedOutputs::observe(&project, &paths).is_err());
+        let initial = observe(&paths).unwrap();
+        assert_eq!(initial.initial().len(), 2);
+        fs::write(&outside, b"success").unwrap();
+        let after = initial.finish();
+        assert_eq!(after[0].changed, Some(false));
+        assert_eq!(after[1].changed, Some(true));
+        for forbidden in [
+            state.join("secret"),
+            base.join("not-granted"),
+            logs.join("excluded/out"),
+            logs.join("readonly/out"),
+            logs.join("alias~1/out"),
+            PathBuf::from("../diagnostics/out.log"),
+            PathBuf::from(".kepik/private"),
+        ] {
+            assert!(observe(&[name(&forbidden)]).is_err(), "{forbidden:?}");
+        }
+        let pending = observe(&paths).unwrap();
+        fs::hard_link(&outside, state.join("link")).unwrap();
+        assert!(pending.finish()[1].error.is_some());
+        assert!(observe(&paths).is_err());
     }
 
     #[test]
