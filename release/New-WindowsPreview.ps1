@@ -20,7 +20,7 @@ if ($env:KEPIK_RELEASE_CERT_SHA256 -or $env:KEPIK_SETUP_SOURCE) {
 }
 function Invoke-CargoStep {
     & cargo @args 2>&1 | ForEach-Object {
-        if ("$_" -match '^error|^test .* FAILED|panicked at crates/|^called .Result.*Err') { Write-Host "::error::$_" }
+        if ("$_" -cmatch '^error|^test .* FAILED$|panicked at crates/|^called .Result.*Err') { Write-Host "::error::$_" }
         Write-Host "$_"
     }
     if ($LASTEXITCODE) { throw "Cargo failed: $args" }
