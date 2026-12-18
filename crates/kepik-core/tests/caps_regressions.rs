@@ -169,6 +169,7 @@ fn only_transient_http_statuses_feed_probe_backoff() {
         (599, true),
     ] {
         let class = ProbeFailureClass::from_provider_error(&ProviderError::Http {
+            retry_after: None,
             status,
             body: "scripted response".into(),
         });

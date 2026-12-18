@@ -79,6 +79,7 @@ impl ProviderClient {
             // Do not read or expose vendor diagnostics, which can echo an
             // arbitrary API key or an opaque cursor.
             return Err(ProviderError::Http {
+                retry_after: None,
                 status: status.as_u16(),
                 body: "native model catalog request failed".into(),
             });
@@ -475,7 +476,7 @@ mod tests {
             let client = ProviderClient::with_protocol(origin, KEY, ProviderProtocol::Anthropic);
             assert!(matches!(
                 client.list_native_model_page(None).await,
-                Err(ProviderError::Http {status, body})
+                Err(ProviderError::Http {status, body, ..})
                     if status == code && body == "native model catalog request failed"
             ));
             let head = server.await.unwrap().to_ascii_lowercase();

@@ -19,6 +19,10 @@
 | [`decisions/001-project-effects.md`](decisions/001-project-effects.md) | Standing 2026-12-10 authorization: approval-free `read`/`write`/`edit` inside the launch directory with sub-agent parity and full journaling. |
 | [`decisions/002-in-doubt-settlement.md`](decisions/002-in-doubt-settlement.md) | Fail-closed settlement for in-doubt writes via `/recover call=decision`. |
 | [`decisions/003-subagent-wiring.md`](decisions/003-subagent-wiring.md) | Engine-owned subagent turn runner, caps, wire projection, and child isolation. |
+| [Bounded execution](decisions/004-bounded-exec-proposal.md) | Process supervision and sandbox boundaries. |
+| [Operator override](decisions/005-operator-override.md) | How explicit operator decisions affect a turn. |
+| [Workspace access](decisions/006-workspace-access.md) | Project identity, file scope and network policy. |
+| [Command and retry reliability](decisions/007-command-and-retry-reliability.md) | Shell lifetime, truthful receipts and provider backpressure. |
 
 ## Topical Directories
 

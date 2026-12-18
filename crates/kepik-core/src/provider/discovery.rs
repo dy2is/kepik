@@ -244,6 +244,7 @@ impl ProviderClient {
             .map_err(ProviderError::transport)?;
         if !response.status().is_success() {
             return Err(ProviderError::Http {
+                retry_after: None,
                 status: response.status().as_u16(),
                 body: "Cannot read the model catalog.".into(),
             });

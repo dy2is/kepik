@@ -93,7 +93,7 @@ async fn project_tool_home_survives_reopen_but_temp_does_not() {
     let seed = tools
         .execute(&call(
             "seed",
-            r#"mkdir -p "$HOME" && echo local > "$HOME/fixture" && touch "$TMPDIR/fixture""#,
+            r#"test -d "$HOME" && echo local > "$HOME/fixture" && touch "$TMPDIR/fixture""#,
             None,
         ))
         .await;
@@ -239,6 +239,10 @@ async fn timeout_kills_process_group_and_records_timed_out() {
         .await;
     assert!(result.executed);
     assert_eq!(result.meta["timed_out"], json!(true));
+    assert_eq!(result.meta["timeout_ms"], json!(100));
+    assert!(result.text.contains("timed out after 100 ms"), "{result:?}");
+    assert!(result.text.contains("Partial effects"), "{result:?}");
+    assert!(!result.text.contains("process exit code"), "{result:?}");
     assert_eq!(
         result.error_kind,
         Some(kepik_core::tools::ToolErrorKind::Timeout)

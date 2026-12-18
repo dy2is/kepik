@@ -499,12 +499,12 @@ fn exec_descriptor(
     let (shell, profile) = if cfg!(windows) || machine {
         (
             "Windows PowerShell 5.1 in MXC",
-            "HOME, USERPROFILE and AppData are sandbox paths. Host services, credentials and tools may be unavailable. Check the target directly before inferring absence.",
+            "HOME, USERPROFILE and AppData are sandbox paths. TEMP and TMP expire after each call. Host services, credentials and tools may be unavailable. Check the target directly before inferring absence.",
         )
     } else {
         (
             "Bash (-e -o pipefail)",
-            "HOME is project-specific. Host profiles and services may be unavailable.",
+            "HOME is project-specific. TMPDIR and /tmp expire after each call. Host profiles and services may be unavailable.",
         )
     };
     let connectivity = match network {
@@ -525,7 +525,7 @@ fn exec_descriptor(
         )
     };
     let description = format!(
-        "{shell}, {connectivity}. Each call starts a fresh shell in the project. {profile} \
+        "{shell}, {connectivity}. Each call starts a fresh shell in the project. Project files and HOME persist. Use project-relative paths to reuse files. {profile} \
          {files} Keep project .git read-only. Use list_dir, scoped glob, grep or read before slow commands."
     );
     descriptor(
@@ -535,7 +535,10 @@ fn exec_descriptor(
             &["cmd"],
             json!({
                 "cmd": bounded_string(1, 256 * 1024, "Issue independent checks in separate batches. A failure can skip later commands in the batch. Verify partial effects before retrying."),
-                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+                "timeout_ms": {
+                    "type": "integer", "minimum": 1, "maximum": super::process::MAX_TIMEOUT_MS,
+                    "description": format!("Milliseconds, including shell startup. Omit for {} ms. Example: 30000 means 30 seconds. A timeout may leave partial changes.", super::process::DEFAULT_TIMEOUT_MS)
+                },
                 "cited_paths": {
                     "description": "Only expected file changes, including redirected logs. Omit for read-only checks. Paths are validated before launch. File changes and exit status are reported separately.",
                     "type": "array",
@@ -904,7 +907,13 @@ mod tests {
             for schema in [&project, &machine] {
                 assert!(schema.description.contains("HOME"));
                 assert!(schema.description.contains("fresh shell in the project"));
+                assert!(schema.description.contains("expire after each call"));
+                assert!(schema.description.contains("project-relative paths"));
                 let fields = &schema.input_schema["properties"];
+                let timeout = &fields["timeout_ms"];
+                assert_eq!(timeout["maximum"], 300_000);
+                let help = timeout["description"].as_str().unwrap();
+                assert!(help.contains("120000 ms") && help.contains("30 seconds"));
                 let output = fields["cited_paths"]["items"]["description"]
                     .as_str()
                     .unwrap();

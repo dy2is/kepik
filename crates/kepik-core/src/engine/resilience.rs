@@ -1,6 +1,6 @@
 //! Deterministic provider retry classification and per-turn retry budget.
 
-use crate::provider::ProviderError;
+use crate::provider::{ProviderError, RetryAfter};
 use std::time::Duration;
 
 /// Evidence about whether a failed request could have reached the provider.
@@ -62,7 +62,7 @@ impl RetryClass {
     pub fn delay(self, retry_number: u8) -> std::time::Duration {
         let base_ms = match self {
             Self::Transport => 50,
-            Self::RateLimit => 250,
+            Self::RateLimit => return Duration::from_secs(1 << retry_number.min(3)),
             Self::Server => 100,
             Self::Stall => 100,
         };
@@ -95,12 +95,14 @@ impl ProviderError {
         if matches!(self, Self::UsageLimit { .. }) {
             return None;
         }
+        // A malformed or long directive cannot be shortened to fit a turn.
+        match self.retry_after() {
+            Some(RetryAfter::Invalid) => return None,
+            Some(RetryAfter::Wait(delay)) if delay > Duration::from_secs(15) => return None,
+            _ => {}
+        }
         if let Self::Responses(failure) = self {
-            if failure.output_visible
-                || failure
-                    .retry_after
-                    .is_some_and(|d| d > Duration::from_secs(15))
-            {
+            if failure.output_visible {
                 return None;
             }
             // A 429 may mean the account cannot make another request at
@@ -147,24 +149,33 @@ impl ProviderError {
         calls != 0 && (!matches!(self, Self::Responses(_)) || calls != settled)
     }
 
-    pub(crate) fn retry_delay(&self, class: RetryClass, retry_number: u8) -> Duration {
-        // Gateway timeouts (502/503/504/524) arrive after the gateway
-        // already waited (often ~100s); hammering it again within a
-        // second just re-times-out. Back off on a seconds scale.
-        if let Some(502 | 503 | 504 | 524) = self.http_status() {
-            let ms = (1_000_u64 << retry_number.min(4)).min(16_000);
-            return Duration::from_millis(ms);
+    /// A bare 429 can mean a daily limit. Give a fresh request one chance
+    /// to recover from a burst. Do not retry it after earlier work or spend
+    /// the whole turn budget trying to interpret free-form error text.
+    pub(crate) fn setup_retry_class(&self, calls: usize, retries: u8) -> Option<RetryClass> {
+        let class = self.retry_class()?;
+        if class == RetryClass::RateLimit
+            && self.retry_after().is_none()
+            && self.responses_code().is_none()
+            && (calls > 0 || retries > 0)
+        {
+            return None;
         }
-        let Self::Responses(failure) = self else {
-            return class.delay(retry_number);
-        };
-        let base = if class == RetryClass::RateLimit {
-            1000
+        Some(class)
+    }
+
+    pub(crate) fn retry_delay(&self, class: RetryClass, retry_number: u8) -> Duration {
+        let local = if let Some(502 | 503 | 504 | 524) = self.http_status() {
+            Duration::from_secs(1 << retry_number.min(4))
+        } else if matches!(self, Self::Responses(_)) && class != RetryClass::RateLimit {
+            Duration::from_millis(500 << retry_number.min(3))
         } else {
-            500
+            class.delay(retry_number)
         };
-        Duration::from_millis(base << retry_number.min(3))
-            .max(failure.retry_after.unwrap_or_default())
+        match self.retry_after() {
+            Some(RetryAfter::Wait(delay)) => local.max(delay),
+            _ => local,
+        }
     }
 }
 
@@ -243,6 +254,7 @@ mod tests {
     fn setup_billing_risk_is_unknown_for_every_http_response() {
         for status in [400, 429, 500, 502, 503, 504, 599] {
             let risk = ProviderError::Http {
+                retry_after: None,
                 status,
                 body: "not billed; free retry".into(),
             }
@@ -269,6 +281,7 @@ mod tests {
         // makes any matching 5xx free (kern/resilience.py:37-38,159-161);
         // Rust classification must never consult body text.
         let error = ProviderError::Http {
+            retry_after: None,
             status: 500,
             body: "stage=api http status=500: server overloaded".into(),
         };
@@ -292,6 +305,7 @@ mod tests {
             (429, "conn busy"),
         ] {
             let error = ProviderError::Http {
+                retry_after: None,
                 status,
                 body: body.into(),
             };
@@ -323,6 +337,7 @@ mod tests {
     fn gateway_timeout_statuses_back_off_on_seconds_scale() {
         for status in [502_u16, 503, 504, 524] {
             let error = ProviderError::Http {
+                retry_after: None,
                 status,
                 body: "gateway timeout".into(),
             };
@@ -345,6 +360,7 @@ mod tests {
         }
         // Non-gateway server errors keep the fast class delay.
         let plain500 = ProviderError::Http {
+            retry_after: None,
             status: 500,
             body: "boom".into(),
         };
@@ -372,6 +388,7 @@ mod tests {
     fn retry_classification_is_fail_closed_and_budget_is_bounded() {
         assert_eq!(
             ProviderError::Http {
+                retry_after: None,
                 status: 429,
                 body: "busy".into()
             }
@@ -380,6 +397,7 @@ mod tests {
         );
         assert_eq!(
             ProviderError::Http {
+                retry_after: None,
                 status: 400,
                 body: "bad".into()
             }

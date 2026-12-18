@@ -315,8 +315,11 @@ async fn project_tools_share_home_but_not_scratch_or_host_paths() {
         if ($env:PATH.Contains($env:HOME)) { exit 4 }
         if ($env:KEPIK_EXEC_SOURCE) { exit 7 }
         if ($HOME -ne $env:HOME -or (Get-PSProvider FileSystem).Home -ne $env:HOME) { exit 8 }
-        foreach ($dir in @($env:HOME,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP)) {
-            [IO.Directory]::CreateDirectory($dir) | Out-Null
+        $scratch = [IO.Directory]::GetParent($env:ProgramData)
+        if ($scratch.Parent.FullName -ne $PWD.Path -or $scratch.Name -notlike '.kepik-run-*') { exit 11 }
+        if ($env:ALLUSERSPROFILE -ne $env:ProgramData) { exit 12 }
+        foreach ($dir in @($env:HOME,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,$env:ProgramData)) {
+            if (-not [IO.Directory]::Exists($dir)) { exit 10 }
             Set-Content -LiteralPath (Join-Path $dir fixture) -Value local
         }
     "#,
@@ -325,6 +328,7 @@ async fn project_tools_share_home_but_not_scratch_or_host_paths() {
     assert_eq!(seed.outcome.exit_code, Some(0), "{seed:?}");
     let check = r#"
         if (Test-Path -LiteralPath (Join-Path $env:TEMP fixture)) { exit 5 }
+        if (Test-Path -LiteralPath (Join-Path $env:ProgramData fixture)) { exit 11 }
         foreach ($dir in @($env:HOME,$env:APPDATA,$env:LOCALAPPDATA)) {
             if (-not (Test-Path -LiteralPath (Join-Path $dir fixture))) { exit 6 }
         }
@@ -334,6 +338,61 @@ async fn project_tools_share_home_but_not_scratch_or_host_paths() {
     assert_eq!(fresh.outcome.exit_code, Some(0), "{fresh:?}");
     let separate = Project::new().run(check).await;
     assert_eq!(separate.outcome.exit_code, Some(6), "{separate:?}");
+}
+
+#[tokio::test]
+async fn native_programs_find_private_machine_data_and_utf8_pipes() {
+    if !supported() {
+        return;
+    }
+    let p = Project::new();
+    let run = p
+        .run(
+            r#"
+        if ($env:PYTHONIOENCODING -ne 'utf-8') { exit 12 }
+        if (Get-Command python.exe -ErrorAction SilentlyContinue) {
+            python.exe -B -c "print(chr(0x2603))"
+        } else { 'no-python' }
+        if (Get-Command ssh.exe -ErrorAction SilentlyContinue) {
+            ssh.exe -V
+        } else { 'no-ssh' }
+    "#,
+        )
+        .await;
+    assert_eq!(run.outcome.exit_code, Some(0), "{run:?}");
+    assert!(
+        run.stdout.contains('☃') || run.stdout.contains("no-python"),
+        "{run:?}"
+    );
+    assert!(
+        run.stderr.contains("OpenSSH")
+            || run.stdout.contains("OpenSSH")
+            || run.stdout.contains("no-ssh"),
+        "{run:?}"
+    );
+}
+
+#[tokio::test]
+async fn profile_does_not_initialize_through_an_appdata_junction() {
+    if !supported() {
+        return;
+    }
+    let p = Project::new();
+    let home = p.root.join(".kepik-home-windows");
+    let other = p.root.join("unrelated");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&other).unwrap();
+    assert!(std::process::Command::new("cmd.exe")
+        .current_dir(&home)
+        .args(["/d", "/c", "mklink", "/J", "AppData", r"..\unrelated"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let run = p.run("Set-Content launched yes").await;
+    assert_ne!(run.outcome.exit_code, Some(0), "{run:?}");
+    assert!(!p.root.join("launched").exists());
+    assert_eq!(fs::read_dir(other).unwrap().count(), 0);
 }
 
 #[tokio::test]
@@ -442,6 +501,10 @@ async fn native_failure_stops_the_sequence_and_reaches_the_receipt() {
         "$result = cmd.exe /d /c exit 18; cmd.exe /d /c exit 0",
         "if ($true) { cmd.exe /d /c exit 18 }; cmd.exe /d /c exit 0",
         "cmd.exe /d /c exit 18 | Out-String; cmd.exe /d /c exit 0",
+        "& { cmd.exe /d /c exit 18; cmd.exe /d /c exit 0 }",
+        "(cmd.exe /d /c exit 18); cmd.exe /d /c exit 0",
+        "$r = (cmd.exe /d /c exit 18); cmd.exe /d /c exit 0",
+        r#"$r = cmd.exe /d /c "echo warning 1>&2 & exit /b 18" 2>&1; cmd.exe /d /c exit 0"#,
     ] {
         let run = p.run(cmd).await;
         assert_eq!(run.outcome.exit_code, Some(18), "{cmd} {run:?}");
@@ -461,6 +524,10 @@ $data = @'
 literal; cmd.exe /d /c exit 61
 '@
 Write-Output $data # ; cmd.exe /d /c exit 62
+$deferred = {cmd.exe /c exit 62; 'literal'}
+if ($deferred.ToString() -ne "cmd.exe /c exit 62; 'literal'") { exit 64 }
+($value=42)
+& { cmd.exe /d /c exit 17 }; if ($LASTEXITCODE -eq 17) { cmd.exe /d /c exit 0 }
 [Console]::Error.WriteLine('warning')
 cmd.exe /d /c exit 19; if ($LASTEXITCODE -eq 19) { cmd.exe /d /c exit 0 }
 cmd.exe /d /c exit 23
@@ -483,6 +550,46 @@ exit 63
         .await;
     assert_eq!(warning.outcome.exit_code, Some(0), "{warning:?}");
     assert!(warning.stdout.contains("still ran") && warning.stderr.contains("ERROR: warning"));
+}
+
+#[tokio::test]
+async fn redirected_native_stderr_preserves_the_exit_and_powershell_policy() {
+    if !supported() {
+        return;
+    }
+    let p = Project::new();
+    let run = p
+        .run(
+            r#"
+        $data = cmd.exe /d /c "echo warning 1>&2 & exit /b 0" 2>&1
+        if ("$data" -notmatch 'warning') { exit 11 }
+        if ($ErrorActionPreference -ne 'Stop') { exit 12 }
+        cmd.exe /d /c "echo warning 1>&2 & exit /b 23" 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 23) { exit 13 }
+        exit 0
+    "#,
+        )
+        .await;
+    assert_eq!(run.outcome.exit_code, Some(0), "{run:?}");
+    assert!(run.stdout.contains("warning"), "{run:?}");
+    let dynamic = p.run(r#"
+        $program = "$env:SystemRoot\System32\cmd.exe"
+        $output = & $program /d /c "echo warning 1>&2 & exit /b 0" 2>&1
+        if ("$output" -notmatch 'warning') { exit 15 }
+        & "$env:SystemRoot\System32\cmd.exe" /d /c "echo failure 1>&2 & exit /b 31" 2>&1 | Out-String
+        Set-Content launched yes
+    "#).await;
+    assert_eq!(dynamic.outcome.exit_code, Some(31), "{dynamic:?}");
+    assert!(dynamic.stdout.contains("failure"), "{dynamic:?}");
+    assert!(!dynamic.stdout.contains("exit /b") && !dynamic.stdout.contains("NativeCommandError"));
+    assert!(!p.root.join("launched").exists());
+    let failed = p
+        .run("Get-Content missing 2>&1; Set-Content launched yes")
+        .await;
+    assert_eq!(failed.outcome.exit_code, Some(1), "{failed:?}");
+    assert!(!p.root.join("launched").exists());
+    let explicit = p.run(r#"$ErrorActionPreference='Continue'; cmd.exe /d /c exit 23 2>&1; if (!$?) { exit 0 }; exit 14"#).await;
+    assert_eq!(explicit.outcome.exit_code, Some(0), "{explicit:?}");
 }
 
 #[tokio::test]
@@ -525,6 +632,13 @@ async fn powershell_diagnostics_distinguish_parse_errors_from_runtime_failures()
     assert!(runtime.stderr.contains("absent-file") && !runtime.stderr.contains("do-not-echo"));
     assert_eq!(fs::read_to_string(before).unwrap().trim(), "once");
 
+    let called = p
+        .run(r#"& ([scriptblock]::Create("`n`n`nGet-Content missing"))"#)
+        .await;
+    assert_eq!(called.outcome.exit_code, Some(1), "{called:?}");
+    assert!(called.stderr.contains("location unavailable"), "{called:?}");
+    assert!(!called.stderr.contains("line 4"), "{called:?}");
+
     let handled = p
         .run("try { Get-Content absent-file } catch { 'handled' }")
         .await;
@@ -550,9 +664,12 @@ async fn bounded_powershell_and_native_exit_codes() {
         "{r:?}"
     );
     assert_eq!(
-        fs::read_dir(&p.root).unwrap().count(),
-        0,
-        "unexpected profile files"
+        fs::read_dir(&p.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        [".kepik-home-windows"],
+        "only the project tool home should survive"
     );
     let r = p.run("exit 23").await;
     assert_eq!(r.outcome.exit_code, Some(23), "{r:?}");

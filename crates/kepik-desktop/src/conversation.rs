@@ -318,6 +318,7 @@ struct CommandReport {
     files: FileChecks,
     outcome: Option<CommandOutcome>,
     timings_ms: Option<[u32; 3]>,
+    timeout_ms: Option<u32>,
 }
 
 impl CommandReport {
@@ -330,14 +331,28 @@ impl CommandReport {
             return None;
         }
         let meta = process_meta(event)?;
-        let code = meta["exit_code"]
-            .as_i64()
-            .and_then(|code| i32::try_from(code).ok());
+        // The exit status of a terminated process is a cleanup detail.
+        let code = if meta["timed_out"] == true || meta["cancelled"] == true {
+            None
+        } else {
+            meta["exit_code"]
+                .as_i64()
+                .and_then(|code| i32::try_from(code).ok())
+        };
+        let timeout_ms = (meta["timed_out"] == true)
+            .then(|| {
+                meta["timeout_ms"]
+                    .as_u64()
+                    .and_then(|ms| u32::try_from(ms).ok())
+            })
+            .flatten()
+            .filter(|ms| *ms != 0);
         Some(Self {
             code,
             files: FileChecks::from_meta(meta),
             outcome: CommandOutcome::from_receipt(event),
             timings_ms: Self::timings(meta),
+            timeout_ms,
         })
     }
 

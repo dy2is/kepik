@@ -873,7 +873,7 @@ impl RuntimeToolHost {
                 && call.arguments["background"] == true
             {
                 let mut result = ToolResult::rejected(&call, ToolErrorKind::Constraint,
-                    "Project commands run in the foreground. Omit background and use timeout_ms up to 300000. No process was started.");
+                    format!("Project commands run in the foreground. Omit background and use timeout_ms up to {}. No process was started.", super::process::MAX_TIMEOUT_MS));
                 self.persist_non_effect(&call, &mut result, "refused", identity);
                 return result;
             }
@@ -1770,91 +1770,18 @@ impl RuntimeToolHost {
                 "process supervisor is unavailable; no process was started",
             );
         };
-        let command = match string_argument(call, "cmd") {
-            Ok(command) => command,
+        let command::Request {
+            command,
+            timeout,
+            network,
+            background,
+            cited_paths,
+        } = match command::Request::parse(call) {
+            Ok(request) => request,
             Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
         };
-        if command.trim().is_empty() || command.len() > 256 * 1024 || command.contains('\0') {
-            return ToolResult::rejected(
-                call,
-                ToolErrorKind::Arguments,
-                "exec command is empty, contains NUL, or exceeds the 256 KiB limit; no effect was executed",
-            );
-        }
-        for key in ["net", "background"] {
-            if call
-                .arguments
-                .get(key)
-                .is_some_and(|value| !value.is_boolean())
-            {
-                return ToolResult::rejected(
-                    call,
-                    ToolErrorKind::Arguments,
-                    format!("exec argument '{key}' must be boolean; no effect was executed"),
-                );
-            }
-        }
-        if call.arguments.get("timeout_ms").is_some_and(|value| {
-            value
-                .as_u64()
-                .is_none_or(|timeout| timeout == 0 || timeout > 300_000)
-        }) {
-            return ToolResult::rejected(
-                call,
-                ToolErrorKind::Arguments,
-                "exec timeout_ms must be an integer from 1 through 300000; no effect was executed",
-            );
-        }
-        if let Some(paths) = call.arguments.get("cited_paths") {
-            let Some(paths) = paths.as_array() else {
-                return ToolResult::rejected(
-                    call,
-                    ToolErrorKind::Arguments,
-                    "exec cited_paths must be an array of strings; no effect was executed",
-                );
-            };
-            if paths.len() > 32
-                || paths.iter().any(|path| {
-                    path.as_str()
-                        .is_none_or(|path| path.is_empty() || path.len() > 4096)
-                })
-            {
-                return ToolResult::rejected(
-                    call,
-                    ToolErrorKind::Arguments,
-                    "exec cited_paths must contain at most 32 bounded strings; no effect was executed",
-                );
-            }
-        }
-        let timeout = call
-            .arguments
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .map(Duration::from_millis);
-        let cited_paths = call
-            .arguments
-            .get("cited_paths")
-            .and_then(Value::as_array)
-            .map(|paths| {
-                paths
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let network = supervisor.effective_network(
-            call.arguments
-                .get("net")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        if call
-            .arguments
-            .get("background")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        let network = supervisor.effective_network(network);
+        if background {
             return match supervisor.spawn_shell_with_paths(command, timeout, network, &cited_paths)
             {
                 Ok(snapshot) => {
@@ -2502,47 +2429,7 @@ fn string_argument<'a>(call: &'a ToolCallEnvelope, name: &str) -> Result<&'a str
 
 fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> {
     match call.tool.as_str() {
-        "exec" => {
-            let command = string_argument(call, "cmd")?;
-            if command.trim().is_empty() || command.len() > 256 * 1024 || command.contains('\0') {
-                return Err("exec command is blank, contains NUL or exceeds the 256 KiB limit; no effect was executed".into());
-            }
-            for key in ["net", "background"] {
-                if call
-                    .arguments
-                    .get(key)
-                    .is_some_and(|value| !value.is_boolean())
-                {
-                    return Err(format!(
-                        "exec argument '{key}' must be boolean; no effect was executed"
-                    ));
-                }
-            }
-            if call.arguments.get("timeout_ms").is_some_and(|value| {
-                value
-                    .as_u64()
-                    .is_none_or(|timeout| timeout == 0 || timeout > 300_000)
-            }) {
-                return Err("exec timeout_ms must be an integer from 1 through 300000; no effect was executed".into());
-            }
-            if let Some(paths) = call.arguments.get("cited_paths") {
-                let Some(paths) = paths.as_array() else {
-                    return Err(
-                        "exec cited_paths must be an array of strings; no effect was executed"
-                            .into(),
-                    );
-                };
-                if paths.len() > 32
-                    || paths.iter().any(|path| {
-                        path.as_str()
-                            .is_none_or(|path| path.is_empty() || path.len() > 4096)
-                    })
-                {
-                    return Err("exec cited_paths must contain at most 32 bounded strings; no effect was executed".into());
-                }
-            }
-            Ok(())
-        }
+        "exec" => command::Request::parse(call).map(|_| ()),
         "mcp_search" => {
             if let Some(q) = call.arguments.get("query") {
                 if q.as_str().is_none_or(|s| s.len() > 256) {

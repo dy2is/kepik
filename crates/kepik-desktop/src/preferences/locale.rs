@@ -563,6 +563,8 @@ fn french(label: &str) -> &str {
         "Review" => "Vérifier",
         "Turn interrupted" => "Tour interrompu",
         "Timed out" => "Délai dépassé",
+        "Time limit" => "Délai accordé",
+        "Check for partial changes before running the command again." => "Vérifiez ce qui a déjà changé avant de relancer la commande.",
         "Tools reported by the daemon" => "Outils signalés par le service",
         "Tool" => "Outil",
         "Turn ended without a reason" => "Réponse interrompue sans motif",

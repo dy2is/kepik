@@ -395,6 +395,13 @@ impl ProviderSlot {
             })
     }
 
+    /// A slot can occur in an accepted batch without reaching dispatch.
+    /// Its skipped receipt still needs a unique engine ID, but there is
+    /// no effect to replay. Opaque IDs remain unique across the turn.
+    fn permits(&self, protocol: ProviderProtocol, call: &crate::provider::ToolCall) -> bool {
+        self.numbered && Self::numbered(protocol, call) && !self.dispatched(call)
+    }
+
     fn dispatched(&self, call: &crate::provider::ToolCall) -> bool {
         self.intents
             .contains(&crate::tools::model::canonical_intent_fingerprint(
@@ -3245,7 +3252,9 @@ impl Engine {
                             continue 'request;
                         }
                         may_have_output |= error.may_have_output_on_retry();
-                        let Some(class) = error.retry_class() else {
+                        let Some(class) =
+                            error.setup_retry_class(accepted_calls, retry_budget.retries_used())
+                        else {
                             return self.fail_turn(
                                 EngineError::ProviderSetup {
                                     provider_code: error.responses_code().map(str::to_owned),
@@ -3727,13 +3736,9 @@ impl Engine {
             let mut batch_ids = HashSet::with_capacity(tool_calls.len());
             if tool_calls.iter().any(|call| {
                 call.id.trim().is_empty()
-                    || !batch_ids.insert(call.id.clone())
+                    || !batch_ids.insert(call.id.as_str())
                     || seen_call_ids.get(&call.id).is_some_and(|prior| {
-                        accepted_calls != settled_calls
-                            || !prior.numbered
-                            || !ProviderSlot::numbered(protocol, call)
-                            || prior.intents.is_empty()
-                            || prior.dispatched(call)
+                        accepted_calls != settled_calls || !prior.permits(protocol, call)
                     })
             }) {
                 // Discard the whole batch. Distinguish broken correlation for
@@ -4083,6 +4088,9 @@ impl Engine {
                     }
                     if result.status == crate::ToolStatus::Succeeded {
                         awaiting_valid_result = false;
+                    }
+                    if let Some(command) = call.arguments["cmd"].as_str() {
+                        no_progress.record_command(command, &result);
                     }
                     no_progress.after_result(&key, &result);
                     emit(EngineEvent::ToolResult(result));

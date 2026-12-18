@@ -5,7 +5,7 @@
     {
       "id": "tools.workspace_access",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-cli",
-      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell.",
+      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell. Initialize the tool profile inside isolation and keep machine configuration private to each command. Align native streams without importing host profiles.",
       "paths": [
         "crates/kepik-core/src/tools/machine.rs",
         "crates/kepik-core/src/tools/fs.rs",
@@ -21,7 +21,9 @@
         "crates/kepik-desktop/src/preferences/access.rs",
         "crates/kepik-cli/src/main.rs",
         "crates/kepik-core/src/engine/subagent_exec.rs",
-        "crates/kepik-core/src/engine/tests_subagent_exec.rs"
+        "crates/kepik-core/src/engine/tests_subagent_exec.rs",
+        "crates/kepik-core/src/tools/windows_exec/runner.ps1",
+        "crates/kepik-core/src/tools/sandbox.rs"
       ],
       "tests": [
         "bridge::tests::access::handshake_requires_the_effective_command_and_network_scope",
@@ -34,9 +36,13 @@
         "machine_commands_start_in_the_project_and_keep_state_private",
         "machine_commands_decline_external_aliases_of_state_before_launch",
         "command_scope_requires_both_grants_and_separate_network_consent",
-        "engine::tests_subagent_exec::machine_delegation_carries_the_open_file_grant_but_never_exec"
+        "engine::tests_subagent_exec::machine_delegation_carries_the_open_file_grant_but_never_exec",
+        "windows_exec::native_programs_find_private_machine_data_and_utf8_pipes",
+        "windows_exec::profile_does_not_initialize_through_an_appdata_junction",
+        "windows_exec::project_tools_share_home_but_not_scratch_or_host_paths",
+        "project_exec::project_tool_home_survives_reopen_but_temp_does_not"
       ],
-      "negative_control": "Restore the managed-folder network override, accept mismatched daemon reports, skip a project binding check, reveal a protected path, omit the machine state link check or withhold the eligible local directories. The matching fixture must fail.",
+      "negative_control": "Restore the managed-folder network override, accept mismatched daemon reports, skip a project binding check, reveal a protected path, omit the machine state link check or withhold the eligible local directories. The matching fixture must fail. Remove ProgramData or the UTF-8 pipe variable in a fresh sandbox. Replace AppData with a junction to a writable sibling.",
       "cost": "M",
       "removal_condition": "Retire only when a platform grant implementation provides the same explicit consent, command environment, protected file isolation, durable receipts and reconnect verification."
     },
@@ -143,7 +149,7 @@
     {
       "id": "engine.tool_feedback",
       "owner": "kepik-core",
-      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. Independently request a visible update after four silent tool batches and each doubling. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row.",
+      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. Independently request a visible update after four silent tool batches and each doubling. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row. Track actual command runs by digest across edits for advice only. A change in the timeout or output does not imply a new command.",
       "paths": [
         "crates/kepik-core/src/engine/no_progress.rs",
         "crates/kepik-core/src/engine.rs",
@@ -154,9 +160,10 @@
         "engine::no_progress::tests::repeated_inspection_advice_is_sparse_and_counts_parallel_siblings_once",
         "engine::no_progress::tests::silent_feedback_is_sparse_and_independent_of_inspection_advice",
         "engine::tests::unchanged_inspections_advise_both_routes_without_blocking_or_rewriting_history",
-        "engine::tests::continuations::long_silent_continuation_retries_once_preserves_all_calls_and_stops_on_quota"
+        "engine::tests::continuations::long_silent_continuation_retries_once_preserves_all_calls_and_stops_on_quota",
+        "engine::no_progress::tests::command_advice_counts_actual_runs_across_edits_without_blocking_them"
       ],
-      "negative_control": "engine::no_progress::tests::masked_failed_changed_and_resteered_reads_do_not_count_as_repeats",
+      "negative_control": "engine::no_progress::tests::masked_failed_changed_and_resteered_reads_do_not_count_as_repeats A skipped call or idempotent replay must not increment the count. Two siblings count as a single batch.",
       "cost": "S",
       "removal_condition": "Remove when provider-native tool feedback covers silent batches and repeated observations without restricting legitimate rechecks."
     },
@@ -176,6 +183,45 @@
       "negative_control": "provider::stateless::tests::projected_cache_breakpoints_require_the_exact_route_model_and_text_tail",
       "cost": "S",
       "removal_condition": "Remove if the first-party provider stops supporting explicit boundaries or implicit caching reliably preserves the same stable prefix at equal or lower cost."
+    },
+    {
+      "id": "engine.provider_backpressure",
+      "owner": "kepik-core",
+      "contract": "Honor one valid short Retry-After on eligible turn retries across streaming protocols. Respect the larger of gateway backoff and provider delay. Allow only a single fresh retry on a bare 429.",
+      "paths": [
+        "crates/kepik-core/src/provider/retry_after.rs",
+        "crates/kepik-core/src/provider.rs",
+        "crates/kepik-core/src/engine/resilience.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/tests.rs"
+      ],
+      "tests": [
+        "provider::retry_after::tests::header_is_a_single_unsigned_interval_or_http_date",
+        "engine::tests::bare_rate_limit_retries_once_on_fresh_requests_and_never_after_tools",
+        "engine::tests::setup_retry_respects_provider_delays_and_rejects_ambiguous_headers",
+        "engine::tests::short_rate_limit_after_tools_retries_only_the_follow_up"
+      ],
+      "negative_control": "Drop the header, shorten the gateway wait or restore the full retry budget on a bare 429. Repeated and malformed headers must suppress replay.",
+      "cost": "S",
+      "removal_condition": "Remove once every provider transport enforces equivalent turn-aware retry and cancellation semantics."
+    },
+    {
+      "id": "engine.provider_slots",
+      "owner": "kepik-core",
+      "contract": "Reject ambiguous batches atomically. Bind numbered Chat Completions slots to dispatched intents while keeping unique journal IDs for skipped calls.",
+      "paths": [
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/tests.rs"
+      ],
+      "tests": [
+        "engine::tests::numbered_chat_slots_can_dispatch_skipped_siblings_once",
+        "engine::tests::numbered_chat_slots_never_disambiguate_siblings",
+        "engine::tests::numbered_chat_slots_correlate_distinct_requests_and_refuse_old_replays",
+        "engine::tests::skipped_slots_still_require_the_same_chat_tool_and_protocol"
+      ],
+      "negative_control": "Treat a skipped slot as dispatched or forget an earlier intent after a different proposal. Same-batch collisions and opaque IDs must remain blocked.",
+      "cost": "S",
+      "removal_condition": "Remove when all supported providers supply globally unique tool IDs across a turn."
     },
     {
       "id": "provider.usage_limit",
@@ -226,7 +272,7 @@
     {
       "id": "core.exec_results",
       "owner": "kepik-core + kepik-types + kepik-desktop",
-      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema.",
+      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Separate a native stderr diagnostic from process status. Attribute a source line only when it matches the submitted script.",
       "paths": [
         "crates/kepik-types/src/command.rs",
         "crates/kepik-core/src/engine.rs",
@@ -239,7 +285,8 @@
         "crates/kepik-core/src/tools/registry.rs",
         "crates/kepik-core/src/tools/redact.rs",
         "crates/kepik-core/src/engine/no_progress.rs",
-        "crates/kepik-desktop/src/conversation.rs"
+        "crates/kepik-desktop/src/conversation.rs",
+        "crates/kepik-core/src/tools/windows_exec/runner.ps1"
       ],
       "tests": [
         "command::tests::current_and_legacy_exits_require_all_requested_checks_to_retire_a_failure",
@@ -253,9 +300,11 @@
         "windows_exec::native_failure_stops_the_sequence_and_reaches_the_receipt",
         "windows_exec::powershell_keeps_explicit_handlers_and_literal_data",
         "engine::tests::nonzero_exec_aborts_siblings_even_when_file_changes_are_uncertain",
-        "conversation::tests::exec_console_is_a_lossless_view_in_live_and_replay"
+        "conversation::tests::exec_console_is_a_lossless_view_in_live_and_replay",
+        "windows_exec::redirected_native_stderr_preserves_the_exit_and_powershell_policy",
+        "engine::tests::provider_presented_exec_descriptor_reflects_full_network_mode"
       ],
-      "negative_control": "A later successful command must not run after an unhandled failure. Explicitly handled exits, stderr-only warnings and literal separators are not failures. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings.",
+      "negative_control": "A later successful command must not run after an unhandled failure. Explicitly handled exits, stderr-only warnings and literal separators are not failures. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location.",
       "cost": "M",
       "removal_condition": "Remove when a shared process receipt supplies the same lifecycle distinctions, scoped output windows, and compact history with equivalent negative controls."
     },
@@ -368,7 +417,7 @@
     {
       "id": "desktop.command_outcomes",
       "owner": "kepik-desktop",
-      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output.",
+      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output. Use the configured timeout when available and suppress cleanup codes on terminated commands.",
       "paths": [
         "crates/kepik-desktop/src/conversation.rs",
         "crates/kepik-desktop/src/conversation/render.rs",
@@ -376,16 +425,17 @@
       ],
       "tests": [
         "conversation::tests::command_status_separates_exit_and_file_checks_in_live_and_replay",
-        "windows_exec::process_exit_and_redirected_file_changes_are_independent"
+        "windows_exec::process_exit_and_redirected_file_changes_are_independent",
+        "conversation::tests::command_timeout_shows_the_requested_limit_and_hides_cleanup_exit_codes"
       ],
-      "negative_control": "conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence",
+      "negative_control": "conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence Supply a timeout with exit code -1 or a missing duration.",
       "cost": "S",
       "removal_condition": "Remove when shared wire projections carry both outcomes and reject conflicting receipts across clients."
     },
     {
       "id": "core.exec_recovery",
       "owner": "kepik-core",
-      "contract": "Distinguish a linked foreground process exit from its unverified file effects. Keep interrupted operations blocked until explicit review of the current journal snapshot.",
+      "contract": "Distinguish a linked foreground process exit from its unverified file effects. Keep interrupted operations blocked until explicit review of the current journal snapshot. A lost supervisor invalidates exit evidence.",
       "paths": [
         "crates/kepik-core/src/engine/recovery.rs",
         "crates/kepik-core/src/tools/receipt.rs",
@@ -396,7 +446,7 @@
         "engine::recovery::tests::exited_exec_keeps_its_verdict_without_locking_closed_turns",
         "review::tests::review_is_explicit_snapshot_bound_and_never_resends_text"
       ],
-      "negative_control": "explicit_recover_rpc_closes_open_turn_without_replaying_provider_or_effects",
+      "negative_control": "explicit_recover_rpc_closes_open_turn_without_replaying_provider_or_effects A receipt carrying supervision_failed must retain operator review.",
       "cost": "S",
       "removal_condition": "Remove when all supported receipt formats separately encode process completion and postcondition evidence, with equivalent review controls."
     },

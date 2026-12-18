@@ -246,6 +246,7 @@ fn retry_budget_is_bounded_and_effect_intent_never_retries() {
 #[test]
 fn retry_classification_is_typed_and_body_text_never_changes_it() {
     let http = |status: u16, body: &str| ProviderError::Http {
+        retry_after: None,
         status,
         body: body.into(),
     };
@@ -302,6 +303,7 @@ fn retry_billing_risk_is_conservative_and_never_claims_a_free_retry() {
     // Every HTTP response leaves remote billing unknown.
     for status in [400, 429, 500, 503] {
         let risk = ProviderError::Http {
+            retry_after: None,
             status,
             body: "not billed; free retry".into(),
         }

@@ -423,7 +423,7 @@ mod parity_provider_fix_tests {
             Ok(_) => panic!("expected typed Http error, got a live stream"),
         };
         match error {
-            ProviderError::Http { status, body } => {
+            ProviderError::Http { status, body, .. } => {
                 assert_eq!(status, 200);
                 assert!(body.contains("429 rate limited"), "{body}");
                 assert!(body.contains("calm down"), "{body}");

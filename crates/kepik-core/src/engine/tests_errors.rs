@@ -556,6 +556,7 @@ fn classification_for_typed(typed: &Value) -> ErrorClassification {
             typed["reason"].as_str().expect("reason").into(),
         )),
         "http" => classify_provider_error(&ProviderError::Http {
+            retry_after: None,
             status: typed["status"].as_u64().expect("status") as u16,
             body: typed["body"].as_str().expect("body").into(),
         }),

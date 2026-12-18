@@ -245,6 +245,9 @@ pub(crate) fn exited_exec<E: RecoveryRecord>(
         && ["timed_out", "cancelled"]
             .iter()
             .all(|key| meta[*key] == false && result.get(key) == Some(&Value::Bool(false)))
+        && meta
+            .get("supervision_failed")
+            .is_none_or(|value| value == false)
         && meta.get("cancelled_after_action").is_none()
         && meta.get("path_evidence").is_some_and(Value::is_array)
 }

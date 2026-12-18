@@ -23,6 +23,7 @@ pub(super) struct Response {
     body: String,
     pause_after_first_event: Option<Duration>,
     pause_after_events: usize,
+    extra_headers: &'static str,
 }
 
 impl Response {
@@ -32,6 +33,7 @@ impl Response {
             body,
             pause_after_first_event: None,
             pause_after_events: 1,
+            extra_headers: "",
         }
     }
 
@@ -41,6 +43,7 @@ impl Response {
             body: body.into(),
             pause_after_first_event: None,
             pause_after_events: 1,
+            extra_headers: "",
         }
     }
 
@@ -94,8 +97,8 @@ impl ScriptedProvider {
                     .expect("request body deadline"),
                 );
                 let headers = format!(
-                    "HTTP/1.1 {} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    response.status, response.body.len()
+                    "HTTP/1.1 {} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+                    response.status, response.body.len(), response.extra_headers
                 );
                 if socket.write_all(headers.as_bytes()).await.is_err() {
                     continue;
@@ -859,6 +862,13 @@ async fn provider_presented_exec_descriptor_reflects_full_network_mode() {
         .iter()
         .find(|tool| tool["function"]["name"] == "exec")
         .expect("exec advertised under WriteEditExec");
+    let timeout = &exec["function"]["parameters"]["properties"]["timeout_ms"];
+    assert_eq!(timeout["minimum"], 1);
+    assert_eq!(timeout["maximum"], 300_000);
+    assert!(timeout["description"]
+        .as_str()
+        .unwrap()
+        .contains("120000 ms"));
     let description = exec["function"]["description"].as_str().unwrap();
     assert!(
         description.contains("network enabled by operator configuration"),
@@ -1783,6 +1793,95 @@ async fn setup_server_extra_retries_recover_past_shared_budget() {
     assert!(output.contains(&EngineEvent::AssistantCommitted {
         text: "finally\n\n".into()
     }));
+}
+
+#[tokio::test]
+async fn setup_retry_respects_provider_delays_and_rejects_ambiguous_headers() {
+    for (status, headers) in [
+        (429, "Retry-After: 80\r\n"),
+        (503, "Retry-After: 16\r\n"),
+        (429, "Retry-After: private_marker\r\n"),
+        (429, "Retry-After: 2\r\nRetry-After: 3\r\n"),
+    ] {
+        let mut failure = Response::http_error(status, "busy");
+        failure.extra_headers = headers;
+        let provider = ScriptedProvider::start(vec![failure]).await;
+        let mut harness = Harness::new(&provider);
+        let (result, _) = harness.run().await;
+        let error = result.unwrap_err();
+        assert!(error.contains(&status.to_string()), "{error}");
+        assert!(!error.contains("private_marker"));
+        assert_eq!(provider.finish().await.len(), 1);
+        let events = harness.events();
+        assert!(!events.iter().any(|e| e.kind() == Some("retry")));
+        assert!(!format!("{events:?}").contains("private_marker"));
+    }
+
+    let mut gateway = Response::http_error(503, "busy");
+    gateway.extra_headers = "Retry-After: 2\r\n";
+    let provider = ScriptedProvider::start(vec![gateway, answer("Recovered.")]).await;
+    let mut harness = Harness::new(&provider);
+    let start = std::time::Instant::now();
+    harness.run().await.0.unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(provider.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn short_rate_limit_after_tools_retries_only_the_follow_up() {
+    let mut limit = Response::http_error(429, "busy");
+    limit.extra_headers = "Retry-After: 1\r\n";
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool("read_0", "read", json!({"path":"a.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        limit,
+        answer("Finished."),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "fixture-content").unwrap();
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1]["messages"], requests[2]["messages"]);
+    assert!(requests[2]["messages"]
+        .to_string()
+        .contains("fixture-content"));
+    let events = harness.events();
+    let count = |kind| events.iter().filter(|e| e.kind() == Some(kind)).count();
+    assert_eq!(count("retry"), 1);
+    assert_eq!(count("tool_result"), 1);
+}
+
+#[tokio::test]
+async fn bare_rate_limit_retries_once_on_fresh_requests_and_never_after_tools() {
+    for after_tools in [false, true] {
+        let mut responses = Vec::new();
+        if after_tools {
+            responses.push(Response::sse(tool_stream(
+                vec![tool("read_0", "read", json!({"path": "a.txt"}))],
+                "tool_calls",
+                true,
+            )));
+        } else {
+            responses.push(Response::http_error(429, "temporary overload"));
+        }
+        responses.push(Response::http_error(429, "retry in one second"));
+        let provider = ScriptedProvider::start(responses).await;
+        let mut harness = Harness::new(&provider);
+        std::fs::write(harness.workspace.path().join("a.txt"), "hello").unwrap();
+        let (result, _) = harness.run().await;
+        assert!(result.unwrap_err().contains("429"));
+        assert_eq!(provider.finish().await.len(), 2);
+        let events = harness.events();
+        let count = |kind| events.iter().filter(|e| e.kind() == Some(kind)).count();
+        assert_eq!(count("retry"), usize::from(!after_tools));
+        assert_eq!(count("provider_request"), 2);
+        assert_eq!(count("tool_result"), usize::from(after_tools));
+    }
 }
 
 #[tokio::test]
@@ -4210,6 +4309,90 @@ async fn operator_override_is_an_ordinary_durable_user_turn() {
         user_rows.contains(&"<operator-override>junk"),
         "tag-looking ordinary text passes through verbatim: {user_rows:?}"
     );
+}
+
+#[tokio::test]
+async fn numbered_chat_slots_can_dispatch_skipped_siblings_once() {
+    let second = || {
+        tool(
+            "write_1",
+            "write",
+            json!({"path":"kept.txt","content":"fixture-content"}),
+        )
+    };
+    let batch = |calls| Response::sse(tool_stream(calls, "tool_calls", true));
+    let provider = ScriptedProvider::start(vec![
+        batch(vec![
+            tool("read_0", "read", json!({"path":"missing.txt"})),
+            second(),
+        ]),
+        batch(vec![second()]),
+        batch(vec![second()]),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    let approvals = harness.approvals.clone();
+    let mut pending = approvals.subscribe();
+    let approve = async {
+        let request = timeout(DEADLINE, pending.recv()).await.unwrap().unwrap();
+        approvals
+            .respond(&request.approval_id, ApprovalDecision::Allow)
+            .unwrap();
+    };
+    let ((result, _), ()) = tokio::join!(harness.run(), approve);
+    assert!(result.unwrap_err().contains("repeated tool call id"));
+    let events = harness.events();
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("tool_result"))
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[1].get("status"), Some(&json!("not_executed")));
+    assert_eq!(results[2].get("status"), Some(&json!("succeeded")));
+    assert_ne!(results[1].get("call_id"), results[2].get("call_id"));
+    assert!(!events.iter().any(|e| e.kind() == Some("note")));
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        std::fs::read_to_string(harness.workspace.path().join("kept.txt")).unwrap(),
+        "fixture-content"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind() == Some("approve_request"))
+            .count(),
+        1
+    );
+    assert_eq!(events.iter().filter(|e| e.kind() == Some("effect_started") && e.get("tool") == Some(&json!("write"))).count(), 1);
+}
+
+#[test]
+fn skipped_slots_still_require_the_same_chat_tool_and_protocol() {
+    let mut call = crate::provider::ToolCall {
+        id: "read_1".into(),
+        name: "read".into(),
+        arguments: json!({"path":"kept.txt"}),
+        provider_index: 0,
+        args_repaired: false,
+        error: None,
+        provider_id: None,
+    };
+    let slot = ProviderSlot {
+        numbered: true,
+        ..Default::default()
+    };
+    assert!(slot.permits(ProviderProtocol::OpenAi, &call));
+    for protocol in [
+        ProviderProtocol::OpenAiResponses,
+        ProviderProtocol::Gemini,
+        ProviderProtocol::Anthropic,
+    ] {
+        assert!(!slot.permits(protocol, &call));
+    }
+    assert!(!ProviderSlot::default().permits(ProviderProtocol::OpenAi, &call));
+    call.name = "write".into();
+    assert!(!slot.permits(ProviderProtocol::OpenAi, &call));
 }
 
 #[tokio::test]

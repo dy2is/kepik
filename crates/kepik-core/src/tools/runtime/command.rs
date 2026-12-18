@@ -8,6 +8,63 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+/// Validate the same arguments before the action row and at dispatch.
+/// No coercion, silent omission of malformed paths or implicit timeout change.
+pub(super) struct Request<'a> {
+    pub command: &'a str,
+    pub timeout: Option<std::time::Duration>,
+    pub network: bool,
+    pub background: bool,
+    pub cited_paths: Vec<String>,
+}
+
+impl<'a> Request<'a> {
+    pub fn parse(call: &'a ToolCallEnvelope) -> Result<Self, String> {
+        let command = super::string_argument(call, "cmd")?;
+        if command.trim().is_empty() || command.len() > 256 * 1024 || command.contains('\0') {
+            return Err("exec command is blank, contains NUL or exceeds the 256 KiB limit; no effect was executed".into());
+        }
+        let flag = |key: &str| match call.arguments.get(key) {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or_else(|| {
+                format!("exec argument '{key}' must be boolean; no effect was executed")
+            }),
+        };
+        let timeout = call.arguments.get("timeout_ms").map(|value| {
+            value.as_u64()
+                .filter(|ms| (1..=process::MAX_TIMEOUT_MS).contains(ms))
+                .map(std::time::Duration::from_millis)
+                .ok_or_else(|| format!("exec timeout_ms must be an integer from 1 through {}; no effect was executed", process::MAX_TIMEOUT_MS))
+        }).transpose()?;
+        let mut cited_paths = Vec::new();
+        if let Some(value) = call.arguments.get("cited_paths") {
+            let paths = value
+                .as_array()
+                .ok_or("exec cited_paths must be an array of strings; no effect was executed")?;
+            const INVALID: &str =
+                "exec cited_paths must contain at most 32 bounded strings; no effect was executed";
+            if paths.len() > 32 {
+                return Err(INVALID.into());
+            }
+            for path in paths {
+                cited_paths.push(
+                    path.as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 4096)
+                        .ok_or(INVALID)?
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(Self {
+            command,
+            timeout,
+            network: flag("net")?,
+            background: flag("background")?,
+            cited_paths,
+        })
+    }
+}
+
 pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> ToolResult {
     let status = match run.outcome.classify_status() {
         "succeeded" => ToolStatus::Succeeded,
@@ -51,7 +108,15 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         } else {
             run.outcome.classify_status()
         };
-        let mut summary = format!("[process {exit}, {verdict}] {reason}");
+        // The OS status after termination describes cleanup, not a result
+        // returned by the command. Keep it in structured diagnostics only.
+        let mut summary = if run.outcome.timed_out {
+            format!("[process timed out after {} ms] Partial effects are possible. Check the target before retrying. {reason}", run.timeout.as_millis())
+        } else if run.outcome.cancelled {
+            format!("[process cancelled] Partial effects are possible. {reason}")
+        } else {
+            format!("[process {exit}, {verdict}] {reason}")
+        };
         // The supervisor de-duplicates citations in request order. Keep
         // paths and untrusted command text out of the observation labels.
         use kepik_types::command::{file_observation, file_summary};
@@ -72,6 +137,7 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
             summary.trim_end().to_owned()
         } else {
             if !run.outcome.cancelled
+                && !run.outcome.timed_out
                 && run.outcome.exit_code.is_some()
                 && !run.output_truncated
                 && !run.supervision_failed
@@ -98,6 +164,7 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         "supervision_ms": run.supervision.as_millis(),
         "cancelled": run.outcome.cancelled,
         "timed_out": run.outcome.timed_out,
+        "timeout_ms": run.timeout.as_millis(),
         "postcondition": run.outcome.postcondition,
         "postcondition_reason": run.outcome.postcondition_reason,
         "output_path": run.outcome.output_path,

@@ -1255,7 +1255,12 @@ mod tests {
                 "{field}"
             );
         }
-        for key in ["cancelled", "timed_out", "cancelled_after_action"] {
+        for key in [
+            "cancelled",
+            "timed_out",
+            "cancelled_after_action",
+            "supervision_failed",
+        ] {
             let mut disputed = rows.clone();
             disputed[3].fields.get_mut("meta").unwrap()[key] = json!(true);
             assert!(

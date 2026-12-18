@@ -733,6 +733,7 @@ mod tests {
     #[test]
     fn failure_details_are_bounded_and_sanitized() {
         let http = catalog_failure_detail(&ProviderError::Http {
+            retry_after: None,
             status: 503,
             body: "leaky body sk-secret".into(),
         });

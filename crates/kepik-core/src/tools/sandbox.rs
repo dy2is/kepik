@@ -364,6 +364,10 @@ impl SandboxConfig {
                 args.extend(["--ro-bind".into(), git.clone(), git]);
             }
             let project_exec = project_home.is_some();
+            if let Some(home) = &project_home {
+                // Initialization belongs to the sandbox, never to planning.
+                args.extend(["--dir".into(), home.clone()]);
+            }
             args.extend([
                 "--remount-ro".into(),
                 "/".into(),

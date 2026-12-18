@@ -467,6 +467,7 @@ mod tests {
 
     fn http_error(status: u16) -> Result<ProviderEvent, ProviderError> {
         Err(ProviderError::Http {
+            retry_after: None,
             status,
             body: "scripted upstream error".to_string(),
         })
@@ -559,6 +560,7 @@ mod tests {
                 if let Some(fault) = self.open_fault {
                     return Err(match fault {
                         OpenFault::Http { status, body } => ProviderError::Http {
+                            retry_after: None,
                             status,
                             body: body.to_string(),
                         },

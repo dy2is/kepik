@@ -971,7 +971,15 @@ fn activity(
                 }
                 if let Some(command) = item.command {
                     ui.add_space(4.);
-                    if let Some(code) = command.code {
+                    if let Some(ms) = command.timeout_ms {
+                        plain(
+                            ui,
+                            &format!("{} {ms} ms", tr("Time limit")),
+                            ty::label_large(),
+                            20.,
+                            tone,
+                        );
+                    } else if let Some(code) = command.code {
                         plain(
                             ui,
                             &format!("{} {code}", tr("Exit code")),
@@ -1041,6 +1049,15 @@ fn activity(
                             tr("Execution and cleanup"),
                         );
                         plain(ui, &times, ty::body_medium(), 20., t.muted);
+                    }
+                    if item.status == Status::Timeout {
+                        plain(
+                            ui,
+                            tr("Check for partial changes before running the command again."),
+                            ty::body_medium(),
+                            20.,
+                            t.text,
+                        );
                     }
                     plain(ui, command.detail(), ty::body_medium(), 20., t.muted);
                 }

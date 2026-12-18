@@ -27,8 +27,15 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+pub(super) const MAX_TIMEOUT_MS: u64 = 300_000;
+
+fn process_timeout(requested: Option<Duration>) -> Duration {
+    requested
+        .unwrap_or(Duration::from_millis(DEFAULT_TIMEOUT_MS))
+        .min(Duration::from_millis(MAX_TIMEOUT_MS))
+}
+
 pub(crate) const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MODEL_OUTPUT_CHARS: usize = 12_000;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
@@ -45,6 +52,7 @@ pub struct ProcessRun {
     pub(crate) preflight: Duration,
     pub(crate) launch: Duration,
     pub(crate) supervision: Duration,
+    pub(crate) timeout: Duration,
     /// One shared excerpt budget for both streams in a foreground receipt.
     pub(crate) output_excerpt: String,
     /// Digest of the retained combined output when the excerpt omits text.
@@ -274,7 +282,7 @@ impl ProcessSupervisor {
         let command = command.to_owned();
         tokio::spawn(async move {
             supervised
-                .wait(&command, timeout, &process.cancellation)
+                .wait(&command, process_timeout(timeout), &process.cancellation)
                 .await;
         });
         Ok(initial)
@@ -512,6 +520,7 @@ impl ProcessSupervisor {
             output_path.clone(),
             outputs,
         )?;
+        let timeout = process_timeout(timeout);
         let supervising = Instant::now();
         let CompletedCommand {
             outcome,
@@ -541,6 +550,7 @@ impl ProcessSupervisor {
             preflight: launching.duration_since(started),
             launch: supervising.duration_since(launching),
             supervision,
+            timeout,
             benign_exit: outcome.benign_exit,
             outcome,
             output_sha256,
@@ -614,16 +624,10 @@ impl SupervisedCommand {
     async fn wait(
         mut self,
         command: &str,
-        timeout: Option<Duration>,
+        timeout: Duration,
         cancellation: &TurnCancellation,
     ) -> CompletedCommand {
-        let wait = wait_for_child(
-            &mut self.child,
-            &self.guard,
-            timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT),
-            cancellation,
-        )
-        .await;
+        let wait = wait_for_child(&mut self.child, &self.guard, timeout, cancellation).await;
         if matches!(
             &wait,
             Err(_) | Ok(WaitResult::Cancelled { status: Err(_), .. })
@@ -1929,7 +1933,7 @@ mod tests {
         supervised.stderr_task =
             tokio::spawn(async { Err(io::Error::other("broken pipe fixture")) });
         let result = supervised
-            .wait(command, None, &TurnCancellation::default())
+            .wait(command, process_timeout(None), &TurnCancellation::default())
             .await;
         assert_eq!(result.stdout_text, "message");
         assert_eq!(result.outcome.exit_code, Some(17));
@@ -1976,7 +1980,7 @@ mod tests {
         supervised.handle_record = output.path().join("absent-parent/record.json");
         let process = supervised.process.clone();
         let result = supervised
-            .wait(command, None, &TurnCancellation::default())
+            .wait(command, process_timeout(None), &TurnCancellation::default())
             .await;
         assert_eq!(result.outcome.exit_code, Some(1));
         assert!(!result.outcome.benign_exit);

@@ -190,7 +190,7 @@ async fn gemini_mislabeled_html_200_is_an_http_error() {
     assert!(
         matches!(
             events.last(),
-            Some(Err(ProviderError::Http { status: 200, body })) if body.contains("gateway unavailable")
+            Some(Err(ProviderError::Http { status: 200, body, .. })) if body.contains("gateway unavailable")
         ),
         "{events:?}"
     );

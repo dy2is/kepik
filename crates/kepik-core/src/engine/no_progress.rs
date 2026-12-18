@@ -28,6 +28,7 @@ pub(crate) struct NoProgress {
     commands: BTreeMap<String, CommandAttempts>,
     replanned: bool,
     inspections: BTreeMap<String, Inspection>,
+    command_history: BTreeMap<[u8; 32], Frequency>,
     batch: u32,
     silent_batches: u32,
     command_batches: u32,
@@ -40,8 +41,31 @@ pub(crate) struct NoProgress {
 struct Inspection {
     tool: &'static str,
     digest: [u8; 32],
+    frequency: Frequency,
+}
+
+#[derive(Default)]
+struct Frequency {
     last_batch: u32,
-    matches: u32,
+    count: u32,
+}
+
+impl Frequency {
+    fn record(&mut self, batch: u32) {
+        // Siblings were decided before seeing any result.
+        if self.count == 0 || self.last_batch != batch {
+            self.last_batch = batch;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    fn due(&self, batch: u32) -> bool {
+        // Third occurrence, then only when the count doubles.
+        let first = REPEAT_TOLERANCE + 1;
+        self.last_batch == batch
+            && self.count.is_multiple_of(first)
+            && (self.count / first).is_power_of_two()
+    }
 }
 
 #[derive(Default)]
@@ -147,24 +171,30 @@ impl NoProgress {
             return;
         }
         let digest: [u8; 32] = Sha256::digest(result.text.as_bytes()).into();
-        let current = Inspection {
-            tool,
-            digest,
-            last_batch: self.batch,
-            matches: 1,
-        };
-        match self.inspections.get_mut(fingerprint) {
-            Some(prior) if prior.digest == digest => {
-                // Parallel siblings were decided before seeing any result.
-                if prior.last_batch != self.batch {
-                    prior.last_batch = self.batch;
-                    prior.matches = prior.matches.saturating_add(1);
-                }
-            }
-            Some(prior) => *prior = current,
-            None => {
-                self.inspections.insert(fingerprint.to_owned(), current);
-            }
+        let item = self
+            .inspections
+            .entry(fingerprint.to_owned())
+            .or_insert_with(|| Inspection {
+                tool,
+                digest,
+                frequency: Frequency::default(),
+            });
+        if item.digest != digest {
+            item.digest = digest;
+            item.frequency = Frequency::default();
+        }
+        item.frequency.record(self.batch);
+    }
+
+    /// The same command may legitimately run after an edit or with another
+    /// timeout. Count actual runs across edits for advice only. Keep neither
+    /// the command nor its output, and never conflate the results.
+    pub(crate) fn record_command(&mut self, command: &str, result: &ToolResult) {
+        if result.name == "exec" && result.executed && result.meta["idempotent_replay"] != true {
+            self.command_history
+                .entry(Sha256::digest(command.as_bytes()).into())
+                .or_default()
+                .record(self.batch);
         }
     }
 
@@ -175,6 +205,7 @@ impl NoProgress {
         self.batch_failed = false;
         self.recovery = None;
         self.failed_batches = 0;
+        self.command_history.clear();
         self.reset_command_advice();
     }
 
@@ -192,26 +223,26 @@ impl NoProgress {
         } else {
             self.silent_batches.saturating_add(1)
         };
-        let first = REPEAT_TOLERANCE + 1;
         let repeated = self
             .inspections
             .values()
-            // Report the third occurrence, then only when that count
-            // doubles. A long-running check should not pay for a warning
-            // on every request.
-            .filter(|item| {
-                item.last_batch == self.batch
-                    && item.matches.is_multiple_of(first)
-                    && (item.matches / first).is_power_of_two()
-            })
-            .max_by_key(|item| item.matches);
+            .filter(|item| item.frequency.due(self.batch))
+            .max_by_key(|item| item.frequency.count);
+        let runs = self
+            .command_history
+            .values()
+            .filter(|item| item.due(self.batch))
+            .map(|item| item.count)
+            .max();
         self.batch = self.batch.saturating_add(1);
         let mut hint = String::new();
         if let Some(item) = repeated {
             hint = format!(
                 "{} identical {} outputs for the same arguments in separate batches. Reuse visible evidence if still relevant. Choose a different check or report the concrete blocker.",
-                item.matches, item.tool
+                item.frequency.count, item.tool
             );
+        } else if let Some(count) = runs {
+            hint = format!("The same command ran in {count} batches. Compare the observations. Repeat only if a relevant input changed or a fresh check is needed.");
         }
         // A long, productive investigation may also be silent. Ask for
         // visible evidence at widening intervals without interrupting it.
@@ -386,6 +417,35 @@ mod tests {
         }
         tracker.reset_advice();
         assert!(tracker.finish_batch(true).is_none());
+    }
+
+    #[test]
+    fn command_advice_counts_actual_runs_across_edits_without_blocking_them() {
+        let mut tracker = NoProgress::new();
+        let mut command = observation("exec", "private output");
+        for n in 1..=12 {
+            tracker.after_result("edit", &observation("edit", "changed"));
+            let intent = format!("timeout-{n}");
+            assert!(tracker.observe("exec", &intent).is_none());
+            command.text = format!("private output {n}");
+            tracker.record_command("private command", &command);
+            tracker.record_command("private command", &command);
+            tracker.after_result(&intent, &command);
+            let advice = tracker.finish_batch(true).unwrap_or_default();
+            assert_eq!(
+                advice.contains("same command ran"),
+                matches!(n, 3 | 6 | 12),
+                "{n}"
+            );
+            assert!(!advice.contains("private") && !advice.contains("identical"));
+        }
+        tracker.reset_advice();
+        for n in 0..4 {
+            command.executed = n != 1;
+            command.meta["idempotent_replay"] = json!(n == 2);
+            tracker.record_command("private command", &command);
+            assert!(tracker.finish_batch(true).is_none());
+        }
     }
 
     #[test]

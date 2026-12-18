@@ -20,8 +20,10 @@ mod discovery;
 pub use discovery::{CatalogSource, DiscoveredModels};
 mod native_catalog;
 mod plan;
+mod retry_after;
 mod stateless;
 mod validation;
+pub use retry_after::RetryAfter;
 pub use stateless::ResponseHistory;
 
 #[cfg(test)]
@@ -473,6 +475,7 @@ pub enum ProviderError {
     Http {
         status: u16,
         body: String,
+        retry_after: Option<RetryAfter>,
     },
     UsageLimit {
         status: Option<u16>,
@@ -502,7 +505,7 @@ pub struct ResponsesFailure {
     kind: ResponsesFailureKind,
     code: Option<&'static str>,
     request_id: Option<String>,
-    pub(crate) retry_after: Option<Duration>,
+    retry_after: Option<RetryAfter>,
     pub(crate) output_visible: bool,
     // A provider can report billed tokens or a provisional item without
     // yielding a public event. That distinction survives a same-login retry.
@@ -565,6 +568,14 @@ impl ProviderError {
         }
     }
 
+    pub(crate) fn retry_after(&self) -> Option<RetryAfter> {
+        match self {
+            Self::Responses(failure) => failure.retry_after,
+            Self::Http { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
     pub fn http_status(&self) -> Option<u16> {
         match self {
             Self::UsageLimit { status, .. } => *status,
@@ -615,7 +626,17 @@ impl fmt::Display for ProviderError {
                 }
             }
             Self::Configuration(reason) => write!(f, "provider configuration error: {reason}"),
-            Self::Http { status, body } => write!(f, "provider HTTP {status}: {body}"),
+            Self::Http {
+                status,
+                body,
+                retry_after,
+            } => {
+                write!(f, "provider HTTP {status}")?;
+                if let Some(hint) = retry_after {
+                    write!(f, " ({hint})")?;
+                }
+                write!(f, ": {body}")
+            }
             Self::UsageLimit {
                 status: Some(status),
                 code,
@@ -640,6 +661,9 @@ impl fmt::Display for ProviderError {
                 }
                 if let Some(code) = failure.code {
                     write!(f, " ({code})")?;
+                }
+                if let Some(hint) = failure.retry_after {
+                    write!(f, " ({hint})")?;
                 }
                 Ok(())
             }
@@ -1023,6 +1047,7 @@ impl ProviderClient {
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             return Err(ProviderError::Http {
+                retry_after: None,
                 status: status.as_u16(),
                 body: summarize_error_body(&body),
             });
@@ -1311,6 +1336,7 @@ impl ProviderClient {
                 // error, not a truncated stream.
                 if looks_like_html(&raw_head) {
                     Err(ProviderError::Http {
+                        retry_after: None,
                         status: 200,
                         body: summarize_error_body(&raw_head),
                     })?;
@@ -1442,7 +1468,7 @@ impl ProviderClient {
             let request_id = responses_request_id(response.headers(), &self.api_key);
             // Never retry earlier than requested. Defer long, ambiguous or
             // unparseable delays to the user rather than holding a turn open.
-            let retry_after = responses_retry_after(response.headers());
+            let retry_after = RetryAfter::from_headers(response.headers());
             if !status.is_success() || is_html_response(&response) {
                 let envelope = if status.is_success() {
                     None
@@ -1824,6 +1850,7 @@ impl ProviderClient {
                 // OpenAI/Anthropic adapters).
                 if looks_like_html(&raw_head) {
                     Err(ProviderError::Http {
+                        retry_after: None,
                         status: 200,
                         body: summarize_error_body(&raw_head),
                     })?;
@@ -2158,6 +2185,7 @@ impl ProviderClient {
             if !decoder.complete {
                 if looks_like_html(&raw_head) {
                     Err(ProviderError::Http {
+                        retry_after: None,
                         status: 200,
                         body: summarize_error_body(&raw_head),
                     })?;
@@ -2299,6 +2327,7 @@ impl AnthropicSseDecoder {
                     .into(),
             )),
             None if looks_like_html(raw_head) => Err(ProviderError::Http {
+                retry_after: None,
                 status: 200,
                 body: summarize_error_body(raw_head),
             }),
@@ -3468,6 +3497,7 @@ async fn http_status_error_with_timeout(
 ) -> ProviderError {
     let status = response.status().as_u16();
     let origin = response.url().clone();
+    let retry_after = RetryAfter::from_headers(response.headers());
     let summary = match read_http_error_body(response, body_timeout).await {
         Ok(body) => {
             if matches!(status, 402 | 429) && body.len() < MAX_HTTP_ERROR_BODY_BYTES {
@@ -3489,6 +3519,7 @@ async fn http_status_error_with_timeout(
         Err(summary) => summary,
     };
     ProviderError::Http {
+        retry_after,
         status,
         body: summary,
     }
@@ -3569,17 +3600,6 @@ fn responses_error_code(envelope: &Value) -> Option<&'static str> {
     KNOWN.iter().copied().find(|known| *known == code)
 }
 
-fn responses_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
-    let first = values.next()?;
-    let seconds = first
-        .to_str()
-        .ok()
-        .filter(|_| values.next().is_none())
-        .and_then(|value| value.parse::<u64>().ok());
-    Some(seconds.map(Duration::from_secs).unwrap_or(Duration::MAX))
-}
-
 fn responses_request_id(headers: &reqwest::header::HeaderMap, api_key: &str) -> Option<String> {
     const MAX_ID_BYTES: usize = 128;
     let all = headers.get_all("x-request-id");
@@ -3613,6 +3633,7 @@ fn is_html_response(response: &reqwest::Response) -> bool {
 async fn html_api_error(response: reqwest::Response) -> ProviderError {
     let body = response.text().await.unwrap_or_default();
     ProviderError::Http {
+        retry_after: None,
         status: 200,
         body: summarize_error_body(&body),
     }
@@ -6426,7 +6447,7 @@ data: [DONE]
                 kind: ResponsesFailureKind::Http(429),
                 code: Some("rate_limit_exceeded"),
                 request_id: None,
-                retry_after: responses_retry_after(&headers),
+                retry_after: RetryAfter::from_headers(&headers),
                 output_visible: false,
             });
             let delay = error.retry_class().map(|class| {
@@ -7434,7 +7455,7 @@ data: {"type":"message_stop"}
             .unwrap();
         let error = http_status_error_with_timeout(response, Duration::from_millis(25)).await;
         assert!(
-            matches!(error, ProviderError::Http { status: 429, ref body } if body == "error body timed out")
+            matches!(error, ProviderError::Http { status: 429, ref body, .. } if body == "error body timed out")
         );
         assert_eq!(
             error.retry_class(),

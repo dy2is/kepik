@@ -261,75 +261,7 @@ fn quote(s: &str) -> String {
 // PowerShell initializes its automatic home and drive provider from the
 // disposable startup profile. Align both with the persistent project home.
 const EXEC_SOURCE: &str = "KEPIK_EXEC_SOURCE";
-const POWERSHELL_RUNNER: &str = r#"
-$ErrorActionPreference='Stop'
-[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$OutputEncoding=[Console]::OutputEncoding
-$env:USERPROFILE=$env:HOME
-$env:APPDATA=$env:HOME+'\AppData\Roaming'
-$env:LOCALAPPDATA=$env:HOME+'\AppData\Local'
-Set-Variable -Name HOME -Scope Global -Value $env:HOME -Force
-(Get-PSProvider FileSystem).Home=$env:HOME
-
-$private:program = & {
-    $source = $env:KEPIK_EXEC_SOURCE
-    $env:KEPIK_EXEC_SOURCE = $null
-    if ([string]::IsNullOrWhiteSpace($source)) { throw 'Missing command input' }
-    $issues = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$issues)
-    if ($issues.Count) {
-        $issue = $issues[0]
-        [Console]::Error.WriteLine("[PowerShell parse, line $($issue.Extent.StartLineNumber), column $($issue.Extent.StartColumnNumber), $($issue.ErrorId)] No statements ran.")
-        return
-    }
-    # PowerShell 5.1 does not stop on native exit codes. Use parser boundaries,
-    # leaving a command with an explicit status check to its own handler.
-    # Both the parser and StringBuilder count UTF-16 units from source start.
-    $blocks = $ast.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.NamedBlockAst] -or
-        $node -is [System.Management.Automation.Language.StatementBlockAst]
-    }, $false)
-    $checks = [System.Collections.Generic.SortedList[int,int]]::new()
-    foreach ($block in $blocks) {
-        $items = $block.Statements
-        for ($i = 0; $i -lt $items.Count; $i++) {
-            if ($block.Parent -eq $ast -and $i + 1 -eq $items.Count) { break }
-            $step = $items[$i]
-            if ($step -isnot [System.Management.Automation.Language.PipelineAst] -and
-                $step -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { continue }
-            if ($i + 1 -lt $items.Count -and $items[$i+1].Find({
-                param($node)
-                $node -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                $node.VariablePath.UserPath -in '?','LASTEXITCODE','global:LASTEXITCODE'
-            }, $false)) { continue }
-            $checks[$step.Extent.EndOffset] = $step.Extent.StartLineNumber
-        }
-    }
-    if (!$checks.Count) { return $ast.GetScriptBlock() }
-    $text = [System.Text.StringBuilder]::new($source)
-    for ($i = $checks.Count - 1; $i -ge 0; $i--) {
-        $line = $checks.Values[$i]
-        $guard = ';if (!$? -and $LASTEXITCODE) { [Console]::Error.WriteLine("Stopped after native failure on line ' + $line + ' (exit $LASTEXITCODE)."); exit $LASTEXITCODE }'
-        [void]$text.Insert($checks.Keys[$i], $guard)
-    }
-    [scriptblock]::Create($text.ToString())
-}
-if ($null -eq $private:program) { exit 1 }
-try {
-    & $private:program
-} catch {
-    # Never format the full ErrorRecord or its source excerpt. The exception
-    # message is ordinary untrusted stderr and goes through the normal redactor.
-    $code = ($_.FullyQualifiedErrorId -split ',', 2)[0]
-    if ($code -notmatch '^[A-Za-z][A-Za-z0-9_.]{0,79}$') { $code = $_.Exception.GetType().Name }
-    $detail = ($_.Exception.Message -split '[\r\n]', 2)[0]
-    $detail = $detail.Substring(0, [Math]::Min(1024, $detail.Length))
-    [Console]::Error.WriteLine("[PowerShell runtime, line $($_.InvocationInfo.ScriptLineNumber), $($_.CategoryInfo.Category), $code] $detail")
-    exit 1
-}
-if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
-"#;
+const POWERSHELL_RUNNER: &str = include_str!("windows_exec/runner.ps1");
 
 /// Only accept versioned editor installations explicitly on the user's PATH.
 /// Never export PATH itself, the Hub, a parent folder or a profile directory.
@@ -521,7 +453,10 @@ pub(super) fn plan(
         quote(&ps),
         quote(POWERSHELL_RUNNER)
     );
-    if line.encode_utf16().count() + command.encode_utf16().count() >= 32767 {
+    // Source is an environment value, separate from the fixed command line.
+    if line.encode_utf16().count() >= 32767
+        || EXEC_SOURCE.len() + 1 + command.encode_utf16().count() >= 32767
+    {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "Windows command line too long. Write a project script first.",
@@ -680,6 +615,9 @@ pub(super) fn plan(
     );
     let temp = path(profile.path())?;
     let home = path(&super::sandbox::project_home(root)?)?;
+    // Native tools also consult machine-wide configuration. Never point
+    // them at the host's data or reuse another command's machine defaults.
+    let program_data = path(&profile.path().join("ProgramData"))?;
     request.filesystem = Some(policy);
     request.environment = Some(vec![
         (EXEC_SOURCE.into(), command.into()),
@@ -692,6 +630,10 @@ pub(super) fn plan(
         ("TMP".into(), temp.clone()),
         ("USERPROFILE".into(), temp.clone()),
         ("HOME".into(), home),
+        ("ProgramData".into(), program_data.clone()),
+        ("ALLUSERSPROFILE".into(), program_data),
+        // Match PowerShell's pipes without changing file encodings.
+        ("PYTHONIOENCODING".into(), "utf-8".into()),
         ("APPDATA".into(), temp.clone()),
         ("LOCALAPPDATA".into(), temp),
         ("GIT_OPTIONAL_LOCKS".into(), "0".into()),

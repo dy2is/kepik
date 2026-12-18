@@ -634,6 +634,23 @@ fn console_event(output: &str) -> Value {
 }
 
 #[test]
+fn command_timeout_shows_the_requested_limit_and_hides_cleanup_exit_codes() {
+    let mut event = uncertain_process();
+    let report = |e: &Value| CommandReport::from_event(e, "exec").unwrap();
+    event["meta"]["timeout_ms"] = json!(560);
+    assert_eq!(report(&event).timeout_ms, None);
+    event["meta"]["exit_code"] = json!(-1);
+    event["meta"]["timed_out"] = json!(true);
+    event["meta"]["cancelled"] = json!(true);
+    assert_eq!(report(&event).timeout_ms, Some(560));
+    assert_eq!(report(&event).code, None);
+    for value in [Value::Null, json!(0), json!(-1), json!("560")] {
+        event["meta"]["timeout_ms"] = value;
+        assert_eq!(report(&event).timeout_ms, None);
+    }
+}
+
+#[test]
 fn command_timings_require_complete_structured_evidence() {
     let mut event = uncertain_process();
     let report = |e: &Value| CommandReport::from_event(e, "exec").unwrap().timings_ms;
