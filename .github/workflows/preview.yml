@@ -57,8 +57,9 @@ jobs:
                 $updated = $true
                 break
               } catch {
-                $status = Get-MpComputerStatus
-                Write-Warning "$source failed ($($_.Exception.Message)). Service=$($status.AMServiceEnabled) AV=$($status.AntivirusEnabled) Signature=$($status.AntivirusSignatureVersion) Date=$($status.AntivirusSignatureLastUpdated)"
+                # The Defender provider may itself be restarting during an update.
+                # Query readiness after the retries, never in the error handler.
+                Write-Warning "$source failed ($($_.Exception.Message))."
                 Start-Sleep -Seconds 10
               }
             }
@@ -74,6 +75,13 @@ jobs:
             Write-Host "::error::$($_.Exception.Message)"
             throw
           }
+      - run: rustup show
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
       - name: Validate version and build with the pinned Rust toolchain
         shell: pwsh
         run: |
