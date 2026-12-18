@@ -42,4 +42,4 @@ pub use registry::{
     builtin_descriptors, builtin_descriptors_with, ToolDescriptor, ToolEffect, ToolGates,
 };
 pub use runtime::{RejectingToolHost, RuntimeToolHost, ToolHost};
-pub use sandbox::{NetworkMode, SandboxConfig, SandboxPlan, SandboxStatus};
+pub use sandbox::{NetworkMode, SandboxConfig, SandboxPlan, SandboxStatus, WindowsExecutionMode};

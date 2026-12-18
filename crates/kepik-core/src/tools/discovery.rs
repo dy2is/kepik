@@ -331,20 +331,14 @@ impl DiscoveryTool {
             None => None,
         };
         let trimmed = normalize_relative(path)?;
-        let dir = self.directory(&trimmed)?;
         let max_matches = max_matches.clamp(1, MAX_RESULT_LIMIT);
-        let prefix = if trimmed == "." {
-            String::new()
-        } else {
-            trimmed.clone()
-        };
         let include_slash_free = include.is_some_and(|filter| !filter.contains('/'));
         let mut state = GrepState {
             exclude_hard_links: self.exclusions.is_some(),
             regex: &regex,
             include: include_parts.as_deref(),
             include_slash_free,
-            prefix_len: prefix.len(),
+            prefix_len: 0,
             max_matches,
             lines: Vec::new(),
             matches: 0,
@@ -354,23 +348,79 @@ impl DiscoveryTool {
             saturated: false,
         };
         let mut budget = ScanBudget::default();
-        walk(
-            self,
-            &dir,
-            &prefix,
-            0,
-            &mut budget,
-            &mut |rel: &str, parent: &WalkDir, name: &std::ffi::OsStr| {
-                // FIX: stop the walk as soon as the stored-match cap is
-                // reached; walking on would only inflate files_scanned.
-                if state.matches >= state.max_matches {
-                    state.saturated = state.matches == state.max_matches
-                        && state.lines.len() == state.max_matches;
-                    return false;
+        match self.directory(&trimmed) {
+            Ok(dir) => {
+                let prefix = if trimmed == "." {
+                    String::new()
+                } else {
+                    trimmed.clone()
+                };
+                state.prefix_len = prefix.len();
+                walk(
+                    self,
+                    &dir,
+                    &prefix,
+                    0,
+                    &mut budget,
+                    &mut |rel: &str, parent: &WalkDir, name: &std::ffi::OsStr| {
+                        // FIX: stop the walk as soon as the stored-match cap is
+                        // reached; walking on would only inflate files_scanned.
+                        if state.matches >= state.max_matches {
+                            state.saturated = state.matches == state.max_matches
+                                && state.lines.len() == state.max_matches;
+                            return false;
+                        }
+                        state.scan_file(rel, parent, name)
+                    },
+                );
+            }
+            Err(dir_err) if trimmed != "." => {
+                if self
+                    .exclusions
+                    .as_ref()
+                    .is_some_and(|grant| !grant.allows(&self.root_display.join(&trimmed)))
+                {
+                    return Err(ErrorKind::PermissionDenied.into());
                 }
-                state.scan_file(rel, parent, name)
-            },
-        );
+                let (parent_rel, file_name) =
+                    trimmed.rsplit_once('/').unwrap_or((".", trimmed.as_str()));
+                let parent_dir = match self.directory(parent_rel) {
+                    Ok(dir) => dir,
+                    Err(_) => return Err(dir_err),
+                };
+                let name_os = std::ffi::OsStr::new(file_name);
+                #[cfg(target_os = "linux")]
+                let kind = entry_kind(std::os::fd::AsRawFd::as_raw_fd(&parent_dir), name_os);
+                #[cfg(windows)]
+                let kind = entry_kind_windows(&parent_dir.join(name_os));
+                match kind {
+                    Some(EntryKind::File(_)) => {
+                        #[cfg(windows)]
+                        if self
+                            .exclusions
+                            .as_ref()
+                            .is_some_and(|grant| !grant.allows(&parent_dir.join(name_os)))
+                        {
+                            return Err(ErrorKind::PermissionDenied.into());
+                        }
+                        state.prefix_len = if parent_rel == "." {
+                            0
+                        } else {
+                            parent_rel.len()
+                        };
+                        state.scan_file(&trimmed, &parent_dir, name_os);
+                    }
+                    Some(EntryKind::Symlink) => {
+                        return Err(io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            "refusing to grep symlink",
+                        ));
+                    }
+                    _ => return Err(dir_err),
+                }
+            }
+            Err(dir_err) => return Err(dir_err),
+        }
         let truncated = budget.truncated || state.saturated;
         let root = if trimmed == "." {
             self.root_display.clone()
@@ -1435,5 +1485,80 @@ mod tests {
         assert!(tool.list_dir(".").is_err());
         assert!(tool.glob("*.rs", ".", 10).is_err());
         assert!(tool.grep("x", ".", None, false, 10).is_err());
+    }
+
+    #[test]
+    fn grep_single_file_matches_and_no_match() {
+        let (root, tool) = fixture();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(
+            root.path().join("src/app.rs"),
+            "fn alpha() {}
+fn beta() {}
+fn alpha_two() {}
+",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("root.txt"),
+            "hello world
+",
+        )
+        .unwrap();
+
+        let hit = tool.grep("alpha", "src/app.rs", None, false, 10).unwrap();
+        assert_eq!(hit.files_scanned, 1);
+        assert_eq!(hit.matches, 2);
+        assert_eq!(
+            hit.text.lines().collect::<Vec<_>>(),
+            vec![
+                "src/app.rs:1:fn alpha() {}",
+                "src/app.rs:3:fn alpha_two() {}"
+            ]
+        );
+
+        let root_hit = tool.grep("hello", "root.txt", None, false, 10).unwrap();
+        assert_eq!(root_hit.files_scanned, 1);
+        assert_eq!(root_hit.matches, 1);
+        assert_eq!(root_hit.text, "root.txt:1:hello world");
+
+        let miss = tool.grep("gamma", "src/app.rs", None, false, 10).unwrap();
+        assert_eq!(miss.files_scanned, 1);
+        assert_eq!(miss.matches, 0);
+        assert!(miss.text.is_empty());
+
+        let filtered_out = tool
+            .grep("alpha", "src/app.rs", Some("*.md"), false, 10)
+            .unwrap();
+        assert_eq!(filtered_out.files_scanned, 0);
+        assert_eq!(filtered_out.matches, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_single_file_refuses_symlink_and_escape() {
+        let (root, tool) = fixture();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(
+            &secret,
+            "top_secret_token
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&secret, root.path().join("link.txt")).unwrap();
+
+        let err = tool
+            .grep("top_secret", "link.txt", None, false, 10)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let escape = tool
+            .grep("top_secret", "../secret.txt", None, false, 10)
+            .unwrap_err();
+        assert!(matches!(
+            escape.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::InvalidInput
+        ));
     }
 }

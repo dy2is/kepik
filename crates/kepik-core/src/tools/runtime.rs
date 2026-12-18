@@ -1482,6 +1482,10 @@ impl RuntimeToolHost {
                         return ToolResult::rejected(call, ToolErrorKind::Arguments, error)
                     }
                 };
+                self.prewarmed_reads
+                    .lock()
+                    .expect("prewarmed read lock poisoned")
+                    .clear();
                 match reader.edit_span(relative, expected, replacement, prefix.map(|_| path)) {
                     Ok((edit, updated)) => publication_result(call, path, edit, &updated),
                     Err(error) => file_mutation_error(call, error),
@@ -1505,6 +1509,10 @@ impl RuntimeToolHost {
                     .get("expected")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                self.prewarmed_reads
+                    .lock()
+                    .expect("prewarmed read lock poisoned")
+                    .clear();
                 match reader.edit_file(relative, expected, content) {
                     Ok(edit) => publication_result(call, path, edit, content),
                     Err(error) => file_mutation_error(call, error),
@@ -4493,5 +4501,81 @@ mod tests {
                 "tool_result",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn read_never_serves_stale_content_after_disk_or_tool_modification() {
+        let (host, _journal, workspace) = host();
+        let host = host.with_context(PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            ..PolicyContext::default()
+        });
+        let file = workspace.path().join("fresh.txt");
+        std::fs::write(
+            &file,
+            "line-one-v1
+line-two-v1
+",
+        )
+        .unwrap();
+
+        let r1 = host
+            .execute(&ToolCall {
+                id: "read-1".into(),
+                ..call("read", serde_json::json!({"path": "fresh.txt"}))
+            })
+            .await;
+        assert_eq!(r1.status, ToolStatus::Succeeded);
+        assert!(r1.text.contains("line-one-v1"), "{}", r1.text);
+
+        // External on-disk modification with identical byte size and line count.
+        std::fs::write(
+            &file,
+            "line-one-v2
+line-two-v2
+",
+        )
+        .unwrap();
+        let r2 = host
+            .execute(&ToolCall {
+                id: "read-2".into(),
+                ..call("read", serde_json::json!({"path": "fresh.txt"}))
+            })
+            .await;
+        assert_eq!(r2.status, ToolStatus::Succeeded);
+        assert!(r2.text.contains("line-one-v2"), "{}", r2.text);
+        assert!(!r2.text.contains("line-one-v1"), "{}", r2.text);
+
+        // Tool edit invalidates any prewarmed batch and subsequent read sees v3.
+        let batch = vec![
+            ToolCall {
+                id: "pre-1".into(),
+                ..call("read", serde_json::json!({"path": "fresh.txt"}))
+            },
+            ToolCall {
+                id: "pre-2".into(),
+                ..call("read", serde_json::json!({"path": "fresh.txt", "limit": 1}))
+            },
+        ];
+        host.prewarm_read_batch(&batch);
+        let edit = host
+            .execute(&ToolCall {
+                id: "edit-1".into(),
+                ..call(
+                    "edit",
+                    serde_json::json!({
+                        "path": "fresh.txt",
+                        "old_str": "line-one-v2",
+                        "new_str": "line-one-v3",
+                    }),
+                )
+            })
+            .await;
+        assert_eq!(edit.status, ToolStatus::Succeeded);
+        let r3 = host.execute(&batch[0]).await;
+        assert_eq!(r3.status, ToolStatus::Succeeded);
+        assert!(r3.text.contains("line-one-v3"), "{}", r3.text);
+        assert!(!r3.text.contains("line-one-v2"), "{}", r3.text);
     }
 }

@@ -17,6 +17,8 @@ const MAX_HISTORICAL_QUERIES: usize = 64;
 // The newest surviving full output is checked on every projection.
 pub(super) const SAME_DISCOVERY: &str =
     "[Identical historical output in a later result of this query.]";
+pub(super) const SAME_READ: &str =
+    "[Identical historical file read in a later result. Reuse the later result unless the file changed.]";
 
 fn label(value: &str) -> Option<String> {
     if value.len() > 128 || value.chars().any(char::is_control) {
@@ -71,6 +73,8 @@ struct Page {
     lo: usize,
     hi: usize,
     total: usize,
+    event_index: usize,
+    is_read: bool,
 }
 
 fn mcp_discovery(args: &Value, result: &Value) -> Option<String> {
@@ -233,6 +237,8 @@ impl Observations {
             }
             let note = if events[old]["tool"] == "exec" {
                 format!("[Process exit 0. No file checks. Identical console output in later run ev:{n}. Reuse it unless inputs change.]")
+            } else if events[old]["tool"] == "read" {
+                SAME_READ.to_owned()
             } else {
                 SAME_DISCOVERY.to_owned()
             };
@@ -525,6 +531,17 @@ pub(super) fn project(events: &[Value], cutoff: u64) -> Observations {
                 }) {
                     if newer.total != total {
                         changed.insert(key);
+                    } else if lo == newer.lo && hi == newer.hi {
+                        if e["text"] != events[newer.event_index]["text"] {
+                            // Same line count, different content: file changed on disk.
+                            changed.insert(key);
+                        } else if tool == "read"
+                            && newer.is_read
+                            && e["meta"]["redacted"].is_null()
+                            && events[newer.event_index]["meta"]["redacted"].is_null()
+                        {
+                            view.repeated_output.push((i, newer.event_index));
+                        }
                     } else {
                         // Keep the entire overlap chain covered, even if an
                         // intermediate page will not itself be advertised.
@@ -538,6 +555,8 @@ pub(super) fn project(events: &[Value], cutoff: u64) -> Observations {
                     lo,
                     hi,
                     total,
+                    event_index: i,
+                    is_read: tool == "read",
                 });
                 let Some(quoted) = label(path) else { continue };
                 let lines = if hi == 0 {
@@ -1149,5 +1168,48 @@ pub(super) mod tests {
         let partial = recent(&rows, 0);
         assert!(partial.contains("1 server error(s), partial"));
         assert!(!partial.contains("private server detail"));
+    }
+
+    #[test]
+    fn repeated_unchanged_read_compacts_older_copy_while_modified_read_stays_fresh() {
+        let body_v1 = format!(
+            "app.rs  (3 lines, showing 1-3)\n{}",
+            "let version = 1; // unchanged content line to exceed compact marker length\n"
+                .repeat(3)
+        );
+        let body_v2 = format!(
+            "app.rs  (3 lines, showing 1-3)\n{}",
+            "let version = 2; // modified content line with same line count as v1\n".repeat(3)
+        );
+        let mk_read = |n: u64, body: &str| {
+            let id = format!("r{n}");
+            [
+                json!({"kind":"action","protocol":"kepik.receipt.v1","n":n,"call_id":id,
+                    "tool":"read","arguments":{"path":"app.rs"},"executed":false}),
+                json!({"kind":"tool_result","protocol":TOOL_RESULT_PROTOCOL,"n":n+1,
+                    "call_id":id,"tool":"read","action_id":format!("ev:{n}"),"status":"succeeded",
+                    "executed":true,"text":body,"meta":{}}),
+            ]
+        };
+
+        // 1. Identical repeated reads compact the older copy while preserving the newest.
+        let mut same_events = Vec::new();
+        same_events.extend(mk_read(1, &body_v1));
+        same_events.extend(mk_read(3, &body_v1));
+        let view = project(&same_events, 0);
+        let mut history = tool_history(&same_events);
+        assert!(view.compact_repetitions(&same_events, &mut history, &HashSet::new()));
+        assert_eq!(history[0].text, SAME_READ);
+        assert_eq!(history[1].text, body_v1);
+
+        // 2. Same-line-count modification on disk is never falsely collapsed and preserves fresh v2.
+        let mut changed_events = Vec::new();
+        changed_events.extend(mk_read(1, &body_v1));
+        changed_events.extend(mk_read(3, &body_v2));
+        let view = project(&changed_events, 0);
+        let mut history = tool_history(&changed_events);
+        assert!(!view.compact_repetitions(&changed_events, &mut history, &HashSet::new()));
+        assert_eq!(history[0].text, body_v1);
+        assert_eq!(history[1].text, body_v2);
     }
 }

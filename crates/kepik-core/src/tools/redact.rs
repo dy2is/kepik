@@ -236,6 +236,7 @@ pub fn redacted_artifact_view(path: &std::path::Path) -> std::io::Result<Vec<u8>
 /// Shared detector used by process environment checks and tool serving.
 /// Keeping this at the durable boundary prevents the tool layer from drifting
 /// to a weaker, duplicate prefix list.
+#[cfg(any(not(windows), test))]
 pub(crate) fn pattern_secret_probe(text: &str) -> bool {
     boundary::contains_secret_pattern(text)
 }

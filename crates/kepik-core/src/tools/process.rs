@@ -9,10 +9,12 @@ use super::sandbox::{NetworkMode, SandboxConfig};
 #[cfg(windows)]
 use super::windows_exec::{command_for_plan, Child, ProcessTreeGuard};
 use crate::cancellation::TurnCancellation;
+#[cfg(not(windows))]
 use crate::tools::redact::pattern_secret_probe;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::env;
 use std::fs;
 use std::io;
@@ -856,89 +858,24 @@ pub(crate) fn configure_sandboxed_command(
     command: &mut Command,
     plan: &super::sandbox::SandboxPlan,
 ) {
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // Pass cmd.exe `/D /S /C` with raw_arg so embedded quotes in the
-        // command string are not mangled by MSVC argument escaping.
-        if plan.args.len() >= 2 && plan.args[plan.args.len() - 2].eq_ignore_ascii_case("/C") {
-            let split = plan.args.len() - 1;
-            command.args(&plan.args[..split]);
-            command.raw_arg(format!("\"{}\"", plan.args[split]));
-        } else {
-            command.args(&plan.args);
-        }
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    {
-        command.args(&plan.args);
-    }
+    command.args(&plan.args);
     command.current_dir(&plan.cwd);
     command.env_clear();
-    for (key, value) in safe_environment(plan) {
+    #[cfg(not(windows))]
+    for (key, value) in scrub_environment(plan, env::vars()) {
         command.env(key, value);
+    }
+    #[cfg(windows)]
+    {
+        // Windows command execution routes exclusively through `windows_exec.rs`
+        // (either MXC ProcessContainer or TrustedHost PowerShell).
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
     {
         command.process_group(0);
     }
-}
-
-fn safe_environment(plan: &super::sandbox::SandboxPlan) -> Vec<(String, String)> {
-    #[cfg(windows)]
-    {
-        let _ = plan;
-        scrub_windows_environment(env::vars())
-    }
-    #[cfg(not(windows))]
-    {
-        scrub_environment(plan, env::vars())
-    }
-}
-
-#[cfg(any(windows, test))]
-const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
-    "SYSTEMROOT",
-    "COMSPEC",
-    "WINDIR",
-    "PATH",
-    "PATHEXT",
-    "TEMP",
-    "TMP",
-    "USERNAME",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "CARGO_HOME",
-    "RUSTUP_HOME",
-    "NUMBER_OF_PROCESSORS",
-    "PROCESSOR_ARCHITECTURE",
-    "OS",
-];
-
-/// Windows-safe environment allowlist scrubber. Matches variable names
-/// case-insensitively, preserves only safe baseline Windows/toolchain vars,
-/// and never leaks API keys, tokens, or `KEPIK_HOME`.
-#[cfg(any(windows, test))]
-pub(crate) fn scrub_windows_environment(
-    source: impl IntoIterator<Item = (String, String)>,
-) -> Vec<(String, String)> {
-    let mut upper_map: HashMap<String, String> = HashMap::new();
-    for (key, value) in source {
-        let upper = key.to_ascii_uppercase();
-        upper_map.entry(upper).or_insert(value);
-    }
-    WINDOWS_ENV_ALLOWLIST
-        .iter()
-        .filter_map(|key| {
-            let value = upper_map.get(*key)?;
-            if value.is_empty() || pattern_secret_probe(value) || denied_env_key(key) {
-                return None;
-            }
-            Some(((*key).into(), value.clone()))
-        })
-        .collect()
 }
 
 /// CAP-03 (py_env_unscrubbed_vs_exec): the SINGLE shared environment policy
@@ -981,6 +918,7 @@ fn scrub_environment(
         .collect()
 }
 
+#[cfg(not(windows))]
 fn denied_env_key(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     key == "GITHUB_TOKEN"
@@ -2659,106 +2597,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn windows_env_scrubber_strips_secrets_and_kepik_home_while_preserving_baseline() {
-        let source = vec![
-            (
-                "Path".to_string(),
-                r"C:\Windows\System32;C:\Tools".to_string(),
-            ),
-            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
-            (
-                "ComSpec".to_string(),
-                r"C:\Windows\System32\cmd.exe".to_string(),
-            ),
-            ("WINDIR".to_string(), r"C:\Windows".to_string()),
-            ("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string()),
-            (
-                "TEMP".to_string(),
-                r"C:\Users\Dysis\AppData\Local\Temp".to_string(),
-            ),
-            (
-                "TMP".to_string(),
-                r"C:\Users\Dysis\AppData\Local\Temp".to_string(),
-            ),
-            ("USERNAME".to_string(), "Dysis".to_string()),
-            ("USERPROFILE".to_string(), r"C:\Users\Dysis".to_string()),
-            ("HOMEDRIVE".to_string(), "C:".to_string()),
-            ("HOMEPATH".to_string(), r"\Users\Dysis".to_string()),
-            (
-                "CARGO_HOME".to_string(),
-                r"C:\Users\Dysis\.cargo".to_string(),
-            ),
-            (
-                "RUSTUP_HOME".to_string(),
-                r"C:\Users\Dysis\.rustup".to_string(),
-            ),
-            ("NUMBER_OF_PROCESSORS".to_string(), "16".to_string()),
-            ("PROCESSOR_ARCHITECTURE".to_string(), "AMD64".to_string()),
-            ("OS".to_string(), "Windows_NT".to_string()),
-            (
-                "OPENAI_API_KEY".to_string(),
-                "sk-openai-secret-1234567890".to_string(),
-            ),
-            (
-                "ANTHROPIC_API_KEY".to_string(),
-                "sk-ant-secret-1234567890".to_string(),
-            ),
-            (
-                "GEMINI_API_KEY".to_string(),
-                "AIzaSyFakeSecretKey123456789".to_string(),
-            ),
-            (
-                "KEPIK_API_KEY".to_string(),
-                "sk-kepik-secret-1234567890".to_string(),
-            ),
-            ("GH_TOKEN".to_string(), "ghp_abcdefghijklmnop".to_string()),
-            (
-                "GITHUB_TOKEN".to_string(),
-                "ghp_1234567890abcdef".to_string(),
-            ),
-            (
-                "KEPIK_HOME".to_string(),
-                r"C:\Users\Dysis\.kern".to_string(),
-            ),
-            ("UNLISTED_CUSTOM".to_string(), "should-not-leak".to_string()),
-        ];
-        let scrubbed: HashMap<String, String> =
-            scrub_windows_environment(source).into_iter().collect();
-        assert_eq!(
-            scrubbed.get("PATH").map(String::as_str),
-            Some(r"C:\Windows\System32;C:\Tools")
-        );
-        assert_eq!(
-            scrubbed.get("SYSTEMROOT").map(String::as_str),
-            Some(r"C:\Windows")
-        );
-        assert_eq!(
-            scrubbed.get("COMSPEC").map(String::as_str),
-            Some(r"C:\Windows\System32\cmd.exe")
-        );
-        assert_eq!(
-            scrubbed.get("CARGO_HOME").map(String::as_str),
-            Some(r"C:\Users\Dysis\.cargo")
-        );
-        assert_eq!(scrubbed.get("OS").map(String::as_str), Some("Windows_NT"));
-        for forbidden in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "KEPIK_API_KEY",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "KEPIK_HOME",
-            "UNLISTED_CUSTOM",
-        ] {
-            assert!(
-                !scrubbed.contains_key(forbidden),
-                "{forbidden} must be stripped from Windows exec env"
-            );
         }
     }
 }

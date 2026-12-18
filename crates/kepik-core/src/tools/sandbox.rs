@@ -66,6 +66,21 @@ impl NetworkMode {
     }
 }
 
+/// Windows command execution mode.
+///
+/// - `IsolatedMxc`: runs commands inside Microsoft's MXC `ProcessContainer`
+///   sandbox (used by default / Auto mode).
+/// - `TrustedHost`: runs PowerShell directly on the host with a Win32 Job
+///   Object for process-tree termination (used for Full Access or explicitly
+///   user-approved boundary-crossing commands).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsExecutionMode {
+    #[default]
+    IsolatedMxc,
+    TrustedHost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxStatus {
     pub available: bool,
@@ -89,6 +104,7 @@ pub struct SandboxConfig {
     bwrap: Option<PathBuf>,
     #[cfg(windows)]
     native: bool,
+    windows_mode: WindowsExecutionMode,
     network: NetworkMode,
     /// A separate grant. The workspace stays pinned to the selected project.
     #[cfg(windows)]
@@ -176,10 +192,42 @@ impl SandboxConfig {
             bwrap,
             #[cfg(windows)]
             native: false,
+            windows_mode: WindowsExecutionMode::IsolatedMxc,
             network,
             #[cfg(windows)]
             machine: None,
         })
+    }
+
+    /// Configure the Windows execution mode (`IsolatedMxc` vs `TrustedHost`).
+    pub fn with_windows_execution_mode(mut self, mode: WindowsExecutionMode) -> Self {
+        self.windows_mode = mode;
+        #[cfg(windows)]
+        if mode == WindowsExecutionMode::TrustedHost {
+            self.native = true;
+        }
+        self
+    }
+
+    /// Enable direct trusted-host PowerShell execution on Windows (for Full
+    /// Access mode or user-approved boundary-crossing commands).
+    pub fn with_trusted_host(self) -> Self {
+        self.with_windows_execution_mode(WindowsExecutionMode::TrustedHost)
+    }
+
+    /// Active Windows execution mode for this sandbox configuration.
+    pub fn windows_execution_mode(&self) -> WindowsExecutionMode {
+        self.windows_mode
+    }
+
+    /// Detect a sandbox configured for direct trusted-host execution on Windows
+    /// (Full Access mode). On non-Windows platforms this falls back to normal
+    /// `detect` with `NetworkMode::Full`.
+    pub fn detect_trusted_host(
+        workspace: impl AsRef<Path>,
+        kepik_home: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        Ok(Self::detect(workspace, kepik_home, NetworkMode::Full)?.with_trusted_host())
     }
 
     /// The project supplies cwd, scratch, tool home and evidence. Only the
@@ -223,13 +271,17 @@ impl SandboxConfig {
     pub fn status(&self) -> SandboxStatus {
         #[cfg(windows)]
         if self.native {
+            if self.windows_mode == WindowsExecutionMode::TrustedHost {
+                return super::windows_exec::trusted_status();
+            }
             return SandboxStatus::windows_for_mode(self.network);
         }
         SandboxStatus::for_bwrap(self.bwrap.as_deref())
     }
 
-    // Only the supervisor can launch MXC. In particular, stdio workers
-    // and MCP must never obtain a host command from a Windows plan.
+    // Only the supervisor can launch MXC or TrustedHost PowerShell. In
+    // particular, stdio workers and MCP must never obtain a host command from
+    // a Windows plan.
     #[cfg(windows)]
     pub(super) fn plan_exec(
         &self,
@@ -242,6 +294,15 @@ impl SandboxConfig {
                 "Windows project commands require isolated MXC execution",
             ));
         }
+        if self.windows_mode == WindowsExecutionMode::TrustedHost {
+            validate_roots(&self.workspace, &self.kepik_home)?;
+            return super::windows_exec::plan_trusted(
+                &self.workspace,
+                &self.kepik_home,
+                self.machine.as_deref(),
+                command,
+            );
+        }
         // The requested mode may equal or undercut the operator-configured
         // ceiling, exactly like the bubblewrap planner: escalation beyond
         // the configured mode is refused, a stricter request runs stricter.
@@ -249,10 +310,16 @@ impl SandboxConfig {
             (NetworkMode::Isolated, NetworkMode::Isolated) => NetworkMode::Isolated,
             (NetworkMode::Full, NetworkMode::Full) => NetworkMode::Full,
             (NetworkMode::Full, NetworkMode::Isolated) => NetworkMode::Isolated,
+            (NetworkMode::Isolated, NetworkMode::Full) => {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Sandbox boundary crossing: open network access is blocked in isolated Windows MXC mode. Approve running this command outside the sandbox or switch the chat to Full Access.",
+                ));
+            }
             _ => {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
-                    "Windows project commands require MXC execution at the configured network mode",
+                    "Sandbox boundary crossing: Windows project commands require MXC execution at the configured network mode. Approve running outside the sandbox or switch the chat to Full Access.",
                 ));
             }
         };
@@ -968,6 +1035,28 @@ env"#,
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn windows_execution_mode_defaults_to_isolated_mxc_and_supports_trusted_host() {
+        let workspace = tempdir().unwrap();
+        let kepik_home = tempdir().unwrap();
+        let config = SandboxConfig::with_bwrap(
+            workspace.path(),
+            kepik_home.path(),
+            None,
+            NetworkMode::Isolated,
+        )
+        .unwrap();
+        assert_eq!(
+            config.windows_execution_mode(),
+            WindowsExecutionMode::IsolatedMxc
+        );
+        let trusted = config.with_trusted_host();
+        assert_eq!(
+            trusted.windows_execution_mode(),
+            WindowsExecutionMode::TrustedHost
         );
     }
 }

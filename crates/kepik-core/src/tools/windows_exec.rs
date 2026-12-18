@@ -1,5 +1,11 @@
-//! Windows project commands use a native MXC ProcessContainer. This module
-//! owns the only Windows launch path for exec. There is no host-shell retry.
+//! Windows command execution authority.
+//!
+//! Supports two explicit modes:
+//! - `IsolatedMxc`: runs inside Microsoft's MXC `ProcessContainer` sandbox
+//!   (default / Auto mode). Never silently falls back to a host shell.
+//! - `TrustedHost`: runs PowerShell directly on the host with a Win32 Job
+//!   Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`) for
+//!   process-tree cleanup (Full Access mode or user-approved boundary crossing).
 use super::sandbox::{normalize_windows_cwd, NetworkMode, SandboxStatus};
 use mxc_sdk::v1::{
     self, ContainerRequest, Containment, FilesystemPolicy, MxcProcess, NetworkAction,
@@ -17,15 +23,22 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::AsyncRead;
 use windows_sys::Win32::{
-    Foundation::CloseHandle,
+    Foundation::{CloseHandle, HANDLE},
     Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
     },
     System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
         SystemInformation::GetSystemWindowsDirectoryW,
-        Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        Threading::{
+            GetExitCodeProcess, OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     },
 };
 
@@ -115,20 +128,77 @@ pub(super) fn status_for(mode: NetworkMode) -> SandboxStatus {
     }).clone()
 }
 
+fn find_trusted_powershell() -> io::Result<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("pwsh.exe");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Ok(os) = system_dir() {
+        if let Some(drive) = os.ancestors().last() {
+            let pwsh7 = drive.join(r"Program Files\PowerShell\pwsh.exe");
+            if pwsh7.is_file() {
+                return Ok(pwsh7);
+            }
+        }
+        let winps = os.join(SHELL);
+        if winps.is_file() {
+            return Ok(winps);
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::NotFound,
+        "No PowerShell executable (pwsh.exe or powershell.exe) was found on this Windows host.",
+    ))
+}
+
+/// Availability probe for direct `TrustedHost` PowerShell execution.
+pub(super) fn trusted_status() -> SandboxStatus {
+    match find_trusted_powershell() {
+        Ok(_) => SandboxStatus {
+            available: true,
+            kind: "windows_trusted_host".into(),
+            reason: None,
+        },
+        Err(err) => SandboxStatus {
+            available: false,
+            kind: "windows_trusted_host".into(),
+            reason: Some(err.to_string()),
+        },
+    }
+}
+
+enum PlanKind {
+    IsolatedMxc {
+        request: ContainerRequest,
+        profile: Arc<tempfile::TempDir>,
+    },
+    TrustedHost {
+        shell: PathBuf,
+        cwd: PathBuf,
+        command: String,
+    },
+}
+
 pub(super) struct Plan {
     machine: Option<super::machine::MachineAccess>,
-    request: ContainerRequest,
     // Prevent renames while resolving the permitted root and running the process.
     root: File,
-    profile: Arc<tempfile::TempDir>,
+    kind: PlanKind,
 }
 
 impl Plan {
     /// Use the exact policy sent to MXC. A file-only grant cannot reach here.
     pub(super) fn output_scope(&self) -> Option<OutputScope<'_>> {
+        let PlanKind::IsolatedMxc { request, .. } = &self.kind else {
+            return None;
+        };
         Some(OutputScope {
             grant: self.machine.as_ref()?,
-            policy: self.request.filesystem.as_ref()?,
+            policy: request.filesystem.as_ref()?,
         })
     }
 }
@@ -262,6 +332,23 @@ fn quote(s: &str) -> String {
 // disposable startup profile. Align both with the persistent project home.
 const EXEC_SOURCE: &str = "KEPIK_EXEC_SOURCE";
 const POWERSHELL_RUNNER: &str = include_str!("windows_exec/runner.ps1");
+// Lightweight UTF-8 wrapper for TrustedHost PowerShell execution: reads the
+// command from KEPIK_EXEC_SOURCE, removes the env var before invoking, and
+// preserves the exact native or cmdlet exit code.
+const TRUSTED_POWERSHELL_WRAPPER: &str = concat!(
+    "$ErrorActionPreference = 'Continue'; ",
+    "$utf8 = [System.Text.UTF8Encoding]::new($false); ",
+    "[Console]::InputEncoding = $utf8; ",
+    "[Console]::OutputEncoding = $utf8; ",
+    "$OutputEncoding = $utf8; ",
+    "$__src = $env:KEPIK_EXEC_SOURCE; ",
+    "Remove-Item Env:KEPIK_EXEC_SOURCE -ErrorAction SilentlyContinue; ",
+    "$global:LASTEXITCODE = 0; ",
+    "& ([ScriptBlock]::Create($__src)); ",
+    "if (-not $?) { if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } }; ",
+    "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; ",
+    "exit 0"
+);
 
 /// Only accept versioned editor installations explicitly on the user's PATH.
 /// Never export PATH itself, the Hub, a parent folder or a profile directory.
@@ -643,9 +730,37 @@ pub(super) fn plan(
     request.timeout_ms = Some(305_000);
     Ok(Plan {
         machine: machine.cloned(),
-        profile,
-        request,
         root: pinned,
+        kind: PlanKind::IsolatedMxc { request, profile },
+    })
+}
+
+/// Plan a direct host PowerShell command (`TrustedHost` mode) for Full Access
+/// sessions or explicitly user-approved boundary-crossing commands.
+///
+/// Runs the user's real PowerShell (`pwsh.exe` or `powershell.exe`) directly
+/// on the host without MXC container isolation, while still pinning the
+/// working directory and enforcing a Win32 Job Object for process-tree kill.
+pub(super) fn plan_trusted(
+    root: &Path,
+    _state: &Path,
+    machine: Option<&super::machine::MachineAccess>,
+    command: &str,
+) -> io::Result<Plan> {
+    if command.trim().is_empty() || command.contains(' ') {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "Invalid command"));
+    }
+    let shell = find_trusted_powershell()?;
+    let pinned = pin(root)?;
+    let cwd = normalize_windows_cwd(root)?;
+    Ok(Plan {
+        machine: machine.cloned(),
+        root: pinned,
+        kind: PlanKind::TrustedHost {
+            shell,
+            cwd,
+            command: command.to_owned(),
+        },
     })
 }
 
@@ -678,70 +793,271 @@ fn pipe(mut reader: Box<dyn Read + Send>) -> Pipe {
     });
     Box::new(tokio_util::io::StreamReader::new(Box::pin(stream)))
 }
+/// RAII Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Guarantees that cancelling, timing out, or dropping the supervisor kills
+/// the entire descendant process tree for `TrustedHost` commands.
+struct JobObject {
+    handle: HANDLE,
+}
+
+// SAFETY: Win32 kernel job handles are thread-safe to query/terminate and
+// closed once when the final Arc<JobObject> drops.
+unsafe impl Send for JobObject {}
+unsafe impl Sync for JobObject {}
+
+impl JobObject {
+    fn new() -> io::Result<Self> {
+        // SAFETY: null security attributes and anonymous job name are valid.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is valid for its exact struct size and `handle` is live.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            unsafe { CloseHandle(handle) };
+            return Err(err);
+        }
+        Ok(Self { handle })
+    }
+
+    fn assign(&self, process: HANDLE) -> io::Result<()> {
+        // SAFETY: both handles are valid kernel handles owned by live objects.
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        // SAFETY: `self.handle` is a live job handle until Drop.
+        let ok = unsafe { TerminateJobObject(self.handle, 1) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JobObject {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: closing the last handle also triggers KILL_ON_JOB_CLOSE.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+fn format_mxc_launch_error(code: &v1::ErrorCode, detail: &str) -> io::Error {
+    let code_str = format!("{code:?}");
+    let lower = detail.to_ascii_lowercase();
+    let is_boundary = lower.contains("backenderror")
+        || lower.contains("8007000a")
+        || lower.contains("access")
+        || lower.contains("denied")
+        || code_str.contains("BackendError");
+    if is_boundary {
+        io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "Sandbox boundary crossing: isolated Windows MXC container failed to launch ({code_str}). Approve running this command outside the sandbox or switch the chat to Full Access."
+            ),
+        )
+    } else {
+        io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "Sandbox boundary crossing: Windows MXC container could not start ({code_str}). Approve running this command outside the sandbox or switch the chat to Full Access."
+            ),
+        )
+    }
+}
+
 type Shared = Arc<Mutex<MxcProcess>>;
+
+enum ChildInner {
+    Mxc(Shared),
+    Trusted {
+        child: tokio::process::Child,
+        job: Arc<JobObject>,
+    },
+}
+
 pub(super) struct Child {
-    process: Shared,
+    inner: ChildInner,
     pub stdout: Option<Pipe>,
     pub stderr: Option<Pipe>,
 }
-pub(super) struct ProcessTreeGuard {
-    process: Shared,
-    _root: File,
-    _profile: Arc<tempfile::TempDir>,
+
+enum GuardInner {
+    Mxc {
+        process: Shared,
+        _profile: Arc<tempfile::TempDir>,
+    },
+    Trusted {
+        job: Arc<JobObject>,
+    },
 }
-pub(super) fn command_for_plan(plan: &Plan) -> io::Result<(Child, ProcessTreeGuard)> {
-    let root = plan.root.try_clone()?;
-    let mut process = v1::spawn(plan.request.clone(), Default::default())
-        .map_err(|e| io::Error::other(format!("MXC launch failed: {:?}", e.code)))?;
-    drop(process.take_stdin());
-    let stdout = process.take_stdout().map(pipe);
-    let stderr = process.take_stderr().map(pipe);
-    let process = Arc::new(Mutex::new(process));
+
+pub(super) struct ProcessTreeGuard {
+    inner: GuardInner,
+    _root: File,
+}
+
+fn spawn_trusted_host(
+    root: File,
+    shell: &Path,
+    cwd: &Path,
+    command: &str,
+) -> io::Result<(Child, ProcessTreeGuard)> {
+    let job = Arc::new(JobObject::new()?);
+    let mut cmd = tokio::process::Command::new(shell);
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        TRUSTED_POWERSHELL_WRAPPER,
+    ])
+    .current_dir(cwd)
+    .env(EXEC_SOURCE, command)
+    .env("PYTHONIOENCODING", "utf-8")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn()?;
+    if let Some(raw_handle) = child.raw_handle() {
+        if let Err(err) = job.assign(raw_handle as HANDLE) {
+            let _ = child.start_kill();
+            return Err(io::Error::other(format!(
+                "Failed to attach trusted host command to Win32 Job Object: {err}"
+            )));
+        }
+    }
+    let stdout = child.stdout.take().map(|s| Box::new(s) as Pipe);
+    let stderr = child.stderr.take().map(|s| Box::new(s) as Pipe);
     Ok((
         Child {
-            process: process.clone(),
+            inner: ChildInner::Trusted {
+                child,
+                job: job.clone(),
+            },
             stdout,
             stderr,
         },
         ProcessTreeGuard {
-            process,
+            inner: GuardInner::Trusted { job },
             _root: root,
-            _profile: plan.profile.clone(),
         },
     ))
 }
-impl ProcessTreeGuard {
-    pub fn terminate_sync(&self) {
-        let _ = self.process.lock().unwrap().kill();
-    }
-    pub async fn terminate(&self) -> io::Result<()> {
-        self.process.lock().unwrap().kill()
+
+pub(super) fn command_for_plan(plan: &Plan) -> io::Result<(Child, ProcessTreeGuard)> {
+    let root = plan.root.try_clone()?;
+    match &plan.kind {
+        PlanKind::IsolatedMxc { request, profile } => {
+            let mut process = v1::spawn(request.clone(), Default::default())
+                .map_err(|e| format_mxc_launch_error(&e.code, &format!("{e:?}")))?;
+            drop(process.take_stdin());
+            let stdout = process.take_stdout().map(pipe);
+            let stderr = process.take_stderr().map(pipe);
+            let process = Arc::new(Mutex::new(process));
+            Ok((
+                Child {
+                    inner: ChildInner::Mxc(process.clone()),
+                    stdout,
+                    stderr,
+                },
+                ProcessTreeGuard {
+                    inner: GuardInner::Mxc {
+                        process,
+                        _profile: profile.clone(),
+                    },
+                    _root: root,
+                },
+            ))
+        }
+        PlanKind::TrustedHost {
+            shell,
+            cwd,
+            command,
+        } => spawn_trusted_host(root, shell, cwd, command),
     }
 }
+
+impl ProcessTreeGuard {
+    pub fn terminate_sync(&self) {
+        match &self.inner {
+            GuardInner::Mxc { process, .. } => {
+                let _ = process.lock().unwrap().kill();
+            }
+            GuardInner::Trusted { job } => {
+                let _ = job.terminate();
+            }
+        }
+    }
+    pub async fn terminate(&self) -> io::Result<()> {
+        match &self.inner {
+            GuardInner::Mxc { process, .. } => process.lock().unwrap().kill(),
+            GuardInner::Trusted { job } => job.terminate(),
+        }
+    }
+}
+
 impl Child {
     pub fn id(&self) -> Option<u32> {
-        Some(self.process.lock().unwrap().id())
+        match &self.inner {
+            ChildInner::Mxc(process) => Some(process.lock().unwrap().id()),
+            ChildInner::Trusted { child, .. } => child.id(),
+        }
     }
     pub fn start_kill(&mut self) -> io::Result<()> {
-        self.process.lock().unwrap().kill()
+        match &mut self.inner {
+            ChildInner::Mxc(process) => process.lock().unwrap().kill(),
+            ChildInner::Trusted { child, job } => {
+                let _ = job.terminate();
+                let _ = child.start_kill();
+                Ok(())
+            }
+        }
     }
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let mut process = self.process.lock().unwrap();
-        if process.try_wait()?.is_none() {
-            return Ok(None);
-        }
-        // MXC finalizes the job (including descendants) on wait, not try_wait.
-        match process.wait()? {
-            v1::WaitResult::Exited(code) => Ok(Some(ExitStatus::from_raw(code as u32))),
-            _ => Err(io::Error::new(ErrorKind::TimedOut, "MXC command timed out")),
+        match &mut self.inner {
+            ChildInner::Mxc(process) => {
+                let mut process = process.lock().unwrap();
+                if process.try_wait()?.is_none() {
+                    return Ok(None);
+                }
+                // MXC finalizes the job (including descendants) on wait, not try_wait.
+                match process.wait()? {
+                    v1::WaitResult::Exited(code) => Ok(Some(ExitStatus::from_raw(code as u32))),
+                    _ => Err(io::Error::new(ErrorKind::TimedOut, "MXC command timed out")),
+                }
+            }
+            ChildInner::Trusted { child, .. } => child.try_wait(),
         }
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(exit) = self.try_wait()? {
-                return Ok(exit);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        match &mut self.inner {
+            ChildInner::Mxc(_) => loop {
+                if let Some(exit) = self.try_wait()? {
+                    return Ok(exit);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            },
+            ChildInner::Trusted { child, .. } => child.wait().await,
         }
     }
 }
