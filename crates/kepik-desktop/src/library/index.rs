@@ -84,6 +84,7 @@ pub(crate) struct Row {
     pub match_journal_n: Option<u64>,
     pub branched: bool,
     pub has_subagents: bool,
+    pub running: bool,
     pub continued_from: Option<String>,
     pub original: bool,
     pub pinned: bool,
@@ -136,6 +137,7 @@ impl Entry {
                 continued_from: field("continued_from"),
                 branched: value["branched"] == true,
                 has_subagents: value["has_subagents"] == true,
+                running: value["running"].as_bool().unwrap_or(false),
                 ..Row::default()
             },
         })
@@ -202,6 +204,21 @@ impl Index {
         if !self.hits.is_empty() {
             self.hits.clear();
             self.rebuild_projects();
+        }
+    }
+
+    pub fn set_running(&mut self, id: &str, running: bool) {
+        if let Some(entry) = self.saved.get_mut(id) {
+            entry.row.running = running;
+        }
+        if let Some(entry) = self.hits.get_mut(id) {
+            entry.row.running = running;
+        }
+    }
+
+    pub fn clear_running(&mut self) {
+        for entry in self.saved.values_mut().chain(self.hits.values_mut()) {
+            entry.row.running = false;
         }
     }
 

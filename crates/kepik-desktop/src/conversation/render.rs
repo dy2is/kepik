@@ -57,13 +57,31 @@ impl Conversation {
                             ui.add_space(if width < 500. { 3. } else { 16. });
                             // Calls are announced as a batch before serial dispatch.
                             // Only children with their own lifecycle can run together.
+                            #[derive(Clone, Copy, PartialEq, Eq)]
+                            enum PrevRow {
+                                None,
+                                User,
+                                Assistant,
+                                BurstOrActivity,
+                                Notice,
+                            }
                             let mut busy = false;
                             let mut prev_activity = false;
+                            let mut prev_row = PrevRow::None;
+                            let mut trailing = 0.0_f32;
+                            let is_hidden = |row: &Row, reasoning: bool| {
+                                matches!(
+                                    row,
+                                    Row::Error {
+                                        superseded: true,
+                                        ..
+                                    }
+                                ) || (!reasoning && matches!(row, Row::Summary { .. }))
+                                    || matches!(row, Row::Assistant(s) if s.is_empty())
+                            };
                             let mut i = 0;
                             while i < self.rows.len() {
-                                if !self.options.reasoning
-                                    && matches!(self.rows[i], Row::Summary { .. })
-                                {
+                                if is_hidden(&self.rows[i], self.options.reasoning) {
                                     i += 1;
                                     continue;
                                 }
@@ -73,6 +91,9 @@ impl Conversation {
                                     self.options.reasoning,
                                     self.options.expand_tools,
                                 ) {
+                                    if prev_row == PrevRow::User {
+                                        ui.add_space(2.);
+                                    }
                                     if reveal.is_some_and(|r| indices.contains(&r)) {
                                         self.open_bursts.insert(i);
                                     }
@@ -110,6 +131,8 @@ impl Conversation {
                                         self.open_bursts.remove(&i);
                                     }
                                     prev_activity = false;
+                                    prev_row = PrevRow::BurstOrActivity;
+                                    trailing = 8.;
                                     i = end;
                                     continue;
                                 }
@@ -117,15 +140,21 @@ impl Conversation {
                                     ui.scroll_to_cursor(Some(Align::TOP));
                                 }
                                 let first = !prev_activity;
+                                let mut next_idx = i + 1;
+                                while next_idx < self.rows.len()
+                                    && is_hidden(&self.rows[next_idx], self.options.reasoning)
+                                {
+                                    next_idx += 1;
+                                }
                                 let next_is_burst = burst_range(
                                     &self.rows,
-                                    i + 1,
+                                    next_idx,
                                     self.options.reasoning,
                                     self.options.expand_tools,
                                 )
                                 .is_some();
                                 let last = next_is_burst
-                                    || !matches!(self.rows.get(i + 1), Some(Row::Activity(_)));
+                                    || !matches!(self.rows.get(next_idx), Some(Row::Activity(_)));
                                 let point = self.branch_points.get(&i).filter(|_| can_branch);
                                 // The override affordance exists only on
                                 // the latest closed turn; older branch
@@ -134,7 +163,54 @@ impl Conversation {
                                     self.latest_closed_turn() == Some(id.as_str())
                                 });
                                 let mut is_visible_activity = false;
-                                let mut is_empty_assistant = false;
+                                match &self.rows[i] {
+                                    Row::User(_) | Row::Assignment { .. } => {
+                                        if prev_row != PrevRow::None {
+                                            let want = if width < 500. { 8. } else { 14. };
+                                            let extra = (want - trailing).max(0.);
+                                            if extra > 0. {
+                                                ui.add_space(extra);
+                                            }
+                                        }
+                                        trailing = 0.;
+                                    }
+                                    Row::Assistant(_) => {
+                                        if prev_row == PrevRow::User {
+                                            ui.add_space(8.);
+                                        } else if prev_row == PrevRow::Assistant {
+                                            ui.add_space(4.);
+                                        }
+                                        trailing = 0.;
+                                    }
+                                    Row::Activity(_) => {
+                                        if first && prev_row == PrevRow::User {
+                                            ui.add_space(2.);
+                                        }
+                                        trailing = 0.;
+                                    }
+                                    Row::Summary { .. } | Row::Error { .. } | Row::Note(_) => {
+                                        let extra = if prev_row == PrevRow::None {
+                                            4.
+                                        } else {
+                                            (4. - trailing).max(0.)
+                                        };
+                                        if extra > 0. {
+                                            ui.add_space(extra);
+                                        }
+                                        trailing = 0.;
+                                    }
+                                    Row::Exchange { .. } => {
+                                        let extra = if prev_row == PrevRow::None {
+                                            5.
+                                        } else {
+                                            (5. - trailing).max(0.)
+                                        };
+                                        if extra > 0. {
+                                            ui.add_space(extra);
+                                        }
+                                        trailing = 0.;
+                                    }
+                                }
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
                                     Row::User(s) => {
                                         let bubble = user(ui, t, s);
@@ -144,6 +220,7 @@ impl Conversation {
                                         {
                                             action = Some(a);
                                         }
+                                        prev_row = PrevRow::User;
                                     }
                                     Row::Assistant(s) if !s.is_empty() => {
                                         let top = ui.cursor().top();
@@ -162,10 +239,9 @@ impl Conversation {
                                         {
                                             action = Some(a);
                                         }
+                                        prev_row = PrevRow::Assistant;
                                     }
-                                    Row::Assistant(_) => {
-                                        is_empty_assistant = true;
-                                    }
+                                    Row::Assistant(_) => {}
                                     Row::Assignment {
                                         objective,
                                         prompt,
@@ -182,17 +258,23 @@ impl Conversation {
                                                 plain(ui, prompt, ty::body_medium(), 20., t.muted);
                                             },
                                         );
+                                        prev_row = PrevRow::Notice;
                                     }
-                                    Row::Summary { text, open } => disclosure(
-                                        ui,
-                                        t,
-                                        icon::PATH,
-                                        tr("Reasoning summary"),
-                                        open,
-                                        |ui| {
-                                            prose::answer(ui, t, text);
-                                        },
-                                    ),
+                                    Row::Summary { text, open } => {
+                                        disclosure(
+                                            ui,
+                                            t,
+                                            icon::PATH,
+                                            tr("Reasoning summary"),
+                                            open,
+                                            |ui| {
+                                                prose::answer(ui, t, text);
+                                            },
+                                        );
+                                        ui.add_space(4.);
+                                        prev_row = PrevRow::Notice;
+                                        trailing = 4.;
+                                    }
                                     Row::Activity(item) => {
                                         is_visible_activity = true;
                                         let queued = busy && item.status == Status::Pending;
@@ -212,9 +294,10 @@ impl Conversation {
                                         } else {
                                             activity(ui, t, item, first, last, active, queued)
                                         }
+                                        prev_row = PrevRow::BurstOrActivity;
+                                        trailing = if last { 8. } else { 0. };
                                     }
                                     Row::Exchange { from, to, text } => {
-                                        ui.add_space(5.);
                                         ui.label(
                                             RichText::new(format!("{from}  →  {to}"))
                                                 .font(ty::title_small())
@@ -222,13 +305,19 @@ impl Conversation {
                                         );
                                         plain(ui, text, ty::body_large(), 24., t.text);
                                         ui.add_space(5.);
+                                        prev_row = PrevRow::Notice;
+                                        trailing = 5.;
                                     }
+                                    Row::Error {
+                                        superseded: true, ..
+                                    } => {}
                                     Row::Error {
                                         text,
                                         chatgpt_usage,
                                         issue,
                                         attempts,
                                         expanded,
+                                        superseded: false,
                                     } => {
                                         if *attempts > 1 {
                                             let label =
@@ -264,13 +353,28 @@ impl Conversation {
                                                 kepik_types::CHATGPT_USAGE_URL,
                                             );
                                         }
+                                        ui.add_space(4.);
+                                        prev_row = PrevRow::Notice;
+                                        trailing = 4.;
                                     }
-                                    Row::Note(s) => notice(ui, t.muted, icon::INFO, s),
+                                    Row::Note(s) => {
+                                        notice(ui, t.muted, icon::INFO, s);
+                                        ui.add_space(4.);
+                                        prev_row = PrevRow::Notice;
+                                        trailing = 4.;
+                                    }
                                 });
-                                if !is_empty_assistant {
-                                    prev_activity = is_visible_activity;
-                                }
+                                prev_activity = is_visible_activity;
                                 i += 1;
+                            }
+                            if prev_row == PrevRow::User
+                                && (!self.thread_tail.is_empty()
+                                    || self.can_review_reply()
+                                    || !self.pending_approvals.is_empty()
+                                    || self.blocked_reason().is_some()
+                                    || self.running)
+                            {
+                                ui.add_space(8.);
                             }
                             if !self.thread_tail.is_empty() {
                                 prose::answer(ui, t, &self.thread_tail);
@@ -585,8 +689,8 @@ impl Conversation {
     }
 }
 
-// Reserve the same space at rest and on hover. The message and the
-// buttons share a single hit region, including the small gap between them.
+// Spring-unfold message actions from 0px at rest to 34px on hover. The message,
+// a 6px bridge below it, and the active bar share a single hit region.
 fn actions(
     ui: &mut Ui,
     t: Theme,
@@ -596,7 +700,6 @@ fn actions(
     turn: Option<&String>,
     can_override: bool,
 ) -> Option<super::MessageAction> {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
     // Slot 2 is the overflow menu; only an assistant message of a closed turn
     // can be forced. A user row keeps copy + edit, and a row without a branch
     // point keeps copy only.
@@ -607,18 +710,14 @@ fn actions(
     } else {
         3
     };
+    let avail = ui.available_rect_before_wrap();
+    let avail_width = avail.width().max(0.);
     let width = 34. * slots as f32;
     let left = if mine {
-        row.right() - width
+        avail.left() + avail_width - width
     } else {
-        row.left()
+        avail.left()
     };
-    let bar = Rect::from_min_size(pos2(left, row.top()), vec2(width, row.height()));
-    let bounds = message.union(bar);
-    if !ui.is_rect_visible(bounds) {
-        return None;
-    }
-    let hover = ui.rect_contains_pointer(bounds);
     let id = ui.id().with("message-actions");
     let now = ui.input(|i| i.time);
     let copied = ui
@@ -627,169 +726,227 @@ fn actions(
     // An open overflow popup counts as bar hover: the popup lives outside
     // `bounds`, so without this the sibling buttons would fade mid-click.
     let menu_open = Popup::is_id_open(ui.ctx(), id.with("overflow").with("popup"));
-    let alpha =
-        Spring::FastEffects.sample(ui.ctx(), id.with("hover"), hover || menu_open, t.motion);
-    let mut override_choice: Option<u8> = None;
-    for slot in 0..slots {
-        if slot == 2 {
-            // Overflow trigger: the same custom-paint pattern as Copy/Branch
-            // (explicit id, interact, alpha/focus-gated paint), with only the
-            // popup open/close behaviour delegated to egui Popup. Clicking the
-            // trigger toggles via Popup; clicking the item is the only action.
-            let r = Rect::from_min_size(bar.min + vec2(68., 0.), vec2(34., 34.));
-            let tip = tr("More actions");
-            let button = ui
-                .interact(r, id.with("overflow"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
-            let focus = button.has_focus();
-            let opacity = if focus || menu_open { 1. } else { alpha };
-            if opacity > 0. {
-                let hot = button.hovered() || focus || menu_open;
-                let p = ui.painter();
-                action_background(p, &button, menu_open, opacity, t);
-                let ink = if hot { t.primary } else { t.muted };
-                p.text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    icon::DOTS_THREE,
-                    symbol(18.),
-                    ink.gamma_multiply(opacity),
-                );
-            }
-            if !menu_open {
-                button.clone().on_hover_text(tip);
-            }
-            Popup::menu(&button)
-                .gap(4.)
-                .frame(
-                    Frame::NONE
-                        .fill(t.raised)
-                        .stroke(Stroke::new(1_f32, t.outline))
-                        .corner_radius(CornerRadius::same(shape::LARGE))
-                        .shadow(elevation_shadow(t, 2, 1.))
-                        .inner_margin(Margin::symmetric(6, 6)),
-                )
-                .show(|ui| {
-                    let font = ty::emphasized(ty::label_large());
-                    let items = [
-                        tr("Force a response (override a refusal)"),
-                        tr("Force with an operator note…"),
-                    ];
-                    let w = items
-                        .iter()
-                        .map(|label| {
-                            ui.painter()
-                                .layout_no_wrap(label.to_string(), font.clone(), t.text)
-                                .size()
-                                .x
-                        })
-                        .fold(0_f32, f32::max)
-                        + 24.;
-                    // Keep the full action visible in a narrow, zoomed window.
-                    let w = w.min((ui.ctx().screen_rect().width() - 40.).max(48.));
-                    for (choice, label) in items.iter().enumerate() {
-                        let line =
-                            ui.painter()
-                                .layout((*label).into(), font.clone(), t.text, w - 24.);
-                        let size = vec2(w, (line.size().y + 16.).max(48.));
-                        let (item, resp) = ui.allocate_exact_size(size, Sense::click());
-                        resp.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, resp.enabled(), label)
-                        });
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        let p = ui.painter();
-                        Interaction::sample(&resp, t).paint(
-                            p,
-                            item,
-                            shape::MEDIUM.into(),
-                            t.text,
-                            t.primary,
-                        );
-                        p.galley_with_override_text_color(
-                            item.left_center() + vec2(12., -line.size().y * 0.5),
-                            line,
-                            if resp.hovered() || resp.has_focus() {
-                                t.primary
-                            } else {
-                                t.text
-                            },
-                        );
-                        if resp.clicked() {
-                            override_choice = Some(choice as u8);
-                        }
-                    }
-                });
-            continue;
-        }
-        let second = slot == 1;
-        let (glyph, tip) = match (second, mine, copied) {
-            (false, _, true) => (icon::CHECK, tr("Copied")),
-            (false, _, false) => (icon::COPY, tr("Copy")),
-            (true, true, _) => (
-                icon::PENCIL_SIMPLE,
-                tr("Edit message and remove later messages"),
-            ),
-            (true, false, _) => (icon::GIT_BRANCH, tr("Continue in a new branch")),
-        };
-        let r = Rect::from_min_size(
-            bar.min + vec2(if second { 34. } else { 0. }, 0.),
-            vec2(34., 34.),
-        );
-        let button = ui
-            .interact(r, id.with(second), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
-        // Tab focus is the keyboard equivalent of hovering the message.
-        let focus = button.has_focus();
-        let opacity = if focus || (!second && copied) {
+    let focused_inside_bar = ui.ctx().memory(|m| {
+        m.focused().is_some_and(|f| {
+            f == id.with(false)
+                || (slots >= 2 && f == id.with(true))
+                || (slots == 3 && f == id.with("overflow"))
+        })
+    });
+    let prev_bar = ui.data(|d| d.get_temp::<Rect>(id.with("bar-rect")));
+    let bridge = Rect::from_min_max(message.min, pos2(message.right(), message.bottom() + 6.));
+    let bounds = match prev_bar {
+        Some(bar) => bridge.union(bar),
+        None => bridge,
+    };
+    let hover = ui.is_rect_visible(bounds) && ui.rect_contains_pointer(bounds);
+    let active = hover || menu_open || copied || focused_inside_bar;
+    let unfold = Spring::FastSpatial
+        .sample(ui.ctx(), id.with("actions-unfold"), active, t.motion)
+        .clamp(0.0, 1.0);
+    let alpha = Spring::FastEffects.sample(
+        ui.ctx(),
+        id.with("actions-alpha"),
+        hover || menu_open || focused_inside_bar,
+        t.motion,
+    );
+    let bar_h = (34.0 * unfold).round();
+    if bar_h < 0.5 && !active {
+        ui.data_mut(|d| d.remove::<Rect>(id.with("bar-rect")));
+        return None;
+    }
+    if bar_h < 0.5 {
+        return None;
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(avail_width, bar_h), Sense::hover());
+    let bar = Rect::from_min_size(pos2(left, row.top()), vec2(width, 34.));
+    ui.data_mut(|d| {
+        d.insert_temp(
+            id.with("bar-rect"),
+            Rect::from_min_size(bar.min, vec2(width, bar_h)),
+        )
+    });
+    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(row));
+        ui.set_opacity(if copied || menu_open || focused_inside_bar {
             1.
         } else {
             alpha
-        };
-        if opacity > 0. {
-            let hot = button.hovered() || focus;
-            let p = ui.painter();
-            action_background(p, &button, false, opacity, t);
-            let ink = if hot || (!second && copied) {
-                t.primary
-            } else {
-                t.muted
-            };
-            p.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                glyph,
-                symbol(18.),
-                ink.gamma_multiply(opacity),
-            );
-        }
-        if button.on_hover_text(tip).clicked() {
-            if second {
-                return Some(super::MessageAction::Branch(super::Branch {
-                    turn: turn?.clone(),
-                    draft: mine.then(|| text.to_owned()),
-                }));
+        });
+        let mut override_choice: Option<u8> = None;
+        for slot in 0..slots {
+            if slot == 2 {
+                // Overflow trigger: the same custom-paint pattern as Copy/Branch
+                // (explicit id, interact, alpha/focus-gated paint), with only the
+                // popup open/close behaviour delegated to egui Popup. Clicking the
+                // trigger toggles via Popup; clicking the item is the only action.
+                let r = Rect::from_min_size(bar.min + vec2(68., 0.), vec2(34., 34.));
+                let hit = r.intersect(row);
+                let tip = tr("More actions");
+                let button = ui
+                    .interact(hit, id.with("overflow"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                button
+                    .widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
+                let focus = button.has_focus();
+                let slot_alpha = if focus || menu_open {
+                    1.
+                } else if copied || focused_inside_bar {
+                    alpha
+                } else {
+                    1.
+                };
+                if alpha > 0. || focus || menu_open {
+                    let hot = button.hovered() || focus || menu_open;
+                    let p = ui.painter();
+                    action_background(p, &button, menu_open, slot_alpha, t);
+                    let ink = if hot { t.primary } else { t.muted };
+                    p.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        icon::DOTS_THREE,
+                        symbol(18.),
+                        ink.gamma_multiply(slot_alpha),
+                    );
+                }
+                if !menu_open {
+                    button.clone().on_hover_text(tip);
+                }
+                Popup::menu(&button)
+                    .gap(4.)
+                    .frame(
+                        Frame::NONE
+                            .fill(t.raised)
+                            .stroke(Stroke::new(1_f32, t.outline))
+                            .corner_radius(CornerRadius::same(shape::LARGE))
+                            .shadow(elevation_shadow(t, 2, 1.))
+                            .inner_margin(Margin::symmetric(6, 6)),
+                    )
+                    .show(|ui| {
+                        let font = ty::emphasized(ty::label_large());
+                        let items = [
+                            tr("Force a response (override a refusal)"),
+                            tr("Force with an operator note…"),
+                        ];
+                        let w = items
+                            .iter()
+                            .map(|label| {
+                                ui.painter()
+                                    .layout_no_wrap(label.to_string(), font.clone(), t.text)
+                                    .size()
+                                    .x
+                            })
+                            .fold(0_f32, f32::max)
+                            + 24.;
+                        // Keep the full action visible in a narrow, zoomed window.
+                        let w = w.min((ui.ctx().screen_rect().width() - 40.).max(48.));
+                        for (choice, label) in items.iter().enumerate() {
+                            let line =
+                                ui.painter()
+                                    .layout((*label).into(), font.clone(), t.text, w - 24.);
+                            let size = vec2(w, (line.size().y + 16.).max(48.));
+                            let (item, resp) = ui.allocate_exact_size(size, Sense::click());
+                            resp.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Button, resp.enabled(), label)
+                            });
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let p = ui.painter();
+                            Interaction::sample(&resp, t).paint(
+                                p,
+                                item,
+                                shape::MEDIUM.into(),
+                                t.text,
+                                t.primary,
+                            );
+                            p.galley_with_override_text_color(
+                                item.left_center() + vec2(12., -line.size().y * 0.5),
+                                line,
+                                if resp.hovered() || resp.has_focus() {
+                                    t.primary
+                                } else {
+                                    t.text
+                                },
+                            );
+                            if resp.clicked() {
+                                override_choice = Some(choice as u8);
+                            }
+                        }
+                    });
+                continue;
             }
-            ui.ctx().copy_text(text.to_owned());
-            ui.data_mut(|d| d.insert_temp(id, now + 1.4));
-            ui.ctx().request_repaint_after(Duration::from_millis(1410));
+            let second = slot == 1;
+            let (glyph, tip) = match (second, mine, copied) {
+                (false, _, true) => (icon::CHECK, tr("Copied")),
+                (false, _, false) => (icon::COPY, tr("Copy")),
+                (true, true, _) => (
+                    icon::PENCIL_SIMPLE,
+                    tr("Edit message and remove later messages"),
+                ),
+                (true, false, _) => (icon::GIT_BRANCH, tr("Continue in a new branch")),
+            };
+            let r = Rect::from_min_size(
+                bar.min + vec2(if second { 34. } else { 0. }, 0.),
+                vec2(34., 34.),
+            );
+            let hit = r.intersect(row);
+            let button = ui
+                .interact(hit, id.with(second), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
+            // Tab focus is the keyboard equivalent of hovering the message.
+            let focus = button.has_focus();
+            let slot_alpha = if focus || (!second && copied) {
+                1.
+            } else if copied || menu_open || focused_inside_bar {
+                alpha
+            } else {
+                1.
+            };
+            if alpha > 0. || focus || (!second && copied) {
+                let hot = button.hovered() || focus;
+                let p = ui.painter();
+                action_background(p, &button, false, slot_alpha, t);
+                let ink = if hot || (!second && copied) {
+                    t.primary
+                } else {
+                    t.muted
+                };
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    glyph,
+                    symbol(18.),
+                    ink.gamma_multiply(slot_alpha),
+                );
+            }
+            if button.on_hover_text(tip).clicked() {
+                if second {
+                    return Some(super::MessageAction::Branch(super::Branch {
+                        turn: turn?.clone(),
+                        draft: mine.then(|| text.to_owned()),
+                    }));
+                }
+                ui.ctx().copy_text(text.to_owned());
+                ui.data_mut(|d| d.insert_temp(id, now + 1.4));
+                ui.ctx().request_repaint_after(Duration::from_millis(1410));
+            }
         }
-    }
-    match override_choice {
-        Some(0) => {
-            return Some(super::MessageAction::OverrideRefusal {
-                turn: turn?.clone(),
-            })
+        match override_choice {
+            Some(0) => {
+                return Some(super::MessageAction::OverrideRefusal {
+                    turn: turn?.clone(),
+                })
+            }
+            Some(1) => {
+                return Some(super::MessageAction::OverrideWithNote {
+                    turn: turn?.clone(),
+                })
+            }
+            _ => {}
         }
-        Some(1) => {
-            return Some(super::MessageAction::OverrideWithNote {
-                turn: turn?.clone(),
-            })
-        }
-        _ => {}
-    }
-    None
+        None
+    })
+    .inner
 }
 
 fn action_background(
@@ -895,8 +1052,6 @@ fn plain(ui: &mut Ui, text: &str, font_id: FontId, height: f32, color: Color32) 
 }
 
 fn user(ui: &mut Ui, t: Theme, prompt: &str) -> Rect {
-    let narrow = ui.available_width() < 500.;
-    ui.add_space(if narrow { 0. } else { 10. });
     let width = (ui.available_width() * 0.84 - 36.).max(1.);
     ui.with_layout(Layout::top_down(Align::Max), |ui| {
         Frame::new()
@@ -993,7 +1148,7 @@ fn spawn_row(
     (first, last): (bool, bool),
 ) -> bool {
     if first {
-        ui.add_space(4.);
+        ui.add_space(6.);
     }
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 62.), Sense::click());
     let (label, glyph, color) = status.style(t);
@@ -1090,7 +1245,7 @@ fn spawn_row(
         p.text(pos2(x, y + 11.), Align2::LEFT_CENTER, line, f, t.muted);
     }
     if last {
-        ui.add_space(4.);
+        ui.add_space(8.);
     }
     response
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -1110,7 +1265,7 @@ fn activity(
     queued: bool,
 ) {
     if first {
-        ui.add_space(4.);
+        ui.add_space(6.);
     }
     let width = ui.available_width();
     let compact = width < 420.;
@@ -1360,7 +1515,7 @@ fn activity(
             });
     }
     if last {
-        ui.add_space(12.);
+        ui.add_space(8.);
     }
 }
 
@@ -1450,6 +1605,11 @@ fn burst_range(
             Row::Assistant(s) if s.is_empty() => {
                 j += 1;
             }
+            Row::Error {
+                superseded: true, ..
+            } => {
+                j += 1;
+            }
             _ => break,
         }
     }
@@ -1519,7 +1679,7 @@ fn burst_summary(rows: &[Row], indices: &[usize]) -> String {
 }
 
 fn tool_burst(ui: &mut Ui, t: Theme, summary: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
-    ui.add_space(4.);
+    ui.add_space(6.);
     let font = ty::emphasized(ty::label_large());
     let width = (ui
         .painter()
@@ -1578,5 +1738,5 @@ fn tool_burst(ui: &mut Ui, t: Theme, summary: &str, open: &mut bool, add: impl F
         let rect = body.response.rect;
         rail(ui, rect, rect.left() + 6., t.outline);
     }
-    ui.add_space(4.);
+    ui.add_space(8.);
 }

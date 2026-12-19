@@ -3,6 +3,7 @@
 use super::*;
 use index::{Filter, Index, Row, Scope};
 use marks::{Change, Marks};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,6 +124,8 @@ pub(super) struct Library {
     selection: Option<Selection>,
     notice: String,
     unavailable: bool,
+    running_sessions: HashSet<String>,
+    running_poll_at: Option<f64>,
     pub(super) reveal: Option<Reveal>,
 }
 
@@ -160,9 +163,54 @@ impl Library {
         self.rebuild();
     }
 
+    fn apply_running(&self, mut rows: Vec<Row>) -> Arc<[Row]> {
+        if !self.running_sessions.is_empty() {
+            for row in &mut rows {
+                if self.running_sessions.contains(&row.id) {
+                    row.running = true;
+                }
+            }
+        }
+        rows.into()
+    }
+
+    pub(crate) fn set_running(&mut self, session_id: &str, running: bool) {
+        if session_id.is_empty() || session_id.starts_with('@') {
+            return;
+        }
+        if running {
+            self.running_sessions.insert(session_id.to_owned());
+        } else {
+            self.running_sessions.remove(session_id);
+        }
+        self.index.set_running(session_id, running);
+        self.rebuild();
+    }
+
+    pub(crate) fn is_running(&self, session_id: &str) -> bool {
+        self.running_sessions.contains(session_id)
+            || self
+                .recent
+                .iter()
+                .any(|row| row.id == session_id && row.running)
+    }
+
+    pub(crate) fn has_running(&self) -> bool {
+        !self.running_sessions.is_empty() || self.recent.iter().any(|row| row.running)
+    }
+
+    pub(crate) fn has_background_running(&self, current_session: &str) -> bool {
+        self.running_sessions.iter().any(|id| id != current_session)
+            || self
+                .recent
+                .iter()
+                .any(|row| row.running && row.id != current_session)
+    }
+
     /// Keep sorting and accent normalization off the per-frame drawing path.
     fn rebuild(&mut self) {
-        self.recent = self.index.rows(&self.marks, &Filter::default()).into();
+        let rows = self.index.rows(&self.marks, &Filter::default());
+        self.recent = self.apply_running(rows);
         self.update_results();
     }
 
@@ -171,7 +219,7 @@ impl Library {
         let next: Arc<[Row]> = if self.filter == Filter::default() {
             self.recent.clone()
         } else {
-            self.index.rows(&self.marks, &self.filter).into()
+            self.apply_running(self.index.rows(&self.marks, &self.filter))
         };
         if let Some(at) = self
             .inspected
@@ -224,12 +272,26 @@ impl Library {
 
     pub(super) fn disconnected(&mut self) {
         self.reset_requests();
+        self.running_sessions.clear();
+        self.running_poll_at = None;
+        self.index.clear_running();
+        self.rebuild();
         self.reveal = None;
     }
 
     fn publish(&mut self, request: &Request, page: &Value) {
         if request.query.is_empty() {
             self.partial_history = request.partial;
+            if let Some(items) = page["sessions"].as_array() {
+                for item in items {
+                    let Some(id) = item["session_id"].as_str() else {
+                        continue;
+                    };
+                    if item.get("running").and_then(Value::as_bool) == Some(false) {
+                        self.running_sessions.remove(id);
+                    }
+                }
+            }
         } else {
             self.partial_search = request.partial;
         }
@@ -433,8 +495,16 @@ impl Desktop {
             && row.turn_id.is_none()
     }
 
+    pub(super) fn can_open_row(&self, row: &Row) -> bool {
+        if row.cwd == self.project {
+            self.can_switch_in_scope() || self.return_to_root(row)
+        } else {
+            self.can_navigate() && !self.library.has_running()
+        }
+    }
+
     fn select_result(&mut self, ctx: &Context, row: &Row) {
-        if !self.can_navigate() && !self.return_to_root(row) {
+        if !self.can_open_row(row) {
             return;
         }
         self.threads.expand_on_attach = None;

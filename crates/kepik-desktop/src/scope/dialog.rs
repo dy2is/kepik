@@ -34,7 +34,75 @@ fn location(ui: &mut Ui, t: Theme, path: &Path, detail: &str) {
     ui.add(Label::new(RichText::new(detail).font(type_scale::body_large())).wrap());
 }
 
+fn menu_row(ui: &mut Ui, t: Theme, glyph: &str, label: &str, width: f32) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), label));
+    let state = design::Interaction::sample(&r, t);
+    let radius = CornerRadius::same(shape::MEDIUM);
+    let ink = if r.enabled() { t.text } else { t.muted };
+    let icon_ink = if r.enabled() { t.primary } else { t.muted };
+    let p = ui.painter();
+    state.paint(p, rect, radius, ink, t.primary);
+    p.text(
+        rect.left_center() + vec2(18., 0.),
+        Align2::CENTER_CENTER,
+        glyph,
+        design::symbol(18.),
+        icon_ink,
+    );
+    let font = type_scale::label_large();
+    let text = design::elide(p, label, font.clone(), (width - 44.).max(0.));
+    p.text(
+        rect.left_center() + vec2(36., 0.),
+        Align2::LEFT_CENTER,
+        text,
+        font,
+        ink,
+    );
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 impl Desktop {
+    pub(crate) fn folder_menu_body_height(&self) -> f32 {
+        if self.importing.is_some() {
+            return 52.;
+        }
+        if self.project.is_none() {
+            return 2. * 36. + shape::GAP + 16.;
+        }
+        let rows = if self.explicit_project().is_some() && !self.text_only_connection() {
+            4.
+        } else {
+            3.
+        };
+        rows * 36. + (rows - 1.) * shape::GAP + 9. + 16.
+    }
+
+    fn choose_attachments_live(&mut self, ctx: &Context, folders: bool) {
+        if !self.online || self.controls_locked() || self.accounts.request.is_some() {
+            return;
+        }
+        let Some(root) = self.project.clone() else {
+            return;
+        };
+        let dialog = rfd::FileDialog::new();
+        let Some(paths) = (if folders {
+            dialog.pick_folders()
+        } else {
+            dialog.pick_files()
+        }) else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.importing = Some(rx);
+        self.error.clear();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::imports::import(&root, &paths));
+            ctx.request_repaint();
+        });
+    }
+
     pub(crate) fn folder_actions(&mut self, ui: &mut Ui) {
         let t = self.theme;
         if self.importing.is_some() {
@@ -43,74 +111,84 @@ impl Desktop {
         }
         let project = self.explicit_project().is_some();
         let text_only = self.text_only_connection();
-        ui.add_enabled_ui(self.can_navigate(), |ui| {
-            if self.project.is_none() {
-                panels::subtitle(
-                    ui,
-                    t,
-                    tr("Keep the original chat and continue with tools in a local copy."),
-                );
-                if panels::action(ui, t, ic::PLUS, tr("Continue with tools")) {
+        let w = ui.available_width();
+        ui.spacing_mut().item_spacing.y = shape::GAP;
+        if self.project.is_none() {
+            ui.add_enabled_ui(self.can_navigate(), |ui| {
+                if menu_row(ui, t, ic::PLUS, tr("Continue with tools"), w).clicked() {
                     self.local_space(ui.ctx(), true);
                 }
-            } else {
-                panels::group(ui, t, |ui| {
-                    if panels::action(ui, t, ic::PAPERCLIP, tr("Attach files")) {
-                        self.choose_attachments(ui.ctx(), false);
-                    }
-                    if panels::action(ui, t, ic::ADD_FOLDER, tr("Attach folders")) {
-                        self.choose_attachments(ui.ctx(), true);
-                    }
-                    if project
-                        && !text_only
-                        && panels::action(ui, t, ic::FOLDER, tr("Insert a file reference"))
-                    {
-                        self.panel = None;
-                        self.reference();
-                    }
-                    // File-access level lives in Settings → Project and
-                    // tools (restarting there), not in this quick menu.
-                });
-                ui.add_space(8.);
-                panels::subtitle(
-                    ui,
-                    t,
-                    if project {
-                        tr("Copies are saved in the current project.")
-                    } else {
-                        tr("Copies stay in this conversation. Originals are unchanged.")
-                    },
-                );
-                panels::subtitle(
-                    ui,
-                    t,
-                    if text_only {
-                        self.folder_capability()
-                    } else {
-                        tr("Tools may not be able to read every format.")
-                    },
-                );
-                ui.add_space(12.);
-                if project
-                    && panels::action(
-                        ui,
-                        t,
-                        ic::NOTE_PENCIL,
-                        tr("New conversation in this folder"),
-                    )
-                {
-                    self.fresh();
+                if menu_row(ui, t, ic::FOLDER_OPEN, tr("Open a project"), w).clicked() {
+                    self.change_project(ui.ctx());
+                }
+            });
+            return;
+        }
+        let can_attach = self.online && !self.controls_locked() && self.accounts.request.is_none();
+        ui.add_enabled_ui(can_attach, |ui| {
+            if menu_row(ui, t, ic::PAPERCLIP, tr("Attach files"), w).clicked() {
+                if self.conversation.busy() {
+                    self.choose_attachments_live(ui.ctx(), false);
+                } else {
+                    self.choose_attachments(ui.ctx(), false);
                 }
             }
-            if panels::action(ui, t, ic::FOLDER_OPEN, tr("Open a project")) {
-                self.change_project(ui.ctx());
+            if menu_row(ui, t, ic::ADD_FOLDER, tr("Attach folders"), w).clicked() {
+                if self.conversation.busy() {
+                    self.choose_attachments_live(ui.ctx(), true);
+                } else {
+                    self.choose_attachments(ui.ctx(), true);
+                }
             }
-            if let Some(path) = self.project.as_deref() {
-                if project {
-                    location(ui, t, path, self.folder_capability());
-                } else if panels::action(ui, t, ic::COPY, tr("Copy conversation folder path")) {
-                    ui.ctx().copy_text(display_path(path));
-                    self.panel = None;
+            if project
+                && !text_only
+                && menu_row(ui, t, ic::FOLDER, tr("Insert a file reference"), w).clicked()
+            {
+                self.panel = None;
+                self.reference();
+            }
+        });
+        let (sep, _) = ui.allocate_exact_size(vec2(w, 7.), Sense::hover());
+        ui.painter().hline(
+            sep.left()..=sep.right(),
+            sep.center().y,
+            Stroke::new(1_f32, t.outline.gamma_multiply(0.45)),
+        );
+        let path_tip = self.project.as_deref().map(display_path);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            let open_w = if path_tip.is_some() {
+                (w - 32.).max(80.)
+            } else {
+                w
+            };
+            ui.add_enabled_ui(self.can_navigate(), |ui| {
+                let label = if project {
+                    tr("Switch folder")
+                } else {
+                    tr("Open a project")
+                };
+                let mut resp = menu_row(ui, t, ic::FOLDER_OPEN, label, open_w);
+                if let Some(tip) = &path_tip {
+                    resp = resp.on_hover_text(tip).on_disabled_hover_text(tip);
+                }
+                if resp.clicked() {
+                    self.change_project(ui.ctx());
+                }
+            });
+            if let Some(path_str) = path_tip {
+                if design::icon_button(
+                    ui,
+                    t,
+                    ic::COPY,
+                    tr("Copy path"),
+                    Kind::Plain,
+                    Vec2::splat(28.),
+                )
+                .clicked()
+                {
+                    ui.ctx().copy_text(path_str);
+                    self.close_popover();
                 }
             }
         });

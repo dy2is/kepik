@@ -735,6 +735,11 @@ pub(crate) fn french(label: &str) -> &str {
         "commands" => "commandes",
         "tool" => "outil",
         "tools" => "outils",
+        "Attach" => "Joindre",
+        "Switch folder" => "Changer de dossier",
+        "Copy path" => "Copier le chemin",
+        "Model" => "Modèle",
+        "Wait for the reply to finish to change models" => "Attendez la fin de la réponse pour changer de modèle",
         _ => label,
     }
 }
@@ -823,6 +828,12 @@ mod tests {
             "commands",
             "tool",
             "tools",
+            "Attach",
+            "Switch folder",
+            "Copy path",
+            "Model",
+            "Wait for the reply to finish to change models",
+            "Running",
         ] {
             assert_ne!(french(label), label, "missing French arm for {label:?}");
         }

@@ -199,6 +199,27 @@ impl Interaction {
     }
 }
 
+/// Soft, optically centered Material 3 Expressive play polygon with filleted corners.
+pub(crate) fn rounded_play_polygon(center: Pos2, radius: f32) -> Vec<Pos2> {
+    use std::f32::consts::{FRAC_PI_3, TAU};
+    const POINTS_PER_CORNER: usize = 7;
+    let fillet = radius * 0.24;
+    let orbit = (radius - 2.0 * fillet).max(0.0);
+    // Align the filleted bounding box to `center`, then apply a subtle +0.07r optical nudge.
+    let optical_center = center + vec2(0.5 * fillet - 0.18 * radius, 0.0);
+    let mut pts = Vec::with_capacity(3 * POINTS_PER_CORNER);
+    for corner in 0..3 {
+        let theta = TAU * (corner as f32) / 3.0;
+        let arc_center = optical_center + Vec2::angled(theta) * orbit;
+        for step in 0..POINTS_PER_CORNER {
+            let t = step as f32 / (POINTS_PER_CORNER - 1) as f32;
+            let angle = theta + lerp(-FRAC_PI_3..=FRAC_PI_3, t);
+            pts.push(arc_center + Vec2::angled(angle) * fillet);
+        }
+    }
+    pts
+}
+
 pub fn control(
     ui: &mut Ui,
     t: Theme,
@@ -224,15 +245,10 @@ pub fn control(
     p.rect_filled(rect, radius, fill);
     state.paint(p, rect, radius, ink, focus);
     if label.is_empty() && glyph == "▶" {
-        // Center the visible shape, independent of font baselines and bearings.
-        let center = rect.center();
-        let half = rect.width().min(rect.height()) * 0.19;
+        // Center the rounded M3E play vector, independent of font baselines and bearings.
+        let radius = rect.width().min(rect.height()) * 0.24;
         p.add(Shape::convex_polygon(
-            vec![
-                center + vec2(-half, -half),
-                center + vec2(half, 0.),
-                center + vec2(-half, half),
-            ],
+            rounded_play_polygon(rect.center(), radius),
             ink,
             Stroke::NONE,
         ));
@@ -414,11 +430,14 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    Shape::Path(p) if p.points.len() == 3 => Some(Rect::from_points(&p.points)),
+                    Shape::Path(p) if p.points.len() >= 12 => Some(Rect::from_points(&p.points)),
                     _ => None,
                 })
                 .expect("play triangle");
-            assert!(tri.center().distance(center) < 0.001);
+            let radius = 48. * 0.24;
+            assert!((tri.center().y - center.y).abs() < 0.001);
+            assert!((tri.center().x - (center.x + 0.07 * radius)).abs() < 0.01);
+            assert!(tri.center().distance(center) < 1.2);
         }
     }
 

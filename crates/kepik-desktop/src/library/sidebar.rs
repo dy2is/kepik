@@ -19,7 +19,10 @@ impl Desktop {
         } else {
             (size + 72.).min(ui.available_width())
         };
-        let on = self.can_navigate()
+        let in_scope_new = (self.conversation.busy() || self.library.has_running())
+            && self.can_switch_in_scope()
+            && self.project.is_some();
+        let on = (self.can_navigate() || in_scope_new)
             && (!self.session.is_empty()
                 || !self.draft.is_empty()
                 || self.explicit_project().is_some());
@@ -51,7 +54,14 @@ impl Desktop {
         }
         let tip = format!("{}   {}", label, self.prefs.keys.label(keys::Action::New));
         if response.on_hover_text(tip).clicked() && on {
-            self.new_conversation(ui.ctx());
+            if (self.conversation.busy() || self.library.has_running())
+                && self.can_switch_in_scope()
+                && self.project.is_some()
+            {
+                self.fresh_preserving_running();
+            } else {
+                self.new_conversation(ui.ctx());
+            }
         }
     }
 

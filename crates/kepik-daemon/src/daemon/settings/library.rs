@@ -7,7 +7,7 @@ use kepik_core::journal::JournalEvent;
 use kepik_core::storage::redaction::redact_text_serving;
 use kepik_types::search::{Query as Search, Text};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -21,11 +21,12 @@ impl Daemon {
         let query = Query::parse(p)?;
         let home = self.config.kepik_home.clone();
         let cache = self.settings.library.clone();
+        let running = self.running_session_ids();
         tokio::task::spawn_blocking(move || {
             cache
                 .lock()
                 .map_err(|_| invalid("Conversation library unavailable."))?
-                .search(&home, query)
+                .search_with_running(&home, query, &running)
         })
         .await
         .map_err(|_| invalid("Conversation library unavailable."))?
@@ -123,7 +124,17 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    #[cfg(test)]
     fn search(&mut self, home: &Path, query: Query) -> io::Result<Value> {
+        self.search_with_running(home, query, &HashSet::new())
+    }
+
+    fn search_with_running(
+        &mut self,
+        home: &Path,
+        query: Query,
+        running: &HashSet<String>,
+    ) -> io::Result<Value> {
         self.snapshots
             .retain(|s| s.created.elapsed().as_secs() < 120);
         let snapshot = if query.offset == 0 {
@@ -138,10 +149,21 @@ impl Cache {
             };
             self.snapshots.remove(index).expect("matched snapshot")
         };
-        Ok(self.page(home, snapshot, query.limit))
+        Ok(self.page_with_running(home, snapshot, query.limit, running))
     }
 
-    fn page(&mut self, home: &Path, mut snapshot: Snapshot, limit: usize) -> Value {
+    #[cfg(test)]
+    fn page(&mut self, home: &Path, snapshot: Snapshot, limit: usize) -> Value {
+        self.page_with_running(home, snapshot, limit, &HashSet::new())
+    }
+
+    fn page_with_running(
+        &mut self,
+        home: &Path,
+        mut snapshot: Snapshot,
+        limit: usize,
+        running: &HashSet<String>,
+    ) -> Value {
         let total = snapshot.hits.len();
         let end = (snapshot.next + limit).min(total);
         let dir = home.join("sessions");
@@ -171,6 +193,7 @@ impl Cache {
             let Some(mut row) = document.result(&snapshot.terms) else {
                 return json!({"stale":true});
             };
+            row.running = running.contains(&row.session_id);
             if let Some((stamp, Some(source))) = row
                 .continued_from
                 .as_deref()
@@ -332,6 +355,7 @@ struct Row {
     original_unchanged: bool,
     original_updated_at_ms: Option<i64>,
     has_subagents: bool,
+    running: bool,
     snippet: Option<String>,
     turn_id: Option<String>,
     match_role: Option<&'static str>,
@@ -495,6 +519,7 @@ impl Conversation {
                 original_unchanged: false,
                 original_updated_at_ms: None,
                 has_subagents,
+                running: false,
                 snippet: None,
                 turn_id: None,
                 match_role: None,
@@ -1136,5 +1161,47 @@ mod tests {
         assert_eq!(search(&d, "").await["total"], 2);
         page["query"] = json!("x".repeat(513));
         assert!(d.settings_request(&page).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn library_reports_running_session_status_for_active_actors() {
+        let home = tempfile::tempdir().unwrap();
+        let d = paired(home.path());
+        for id in ["active", "idle"] {
+            start(home.path(), id, json!({"cwd":"/fixture"}))
+                .emit("user", json!({"text":"Question"}))
+                .unwrap();
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let active_flag = Arc::new(AtomicBool::new(true));
+        let idle_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut actors = d.session_actors.lock().unwrap();
+            for (id, flag) in [("active", active_flag.clone()), ("idle", idle_flag)] {
+                actors.insert(
+                    id.to_owned(),
+                    SessionActorHandle {
+                        generation: 1,
+                        running: flag,
+                        snapshot: Arc::new(Mutex::new(ActorSnapshot::default())),
+                        tx: tx.clone(),
+                    },
+                );
+            }
+        }
+
+        fn find_row<'a>(list: &'a [Value], id: &str) -> &'a Value {
+            list.iter().find(|r| r["session_id"] == id).unwrap()
+        }
+        let first = search(&d, "").await;
+        let rows = first["sessions"].as_array().unwrap();
+        assert_eq!(find_row(rows, "active")["running"], true);
+        assert_eq!(find_row(rows, "idle")["running"], false);
+
+        active_flag.store(false, Ordering::Release);
+        let second = search(&d, "").await;
+        let rows = second["sessions"].as_array().unwrap();
+        assert_eq!(find_row(rows, "active")["running"], false);
+        assert_eq!(find_row(rows, "idle")["running"], false);
     }
 }

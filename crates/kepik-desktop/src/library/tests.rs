@@ -894,3 +894,313 @@ fn sidebar_rows_reveal_more_actions_only_on_hover_focus_or_open_menu() {
     let shift_opened = frame(shift_f10);
     assert!(find_node(&shift_opened, tr("Rename")).is_some());
 }
+
+#[test]
+fn switching_away_from_a_running_session_in_same_project_keeps_running_indicator() {
+    let (ctx, mut app, mut peer) = desktop();
+    ctx.enable_accesskit();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_root = other_dir.path().canonicalize().unwrap();
+
+    let running_snap = json!({
+        "session": {
+            "session_id": "s_run",
+            "folderless": false,
+            "cwd": root,
+            "model": "fixture"
+        },
+        "attached": true,
+        "recovery_required": false,
+        "live_tail": [],
+        "running": true,
+        "replay": [
+            {"session": "s_run", "event": "turn_start", "turn_id": "t1", "journal_n": 1},
+            {"session": "s_run", "event": "user", "text": "Working task", "turn_id": "t1", "journal_n": 2}
+        ]
+    });
+    app.accept_snapshot(&running_snap, Some(root.clone()), false);
+    assert!(app.conversation.busy());
+    assert!(!app.can_navigate());
+    assert!(app.can_switch_in_scope());
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    app.library.publish(
+        &Request::default(),
+        &json!({
+            "sessions": [
+                {"session_id": "s_run", "title": "Active thread", "cwd": root, "updated_at_ms": now_ms, "running": true},
+                {"session_id": "s_peer", "title": "Peer thread", "cwd": root, "updated_at_ms": now_ms - 1000, "running": false},
+                {"session_id": "s_other", "title": "Other project", "cwd": other_root, "updated_at_ms": now_ms - 2000, "running": false}
+            ],
+            "next_offset": null,
+            "total": 3,
+            "snapshot": "fixture"
+        }),
+    );
+
+    let frame = |app: &mut Desktop, events: Vec<Event>| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 640.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                SidePanel::left("test-sidebar")
+                    .resizable(false)
+                    .exact_width(300.)
+                    .show(ctx, |ui| app.sidebar(ui));
+            },
+        )
+    };
+    let find_node = |out: &FullOutput, prefix: &str| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                n.label()
+                    .filter(|s| s.starts_with(prefix))
+                    .map(|s| (s.to_owned(), n.bounds().unwrap()))
+            })
+    };
+    let click = |app: &mut Desktop, rect: accesskit::Rect| {
+        let pos = pos2(
+            (rect.x0 + rect.x1) as f32 * 0.5,
+            (rect.y0 + rect.y1) as f32 * 0.5,
+        );
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    };
+    let count_paths_and_circles = |out: &FullOutput| {
+        fn visit(shape: &Shape, paths: &mut usize, circles: &mut usize) {
+            match shape {
+                Shape::Path(_) => *paths += 1,
+                Shape::Circle(_) => *circles += 1,
+                Shape::Vec(items) => {
+                    for s in items {
+                        visit(s, paths, circles);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (mut paths, mut circles) = (0, 0);
+        for s in &out.shapes {
+            visit(&s.shape, &mut paths, &mut circles);
+        }
+        (paths, circles)
+    };
+
+    // Animated running indicator paints an expressive orbiting arc + core dot.
+    app.theme.motion = true;
+    let initial = frame(&mut app, vec![]);
+    let (run_label, _) = find_node(&initial, "Active thread").expect("running row");
+    assert!(run_label.lines().any(|line| line == tr("Running")));
+    let (other_label, other_bounds) = find_node(&initial, "Other project").expect("other row");
+    assert!(other_label.contains(app.navigation_hint()));
+    let (paths_anim, circles_anim) = count_paths_and_circles(&initial);
+    assert!(paths_anim >= 1 && circles_anim >= 3);
+
+    // Clicking the cross-project row while busy is blocked and never starts a scope transition.
+    click(&mut app, other_bounds);
+    assert!(app.scope.pending.is_none());
+    assert!(peer.next().is_none());
+
+    // Clicking the same-project peer row attaches it while preserving `s_run` as running.
+    let (_, peer_bounds) = find_node(&initial, "Peer thread").expect("peer row");
+    click(&mut app, peer_bounds);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params["session_id"], "s_peer");
+    assert!(app.library.is_running("s_run"));
+
+    let peer_snap = json!({
+        "session": {
+            "session_id": "s_peer",
+            "folderless": false,
+            "cwd": root,
+            "model": "fixture"
+        },
+        "attached": true,
+        "recovery_required": false,
+        "live_tail": [],
+        "running": false,
+        "replay": [
+            {"session": "s_peer", "event": "turn_start", "turn_id": "t2", "journal_n": 1},
+            {"session": "s_peer", "event": "user", "text": "Idle peer", "turn_id": "t2", "journal_n": 2},
+            {"session": "s_peer", "event": "turn_end", "reason": "done", "turn_id": "t2", "journal_n": 3}
+        ]
+    });
+    peer.reply(id, "attach", Ok(peer_snap));
+    app.receive(&ctx);
+    assert_eq!(app.session, "s_peer");
+    assert!(!app.conversation.busy());
+    assert!(app.library.is_running("s_run"));
+
+    // A library response without explicit `running: false` preserves the running overlay.
+    let (lib_id, lib_method, _) = peer.next().unwrap();
+    assert_eq!(lib_method, "library");
+    peer.reply(
+        lib_id,
+        "library",
+        Ok(json!({
+            "sessions": [
+                {"session_id": "s_run", "title": "Active thread", "cwd": root, "updated_at_ms": now_ms},
+                {"session_id": "s_peer", "title": "Peer thread", "cwd": root, "updated_at_ms": now_ms - 1000}
+            ],
+            "next_offset": null,
+            "total": 2,
+            "snapshot": "fixture"
+        })),
+    );
+    app.receive(&ctx);
+    assert!(app.library.is_running("s_run"));
+
+    // Reduced-motion mode still renders the static ring + dot indicator for `s_run`.
+    app.theme.motion = false;
+    let background = frame(&mut app, vec![]);
+    let (bg_run_label, _) = find_node(&background, "Active thread").expect("background running");
+    assert!(bg_run_label.lines().any(|line| line == tr("Running")));
+    let (_, circles_static) = count_paths_and_circles(&background);
+    assert!(circles_static >= 2);
+
+    // Once the daemon confirms `"running": false`, the background running indicator clears.
+    app.refresh_sessions();
+    let (lib_id, _, _) = peer.next().unwrap();
+    peer.reply(
+        lib_id,
+        "library",
+        Ok(json!({
+            "sessions": [
+                {"session_id": "s_run", "title": "Active thread", "cwd": root, "updated_at_ms": now_ms, "running": false},
+                {"session_id": "s_peer", "title": "Peer thread", "cwd": root, "updated_at_ms": now_ms - 1000, "running": false}
+            ],
+            "next_offset": null,
+            "total": 2,
+            "snapshot": "fixture"
+        })),
+    );
+    app.receive(&ctx);
+    assert!(!app.library.is_running("s_run"));
+    let settled = frame(&mut app, vec![]);
+    let (settled_label, _) = find_node(&settled, "Active thread").expect("settled row");
+    assert!(!settled_label.lines().any(|line| line == tr("Running")));
+}
+
+#[test]
+fn new_conversation_while_busy_opens_blank_in_same_daemon_and_flags_running_row() {
+    let (ctx, mut app, mut peer) = desktop();
+    ctx.enable_accesskit();
+    app.theme.motion = false;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    let running_snap = json!({
+        "session": {
+            "session_id": "s_busy",
+            "folderless": false,
+            "cwd": root,
+            "model": "fixture"
+        },
+        "attached": true,
+        "recovery_required": false,
+        "live_tail": [],
+        "running": true,
+        "replay": [
+            {"session": "s_busy", "event": "turn_start", "turn_id": "t1", "journal_n": 1},
+            {"session": "s_busy", "event": "user", "text": "Long running", "turn_id": "t1", "journal_n": 2}
+        ]
+    });
+    app.accept_snapshot(&running_snap, Some(root.clone()), false);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    app.library.publish(
+        &Request::default(),
+        &json!({
+            "sessions": [
+                {"session_id": "s_busy", "title": "Long running", "cwd": root, "updated_at_ms": now_ms}
+            ],
+            "next_offset": null,
+            "total": 1,
+            "snapshot": "fixture"
+        }),
+    );
+
+    let frame = |app: &mut Desktop, events: Vec<Event>| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 640.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                SidePanel::left("test-sidebar")
+                    .resizable(false)
+                    .exact_width(300.)
+                    .show(ctx, |ui| app.sidebar(ui));
+            },
+        )
+    };
+    let find_node = |out: &FullOutput, prefix: &str| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                n.label()
+                    .filter(|s| s.starts_with(prefix))
+                    .map(|s| (s.to_owned(), n.bounds().unwrap()))
+            })
+    };
+
+    let initial = frame(&mut app, vec![]);
+    let (_, compose_bounds) = find_node(&initial, tr("New conversation")).expect("compose button");
+    let pos = pos2(
+        (compose_bounds.x0 + compose_bounds.x1) as f32 * 0.5,
+        (compose_bounds.y0 + compose_bounds.y1) as f32 * 0.5,
+    );
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+
+    assert!(app.session.is_empty());
+    assert_eq!(app.project.as_deref(), Some(root.as_path()));
+    assert!(!app.conversation.busy());
+    assert!(app.scope.pending.is_none());
+    assert!(app.library.is_running("s_busy"));
+    let (_, method, _) = peer.next().expect("refresh library in same daemon");
+    assert_eq!(method, "library");
+
+    let after = frame(&mut app, vec![]);
+    let (busy_label, _) = find_node(&after, "Long running").expect("busy row");
+    assert!(busy_label.contains(tr("Running")));
+}

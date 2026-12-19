@@ -90,7 +90,10 @@ impl Desktop {
     pub(super) fn navigation_hint(&self) -> &'static str {
         if !self.online {
             tr("Disconnected")
-        } else if self.conversation.busy() || self.submitting.is_some() {
+        } else if self.conversation.busy()
+            || self.submitting.is_some()
+            || self.library.has_running()
+        {
             tr("Wait for the reply or stop it before switching conversations.")
         } else {
             tr("Waiting for Kepik…")
@@ -370,7 +373,7 @@ impl Desktop {
             self.library.notice.clone()
         } else if retry {
             tr("Some conversations could not be loaded.").to_owned()
-        } else if !self.can_navigate() {
+        } else if !self.can_navigate() || self.library.has_running() {
             self.navigation_hint().to_owned()
         } else if self.library.incomplete() {
             tr("Searching…").to_owned()

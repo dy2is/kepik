@@ -28,7 +28,7 @@ use kepik_types::{
     SubagentSpawnEvent, WireEvent,
 };
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2033,6 +2033,16 @@ impl Daemon {
             .get(session_id)
             .map(|actor| actor.running.load(Ordering::Acquire))
             .unwrap_or(false)
+    }
+
+    pub(crate) fn running_session_ids(&self) -> HashSet<String> {
+        self.session_actors
+            .lock()
+            .expect("session actor lock poisoned")
+            .iter()
+            .filter(|(_, actor)| actor.running.load(Ordering::Acquire))
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
     }
 
     fn actor_snapshot(&self, session_id: &str) -> Option<ActorSnapshot> {

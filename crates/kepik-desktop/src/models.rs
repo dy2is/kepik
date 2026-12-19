@@ -276,6 +276,7 @@ impl Desktop {
             StrokeKind::Inside,
         );
         state.paint(p, r, radius, t.text, t.primary);
+        let fg = if response.enabled() { t.text } else { t.muted };
         let start = r.left_center();
         let show_label = w >= 84.;
         let show_mark = !show_label || w >= 112.;
@@ -283,7 +284,11 @@ impl Desktop {
         if show_mark {
             mark_sized(
                 ui,
-                t,
+                if response.enabled() {
+                    t
+                } else {
+                    Theme { text: t.muted, ..t }
+                },
                 id,
                 if arrow {
                     start + vec2(19., 0.)
@@ -302,7 +307,7 @@ impl Desktop {
                 Align2::LEFT_CENTER,
                 displayed,
                 font,
-                t.text,
+                fg,
             );
         }
         if arrow {
@@ -322,11 +327,15 @@ impl Desktop {
             id
         );
         self.model_anchor = Some(r);
-        if response
+        let resp = response
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(tip)
-            .clicked()
-        {
+            .on_hover_text(tip);
+        let resp = if self.conversation.busy() {
+            resp.on_disabled_hover_text(tr("Wait for the reply to finish to change models"))
+        } else {
+            resp
+        };
+        if resp.clicked() {
             if open {
                 self.close_popover();
             } else {
@@ -383,6 +392,15 @@ impl Desktop {
         panels::subtitle(ui, self.theme, tr("The new model may need to reprocess the conversation without cached context. The first reply may take longer and cost more."));
     }
 
+    pub(super) fn model_picker_height(&self) -> f32 {
+        if self.picker.source.is_none() {
+            let n = self.model_sources().len().max(1) as f32;
+            (n * 38. + 54.).clamp(140., 360.)
+        } else {
+            400.
+        }
+    }
+
     pub(super) fn model_picker(&mut self, ui: &mut Ui, max_h: f32) {
         let t = self.theme;
         let top = ui.cursor().top();
@@ -395,126 +413,639 @@ impl Desktop {
             return;
         }
         if !self.accounts.message.is_empty() {
-            panels::subtitle(ui, t, &self.accounts.message);
+            ui.add(
+                Label::new(
+                    RichText::new(&self.accounts.message)
+                        .font(type_scale::body_small())
+                        .color(t.muted),
+                )
+                .wrap(),
+            );
         }
         let Some(source) = self.picker.source.clone() else {
             if sources.is_empty() {
-                panels::subtitle(ui, t, tr("Add a connection to choose a model."));
-            } else {
-                panels::subtitle(ui, t, tr("Choose a connection"));
+                ui.label(
+                    RichText::new(tr("Add a connection to choose a model."))
+                        .font(type_scale::body_medium())
+                        .color(t.muted),
+                );
+                return;
             }
-            if !sources.is_empty() {
-                let used = (ui.cursor().top() - top).max(0.);
-                let list_h = (max_h - used - 56.).max(56.);
-                ScrollArea::vertical()
-                    .id_salt("connections")
-                    .animated(t.motion)
-                    .auto_shrink([false, true])
-                    .max_height(list_h)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = shape::GAP;
-                        for (i, (id, name)) in sources.iter().enumerate() {
-                            let detail = if id.is_empty() {
-                                self.default_model().unwrap_or_default()
-                            } else {
-                                ""
-                            };
-                            let item = preferences::Item {
-                                title: name,
-                                detail,
-                                selected: None,
-                            };
-                            let response = item.show(
-                                ui,
-                                t,
-                                (i == 0, i + 1 == sources.len()),
-                                |ui, center, active| {
-                                    if id.is_empty() {
-                                        let font = if active {
-                                            design::filled_symbol(24.)
-                                        } else {
-                                            design::symbol(24.)
-                                        };
-                                        ui.painter().text(
-                                            center,
-                                            Align2::CENTER_CENTER,
-                                            ic::PLUGS_CONNECTED,
-                                            font,
-                                            t.primary,
-                                        );
-                                    } else {
-                                        mark(ui, t, id, center);
-                                    }
-                                },
+            let used = (ui.cursor().top() - top).max(0.);
+            let list_h = (max_h - used).max(56.);
+            ScrollArea::vertical()
+                .id_salt("connections")
+                .animated(t.motion)
+                .auto_shrink([false, true])
+                .max_height(list_h)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = shape::GAP;
+                    let w = ui.available_width();
+                    for (id, name) in &sources {
+                        let (rect, r) = ui.allocate_exact_size(vec2(w, 36.), Sense::click());
+                        r.widget_info(|| {
+                            WidgetInfo::labeled(WidgetType::Button, r.enabled(), name)
+                        });
+                        let state = design::Interaction::sample(&r, t);
+                        let radius = CornerRadius::same(shape::MEDIUM);
+                        let p = ui.painter();
+                        state.paint(p, rect, radius, t.text, t.primary);
+                        let icon_center = rect.left_center() + vec2(18., 0.);
+                        if id.is_empty() {
+                            p.text(
+                                icon_center,
+                                Align2::CENTER_CENTER,
+                                ic::PLUGS_CONNECTED,
+                                design::symbol(18.),
+                                t.primary,
                             );
-                            if response.clicked() {
-                                self.fetch_models(id);
-                            }
+                        } else {
+                            mark_sized(ui, t, id, icon_center, 18.);
                         }
-                    });
-            }
-            ui.add_space(4.);
-            if panels::action(ui, t, ic::PLUS, tr("Add connection")) {
-                self.open_accounts();
-            }
+                        let font = type_scale::label_large();
+                        let label =
+                            workspace::middle_elide(p, name, font.clone(), (w - 60.).max(0.));
+                        p.text(
+                            rect.left_center() + vec2(36., 0.),
+                            Align2::LEFT_CENTER,
+                            label,
+                            font,
+                            t.text,
+                        );
+                        p.text(
+                            rect.right_center() - vec2(14., 0.),
+                            Align2::CENTER_CENTER,
+                            ic::CARET_RIGHT,
+                            design::symbol(16.),
+                            t.muted,
+                        );
+                        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            self.fetch_models(id);
+                        }
+                    }
+                });
             return;
         };
-        if let Some((_, label)) = sources.iter().find(|(id, _)| id == &source) {
-            panels::subtitle(ui, t, label);
-        }
-        self.model_switch_hint(ui, &source);
-        if !source.is_empty() {
-            self.catalog_refresh(ui, &source, false);
-        }
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 48. - ui.spacing().item_spacing.x).max(100.);
-            let search = ui
-                .allocate_ui(vec2(width, 56.), |ui| {
-                    ui.set_width(width);
-                    preferences::search(ui, t, &mut self.accounts.query, tr("Search models"))
-                })
-                .inner;
-            if std::mem::take(&mut self.picker.focus) {
-                search.request_focus();
-            }
-            if design::icon_button(
-                ui,
-                t,
-                ic::ARROW_CLOCKWISE,
-                tr("Reload"),
-                Kind::Plain,
-                Vec2::splat(48.),
-            )
-            .clicked()
-            {
-                if self.accounts.is_custom() && !source.is_empty() {
-                    self.settings(json!({"op":"connect","provider":source,"refresh":true,"manual_reload":true}));
-                } else {
-                    self.fetch_models(&source);
+
+        let nested = sources.len() > 1;
+        ui.allocate_ui(vec2(ui.available_width(), 38.), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                if nested
+                    && design::icon_button(
+                        ui,
+                        t,
+                        ic::ARROW_LEFT,
+                        tr("Back"),
+                        Kind::Plain,
+                        Vec2::splat(32.),
+                    )
+                    .clicked()
+                {
+                    self.back();
                 }
-            }
+                let search_w = (ui.available_width() - 38.).max(80.);
+                let search = ui
+                    .allocate_ui(vec2(search_w, 34.), |ui| {
+                        compact_search(ui, t, search_w, &mut self.accounts.query, tr("Search models"))
+                    })
+                    .inner;
+                if std::mem::take(&mut self.picker.focus) {
+                    search.request_focus();
+                }
+                if design::icon_button(
+                    ui,
+                    t,
+                    ic::ARROW_CLOCKWISE,
+                    tr("Reload"),
+                    Kind::Plain,
+                    Vec2::splat(32.),
+                )
+                .clicked()
+                {
+                    if self.accounts.is_custom() && !source.is_empty() {
+                        self.settings(json!({"op":"connect","provider":source,"refresh":true,"manual_reload":true}));
+                    } else {
+                        self.fetch_models(&source);
+                    }
+                }
+            });
         });
+        ui.add_space(4.);
         let q = self.accounts.query.trim().to_lowercase();
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
         let recent = recent_models(&self.sessions, &self.accounts.models, &source);
         let used = (ui.cursor().top() - top).max(0.);
-        let list_h = (max_h - used - 56.).max(72.);
+        let list_h = (max_h - used).max(72.);
 
         let picked = ScrollArea::vertical()
             .id_salt(("catalog", &source, &q))
             .animated(t.motion)
             .max_height(list_h)
             .auto_shrink([false, true])
-            .show(ui, |ui| self.model_catalog(ui, &source, &q, &recent))
+            .show(ui, |ui| {
+                self.compact_model_catalog(ui, &source, &q, &recent)
+            })
             .inner;
-        ui.add_space(4.);
-        if panels::action(ui, t, ic::PLUS, tr("Add connection")) {
-            self.open_accounts();
-        }
         if let Some(model) = picked {
             self.select_model(&model);
         }
     }
+
+    pub(super) fn model_picker_footer(&mut self, ui: &mut Ui, width: f32, height: f32) {
+        let t = self.theme;
+        ui.allocate_ui(vec2(width, height), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                let add_label = tr("Add connection");
+                let font = type_scale::label_large();
+                let add_text_w = ui
+                    .painter()
+                    .layout_no_wrap(add_label.into(), font.clone(), t.muted)
+                    .size()
+                    .x;
+                let add_w = (add_text_w + 34.).min((width * 0.54).max(96.));
+                let (add_rect, add_resp) = ui.allocate_exact_size(vec2(add_w, 30.), Sense::click());
+                add_resp.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::Button, add_resp.enabled(), add_label)
+                });
+                let add_state = design::Interaction::sample(&add_resp, t);
+                let add_radius = CornerRadius::same(shape::full(30.));
+                let p = ui.painter();
+                add_state.paint(p, add_rect, add_radius, t.text, t.primary);
+                p.text(
+                    add_rect.left_center() + vec2(12., 0.),
+                    Align2::CENTER_CENTER,
+                    ic::PLUS,
+                    design::symbol(16.),
+                    t.primary,
+                );
+                let add_text = design::elide(p, add_label, font.clone(), (add_w - 28.).max(0.));
+                p.text(
+                    add_rect.left_center() + vec2(24., 0.),
+                    Align2::LEFT_CENTER,
+                    add_text,
+                    font.clone(),
+                    t.muted,
+                );
+                if add_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    self.open_accounts();
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let active_id = if self.model.is_empty() {
+                        self.default_model().unwrap_or_default()
+                    } else {
+                        &self.model
+                    };
+                    let pill_label = if active_id.is_empty() {
+                        tr("Model").to_owned()
+                    } else {
+                        pretty(active_id)
+                    };
+                    let text_w = ui
+                        .painter()
+                        .layout_no_wrap(pill_label.clone(), font.clone(), t.primary)
+                        .size()
+                        .x;
+                    let max_pill_w = ui.available_width().max(64.);
+                    let has_mark = !active_id.is_empty() && max_pill_w >= 88.;
+                    let lead = if has_mark { 24. } else { 10. };
+                    let pill_w = (text_w + lead + 24.).clamp(64., max_pill_w);
+                    let (pill_rect, pill_resp) =
+                        ui.allocate_exact_size(vec2(pill_w, 30.), Sense::click());
+                    pill_resp.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, pill_resp.enabled(), tr("Close"))
+                    });
+                    let pill_state = design::Interaction::sample(&pill_resp, t);
+                    let pill_radius = CornerRadius::same(shape::full(30.));
+                    let p = ui.painter();
+                    p.rect(
+                        pill_rect,
+                        pill_radius,
+                        t.container,
+                        Stroke::new(1_f32, t.primary.gamma_multiply(0.55)),
+                        StrokeKind::Inside,
+                    );
+                    pill_state.paint(p, pill_rect, pill_radius, t.primary, t.primary);
+                    if has_mark {
+                        mark_sized(
+                            ui,
+                            t,
+                            active_id,
+                            pill_rect.left_center() + vec2(14., 0.),
+                            15.,
+                        );
+                    }
+                    let shown = workspace::middle_elide(
+                        p,
+                        &pill_label,
+                        font.clone(),
+                        (pill_w - lead - 24.).max(0.),
+                    );
+                    p.text(
+                        pill_rect.left_center() + vec2(lead, 0.),
+                        Align2::LEFT_CENTER,
+                        shown,
+                        font,
+                        t.text,
+                    );
+                    design::motion::chevron(
+                        p,
+                        pill_rect.right_center() - vec2(12., 0.),
+                        -1.0,
+                        t.primary,
+                    );
+                    if pill_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(tr("Close"))
+                        .clicked()
+                    {
+                        self.close_popover();
+                    }
+                });
+            });
+        });
+    }
+
+    fn compact_model_catalog(
+        &self,
+        ui: &mut Ui,
+        source: &str,
+        query: &str,
+        recent: &[&str],
+    ) -> Option<String> {
+        const FLAGS: [(&str, &str); 7] = [
+            ("vision", "Vision"),
+            ("video", "Video"),
+            ("audio", "Audio"),
+            ("tools", "Tools"),
+            ("reasoning", "Reasoning"),
+            ("streaming", "Streaming"),
+            ("structured_output", "Structured output"),
+        ];
+        let active = if self.session.is_empty() && source.is_empty() {
+            self.default_model()
+        } else {
+            self.matches_provider(source).then_some(self.model.as_str())
+        };
+        let is_custom =
+            !source.is_empty() && source == self.accounts.provider && self.accounts.is_custom();
+
+        struct Entry<'a> {
+            id: &'a str,
+            title: String,
+            data: &'a Value,
+        }
+        let mut recent_rows = Vec::new();
+        let mut other_rows = Vec::new();
+        for model in &self.accounts.models {
+            let Some(id) = model["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let title = model["label"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != id)
+                .map(str::to_owned)
+                .unwrap_or_else(|| pretty(id));
+            if !query.is_empty() {
+                let mut text = format!("{title} {id}");
+                for (key, label) in FLAGS {
+                    if model[key] == true {
+                        text.push_str(&format!(" {key} {}", tr(label)));
+                    }
+                }
+                if let Some(n) = model["context_length"].as_u64() {
+                    text.push_str(&format!(" {n}"));
+                }
+                let text = text.to_lowercase();
+                if !query.split_whitespace().all(|word| text.contains(word)) {
+                    continue;
+                }
+            }
+            let entry = Entry {
+                id,
+                title,
+                data: model,
+            };
+            if query.is_empty() && recent.contains(&id) {
+                recent_rows.push(entry);
+            } else {
+                other_rows.push(entry);
+            }
+        }
+        recent_rows.sort_by_key(|m| recent.iter().position(|id| id == &m.id));
+        let t = self.theme;
+        if recent_rows.is_empty() && other_rows.is_empty() {
+            ui.add_space(8.);
+            ui.label(
+                RichText::new(if self.accounts.models.is_empty() {
+                    tr("No models available.")
+                } else {
+                    tr("No matches. Try a shorter name.")
+                })
+                .font(type_scale::body_medium())
+                .color(t.muted),
+            );
+            return None;
+        }
+
+        let mut picked = None;
+        for (heading, entries) in [(tr("Recent"), recent_rows), (tr("All"), other_rows)] {
+            if entries.is_empty() {
+                continue;
+            }
+            if query.is_empty() {
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.);
+                    ui.label(
+                        RichText::new(heading.to_uppercase())
+                            .font(FontId::proportional(11.))
+                            .color(t.muted),
+                    );
+                });
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = shape::GAP;
+                let w = ui.available_width();
+                for model in entries {
+                    let open = ui.make_persistent_id(("compact-details", model.id));
+                    let expanded = ui.data(|d| d.get_temp::<bool>(open).unwrap_or_default());
+                    if self.accounts.models.len() > 100 && !expanded {
+                        let size = vec2(w, 36.);
+                        let cell = Rect::from_min_size(ui.next_widget_position(), size);
+                        if !ui.clip_rect().expand(100.).intersects(cell) {
+                            ui.allocate_space(size);
+                            continue;
+                        }
+                    }
+                    let selected = active == Some(model.id);
+                    let disabled_chat = model.data["chat"] == false;
+                    let has_info = FLAGS.iter().any(|(k, _)| !model.data[*k].is_null())
+                        || !model.data["context_length"].is_null()
+                        || !model.data["max_output_tokens"].is_null()
+                        || disabled_chat;
+                    let title = if is_custom && self.accounts.watch.added.contains(model.id) {
+                        format!("{} · {}", tr("New"), model.title)
+                    } else {
+                        model.title
+                    };
+                    let row_w = if has_info { (w - 30.).max(80.) } else { w };
+                    let (ink, fill, icon_theme) = if selected {
+                        (
+                            t.on_accent,
+                            t.accent,
+                            Theme {
+                                text: t.on_accent,
+                                ..t
+                            },
+                        )
+                    } else if disabled_chat {
+                        (t.muted, Color32::TRANSPARENT, Theme { text: t.muted, ..t })
+                    } else {
+                        (t.text, Color32::TRANSPARENT, t)
+                    };
+                    let mut row_hovered = false;
+                    let mut toggle_info = false;
+                    ui.push_id(model.id, |ui| {
+                        let row_resp = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.;
+                                let (rect, r) =
+                                    ui.allocate_exact_size(vec2(row_w, 36.), Sense::click());
+                                r.widget_info(|| {
+                                    WidgetInfo::selected(
+                                        WidgetType::RadioButton,
+                                        r.enabled(),
+                                        selected,
+                                        &title,
+                                    )
+                                });
+                                let state = design::Interaction::sample(&r, t);
+                                let radius = CornerRadius::same(shape::MEDIUM);
+                                let p = ui.painter();
+                                if fill != Color32::TRANSPARENT {
+                                    p.rect_filled(rect, radius, fill);
+                                }
+                                state.paint(
+                                    p,
+                                    rect,
+                                    radius,
+                                    ink,
+                                    if selected { ink } else { t.primary },
+                                );
+                                mark_sized(
+                                    ui,
+                                    icon_theme,
+                                    model.id,
+                                    rect.left_center() + vec2(17., 0.),
+                                    18.,
+                                );
+                                let check_w = if selected { 24. } else { 8. };
+                                let font = if selected {
+                                    type_scale::emphasized(type_scale::label_large())
+                                } else {
+                                    type_scale::label_large()
+                                };
+                                let shown = workspace::middle_elide(
+                                    p,
+                                    &title,
+                                    font.clone(),
+                                    (row_w - 34. - check_w).max(0.),
+                                );
+                                p.text(
+                                    rect.left_center() + vec2(34., 0.),
+                                    Align2::LEFT_CENTER,
+                                    shown,
+                                    font,
+                                    ink,
+                                );
+                                if selected {
+                                    p.text(
+                                        rect.right_center() - vec2(14., 0.),
+                                        Align2::CENTER_CENTER,
+                                        ic::CHECK,
+                                        design::symbol(16.),
+                                        ink,
+                                    );
+                                }
+                                row_hovered = r.hovered();
+                                let r = r
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(model.id);
+                                if r.clicked() {
+                                    if disabled_chat {
+                                        toggle_info = true;
+                                    } else {
+                                        picked = Some(model.id.to_owned());
+                                    }
+                                }
+                                if has_info {
+                                    let (info_rect, info_btn) =
+                                        ui.allocate_exact_size(vec2(28., 36.), Sense::click());
+                                    let info_label =
+                                        format!("{} · {}", tr("Model details"), model.id);
+                                    info_btn.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            WidgetType::Button,
+                                            info_btn.enabled(),
+                                            &info_label,
+                                        )
+                                    });
+                                    ui.ctx().accesskit_node_builder(info_btn.id, |node| {
+                                        node.set_expanded(expanded)
+                                    });
+                                    if info_btn.clicked() {
+                                        toggle_info = true;
+                                    }
+                                    if row_hovered
+                                        || info_btn.hovered()
+                                        || info_btn.has_focus()
+                                        || expanded
+                                    {
+                                        let btn_ink = if expanded { t.primary } else { t.muted };
+                                        let btn_state = design::Interaction::sample(&info_btn, t);
+                                        btn_state.paint(
+                                            ui.painter(),
+                                            info_rect.shrink2(vec2(0., 4.)),
+                                            CornerRadius::same(14),
+                                            btn_ink,
+                                            t.primary,
+                                        );
+                                        let turn = design::motion::Spring::FastSpatial.sample(
+                                            ui.ctx(),
+                                            open.with("turn"),
+                                            expanded,
+                                            t.motion,
+                                        );
+                                        design::motion::chevron(
+                                            ui.painter(),
+                                            info_rect.center(),
+                                            turn,
+                                            btn_ink,
+                                        );
+                                    }
+                                    info_btn
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(info_label);
+                                }
+                            })
+                            .response;
+                        let _ = row_resp;
+                        let expanded = if toggle_info {
+                            ui.data_mut(|d| d.insert_temp(open, !expanded));
+                            !expanded
+                        } else {
+                            expanded
+                        };
+                        if expanded {
+                            let mut meta = Vec::new();
+                            if disabled_chat {
+                                meta.push(tr("Not a text chat model").to_owned());
+                            }
+                            if let Some(ctx_len) = model.data["context_length"].as_u64() {
+                                meta.push(format!("{} {ctx_len}", tr("Context")));
+                            }
+                            for (field, label) in FLAGS {
+                                if model.data[field] == true {
+                                    meta.push(tr(label).to_owned());
+                                }
+                            }
+                            if meta.is_empty() {
+                                meta.push(tr("Capabilities unknown").to_owned());
+                            }
+                            Frame::NONE
+                                .fill(t.container)
+                                .corner_radius(shape::MEDIUM)
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width((w - 20.).max(40.));
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(model.id)
+                                                .font(type_scale::label_medium())
+                                                .color(t.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(meta.join(" · "))
+                                                .font(type_scale::body_small())
+                                                .color(t.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                    });
+                }
+            });
+        }
+        picked
+    }
+}
+
+fn compact_search(ui: &mut Ui, t: Theme, width: f32, query: &mut String, hint: &str) -> Response {
+    let field = Frame::NONE
+        .fill(t.high)
+        .corner_radius(shape::full(34.))
+        .inner_margin(Margin::symmetric(6, 0))
+        .show(ui, |ui| {
+            ui.set_width((width - 12.).max(1.));
+            ui.set_height(34.);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                let (leading, _) = ui.allocate_exact_size(vec2(26., 34.), Sense::hover());
+                ui.painter().text(
+                    leading.center(),
+                    Align2::CENTER_CENTER,
+                    ic::SEARCH,
+                    design::symbol(16.),
+                    t.muted,
+                );
+                let clear_w = if query.is_empty() { 4. } else { 28. };
+                let text_w = (ui.available_width() - clear_w).max(1.);
+                let mut edit = ui.add(
+                    TextEdit::singleline(query)
+                        .frame(false)
+                        .font(type_scale::body_medium())
+                        .margin(0)
+                        .vertical_align(Align::Center)
+                        .min_size(vec2(text_w, 34.))
+                        .desired_width(text_w)
+                        .hint_text(RichText::new(hint).color(t.muted)),
+                );
+                if !query.is_empty()
+                    && design::icon_button(
+                        ui,
+                        t,
+                        ic::X,
+                        tr("Clear search"),
+                        Kind::Plain,
+                        Vec2::splat(26.),
+                    )
+                    .clicked()
+                {
+                    query.clear();
+                    edit.mark_changed();
+                    edit.request_focus();
+                }
+                edit
+            })
+            .inner
+        });
+    if field.inner.has_focus() {
+        ui.painter().rect_stroke(
+            field.response.rect.shrink(1.),
+            shape::full(34.),
+            Stroke::new(2_f32, t.primary),
+            StrokeKind::Inside,
+        );
+    }
+    field.inner
 }
 #[cfg(test)]
 mod tests {

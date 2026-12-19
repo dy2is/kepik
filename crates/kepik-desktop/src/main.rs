@@ -56,10 +56,63 @@ fn main() -> eframe::Result {
         "Kepik",
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            apply_windows_rounded_corners(cc);
             fonts(&cc.egui_ctx);
             Ok(Box::new(Desktop::open(&cc.egui_ctx, project)))
         }),
     )
+}
+
+#[cfg(windows)]
+fn apply_windows_rounded_corners(_cc: &eframe::CreationContext<'_>) {
+    type Hwnd = *mut core::ffi::c_void;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: Hwnd,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetActiveWindow() -> Hwnd;
+        fn EnumThreadWindows(
+            dw_thread_id: u32,
+            lpfn: unsafe extern "system" fn(Hwnd, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    unsafe extern "system" fn round_window(hwnd: Hwnd, _: isize) -> i32 {
+        let preference = DWMWCP_ROUND;
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&preference as *const u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+        1
+    }
+
+    unsafe {
+        let active = GetActiveWindow();
+        if !active.is_null() {
+            round_window(active, 0);
+        }
+        EnumThreadWindows(GetCurrentThreadId(), round_window, 0);
+    }
 }
 
 /// Only an explicit directory argument can grant file access on launch.
@@ -392,6 +445,7 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|(_, op)| matches!(op.as_str(), "start" | "repeat" | "switch_model"))
     }
+    #[cfg(test)]
     fn fresh(&mut self) {
         if self.locked() {
             return;
@@ -402,6 +456,7 @@ impl Desktop {
         }
         self.blank();
     }
+    #[cfg(test)]
     fn blank(&mut self) {
         self.activate_blank("", self.project.clone(), false);
         self.refresh_sessions();
@@ -635,6 +690,9 @@ impl Desktop {
                     self.custom_route = value["custom_provider_id"].as_str().map(str::to_owned);
                     self.accounts.catalog = false;
                     self.panel = None;
+                    if !self.override_indeterminate_block {
+                        self.error.clear();
+                    }
                     self.load_effort();
                     self.focus = true;
                     self.refresh_sessions();
@@ -772,6 +830,9 @@ impl Desktop {
                         && v["model"].is_string() =>
                 {
                     self.model = v["model"].as_str().unwrap().into();
+                    if !self.override_indeterminate_block {
+                        self.error.clear();
+                    }
                     self.load_effort();
                     self.focus = true;
                     self.refresh_sessions();
@@ -974,6 +1035,13 @@ impl Desktop {
                     }
                     let busy = self.conversation.busy();
                     self.conversation.frame(&value);
+                    if value["event"] == "turn_start"
+                        && !self.session.is_empty()
+                        && value["session"] == self.session
+                        && !self.override_indeterminate_block
+                    {
+                        self.error.clear();
+                    }
                     if value["event"] == "turn_suspend"
                         && value["session"] == self.session
                         && busy

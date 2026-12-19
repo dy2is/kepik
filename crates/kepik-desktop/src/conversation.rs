@@ -245,6 +245,7 @@ enum Row {
         issue: Option<Box<TerminalIssue>>,
         attempts: usize,
         expanded: bool,
+        superseded: bool,
     },
 }
 
@@ -612,10 +613,15 @@ impl Conversation {
     pub fn is_empty(&self) -> bool {
         !self.running
             && !self.blocked()
-            && self
-                .rows
-                .iter()
-                .all(|row| matches!(row, Row::Summary { .. }) && !self.options.reasoning)
+            && self.rows.iter().all(|row| {
+                matches!(
+                    row,
+                    Row::Error {
+                        superseded: true,
+                        ..
+                    }
+                ) || (matches!(row, Row::Summary { .. }) && !self.options.reasoning)
+            })
     }
 
     pub fn latest_turn(&self) -> Option<&str> {
@@ -863,6 +869,7 @@ impl Conversation {
             Some(Row::Error {
                 issue: Some(prior),
                 attempts,
+                superseded,
                 ..
             }),
             [Row::Error {
@@ -874,6 +881,7 @@ impl Conversation {
         };
         if prior == next {
             *attempts += 1;
+            *superseded = false;
             self.rows.pop();
         }
     }
@@ -900,6 +908,11 @@ impl Conversation {
             "turn_start" => {
                 if turn.is_some() && self.turn.as_deref() == turn {
                     return;
+                }
+                for row in &mut self.rows {
+                    if let Row::Error { superseded, .. } = row {
+                        *superseded = true;
+                    }
                 }
                 self.finish_pending();
                 self.activities.clear();
@@ -955,6 +968,7 @@ impl Conversation {
                     issue,
                     attempts: 1,
                     expanded: false,
+                    superseded: false,
                 });
                 if event["terminal"] == true {
                     self.running = false;
@@ -990,7 +1004,13 @@ impl Conversation {
                     self.resumable =
                         matches!(reason, "interrupted" | "cancelled" | "error") && !self.view_only;
                     match reason {
-                        "done" => {}
+                        "done" => {
+                            for row in &mut self.rows[self.turn_start..] {
+                                if let Row::Error { superseded, .. } = row {
+                                    *superseded = true;
+                                }
+                            }
+                        }
                         "interrupted" | "cancelled" => {
                             self.rows.push(Row::Note(tr("Stopped").into()))
                         }
@@ -1006,6 +1026,7 @@ impl Conversation {
                             issue: None,
                             attempts: 1,
                             expanded: false,
+                            superseded: false,
                         }),
                     }
                     if reason == "error" {

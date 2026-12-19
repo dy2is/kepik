@@ -223,65 +223,66 @@ fn transition(ctx: &Context, page: Id, depth: u8, enabled: bool) -> PageMotion {
 
 struct PopoverGeometry {
     safe: Rect,
-    outer_width: f32,
-    pad: i8,
-    content_width: f32,
-    anchor_pos: Pos2,
-    max_total_height: f32,
-    body_max_height: f32,
+    start_rect: Rect,
+    target_rect: Rect,
+    trigger_height: f32,
 }
 
-fn popover_geometry(panel: Panel, anchor: Option<Rect>, view: Rect) -> PopoverGeometry {
-    let inset = 12.0_f32.min(view.width() * 0.25).min(view.height() * 0.25);
+fn popover_geometry(
+    panel: Panel,
+    anchor: Option<Rect>,
+    view: Rect,
+    target_height: f32,
+) -> PopoverGeometry {
+    let inset = 10.0_f32.min(view.width() * 0.25).min(view.height() * 0.25);
     let safe = view.shrink(inset);
-    let pad: i8 = if view.width() < 500. { 14 } else { 16 };
     let preferred_w: f32 = match panel {
-        Panel::Folder => 336.0,
-        Panel::Models => 408.0,
-        Panel::Effort => 280.0,
-        _ => 340.0,
+        Panel::Folder => 256.0,
+        Panel::Models => 336.0,
+        Panel::Effort => 228.0,
+        _ => 300.0,
     };
-    let outer_width = preferred_w.min(safe.width()).max(safe.width().min(180.0));
-    let content_width = (outer_width - 2.0 * f32::from(pad)).max(120.0);
-
-    let (x, base_bottom) = match anchor {
-        Some(r) if r.is_positive() && r.top() > safe.top() + 80.0 => {
-            let x = r
-                .left()
-                .clamp(safe.left(), (safe.right() - outer_width).max(safe.left()));
-            let bottom = (r.top() - 8.0).clamp(safe.top() + 120.0, safe.bottom());
-            (x, bottom)
-        }
+    let target_w = preferred_w.min(safe.width()).max(safe.width().min(180.0));
+    let anchor_rect = match anchor {
+        Some(r) if r.is_positive() => r,
         _ => {
-            // Headless test or first-frame fallback: bottom-center above the composer area.
-            let x = (view.center().x - outer_width * 0.5)
-                .clamp(safe.left(), (safe.right() - outer_width).max(safe.left()));
-            let bottom = (safe.bottom() - 88.0)
-                .max(safe.top() + safe.height().min(200.0))
+            let w = target_w.min(120.0);
+            let bottom = (safe.bottom() - 24.0)
+                .max(safe.top() + 120.0)
                 .min(safe.bottom());
-            (x, bottom)
+            let left =
+                (view.center().x - w * 0.5).clamp(safe.left(), (safe.right() - w).max(safe.left()));
+            Rect::from_min_max(
+                pos2(left, (bottom - 36.0).max(safe.top())),
+                pos2(left + w, bottom),
+            )
         }
     };
+    let trigger_height = anchor_rect.height().clamp(32.0, 44.0);
+    let max_y = anchor_rect
+        .bottom()
+        .clamp(safe.top() + trigger_height + 48.0, safe.bottom());
+    let min_x = anchor_rect
+        .left()
+        .clamp(safe.left(), (safe.right() - target_w).max(safe.left()));
+    let max_x = (min_x + target_w).min(safe.right());
+    let min_y = (max_y - target_height).max(safe.top());
+    let target_rect = Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y));
 
-    let avail_above = (base_bottom - safe.top()).max(120.0);
-    let max_total_height = match panel {
-        Panel::Folder => avail_above.min(420.0),
-        Panel::Models => avail_above.min(480.0),
-        Panel::Effort => avail_above.min(380.0),
-        _ => avail_above.min(420.0),
-    }
-    .min(safe.height());
-    let header_chrome = 2.0 * f32::from(pad) + 48.0;
-    let body_max_height = (max_total_height - header_chrome).max(88.0);
+    let start_w = anchor_rect.width().min(safe.width()).max(32.0);
+    let start_left = anchor_rect
+        .left()
+        .clamp(safe.left(), (safe.right() - start_w).max(safe.left()));
+    let start_rect = Rect::from_min_max(
+        pos2(start_left, (max_y - trigger_height).max(safe.top())),
+        pos2((start_left + start_w).min(safe.right()), max_y),
+    );
 
     PopoverGeometry {
         safe,
-        outer_width,
-        pad,
-        content_width,
-        anchor_pos: pos2(x, base_bottom),
-        max_total_height,
-        body_max_height,
+        start_rect,
+        target_rect,
+        trigger_height,
     }
 }
 
@@ -362,7 +363,7 @@ impl Desktop {
             && !(panel == Panel::Accounts && self.from_picker)
     }
 
-    fn back(&mut self) {
+    pub(super) fn back(&mut self) {
         let two_col = self
             .panel
             .is_some_and(|p| self.two_col_settings(self.last_view_width(), p));
@@ -650,10 +651,29 @@ impl Desktop {
             Panel::Effort => self.effort_anchor,
             _ => None,
         };
-        let geo = popover_geometry(panel, anchor, view);
+        let trigger_h = anchor
+            .filter(|r| r.is_positive())
+            .map_or(36.0, |r| r.height().clamp(32.0, 44.0));
+        let body_h = match panel {
+            Panel::Folder => self.folder_menu_body_height(),
+            Panel::Models => self.model_picker_height(),
+            Panel::Effort => self.effort_menu_body_height(),
+            _ => 180.0,
+        };
+        let geo = popover_geometry(panel, anchor, view, body_h + trigger_h + 1.0);
         let (k, alpha) = sample_popover_motion(ctx, panel, t.motion);
-        let y_offset = (1.0 - k) * 14.0;
-        let pos = pos2(geo.anchor_pos.x, geo.anchor_pos.y + y_offset);
+        let cur_min = pos2(
+            lerp(geo.start_rect.min.x..=geo.target_rect.min.x, k),
+            lerp(geo.start_rect.min.y..=geo.target_rect.min.y, k),
+        );
+        let cur_max = pos2(
+            lerp(geo.start_rect.max.x..=geo.target_rect.max.x, k),
+            lerp(geo.start_rect.max.y..=geo.target_rect.max.y, k),
+        );
+        let cur_rect = Rect::from_min_max(cur_min.max(geo.safe.min), cur_max.min(geo.safe.max));
+        let start_r = f32::from(design::shape::full(geo.trigger_height));
+        let end_r = f32::from(design::shape::LARGE_PLUS);
+        let corner_r = lerp(start_r..=end_r, k.clamp(0., 1.)).round() as u8;
         let any_popup_open = Popup::is_any_open(ctx);
         let area_id = Id::new(("composer-popover", panel));
         let page = Id::new((
@@ -662,46 +682,84 @@ impl Desktop {
             panel == Panel::Models && self.picker.source.is_some(),
         ));
         let frame = Frame::NONE
-            .fill(t.raised.gamma_multiply(alpha))
-            .stroke(Stroke::new(1_f32, t.outline.gamma_multiply(alpha)))
-            .corner_radius(CornerRadius::same(design::shape::LARGE_PLUS))
-            .shadow(design::elevation_shadow(t, 3, alpha))
-            .inner_margin(geo.pad);
+            .fill(t.raised)
+            .stroke(Stroke::new(1_f32, t.outline))
+            .corner_radius(CornerRadius::same(corner_r))
+            .shadow(design::elevation_shadow(
+                t,
+                3,
+                (0.35 + 0.65 * alpha).min(1.0),
+            ));
         let area = Area::new(area_id)
             .order(Order::Foreground)
             .movable(false)
             .fade_in(false)
-            .pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(pos)
-            .default_size(vec2(geo.outer_width, geo.max_total_height))
-            .constrain_to(geo.safe)
+            .fixed_pos(cur_rect.min)
+            .constrain(false)
             .show(ctx, |ui| {
                 frame.show(ui, |ui| {
-                    ui.set_opacity(alpha);
-                    ui.set_width(geo.content_width);
-                    ui.set_max_width(geo.content_width);
-                    self.popover_header(ui, panel, geo.content_width);
-                    match panel {
-                        Panel::Folder => {
-                            ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
-                            ScrollArea::vertical()
-                                .id_salt(page)
-                                .animated(t.motion)
-                                .max_height(geo.body_max_height)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| self.folder_actions(ui));
+                    let frame_inner = (cur_rect.size() - Vec2::splat(2.0)).max(Vec2::ZERO);
+                    ui.set_min_size(frame_inner);
+                    ui.set_max_size(frame_inner);
+                    let inner_clip = cur_rect.shrink(1.0);
+                    let divider_y =
+                        (cur_rect.bottom() - geo.trigger_height - 0.5).max(cur_rect.top());
+                    let body_clip = Rect::from_min_max(
+                        inner_clip.min,
+                        pos2(inner_clip.right(), divider_y.max(inner_clip.top())),
+                    );
+                    let body_w = (geo.target_rect.width() - 16.0).max(120.0);
+                    let body_max_h =
+                        (geo.target_rect.height() - geo.trigger_height - 17.0).max(40.0);
+                    let body_bounds = Rect::from_min_size(
+                        pos2(cur_rect.left() + 8.0, cur_rect.top() + 8.0),
+                        vec2(body_w, body_max_h),
+                    );
+                    if body_clip.height() > 2.0 && alpha > 0.01 {
+                        let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body_bounds));
+                        body_ui.set_clip_rect(body_clip);
+                        body_ui.multiply_opacity(alpha);
+                        match panel {
+                            Panel::Folder => {
+                                body_ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                                ScrollArea::vertical()
+                                    .id_salt(page)
+                                    .animated(t.motion)
+                                    .max_height(body_max_h)
+                                    .auto_shrink([false, true])
+                                    .show(&mut body_ui, |ui| self.folder_actions(ui));
+                            }
+                            Panel::Models => self.model_picker(&mut body_ui, body_max_h),
+                            Panel::Effort => {
+                                body_ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                                ScrollArea::vertical()
+                                    .id_salt(page)
+                                    .animated(t.motion)
+                                    .max_height(body_max_h)
+                                    .auto_shrink([false, true])
+                                    .show(&mut body_ui, |ui| self.effort_popover(ui));
+                            }
+                            _ => {}
                         }
-                        Panel::Models => self.model_picker(ui, geo.body_max_height),
-                        Panel::Effort => {
-                            ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
-                            ScrollArea::vertical()
-                                .id_salt(page)
-                                .animated(t.motion)
-                                .max_height(geo.body_max_height)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| self.effort_options(ui));
-                        }
-                        _ => {}
+                    }
+
+                    ui.painter().hline(
+                        inner_clip.left()..=inner_clip.right(),
+                        divider_y,
+                        Stroke::new(1_f32, t.outline.gamma_multiply(0.45)),
+                    );
+
+                    let strip_rect = Rect::from_min_max(
+                        pos2(
+                            cur_rect.left() + 8.0,
+                            (cur_rect.bottom() - geo.trigger_height).max(cur_rect.top()),
+                        ),
+                        pos2(cur_rect.right() - 8.0, cur_rect.bottom()),
+                    );
+                    if strip_rect.width() > 24.0 && strip_rect.height() > 12.0 {
+                        let mut strip_ui = ui.new_child(UiBuilder::new().max_rect(strip_rect));
+                        strip_ui.set_clip_rect(inner_clip);
+                        self.popover_bottom_strip(&mut strip_ui, panel, geo.start_rect, strip_rect);
                     }
                 })
             });
@@ -715,10 +773,12 @@ impl Desktop {
                 && ctx.input(|i| i.pointer.any_pressed())
             {
                 if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let can_folder =
+                        self.online && !self.controls_locked() && self.accounts.request.is_none();
                     let can_choose =
                         self.online && !self.locked() && self.accounts.request.is_none();
                     let on_trigger = [
-                        self.can_navigate().then_some(self.folder_anchor).flatten(),
+                        can_folder.then_some(self.folder_anchor).flatten(),
                         can_choose.then_some(self.model_anchor).flatten(),
                         can_choose.then_some(self.effort_anchor).flatten(),
                     ]
@@ -731,53 +791,146 @@ impl Desktop {
                 }
             }
         }
+        if self.panel != Some(panel) {
+            ctx.request_repaint();
+        }
     }
 
-    fn popover_header(&mut self, ui: &mut Ui, panel: Panel, w: f32) {
+    fn popover_bottom_strip(
+        &mut self,
+        ui: &mut Ui,
+        panel: Panel,
+        start_rect: Rect,
+        strip_rect: Rect,
+    ) {
         let t = self.theme;
-        let name = match panel {
-            Panel::Folder => tr("Add to conversation"),
-            Panel::Models => tr("Choose a model"),
-            Panel::Effort => tr("Reasoning effort"),
-            _ => "",
-        };
-        let nested = panel == Panel::Models
-            && self.picker.source.is_some()
-            && self.model_sources().len() > 1;
-        ui.horizontal(|ui| {
-            ui.set_width(w);
-            if nested
-                && design::icon_button(
-                    ui,
-                    t,
-                    ic::ARROW_LEFT,
-                    tr("Back"),
-                    Kind::Plain,
-                    Vec2::splat(36.),
-                )
-                .clicked()
-            {
-                self.back();
+        match panel {
+            Panel::Models => {
+                self.model_picker_footer(ui, strip_rect.width(), strip_rect.height());
             }
-            let font = design::type_scale::emphasized(design::type_scale::title_medium());
-            let available = (ui.available_width() - 40.).max(1.);
-            let title = design::elide(ui.painter(), name, font.clone(), available);
-            let truncated = title != name;
-            let heading = ui.label(RichText::new(title).font(font));
-            if truncated {
-                ui.ctx()
-                    .accesskit_node_builder(heading.id, |node| node.set_value(name));
-                heading.on_hover_text(name);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if design::icon_button(ui, t, ic::X, tr("Close"), Kind::Plain, Vec2::splat(36.))
+            Panel::Folder => {
+                let font = design::type_scale::emphasized(design::type_scale::label_large());
+                let project = self.explicit_project().is_some();
+                let label_text = if project {
+                    self.project_name()
+                } else {
+                    tr("Attach")
+                };
+                let pill_w = start_rect
+                    .width()
+                    .max(if project { 92.0 } else { 36.0 })
+                    .min(strip_rect.width());
+                let pill_h = 30.0_f32.min(strip_rect.height());
+                let y = strip_rect.center().y - pill_h * 0.5;
+                let x = (start_rect.left() - strip_rect.left())
+                    .clamp(0.0, (strip_rect.width() - pill_w).max(0.0));
+                let pill_rect =
+                    Rect::from_min_size(pos2(strip_rect.left() + x, y), vec2(pill_w, pill_h));
+                let r = ui.interact(pill_rect, ui.id().with("folder-close-pill"), Sense::click());
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), tr("Close")));
+                let state = design::Interaction::sample(&r, t);
+                let radius = CornerRadius::same(design::shape::full(pill_h));
+                let p = ui.painter();
+                p.rect_filled(pill_rect, radius, t.accent);
+                state.paint(p, pill_rect, radius, t.on_accent, t.on_accent);
+                if pill_w <= 44.0 {
+                    p.text(
+                        pill_rect.center(),
+                        Align2::CENTER_CENTER,
+                        ic::X,
+                        design::symbol(18.),
+                        t.on_accent,
+                    );
+                } else {
+                    p.text(
+                        pill_rect.left_center() + vec2(14., 0.),
+                        Align2::CENTER_CENTER,
+                        ic::PLUS,
+                        design::symbol(16.),
+                        t.on_accent,
+                    );
+                    let shown = design::elide(p, label_text, font.clone(), (pill_w - 48.).max(0.));
+                    p.text(
+                        pill_rect.left_center() + vec2(26., 0.),
+                        Align2::LEFT_CENTER,
+                        shown,
+                        font,
+                        t.on_accent,
+                    );
+                    design::motion::chevron(
+                        p,
+                        pill_rect.right_center() - vec2(12., 0.),
+                        -1.0,
+                        t.on_accent,
+                    );
+                }
+                if r.on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tr("Close"))
                     .clicked()
                 {
                     self.close_popover();
                 }
-            });
-        });
-        ui.add_space(8.);
+            }
+            Panel::Effort => {
+                let font = design::type_scale::label_large();
+                let level = self.effort_label();
+                let text_w = ui
+                    .painter()
+                    .layout_no_wrap(level.into(), font.clone(), t.text)
+                    .size()
+                    .x;
+                let pill_w = (text_w + 52.0)
+                    .max(start_rect.width())
+                    .min(strip_rect.width());
+                let pill_h = 30.0_f32.min(strip_rect.height());
+                let y = strip_rect.center().y - pill_h * 0.5;
+                let x = (start_rect.center().x - strip_rect.left() - pill_w * 0.5)
+                    .clamp(0.0, (strip_rect.width() - pill_w).max(0.0));
+                let pill_rect =
+                    Rect::from_min_size(pos2(strip_rect.left() + x, y), vec2(pill_w, pill_h));
+                let r = ui.interact(pill_rect, ui.id().with("effort-close-pill"), Sense::click());
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), tr("Close")));
+                let state = design::Interaction::sample(&r, t);
+                let radius = CornerRadius::same(design::shape::full(pill_h));
+                let p = ui.painter();
+                p.rect(
+                    pill_rect,
+                    radius,
+                    t.container,
+                    Stroke::new(1_f32, t.primary.gamma_multiply(0.55)),
+                    StrokeKind::Inside,
+                );
+                state.paint(p, pill_rect, radius, t.primary, t.primary);
+                p.text(
+                    pill_rect.left_center() + vec2(14., 0.),
+                    Align2::CENTER_CENTER,
+                    ic::BRAIN,
+                    design::symbol(16.),
+                    t.primary,
+                );
+                let shown = design::elide(p, level, font.clone(), (pill_w - 48.).max(0.));
+                p.text(
+                    pill_rect.left_center() + vec2(26., 0.),
+                    Align2::LEFT_CENTER,
+                    shown,
+                    font,
+                    t.text,
+                );
+                design::motion::chevron(
+                    p,
+                    pill_rect.right_center() - vec2(12., 0.),
+                    -1.0,
+                    t.primary,
+                );
+                if r.on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tr("Close"))
+                    .clicked()
+                {
+                    self.close_popover();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn panel_header(&mut self, ui: &mut Ui, panel: Panel, w: f32, two_col: bool) {
@@ -1956,7 +2109,7 @@ mod popover_tests {
             let ctx = Context::default();
             let (mut app, _peer) = test_app(&ctx);
             let screen = Rect::from_min_size(Pos2::ZERO, size);
-            let safe = screen.shrink(11.);
+            let safe = screen.shrink(9.);
 
             // Initial frame populates all three composer trigger anchors.
             run_frame(&ctx, &mut app, size, vec![]);
@@ -1969,7 +2122,6 @@ mod popover_tests {
             for (expected, anchor) in anchors {
                 click_pos(&ctx, &mut app, size, anchor.center());
                 assert_eq!(app.panel, Some(expected), "size={size:?}");
-                // Let the egui Area finish its first-frame sizing pass.
                 run_frame(&ctx, &mut app, size, vec![]);
                 let out = run_frame(&ctx, &mut app, size, vec![]);
                 assert!(
@@ -1984,24 +2136,30 @@ mod popover_tests {
                 )
                 .unwrap_or_else(|| panic!("missing elevated popover container for {expected:?}"));
                 assert!(
-                    rect.bottom() <= anchor.top() + 1.,
-                    "{expected:?} should sit above trigger: popover={rect:?}, anchor={anchor:?}"
+                    (rect.bottom() - anchor.bottom()).abs() <= 1. && rect.top() < anchor.top(),
+                    "{expected:?} should fuse to trigger bottom and expand upward: popover={rect:?}, anchor={anchor:?}"
                 );
                 assert!(
                     safe.contains_rect(rect),
                     "{expected:?} overflowed viewport {size:?}: popover={rect:?}, safe={safe:?}"
                 );
 
-                // Clicking the same trigger again toggles the popover closed.
-                click_pos(&ctx, &mut app, size, anchor.center());
+                // Clicking the fused close control in the bottom strip toggles the popover closed.
+                let close_pt = match expected {
+                    Panel::Models => pos2(rect.right() - 28., anchor.center().y),
+                    _ => anchor.center(),
+                };
+                click_pos(&ctx, &mut app, size, close_pt);
                 assert_eq!(
                     app.panel, None,
-                    "{expected:?} should toggle closed on re-click"
+                    "{expected:?} should toggle closed via fused bottom trigger"
                 );
                 assert!(
                     composer_has_or_queued_focus(&ctx, &app),
                     "closing {expected:?} should restore composer focus"
                 );
+                // Allow egui to retire the closed foreground Area layer before the next trigger click.
+                run_frame(&ctx, &mut app, size, vec![]);
             }
         }
     }

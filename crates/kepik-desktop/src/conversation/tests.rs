@@ -1288,3 +1288,114 @@ fn independent_or_distinct_failures_are_never_collapsed() {
         );
     }
 }
+
+#[test]
+fn superseded_errors_clear_on_retry_and_replay_identical_to_live() {
+    let events = [
+        json!({"event":"turn_start","turn_id":"t1"}),
+        json!({"event":"user","text":"First try"}),
+        json!({"event":"error","text":"Connection dropped","terminal":true}),
+        json!({"event":"turn_end","turn_id":"t1","reason":"error"}),
+        json!({"event":"turn_start","turn_id":"t2"}),
+        json!({"event":"assistant","text":"Recovered"}),
+        json!({"event":"turn_end","turn_id":"t2","reason":"done"}),
+    ];
+    let mut live = attached();
+    let mut history = Vec::new();
+    for (idx, mut row) in events.into_iter().enumerate() {
+        row["session"] = json!("project");
+        row["event_id"] = json!(format!("e_sup_{idx}"));
+        row["journal_n"] = json!(idx);
+        history.push(row.clone());
+        live.frame(&row);
+    }
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"replay":history}));
+
+    for c in [&live, &replay] {
+        assert_eq!(c.rows.len(), 3);
+        assert!(matches!(
+            &c.rows[1],
+            Row::Error {
+                text,
+                superseded: true,
+                ..
+            } if text == "Connection dropped"
+        ));
+        assert!(matches!(&c.rows[2], Row::Assistant(s) if s == "Recovered"));
+    }
+
+    // A non-terminal error inside a turn that subsequently closes with reason "done"
+    // is also marked superseded, and an otherwise empty session reports is_empty() == true.
+    let mut single = attached();
+    send(&mut single, "turn_start", json!({"turn_id":"only"}));
+    send(
+        &mut single,
+        "error",
+        json!({"text":"Transient glitch","terminal":false}),
+    );
+    assert!(!single.is_empty());
+    send(&mut single, "turn_end", json!({"reason":"done"}));
+    assert!(matches!(
+        &single.rows[..],
+        [Row::Error {
+            superseded: true,
+            ..
+        }]
+    ));
+    assert!(single.is_empty());
+}
+
+#[test]
+fn repeated_identical_pre_dispatch_failure_unsupersedes_and_increments_attempts() {
+    let events = [
+        json!({"event":"turn_start","turn_id":"t1"}),
+        json!({"event":"error","stage":"context_spine","classification":"engine","text":"projection failed"}),
+        json!({"event":"turn_end","turn_id":"t1","reason":"error"}),
+        json!({"event":"turn_start","turn_id":"t2","continued_from_turn":"t1"}),
+    ];
+    let mut live = attached();
+    let mut history = Vec::new();
+    for (idx, mut row) in events.into_iter().enumerate() {
+        row["session"] = json!("project");
+        row["event_id"] = json!(format!("e_unsup_{idx}"));
+        row["journal_n"] = json!(idx);
+        history.push(row.clone());
+        live.frame(&row);
+    }
+    // While the retry turn is active, the prior error is temporarily superseded.
+    assert!(matches!(
+        &live.rows[..],
+        [Row::Error {
+            attempts: 1,
+            superseded: true,
+            ..
+        }]
+    ));
+
+    let tail = [
+        json!({"event":"error","turn_id":"t2","stage":"context_spine","classification":"engine","text":"projection failed"}),
+        json!({"event":"turn_end","turn_id":"t2","reason":"error"}),
+    ];
+    for (offset, mut row) in tail.into_iter().enumerate() {
+        let idx = history.len();
+        row["session"] = json!("project");
+        row["event_id"] = json!(format!("e_unsup_{}", 4 + offset));
+        row["journal_n"] = json!(idx);
+        history.push(row.clone());
+        live.frame(&row);
+    }
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"replay":history}));
+
+    for c in [&live, &replay] {
+        assert!(matches!(
+            &c.rows[..],
+            [Row::Error {
+                attempts: 2,
+                superseded: false,
+                ..
+            }]
+        ));
+    }
+}

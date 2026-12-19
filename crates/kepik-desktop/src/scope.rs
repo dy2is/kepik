@@ -207,6 +207,23 @@ impl Desktop {
         self.online && !self.locked() && self.accounts.request.is_none()
     }
 
+    pub(super) fn can_switch_in_scope(&self) -> bool {
+        self.online && !self.controls_locked() && self.accounts.request.is_none()
+    }
+
+    pub(super) fn fresh_preserving_running(&mut self) {
+        if !self.can_switch_in_scope() || self.project.is_none() {
+            return;
+        }
+        if self.conversation.busy() && !self.session.is_empty() {
+            let prev = self.session.clone();
+            self.library.set_running(&prev, true);
+        }
+        let id = scratch_id();
+        self.activate_blank(&id, self.project.clone(), false);
+        self.refresh_sessions();
+    }
+
     pub(super) fn can_carry_draft(&self) -> bool {
         self.pending_override.is_none()
             && self.override_note_inflight.is_none()
@@ -274,6 +291,10 @@ impl Desktop {
         );
         self.threads.attached(&self.session);
         self.conversation.attach(snapshot);
+        if self.library.is_running(&self.session) != self.conversation.busy() {
+            let sid = self.session.clone();
+            self.library.set_running(&sid, self.conversation.busy());
+        }
         self.reconcile_follow_up(snapshot);
         self.review = if self.project.is_some() {
             review::Review::from_snapshot(snapshot)
@@ -400,12 +421,17 @@ impl Desktop {
             self.focus = true;
             return;
         }
-        if !self.can_navigate() || id.is_empty() {
+        if id.is_empty() {
             self.threads.expand_on_attach = None;
             self.library.reveal = None;
             return;
         }
         if root == self.project {
+            if !self.can_switch_in_scope() {
+                self.threads.expand_on_attach = None;
+                self.library.reveal = None;
+                return;
+            }
             self.panel = None;
             if id == self.session {
                 // Another window may have completed or edited the selected
@@ -416,11 +442,23 @@ impl Desktop {
                 } else {
                     self.focus = true;
                 }
-            } else if id.starts_with('@') {
-                self.activate_blank(id, root, false);
             } else {
-                self.attach(id);
+                if self.conversation.busy() && !self.session.is_empty() {
+                    let prev = self.session.clone();
+                    self.library.set_running(&prev, true);
+                }
+                if id.starts_with('@') {
+                    self.activate_blank(id, root, false);
+                    self.refresh_sessions();
+                } else {
+                    self.attach(id);
+                }
             }
+            return;
+        }
+        if !self.can_navigate() || self.library.has_running() {
+            self.threads.expand_on_attach = None;
+            self.library.reveal = None;
             return;
         }
         let plan = Proposal {

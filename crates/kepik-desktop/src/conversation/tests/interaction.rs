@@ -636,8 +636,34 @@ fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
     assert!(center(&idle, icon::COPY).is_none());
     let user = center(&idle, "First question").unwrap();
     let assistant = center(&idle, "First reply").unwrap();
+    let user_bubble = idle
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == theme.accent => Some(r.rect),
+            _ => None,
+        })
+        .expect("user bubble rect");
+    let assistant_top = idle
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == "First reply" => Some(t.pos.y),
+            _ => None,
+        })
+        .expect("assistant text top");
+    let resting_gap = assistant_top - user_bubble.bottom();
+    assert!(
+        (resting_gap - 10.).abs() < 1.5,
+        "resting gap should have 0px dead action bar space (~10px), got {resting_gap}"
+    );
+
     let (hover, _) = frame(user, None, true);
-    assert_eq!(center(&hover, "First reply"), Some(assistant));
+    let hovered_assistant = center(&hover, "First reply").unwrap();
+    assert!(
+        (hovered_assistant.y - (assistant.y + 36.)).abs() < 0.5,
+        "hovering user unfolds 34px bar + 2px gap: idle={assistant:?}, hover={hovered_assistant:?}"
+    );
     assert!(center(&hover, icon::GIT_BRANCH).is_none());
     let pencil = center(&hover, icon::PENCIL_SIMPLE).unwrap();
     let (over, _) = frame(pencil, None, true);
@@ -668,8 +694,59 @@ fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
     };
     assert_eq!(branch.turn, "t1");
     assert!(branch.draft.is_none());
-    assert!(center(&frame(away, None, true).0, icon::GIT_BRANCH).is_none());
+    let (folded, _) = frame(away, None, true);
+    assert!(center(&folded, icon::GIT_BRANCH).is_none());
+    assert_eq!(center(&folded, "First reply"), Some(assistant));
     assert!(center(&frame(user, None, false).0, icon::PENCIL_SIMPLE).is_none());
+
+    // With motion enabled, hovering unfolds smoothly through intermediate heights and folds back to 0px.
+    let motion_ctx = context();
+    let motion_theme = crate::design::Theme::new(Color32::BLUE, false, true);
+    let mut run_at = |time: f64, point: Pos2| {
+        motion_ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 400.))),
+                time: Some(time),
+                events: vec![Event::PointerMoved(point)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    c.show(ui, &motion_theme, true);
+                });
+            },
+        )
+    };
+    run_at(0.00, away);
+    let rest = run_at(0.016, away);
+    let rest_y = center(&rest, "First reply").unwrap().y;
+    run_at(0.032, user);
+    let mid = run_at(0.048, user);
+    let mid_y = center(&mid, "First reply").unwrap().y;
+    assert!(
+        mid_y > rest_y && mid_y < rest_y + 36.,
+        "expected intermediate unfold between {rest_y} and {}, got {mid_y}",
+        rest_y + 36.
+    );
+    let mut settled_y = mid_y;
+    for step in 4..=30 {
+        let out = run_at(step as f64 * 0.016, user);
+        settled_y = center(&out, "First reply").unwrap().y;
+    }
+    assert!(
+        (settled_y - (rest_y + 36.)).abs() < 0.5,
+        "expected settled unfold to 34px + gap, got {}",
+        settled_y - rest_y
+    );
+    let mut refold_y = settled_y;
+    for step in 31..=65 {
+        let out = run_at(step as f64 * 0.016, away);
+        refold_y = center(&out, "First reply").unwrap().y;
+    }
+    assert!(
+        (refold_y - rest_y).abs() < 0.5,
+        "expected bar to fold back to 0px at rest: rest={rest_y}, refold={refold_y}"
+    );
 }
 
 #[test]
@@ -1168,5 +1245,143 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
         Some(super::MessageAction::SwitchFullAccessAndApprove {
             gate_id: "g1".to_owned(),
         })
+    );
+}
+
+#[test]
+fn superseded_error_renders_nothing_live_and_on_replay() {
+    let ctx = context();
+    let events = [
+        json!({"event":"turn_start","turn_id":"t1"}),
+        json!({"event":"user","text":"Try once"}),
+        json!({"event":"error","text":"Connection dropped","terminal":true}),
+        json!({"event":"turn_end","turn_id":"t1","reason":"error"}),
+    ];
+    let mut live = attached();
+    let mut history = Vec::new();
+    for (idx, mut row) in events.into_iter().enumerate() {
+        row["session"] = json!("project");
+        row["event_id"] = json!(format!("e_ren_{idx}"));
+        row["journal_n"] = json!(idx);
+        history.push(row.clone());
+        live.frame(&row);
+    }
+    let before = show(&ctx, &mut live, 0.0, false, None);
+    assert!(painted(&before, "Connection dropped").is_some());
+
+    let recovery = [
+        json!({"event":"turn_start","turn_id":"t2"}),
+        json!({"event":"assistant","text":"Done"}),
+        json!({"event":"turn_end","turn_id":"t2","reason":"done"}),
+    ];
+    for (offset, mut row) in recovery.into_iter().enumerate() {
+        let idx = history.len();
+        row["session"] = json!("project");
+        row["event_id"] = json!(format!("e_ren_{}", 4 + offset));
+        row["journal_n"] = json!(idx);
+        history.push(row.clone());
+        live.frame(&row);
+    }
+
+    let after_live = show(&ctx, &mut live, 0.1, false, None);
+    assert!(painted(&after_live, "Connection dropped").is_none());
+    assert!(painted(&after_live, "Done").is_some());
+
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"replay":history}));
+    let after_replay = show(&ctx, &mut replay, 0.2, false, None);
+    assert!(painted(&after_replay, "Connection dropped").is_none());
+    assert!(painted(&after_replay, "Done").is_some());
+}
+
+#[test]
+fn user_tool_burst_assistant_vertical_spacing_is_balanced() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "user", json!({"text":"Check files"}));
+    for i in 0..2 {
+        let call_id = format!("r{i}");
+        send(
+            &mut c,
+            "tool",
+            json!({"call_id":call_id,"tool":"read","arguments":{"path":format!("src/f{i}.rs")}}),
+        );
+        send(
+            &mut c,
+            "result",
+            json!({"call_id":call_id,"tool":"read","status":"succeeded","executed":true}),
+        );
+    }
+    send(&mut c, "assistant", json!({"text":"All checked."}));
+    send(&mut c, "turn_end", json!({"reason":"done"}));
+
+    let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+    let mut render = |point: Pos2, click: Option<bool>| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 600.))),
+            events: vec![Event::PointerMoved(point)],
+            ..Default::default()
+        };
+        if let Some(pressed) = click {
+            input.events.push(Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                c.show(ui, &theme, true);
+            });
+        })
+    };
+    let away = pos2(5., 550.);
+    render(away, None);
+    let out = render(away, None);
+
+    let user_bubble = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == theme.accent => Some(r.rect),
+            _ => None,
+        })
+        .expect("user bubble");
+    let burst_label = format!("2 {} · 2 {}", crate::tr("steps"), crate::tr("reads"));
+    let burst_center = center(&out, &burst_label).expect("burst pill text");
+    let burst_pill = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r)
+                if r.fill == theme.container
+                    && r.rect.contains(burst_center)
+                    && (r.rect.height() - 40.).abs() < 0.5 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("burst pill rect");
+    let assistant_top = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == "All checked." => Some(t.pos.y),
+            _ => None,
+        })
+        .expect("assistant text");
+
+    let top_gap = burst_pill.top() - user_bubble.bottom();
+    let bottom_gap = assistant_top - burst_pill.bottom();
+    assert!(
+        (top_gap - 10.).abs() < 1.5 && (8.0..=13.0).contains(&bottom_gap),
+        "expected balanced ~10px / ~10px gaps, got top={top_gap}, bottom={bottom_gap}"
+    );
+    assert!(
+        (top_gap - bottom_gap).abs() <= 2.5,
+        "gaps should be symmetrical: top={top_gap}, bottom={bottom_gap}"
     );
 }

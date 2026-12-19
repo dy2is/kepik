@@ -62,6 +62,30 @@ impl Desktop {
     pub fn has_effort(&self) -> bool {
         self.effort.available(&self.session, &self.model)
     }
+    pub(crate) fn effort_label(&self) -> &'static str {
+        label(self.effort.state["effort"].as_str().unwrap_or_default())
+    }
+    fn effort_choice_ids(&self) -> Vec<&'static str> {
+        let Some(levels) = self.effort.state["levels"].as_array() else {
+            return vec![];
+        };
+        ["default", "off", "low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .filter(|id| matches!(*id, "default" | "off") || levels.iter().any(|v| v == *id))
+            .collect()
+    }
+    pub(crate) fn effort_menu_body_height(&self) -> f32 {
+        let err_h = if self.effort.error.is_empty() {
+            0.
+        } else {
+            22.
+        };
+        if self.effort.pending.is_some() || !self.has_effort() {
+            return 52. + err_h;
+        }
+        let n = self.effort_choice_ids().len().max(1) as f32;
+        n * 36. + (n - 1.) * design::shape::GAP + 16. + err_h
+    }
     pub fn effort_button(&mut self, ui: &mut Ui, compact: bool) {
         let level = label(self.effort.state["effort"].as_str().unwrap_or_default());
         let tip = format!("{} · {level}", tr("Reasoning effort"));
@@ -110,7 +134,13 @@ impl Desktop {
             self.popover_toggled = true;
         }
     }
+    pub fn effort_popover(&mut self, ui: &mut Ui) {
+        self.render_effort_options(ui, false, 36.);
+    }
     pub fn effort_options(&mut self, ui: &mut Ui) {
+        self.render_effort_options(ui, true, 48.);
+    }
+    fn render_effort_options(&mut self, ui: &mut Ui, show_subtitle: bool, row_height: f32) {
         let t = self.theme;
         if !self.effort.error.is_empty() {
             ui.colored_label(t.error, &self.effort.error);
@@ -131,20 +161,18 @@ impl Desktop {
             );
             return;
         }
-        panels::subtitle(
-            ui,
-            t,
-            tr("Applies to this conversation. Higher levels may increase time and cost."),
-        );
+        if show_subtitle {
+            panels::subtitle(
+                ui,
+                t,
+                tr("Applies to this conversation. Higher levels may increase time and cost."),
+            );
+        }
         let current = self.effort.state["override"].as_str().unwrap_or("default");
         let mut next = None;
+        let choices = self.effort_choice_ids();
         ui.add_enabled_ui(self.online && !self.locked(), |ui| {
-            let levels = self.effort.state["levels"].as_array().unwrap();
-            let choices = ["default", "off", "low", "medium", "high", "xhigh", "max"]
-                .into_iter()
-                .filter(|id| matches!(*id, "default" | "off") || levels.iter().any(|v| v == *id))
-                .collect::<Vec<_>>();
-            next = effort_choices(ui, t, &choices, current);
+            next = effort_choices(ui, t, &choices, current, row_height);
         });
         if let Some(id) = next {
             self.effort.pending =
@@ -157,18 +185,22 @@ fn effort_choices<'a>(
     t: Theme,
     choices: &[&'a str],
     current: &str,
+    row_height: f32,
 ) -> Option<&'a str> {
     let mut next = None;
+    let compact = row_height < 42.;
     ui.spacing_mut().item_spacing.y = design::shape::GAP;
     for (i, &id) in choices.iter().enumerate() {
         let selected = id == current;
         let (surface, ink) = if selected {
             (t.accent, t.on_accent)
+        } else if compact {
+            (Color32::TRANSPARENT, t.text)
         } else {
             (t.base, t.text)
         };
         let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+            ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::RadioButton,
@@ -182,20 +214,34 @@ fn effort_choices<'a>(
         }
         let state = design::Interaction::sample(&response, t);
         let radius = if selected {
-            CornerRadius::same(design::shape::LARGE)
+            CornerRadius::same(if compact {
+                design::shape::MEDIUM
+            } else {
+                design::shape::LARGE
+            })
+        } else if compact {
+            CornerRadius::same(design::shape::MEDIUM)
         } else {
             state.list_radius(i == 0, i + 1 == choices.len())
         };
         let p = ui.painter();
-        p.rect_filled(rect, radius, surface);
+        if surface != Color32::TRANSPARENT {
+            p.rect_filled(rect, radius, surface);
+        }
         state.paint(p, rect, radius, ink, if selected { ink } else { t.primary });
-        let font = if selected {
+        let font = if compact {
+            if selected {
+                design::type_scale::emphasized(design::type_scale::label_large())
+            } else {
+                design::type_scale::label_large()
+            }
+        } else if selected {
             design::type_scale::title_medium()
         } else {
             design::type_scale::body_large()
         };
         p.text(
-            rect.left_center() + vec2(16., 0.),
+            rect.left_center() + vec2(if compact { 12. } else { 16. }, 0.),
             Align2::LEFT_CENTER,
             label(id),
             font,
@@ -203,10 +249,10 @@ fn effort_choices<'a>(
         );
         if selected {
             p.text(
-                rect.right_center() - vec2(24., 0.),
+                rect.right_center() - vec2(if compact { 16. } else { 24. }, 0.),
                 Align2::CENTER_CENTER,
                 ic::CHECK,
-                design::symbol(20.),
+                design::symbol(if compact { 18. } else { 20. }),
                 ink,
             );
         }

@@ -4,6 +4,7 @@ use chrono::{DateTime, Local};
 use design::{icons as ic, shape, type_scale, Interaction};
 use kepik_types::search::Query;
 use std::path::Path;
+use std::time::Duration;
 
 mod excerpt;
 #[cfg(test)]
@@ -172,6 +173,7 @@ impl Desktop {
         rect: Rect,
         active: bool,
         selected: bool,
+        can_switch_row: bool,
     ) -> bool {
         let t = self.theme;
         let expanded = active && self.threads.expanded;
@@ -181,7 +183,7 @@ impl Desktop {
             tr("Show sub-agents")
         };
         let hit = Rect::from_min_size(rect.left_top(), vec2(48., rect.height()));
-        let enabled = active || self.can_navigate();
+        let enabled = active || can_switch_row;
         let r = ui.interact(hit, id.with("agents"), Sense::click());
         r.widget_info(|| {
             WidgetInfo::selected(WidgetType::Button, r.enabled() && enabled, expanded, tip)
@@ -216,7 +218,33 @@ impl Desktop {
             && enabled
     }
 
+    fn poll_running_library(&mut self, ctx: &Context) {
+        if !self.online
+            || self.library.metadata.is_some()
+            || !self.library.has_background_running(&self.session)
+        {
+            self.library.running_poll_at = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        match self.library.running_poll_at {
+            None => {
+                self.library.running_poll_at = Some(now);
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
+            Some(last) if now - last >= 2.0 => {
+                self.library.running_poll_at = Some(now);
+                self.refresh_sessions();
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
+            Some(last) => {
+                ctx.request_repaint_after(Duration::from_secs_f64((2.0 - (now - last)).max(0.1)));
+            }
+        }
+    }
+
     pub(super) fn rows(&mut self, ui: &mut Ui, full: bool, max_height: f32) {
+        self.poll_running_library(ui.ctx());
         let t = self.theme;
         let sidebar_filter = if full {
             ""
@@ -248,7 +276,6 @@ impl Desktop {
         let mut pick = None;
         let mut expand = false;
         let mut child = None;
-        let can_switch = self.can_navigate();
         let mut previous = None;
         let plain = Query::default();
         let query = if full {
@@ -300,7 +327,8 @@ impl Desktop {
                 }
                 // Visible rows and one neighbor on each side get hit targets.
                 let chosen = row.id == self.session;
-                let can_open = can_switch || self.return_to_root(row);
+                let can_open = self.can_open_row(row);
+                let is_running = row.running || (chosen && self.conversation.busy());
                 let children = if chosen {
                     !self.conversation.agents().is_empty()
                 } else {
@@ -339,6 +367,10 @@ impl Desktop {
                 }
                 let data = details(row, full);
                 let mut label = tooltip(row, &data);
+                if is_running {
+                    label.push('\n');
+                    label.push_str(tr("Running"));
+                }
                 if !can_open {
                     label.push('\n');
                     label.push_str(self.navigation_hint());
@@ -398,8 +430,19 @@ impl Desktop {
                     );
                 }
                 let right_pad = if show_more { 4. } else { 12. };
-                let content =
-                    Rect::from_min_max(r.min + vec2(50., 0.), hit.max - vec2(right_pad, 0.));
+                let running_pad = if is_running { 22. } else { 0. };
+                let content = Rect::from_min_max(
+                    r.min + vec2(50., 0.),
+                    pos2(
+                        (hit.max.x - right_pad - running_pad).max(r.min.x + 50.),
+                        hit.max.y,
+                    ),
+                );
+                if is_running && ui.is_rect_visible(r) {
+                    let center = pos2(hit.max.x - right_pad - 7., r.top() + line);
+                    let ink = if selected { t.on_accent } else { t.primary };
+                    paint_running_indicator(ui, t.motion, center, ink);
+                }
                 let snippet = row.snippet.as_deref().filter(|_| full);
                 let mut y = match (data.is_empty(), snippet) {
                     (false, Some(_)) => 22.,
@@ -453,7 +496,7 @@ impl Desktop {
                 if can_open && response.clicked() {
                     pick = Some(i);
                 }
-                if children && self.agent_disclosure(ui, id, r, chosen, selected) {
+                if children && self.agent_disclosure(ui, id, r, chosen, selected, can_open) {
                     if chosen {
                         self.threads.expanded = !self.threads.expanded;
                     } else {
@@ -498,4 +541,37 @@ impl Desktop {
             }
         }
     }
+}
+
+fn paint_running_indicator(ui: &Ui, motion: bool, center: Pos2, ink: Color32) {
+    let p = ui.painter();
+    if !motion {
+        p.circle_stroke(center, 5.5, Stroke::new(1.5_f32, ink.gamma_multiply(0.55)));
+        p.circle_filled(center, 2.5, ink);
+        return;
+    }
+    ui.ctx().request_repaint();
+    let time = ui.input(|i| i.time);
+    let spin = (time * 3.2).rem_euclid(std::f64::consts::TAU) as f32;
+    let sweep_wave = 0.5 - 0.5 * (time * 2.4).cos() as f32;
+    let span = egui::lerp(0.9..=4.2, sweep_wave);
+    let start = spin + egui::lerp(0.0..=1.1, sweep_wave);
+
+    p.circle_stroke(center, 5.6, Stroke::new(1.2_f32, ink.gamma_multiply(0.18)));
+
+    const STEPS: usize = 20;
+    let radius = 5.6;
+    let points: Vec<Pos2> = (0..=STEPS)
+        .map(|step| {
+            let angle = start + span * (step as f32 / STEPS as f32);
+            center + Vec2::angled(angle) * radius
+        })
+        .collect();
+    if let (Some(&head), Some(&tail)) = (points.first(), points.last()) {
+        p.add(Shape::line(points, Stroke::new(1.9_f32, ink)));
+        p.circle_filled(head, 0.95, ink);
+        p.circle_filled(tail, 0.95, ink);
+    }
+    let core = 2.0 + 0.55 * (time * 4.5).sin() as f32;
+    p.circle_filled(center, core, ink);
 }

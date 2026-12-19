@@ -723,7 +723,8 @@ impl Desktop {
             pos2(r.right() - 10., r.bottom()),
         );
         area(ui, "composer_footer", inner, |ui| {
-            let can_change = self.online && !self.locked() && self.accounts.request.is_none();
+            let can_change =
+                self.online && !self.controls_locked() && self.accounts.request.is_none();
             let slider_rect = ui
                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_enabled_ui(can_change, |ui| self.permission_selector(ui, narrow))
@@ -804,8 +805,9 @@ impl Desktop {
         let reserve =
             if configured { 176. } else { 216. } + if self.has_effort() { 44. } else { 0. };
         let max_w = (ui.available_width() - reserve).clamp(height, 168.);
+        let can_attach = self.online && !self.controls_locked() && self.accounts.request.is_none();
         let action = ui
-            .add_enabled_ui(self.can_navigate(), |ui| {
+            .add_enabled_ui(can_attach, |ui| {
                 if self.explicit_project().is_some() && max_w >= 96. {
                     let font = type_scale::emphasized(type_scale::label_large());
                     let natural = ui
@@ -1009,7 +1011,7 @@ impl Desktop {
                     } else {
                         0.
                     };
-                    let right_reserve = if busy { 104. } else { 54. };
+                    let right_reserve = 54.;
                     let model_max = (room - right_reserve - effort_reserve).clamp(84., 340.);
                     self.model_button(ui, model_max);
                     if self.has_effort() {
@@ -1019,43 +1021,113 @@ impl Desktop {
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if busy {
-                        ui.add_enabled_ui(!self.stopping && self.online, |ui| {
-                            let tip = if self.stopping {
+                    #[derive(Clone, Copy, PartialEq, Eq)]
+                    enum ComposerAction {
+                        Play,
+                        Stop,
+                        Send,
+                    }
+                    let draft_empty = self.draft.trim().is_empty();
+                    let mode = if self.play_target().is_some() && draft_empty && !busy {
+                        ComposerAction::Play
+                    } else if busy && draft_empty {
+                        ComposerAction::Stop
+                    } else {
+                        ComposerAction::Send
+                    };
+                    let enabled = match mode {
+                        ComposerAction::Stop => !self.stopping && self.online,
+                        ComposerAction::Play | ComposerAction::Send => self.ready_to_send(),
+                    };
+                    let tip = match mode {
+                        ComposerAction::Stop => {
+                            if self.stopping {
                                 tr("Stopping…")
                             } else {
                                 tr("Stop this turn")
-                            };
-                            if icon_button(ui, t, ic::STOP, tip, Kind::Stop, Vec2::splat(44.))
-                                .clicked()
-                            {
-                                self.stop();
                             }
-                        });
-                    }
-                    let ready = self.ready_to_send();
-                    ui.add_enabled_ui(ready, |ui| {
-                        let play = self.play_target().is_some();
-                        let tip = if play {
-                            tr("Resume this turn")
-                        } else if busy {
-                            tr("Send without stopping")
-                        } else if keys.ctrl_enter {
-                            tr("Ctrl + Enter to send")
-                        } else {
-                            tr("Send message   Enter")
-                        };
-                        if icon_button(
-                            ui,
-                            t,
-                            if play { "▶" } else { ic::ARROW_UP },
-                            tip,
-                            Kind::Primary,
-                            Vec2::splat(44.),
-                        )
-                        .clicked()
+                        }
+                        ComposerAction::Play => tr("Resume this turn"),
+                        ComposerAction::Send if busy => tr("Send without stopping"),
+                        ComposerAction::Send if keys.ctrl_enter => tr("Ctrl + Enter to send"),
+                        ComposerAction::Send => tr("Send message   Enter"),
+                    };
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let size = Vec2::splat(44.);
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        let action_id = Id::new("composer-primary-action");
+                        let r = ui.interact(rect, action_id, Sense::click());
+                        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), tip));
+                        ui.ctx()
+                            .accesskit_node_builder(r.id, |node| node.set_label(tip));
+                        let state = Interaction::sample(&r, t);
+                        let stop_k = Spring::FastSpatial.sample(
+                            ui.ctx(),
+                            action_id.with("stop-shape"),
+                            mode == ComposerAction::Stop,
+                            t.motion,
+                        );
+                        let stop_color_k = Spring::FastEffects.sample(
+                            ui.ctx(),
+                            action_id.with("stop-color"),
+                            mode == ComposerAction::Stop,
+                            t.motion,
+                        );
+                        let active_k = Spring::FastEffects.sample(
+                            ui.ctx(),
+                            action_id.with("active"),
+                            enabled,
+                            t.motion,
+                        );
+                        let pill_r = lerp(22.0_f32..=8.0, state.press);
+                        let stop_r = lerp(16.0_f32..=22.0, state.press);
+                        let radius = CornerRadius::same(
+                            lerp(pill_r..=stop_r, stop_k).clamp(8., 22.).round() as u8,
+                        );
+                        let active_fill = t.primary.lerp_to_gamma(t.accent, stop_color_k);
+                        let active_ink = t.on_primary.lerp_to_gamma(t.on_accent, stop_color_k);
+                        let fill = t.high.lerp_to_gamma(active_fill, active_k);
+                        let ink = t.muted.lerp_to_gamma(active_ink, active_k);
+                        let focus = if enabled { active_ink } else { t.primary };
+                        let p = ui.painter();
+                        p.rect_filled(rect, radius, fill);
+                        state.paint(p, rect, radius, ink, focus);
+                        match mode {
+                            ComposerAction::Play => {
+                                let poly_r = rect.width().min(rect.height()) * 0.24;
+                                p.add(Shape::convex_polygon(
+                                    design::rounded_play_polygon(rect.center(), poly_r),
+                                    ink,
+                                    Stroke::NONE,
+                                ));
+                            }
+                            ComposerAction::Stop => {
+                                p.text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    ic::STOP,
+                                    design::filled_symbol(26.),
+                                    ink,
+                                );
+                            }
+                            ComposerAction::Send => {
+                                p.text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    ic::ARROW_UP,
+                                    design::symbol(24.),
+                                    ink,
+                                );
+                            }
+                        }
+                        if r.on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tip)
+                            .clicked()
                         {
-                            send = true;
+                            match mode {
+                                ComposerAction::Stop => self.stop(),
+                                ComposerAction::Play | ComposerAction::Send => send = true,
+                            }
                         }
                     });
                 });
@@ -1411,7 +1483,15 @@ fn subagent_inspection_uses_side_sheet_on_wide_and_breadcrumb_on_compact() {
         "Oak heading should appear in trailing side sheet"
     );
     assert!(find_text(&out, ic::X).is_some());
+    assert!(find_text(&out, ic::ARROW_UP).is_some());
+    assert!(find_text(&out, ic::STOP).is_none());
+
+    // Clearing the draft while busy morphs the single composer action into Stop.
+    app.draft.clear();
+    let out = render(&mut app, 1040., vec![]);
     assert!(find_text(&out, ic::STOP).is_some());
+    assert!(find_text(&out, ic::ARROW_UP).is_none());
+    app.draft = "keep drafting".into();
 
     // Compact viewport (< 840px): full-pane view with clickable breadcrumb & pinned Stop.
     app.model_anchor = None;
