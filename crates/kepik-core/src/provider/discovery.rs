@@ -22,6 +22,7 @@ pub enum CatalogSource {
 pub struct DiscoveredModels {
     pub models: Vec<Value>,
     pub partial: bool,
+    pub detail_endpoint_unsupported: bool,
 }
 
 impl ProviderClient {
@@ -35,11 +36,22 @@ impl ProviderClient {
     }
 
     /// The caller scopes previous details to the same destination, account
-    /// and catalog format. Only explicit detail mode issues per-ID GETs.
+    /// and catalog format. Standard and Detailed modes both perform bounded
+    /// per-ID enrichment unless `detail_endpoint_unsupported` is already known.
     pub async fn discover_chat_models(
         &self,
         source: CatalogSource,
         previous: &[Value],
+    ) -> Result<DiscoveredModels, ProviderError> {
+        self.discover_chat_models_cached(source, previous, false)
+            .await
+    }
+
+    pub async fn discover_chat_models_cached(
+        &self,
+        source: CatalogSource,
+        previous: &[Value],
+        detail_endpoint_unsupported: bool,
     ) -> Result<DiscoveredModels, ProviderError> {
         if self.protocol != Some(ProviderProtocol::OpenAi) {
             return Err(ProviderError::Configuration(
@@ -65,7 +77,10 @@ impl ProviderClient {
             url.query_pairs_mut()
                 .append_pair("output_modalities", "all");
         }
-        let mut result = DiscoveredModels::default();
+        let mut result = DiscoveredModels {
+            detail_endpoint_unsupported,
+            ..Default::default()
+        };
         let mut remaining = MAX_MODEL_CATALOG_BYTES;
         let mut seen = BTreeSet::new();
         let mut cursors = BTreeSet::new();
@@ -141,20 +156,18 @@ impl ProviderClient {
                     } else {
                         result.partial = true;
                     }
-                } else if source == CatalogSource::Detailed && needs_details(&model) {
+                } else if matches!(source, CatalogSource::Standard | CatalogSource::Detailed)
+                    && needs_details(&model)
+                {
                     // Auto-refresh requests details only for unseen IDs.
                     if let Some(old) = cached.get(id).filter(|m| m["detail_checked"] == true) {
                         merge_missing(&mut model, old);
-                        result.partial |= model["detail_failed"] == true;
-                    } else if details.len() < MAX_DETAILS
+                    } else if !detail_endpoint_unsupported
+                        && details.len() < MAX_DETAILS
                         && !matches!(id, "." | "..")
                         && !id.contains('\\')
                     {
-                        model["detail_checked"] = Value::Bool(true);
-                        model["detail_failed"] = Value::Bool(true);
                         details.push((result.models.len(), id.to_owned(), None));
-                    } else {
-                        result.partial = true;
                     }
                 }
                 result.models.push(model);
@@ -171,23 +184,16 @@ impl ProviderClient {
                 }
             }
         }
-        if !details.is_empty() {
+        if !details.is_empty() && source == CatalogSource::Ollama {
             let show = root.map(|base| format!("{base}/api/show"));
             // Metadata only. Bound concurrent local work, time and the bytes
             // consumed across all tag lookups, including chunked responses.
             let requests = futures_util::stream::iter(details)
                 .map(|(index, id, digest)| {
-                    let request = if source == CatalogSource::Ollama {
-                        self.client
-                            .post(show.as_deref().expect("checked Ollama base"))
-                            .json(&serde_json::json!({"model":id}))
-                    } else {
-                        let mut target = url.clone();
-                        target.set_query(None);
-                        // Encode each opaque ID as exactly one segment.
-                        target.path_segments_mut().expect("HTTP base").push(&id);
-                        self.client.get(target)
-                    };
+                    let request = self
+                        .client
+                        .post(show.as_deref().expect("checked Ollama base"))
+                        .json(&serde_json::json!({"model":id}));
                     async move {
                         let mut budget = 512 * 1024;
                         let data = self.catalog_json(request, &mut budget).await;
@@ -200,14 +206,17 @@ impl ProviderClient {
                 match tokio::time::timeout_at(deadline, requests.next()).await {
                     Ok(Some((i, id, digest, data, used))) => {
                         remaining = remaining.saturating_sub(used);
-                        if let Some(raw) = data.ok().filter(|v| {
-                            v.is_object()
-                                && v["error"].is_null()
-                                && (source == CatalogSource::Ollama || v["id"] == id)
-                        }) {
+                        if let Some(raw) =
+                            data.ok().filter(|v| v.is_object() && v["error"].is_null())
+                        {
                             let mut entry = describe(&id, &raw, &self.api_key, source);
                             if let Some(d) = digest {
                                 entry["digest"] = Value::String(d);
+                            }
+                            if ollama_num_ctx(&raw).is_some() {
+                                if let Some(ctx) = entry.get("context_length").cloned() {
+                                    result.models[i]["context_length"] = ctx;
+                                }
                             }
                             merge_missing(&mut result.models[i], &entry);
                             if let Some(m) = result.models[i].as_object_mut() {
@@ -225,6 +234,94 @@ impl ProviderClient {
                 }
             }
             result.partial |= remaining == 0;
+        } else if !details.is_empty() {
+            let fetch_detail = |id: String| {
+                let mut target = url.clone();
+                target.set_query(None);
+                // Encode each opaque ID as exactly one segment.
+                target.path_segments_mut().expect("HTTP base").push(&id);
+                let request = self.client.get(target);
+                async move {
+                    let mut budget = 512 * 1024;
+                    let data = self.catalog_json(request, &mut budget).await;
+                    (data, 512 * 1024 - budget)
+                }
+            };
+            let mut idx = 0;
+            let mut saw_success = false;
+            let mut consecutive_failures = 0usize;
+            while idx < details.len() && !saw_success && remaining > 0 {
+                let (i, ref id, _) = details[idx];
+                idx += 1;
+                let Ok((data, used)) =
+                    tokio::time::timeout_at(deadline, fetch_detail(id.clone())).await
+                else {
+                    idx = details.len();
+                    break;
+                };
+                remaining = remaining.saturating_sub(used);
+                match data {
+                    Ok(raw) if raw.is_object() && raw["error"].is_null() && raw["id"] == *id => {
+                        saw_success = true;
+                        let entry = describe(id, &raw, &self.api_key, source);
+                        merge_missing(&mut result.models[i], &entry);
+                        result.models[i]["detail_checked"] = Value::Bool(true);
+                        if let Some(m) = result.models[i].as_object_mut() {
+                            m.remove("detail_failed");
+                        }
+                    }
+                    Err(ProviderError::Http {
+                        status: 404 | 405 | 501,
+                        ..
+                    }) => {
+                        result.detail_endpoint_unsupported = true;
+                        idx = details.len();
+                        break;
+                    }
+                    _ => {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= 3 {
+                            result.detail_endpoint_unsupported = true;
+                            idx = details.len();
+                            break;
+                        }
+                    }
+                }
+            }
+            if saw_success && idx < details.len() && remaining > 0 {
+                let requests = futures_util::stream::iter(details.into_iter().skip(idx))
+                    .map(|(index, id, _)| {
+                        let fut = fetch_detail(id.clone());
+                        async move {
+                            let (data, used) = fut.await;
+                            (index, id, data, used)
+                        }
+                    })
+                    .buffer_unordered(3);
+                futures_util::pin_mut!(requests);
+                while remaining > 0 {
+                    match tokio::time::timeout_at(deadline, requests.next()).await {
+                        Ok(Some((i, id, data, used))) => {
+                            remaining = remaining.saturating_sub(used);
+                            if let Some(raw) = data
+                                .ok()
+                                .filter(|v| v.is_object() && v["error"].is_null() && v["id"] == id)
+                            {
+                                let entry = describe(&id, &raw, &self.api_key, source);
+                                merge_missing(&mut result.models[i], &entry);
+                                result.models[i]["detail_checked"] = Value::Bool(true);
+                                if let Some(m) = result.models[i].as_object_mut() {
+                                    m.remove("detail_failed");
+                                }
+                            } else {
+                                result.models[i]["detail_checked"] = Value::Bool(true);
+                                result.models[i]["detail_failed"] = Value::Bool(true);
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
         }
         Ok(result)
     }
@@ -267,10 +364,11 @@ impl ProviderClient {
 }
 
 fn needs_details(row: &Value) -> bool {
-    row["context_length"].is_null()
-        || ["vision", "audio", "video", "input_modalities"]
-            .iter()
-            .all(|field| row[*field].is_null())
+    row["chat"] != false
+        && (row["context_length"].is_null()
+            || ["vision", "audio", "video", "input_modalities"]
+                .iter()
+                .all(|field| row[*field].is_null()))
 }
 
 fn merge_missing(row: &mut Value, details: &Value) {
@@ -360,21 +458,25 @@ fn valid_text(value: &str, max: usize, key: &str) -> bool {
         && !value.chars().any(|c| matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
+fn normalize_modality(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "text" => "text",
+        "image" | "images" | "vision" => "image",
+        "video" | "videos" => "video",
+        "audio" | "speech" => "audio",
+        "file" | "files" | "document" | "documents" => "file",
+        "pdf" => "pdf",
+        "embedding" | "embeddings" => "embedding",
+        "decision" | "decisions" => "decision",
+        _ => "other",
+    }
+}
+
 fn modalities(raw: &Value) -> Option<Vec<&'static str>> {
     let list = raw.as_array().filter(|v| !v.is_empty())?;
     let mut result = Vec::new();
     for item in list {
-        let value = match item.as_str()?.to_ascii_lowercase().as_str() {
-            "text" => "text",
-            "image" | "images" | "vision" => "image",
-            "video" => "video",
-            "audio" | "speech" => "audio",
-            "file" | "document" => "file",
-            "pdf" => "pdf",
-            "embedding" | "embeddings" => "embedding",
-            "decision" | "decisions" => "decision",
-            _ => "other",
-        };
+        let value = normalize_modality(item.as_str()?);
         if !result.contains(&value) {
             result.push(value);
         }
@@ -382,18 +484,175 @@ fn modalities(raw: &Value) -> Option<Vec<&'static str>> {
     Some(result)
 }
 
-fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
-    let mut entry = serde_json::json!({"id":id});
-    let caps = &raw["capabilities"];
-    let arch = &raw["architecture"];
+fn parse_modality_pair(raw: &Value) -> (Option<Vec<&'static str>>, Option<Vec<&'static str>>) {
+    let Some((lhs, rhs)) = raw.as_str().and_then(|s| s.split_once("->")) else {
+        return (None, None);
+    };
+    let parse_side = |side: &str| -> Option<Vec<&'static str>> {
+        let mut result = Vec::new();
+        for part in side.split(['+', ',']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let value = normalize_modality(trimmed);
+            if !result.contains(&value) {
+                result.push(value);
+            }
+        }
+        (!result.is_empty()).then_some(result)
+    };
+    (parse_side(lhs), parse_side(rhs))
+}
+
+fn ollama_num_ctx(raw: &Value) -> Option<u64> {
+    raw["parameters"].as_str()?.lines().rev().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        (parts.next()? == "num_ctx")
+            .then(|| parts.next()?.parse::<u64>().ok())
+            .flatten()
+            .filter(|n| *n > 0)
+    })
+}
+
+pub(super) struct ExtractedLimits {
+    pub context_length: Option<u64>,
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ExtractedLimits {
     let info = &raw["model_info"];
     let top = &raw["top_provider"];
     let limit = &raw["limit"];
+    let limits = &raw["limits"];
+    let metadata = &raw["metadata"];
+    let meta = &raw["meta"];
+    let trained = info["general.architecture"]
+        .as_str()
+        .filter(|a| a.len() <= 64)
+        .and_then(|a| info.get(format!("{a}.context_length")));
+    let number = |list: &[&Value]| list.iter().find_map(|v| positive_limit(Some(v)));
+
+    let max_input_tokens = number(&[
+        &raw["max_input_tokens"],
+        &raw["maxInputTokens"],
+        &raw["input_token_limit"],
+        &raw["inputTokenLimit"],
+        &raw["max_prompt_tokens"],
+        &raw["prompt_token_limit"],
+        &info["max_input_tokens"],
+        &limit["input"],
+        &limit["max_input_tokens"],
+        &limit["input_tokens"],
+        &limits["input"],
+        &limits["max_input_tokens"],
+        &limits["input_tokens"],
+        &top["max_input_tokens"],
+        &metadata["max_input_tokens"],
+    ]);
+
+    let explicit_output = number(&[
+        &raw["max_output_tokens"],
+        &raw["maxOutputTokens"],
+        &raw["max_completion_tokens"],
+        &raw["maxCompletionTokens"],
+        &raw["output_token_limit"],
+        &raw["outputTokenLimit"],
+        &raw["max_new_tokens"],
+        &info["max_output_tokens"],
+        &limit["output"],
+        &limit["max_output_tokens"],
+        &limit["max_completion_tokens"],
+        &limits["output"],
+        &limits["max_output_tokens"],
+        &limits["max_completion_tokens"],
+        &top["max_completion_tokens"],
+        &top["max_output_tokens"],
+        &metadata["max_output_tokens"],
+        &raw["max_tokens"],
+        &info["max_tokens"],
+        &top["max_tokens"],
+    ]);
+
+    let explicit_context = ollama_parameters
+        .then(|| ollama_num_ctx(raw))
+        .flatten()
+        .or_else(|| {
+            number(&[
+                &raw["context_length"],
+                &raw["contextLength"],
+                &raw["context_window"],
+                &raw["contextWindow"],
+                &raw["max_context_length"],
+                &raw["maxContextLength"],
+                &raw["max_model_len"],
+                &raw["maxModelLen"],
+                &raw["max_context_window"],
+                &raw["context"],
+                &limit["context"],
+                &limit["context_length"],
+                &limit["context_window"],
+                &limits["context"],
+                &limits["context_length"],
+                &limits["context_window"],
+                &info["context_window"],
+                &info["context_length"],
+                &top["context_length"],
+                &top["context_window"],
+                &metadata["context_length"],
+                &metadata["context_window"],
+                &meta["n_ctx_train"],
+                &raw["n_ctx_train"],
+                &raw["n_ctx"],
+                &meta["n_ctx"],
+                &raw["ctx_len"],
+                &raw["max_seq_len"],
+                &raw["max_sequence_length"],
+                &raw["max_position_embeddings"],
+                &raw["max_total_tokens"],
+                &info["n_ctx_train"],
+                &info["n_ctx"],
+                &info["max_seq_len"],
+                &info["max_position_embeddings"],
+            ])
+        })
+        .or_else(|| positive_limit(trained));
+
+    let metadata_max_tokens = positive_limit(metadata.get("max_tokens"));
+    let used_metadata_max_as_context = explicit_context.is_none()
+        && metadata_max_tokens.is_some_and(|candidate| match explicit_output {
+            Some(out) => candidate > out && candidate >= 4096,
+            None => candidate >= 32768,
+        });
+    let context_length =
+        explicit_context.or_else(|| used_metadata_max_as_context.then_some(metadata_max_tokens?));
+    let max_output_tokens = explicit_output.or_else(|| {
+        (!used_metadata_max_as_context)
+            .then_some(metadata_max_tokens)
+            .flatten()
+    });
+
+    ExtractedLimits {
+        context_length,
+        max_input_tokens,
+        max_output_tokens,
+    }
+}
+
+fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
+    let mut entry = serde_json::json!({"id":id});
+    let caps = &raw["capabilities"];
+    let features = &raw["features"];
+    let arch = &raw["architecture"];
+    let info = &raw["model_info"];
     if let Some(name) = [
         &raw["display_name"],
         &raw["displayName"],
         &raw["label"],
+        &raw["title"],
         &raw["name"],
+        &raw["model_name"],
     ]
     .into_iter()
     .filter_map(Value::as_str)
@@ -401,61 +660,30 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
     {
         entry["label"] = Value::String(name.into());
     }
-    let trained = info["general.architecture"]
-        .as_str()
-        .filter(|a| a.len() <= 64)
-        .and_then(|a| info.get(format!("{a}.context_length")));
-    let number = |list: &[&Value]| list.iter().find_map(|v| positive_limit(Some(v)));
+    let extracted = extract_limits(raw, source == CatalogSource::Ollama);
     for (field, value) in [
-        (
-            "context_length",
-            number(&[
-                &raw["context_length"],
-                &raw["context_window"],
-                &raw["max_context_length"],
-                &raw["max_model_len"],
-                &raw["max_context_window"],
-                &limit["context"],
-                &info["context_window"],
-                &top["context_length"],
-            ])
-            .or_else(|| positive_limit(trained)),
-        ),
-        (
-            "max_input_tokens",
-            number(&[
-                &raw["max_input_tokens"],
-                &raw["input_token_limit"],
-                &raw["inputTokenLimit"],
-                &info["max_input_tokens"],
-                &limit["input"],
-            ]),
-        ),
-        (
-            "max_output_tokens",
-            number(&[
-                &raw["max_output_tokens"],
-                &raw["max_completion_tokens"],
-                &raw["output_token_limit"],
-                &raw["outputTokenLimit"],
-                &info["max_output_tokens"],
-                &limit["output"],
-                &top["max_completion_tokens"],
-            ]),
-        ),
+        ("context_length", extracted.context_length),
+        ("max_input_tokens", extracted.max_input_tokens),
+        ("max_output_tokens", extracted.max_output_tokens),
     ] {
         if let Some(value) = value {
             entry[field] = value.into();
         }
     }
-    let inputs = [
+    let (fallback_in, fallback_out) = [&arch["modality"], &raw["modality"]]
+        .into_iter()
+        .map(parse_modality_pair)
+        .find(|(i, o)| i.is_some() || o.is_some())
+        .unwrap_or((None, None));
+    let mut inputs = [
         &arch["input_modalities"],
         &raw["input_modalities"],
         &raw["inputModalities"],
         &raw["modalities"]["input"],
     ]
     .into_iter()
-    .find_map(modalities);
+    .find_map(modalities)
+    .or(fallback_in);
     let outputs = [
         &arch["output_modalities"],
         &raw["output_modalities"],
@@ -463,7 +691,8 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
         &raw["modalities"]["output"],
     ]
     .into_iter()
-    .find_map(modalities);
+    .find_map(modalities)
+    .or(fallback_out);
     let has = |list: &Value, names: &[&str]| {
         list.as_array().is_some_and(|a| {
             a.iter()
@@ -473,15 +702,20 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
     };
     let params = &raw["supported_parameters"];
     let advertised = |names: &[&str]| -> Option<bool> {
-        if has(caps, names) || has(params, names) {
+        if has(caps, names) || has(features, names) || has(params, names) {
             Some(true)
         } else {
             None
         }
     };
     let flag = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|k| [caps, raw, info].into_iter().find_map(|v| v[*k].as_bool()))
+        keys.iter().find_map(|k| {
+            [caps, features, raw, info].into_iter().find_map(|v| {
+                v[*k]
+                    .as_bool()
+                    .or_else(|| v[*k].get("supported").and_then(Value::as_bool))
+            })
+        })
     };
     let modality = |name| {
         inputs.as_ref().and_then(|list| {
@@ -492,15 +726,29 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
             }
         })
     };
+    let model_type = raw["type"]
+        .as_str()
+        .or_else(|| raw["mode"].as_str())
+        .or_else(|| info["mode"].as_str())
+        .map(str::to_ascii_lowercase);
     let text_chat = flag(&["completion_chat", "supports_chat"])
-        .or_else(|| match raw["type"].as_str().or(info["mode"].as_str()) {
+        .or_else(|| match model_type.as_deref() {
             Some(
                 "embedding"
                 | "embeddings"
                 | "decision"
                 | "rerank"
                 | "image_generation"
-                | "audio_transcription",
+                | "audio_transcription"
+                | "moderation"
+                | "tts"
+                | "audio_speech"
+                | "speech"
+                | "image"
+                | "video"
+                | "video_generation"
+                | "realtime"
+                | "transcribe",
             ) => Some(false),
             _ if source == CatalogSource::Ollama
                 && has(caps, &["embedding"])
@@ -520,64 +768,120 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
     for (field, value) in [
         (
             "vision",
-            flag(&["vision", "supports_vision", "supports_image_input"])
-                .or_else(|| modality("image"))
-                .or_else(|| advertised(&["vision", "image"])),
+            flag(&[
+                "vision",
+                "image_input",
+                "supports_vision",
+                "supports_image_input",
+            ])
+            .or_else(|| modality("image"))
+            .or_else(|| advertised(&["vision", "image", "image_input"])),
         ),
         (
             "video",
-            flag(&["video", "supports_video", "supports_video_input"])
-                .or_else(|| modality("video"))
-                .or_else(|| advertised(&["video"])),
+            flag(&[
+                "video",
+                "video_input",
+                "supports_video",
+                "supports_video_input",
+            ])
+            .or_else(|| modality("video"))
+            .or_else(|| advertised(&["video", "video_input"])),
         ),
         (
             "audio",
-            flag(&["audio", "supports_audio", "supports_audio_input"])
-                .or_else(|| modality("audio"))
-                .or_else(|| advertised(&["audio"])),
+            flag(&[
+                "audio",
+                "audio_input",
+                "supports_audio",
+                "supports_audio_input",
+            ])
+            .or_else(|| modality("audio"))
+            .or_else(|| advertised(&["audio", "audio_input"])),
         ),
         (
             "tools",
             flag(&[
                 "tools",
+                "tool_use",
+                "tool_call",
                 "function_calling",
                 "trained_for_tool_use",
                 "supports_function_calling",
                 "supports_tools",
+                "supports_tool_choice",
             ])
-            .or_else(|| advertised(&["tools", "function_calling", "tool_choice"])),
+            .or_else(|| {
+                advertised(&[
+                    "tools",
+                    "tool_use",
+                    "tool_call",
+                    "function_calling",
+                    "tool_choice",
+                ])
+            }),
         ),
         (
             "reasoning",
-            flag(&["reasoning", "thinking", "supports_reasoning"])
-                .or_else(|| caps["reasoning"].is_object().then_some(true))
-                .or_else(|| {
-                    advertised(&[
-                        "reasoning",
-                        "thinking",
-                        "reasoning_effort",
-                        "include_reasoning",
-                    ])
-                }),
+            flag(&[
+                "reasoning",
+                "thinking",
+                "supports_reasoning",
+                "supports_thinking",
+            ])
+            .or_else(|| {
+                advertised(&[
+                    "reasoning",
+                    "thinking",
+                    "reasoning_effort",
+                    "include_reasoning",
+                ])
+            }),
         ),
         (
             "streaming",
-            flag(&["streaming", "supports_streaming"])
-                .or_else(|| advertised(&["stream", "streaming"])),
+            flag(&[
+                "streaming",
+                "stream",
+                "supports_streaming",
+                "supports_native_streaming",
+            ])
+            .or_else(|| advertised(&["stream", "streaming"])),
         ),
         (
             "structured_output",
             flag(&[
+                "structured_output",
                 "structured_outputs",
                 "supports_response_schema",
                 "supports_structured_outputs",
+                "supports_structured_output",
+                "supports_response_format",
+                "json_mode",
+                "json_schema",
             ])
-            .or_else(|| advertised(&["structured_outputs", "json_schema"])),
+            .or_else(|| {
+                advertised(&[
+                    "structured_output",
+                    "structured_outputs",
+                    "json_schema",
+                    "json_mode",
+                    "response_format",
+                ])
+            }),
         ),
         ("chat", text_chat),
     ] {
         if let Some(value) = value {
             entry[field] = value.into();
+        }
+    }
+    if flag(&["pdf_input", "supports_pdf_input"]) == Some(true)
+        || advertised(&["pdf_input"]) == Some(true)
+    {
+        let list = inputs.get_or_insert_with(Vec::new);
+        if !list.contains(&"pdf") {
+            list.push("pdf");
         }
     }
     if let Some(list) = inputs {

@@ -12,8 +12,14 @@ use crate::provider_routes::resolve_first_party_route_os;
 use crate::sign_in::{self, Account};
 use kepik_core::provider::ProviderProtocol;
 use kepik_core::tools::runtime::ReferenceFolder;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU32;
 use std::time::Instant;
+
+const MAX_CACHED_CATALOGS: usize = 32;
+
+type CatalogKey = (String, Option<uuid::Uuid>, uuid::Uuid);
+type CatalogCache = BTreeMap<CatalogKey, Catalog>;
 
 #[derive(Default)]
 pub(super) struct Settings {
@@ -21,17 +27,19 @@ pub(super) struct Settings {
     accounts: Arc<Accounts>,
     pub control: Option<String>,
     steps: AtomicU32,
-    catalog: Mutex<Option<Catalog>>,
+    catalog: Mutex<CatalogCache>,
     preview: Mutex<Option<custom::Preview>>,
     pub(super) reference: Mutex<Option<Arc<ReferenceFolder>>>,
     serial: tokio::sync::Mutex<()>,
     library: Arc<Mutex<library::Cache>>,
 }
+#[derive(Clone)]
 struct Catalog {
     provider: String,
     active: Option<uuid::Uuid>,
     revision: uuid::Uuid,
     models: Vec<Value>,
+    detail_endpoint_unsupported: bool,
     created: Instant,
 }
 
@@ -119,6 +127,106 @@ impl Settings {
     fn remember(&self, slot: &str, value: &impl serde::Serialize) {
         vault::save(&self.home, slot, value).unwrap();
     }
+    fn store_catalog(&self, entry: Catalog) {
+        let key = (entry.provider.clone(), entry.active, entry.revision);
+        let mut guard = self.catalog.lock().unwrap();
+        if guard.len() >= MAX_CACHED_CATALOGS && !guard.contains_key(&key) {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, cached)| cached.created)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key, entry);
+    }
+
+    fn cached_catalog_hint(
+        &self,
+        id: &str,
+        pool: &Pool,
+        read: custom::CatalogRead,
+    ) -> (Vec<Value>, bool) {
+        if read == custom::CatalogRead::Reload {
+            return (Vec::new(), false);
+        }
+        let guard = self.catalog.lock().unwrap();
+        guard
+            .get(&(id.to_owned(), pool.active, pool.revision))
+            .map(|c| (c.models.clone(), c.detail_endpoint_unsupported))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn cached_context_window(&self, provider_id: &str, model: &str) -> Option<u64> {
+        let pool = self.accounts.pool(provider_id).ok();
+        let guard = self.catalog.lock().unwrap();
+        let catalog = pool
+            .as_ref()
+            .and_then(|pool| guard.get(&(provider_id.to_owned(), pool.active, pool.revision)))
+            .or_else(|| {
+                guard
+                    .iter()
+                    .filter(|((p, _, _), _)| p == provider_id)
+                    .max_by_key(|(_, c)| c.created)
+                    .map(|(_, c)| c)
+            })?;
+
+        let window_of = |entry: &Value| {
+            entry["context_length"]
+                .as_u64()
+                .or_else(|| entry["max_input_tokens"].as_u64())
+                .filter(|w| *w > 0)
+        };
+
+        if let Some(entry) = catalog
+            .models
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(model))
+        {
+            return window_of(entry);
+        }
+
+        let provider_prefix = format!("{provider_id}/");
+        fn strip_known_prefix<'a>(id: &'a str, provider_prefix: &str) -> Option<&'a str> {
+            id.strip_prefix("models/")
+                .or_else(|| id.strip_prefix(provider_prefix))
+        }
+        let model_no_known = strip_known_prefix(model, &provider_prefix);
+        if let Some(entry) = catalog.models.iter().find(|entry| {
+            let Some(entry_id) = entry["id"].as_str() else {
+                return false;
+            };
+            model_no_known.is_some_and(|m| m == entry_id)
+                || strip_known_prefix(entry_id, &provider_prefix).is_some_and(|e| e == model)
+                || model_no_known
+                    .zip(strip_known_prefix(entry_id, &provider_prefix))
+                    .is_some_and(|(m, e)| m == e)
+        }) {
+            return window_of(entry);
+        }
+
+        fn strip_first_segment(id: &str) -> Option<&str> {
+            id.split_once('/').map(|(_, rest)| rest)
+        }
+        let model_tail = strip_first_segment(model);
+        let mut matches = catalog.models.iter().filter(|entry| {
+            let Some(entry_id) = entry["id"].as_str() else {
+                return false;
+            };
+            model_tail.is_some_and(|m| m == entry_id)
+                || strip_first_segment(entry_id).is_some_and(|e| e == model)
+                || model_tail
+                    .zip(strip_first_segment(entry_id))
+                    .is_some_and(|(m, e)| m == e)
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        window_of(first)
+    }
+
     pub(super) fn permission_settings(&self) -> permissions::PersistedPermissionSettings {
         permissions::load_permission_settings(&self.home)
     }
@@ -295,7 +403,7 @@ impl Settings {
                 notice
             }
         };
-        *self.catalog.lock().unwrap() = None;
+        self.catalog.lock().unwrap().retain(|(p, _, _), _| p != id);
         let mut info = self.account_info();
         if let Some(warning) = info["notice"].as_str() {
             if matches!(
@@ -395,49 +503,57 @@ impl Daemon {
         &self,
         id: &str,
         pool: &Pool,
-        partial: &mut bool,
         read: custom::CatalogRead,
-    ) -> io::Result<Vec<Value>> {
+    ) -> io::Result<kepik_core::provider::DiscoveredModels> {
         let unavailable =
             |_| invalid("Cannot load this provider's models. Check access and connectivity.");
+        let (previous, detail_unsupported) = self.settings.cached_catalog_hint(id, pool, read);
         let discover = |client: ProviderClient| async move {
             client
-                .discover_chat_models(kepik_core::provider::CatalogSource::Standard, &[])
+                .discover_chat_models_cached(
+                    kepik_core::provider::CatalogSource::Standard,
+                    &previous,
+                    detail_unsupported,
+                )
                 .await
                 .map_err(unavailable)
         };
         match id {
-            id if custom::is_id(id) => {
-                let result = self.settings.custom_catalog(id, pool, read).await?;
-                *partial = result.partial;
-                Ok(result.models)
-            }
+            id if custom::is_id(id) => self.settings.custom_catalog(id, pool, read).await,
             "chatgpt" => {
                 let access = pool
                     .current()
                     .and_then(profiles::Profile::account)
                     .filter(|a| a.valid())
                     .ok_or_else(|| invalid("Sign in to ChatGPT in Accounts & models."))?;
-                sign_in::models(&access.access).await
+                let models = sign_in::models(&access.access).await?;
+                Ok(kepik_core::provider::DiscoveredModels {
+                    models,
+                    ..Default::default()
+                })
             }
             "openrouter" => {
                 let client = Self::router_for(pool)?;
-                let list = discover(client).await?;
-                *partial = list.partial;
-                Ok(list.models)
+                discover(client).await
             }
             "zai" => Err(invalid(presets::RETIRED_ZAI)),
             _ if id == "compatible" || presets::find(id).is_some() => {
                 let client = self.compatible_for(id, pool)?;
                 if let Some(plan) = presets::plan(id).filter(|p| !p.models.is_empty()) {
-                    return Ok(plan
-                        .models
-                        .iter()
-                        .map(|model| json!({"id":model}))
-                        .collect());
+                    return Ok(kepik_core::provider::DiscoveredModels {
+                        models: plan
+                            .models
+                            .iter()
+                            .map(|model| json!({"id":model}))
+                            .collect(),
+                        ..Default::default()
+                    });
                 }
                 if id == "zai-api" {
-                    return Ok(vec![json!({"id":"glm-5.4"})]);
+                    return Ok(kepik_core::provider::DiscoveredModels {
+                        models: vec![json!({"id":"glm-5.4"})],
+                        ..Default::default()
+                    });
                 }
                 // Go publishes a public catalog outside the inference protocol path.
                 // Keep the credential out of this request.
@@ -451,9 +567,7 @@ impl Daemon {
                 } else {
                     client
                 };
-                let list = discover(catalog).await?;
-                *partial = list.partial;
-                Ok(list.models)
+                discover(catalog).await
             }
             "openai" | "anthropic" | "google" => {
                 let client = direct(
@@ -465,7 +579,10 @@ impl Daemon {
                 .build_client()
                 .map_err(unavailable)?;
                 let list = client.list_native_models().await.map_err(unavailable)?;
-                Ok(list.into_iter().map(custom::native_model).collect())
+                Ok(kepik_core::provider::DiscoveredModels {
+                    models: list.into_iter().map(custom::native_model).collect(),
+                    ..Default::default()
+                })
             }
             _ => Err(invalid("Unknown provider.")),
         }
@@ -628,9 +745,6 @@ impl Daemon {
                 self.settings.account_action(p, "chatgpt", "logout").await
             }
             Some("connect") => {
-                if !custom::is_id(id) {
-                    *self.settings.catalog.lock().unwrap() = None;
-                }
                 if id == "chatgpt" {
                     self.provider_pool(id)?;
                     self.settings.accounts.prepare_chatgpt_catalog().await?;
@@ -638,8 +752,7 @@ impl Daemon {
                     self.settings.accounts.add_account(id, None, false).await?;
                 }
                 let pool = self.provider_pool(id)?;
-                let mut partial = false;
-                let models = if let Some(model) = p["model"].as_str().filter(|_| {
+                let discovered = if let Some(model) = p["model"].as_str().filter(|_| {
                     presets::find(id).is_some() || id == "compatible" || custom::is_id(id)
                 }) {
                     require_real_model(Some(model))?;
@@ -647,7 +760,10 @@ impl Daemon {
                         return Err(invalid("Check the model ID."));
                     }
                     self.compatible_client(id)?;
-                    vec![json!({"id":model})]
+                    kepik_core::provider::DiscoveredModels {
+                        models: vec![json!({"id":model})],
+                        ..Default::default()
+                    }
                 } else {
                     let read = if p["refresh"] != true {
                         custom::CatalogRead::Open
@@ -656,18 +772,18 @@ impl Daemon {
                     } else {
                         custom::CatalogRead::Automatic
                     };
-                    self.connect_models(id, &pool, &mut partial, read).await?
+                    self.connect_models(id, &pool, read).await?
                 };
                 let current = self.provider_pool(id)?;
                 if current.active != pool.active || current.revision != pool.revision {
                     return Err(invalid("Account changed. Load models again."));
                 }
-                if models.is_empty() {
+                if discovered.models.is_empty() {
                     return Err(invalid("No models available for this account."));
                 }
                 let mut info = self.settings.account_info();
-                info["partial"] = json!(partial);
-                info["models"] = custom::public_models(&models);
+                info["partial"] = json!(discovered.partial);
+                info["models"] = custom::public_models(&discovered.models);
                 if info["notice"].is_null() {
                     info["notice"] = if let Some(plan) = presets::plan(id) {
                         json!(format!("{} Access depends on your plan.", plan.billing))
@@ -678,11 +794,12 @@ impl Daemon {
                         ))
                     };
                 }
-                *self.settings.catalog.lock().unwrap() = Some(Catalog {
+                self.settings.store_catalog(Catalog {
                     provider: id.into(),
                     active: pool.active,
                     revision: pool.revision,
-                    models,
+                    models: discovered.models,
+                    detail_endpoint_unsupported: discovered.detail_endpoint_unsupported,
                     created: Instant::now(),
                 });
                 Ok(info)
@@ -740,21 +857,28 @@ impl Daemon {
                     }
                 } else {
                     let pool = self.provider_pool(id)?;
-                    let valid = self
-                        .settings
-                        .catalog
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|c| {
-                            c.provider == id
-                                && c.active == pool.active
-                                && (!custom::is_id(id) || c.revision == pool.revision)
-                                && c.created.elapsed() < std::time::Duration::from_secs(300)
-                                && c.models
-                                    .iter()
-                                    .any(|entry| entry["id"] == model && entry["chat"] != false)
+                    let catalog_guard = self.settings.catalog.lock().unwrap();
+                    let entry = catalog_guard
+                        .get(&(id.to_owned(), pool.active, pool.revision))
+                        .or_else(|| {
+                            (!custom::is_id(id))
+                                .then(|| {
+                                    catalog_guard
+                                        .iter()
+                                        .filter(|((p, active, _), _)| {
+                                            p == id && *active == pool.active
+                                        })
+                                        .max_by_key(|(_, c)| c.created)
+                                        .map(|(_, c)| c)
+                                })
+                                .flatten()
                         });
+                    let valid = entry.is_some_and(|c| {
+                        c.created.elapsed() < std::time::Duration::from_secs(300)
+                            && c.models
+                                .iter()
+                                .any(|entry| entry["id"] == model && entry["chat"] != false)
+                    });
                     if !valid {
                         return Err(invalid("Select the provider again to refresh its models."));
                     }
@@ -1246,11 +1370,12 @@ mod tests {
         d.settings
             .accounts
             .fixture("chatgpt", Some(Credential::ChatGpt(Account::fixture())));
-        *d.settings.catalog.lock().unwrap() = Some(Catalog {
+        d.settings.store_catalog(Catalog {
             provider: "chatgpt".into(),
             active: d.settings.accounts.pool("chatgpt").unwrap().active,
             revision: uuid::Uuid::nil(),
             models: vec![json!({"id":"fixture-model"})],
+            detail_endpoint_unsupported: false,
             created: Instant::now(),
         });
         let mut p = json!({"op":"start","control":"test-ui","provider":"chatgpt","model":"unlisted","cwd":cwd.path()});

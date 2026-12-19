@@ -346,7 +346,7 @@ async fn profiles_legacy_slots_migrate_per_provider_and_survive_restart_without_
     let select =
         json!({"op":"select_account","provider":"go","account_id":first,"control":"test-ui"});
     d.settings_request(&select).await.unwrap();
-    assert!(d.settings.catalog.lock().unwrap().is_none());
+    assert!(d.settings.catalog.lock().unwrap().is_empty());
     let enable = json!({"op":"auto_switch","provider":"go","enabled":true,"control":"test-ui"});
     d.settings_request(&enable).await.unwrap();
     let mut edit = d.settings.accounts.edit("chatgpt").unwrap();

@@ -54,7 +54,6 @@ pub(crate) struct ProviderDraft {
     base: String,
     key: String,
     source: u8,
-    details: bool,
     manual: String,
     original: Option<Value>,
     review: Option<Value>,
@@ -67,7 +66,6 @@ impl ProviderDraft {
         Self {
             label: row["label"].as_str().unwrap_or_default().into(),
             base: row["origin"].as_str().unwrap_or_default().into(),
-            details: row["details"] == true,
             source: match row["source"].as_str() {
                 Some("ollama") => 1,
                 Some("lmstudio") => 2,
@@ -127,9 +125,6 @@ impl ProviderDraft {
         };
         let mut p = json!({"op":"preview_provider","label":label,
             "base_url":self.base.trim(),"source":self.format(),"manual":manual});
-        if self.source == 0 && self.details {
-            p["details"] = json!(true);
-        }
         if let Some(old) = &self.original {
             p["provider"] = old["id"].clone();
             p["revision"] = old["revision"].clone();
@@ -224,23 +219,12 @@ impl ProviderDraft {
                 self.key.clear();
                 clear_key_field(ui.ctx());
             }
-            if self.source == 0 {
-                design::toggle(
-                    ui,
-                    t,
-                    &mut self.details,
-                    tr("Read individual model details"),
-                );
-            }
             subtitle(
                 ui,
                 t,
                 match self.source {
                     1 => tr("Reads local tags and model details. Use the /v1 chat base."),
                     2 => tr("Reads /api/v1/models. Use the /v1 chat base."),
-                    _ if self.details => {
-                        tr("Reads up to 24 extra model pages per check. No prompts are sent.")
-                    }
                     _ => tr("Reads /models at this API base. No prompts are sent."),
                 },
             );
@@ -562,9 +546,7 @@ impl Desktop {
             }
             if reload {
                 let mut p = json!({"op":"connect","provider":source,"refresh":true});
-                if clicked
-                    && definition(&self.accounts.info, source).is_some_and(|c| c["details"] == true)
-                {
+                if clicked {
                     p["manual_reload"] = json!(true);
                 }
                 self.settings(p);

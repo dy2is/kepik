@@ -69,6 +69,16 @@ async fn list(listener: &TcpListener, key: &str, items: Value) {
     .await;
 }
 
+async fn not_found(listener: &TcpListener, path: &str, key: &str) {
+    let (mut socket, _) =
+        read_request(listener, &format!("GET /gateway/v4/models/{path}"), key).await;
+    socket
+        .get_mut()
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+}
+
 async fn preview(d: &Daemon, url: &str, key: &str, label: &str) -> Value {
     rpc(
         d,
@@ -112,6 +122,7 @@ async fn custom_provider_preview_is_paired_single_use_and_bound_to_the_exact_key
     let service = tokio::spawn(async move {
         list(&listener,key,json!([{"id":"chat","context_length":128000,"supports_vision":true},{"id":"embeddings","type":"embedding"}])).await;
         list(&listener,key,json!([{"id":"chat","context_length":128000},{"id":"embeddings","type":"embedding"},{"id":"new-model"}])).await;
+        not_found(&listener, "chat", key).await;
         list(&listener, key, json!([{"id":"new-model"}])).await;
     });
     let pre = rpc(&d, p).await.unwrap();
@@ -179,6 +190,7 @@ async fn custom_provider_edits_preserve_same_address_and_never_forward_old_keys_
     let service = tokio::spawn(async move {
         for _ in 0..2 {
             list(&old, key, json!([{"id":"chat"}])).await;
+            not_found(&old, "chat", key).await;
         }
         let (mut socket, _) = new.accept().await.unwrap();
         let mut bytes = [0; 4096];
@@ -295,6 +307,7 @@ async fn custom_provider_refresh_retains_remote_models_during_a_manual_fallback_
                 json!([{"id":"listed","context_length":4096}]),
             )
             .await;
+            not_found(&listener, "listed", key).await;
         }
         for _ in 0..2 {
             let (mut socket, _) = read_request(&listener, "GET /gateway/v4/models", key).await;
@@ -307,6 +320,7 @@ async fn custom_provider_refresh_retains_remote_models_during_a_manual_fallback_
                 .unwrap();
         }
         list(&listener, key, json!([{"id":"new-model"}])).await;
+        not_found(&listener, "new-model", key).await;
     });
     let draft = rpc(
         &d,
@@ -327,7 +341,14 @@ async fn custom_provider_refresh_retains_remote_models_during_a_manual_fallback_
         let err = rpc(&d, request.clone()).await.unwrap_err();
         assert!(err.to_string().contains("Refresh failed"));
         let current = d.settings.catalog.lock().unwrap();
-        assert_eq!(current.as_ref().unwrap().models[0]["id"], "listed");
+        assert_eq!(
+            current
+                .values()
+                .find(|c| c.provider == provider.as_str().unwrap())
+                .unwrap()
+                .models[0]["id"],
+            "listed"
+        );
     }
     let after = rpc(&d, request).await.unwrap();
     assert_eq!(
@@ -346,7 +367,9 @@ async fn custom_provider_auto_switch_retries_only_the_refusal_on_the_same_model_
     let (first, next) = ("synthetic-exhausted", "synthetic-backup");
     let server = tokio::spawn(async move {
         list(&listener, next, json!([{"id":"exact-model"}])).await;
+        not_found(&listener, "exact-model", next).await;
         list(&listener, first, json!([{"id":"exact-model"}])).await;
+        not_found(&listener, "exact-model", first).await;
         let mut bodies = vec![];
         for (i, key) in [first, next, next].into_iter().enumerate() {
             let (mut socket, len) =
@@ -438,6 +461,7 @@ async fn custom_provider_vault_survives_restart_and_serializes_stale_edits() {
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             list(&listener, key, json!([{"id":"model"}])).await;
+            not_found(&listener, "model", key).await;
         }
     });
     let saved = save(&d, &preview(&d, &base, key, "Studio").await, key).await;
@@ -498,8 +522,10 @@ async fn custom_provider_visibility_is_bound_to_review_and_new_models_default_to
     let key = "fixture-secret";
     let server = tokio::spawn(async move {
         list(&listener, key, json!([{"id":"a"},{"id":"b"}])).await;
+        not_found(&listener, "a", key).await;
         for _ in 0..3 {
             list(&listener, key, json!([{"id":"new"},{"id":"a"},{"id":"b"}])).await;
+            not_found(&listener, "new", key).await;
         }
     });
     let pre = preview(&d, &base, key, "Show").await;
@@ -539,7 +565,7 @@ fn custom_provider_native_metadata_reaches_the_picker_without_inventing_limits()
     })).unwrap();
     assert_eq!(
         native_model(anthropic.entries[0].clone()),
-        json!({"id":"opaque","label":"Example","max_input_tokens":10000,
+        json!({"id":"opaque","label":"Example","context_length":10000,"max_input_tokens":10000,
         "max_output_tokens":900,"vision":true,"reasoning":false})
     );
     let google = parse_page(
@@ -550,4 +576,111 @@ fn custom_provider_native_metadata_reaches_the_picker_without_inventing_limits()
     let model = native_model(google.entries[0].clone());
     assert_eq!(model["chat"], false);
     assert!(model["vision"].is_null());
+}
+
+#[tokio::test]
+async fn custom_provider_cache_retains_multiple_providers_and_reuses_unsupported_flag() {
+    let root = tempfile::tempdir().unwrap();
+    let d = paired(root.path());
+    let (base_a, listener_a) = fixture().await;
+    let (base_b, listener_b) = fixture().await;
+    let key_a = "key-provider-a";
+    let key_b = "key-provider-b";
+
+    let server_a = tokio::spawn(async move {
+        list(
+            &listener_a,
+            key_a,
+            json!([{"id":"alpha","context_length":262144}]),
+        )
+        .await;
+        not_found(&listener_a, "alpha", key_a).await;
+        list(
+            &listener_a,
+            key_a,
+            json!([{"id":"alpha","context_length":262144}]),
+        )
+        .await;
+        not_found(&listener_a, "alpha", key_a).await;
+        // Second open reuses `detail_endpoint_unsupported` from cache -> no 404 probe!
+        list(
+            &listener_a,
+            key_a,
+            json!([{"id":"alpha","context_length":262144}]),
+        )
+        .await;
+        // Explicit manual reload bypasses cache -> probes `/models/alpha` again.
+        list(
+            &listener_a,
+            key_a,
+            json!([{"id":"alpha","context_length":262144}]),
+        )
+        .await;
+        not_found(&listener_a, "alpha", key_a).await;
+    });
+    let server_b = tokio::spawn(async move {
+        list(
+            &listener_b,
+            key_b,
+            json!([{"id":"beta","context_length":131072,"supports_vision":true}]),
+        )
+        .await;
+        list(
+            &listener_b,
+            key_b,
+            json!([{"id":"beta","context_length":131072,"supports_vision":true}]),
+        )
+        .await;
+    });
+
+    let saved_a = save(&d, &preview(&d, &base_a, key_a, "Provider A").await, key_a).await;
+    let id_a = saved_a["saved_provider"].as_str().unwrap().to_owned();
+    let saved_b = save(&d, &preview(&d, &base_b, key_b, "Provider B").await, key_b).await;
+    let id_b = saved_b["saved_provider"].as_str().unwrap().to_owned();
+
+    // Connect A (probes 404 once), then connect B (does not wipe A!).
+    let res_a1 = rpc(&d, json!({"op":"connect","provider":id_a}))
+        .await
+        .unwrap();
+    assert_eq!(res_a1["partial"], false);
+    let res_b = rpc(&d, json!({"op":"connect","provider":id_b}))
+        .await
+        .unwrap();
+    assert_eq!(res_b["partial"], false);
+
+    // Both A and B remain cached simultaneously.
+    assert_eq!(
+        d.settings.cached_context_window(&id_a, "alpha"),
+        Some(262_144)
+    );
+    assert_eq!(
+        d.settings.cached_context_window(&id_b, "beta"),
+        Some(131_072)
+    );
+    assert_eq!(
+        d.settings
+            .cached_context_window(&id_a, &format!("{id_a}/alpha")),
+        Some(262_144)
+    );
+    assert_eq!(
+        d.settings.cached_context_window(&id_a, "lyber/alpha"),
+        Some(262_144)
+    );
+
+    // Re-opening A skips the 404 probe via cached `detail_endpoint_unsupported`.
+    let res_a2 = rpc(&d, json!({"op":"connect","provider":id_a}))
+        .await
+        .unwrap();
+    assert_eq!(res_a2["partial"], false);
+    // Explicit manual reload bypasses cache and probes again.
+    let res_a3 = rpc(
+        &d,
+        json!({"op":"connect","provider":id_a,"refresh":true,"manual_reload":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_a3["partial"], false);
+
+    server_a.await.unwrap();
+    server_b.await.unwrap();
 }

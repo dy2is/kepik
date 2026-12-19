@@ -9329,6 +9329,128 @@ async fn turn_wires_context_window_from_models_catalog() {
     provider.await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_provider_turn_wires_context_window_from_cached_catalog() {
+    let root = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let key = "custom-ctx-key";
+    let model_id = "lyber/kimi-k3.1-pro-uncensored";
+
+    let catalog_body = json!({
+        "data": [{
+            "id": model_id,
+            "context_length": 262_144,
+            "supports_vision": true
+        }]
+    })
+    .to_string();
+    let sse_body = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"content": "ok"}}]}),
+        json!({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 12}
+        }),
+    );
+
+    let provider = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Expect: 1) preview GET /v1/models, 2) connect GET /v1/models, 3) POST /v1/chat/completions.
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /v1/models ") {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    catalog_body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(catalog_body.as_bytes()).await.unwrap();
+            } else {
+                assert!(req.starts_with("POST /v1/chat/completions "), "{req}");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    sse_body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(sse_body.as_bytes()).await.unwrap();
+            }
+            socket.shutdown().await.unwrap();
+        }
+    });
+
+    let mut daemon = Daemon::new(offline_config(root.path())).unwrap();
+    daemon.settings = Arc::new(settings::Settings::new(root.path(), Some("test-ui".into())));
+
+    let pre = daemon
+        .settings_request(&json!({
+            "control": "test-ui",
+            "op": "preview_provider",
+            "base_url": base_url,
+            "key": key,
+            "label": "Lyber",
+        }))
+        .await
+        .unwrap();
+    let saved = daemon
+        .settings_request(&json!({
+            "control": "test-ui",
+            "op": "save_provider",
+            "preview_id": pre["preview_id"],
+            "key": key,
+        }))
+        .await
+        .unwrap();
+    let provider_id = saved["saved_provider"].as_str().unwrap().to_owned();
+
+    daemon
+        .settings_request(&json!({
+            "control": "test-ui",
+            "op": "connect",
+            "provider": provider_id,
+        }))
+        .await
+        .unwrap();
+    let started = daemon
+        .settings_request(&json!({
+            "control": "test-ui",
+            "op": "start",
+            "provider": provider_id,
+            "model": model_id,
+            "cwd": workspace.path(),
+        }))
+        .await
+        .unwrap();
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+
+    rpc(
+        &daemon,
+        "chat",
+        json!({"session_id": session_id, "text": "hi"}),
+    )
+    .await
+    .result
+    .unwrap();
+    let events = poll_turn_end(root.path(), &session_id).await;
+    let done = events
+        .iter()
+        .find(|event| event.kind() == Some("provider_done"))
+        .expect("provider_done event recorded");
+    assert_eq!(done.get("context_window"), Some(&json!(262_144)));
+    let attached = rpc(&daemon, "attach", json!({"session_id": session_id}))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(attached["context"]["context_window"], json!(262_144));
+    let _ = daemon.shutdown_actor_for_test(&session_id).await;
+
+    provider.await.unwrap();
+}
+
 #[tokio::test]
 async fn fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end() {
     let root = tempdir().unwrap();

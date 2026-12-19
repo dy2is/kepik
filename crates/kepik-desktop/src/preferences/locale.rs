@@ -39,8 +39,6 @@ pub(super) fn translate(label: &str) -> &str {
 
 pub(crate) fn french(label: &str) -> &str {
     match label {
-        "Read individual model details" => "Lire les fiches des modèles",
-        "Reads up to 24 extra model pages per check. No prompts are sent." => "Jusqu’à 24 fiches supplémentaires par actualisation. Aucun message envoyé.",
         "Show in model picker" => "Afficher dans le sélecteur de modèles",
         "Hidden" => "Masqué",
         "Keep at least one model visible." => "Gardez au moins un modèle visible.",

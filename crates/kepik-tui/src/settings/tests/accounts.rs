@@ -530,7 +530,10 @@ fn custom_provider_terminal_refresh_is_scoped_and_details_preserve_the_search() 
         .is_none());
     key(&mut s, KeyCode::Esc);
     assert_eq!(s.query, "vision");
-    expect_request(key(&mut s, KeyCode::F(5)), expected);
+    expect_request(
+        key(&mut s, KeyCode::F(5)),
+        json!({"op":"connect","provider":"custom-lab","refresh":true,"manual_reload":true}),
+    );
     info["models"][1] = json!({"id":"next","vision":true});
     s.update(&info);
     assert_eq!(s.query, "vision");

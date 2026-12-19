@@ -282,7 +282,7 @@ async fn discovery_individual_details_require_exact_ids_and_do_not_repeat_on_ref
         .discover_chat_models(CatalogSource::Detailed, &[])
         .await
         .unwrap();
-    assert!(mismatch.partial);
+    assert!(!mismatch.partial);
     assert!(mismatch.models[0]["context_length"].is_null());
     let requests = srv.await.unwrap();
     assert_eq!(requests.len(), 5);
@@ -314,4 +314,228 @@ fn discovery_next_link_only_copies_pagination_fields_at_the_exact_catalog_path()
     }
     assert!(valid_text("example", 200, "a"));
     assert!(!valid_text("a", 200, "a"));
+}
+
+#[test]
+fn discovery_broadens_limits_capabilities_modalities_types_and_labels_safely() {
+    let d = |v| describe("m-id", &v, "secret-key", CatalogSource::Standard);
+
+    // plural `limits.*`, camelCase limits, root `max_tokens`, and `title`/`model_name` labels
+    let m1 = d(json!({
+        "title": "Title Label",
+        "limits": {"context_window": 131072, "max_input_tokens": 120000, "max_completion_tokens": 8192}
+    }));
+    assert_eq!(m1["label"], "Title Label");
+    assert_eq!(m1["context_length"], 131072);
+    assert_eq!(m1["max_input_tokens"], 120000);
+    assert_eq!(m1["max_output_tokens"], 8192);
+
+    let m2 = d(json!({
+        "model_name": "Alt Name",
+        "contextLength": 65536,
+        "maxInputTokens": 60000,
+        "maxOutputTokens": 4096
+    }));
+    assert_eq!(m2["label"], "Alt Name");
+    assert_eq!(m2["context_length"], 65536);
+    assert_eq!(m2["max_input_tokens"], 60000);
+    assert_eq!(m2["max_output_tokens"], 4096);
+
+    // llama.cpp / TGI / ExLlama / DeepInfra / root `context` / `max_tokens`
+    assert_eq!(
+        d(json!({"meta": {"n_ctx_train": 32768}, "max_tokens": 2048}))["context_length"],
+        32768
+    );
+    assert_eq!(
+        d(json!({"meta": {"n_ctx_train": 32768}, "max_tokens": 2048}))["max_output_tokens"],
+        2048
+    );
+    assert_eq!(d(json!({"n_ctx": 16384}))["context_length"], 16384);
+    assert_eq!(d(json!({"ctx_len": 8192}))["context_length"], 8192);
+    assert_eq!(d(json!({"max_seq_len": 40960}))["context_length"], 40960);
+    assert_eq!(
+        d(json!({"max_sequence_length": 24576}))["context_length"],
+        24576
+    );
+    assert_eq!(
+        d(json!({"max_position_embeddings": 131072}))["context_length"],
+        131072
+    );
+    assert_eq!(
+        d(json!({"max_total_tokens": 98304}))["context_length"],
+        98304
+    );
+    assert_eq!(d(json!({"context": 50000}))["context_length"], 50000);
+    assert_eq!(
+        d(json!({"metadata": {"context_length": 100000, "max_output_tokens": 4096}}))
+            ["context_length"],
+        100000
+    );
+    assert_eq!(
+        d(json!({"metadata": {"context_length": 100000, "max_output_tokens": 4096}}))
+            ["max_output_tokens"],
+        4096
+    );
+    assert_eq!(
+        d(json!({"metadata": {"max_tokens": 131072}}))["context_length"],
+        131072
+    );
+    assert!(d(json!({"metadata": {"max_tokens": 131072}}))["max_output_tokens"].is_null());
+    assert!(d(json!({"metadata": {"max_tokens": 4096}}))["context_length"].is_null());
+    assert_eq!(
+        d(json!({"metadata": {"max_tokens": 4096}}))["max_output_tokens"],
+        4096
+    );
+
+    // Ollama `parameters` num_ctx overrides `model_info` trained context
+    let ollama = describe(
+        "llama3",
+        &json!({
+            "model_info": {"general.architecture": "llama", "llama.context_length": 131072},
+            "parameters": "temperature 0.7\nnum_ctx 16384\n"
+        }),
+        "",
+        CatalogSource::Ollama,
+    );
+    assert_eq!(ollama["context_length"], 16384);
+
+    // Explicit {"supported": bool} across ALL capability flags (fixes `reasoning: {"supported": false}` bug)
+    let caps = d(json!({
+        "capabilities": {
+            "vision": {"supported": false},
+            "video": {"supported": true},
+            "audio": {"supported": false},
+            "tools": {"supported": true},
+            "reasoning": {"supported": false},
+            "streaming": {"supported": true},
+            "structured_outputs": {"supported": false},
+            "pdf_input": {"supported": true}
+        }
+    }));
+    assert_eq!(caps["vision"], false);
+    assert_eq!(caps["video"], true);
+    assert_eq!(caps["audio"], false);
+    assert_eq!(caps["tools"], true);
+    assert_eq!(caps["reasoning"], false);
+    assert_eq!(caps["streaming"], true);
+    assert_eq!(caps["structured_output"], false);
+    assert_eq!(caps["input_modalities"], json!(["pdf"]));
+    assert!(caps["chat"].is_null());
+
+    // Capability aliases + `features` object/array + `response_format`
+    let aliases = d(json!({
+        "features": ["tool_use", "image_input", "audio_input", "video_input"],
+        "supports_thinking": true,
+        "supports_native_streaming": true,
+        "supported_parameters": ["response_format"]
+    }));
+    for k in [
+        "tools",
+        "vision",
+        "audio",
+        "video",
+        "reasoning",
+        "streaming",
+        "structured_output",
+    ] {
+        assert_eq!(aliases[k], true, "{k}");
+    }
+    let feat_obj = d(json!({
+        "features": {"tool_call": true, "json_mode": true, "stream": true, "reasoning": {"supported": true}}
+    }));
+    assert_eq!(feat_obj["tools"], true);
+    assert_eq!(feat_obj["structured_output"], true);
+    assert_eq!(feat_obj["streaming"], true);
+    assert_eq!(feat_obj["reasoning"], true);
+
+    // String `architecture.modality` & plural modalities
+    let mod_str = d(json!({"architecture": {"modality": "text+image->text"}}));
+    assert_eq!(mod_str["input_modalities"], json!(["text", "image"]));
+    assert_eq!(mod_str["output_modalities"], json!(["text"]));
+    assert_eq!(mod_str["vision"], true);
+
+    let plural = d(json!({
+        "input_modalities": ["text", "images", "videos", "files", "documents"],
+        "output_modalities": ["text"]
+    }));
+    assert_eq!(
+        plural["input_modalities"],
+        json!(["text", "image", "video", "file"])
+    );
+
+    // Non-chat types
+    for ty in [
+        "moderation",
+        "tts",
+        "audio_speech",
+        "speech",
+        "image",
+        "video",
+        "video_generation",
+        "realtime",
+        "transcribe",
+    ] {
+        assert_eq!(d(json!({"type": ty}))["chat"], false, "{ty}");
+    }
+}
+
+#[tokio::test]
+async fn discovery_standard_enrichment_short_circuits_on_404_without_partial_and_respects_cache_hint(
+) {
+    // 1) Server returns 404 on first GET /models/{id}: must stop after 1 detail request,
+    //    leave `partial == false`, and report `detail_endpoint_unsupported == true`.
+    let (base, srv) = server(vec![
+        ok(json!({"data":[{"id":"m1"},{"id":"m2"},{"id":"m3"}]})),
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ok(json!({"data":[{"id":"m1"},{"id":"m2"},{"id":"m3"}]})),
+    ])
+    .await;
+    let client = ProviderClient::with_chat_base(&format!("{base}/v1"), "k").unwrap();
+    let first = client
+        .discover_chat_models(CatalogSource::Standard, &[])
+        .await
+        .unwrap();
+    assert!(!first.partial);
+    assert!(first.detail_endpoint_unsupported);
+    assert_eq!(first.models.len(), 3);
+
+    // 2) Subsequent call with `detail_endpoint_unsupported == true` issues ONLY GET /v1/models.
+    let second = client
+        .discover_chat_models_cached(
+            CatalogSource::Standard,
+            &first.models,
+            first.detail_endpoint_unsupported,
+        )
+        .await
+        .unwrap();
+    assert!(!second.partial);
+    assert!(second.detail_endpoint_unsupported);
+    let reqs = srv.await.unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].starts_with("GET /v1/models "));
+    assert!(reqs[1].starts_with("GET /v1/models/m1 "));
+    assert!(reqs[2].starts_with("GET /v1/models "));
+
+    // 3) Standard mode enriches automatically when supported, and capping at MAX_DETAILS
+    //    never sets `partial = true`.
+    let many: Vec<_> = (0..30)
+        .map(|i| json!({"id": format!("model-{i}")}))
+        .collect();
+    let mut responses = vec![ok(json!({"data": many}))];
+    for i in 0..MAX_DETAILS {
+        responses.push(ok(
+            json!({"id": format!("model-{i}"), "context_length": 65536}),
+        ));
+    }
+    let (base, srv) = server(responses).await;
+    let enriched = ProviderClient::with_chat_base(&format!("{base}/v1"), "k")
+        .unwrap()
+        .discover_chat_models(CatalogSource::Standard, &[])
+        .await
+        .unwrap();
+    assert!(!enriched.partial);
+    assert!(!enriched.detail_endpoint_unsupported);
+    assert_eq!(enriched.models[0]["context_length"], 65536);
+    assert!(enriched.models[MAX_DETAILS]["context_length"].is_null());
+    assert_eq!(srv.await.unwrap().len(), 1 + MAX_DETAILS);
 }

@@ -4726,12 +4726,15 @@ impl Daemon {
             Some(client) => engine.with_session_provider(client),
             None => engine,
         }
-        // Wire the model's context window from the cached `/v1/models` catalog
-        // (or conservative well-known fallback) so `provider_request` /
-        // `provider_done` events and the TUI `ctx N%` meter report real values.
+        // Wire the model's context window from the active settings provider
+        // catalog (custom provider / preset), then the default `/v1/models`
+        // catalog, then the conservative well-known fallback so `provider_request`
+        // / `provider_done` events and the TUI `ctx N%` meter report real values.
         .with_context_window(
-            self.model_catalog
-                .cached_context_window(&endpoint, &model)
+            meta.get("connection")
+                .and_then(Value::as_str)
+                .and_then(|provider_id| self.settings.cached_context_window(provider_id, &model))
+                .or_else(|| self.model_catalog.cached_context_window(&endpoint, &model))
                 .or_else(|| kepik_core::context_budget::known_model_context_window(&model)),
         )
         // B4(b1): the same resolved subagent gate on every engine branch.

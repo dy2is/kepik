@@ -53,7 +53,6 @@ pub(in crate::settings) enum Choice {
     Edit,
     Import,
     Format,
-    ReadDetails,
     Field(Field),
     Preview,
     Save,
@@ -70,7 +69,6 @@ struct Draft {
     key: String,
     manual: String,
     source: usize,
-    details: bool,
     old: Option<Value>,
     preview: Option<Value>,
     hidden: BTreeSet<String>,
@@ -86,7 +84,6 @@ impl Draft {
     fn edit(old: &Value) -> Self {
         Self {
             label: old["label"].as_str().unwrap_or_default().into(),
-            details: old["details"] == true,
             base: old["origin"].as_str().unwrap_or_default().into(),
             manual: old["manual"]
                 .as_array()
@@ -122,9 +119,6 @@ impl Draft {
                 .collect();
             let mut p = json!({"op":"preview_provider","label":self.label.trim(),"base_url":self.base.trim(),
                 "source":FORMAT[self.source],"manual":ids});
-            if self.source == 0 && self.details {
-                p["details"] = json!(true);
-            }
             if let Some(old) = &self.old {
                 p["provider"] = old["id"].clone();
                 p["revision"] = old["revision"].clone();
@@ -273,11 +267,12 @@ impl Settings {
             return Action::None;
         }
         self.accounts.custom.last = Some(Instant::now());
-        let mut p = json!({"op":"connect","provider":self.provider,"refresh":true});
-        if self.custom_provider().is_some_and(|c| c["details"] == true) {
-            p["manual_reload"] = json!(true);
-        }
-        Action::Request(p)
+        Action::Request(json!({
+            "op": "connect",
+            "provider": self.provider,
+            "refresh": true,
+            "manual_reload": true
+        }))
     }
 
     pub(in crate::settings) fn accept_field(&mut self, field: Field, value: String) {
@@ -345,12 +340,6 @@ impl Settings {
                 if let Some(d) = &mut self.accounts.custom.draft {
                     d.source = (d.source + 1) % FORMAT.len();
                     d.key.clear();
-                    d.preview = None;
-                }
-            }
-            Choice::ReadDetails => {
-                if let Some(d) = &mut self.accounts.custom.draft {
-                    d.details = !d.details;
                     d.preview = None;
                 }
             }
@@ -558,16 +547,6 @@ impl Settings {
                         Choice::Format,
                     ),
                 ];
-                if d.source == 0 {
-                    rows.push(
-                        Row::switch(
-                            "Read individual model details",
-                            "Reads up to 24 extra model pages per check.",
-                            d.details,
-                        )
-                        .to(Target::Custom(Choice::ReadDetails)),
-                    );
-                }
                 if d.reuse() {
                     rows.push(Row::new(
                         "Access",

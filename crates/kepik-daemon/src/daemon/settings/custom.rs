@@ -193,11 +193,19 @@ impl Definition {
             .map_err(|_| invalid("Check the custom API base."))
     }
 
-    async fn discover(&self, key: &str, previous: &[Value]) -> io::Result<DiscoveredModels> {
+    async fn discover(
+        &self,
+        key: &str,
+        previous: &[Value],
+        detail_endpoint_unsupported: bool,
+    ) -> io::Result<DiscoveredModels> {
         let client =
             ProviderClient::with_chat_base(&self.base, key).map_err(|_| invalid(BAD_BASE))?;
         let mut catalog =
-            match client.discover_chat_models(self.source, previous).await {
+            match client
+                .discover_chat_models_cached(self.source, previous, detail_endpoint_unsupported)
+                .await
+            {
                 Ok(list) => list,
                 Err(ProviderError::Http {
                     status: 401 | 403, ..
@@ -287,6 +295,7 @@ pub(super) fn public_models(models: &[Value]) -> Value {
 pub(super) fn native_model(model: kepik_core::model_catalog::CatalogModel) -> Value {
     let mut entry = json!({"id":model.id,"label":model.label});
     for (field, limit) in [
+        ("context_length", model.max_input_tokens),
         ("max_input_tokens", model.max_input_tokens),
         ("max_output_tokens", model.max_output_tokens),
     ] {
@@ -328,21 +337,22 @@ impl Settings {
     ) -> io::Result<DiscoveredModels> {
         let definition = definition(pool)?;
         let key = definition.credential(pool)?;
-        let (previous, had_remote) = {
+        let (previous, detail_endpoint_unsupported, had_remote) = {
             let guard = self.catalog.lock().unwrap();
-            let known = guard.as_ref().filter(|c| {
-                c.provider == id && c.active == pool.active && c.revision == pool.revision
-            });
-            let reuse = definition.source == CatalogSource::Ollama
-                || (read == CatalogRead::Automatic && definition.source == CatalogSource::Detailed);
+            let known = guard.get(&(id.to_owned(), pool.active, pool.revision));
+            let reuse = read != CatalogRead::Reload;
             let previous = known
                 .filter(|_| reuse)
                 .map(|c| c.models.clone())
                 .unwrap_or_default();
+            let detail_endpoint_unsupported =
+                known.is_some_and(|c| reuse && c.detail_endpoint_unsupported);
             let had_remote = known.is_some_and(|c| c.models.iter().any(|m| m["manual"] != true));
-            (previous, had_remote)
+            (previous, detail_endpoint_unsupported, had_remote)
         };
-        let mut list = definition.discover(key, &previous).await?;
+        let mut list = definition
+            .discover(key, &previous, detail_endpoint_unsupported)
+            .await?;
         // A manual fallback lets an unlisted server be opened. During an
         // outage it must not replace a live picker's last remote catalog.
         if read != CatalogRead::Open
@@ -417,7 +427,7 @@ impl Settings {
             return Err(invalid("Use the key field only for credentials."));
         }
         definition.anonymous = key.is_empty();
-        let list = definition.discover(key, &[]).await?;
+        let list = definition.discover(key, &[], false).await?;
         let reviewed: BTreeSet<_> = list
             .models
             .iter()
@@ -485,9 +495,13 @@ impl Settings {
         }
         edit.pool.custom = Some(definition);
         edit.pool.changed();
+        let preview_id = preview.id.clone();
         edit.commit_as(&id)?;
         *guard = None;
-        *self.catalog.lock().unwrap() = None;
+        self.catalog
+            .lock()
+            .unwrap()
+            .retain(|(provider, _, _), _| provider != &id && provider != &preview_id);
         let mut info = self.account_info();
         info["saved_provider"] = json!(id);
         if info["notice"].is_null() {
@@ -504,7 +518,10 @@ impl Settings {
         version(p, &edit.pool)?;
         edit.pool = Pool::default();
         edit.commit()?;
-        *self.catalog.lock().unwrap() = None;
+        self.catalog
+            .lock()
+            .unwrap()
+            .retain(|(provider, _, _), _| provider != id);
         let mut info = self.account_info();
         info["removed_provider"] = json!(id);
         Ok(info)

@@ -813,9 +813,14 @@ fn positive_limit(value: Option<&Value>) -> Option<u64> {
 }
 
 fn parse_model_catalog(json: &Value) -> Result<Vec<ModelEntry>, ProviderError> {
-    let data = json.get("data").and_then(Value::as_array).ok_or_else(|| {
-        ProviderError::Protocol("model catalog response has no data array".into())
-    })?;
+    let data = json
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| json.get("models").and_then(Value::as_array))
+        .or_else(|| json.as_array())
+        .ok_or_else(|| {
+            ProviderError::Protocol("model catalog response has no data array".into())
+        })?;
     let mut entries: Vec<ModelEntry> = Vec::new();
     for item in data {
         let Some(id) = item.get("id").and_then(Value::as_str) else {
@@ -824,18 +829,11 @@ fn parse_model_catalog(json: &Value) -> Result<Vec<ModelEntry>, ProviderError> {
         if !is_valid_catalog_model_id(id) || entries.iter().any(|entry| entry.id == id) {
             continue;
         }
-        let limits = item.get("limit").filter(|limit| limit.is_object());
-        let context_length = positive_limit(item.get("context_length"))
-            .or_else(|| positive_limit(item.get("context_window")))
-            .or_else(|| positive_limit(limits.and_then(|limit| limit.get("context"))))
-            .or_else(|| positive_limit(item.get("input_token_limit")))
-            .or_else(|| positive_limit(item.get("max_context_length")));
-        let max_output_tokens = positive_limit(item.get("max_output_tokens"))
-            .or_else(|| positive_limit(limits.and_then(|limit| limit.get("output"))));
+        let limits = discovery::extract_limits(item, false);
         entries.push(ModelEntry {
             id: id.to_owned(),
-            context_length,
-            max_output_tokens,
+            context_length: limits.context_length.or(limits.max_input_tokens),
+            max_output_tokens: limits.max_output_tokens,
         });
         if entries.len() == MAX_MODEL_CATALOG_ENTRIES {
             break;
@@ -7561,6 +7559,57 @@ data: {"type":"message_stop"}
                     max_output_tokens: None,
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_parses_models_and_bare_array_with_rich_limits() {
+        let models_body = serde_json::json!({
+            "models": [
+                {"id": "plural-limits", "limits": {"context_window": 131072, "max_completion_tokens": 16384}},
+                {"id": "camel", "contextLength": 65536, "maxOutputTokens": 4096},
+                {"id": "llama", "meta": {"n_ctx_train": 32768}, "max_tokens": 2048}
+            ]
+        })
+        .to_string();
+        let (base, server) = catalog_fixture("200 OK", models_body).await;
+        let models = ProviderClient::new(base, "").list_models().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            models,
+            vec![
+                ModelEntry {
+                    id: "plural-limits".into(),
+                    context_length: Some(131_072),
+                    max_output_tokens: Some(16_384),
+                },
+                ModelEntry {
+                    id: "camel".into(),
+                    context_length: Some(65_536),
+                    max_output_tokens: Some(4_096),
+                },
+                ModelEntry {
+                    id: "llama".into(),
+                    context_length: Some(32_768),
+                    max_output_tokens: Some(2_048),
+                },
+            ]
+        );
+
+        let bare_body = serde_json::json!([
+            {"id": "bare-model", "metadata": {"context_length": 200000, "max_tokens": 8192}}
+        ])
+        .to_string();
+        let (base, server) = catalog_fixture("200 OK", bare_body).await;
+        let bare = ProviderClient::new(base, "").list_models().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            bare,
+            vec![ModelEntry {
+                id: "bare-model".into(),
+                context_length: Some(200_000),
+                max_output_tokens: Some(8_192),
+            }]
         );
     }
 

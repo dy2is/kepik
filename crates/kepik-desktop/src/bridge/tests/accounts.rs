@@ -690,7 +690,7 @@ fn custom_provider_narrow_preview_and_filter_survive_refresh_and_back() {
     d.click(crate::design::icons::ARROW_CLOCKWISE);
     let rich = json!({"models":[row,{"id":"next","label":"Second","vision":true,"chat":false}]});
     d.reply(
-        json!({"op":"connect","provider":SERVER_ID,"refresh":true}),
+        json!({"op":"connect","provider":SERVER_ID,"refresh":true,"manual_reload":true}),
         &rich,
     );
     assert_eq!(d.app.accounts.query, "vision");
@@ -699,7 +699,8 @@ fn custom_provider_narrow_preview_and_filter_survive_refresh_and_back() {
     d.click(&format!("{} · Second", tr("New")));
     d.idle();
     d.click(crate::design::icons::ARROW_CLOCKWISE);
-    let req = d.request(json!({"op":"connect","provider":SERVER_ID,"refresh":true}));
+    let req =
+        d.request(json!({"op":"connect","provider":SERVER_ID,"refresh":true,"manual_reload":true}));
     d.app.response(req, "settings", Err("offline".into()));
     assert_eq!(d.app.accounts.models.len(), 2);
     assert_eq!(d.app.accounts.query, "Second");
