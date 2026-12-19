@@ -1,33 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Kepik — Rust personal agent harness">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="Kepik: Personal AI agent in Rust for Desktop and Terminal">
   <defs>
     <linearGradient id="bg-dark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#110F19"/>
-      <stop offset="100%" stop-color="#0B0A10"/>
+      <stop offset="0%" stop-color="#12101B"/>
+      <stop offset="100%" stop-color="#0B0A11"/>
     </linearGradient>
+    <radialGradient id="glow-dark" cx="152" cy="150" r="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7C3AED" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0"/>
+    </radialGradient>
     <linearGradient id="k-arm-dark" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#E9D5FF"/>
       <stop offset="50%" stop-color="#A855F7"/>
       <stop offset="100%" stop-color="#7C3AED"/>
     </linearGradient>
-    <linearGradient id="accent-bar" x1="0" y1="0" x2="1" y2="0">
+    <linearGradient id="accent-bar-dark" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#E9D5FF"/>
       <stop offset="100%" stop-color="#7C3AED"/>
     </linearGradient>
   </defs>
 
-  <rect x="1" y="1" width="1198" height="318" rx="20" fill="url(#bg-dark)" stroke="#262238" stroke-width="2"/>
+  <rect x="1" y="1" width="1198" height="298" rx="20" fill="url(#bg-dark)" stroke="#28233C" stroke-width="1.5"/>
+  <circle cx="152" cy="150" r="160" fill="url(#glow-dark)"/>
 
-  <!-- Geometric K-chevron emblem -->
-  <g transform="translate(88, 96)">
-    <rect x="0" y="0" width="128" height="128" rx="28" fill="#181524" stroke="#312A4A" stroke-width="2"/>
+  <!-- Exact geometric K monogram matching kepik-mark.svg -->
+  <g transform="translate(88, 86)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="#13111C" stroke="#2D2742" stroke-width="2"/>
     <rect x="36" y="28" width="14" height="72" rx="7" fill="#E9D5FF"/>
     <path d="M56 64 L88 30 C91 27 97 29 97 34 L97 42 C97 45 95 47 93 49 L74 64 L93 79 C95 81 97 83 97 86 L97 94 C97 99 91 101 88 98 Z" fill="url(#k-arm-dark)"/>
   </g>
 
-  <!-- Wordmark and concise technical subtitle -->
-  <text x="260" y="158" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif"
-        font-size="86" font-weight="700" fill="#F5F3FA" letter-spacing="-2.5">Kepik</text>
-  <rect x="262" y="176" width="64" height="4" rx="2" fill="url(#accent-bar)"/>
-  <text x="262" y="216" font-family="'JetBrains Mono', 'Cascadia Code', ui-monospace, monospace"
-        font-size="22" font-weight="500" fill="#A199B8" letter-spacing="0.4">rust · daemon-first · receipt-verified · anti-slop</text>
+  <!-- Wordmark and subtitle -->
+  <text x="252" y="148" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif"
+        font-size="82" font-weight="700" fill="#F7F5FC" letter-spacing="-2.5">Kepik</text>
+  <rect x="254" y="168" width="52" height="3.5" rx="1.75" fill="url(#accent-bar-dark)"/>
+  <text x="254" y="206" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', system-ui, sans-serif"
+        font-size="22" font-weight="500" fill="#B3ABC9" letter-spacing="-0.1">Personal AI agent in Rust · Desktop &amp; Terminal</text>
 </svg>
