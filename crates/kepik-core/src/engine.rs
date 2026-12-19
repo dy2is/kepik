@@ -1307,6 +1307,7 @@ pub struct Engine {
     #[cfg(test)]
     review_client: Option<ProviderClient>,
     deepthink: Option<DeepThinkOptIn>,
+    child_delta_buffer: Option<subagent_exec::ChildDeltaBuffer>,
 }
 
 struct DeepThinkOptIn {
@@ -1570,6 +1571,7 @@ impl Engine {
             #[cfg(test)]
             review_client: None,
             deepthink: None,
+            child_delta_buffer: None,
         })
     }
 
@@ -1720,6 +1722,7 @@ impl Engine {
             #[cfg(test)]
             review_client: None,
             deepthink: None,
+            child_delta_buffer: None,
         })
     }
 
@@ -1851,6 +1854,7 @@ impl Engine {
             #[cfg(test)]
             review_client: None,
             deepthink: None,
+            child_delta_buffer: None,
         })
     }
 
@@ -1906,6 +1910,7 @@ impl Engine {
             #[cfg(test)]
             review_client: None,
             deepthink: None,
+            child_delta_buffer: None,
         }
     }
 
@@ -1945,6 +1950,7 @@ impl Engine {
             turn_token_cap: None,
             review_client: None,
             deepthink: None,
+            child_delta_buffer: None,
         }
     }
 
@@ -3344,6 +3350,7 @@ impl Engine {
                         // Use the same immediate-stop precedence as setup.
                         biased;
                         _ = cancellation.now_cancelled() => {
+                            self.flush_child_delta()?;
                             self.record_provider_cancelled(&request_id, turn_id, "stream")?;
                             return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                         }
@@ -3353,6 +3360,7 @@ impl Engine {
                     let provider_event = match event {
                         Ok(event) => event,
                         Err(error) => {
+                            self.flush_child_delta()?;
                             if cancellation.is_cancelled() {
                                 self.record_provider_cancelled(&request_id, turn_id, "stream")?;
                                 return self
@@ -3440,11 +3448,7 @@ impl Engine {
                         iteration_text.push_str(delta);
                         text.push(delta);
                         if self.subagent_depth > 0 && !delta.is_empty() {
-                            self.spool_child_delta(
-                                turn_id,
-                                "text",
-                                serde_json::json!({"text":delta}),
-                            )?;
+                            self.spool_child_delta(turn_id, "text", None, delta)?;
                         }
                         emit(EngineEvent::AssistantDelta {
                             text: delta.clone(),
@@ -3465,9 +3469,8 @@ impl Engine {
                                 self.spool_child_delta(
                                     turn_id,
                                     "thinking",
-                                    serde_json::json!({
-                                        "summary":true,"response_id":request_id,"text":text
-                                    }),
+                                    Some(&request_id),
+                                    text,
                                 )?;
                             }
                             emit(EngineEvent::ThinkingSummaryDelta {
@@ -3498,6 +3501,7 @@ impl Engine {
                         facts.finish_metadata = Some(metadata.clone());
                     }
                     if let ProviderEvent::Error(message) = &provider_event {
+                        self.flush_child_delta()?;
                         emit(EngineEvent::Provider(provider_event.clone()));
                         self.journal.emit(
                             "provider_error",
@@ -3567,14 +3571,17 @@ impl Engine {
                         );
                     }
                     if let ProviderEvent::ToolCall(call) = &provider_event {
+                        self.flush_child_delta()?;
                         tool_calls.push(call.clone());
                     }
                     if let ProviderEvent::Finish(reason) = &provider_event {
+                        self.flush_child_delta()?;
                         finished = true;
                         finish_reason = Some(reason.clone());
                     }
                     emit(EngineEvent::Provider(provider_event));
                 }
+                self.flush_child_delta()?;
                 if cancellation.is_now() {
                     self.record_provider_cancelled(&request_id, turn_id, "stream")?;
                     return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
@@ -4939,6 +4946,7 @@ impl Engine {
         receipts: u64,
         emit: &mut impl FnMut(EngineEvent),
     ) -> Result<(), EngineError> {
+        self.flush_child_delta()?;
         // Budget checks occur between requests, after the preceding assistant
         // message has been committed. Do not append that text a second time.
         let mut payload = serde_json::json!({"axis": axis, "turn_id": turn_id, "requests": requests, "stopped_before_billing": true});
@@ -5001,6 +5009,7 @@ impl Engine {
         emit: &mut impl FnMut(EngineEvent),
         discarded: Vec<String>,
     ) -> Result<(), EngineError> {
+        self.flush_child_delta()?;
         let mut preserved = text.preserved();
         let salvage = text.salvage.as_str();
         if !salvage.is_empty() || facts.has_retained_fact() {
@@ -5087,6 +5096,7 @@ impl Engine {
         receipts: u64,
         emit: &mut impl FnMut(EngineEvent),
     ) -> Result<(), EngineError> {
+        self.flush_child_delta()?;
         if !partial_response.is_empty() || facts.has_retained_fact() {
             self.journal.emit(
                 "assistant",

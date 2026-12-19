@@ -60,8 +60,8 @@ use crate::objective::{
 };
 use crate::wire::{
     attach_result, current_context_projection, durable_live_tail, event_to_wire, invalid,
-    journal_replay, parse_subagent_steer_payload, persist_stream_projection, session_id_from,
-    stream_spool_kind, summary_from_journal, unix_seconds, ComposerMetadata,
+    journal_replay, parse_subagent_steer_payload, session_id_from, summary_from_journal,
+    unix_seconds, ComposerMetadata, StreamSpooler,
 };
 
 pub(crate) const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -145,13 +145,16 @@ pub struct Daemon {
     #[cfg(test)]
     steering_claim_barrier: Arc<Mutex<Option<SteeringClaimBarrier>>>,
     pub(crate) event_tx: broadcast::Sender<WireEvent>,
+    session_event_txs: Arc<Mutex<BTreeMap<String, broadcast::Sender<WireEvent>>>>,
+    session_summary_cache: Arc<Mutex<BTreeMap<String, CachedSessionSummary>>>,
+    #[cfg(test)]
+    actor_idle_timeouts: Option<(std::time::Duration, std::time::Duration)>,
     pub(crate) event_seq: Arc<Mutex<BTreeMap<String, u64>>>,
     pending_gates: Arc<Mutex<BTreeMap<String, PendingGate>>>,
     /// Bound approval metadata (context + digest) for pending approvals issued
     /// by a bound `ApprovalBroker`, so `apply_gate_decision` responds via
     /// `respond_bound` with freshly revalidated executor context.
     bound_approvals: Arc<Mutex<BTreeMap<String, BoundApprovalBinding>>>,
-    live_tail: Arc<Mutex<BTreeMap<String, Vec<WireEvent>>>>,
     approval_brokers: Arc<Mutex<BTreeMap<String, ApprovalBroker>>>,
     session_allowlist: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
     connections: Arc<ConnectionMembership>,
@@ -642,6 +645,16 @@ struct ConnectionGuard {
     active_connections: Arc<tokio::sync::Notify>,
 }
 
+struct CachedSessionSummary {
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    summary: Option<SessionSummary>,
+}
+
+fn events_jsonl_stamp(session_dir: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(session_dir.join("events.jsonl")).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
 #[derive(Default)]
 struct McpHubCache {
     stamp: Option<(Option<std::time::SystemTime>, u64)>,
@@ -669,16 +682,7 @@ impl Daemon {
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
         config.validate_chat_scope()?;
         std::fs::create_dir_all(config.kepik_home.join("sessions"))?;
-        let mcp_hub = Arc::new(Mutex::new(
-            if config.folderless || config.paired_read_only() {
-                McpHubCache::default()
-            } else {
-                McpHubCache {
-                    stamp: mcp_json_stamp(&config.kepik_home),
-                    hub: McpHttpHub::from_kepik_home(&config.kepik_home),
-                }
-            },
-        ));
+        let mcp_hub = Arc::new(Mutex::new(McpHubCache::default()));
         let (event_tx, _) = broadcast::channel(256);
         Ok(Self {
             settings: Arc::new(settings::Settings::new(
@@ -702,10 +706,13 @@ impl Daemon {
             #[cfg(test)]
             steering_claim_barrier: Arc::new(Mutex::new(None)),
             event_tx,
+            session_event_txs: Arc::new(Mutex::new(BTreeMap::new())),
+            session_summary_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(test)]
+            actor_idle_timeouts: None,
             event_seq: Arc::new(Mutex::new(BTreeMap::new())),
             pending_gates: Arc::new(Mutex::new(BTreeMap::new())),
             bound_approvals: Arc::new(Mutex::new(BTreeMap::new())),
-            live_tail: Arc::new(Mutex::new(BTreeMap::new())),
             approval_brokers: Arc::new(Mutex::new(BTreeMap::new())),
             session_allowlist: Arc::new(Mutex::new(BTreeMap::new())),
             connections: Arc::new(ConnectionMembership::default()),
@@ -1499,6 +1506,30 @@ impl Daemon {
         self.event_tx.subscribe()
     }
 
+    fn subscribe_session_events(&self, session_id: &str) -> broadcast::Receiver<WireEvent> {
+        let mut txs = self
+            .session_event_txs
+            .lock()
+            .expect("session event txs lock poisoned");
+        let sender = txs
+            .entry(session_id.to_owned())
+            .or_insert_with(|| broadcast::channel(256).0);
+        sender.subscribe()
+    }
+
+    fn cleanup_session_event_tx(&self, session_id: &str) {
+        let mut txs = self
+            .session_event_txs
+            .lock()
+            .expect("session event txs lock poisoned");
+        if txs
+            .get(session_id)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            txs.remove(session_id);
+        }
+    }
+
     pub(crate) fn current_mcp_hub(&self) -> Option<Arc<McpHttpHub>> {
         if self.config.folderless || self.config.paired_read_only() {
             return None;
@@ -1724,36 +1755,93 @@ impl Daemon {
     }
 
     fn sessions(&self) -> Vec<SessionSummary> {
-        let mut sessions = self
-            .sessions
-            .read()
-            .expect("daemon session registry lock poisoned")
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        #[cfg(test)]
-        if self.account_preview().is_some() {
-            sessions.retain(|session| self.open_client_journal(&session.session_id).is_ok());
-        }
+        let mut sessions = Vec::new();
+        let mut seen = HashSet::new();
         if let Ok(entries) = std::fs::read_dir(self.config.kepik_home.join("sessions")) {
             for entry in entries.flatten() {
                 let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
                 let session_id = entry.file_name().to_string_lossy().into_owned();
-                if !path.is_dir()
-                    || sessions
-                        .iter()
-                        .any(|session| session.session_id == session_id)
+                seen.insert(session_id.clone());
+                #[cfg(test)]
+                if self
+                    .account_preview()
+                    .is_some_and(|preview| !preview.created_here(&session_id))
                 {
                     continue;
                 }
-                if let Ok(journal) = self.open_client_journal(&session_id) {
-                    let meta = journal.meta();
-                    if subagent_thread::is_child(&session_id, &meta) {
-                        continue;
+                let stamp = events_jsonl_stamp(&path);
+                let cached = {
+                    let cache = self
+                        .session_summary_cache
+                        .lock()
+                        .expect("session summary cache lock poisoned");
+                    cache
+                        .get(&session_id)
+                        .filter(|entry| entry.stamp == stamp)
+                        .map(|entry| entry.summary.clone())
+                };
+                let summary = match cached {
+                    Some(hit) => hit,
+                    None => {
+                        let computed = match self.open_client_journal(&session_id) {
+                            Ok(journal) => {
+                                let meta = journal.meta();
+                                if subagent_thread::is_child(&session_id, &meta) {
+                                    None
+                                } else {
+                                    Some(summary_from_journal(&session_id, &journal, &meta))
+                                }
+                            }
+                            Err(_) => None,
+                        };
+                        let mut cache = self
+                            .session_summary_cache
+                            .lock()
+                            .expect("session summary cache lock poisoned");
+                        cache.insert(
+                            session_id.clone(),
+                            CachedSessionSummary {
+                                stamp,
+                                summary: computed.clone(),
+                            },
+                        );
+                        if let Some(ref summary) = computed {
+                            self.sessions
+                                .write()
+                                .expect("daemon session registry lock poisoned")
+                                .insert(session_id.clone(), summary.clone());
+                        } else {
+                            self.sessions
+                                .write()
+                                .expect("daemon session registry lock poisoned")
+                                .remove(&session_id);
+                        }
+                        computed
                     }
-                    sessions.push(summary_from_journal(&session_id, &journal, &meta));
+                };
+                if let Some(summary) = summary {
+                    sessions.push(summary);
                 }
             }
+            self.session_summary_cache
+                .lock()
+                .expect("session summary cache lock poisoned")
+                .retain(|id, _| seen.contains(id));
+            self.sessions
+                .write()
+                .expect("daemon session registry lock poisoned")
+                .retain(|id, _| seen.contains(id));
+        } else {
+            sessions = self
+                .sessions
+                .read()
+                .expect("daemon session registry lock poisoned")
+                .values()
+                .cloned()
+                .collect();
         }
         for session in &mut sessions {
             session.running = self.is_session_running(&session.session_id);
@@ -2595,7 +2683,7 @@ impl Daemon {
         };
         let mut shutdown_connections = self.shutdown_connections.subscribe();
         let (mut sink, mut source) = socket.split();
-        let mut event_rx = self.event_tx.subscribe();
+        let mut event_rx: Option<broadcast::Receiver<WireEvent>> = None;
         let mut attached_session: Option<String> = None;
         // Keep at most one read projection for active child inspection on
         // this socket. Even an idle inspector releases it at the next ping.
@@ -2791,6 +2879,10 @@ impl Daemon {
                             }
 
                             let replay_batch = replay_batch.and_then(Result::ok);
+                            let mut pending_rx = attach_session
+                                .as_deref()
+                                .or_else(|| replay_batch.as_ref().map(|batch| batch.session_id.as_str()))
+                                .map(|sid| (sid.to_owned(), self.subscribe_session_events(sid)));
                             let response = self
                                 .handle_request_from_socket(request, Some(connection_id), replay_batch.as_ref(), &mut thread_root)
                                 .await;
@@ -2811,9 +2903,13 @@ impl Daemon {
                                 if request_method == "detach" {
                                     attached_session = None;
                                     attach_barrier = false;
+                                    event_rx = None;
                                     connection_guard.registration.detach();
                                 } else if let Some(session) = attach_session {
                                     attached_session = Some(session);
+                                    if let Some((_, rx)) = pending_rx.take() {
+                                        event_rx = Some(rx);
+                                    }
                                     connection_guard.registration.attach(attached_session.clone());
                                 } else if request_method == "new" {
                                     let session = response
@@ -2823,20 +2919,28 @@ impl Daemon {
                                         .and_then(|session| session.get("session_id"))
                                         .and_then(Value::as_str)
                                         .map(str::to_owned);
-                                    if session.is_some() {
-                                        attached_session = session;
+                                    if let Some(session_id) = session {
+                                        event_rx = Some(self.subscribe_session_events(&session_id));
+                                        attached_session = Some(session_id);
                                         connection_guard.registration.attach(attached_session.clone());
                                     }
                                 }
+                            } else if let Some((pending_sid, rx)) = pending_rx.take() {
+                                drop(rx);
+                                self.cleanup_session_event_tx(&pending_sid);
                             }
 
                             if let Some(batch) = &replay_batch {
                                 attached_session = Some(batch.session_id.clone());
+                                if let Some((_, rx)) = pending_rx.take() {
+                                    event_rx = Some(rx);
+                                }
                                 connection_guard.registration.attach(attached_session.clone());
                             }
                             if previous_session != attached_session {
                                 thread_root = None;
                                 if let Some(previous) = previous_session {
+                                    self.cleanup_session_event_tx(&previous);
                                     self.release_subagents_if_orphaned(&previous, "client_detach").await;
                                 }
                             }
@@ -2889,7 +2993,12 @@ impl Daemon {
                         Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
                     }
                 }
-                event = event_rx.recv() => {
+                event = async {
+                    match event_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     match event {
                         Ok(event) => {
                             if !self.connections.attached_to(connection_id, &event.session_id) {
@@ -2957,7 +3066,9 @@ impl Daemon {
             }
         } }.await;
         connection_guard.registration.detach();
+        drop(event_rx);
         if let Some(session_id) = attached_session {
+            self.cleanup_session_event_tx(&session_id);
             self.release_subagents_if_orphaned(&session_id, "client_disconnect")
                 .await;
         }
@@ -3310,25 +3421,34 @@ impl Daemon {
     }
 
     pub(crate) fn publish_live(&self, event: WireEvent) {
-        let session_id = event.session_id.clone();
-        let mut tails = self.live_tail.lock().expect("live tail lock poisoned");
-        let tail = tails.entry(session_id).or_default();
-        tail.push(event.clone());
-        if tail.len() > 256 {
-            let drop_count = tail.len() - 256;
-            tail.drain(..drop_count);
+        let session_tx = {
+            let mut txs = self
+                .session_event_txs
+                .lock()
+                .expect("session event txs lock poisoned");
+            match txs.get(&event.session_id) {
+                Some(tx) if tx.receiver_count() > 0 => Some(tx.clone()),
+                Some(_) => {
+                    txs.remove(&event.session_id);
+                    None
+                }
+                None => None,
+            }
+        };
+        let has_global = self.event_tx.receiver_count() > 0;
+        match (session_tx, has_global) {
+            (Some(tx), true) => {
+                let _ = tx.send(event.clone());
+                let _ = self.event_tx.send(event);
+            }
+            (Some(tx), false) => {
+                let _ = tx.send(event);
+            }
+            (None, true) => {
+                let _ = self.event_tx.send(event);
+            }
+            (None, false) => {}
         }
-        if event.event == "turn_end"
-            || (event.event == "error"
-                && event
-                    .payload
-                    .get("terminal")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false))
-        {
-            tail.clear();
-        }
-        let _ = self.event_tx.send(event);
     }
 
     fn publish_approval_request(&self, session_id: &str, request: kepik_core::ApprovalRequest) {
@@ -3902,15 +4022,17 @@ impl Daemon {
         }
         payload.insert("session_id".into(), json!(session_id));
         let payload = Value::Object(payload);
-        let (response, receive) = oneshot::channel();
-        let command = match method {
+        enum ParsedSwarm {
+            Spawn(SubagentSpawnEvent),
+            Progress(SubagentProgressEvent),
+            Report(SubagentReportEnvelope),
+            Steer(kepik_types::SubagentSteerEvent),
+        }
+        let parsed = match method {
             "subagent_spawn" => {
                 let event: SubagentSpawnEvent = serde_json::from_value(payload)
                     .map_err(|error| invalid(format!("invalid subagent_spawn payload: {error}")))?;
-                SessionActorCommand::SubagentSpawn {
-                    event: Box::new(event),
-                    response,
-                }
+                ParsedSwarm::Spawn(event)
             }
             "subagent_progress" => {
                 let event: SubagentProgressEvent =
@@ -3920,7 +4042,7 @@ impl Daemon {
                 if event.handle.trim().is_empty() {
                     return Err(invalid("subagent_progress requires a non-empty handle"));
                 }
-                SessionActorCommand::SubagentProgress { event, response }
+                ParsedSwarm::Progress(event)
             }
             "subagent_report" => {
                 let mut envelope: SubagentReportEnvelope = serde_json::from_value(payload)
@@ -3941,28 +4063,47 @@ impl Daemon {
                 })
                 .await
                 .map_err(io::Error::other)??;
-                SessionActorCommand::SubagentReport {
-                    envelope: Box::new(envelope),
-                    response,
-                }
+                ParsedSwarm::Report(envelope)
             }
             "subagent_steer" => {
                 let event = parse_subagent_steer_payload(&payload)?;
-                SessionActorCommand::SubagentSteer { event, response }
+                ParsedSwarm::Steer(event)
             }
             _ => return Err(invalid("unknown swarm RPC")),
         };
-        let actor = self.ensure_session_actor(session_id)?;
-        if actor.tx.send(command).await.is_err() {
-            self.remove_actor_if_generation(session_id, actor.generation);
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "session actor stopped",
-            ));
+        for attempt in 0..2 {
+            let actor = self.ensure_session_actor(session_id)?;
+            let (response, receive) = oneshot::channel();
+            let command = match (&parsed, attempt) {
+                (ParsedSwarm::Spawn(event), _) => SessionActorCommand::SubagentSpawn {
+                    event: Box::new(event.clone()),
+                    response,
+                },
+                (ParsedSwarm::Progress(event), _) => SessionActorCommand::SubagentProgress {
+                    event: event.clone(),
+                    response,
+                },
+                (ParsedSwarm::Report(envelope), _) => SessionActorCommand::SubagentReport {
+                    envelope: Box::new(envelope.clone()),
+                    response,
+                },
+                (ParsedSwarm::Steer(event), _) => SessionActorCommand::SubagentSteer {
+                    event: event.clone(),
+                    response,
+                },
+            };
+            if actor.tx.send(command).await.is_err() {
+                self.remove_actor_if_generation(session_id, actor.generation);
+                continue;
+            }
+            return receive
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session actor stopped"))?;
         }
-        receive
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session actor stopped"))?
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "session actor unavailable",
+        ))
     }
 
     /// Session workspace root used to resolve report evidence paths.
@@ -4338,6 +4479,7 @@ impl Daemon {
             running: running.clone(),
             snapshot: snapshot.clone(),
             tx: tx.clone(),
+            lease: Arc::new(()),
         };
         actors.insert(session_id.to_owned(), handle.clone());
         drop(actors);
@@ -4395,6 +4537,51 @@ impl Daemon {
         {
             actors.remove(session_id);
         }
+    }
+
+    pub(crate) fn actor_idle_timeout(&self, session_id: &str) -> std::time::Duration {
+        let (unattached, attached) = {
+            #[cfg(test)]
+            {
+                self.actor_idle_timeouts.unwrap_or((
+                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_secs(300),
+                ))
+            }
+            #[cfg(not(test))]
+            {
+                (
+                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_secs(300),
+                )
+            }
+        };
+        if self.attached_clients(session_id) == 0 {
+            unattached
+        } else {
+            attached
+        }
+    }
+
+    pub(crate) fn try_evict_idle_actor(
+        &self,
+        session_id: &str,
+        generation: u64,
+        try_close: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut actors = self
+            .session_actors
+            .lock()
+            .expect("session actor lock poisoned");
+        let Some(handle) = actors.get(session_id) else {
+            return false;
+        };
+        if handle.generation != generation || Arc::strong_count(&handle.lease) != 1 || !try_close()
+        {
+            return false;
+        }
+        actors.remove(session_id);
+        true
     }
 
     fn bind_deepthink(
@@ -4885,90 +5072,99 @@ impl Daemon {
                         }
                     });
                 let mut engine = engine;
-                let mut on_event = |event: EngineEvent| {
-                    if let EngineEvent::TurnStarted {
-                        turn_id: started,
-                        context_boundary_n,
-                    } = &event
-                    {
-                        if continuation.is_some() {
-                            if let Some(sender) = accepted_event_tx.take() {
-                                let _ = sender.send(*context_boundary_n);
-                            }
-                        }
-                        *turn_id_for_task.lock().expect("turn id lock poisoned") =
-                            Some(started.clone());
-                    }
-                    let turn_id = turn_id_for_task
-                        .lock()
-                        .expect("turn id lock poisoned")
-                        .clone();
-                    if let Some((dt, turn)) = deepthink.as_mut().zip(turn_id.as_deref()) {
-                        if let Err(error) = dt.observe(&daemon, &session_id, turn, &event) {
-                            // Do not announce missing evidence as stored or turn a
-                            // completed provider response into a false failure.
-                            daemon.publish_live(WireEvent::live(
-                                    &session_id, daemon.next_event_n(&session_id), "note",
-                                    json!({"text": "DeepThink could not persist some run telemetry.", "turn_id": turn}),
-                                ));
-                            diagnostics::stderr(format_args!(
-                                "kepik-daemon: DeepThink telemetry persistence failed ({:?})",
-                                error.kind()
-                            ));
-                        }
-                    }
-                    if let EngineEvent::UserAccepted { event_n, .. } = &event {
-                        if let Some(sender) = accepted_event_tx.take() {
-                            let _ = sender.send(*event_n);
-                        }
-                    }
-                    // Keep terminal events unnumbered until the actor has
-                    // restored any one-shot model and released its slot.
-                    // Ordinary text and tool activity stream immediately.
-                    if matches!(
-                        event,
-                        EngineEvent::Error { .. } | EngineEvent::TurnEnded { .. }
-                    ) {
-                        terminal_latched_for_task.store(true, Ordering::Release);
-                        terminal.push(event);
-                        return;
-                    }
-                    if let Some(mut wire) =
-                        event_to_wire(&session_id, event, &event_seq, turn_id.as_deref())
-                    {
-                        if let Some(previous) = continuation
-                            .as_deref()
-                            .filter(|_| wire.event == "turn_start")
+                let mut spooler = StreamSpooler::new(&daemon.config.kepik_home, &session_id);
+                {
+                    let mut on_event = |event: EngineEvent| {
+                        if let EngineEvent::TurnStarted {
+                            turn_id: started,
+                            context_boundary_n,
+                        } = &event
                         {
-                            wire.payload["continued_from_turn"] = json!(previous);
-                            if let Some(n) = wire.payload["context_boundary_n"].as_u64() {
-                                wire.journal_n = Some(n);
-                                wire.server_event_id = Some(format!("e_journal_{session_id}_{n}"));
+                            if continuation.is_some() {
+                                if let Some(sender) = accepted_event_tx.take() {
+                                    let _ = sender.send(*context_boundary_n);
+                                }
+                            }
+                            *turn_id_for_task.lock().expect("turn id lock poisoned") =
+                                Some(started.clone());
+                        }
+                        let turn_id = turn_id_for_task
+                            .lock()
+                            .expect("turn id lock poisoned")
+                            .clone();
+                        if let Some((dt, turn)) = deepthink.as_mut().zip(turn_id.as_deref()) {
+                            if let Err(error) = dt.observe(&daemon, &session_id, turn, &event) {
+                                // Do not announce missing evidence as stored or turn a
+                                // completed provider response into a false failure.
+                                daemon.publish_live(WireEvent::live(
+                                        &session_id, daemon.next_event_n(&session_id), "note",
+                                        json!({"text": "DeepThink could not persist some run telemetry.", "turn_id": turn}),
+                                    ));
+                                diagnostics::stderr(format_args!(
+                                    "kepik-daemon: DeepThink telemetry persistence failed ({:?})",
+                                    error.kind()
+                                ));
                             }
                         }
-                        if stream_spool_kind(&wire.event).is_some() {
-                            let _ = persist_stream_projection(
-                                &daemon.config.kepik_home,
-                                &session_id,
-                                &wire,
-                            );
+                        if let EngineEvent::UserAccepted { event_n, .. } = &event {
+                            if let Some(sender) = accepted_event_tx.take() {
+                                let _ = sender.send(*event_n);
+                            }
                         }
-                        daemon.publish_live(wire);
+                        // Keep terminal events unnumbered until the actor has
+                        // restored any one-shot model and released its slot.
+                        // Ordinary text and tool activity stream immediately.
+                        if matches!(
+                            event,
+                            EngineEvent::Provider(
+                                kepik_core::provider::ProviderEvent::Finish(_)
+                                    | kepik_core::provider::ProviderEvent::Error(_)
+                            )
+                        ) {
+                            spooler.flush_sync();
+                        }
+                        if matches!(
+                            event,
+                            EngineEvent::Error { .. } | EngineEvent::TurnEnded { .. }
+                        ) {
+                            spooler.flush_sync();
+                            terminal_latched_for_task.store(true, Ordering::Release);
+                            terminal.push(event);
+                            return;
+                        }
+                        if let Some(mut wire) =
+                            event_to_wire(&session_id, event, &event_seq, turn_id.as_deref())
+                        {
+                            if let Some(previous) = continuation
+                                .as_deref()
+                                .filter(|_| wire.event == "turn_start")
+                            {
+                                wire.payload["continued_from_turn"] = json!(previous);
+                                if let Some(n) = wire.payload["context_boundary_n"].as_u64() {
+                                    wire.journal_n = Some(n);
+                                    wire.server_event_id =
+                                        Some(format!("e_journal_{session_id}_{n}"));
+                                }
+                            }
+                            spooler.record(&wire);
+                            daemon.publish_live(wire);
+                        }
+                    };
+                    if let Some(expected) = continuation.as_deref() {
+                        let _ = engine
+                            .continue_events_cancellable(
+                                expected,
+                                &cancellation_for_task,
+                                &mut on_event,
+                            )
+                            .await;
+                    } else {
+                        let _ = engine
+                            .chat_events_cancellable(&prompt, &cancellation_for_task, &mut on_event)
+                            .await;
                     }
-                };
-                if let Some(expected) = continuation.as_deref() {
-                    let _ = engine
-                        .continue_events_cancellable(
-                            expected,
-                            &cancellation_for_task,
-                            &mut on_event,
-                        )
-                        .await;
-                } else {
-                    let _ = engine
-                        .chat_events_cancellable(&prompt, &cancellation_for_task, &mut on_event)
-                        .await;
                 }
+                spooler.finish().await;
                 if let Some(forwarder) = approval_forwarder {
                     daemon
                         .approval_brokers
@@ -6969,6 +7165,77 @@ mod effects_host_tests {
 
         std::fs::remove_file(state.path().join("mcp.json")).unwrap();
         assert!(daemon.current_mcp_hub().is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_actor_evicts_and_respawns_transparently() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut daemon = Daemon::new(DaemonConfig::loopback(root.path())).unwrap();
+        daemon.actor_idle_timeouts = Some((
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(40),
+        ));
+        let created = daemon
+            .handle_request(RpcRequest::new(
+                "new",
+                "new",
+                json!({"cwd": workspace.path(), "model": "fixture"}),
+            ))
+            .await
+            .result
+            .unwrap();
+        let sid = created["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let first = daemon.ensure_session_actor(&sid).unwrap();
+        assert!(daemon.has_actor_for_test(&sid));
+        let first_gen = first.generation;
+        drop(first);
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            !daemon.has_actor_for_test(&sid),
+            "idle actor should evict itself after timeout"
+        );
+
+        let respawned = daemon.ensure_session_actor(&sid).unwrap();
+        assert!(respawned.generation > first_gen);
+        assert!(daemon.has_actor_for_test(&sid));
+        drop(respawned);
+        daemon.shutdown_actor_for_test(&sid).await.unwrap();
+    }
+
+    #[test]
+    fn sessions_summary_cache_updates_on_change_and_clears_on_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new(DaemonConfig::loopback(root.path())).unwrap();
+
+        let mut j =
+            Journal::create_session(root.path(), "s_cached", workspace.path(), None, "model-a")
+                .unwrap();
+        let first = daemon.sessions();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].model, "model-a");
+        assert_eq!(first[0].last_event_n, 0);
+
+        // Second call hits the (len, modified) cache cleanly.
+        let second = daemon.sessions();
+        assert_eq!(second, first);
+
+        // Appending a new event invalidates the (len, modified) stamp.
+        j.emit("user", json!({"text": "hi"})).unwrap();
+        let updated = daemon.sessions();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].last_event_n, 1);
+
+        // Deleting the session directory clears both summary cache and registry.
+        std::fs::remove_dir_all(root.path().join("sessions/s_cached")).unwrap();
+        assert!(daemon.sessions().is_empty());
+        assert!(daemon.session_summary_cache.lock().unwrap().is_empty());
     }
 }
 

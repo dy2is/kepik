@@ -681,6 +681,7 @@ async fn terminal_waits_for_actor_cleanup_before_branching_or_retry() {
                 running: running.clone(),
                 snapshot: snapshot.clone(),
                 tx: tx.clone(),
+                lease: Arc::new(()),
             },
         );
         actor.running_turn = Some(
@@ -1915,10 +1916,9 @@ async fn websocket_keeps_rpc_and_unsolicited_event_frames_ordered() {
         .as_str()
         .unwrap()
         .to_owned();
-    let events = daemon.event_tx.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(daemon.serve_listener(listener));
+    let server = tokio::spawn(daemon.clone().serve_listener(listener));
 
     let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
     let request = RpcRequest::new("rpc-1", "ping", json!({}));
@@ -1947,14 +1947,12 @@ async fn websocket_keeps_rpc_and_unsolicited_event_frames_ordered() {
     let attach: ServerFrame = serde_json::from_str(attach.to_text().unwrap()).unwrap();
     assert!(matches!(attach, ServerFrame::Response { .. }));
 
-    events
-        .send(WireEvent::new(
-            "session-1",
-            1,
-            "assistant_delta",
-            json!({"text": "live"}),
-        ))
-        .unwrap();
+    daemon.publish_live(WireEvent::new(
+        "session-1",
+        1,
+        "assistant_delta",
+        json!({"text": "live"}),
+    ));
     let live = socket.next().await.unwrap().unwrap();
     let raw_live: Value = serde_json::from_str(live.to_text().unwrap()).unwrap();
     assert!(raw_live.get("type").is_none());
@@ -8071,9 +8069,8 @@ async fn broadcast_lag_sends_session_scoped_resync_marker_and_closes_for_replay(
     // Flood far past the broadcast ring (capacity 256) without yielding:
     // on this current-thread runtime the serve_socket task stays parked, so
     // its event receiver must come back Lagged.
-    let events = daemon.event_tx.clone();
     for index in 0..300_u64 {
-        let _ = events.send(WireEvent::live(
+        daemon.publish_live(WireEvent::live(
             &session_id,
             index + 1,
             "note",
@@ -8615,9 +8612,8 @@ async fn reconnect_attach_after_resync_replays_missed_durable_suffix() {
         .unwrap()
         .n()
         .unwrap();
-    let events = daemon.event_tx.clone();
     for index in 0..300_u64 {
-        let _ = events.send(WireEvent::live(
+        daemon.publish_live(WireEvent::live(
             &session_id,
             index + 1,
             "note",

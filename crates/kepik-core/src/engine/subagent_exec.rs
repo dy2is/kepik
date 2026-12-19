@@ -90,6 +90,17 @@ A final reply without a `## Answer` section is a failed contract.
 /// The child report is inlined into the parent context; cap it so one child
 /// cannot flood the parent. The child journal keeps the full text.
 const CHILD_REPORT_INLINE_CAP: usize = 20_000;
+const CHILD_DELTA_COALESCE_INTERVAL: Duration = Duration::from_millis(150);
+const CHILD_DELTA_COALESCE_BYTES: usize = 2048;
+
+#[derive(Debug)]
+pub(super) struct ChildDeltaBuffer {
+    turn_id: String,
+    event: &'static str,
+    response_id: Option<String>,
+    text: String,
+    first_at: std::time::Instant,
+}
 
 /// A read-only batch shares just the parent event sink while it is running.
 /// Synchronous appends never hold its lock across a child await.
@@ -348,22 +359,82 @@ impl super::Engine {
     }
 
     /// The daemon has no live actor for a delegated session. Persist only the
-    /// same public deltas its actor would have exposed through attach.
+    /// same public deltas its actor would have exposed through attach,
+    /// coalescing consecutive deltas over ~150ms / >= 2 KiB via volatile
+    /// non-fsync journal writes.
     pub(super) fn spool_child_delta(
         &mut self,
         turn_id: &str,
-        event: &str,
-        payload: Value,
+        event: &'static str,
+        response_id: Option<&str>,
+        delta: &str,
     ) -> std::io::Result<()> {
-        self.journal.emit(
-            &format!("stream_{event}"),
-            json!({
-                "event":event,
-                "event_n":self.journal.event_count().saturating_add(1),
-                "turn_id":turn_id,
-                "payload":payload
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let same_stream = self.child_delta_buffer.as_ref().is_some_and(|buf| {
+            buf.turn_id == turn_id
+                && buf.event == event
+                && buf.response_id.as_deref() == response_id
+        });
+        if !same_stream {
+            self.flush_child_delta()?;
+        }
+        let flush_now = match self.child_delta_buffer.as_mut() {
+            Some(buf) => {
+                buf.text.push_str(delta);
+                buf.text.len() >= CHILD_DELTA_COALESCE_BYTES
+                    || buf.first_at.elapsed() >= CHILD_DELTA_COALESCE_INTERVAL
+            }
+            None => {
+                let immediate = delta.len() >= CHILD_DELTA_COALESCE_BYTES;
+                self.child_delta_buffer = Some(ChildDeltaBuffer {
+                    turn_id: turn_id.to_owned(),
+                    event,
+                    response_id: response_id.map(str::to_owned),
+                    text: delta.to_owned(),
+                    first_at: std::time::Instant::now(),
+                });
+                immediate
+            }
+        };
+        if flush_now {
+            self.flush_child_delta()?;
+        }
+        Ok(())
+    }
+
+    /// Flush any buffered child stream deltas before durable events or turn end.
+    pub(super) fn flush_child_delta(&mut self) -> std::io::Result<()> {
+        let Some(buffer) = self.child_delta_buffer.take() else {
+            return Ok(());
+        };
+        if buffer.text.is_empty() {
+            return Ok(());
+        }
+        let payload = match buffer.event {
+            "thinking" => json!({
+                "summary": true,
+                "response_id": buffer.response_id.unwrap_or_default(),
+                "text": buffer.text,
             }),
-        )?;
+            _ => json!({"text": buffer.text}),
+        };
+        let kind = format!("stream_{}", buffer.event);
+        let row = json!({
+            "event": buffer.event,
+            "event_n": self.journal.event_count().saturating_add(1),
+            "turn_id": buffer.turn_id,
+            "payload": payload,
+        });
+        match &mut self.journal {
+            SessionJournal::Flat(journal) => {
+                journal.emit_volatile(&kind, row)?;
+            }
+            SessionJournal::Native(_) => {
+                self.journal.emit(&kind, row)?;
+            }
+        }
         Ok(())
     }
 
@@ -869,6 +940,7 @@ impl Child {
                 }
             };
             drop(child_future);
+            let _ = child.flush_child_delta();
             match append_error {
                 Some(err) => Err(err.into()),
                 None => outcome,

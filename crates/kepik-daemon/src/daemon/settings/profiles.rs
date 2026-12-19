@@ -297,11 +297,28 @@ struct State {
 }
 
 #[derive(Default)]
+struct WakeRefresh(Arc<tokio::sync::Notify>);
+
+impl std::ops::Deref for WakeRefresh {
+    type Target = Arc<tokio::sync::Notify>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for WakeRefresh {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Accounts {
     home: PathBuf,
     state: Mutex<State>,
     switching: Mutex<()>,
-    wake_refresh: Arc<tokio::sync::Notify>,
+    wake_refresh: WakeRefresh,
 }
 
 pub(super) struct Update<'a> {
@@ -516,7 +533,7 @@ impl Accounts {
         if ready()? {
             return Ok(());
         }
-        self.wake_refresh.notify_one();
+        self.wake_refresh.0.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -542,9 +559,10 @@ impl Accounts {
 
     fn refresh_loop(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        let wake = self.wake_refresh.clone();
+        let wake = self.wake_refresh.0.clone();
         tokio::spawn(async move {
             while let Some(store) = weak.upgrade() {
+                let mut has_connected = false;
                 let mut delay = Duration::from_secs(60);
                 if let Ok(pool) = store.pool("chatgpt") {
                     for p in pool
@@ -555,6 +573,7 @@ impl Accounts {
                         let Some(account) = p.account().filter(|a| a.connected()) else {
                             continue;
                         };
+                        has_connected = true;
                         if account.needs_refresh() {
                             let _ = store.renew(p.id).await;
                         } else {
@@ -563,9 +582,13 @@ impl Accounts {
                     }
                 }
                 drop(store);
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {},
-                    _ = wake.notified() => {},
+                if has_connected {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = wake.notified() => {},
+                    }
+                } else {
+                    wake.notified().await;
                 }
             }
         });
@@ -649,6 +672,10 @@ impl Update<'_> {
             state.temporary.remove(name);
         } else {
             state.temporary.insert(name);
+        }
+        drop(state);
+        if name == "chatgpt" {
+            self.store.wake_refresh.0.notify_one();
         }
         Ok(())
     }

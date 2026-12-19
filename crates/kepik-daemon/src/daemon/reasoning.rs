@@ -58,17 +58,24 @@ impl Daemon {
                 )
             })
             .ok_or_else(|| invalid("Invalid reasoning effort."))?;
-        let actor = self.ensure_session_actor(sid)?;
-        let (response, rx) = oneshot::channel();
-        actor
-            .tx
-            .send(SessionActorCommand::SetEffort {
-                effort: effort.into(),
-                response,
-            })
-            .await
-            .map_err(|_| invalid("Session actor unavailable."))?;
-        rx.await.map_err(|_| invalid("Session actor stopped."))?
+        for _ in 0..2 {
+            let actor = self.ensure_session_actor(sid)?;
+            let (response, rx) = oneshot::channel();
+            if actor
+                .tx
+                .send(SessionActorCommand::SetEffort {
+                    effort: effort.into(),
+                    response,
+                })
+                .await
+                .is_err()
+            {
+                self.remove_actor_if_generation(sid, actor.generation);
+                continue;
+            }
+            return rx.await.map_err(|_| invalid("Session actor stopped."))?;
+        }
+        Err(invalid("Session actor unavailable."))
     }
 }
 

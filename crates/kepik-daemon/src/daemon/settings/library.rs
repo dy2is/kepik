@@ -1185,6 +1185,7 @@ mod tests {
                         running: flag,
                         snapshot: Arc::new(Mutex::new(ActorSnapshot::default())),
                         tx: tx.clone(),
+                        lease: Arc::new(()),
                     },
                 );
             }

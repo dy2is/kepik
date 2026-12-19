@@ -33,6 +33,7 @@ pub(crate) struct SessionActorHandle {
     pub(crate) running: Arc<AtomicBool>,
     pub(crate) snapshot: Arc<Mutex<ActorSnapshot>>,
     pub(crate) tx: mpsc::Sender<SessionActorCommand>,
+    pub(crate) lease: Arc<()>,
 }
 
 pub(crate) enum SessionActorCommand {
@@ -262,6 +263,8 @@ pub(crate) struct SubagentSwarmState {
     pub(crate) active: BTreeMap<String, ActiveSubagentDescriptor>,
     pub(crate) completed_reports: BTreeMap<String, SubagentReportEnvelope>,
     pub(crate) terminated: BTreeMap<String, String>,
+    completed_order: VecDeque<String>,
+    terminated_order: VecDeque<String>,
 }
 
 #[allow(dead_code)]
@@ -272,6 +275,8 @@ impl SubagentSwarmState {
             active: BTreeMap::new(),
             completed_reports: BTreeMap::new(),
             terminated: BTreeMap::new(),
+            completed_order: VecDeque::new(),
+            terminated_order: VecDeque::new(),
         }
     }
 
@@ -552,6 +557,20 @@ impl SubagentSwarmState {
         })
     }
 
+    fn record_terminated(&mut self, handle: String, status: String) {
+        if !self.terminated.contains_key(&handle) {
+            self.terminated_order.push_back(handle.clone());
+        }
+        self.terminated.insert(handle, status);
+        while self.terminated.len() > MAX_COMPLETED_REPORTS {
+            if let Some(oldest) = self.terminated_order.pop_front() {
+                self.terminated.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn complete_with_report(
         &mut self,
         envelope: SubagentReportEnvelope,
@@ -560,8 +579,18 @@ impl SubagentSwarmState {
         let handle = envelope.handle.clone();
         let mut child = self.active.remove(&handle).expect("validated active child");
         child.lease.revoked = true;
+        if !self.completed_reports.contains_key(&handle) {
+            self.completed_order.push_back(handle.clone());
+        }
         self.completed_reports.insert(handle.clone(), envelope);
-        self.terminated.insert(handle, status.to_owned());
+        while self.completed_reports.len() > MAX_COMPLETED_REPORTS {
+            if let Some(oldest) = self.completed_order.pop_front() {
+                self.completed_reports.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.record_terminated(handle, status.to_owned());
         child.lease
     }
 
@@ -578,7 +607,7 @@ impl SubagentSwarmState {
             ))
         })?;
         child.lease.revoked = true;
-        self.terminated.insert(handle.to_owned(), status.to_owned());
+        self.record_terminated(handle.to_owned(), status.to_owned());
         Ok(child.lease)
     }
 
@@ -589,7 +618,7 @@ impl SubagentSwarmState {
         let mut released = Vec::with_capacity(active.len());
         for (handle, mut child) in active {
             child.lease.revoked = true;
-            self.terminated.insert(handle.clone(), status.to_owned());
+            self.record_terminated(handle.clone(), status.to_owned());
             released.push((handle, child.lease));
         }
         released
@@ -770,6 +799,10 @@ pub(crate) enum DrainOutcome {
 /// Live (non-terminal) queue capacity. Terminal history never consumes it;
 /// it matches the engine's steering capacity so a seam item always fits.
 pub(crate) const QUEUE_MAX: usize = MAX_STEERING_ITEMS;
+const MAX_TERMINAL_QUEUE_HISTORY: usize = 32;
+const MAX_COMPLETED_REPORTS: usize = 16;
+const MAX_OBJECTIVE_RECONCILIATIONS: usize = 64;
+const MAX_OVERRIDE_SUBMISSIONS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct QueueItem {
@@ -975,8 +1008,40 @@ impl SessionActor {
 
     pub(crate) async fn run(mut self) {
         let mut drained = None;
-        while let Some(command) = self.commands.recv().await {
-            self.refresh_snapshot();
+        loop {
+            let command = if self.is_idle() {
+                let timeout = self.daemon.actor_idle_timeout(&self.session_id);
+                match tokio::time::timeout(timeout, self.commands.recv()).await {
+                    Ok(Some(cmd)) => cmd,
+                    Ok(None) => break,
+                    Err(_) => {
+                        let idle = self.is_idle();
+                        if idle
+                            && self.daemon.try_evict_idle_actor(
+                                &self.session_id,
+                                self.generation,
+                                || {
+                                    if self.commands.is_empty() {
+                                        self.commands.close();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                            )
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let Some(cmd) = self.commands.recv().await else {
+                    break;
+                };
+                cmd
+            };
+            let mut snapshot_dirty = false;
             match command {
                 SessionActorCommand::Chat {
                     prompt,
@@ -985,6 +1050,7 @@ impl SessionActor {
                     submission_id,
                     response,
                 } => {
+                    snapshot_dirty = true;
                     if let Some(submission) = &submission_id {
                         if self.override_submissions.contains(submission) {
                             let _ = response.send(Err(invalid("duplicate override submission")));
@@ -1033,6 +1099,9 @@ impl SessionActor {
                     match self.start_chat(prompt, continuation) {
                         Ok(accepted_rx) => {
                             if let Some(submission) = submission_id {
+                                if self.override_submissions.len() >= MAX_OVERRIDE_SUBMISSIONS {
+                                    self.override_submissions.clear();
+                                }
                                 self.override_submissions.insert(submission);
                             }
                             if restore_model.is_some() {
@@ -1049,6 +1118,7 @@ impl SessionActor {
                     }
                 }
                 SessionActorCommand::Interrupt { mode, response } => {
+                    snapshot_dirty = true;
                     let result = match mode {
                         None => self.interrupt(),
                         Some(mode) => self.interrupt_moded(&mode),
@@ -1062,6 +1132,7 @@ impl SessionActor {
                     reconciliation,
                     response,
                 } => {
+                    snapshot_dirty = text.is_some();
                     let result = self.queue_with_reconciliation(text, mode, cqid, reconciliation);
                     let _ = response.send(result);
                 }
@@ -1071,21 +1142,26 @@ impl SessionActor {
                     response,
                 } => {
                     let result = self.queue_edit(qid, text);
+                    snapshot_dirty = result.is_ok();
                     let _ = response.send(result);
                 }
                 SessionActorCommand::QueueCancel { qid, response } => {
                     let result = self.queue_cancel(qid);
+                    snapshot_dirty = result.is_ok();
                     let _ = response.send(result);
                 }
                 SessionActorCommand::ClaimSteering { request, response } => {
                     let result = self.claim_steering(request);
+                    snapshot_dirty = matches!(&result, Ok(Some(_)));
                     let _ = response.send(result);
                 }
                 SessionActorCommand::SteeringDelivered { delivery, response } => {
                     let result = self.steering_delivered(delivery);
+                    snapshot_dirty = result.is_ok();
                     let _ = response.send(result);
                 }
                 SessionActorCommand::SetEffort { effort, response } => {
+                    snapshot_dirty = true;
                     let result = self.set_effort(effort);
                     let _ = response.send(result);
                 }
@@ -1098,6 +1174,7 @@ impl SessionActor {
                     provider,
                     response,
                 } => {
+                    snapshot_dirty = true;
                     let result = self.apply_model_choice(model, None, provider);
                     let _ = response.send(result);
                 }
@@ -1108,6 +1185,7 @@ impl SessionActor {
                     expected_chat,
                     response,
                 } => {
+                    snapshot_dirty = true;
                     let result = self.acknowledge_recovery(
                         reason,
                         settlements,
@@ -1125,6 +1203,7 @@ impl SessionActor {
                         .as_ref()
                         .is_some_and(|turn| turn.run_id == run_id)
                     {
+                        snapshot_dirty = true;
                         self.finish_active_turn(publication);
                         if !self.promotion_suppressed {
                             let _ = self.promote_next_queued(None);
@@ -1242,6 +1321,7 @@ impl SessionActor {
                     persist_terminal,
                     response,
                 } => {
+                    snapshot_dirty = true;
                     let result = self.prime_turn_for_interrupt_race(
                         turn_id,
                         terminal_latched,
@@ -1275,6 +1355,7 @@ impl SessionActor {
                     objective,
                     response,
                 } => {
+                    snapshot_dirty = true;
                     let result = self.start_hold_with_objective(duration, objective);
                     let _ = response.send(result);
                 }
@@ -1283,20 +1364,28 @@ impl SessionActor {
                     objective,
                     response,
                 } => {
+                    snapshot_dirty = true;
                     let result = self.start_cooperative_hold_with_objective(objective);
                     let _ = response.send(result);
                 }
             }
-            self.refresh_snapshot();
+            if snapshot_dirty {
+                self.refresh_snapshot();
+            }
         }
+        let was_idle = self.is_idle();
         // Cleanly release any remaining active subagent leases on channel
         // disconnect or shutdown so no orphaned territory locks outlive the
         // session actor.
-        let _ = self.subagent_release_all("disconnected", "actor_exit");
+        if !self.swarm.active.is_empty() {
+            let _ = self.subagent_release_all("disconnected", "actor_exit");
+        }
         if let Some(turn) = self.running_turn.take() {
             turn.handle.abort();
         }
-        self.refresh_snapshot();
+        if !was_idle {
+            self.refresh_snapshot();
+        }
         // Drop buffered replies and close the channel before acknowledging
         // drain. No caller should keep waiting on a command we won't handle.
         drop(self.commands);
@@ -1304,6 +1393,48 @@ impl SessionActor {
             .remove_actor_if_generation(&self.session_id, self.generation);
         if let Some((response, result)) = drained {
             let _ = response.send(result);
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.running_turn.is_none()
+            && !self.running.load(Ordering::Acquire)
+            && !self
+                .queue
+                .iter()
+                .any(|item| matches!(item.state.as_str(), "queued" | "injecting"))
+            && self.swarm.active.is_empty()
+    }
+
+    fn prune_terminal_history(&mut self) {
+        let terminal_count = self
+            .queue
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.state.as_str(),
+                    "injected" | "promoted" | "cancelled" | "expired"
+                )
+            })
+            .count();
+        if terminal_count > MAX_TERMINAL_QUEUE_HISTORY {
+            let mut to_remove = terminal_count - MAX_TERMINAL_QUEUE_HISTORY;
+            self.queue.retain(|item| {
+                let is_terminal = matches!(
+                    item.state.as_str(),
+                    "injected" | "promoted" | "cancelled" | "expired"
+                );
+                if is_terminal && to_remove > 0 {
+                    to_remove -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if self.objective_reconciliations.len() > MAX_OBJECTIVE_RECONCILIATIONS {
+            let drop_count = self.objective_reconciliations.len() - MAX_OBJECTIVE_RECONCILIATIONS;
+            self.objective_reconciliations.drain(..drop_count);
         }
     }
 
@@ -2308,6 +2439,7 @@ impl SessionActor {
         cancelled.reason = Some("user".into());
         self.persist_queue_event("queue_cancelled", &cancelled)?;
         self.queue[index] = cancelled.clone();
+        self.prune_terminal_history();
         self.publish_queue("queue_cancelled", Some(&cancelled));
         self.sync_queue_cache();
         Ok(json!({"accepted": true, "qid": qid, "queue": self.queue}))
@@ -2445,6 +2577,7 @@ impl SessionActor {
         if let Some(record) = merge_record.clone() {
             self.objective_reconciliations.push(record);
         }
+        self.prune_terminal_history();
         self.sync_queue_cache();
         self.publish_queue_with_reconciliation(
             "queue_injected",
@@ -2521,6 +2654,7 @@ impl SessionActor {
                 // terminal state the journal does not prove.
                 self.persist_queue_event("queue_updated", &expired)?;
                 self.queue[index] = expired;
+                self.prune_terminal_history();
                 self.sync_queue_cache();
                 self.publish_queue("queue_updated", Some(&self.queue[index]));
                 return Err(error);
@@ -2534,6 +2668,7 @@ impl SessionActor {
         promoted.event_n = Some(run_id);
         self.persist_queue_event("queue_injected", &promoted)?;
         self.queue[index] = promoted;
+        self.prune_terminal_history();
         self.sync_queue_cache();
         self.publish_queue("queue_injected", Some(&self.queue[index]));
         Ok(())
@@ -2566,6 +2701,7 @@ impl SessionActor {
             }
             self.persist_queue_event("queue_injected", &injected)?;
             self.queue[index] = injected;
+            self.prune_terminal_history();
             self.sync_queue_cache();
             self.publish_queue("queue_injected", Some(&self.queue[index]));
         }
@@ -4558,5 +4694,91 @@ mod tests {
             crate::wire::EVENT_SUBAGENT_TERMINAL.to_owned(),
             Some("sub_b".into())
         )));
+    }
+
+    #[test]
+    fn terminal_queue_and_completed_reports_are_pruned_to_bounded_caps() {
+        let root = tempfile::tempdir().unwrap();
+        let mut actor = idle_actor(&root, "prune-test");
+
+        for i in 0..50 {
+            actor.queue.push(QueueItem {
+                qid: format!("q_{i}"),
+                cqid: format!("cq_{i}"),
+                text: format!("msg {i}"),
+                has_media: false,
+                state: if i == 10 {
+                    "queued".into()
+                } else {
+                    "injected".into()
+                },
+                queued_ts: i as u64,
+                queued_by: "client".into(),
+                origin_client: None,
+                origin_session: Some("prune-test".into()),
+                handle: None,
+                seam: None,
+                reason: None,
+                detail: None,
+                event_n: None,
+                replayed: false,
+                mode: Some("seam".into()),
+                revision: 1,
+                claim_id: None,
+            });
+        }
+        actor.prune_terminal_history();
+        assert!(actor
+            .queue
+            .iter()
+            .any(|item| item.qid == "q_10" && item.state == "queued"));
+        let terminal_remaining = actor
+            .queue
+            .iter()
+            .filter(|item| item.state == "injected")
+            .count();
+        assert_eq!(terminal_remaining, MAX_TERMINAL_QUEUE_HISTORY);
+        assert_eq!(actor.queue.last().unwrap().qid, "q_49");
+
+        let budget = SwarmBudget::default();
+        for i in 0..25 {
+            let handle = format!("sub_{i:02}");
+            let spawn = make_spawn_event(
+                "prune-test",
+                &handle,
+                None,
+                &format!("src/f{i}.rs"),
+                kepik_types::TerritoryAccessMode::ReadOnly,
+                1,
+                budget,
+            );
+            actor.swarm.spawn(&spawn).unwrap();
+            let env = SubagentReportEnvelope {
+                schema_version: kepik_types::SUBAGENT_VNEXT_SCHEMA_VERSION,
+                session_id: "prune-test".into(),
+                handle: handle.clone(),
+                sections: kepik_types::SubagentReportSections {
+                    answer: "ok".into(),
+                    evidence_summary: None,
+                    artifacts: vec![],
+                    confidence: kepik_types::ReportConfidence::High,
+                    confidence_note: None,
+                    open_questions: vec![],
+                    extra: BTreeMap::new(),
+                },
+                evidence_refs: vec![],
+                report_path: None,
+                verified_count: 0,
+                unverified_count: 0,
+                report_ok: true,
+                error: None,
+                extra: BTreeMap::new(),
+            };
+            actor.swarm.complete_with_report(env, "completed");
+        }
+        assert_eq!(actor.swarm.completed_reports.len(), MAX_COMPLETED_REPORTS);
+        assert_eq!(actor.swarm.terminated.len(), MAX_COMPLETED_REPORTS);
+        assert!(actor.swarm.completed_reports.contains_key("sub_24"));
+        assert!(!actor.swarm.completed_reports.contains_key("sub_00"));
     }
 }

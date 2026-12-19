@@ -5,8 +5,17 @@ use std::future::Future;
 use std::io;
 use std::task::Poll;
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> io::Result<()> {
     let config = DaemonConfig::from_environment()?;
     // `tokio::signal::ctrl_c()` only installs the OS handler on its first
     // poll, so the handler must be armed before any startup diagnostic can be

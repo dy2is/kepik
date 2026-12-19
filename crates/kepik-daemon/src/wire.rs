@@ -31,9 +31,9 @@ pub(crate) fn summary_from_journal(
     meta: &Map<String, Value>,
 ) -> SessionSummary {
     let last_event_n = journal
-        .read_all()
-        .ok()
-        .and_then(|events| events.last().and_then(|event| event.n()))
+        .events()
+        .last()
+        .and_then(|event| event.n())
         .unwrap_or_default();
     SessionSummary {
         session_id: session_id.into(),
@@ -485,25 +485,275 @@ pub(crate) fn stream_spool_kind(event: &str) -> Option<&'static str> {
         .find_map(|&(name, kind)| (name == event).then_some(kind))
 }
 
-pub(crate) fn persist_stream_projection(
+const STREAM_SPOOL_COALESCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+const STREAM_SPOOL_COALESCE_BYTES: usize = 2048;
+
+enum SpoolCommand {
+    Event(Box<WireEvent>),
+    Flush(Option<std::sync::mpsc::SyncSender<()>>),
+}
+
+struct PendingStreamDelta {
+    kind: &'static str,
+    event: String,
+    event_n: Option<u64>,
+    turn_id: Option<String>,
+    response_id: Option<String>,
+    summary: bool,
+    text: String,
+    first_at: std::time::Instant,
+}
+
+/// Per-turn non-blocking stream-spool coalescer.
+///
+/// Holds one lazily-opened `Journal` handle on a dedicated `spawn_blocking`
+/// worker, coalescing consecutive `stream_text` / `stream_thinking` deltas
+/// over ~150ms or >= 2 KiB via `Journal::emit_volatile` (no `fsync` per delta),
+/// and flushing immediately on stream-kind switches, non-delta/tool/terminal
+/// events, and at turn end.
+pub(crate) struct StreamSpooler {
+    kepik_home: std::path::PathBuf,
+    session_id: String,
+    tx: Option<std::sync::mpsc::Sender<SpoolCommand>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StreamSpooler {
+    pub(crate) fn new(
+        kepik_home: impl Into<std::path::PathBuf>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            kepik_home: kepik_home.into(),
+            session_id: session_id.into(),
+            tx: None,
+            worker: None,
+        }
+    }
+
+    fn ensure_worker(&mut self) -> &std::sync::mpsc::Sender<SpoolCommand> {
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let kepik_home = self.kepik_home.clone();
+            let session_id = self.session_id.clone();
+            let worker = tokio::task::spawn_blocking(move || {
+                run_stream_spool_worker(&kepik_home, &session_id, rx);
+            });
+            self.tx = Some(tx);
+            self.worker = Some(worker);
+        }
+        self.tx
+            .as_ref()
+            .expect("stream spool worker sender initialized")
+    }
+
+    pub(crate) fn record(&mut self, wire: &WireEvent) {
+        if stream_spool_kind(&wire.event).is_some() {
+            let _ = self
+                .ensure_worker()
+                .send(SpoolCommand::Event(Box::new(wire.clone())));
+        } else if matches!(
+            wire.event.as_str(),
+            "assistant_committed" | "turn_start" | "turn_end" | "error"
+        ) {
+            self.flush_hint();
+        }
+    }
+
+    pub(crate) fn flush_hint(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(SpoolCommand::Flush(None));
+        }
+    }
+
+    pub(crate) fn flush_sync(&self) {
+        if let Some(tx) = &self.tx {
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(SpoolCommand::Flush(Some(done_tx))).is_ok() {
+                let _ = done_rx.recv();
+            }
+        }
+    }
+
+    pub(crate) async fn finish(mut self) {
+        drop(self.tx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.await;
+        }
+    }
+}
+
+fn flush_pending_stream_delta(
     kepik_home: &Path,
     session_id: &str,
-    event: &WireEvent,
-) -> io::Result<()> {
-    let Some(kind) = stream_spool_kind(&event.event) else {
-        return Ok(());
+    journal: &mut Option<Journal>,
+    pending: &mut Option<PendingStreamDelta>,
+) {
+    let Some(delta) = pending.take() else {
+        return;
     };
-    let mut journal = Journal::open_existing(kepik_home, session_id)?;
-    journal.emit(
-        kind,
+    let Some(journal) = open_spool_journal(kepik_home, session_id, journal) else {
+        return;
+    };
+    let payload = if delta.kind == "stream_thinking" {
+        let mut object = json!({
+            "text": delta.text,
+            "summary": delta.summary,
+            "response_id": delta.response_id.unwrap_or_default(),
+        });
+        if let Some(turn_id) = &delta.turn_id {
+            object["turn_id"] = Value::String(turn_id.clone());
+        }
+        object
+    } else {
+        let mut object = json!({ "text": delta.text });
+        if let Some(turn_id) = &delta.turn_id {
+            object["turn_id"] = Value::String(turn_id.clone());
+        }
+        object
+    };
+    let _ = journal.emit_volatile(
+        delta.kind,
         json!({
-            "event": event.event,
-            "event_n": event.event_n,
-            "turn_id": event.turn_id,
-            "payload": event.payload,
+            "event": delta.event,
+            "event_n": delta.event_n,
+            "turn_id": delta.turn_id,
+            "payload": payload,
         }),
-    )?;
-    Ok(())
+    );
+}
+
+fn open_spool_journal<'a>(
+    kepik_home: &Path,
+    session_id: &str,
+    slot: &'a mut Option<Journal>,
+) -> Option<&'a mut Journal> {
+    if slot.is_none() {
+        *slot = Journal::open_existing(kepik_home, session_id).ok();
+    }
+    slot.as_mut()
+}
+
+fn run_stream_spool_worker(
+    kepik_home: &Path,
+    session_id: &str,
+    rx: std::sync::mpsc::Receiver<SpoolCommand>,
+) {
+    let mut journal: Option<Journal> = None;
+    let mut pending: Option<PendingStreamDelta> = None;
+
+    loop {
+        let msg = match pending.as_ref() {
+            Some(current) => {
+                let remaining =
+                    STREAM_SPOOL_COALESCE_INTERVAL.saturating_sub(current.first_at.elapsed());
+                match rx.recv_timeout(remaining) {
+                    Ok(cmd) => cmd,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        flush_pending_stream_delta(
+                            kepik_home,
+                            session_id,
+                            &mut journal,
+                            &mut pending,
+                        );
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+        };
+
+        match msg {
+            SpoolCommand::Flush(ack) => {
+                flush_pending_stream_delta(kepik_home, session_id, &mut journal, &mut pending);
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
+                }
+            }
+            SpoolCommand::Event(wire) => {
+                let Some(kind) = stream_spool_kind(&wire.event) else {
+                    continue;
+                };
+                if matches!(kind, "stream_text" | "stream_thinking") {
+                    if let Some(text) = wire.payload.get("text").and_then(Value::as_str) {
+                        let response_id = wire
+                            .payload
+                            .get("response_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let summary = wire
+                            .payload
+                            .get("summary")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let matches_pending = pending.as_ref().is_some_and(|current| {
+                            current.kind == kind
+                                && current.turn_id == wire.turn_id
+                                && current.response_id == response_id
+                                && current.summary == summary
+                        });
+                        if !matches_pending {
+                            flush_pending_stream_delta(
+                                kepik_home,
+                                session_id,
+                                &mut journal,
+                                &mut pending,
+                            );
+                        }
+                        let flush_now = match pending.as_mut() {
+                            Some(current) => {
+                                current.text.push_str(text);
+                                current.event_n = wire.event_n;
+                                current.text.len() >= STREAM_SPOOL_COALESCE_BYTES
+                                    || current.first_at.elapsed() >= STREAM_SPOOL_COALESCE_INTERVAL
+                            }
+                            None => {
+                                let immediate = text.len() >= STREAM_SPOOL_COALESCE_BYTES;
+                                pending = Some(PendingStreamDelta {
+                                    kind,
+                                    event: wire.event.clone(),
+                                    event_n: wire.event_n,
+                                    turn_id: wire.turn_id.clone(),
+                                    response_id,
+                                    summary,
+                                    text: text.to_owned(),
+                                    first_at: std::time::Instant::now(),
+                                });
+                                immediate
+                            }
+                        };
+                        if flush_now {
+                            flush_pending_stream_delta(
+                                kepik_home,
+                                session_id,
+                                &mut journal,
+                                &mut pending,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                flush_pending_stream_delta(kepik_home, session_id, &mut journal, &mut pending);
+                if let Some(j) = open_spool_journal(kepik_home, session_id, &mut journal) {
+                    let _ = j.emit(
+                        kind,
+                        json!({
+                            "event": wire.event,
+                            "event_n": wire.event_n,
+                            "turn_id": wire.turn_id,
+                            "payload": wire.payload,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    flush_pending_stream_delta(kepik_home, session_id, &mut journal, &mut pending);
 }
 
 pub(crate) fn set_unverified_outcome(payload: &mut Map<String, Value>) {
@@ -2168,5 +2418,67 @@ mod tests {
         assert_eq!(wire.payload["turn_id"], "turn-1");
         assert_eq!(wire.payload["falsifier_id"], "craf-1");
         assert_eq!(stream_spool_kind(&wire.event), None);
+    }
+
+    #[tokio::test]
+    async fn stream_spooler_coalesces_deltas_and_flushes_on_kind_switch_and_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut journal =
+            Journal::create_session(root.path(), "spool", workspace.path(), None, "m").unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id": "t1"}))
+            .unwrap();
+
+        let mut spooler = StreamSpooler::new(root.path(), "spool");
+        for (idx, chunk) in ["hel", "lo ", "world"].iter().enumerate() {
+            let mut w = WireEvent::live(
+                "spool",
+                (idx + 1) as u64,
+                "text",
+                json!({"text": chunk, "turn_id": "t1"}),
+            );
+            w.turn_id = Some("t1".into());
+            spooler.record(&w);
+        }
+        let mut thinking = WireEvent::live(
+            "spool",
+            4,
+            "thinking",
+            json!({"text": "plan", "summary": true, "response_id": "r1", "turn_id": "t1"}),
+        );
+        thinking.turn_id = Some("t1".into());
+        spooler.record(&thinking);
+        let mut more = WireEvent::live("spool", 5, "text", json!({"text": "!", "turn_id": "t1"}));
+        more.turn_id = Some("t1".into());
+        spooler.record(&more);
+        spooler.finish().await;
+
+        let reopened = Journal::open_existing(root.path(), "spool").unwrap();
+        let stream_rows: Vec<_> = reopened
+            .events()
+            .iter()
+            .filter(|e| matches!(e.kind(), Some("stream_text" | "stream_thinking")))
+            .collect();
+        assert_eq!(
+            stream_rows.len(),
+            3,
+            "expected 2 coalesced text rows + 1 thinking row: {stream_rows:?}"
+        );
+        assert_eq!(stream_rows[0].kind(), Some("stream_text"));
+        assert_eq!(
+            stream_rows[0].get("payload").unwrap()["text"],
+            "hello world"
+        );
+        assert_eq!(stream_rows[1].kind(), Some("stream_thinking"));
+        assert_eq!(stream_rows[1].get("payload").unwrap()["text"], "plan");
+        assert_eq!(stream_rows[2].kind(), Some("stream_text"));
+        assert_eq!(stream_rows[2].get("payload").unwrap()["text"], "!");
+
+        let tail = durable_live_tail("spool", reopened.events(), &Default::default());
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[0].payload["text"], "hello world");
+        assert_eq!(tail[1].event, "thinking");
+        assert_eq!(tail[2].payload["text"], "!");
     }
 }

@@ -317,6 +317,23 @@ impl Journal {
     /// Append a flat Python-shaped event. `fields` must be an object; a
     /// non-object is retained under `data` rather than discarded.
     pub fn emit(&mut self, kind: &str, fields: Value) -> io::Result<JournalEvent> {
+        self.emit_with_sync(kind, fields, true)
+    }
+
+    /// Append a volatile crash-tail hint (such as `stream_text` or
+    /// `stream_thinking`) under `.journal.lock`, maintaining the valid JSONL
+    /// sequence and in-memory `prefix_hash`, without calling `file.sync_all()`
+    /// or `sync_parent()`.
+    pub fn emit_volatile(&mut self, kind: &str, fields: Value) -> io::Result<JournalEvent> {
+        self.emit_with_sync(kind, fields, false)
+    }
+
+    fn emit_with_sync(
+        &mut self,
+        kind: &str,
+        fields: Value,
+        durable_sync: bool,
+    ) -> io::Result<JournalEvent> {
         if kind.trim().is_empty() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -326,7 +343,7 @@ impl Journal {
 
         let lock = open_lock(&self.lock_path)?;
         lock.lock_exclusive()?;
-        let result = self.emit_locked(kind, fields);
+        let result = self.emit_locked(kind, fields, durable_sync);
         let unlock_result = lock.unlock();
         match (result, unlock_result) {
             (Ok(event), Ok(())) => Ok(event),
@@ -335,7 +352,12 @@ impl Journal {
         }
     }
 
-    fn emit_locked(&mut self, kind: &str, fields: Value) -> io::Result<JournalEvent> {
+    fn emit_locked(
+        &mut self,
+        kind: &str,
+        fields: Value,
+        durable_sync: bool,
+    ) -> io::Result<JournalEvent> {
         if self.session_dir.join(".restore-intent.json").try_exists()? {
             return Err(io::Error::new(
                 ErrorKind::WouldBlock,
@@ -401,8 +423,12 @@ impl Journal {
         }
         ensure_signature(&self.events_path, opened_signature)?;
         file.write_all(&record)?;
-        file.sync_all()?;
-        sync_parent(&self.events_path)?;
+        if durable_sync {
+            file.sync_all()?;
+            sync_parent(&self.events_path)?;
+        } else {
+            file.flush()?;
+        }
         let signature = FileSignature::from_file(&file)?;
         if signature.len != opened_signature.len + record.len() as u64 {
             return Err(journal_changed());
@@ -3757,5 +3783,46 @@ mod tests {
             .offload("turn-3", "large body")
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn emit_volatile_preserves_sequence_prefix_hash_and_interop_with_durable_emit() {
+        let root = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let mut writer_a =
+            Journal::create_session(root.path(), "volatile", workspace.path(), None, "m").unwrap();
+        let mut writer_b = Journal::open_existing(root.path(), "volatile").unwrap();
+
+        let v1 = writer_a
+            .emit_volatile(
+                "stream_text",
+                serde_json::json!({"event":"text","event_n":1,"turn_id":"t1","payload":{"text":"hel"}}),
+            )
+            .unwrap();
+        let v2 = writer_a
+            .emit_volatile(
+                "stream_text",
+                serde_json::json!({"event":"text","event_n":2,"turn_id":"t1","payload":{"text":"lo"}}),
+            )
+            .unwrap();
+        assert_eq!(v1.n(), Some(1));
+        assert_eq!(v2.n(), Some(2));
+
+        // Another handle incrementally absorbs volatile records and appends a durable row.
+        let durable = writer_b
+            .emit(
+                "assistant",
+                serde_json::json!({"text":"hello","turn_id":"t1"}),
+            )
+            .unwrap();
+        assert_eq!(durable.n(), Some(3));
+
+        writer_a.refresh().unwrap();
+        assert_eq!(writer_a.events().len(), 4);
+        assert!(writer_a.warnings().is_empty());
+
+        let reopened = Journal::open_existing(root.path(), "volatile").unwrap();
+        assert_eq!(reopened.events(), writer_a.events());
+        assert!(reopened.warnings().is_empty());
     }
 }
