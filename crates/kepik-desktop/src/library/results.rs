@@ -30,7 +30,7 @@ fn details(row: &Row, full: bool) -> String {
             _ => {}
         }
     }
-    if let Some(path) = row.cwd.as_deref().filter(|p| !crate::spaces::managed(p)) {
+    if let Some(path) = row.cwd.as_deref().filter(|_| !row.managed) {
         parts.push(
             row.project_hint
                 .clone()
@@ -79,11 +79,7 @@ fn glyph(row: &Row) -> &'static str {
         ic::ARCHIVE
     } else if row.branched {
         ic::GIT_BRANCH
-    } else if row
-        .cwd
-        .as_deref()
-        .is_some_and(|p| !crate::spaces::managed(p))
-    {
+    } else if row.cwd.is_some() && !row.managed {
         ic::FOLDER
     } else {
         ic::CHAT
@@ -95,10 +91,7 @@ fn height(row: &Row, full: bool) -> f32 {
         88.
     } else if full
         || row.time_hint.is_some()
-        || row
-            .cwd
-            .as_deref()
-            .is_some_and(|p| !crate::spaces::managed(p))
+        || (row.cwd.is_some() && !row.managed)
         || row.branched
         || row.original
         || (row.draft && row.archived)
@@ -117,7 +110,7 @@ fn tooltip(row: &Row, metadata: &str) -> String {
     if let Some(snippet) = &row.snippet {
         parts.push(snippet.clone());
     }
-    if let Some(path) = row.cwd.as_deref().filter(|p| !crate::spaces::managed(p)) {
+    if let Some(path) = row.cwd.as_deref().filter(|_| !row.managed) {
         parts.push(scope::display_path(Path::new(path)));
     }
     parts.join("\n")
@@ -130,7 +123,7 @@ fn matches_sidebar_query(row: &Row, needle: &str) -> bool {
     if row
         .cwd
         .as_deref()
-        .filter(|p| !crate::spaces::managed(p))
+        .filter(|_| !row.managed)
         .is_some_and(|path| {
             row.project_hint
                 .as_deref()
@@ -243,7 +236,10 @@ impl Desktop {
             }
             Some(last) if now - last >= CADENCE_SECS => {
                 self.library.running_poll_at = Some(now);
-                self.refresh_sessions();
+                let snapshot = self.library.activity_snapshot.clone().filter(|_| {
+                    self.panel != Some(Panel::History) && self.library.filter.query.is_empty()
+                });
+                self.request_sessions(snapshot);
                 design::motion::request_repaint_if_visible(ctx, Some(Duration::from_secs(4)));
             }
             Some(last) => {
@@ -365,8 +361,6 @@ impl Desktop {
                 }
                 // Visible rows and one neighbor on each side get hit targets.
                 let chosen = row.id == self.session;
-                let can_open = self.can_open_row(row);
-                let is_running = row.running || (chosen && self.conversation.busy());
                 let children = if chosen {
                     !self.conversation.agents().is_empty()
                 } else {
@@ -377,10 +371,13 @@ impl Desktop {
                 {
                     continue;
                 }
+                let can_open = self.can_open_row(row);
+                let is_running = row.running || (chosen && self.conversation.busy());
                 let id = ui.id().with(("row", &row.id));
                 let options = !row.id.starts_with('@');
                 let more_id = id.with("more");
                 let popup_id = design::motion::menu_id(more_id);
+                design::motion::watch_hover_rect(ui, r);
                 let row_hovered = ui.rect_contains_pointer(r);
                 let row_focused = ui.memory(|m| m.has_focus(id) || m.has_focus(more_id));
                 let menu_open = design::motion::is_menu_open(ui.ctx(), popup_id);
@@ -543,11 +540,7 @@ impl Desktop {
                 draw(
                     y + 20.,
                     &data,
-                    if row
-                        .cwd
-                        .as_deref()
-                        .is_some_and(|p| !crate::spaces::managed(p))
-                    {
+                    if row.cwd.is_some() && !row.managed {
                         type_scale::label_large()
                     } else {
                         type_scale::label_medium()
@@ -643,6 +636,60 @@ fn paint_running_indicator(ui: &Ui, motion: bool, center: Pos2, ink: Color32) {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn running_activities_observe_local_and_remote_changes_without_rebuilding_unchanged_rows() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.online = true;
+        app.session = "local".into();
+        app.library.set_running("local", true);
+        assert!(app.library.is_running("local"));
+        assert!(!app.library.has_background_running("local"));
+        let page = |running| {
+            json!({"snapshot":"snapshot1", "total":1, "next_offset":null,
+            "sessions":[{"session_id":"remote", "title":"Remote", "cwd":null, "running":running}]})
+        };
+        app.refresh_sessions();
+        let (id, _, _) = peer.next().unwrap();
+        app.library_reply(id, Ok(page(true)));
+        assert!(app.library.has_background_running("local"));
+        let previous = app.library.recent.clone();
+        let poll = |app: &mut Desktop, time| {
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| app.poll_running_library(ctx),
+            );
+        };
+        poll(&mut app, 0.);
+        assert!(peer.next().is_none());
+        poll(&mut app, 4.);
+        let (id, _, params) = peer.next().unwrap();
+        assert_eq!(params["if_activity_snapshot"], "snapshot1");
+        app.library_reply(id, Ok(json!({"activity_unchanged":true})));
+        assert!(Arc::ptr_eq(&previous, &app.library.recent));
+        assert!(app.library.is_running("remote"));
+        poll(&mut app, 8.);
+        let (id, _, _) = peer.next().unwrap();
+        // A user refresh that overlaps a pending poll must still read all metadata.
+        app.refresh_sessions();
+        app.library_reply(id, Ok(json!({"activity_unchanged":true})));
+        let (id, _, params) = peer.next().unwrap();
+        assert!(params.get("if_activity_snapshot").is_none());
+        app.library_reply(id, Ok(page(false)));
+        assert!(!app.library.has_background_running("local"));
+        assert!(app.library.is_running("local"));
+        poll(&mut app, 12.);
+        assert!(peer.next().is_none());
+        app.library.disconnected();
+        assert!(!app.library.has_running());
+        assert!(app.library.activity_snapshot.is_none());
+    }
 
     #[test]
     fn minimized_window_skips_running_poll_and_spinner_repaints() {

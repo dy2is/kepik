@@ -44,9 +44,77 @@ require_current_product
 if gh api "$api/git/ref/tags/$tag" >/dev/null 2>&1; then
     echo "::error::Preview tag already exists"; exit 1
 fi
+# Generate real changelog notes from commits since the previous preview tag.
+prev_tag=$(gh api "$api/releases?per_page=30" --jq '
+  [.[] | select(.draft==false and (.tag_name | startswith("preview-"))) | .tag_name] | first // empty
+')
+notes_file=$(mktemp)
+trap 'rm -f "$notes_file"; echo "::error::Preview publication stopped at line $LINENO"' ERR
+python3 - "$repo" "$tag" "$GITHUB_SHA" "$prev_tag" "$notes_file" <<'PY'
+import json, re, subprocess, sys
+
+repo, tag, sha, prev_tag, out_path = sys.argv[1:6]
+lines = []
+commits = []
+if prev_tag and prev_tag != tag:
+    proc = subprocess.run(
+        ["gh", "api", f"repos/{repo}/compare/{prev_tag}...{sha}"],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode == 0:
+        data = json.loads(proc.stdout)
+        for c in reversed(data.get("commits", [])):
+            msg = (c.get("commit", {}).get("message") or "").splitlines()[0].strip()
+            short = (c.get("sha") or "")[:7]
+            if msg and not msg.startswith("Merge "):
+                commits.append((msg, short))
+
+if not commits:
+    proc = subprocess.run(
+        ["git", "log", "-n", "10", "--no-merges", "--pretty=format:%s%x1f%h", sha],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode == 0:
+        for row in proc.stdout.splitlines():
+            if "\x1f" in row:
+                msg, short = row.split("\x1f", 1)
+                if msg.strip():
+                    commits.append((msg.strip(), short.strip()))
+
+lines.append("### What's new")
+lines.append("")
+if commits:
+    pat = re.compile(r"^[a-z]+(?:\(([^)]+)\))?:\s*(.+)$")
+    for msg, short in commits[:20]:
+        m = pat.match(msg)
+        if m and m.group(1):
+            scope = m.group(1).strip()
+            desc = m.group(2).strip()
+            lines.append(f"- **{scope}**: {desc} (`{short}`)")
+        elif m:
+            lines.append(f"- {m.group(2).strip()} (`{short}`)")
+        else:
+            lines.append(f"- {msg} (`{short}`)")
+else:
+    lines.append(f"- Maintenance preview build (`{sha[:7]}`).")
+
+if prev_tag and prev_tag != tag:
+    lines.append("")
+    lines.append(f"[Full changelog](https://github.com/{repo}/compare/{prev_tag}...{tag})")
+
+lines.append("")
+lines.append("---")
+lines.append("_Windows 10/11 x64 preview · SHA-256 verified with GitHub build provenance (unsigned)._")
+
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+
 # A new tag is created only after the draft assets are verified.
 gh release create "$tag" "${files[@]}" --draft --target "$GITHUB_SHA" --prerelease --latest=false \
-    --title "Kepik for Windows · $tag" --notes-file ../release/preview.md
+    --title "Kepik · $tag" --notes-file "$notes_file"
+rm -f "$notes_file"
+trap 'echo "::error::Preview publication stopped at line $LINENO"' ERR
 id=$(gh release view "$tag" --json databaseId --jq .databaseId)
 draft=$(gh api "$api/releases/$id")
 jq -e --arg tag "$tag" --arg commit "$GITHUB_SHA" \

@@ -6,6 +6,50 @@ mod submissions;
 
 mod folderless;
 
+#[test]
+fn text_wakes_are_coalesced_but_terminal_events_are_immediate() {
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        let _ = ctx.run(Default::default(), |_| {});
+    }
+    let (wake, wakes) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |request| wake.send(request.delay).unwrap());
+    let (notices, inbox) = sync_channel(256);
+    let ui = Desktop { notices, ctx };
+    for n in 0..100 {
+        ui.send(Notice::Frame(json!({"event": "text", "n": n})))
+            .unwrap();
+    }
+    let delay = wakes.try_recv().unwrap();
+    assert!(delay > Duration::ZERO && delay <= Duration::from_millis(32));
+    assert!(wakes.try_recv().is_err());
+    ui.send(Notice::Frame(json!({"event":"turn_end"}))).unwrap();
+    assert_eq!(wakes.try_recv().unwrap(), Duration::ZERO);
+    for n in 0..100 {
+        assert!(matches!(inbox.try_recv(), Ok(Notice::Frame(v)) if v["n"] == n));
+    }
+    assert!(matches!(inbox.try_recv(), Ok(Notice::Frame(v)) if v["event"] == "turn_end"));
+}
+
+#[tokio::test]
+async fn idle_and_expired_requests_leave_the_timer_asleep() {
+    let mut pending = Pending::new();
+    assert!(futures_util::poll!(Box::pin(wait_for_timeout(&pending))).is_pending());
+    pending.insert(1, ("library".into(), None));
+    assert!(futures_util::poll!(Box::pin(wait_for_timeout(&pending))).is_pending());
+    pending.insert(
+        2,
+        (
+            "settings".into(),
+            Some(Instant::now() + Duration::from_secs(60)),
+        ),
+    );
+    pending.insert(3, ("library".into(), Some(Instant::now())));
+    timeout(Duration::from_secs(1), wait_for_timeout(&pending))
+        .await
+        .unwrap();
+}
+
 fn send(pending: &mut Pending, id: u64, method: &str, params: Value) -> Value {
     let request = Request {
         id,

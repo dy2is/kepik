@@ -31,6 +31,7 @@ struct Request {
     rows: Vec<Value>,
     partial: bool,
     retried: bool,
+    activity_snapshot: Option<String>,
 }
 
 impl Request {
@@ -125,7 +126,11 @@ pub(super) struct Library {
     notice: String,
     unavailable: bool,
     running_sessions: HashSet<String>,
+    // Include daemon-reported activity in addition to the local overrides.
+    // Navigation checks run for every visible row on every pointer event.
+    active_ids: HashSet<String>,
     running_poll_at: Option<f64>,
+    activity_snapshot: Option<String>,
     pub(super) reveal: Option<Reveal>,
 }
 
@@ -178,6 +183,7 @@ impl Library {
         if session_id.is_empty() || session_id.starts_with('@') {
             return;
         }
+        self.activity_snapshot = None;
         if running {
             self.running_sessions.insert(session_id.to_owned());
         } else {
@@ -188,29 +194,28 @@ impl Library {
     }
 
     pub(crate) fn is_running(&self, session_id: &str) -> bool {
-        self.running_sessions.contains(session_id)
-            || self
-                .recent
-                .iter()
-                .any(|row| row.id == session_id && row.running)
+        self.active_ids.contains(session_id)
     }
 
     pub(crate) fn has_running(&self) -> bool {
-        !self.running_sessions.is_empty() || self.recent.iter().any(|row| row.running)
+        !self.active_ids.is_empty()
     }
 
     pub(crate) fn has_background_running(&self, current_session: &str) -> bool {
-        self.running_sessions.iter().any(|id| id != current_session)
-            || self
-                .recent
-                .iter()
-                .any(|row| row.running && row.id != current_session)
+        self.active_ids.len() > usize::from(self.is_running(current_session))
     }
 
     /// Keep sorting and accent normalization off the per-frame drawing path.
     fn rebuild(&mut self) {
         let rows = self.index.rows(&self.marks, &Filter::default());
         self.recent = self.apply_running(rows);
+        self.active_ids.clone_from(&self.running_sessions);
+        self.active_ids.extend(
+            self.recent
+                .iter()
+                .filter(|row| row.running)
+                .map(|row| row.id.clone()),
+        );
         self.update_results();
     }
 
@@ -260,6 +265,7 @@ impl Library {
     }
 
     pub(super) fn reset_requests(&mut self) {
+        self.activity_snapshot = None;
         self.metadata = None;
         self.matches = None;
         self.refresh = false;
@@ -361,6 +367,10 @@ impl Desktop {
     /// One metadata and one search request at most. A burst of completed
     /// turns invalidates the first page once rather than queuing an RPC per row.
     pub(super) fn refresh_sessions(&mut self) {
+        self.request_sessions(None);
+    }
+
+    fn request_sessions(&mut self, activity_snapshot: Option<String>) {
         if !self.online {
             return;
         }
@@ -369,20 +379,26 @@ impl Desktop {
             return;
         }
         self.library.refresh = false;
-        if self.library.marks.reload().is_err() {
+        if activity_snapshot.is_none() && self.library.marks.reload().is_err() {
             self.library.unavailable = true;
         }
         self.library.notice.clear();
         self.library.generation = self.library.generation.wrapping_add(1);
-        self.fetch_page(Request::default());
+        self.fetch_page(Request {
+            activity_snapshot,
+            ..Default::default()
+        });
         if !self.library.filter.query.trim().is_empty() {
             self.library.due = Some(0.);
         }
     }
 
     fn fetch_page(&mut self, mut request: Request) {
-        let params = json!({"query":request.query, "offset":request.rows.len(),
+        let mut params = json!({"query":request.query, "offset":request.rows.len(),
             "limit":PAGE, "snapshot":request.snapshot});
+        if let Some(snapshot) = &request.activity_snapshot {
+            params["if_activity_snapshot"] = json!(snapshot);
+        }
         match self.bridge.request("library", params) {
             Ok(id) => {
                 request.id = id;
@@ -449,6 +465,14 @@ impl Desktop {
                 return;
             }
         };
+        if request.activity_snapshot.take().is_some() {
+            if page["activity_unchanged"] == true {
+                return;
+            }
+            if lib.marks.reload().is_err() {
+                lib.unavailable = true;
+            }
+        }
         if page["stale"] == true {
             if request.retried {
                 lib.notice = tr("Some conversations could not be loaded.").to_owned();
@@ -475,6 +499,7 @@ impl Desktop {
         };
         lib.publish(&request, &page);
         if meta {
+            lib.activity_snapshot = request.snapshot.filter(|_| !request.partial);
             let cwd = json!(self.project);
             self.sessions = page["sessions"]
                 .as_array()

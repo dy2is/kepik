@@ -254,8 +254,21 @@ struct Desktop {
 }
 impl Desktop {
     fn send(&self, notice: Notice) -> Result<(), String> {
+        let delta = matches!(&notice, Notice::Frame(value)
+            if matches!(value["event"].as_str(), Some("text" | "assistant_delta" | "thinking" | "stream_thinking")));
         self.notices.send(notice).map_err(|_| DISCONNECTED)?;
-        self.ctx.request_repaint();
+        if delta {
+            // egui merges scheduled wakes and subtracts one predicted frame
+            // from the delay. Keep every fragment in order in the inbox.
+            let delay = if crate::design::motion::is_window_minimized(&self.ctx) {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(32)
+            };
+            self.ctx.request_repaint_after(delay);
+        } else {
+            self.ctx.request_repaint();
+        }
         Ok(())
     }
 }
@@ -695,6 +708,13 @@ fn decode(text: &str, pending: &mut Pending) -> Result<Option<Notice>, String> {
     Ok(deadline.map(|_| Notice::Response { id, method, result }))
 }
 
+async fn wait_for_timeout(pending: &Pending) {
+    match pending.values().filter_map(|(_, deadline)| *deadline).min() {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn pump(
     socket: &mut Socket,
     mut queue: mpsc::Receiver<Request>,
@@ -703,10 +723,9 @@ async fn pump(
     ui: &Desktop,
 ) -> Result<(), String> {
     let mut pending = Pending::new();
-    let mut timer = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            _ = timer.tick() => {
+            _ = wait_for_timeout(&pending) => {
                 expire(&mut pending, Instant::now(), |notice| ui.send(notice))?;
             }
             request = queue.recv(), if pending.len() < MAX_PENDING => {

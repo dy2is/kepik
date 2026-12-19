@@ -32,6 +32,11 @@ fn edge(bounds: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     })
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn edge_cursor(bounds: Rect, point: Pos2) -> Option<CursorIcon> {
+    edge(bounds, point).map(|(_, icon)| icon)
+}
+
 pub(super) struct Reveal {
     pub position: f32,
     pub opacity: f32,

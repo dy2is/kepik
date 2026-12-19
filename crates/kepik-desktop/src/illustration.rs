@@ -8,6 +8,18 @@ pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bo
     let at = |x: f32, y: f32| center + vec2(x - 100., y - 64.) * s;
     // Keep the empty canvas quiet behind a dialog. Only the welcome
     // illustration reacts, never the small app mark or a reduced-motion view.
+    if scene && t.motion {
+        crate::design::motion::watch_mascot(
+            ui,
+            crate::design::motion::MascotWatch {
+                layer_id: ui.layer_id(),
+                scene_rect: ui.clip_rect().intersect(ui.max_rect()),
+                center,
+                eye: at(134., 67.),
+                scale: s,
+            },
+        );
+    }
     let pointer = (scene && t.motion && ui.ui_contains_pointer())
         .then(|| ui.input(|i| i.pointer.hover_pos()))
         .flatten();

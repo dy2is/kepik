@@ -16,157 +16,26 @@ use egui::{
     Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Ui,
     UiBuilder, WidgetInfo, WidgetType,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    hash::{Hash, Hasher},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 mod motion;
 mod prose;
 mod reveal;
 pub(super) use motion::Ink;
+pub(crate) use prose::markdown;
 pub(super) use reveal::Reveal;
 
-#[derive(Default)]
-pub(super) struct LayoutCache {
-    width_bits: u32,
-    ppp_bits: u32,
-    style_hash: u64,
-    entries: HashMap<usize, CachedRow>,
-    #[cfg(test)]
-    pub(super) culled_rows: usize,
-    #[cfg(test)]
-    pub(super) rendered_rows: usize,
-}
+mod viewport;
+pub(super) use viewport::LayoutCache;
+use viewport::{hidden, PrevRow, RowState};
 
-#[derive(Clone, Copy)]
-struct CachedRow {
-    height: f32,
-    end: usize,
-    sig: u64,
-}
-
-impl LayoutCache {
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub(super) fn invalidate_from(&mut self, from: usize) {
-        self.entries.retain(|&idx, _| idx < from);
-    }
-
-    fn sync(&mut self, width: f32, ppp: f32, style_hash: u64) {
-        let width_bits = width.to_bits();
-        let ppp_bits = ppp.to_bits();
-        if self.width_bits != width_bits
-            || self.ppp_bits != ppp_bits
-            || self.style_hash != style_hash
-        {
-            self.width_bits = width_bits;
-            self.ppp_bits = ppp_bits;
-            self.style_hash = style_hash;
-            self.entries.clear();
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum PrevRow {
-    None,
-    User,
-    Assistant,
-    BurstOrActivity,
-    Notice,
-}
-
-struct ActionTarget {
+struct ActionTarget<'a> {
     row: usize,
     message: Rect,
     avail: Rect,
     mine: bool,
-    turn: Option<String>,
+    turn: Option<&'a str>,
     can_override: bool,
-}
-
-fn hash_u64<T: Hash>(value: &T) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut h);
-    h.finish()
-}
-
-fn row_signature(row: &Row, rev: u64, agents: &[super::Agent], first: bool, last: bool) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    rev.hash(&mut h);
-    first.hash(&mut h);
-    last.hash(&mut h);
-    match row {
-        Row::User(s) => {
-            0u8.hash(&mut h);
-            s.len().hash(&mut h);
-        }
-        Row::Assignment {
-            objective,
-            prompt,
-            open,
-        } => {
-            1u8.hash(&mut h);
-            objective.len().hash(&mut h);
-            prompt.len().hash(&mut h);
-            open.hash(&mut h);
-        }
-        Row::Assistant(s) => {
-            2u8.hash(&mut h);
-            s.len().hash(&mut h);
-        }
-        Row::Summary { text, open } => {
-            3u8.hash(&mut h);
-            text.len().hash(&mut h);
-            open.hash(&mut h);
-        }
-        Row::Activity(item) => {
-            4u8.hash(&mut h);
-            item.open.hash(&mut h);
-            (item.status as u8).hash(&mut h);
-            item.output.len().hash(&mut h);
-            item.target.len().hash(&mut h);
-            item.agent.hash(&mut h);
-            if let Some(n) = item.agent {
-                if let Some(agent) = agents.get(n) {
-                    agent.active_tool.hash(&mut h);
-                    agent.name.hash(&mut h);
-                    agent.objective.len().hash(&mut h);
-                }
-            }
-        }
-        Row::Exchange { from, to, text } => {
-            5u8.hash(&mut h);
-            from.len().hash(&mut h);
-            to.len().hash(&mut h);
-            text.len().hash(&mut h);
-        }
-        Row::Note(s) => {
-            6u8.hash(&mut h);
-            s.len().hash(&mut h);
-        }
-        Row::Error {
-            text,
-            chatgpt_usage,
-            issue,
-            attempts,
-            expanded,
-            superseded,
-        } => {
-            7u8.hash(&mut h);
-            text.len().hash(&mut h);
-            chatgpt_usage.hash(&mut h);
-            issue.is_some().hash(&mut h);
-            attempts.hash(&mut h);
-            expanded.hash(&mut h);
-            superseded.hash(&mut h);
-        }
-    }
-    h.finish()
 }
 
 impl Conversation {
@@ -194,7 +63,7 @@ impl Conversation {
         let animate = self.options.smooth && t.motion && active && !minimized;
         self.ink.advance(now, animate && self.streaming.is_some());
         let scroll = ScrollArea::vertical()
-            .id_salt(("transcript", self.session.clone()))
+            .id_salt(("transcript", &self.session))
             // egui's sticky end otherwise overrides a search target when an
             // old transcript first opens, or when moving away from Latest.
             .stick_to_bottom(self.reveal.is_none() && reveal.is_none())
@@ -203,16 +72,8 @@ impl Conversation {
             .show_viewport(ui, |ui, viewport| {
                 let scroll_clip = ui.clip_rect();
                 let width = (ui.available_width() - 32.).clamp(1., 760.);
-                let style_hash = hash_u64(&(
-                    self.options.reasoning,
-                    self.options.expand_tools,
-                    ui.style()
-                        .text_styles
-                        .get(&egui::TextStyle::Body)
-                        .map(|f| f.size.to_bits()),
-                ));
                 self.layout_cache
-                    .sync(width, ui.ctx().pixels_per_point(), style_hash);
+                    .sync(ui, width, self.options, self.rows.len());
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(
                         vec2(width, 0.),
@@ -221,337 +82,164 @@ impl Conversation {
                             ui.set_width(width);
                             ui.spacing_mut().item_spacing.y = shape::GAP;
                             ui.add_space(if width < 500. { 3. } else { 16. });
-                            let origin_y = ui.cursor().top();
-                            let vis_min_y = viewport.top() - 400.;
-                            let vis_max_y = viewport.bottom() + 400.;
-                            let spacing_y = ui.spacing().item_spacing.y;
-                            let mut next_pinned = HashSet::new();
-                            let mut action_targets: Vec<ActionTarget> = Vec::new();
-                            // Calls are announced as a batch before serial dispatch.
-                            // Only children with their own lifecycle can run together.
-                            let mut busy = false;
-                            let mut prev_activity = false;
-                            let mut prev_row = PrevRow::None;
-                            let mut trailing = 0.0_f32;
-                            let is_hidden = |row: &Row, reasoning: bool| {
-                                matches!(
-                                    row,
-                                    Row::Error {
-                                        superseded: true,
-                                        ..
-                                    }
-                                ) || (!reasoning && matches!(row, Row::Summary { .. }))
-                                    || matches!(row, Row::Assistant(s) if s.is_empty())
-                            };
+                            let mut layout = self.layout_cache.begin(ui, viewport);
+                            let mut next_pinned = BTreeSet::new();
+                            self.pinned_rows.extend(
+                                [self.streaming, reveal, self.reveal_row]
+                                    .into_iter()
+                                    .flatten(),
+                            );
+                            let mut action_targets = Vec::new();
+                            let mut state = RowState::default();
                             let mut i = 0;
                             while i < self.rows.len() {
-                                if is_hidden(&self.rows[i], self.options.reasoning) {
+                                let pin = self
+                                    .pinned_rows
+                                    .range(i..)
+                                    .next()
+                                    .copied()
+                                    .unwrap_or(usize::MAX);
+                                if let Some((end, after)) = layout.skip(ui, pin) {
+                                    state = after;
+                                    i = end;
+                                    continue;
+                                }
+                                if hidden(&self.rows[i], self.options.reasoning) {
                                     i += 1;
                                     continue;
                                 }
-                                if let Some((end, indices)) = burst_range(
-                                    &self.rows,
-                                    i,
-                                    self.options.reasoning,
-                                    self.options.expand_tools,
-                                ) {
-                                    if reveal.is_some_and(|r| indices.contains(&r)) {
+                                let entry = layout.row(&self.rows, i, self.options);
+                                let end = entry.end;
+                                if let Some(burst) = entry.burst.as_deref() {
+                                    if reveal.is_some_and(|r| (i..end).contains(&r)) {
                                         self.open_bursts.insert(i);
-                                        self.layout_cache.invalidate_from(i);
                                     }
-                                    let open_before = self.open_bursts.contains(&i);
-                                    let mut sig_h =
-                                        std::collections::hash_map::DefaultHasher::new();
-                                    "burst".hash(&mut sig_h);
-                                    (end - i).hash(&mut sig_h);
-                                    open_before.hash(&mut sig_h);
-                                    prev_row.hash(&mut sig_h);
-                                    trailing.to_bits().hash(&mut sig_h);
-                                    for &idx in &indices {
-                                        let rev = self.row_revisions.get(idx).copied().unwrap_or(0);
-                                        row_signature(
-                                            &self.rows[idx],
-                                            rev,
-                                            &self.agents,
-                                            false,
-                                            false,
-                                        )
-                                        .hash(&mut sig_h);
-                                    }
-                                    let sig = sig_h.finish();
-                                    let local_top = ui.cursor().top() - origin_y;
-                                    let can_cull = !reveal.is_some_and(|r| indices.contains(&r))
-                                        && !self.pinned_rows.contains(&i);
-                                    if can_cull {
-                                        if let Some(cached) = self
-                                            .layout_cache
-                                            .entries
-                                            .get(&i)
-                                            .filter(|c| c.end == end && c.sig == sig)
-                                        {
-                                            if local_top + cached.height < vis_min_y
-                                                || local_top > vis_max_y
-                                            {
-                                                if cached.height >= spacing_y {
-                                                    ui.allocate_space(vec2(
-                                                        width,
-                                                        cached.height - spacing_y,
-                                                    ));
-                                                } else if cached.height > 0. {
-                                                    ui.add_space(cached.height);
-                                                }
-                                                #[cfg(test)]
-                                                {
-                                                    self.layout_cache.culled_rows += 1;
-                                                }
-                                                prev_activity = false;
-                                                prev_row = PrevRow::BurstOrActivity;
-                                                trailing = 8.;
-                                                i = end;
-                                                continue;
-                                            }
-                                        }
-                                    }
-
-                                    let y0 = ui.cursor().top();
-                                    if prev_row == PrevRow::User {
+                                    if state.prev_row == PrevRow::User {
                                         ui.add_space(2.);
                                     }
-                                    let summary = burst_summary(&self.rows, &indices);
-                                    let mut open = open_before;
+                                    let mut open = self.open_bursts.contains(&i);
                                     let session = &self.session;
                                     let rows = &mut self.rows;
                                     let mut animating = false;
                                     ui.push_id((session, "burst", i), |ui| {
-                                        animating = tool_burst(ui, t, &summary, &mut open, |ui| {
-                                            let count = indices.len();
-                                            for (pos, &idx) in indices.iter().enumerate() {
-                                                if reveal == Some(idx) {
-                                                    ui.scroll_to_cursor(Some(Align::TOP));
+                                        let group_moving =
+                                            tool_burst(ui, t, &burst.summary, &mut open, |ui| {
+                                                let mut pos = 0;
+                                                for (offset, row) in
+                                                    rows[i..end].iter_mut().enumerate()
+                                                {
+                                                    let Row::Activity(item) = row else { continue };
+                                                    let idx = i + offset;
+                                                    if reveal == Some(idx) {
+                                                        ui.scroll_to_cursor(Some(Align::TOP));
+                                                    }
+                                                    ui.push_id((session, idx), |ui| {
+                                                        animating |= activity(
+                                                            ui,
+                                                            t,
+                                                            item,
+                                                            pos == 0,
+                                                            pos + 1 == burst.count,
+                                                            active,
+                                                            false,
+                                                        );
+                                                    });
+                                                    pos += 1;
                                                 }
-                                                let Row::Activity(item) = &mut rows[idx] else {
-                                                    continue;
-                                                };
-                                                ui.push_id((session, idx), |ui| {
-                                                    animating |= activity(
-                                                        ui,
-                                                        t,
-                                                        item,
-                                                        pos == 0,
-                                                        pos + 1 == count,
-                                                        active,
-                                                        false,
-                                                    );
-                                                });
-                                            }
-                                        });
+                                            });
+                                        animating |= group_moving;
                                     });
-                                    if open != open_before {
-                                        if open {
-                                            self.open_bursts.insert(i);
-                                        } else {
-                                            self.open_bursts.remove(&i);
-                                        }
-                                        self.layout_cache.invalidate_from(i);
-                                    }
-                                    let y1 = ui.cursor().top();
-                                    self.layout_cache.entries.insert(
-                                        i,
-                                        CachedRow {
-                                            height: (y1 - y0).max(0.),
-                                            end,
-                                            sig,
-                                        },
-                                    );
-                                    #[cfg(test)]
-                                    {
-                                        self.layout_cache.rendered_rows += 1;
+                                    if open {
+                                        self.open_bursts.insert(i);
+                                    } else {
+                                        self.open_bursts.remove(&i);
                                     }
                                     if animating {
                                         next_pinned.insert(i);
                                     }
-                                    prev_activity = false;
-                                    prev_row = PrevRow::BurstOrActivity;
-                                    trailing = 8.;
+                                    state.prev_activity = false;
+                                    state.prev_row = PrevRow::BurstOrActivity;
+                                    state.trailing = 8.;
+                                    layout.record(ui, state);
                                     i = end;
                                     continue;
                                 }
-                                let first = !prev_activity;
-                                let mut next_idx = i + 1;
-                                while next_idx < self.rows.len()
-                                    && is_hidden(&self.rows[next_idx], self.options.reasoning)
-                                {
-                                    next_idx += 1;
-                                }
-                                let next_is_burst = burst_range(
-                                    &self.rows,
-                                    next_idx,
-                                    self.options.reasoning,
-                                    self.options.expand_tools,
-                                )
-                                .is_some();
-                                let last = next_is_burst
-                                    || !matches!(self.rows.get(next_idx), Some(Row::Activity(_)));
-                                let rev = self.row_revisions.get(i).copied().unwrap_or(0);
-                                let row_sig =
-                                    row_signature(&self.rows[i], rev, &self.agents, first, last);
-                                let sig = hash_u64(&(row_sig, prev_row, trailing.to_bits()));
-                                let local_top = ui.cursor().top() - origin_y;
-                                let can_cull = self.streaming != Some(i)
-                                    && reveal != Some(i)
-                                    && self.reveal_row != Some(i)
-                                    && !self.pinned_rows.contains(&i)
-                                    && !matches!(
-                                        &self.rows[i],
-                                        Row::Activity(item) if item.status == Status::Pending
-                                    );
-                                if can_cull {
-                                    if let Some(cached) = self
-                                        .layout_cache
-                                        .entries
-                                        .get(&i)
-                                        .filter(|c| c.end == i + 1 && c.sig == sig)
-                                    {
-                                        if local_top + cached.height < vis_min_y
-                                            || local_top > vis_max_y
-                                        {
-                                            if cached.height >= spacing_y {
-                                                ui.allocate_space(vec2(
-                                                    width,
-                                                    cached.height - spacing_y,
-                                                ));
-                                            } else if cached.height > 0. {
-                                                ui.add_space(cached.height);
-                                            }
-                                            #[cfg(test)]
-                                            {
-                                                self.layout_cache.culled_rows += 1;
-                                            }
-                                            match &self.rows[i] {
-                                                Row::User(_) => {
-                                                    prev_activity = false;
-                                                    prev_row = PrevRow::User;
-                                                    trailing = 0.;
-                                                }
-                                                Row::Assignment { .. } => {
-                                                    prev_activity = false;
-                                                    prev_row = PrevRow::Notice;
-                                                    trailing = 0.;
-                                                }
-                                                Row::Assistant(s) if !s.is_empty() => {
-                                                    prev_activity = false;
-                                                    prev_row = PrevRow::Assistant;
-                                                    trailing = 0.;
-                                                }
-                                                Row::Assistant(_) => {}
-                                                Row::Summary { .. }
-                                                | Row::Error {
-                                                    superseded: false, ..
-                                                }
-                                                | Row::Note(_) => {
-                                                    prev_activity = false;
-                                                    prev_row = PrevRow::Notice;
-                                                    trailing = 4.;
-                                                }
-                                                Row::Error {
-                                                    superseded: true, ..
-                                                } => {}
-                                                Row::Activity(item) => {
-                                                    busy |= item.status == Status::Pending;
-                                                    prev_activity = true;
-                                                    prev_row = PrevRow::BurstOrActivity;
-                                                    trailing = if last { 8. } else { 0. };
-                                                }
-                                                Row::Exchange { .. } => {
-                                                    prev_activity = false;
-                                                    prev_row = PrevRow::Notice;
-                                                    trailing = 5.;
-                                                }
-                                            }
-                                            i += 1;
-                                            continue;
-                                        }
-                                    }
-                                }
-
-                                let y0 = ui.cursor().top();
+                                let first = !state.prev_activity;
+                                let last = entry.last_activity;
                                 if reveal == Some(i) {
                                     ui.scroll_to_cursor(Some(Align::TOP));
                                 }
-                                let point = self.branch_points.get(&i).filter(|_| can_branch);
-                                // The override affordance exists only on
-                                // the latest closed turn; older branch
-                                // points keep copy/edit/branch only.
-                                let can_override = point.is_some_and(|id| {
-                                    self.latest_closed_turn() == Some(id.as_str())
-                                });
                                 let mut is_visible_activity = false;
                                 match &self.rows[i] {
                                     Row::User(_) | Row::Assignment { .. } => {
-                                        if prev_row != PrevRow::None {
+                                        if state.prev_row != PrevRow::None {
                                             let want = if width < 500. { 8. } else { 14. };
-                                            let extra = (want - trailing).max(0.);
+                                            let extra = (want - state.trailing).max(0.);
                                             if extra > 0. {
                                                 ui.add_space(extra);
                                             }
                                         }
-                                        trailing = 0.;
+                                        state.trailing = 0.;
                                     }
                                     Row::Assistant(_) => {
-                                        if prev_row == PrevRow::User {
+                                        if state.prev_row == PrevRow::User {
                                             ui.add_space(8.);
-                                        } else if prev_row == PrevRow::Assistant {
+                                        } else if state.prev_row == PrevRow::Assistant {
                                             ui.add_space(4.);
                                         }
-                                        trailing = 0.;
+                                        state.trailing = 0.;
                                     }
                                     Row::Activity(_) => {
-                                        if first && prev_row == PrevRow::User {
+                                        if first && state.prev_row == PrevRow::User {
                                             ui.add_space(2.);
                                         }
-                                        trailing = 0.;
+                                        state.trailing = 0.;
                                     }
                                     Row::Summary { .. } | Row::Error { .. } | Row::Note(_) => {
-                                        let extra = if prev_row == PrevRow::None {
+                                        let extra = if state.prev_row == PrevRow::None {
                                             4.
                                         } else {
-                                            (4. - trailing).max(0.)
+                                            (4. - state.trailing).max(0.)
                                         };
                                         if extra > 0. {
                                             ui.add_space(extra);
                                         }
-                                        trailing = 0.;
+                                        state.trailing = 0.;
                                     }
                                     Row::Exchange { .. } => {
-                                        let extra = if prev_row == PrevRow::None {
+                                        let extra = if state.prev_row == PrevRow::None {
                                             5.
                                         } else {
-                                            (5. - trailing).max(0.)
+                                            (5. - state.trailing).max(0.)
                                         };
                                         if extra > 0. {
                                             ui.add_space(extra);
                                         }
-                                        trailing = 0.;
+                                        state.trailing = 0.;
                                     }
                                 }
                                 let mut animating = false;
+                                let branch = || {
+                                    if can_branch {
+                                        self.branch_points.get(&i).map(String::as_str)
+                                    } else {
+                                        None
+                                    }
+                                };
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
-                                    Row::User(_) => {
+                                    Row::User(s) => {
                                         let avail = ui.available_rect_before_wrap();
-                                        let bubble = match &self.rows[i] {
-                                            Row::User(s) => user(ui, t, s),
-                                            _ => unreachable!(),
-                                        };
+                                        let bubble = user(ui, t, s);
                                         Reveal::mark(&mut self.reveal, ui, t, i, bubble);
                                         action_targets.push(ActionTarget {
                                             row: i,
                                             message: bubble,
                                             avail,
                                             mine: true,
-                                            turn: point.cloned(),
+                                            turn: branch(),
                                             can_override: false,
                                         });
-                                        prev_row = PrevRow::User;
+                                        state.prev_row = PrevRow::User;
                                     }
                                     Row::Assistant(s) if !s.is_empty() => {
                                         let avail = ui.available_rect_before_wrap();
@@ -566,15 +254,18 @@ impl Conversation {
                                             pos2(ui.max_rect().right(), ui.cursor().top()),
                                         );
                                         Reveal::mark(&mut self.reveal, ui, t, i, message);
+                                        let turn = branch();
                                         action_targets.push(ActionTarget {
                                             row: i,
                                             message,
                                             avail,
                                             mine: false,
-                                            turn: point.cloned(),
-                                            can_override,
+                                            turn,
+                                            // Only the latest closed turn may be overridden.
+                                            can_override: turn.is_some()
+                                                && self.latest_closed_turn.as_deref() == turn,
                                         });
-                                        prev_row = PrevRow::Assistant;
+                                        state.prev_row = PrevRow::Assistant;
                                     }
                                     Row::Assistant(_) => {}
                                     Row::Assignment {
@@ -593,7 +284,7 @@ impl Conversation {
                                                 plain(ui, prompt, ty::body_medium(), 20., t.muted);
                                             },
                                         );
-                                        prev_row = PrevRow::Notice;
+                                        state.prev_row = PrevRow::Notice;
                                     }
                                     Row::Summary { text, open } => {
                                         animating = disclosure(
@@ -607,13 +298,13 @@ impl Conversation {
                                             },
                                         );
                                         ui.add_space(4.);
-                                        prev_row = PrevRow::Notice;
-                                        trailing = 4.;
+                                        state.prev_row = PrevRow::Notice;
+                                        state.trailing = 4.;
                                     }
                                     Row::Activity(item) => {
                                         is_visible_activity = true;
-                                        let queued = busy && item.status == Status::Pending;
-                                        busy |= item.status == Status::Pending;
+                                        let queued = state.busy && item.status == Status::Pending;
+                                        state.busy |= item.status == Status::Pending;
                                         if let Some(n) = item.agent {
                                             if spawn_row(
                                                 ui,
@@ -630,8 +321,8 @@ impl Conversation {
                                             animating =
                                                 activity(ui, t, item, first, last, active, queued);
                                         }
-                                        prev_row = PrevRow::BurstOrActivity;
-                                        trailing = if last { 8. } else { 0. };
+                                        state.prev_row = PrevRow::BurstOrActivity;
+                                        state.trailing = if last { 8. } else { 0. };
                                     }
                                     Row::Exchange { from, to, text } => {
                                         ui.label(
@@ -641,8 +332,8 @@ impl Conversation {
                                         );
                                         plain(ui, text, ty::body_large(), 24., t.text);
                                         ui.add_space(5.);
-                                        prev_row = PrevRow::Notice;
-                                        trailing = 5.;
+                                        state.prev_row = PrevRow::Notice;
+                                        state.trailing = 5.;
                                     }
                                     Row::Error {
                                         superseded: true, ..
@@ -690,36 +381,24 @@ impl Conversation {
                                             );
                                         }
                                         ui.add_space(4.);
-                                        prev_row = PrevRow::Notice;
-                                        trailing = 4.;
+                                        state.prev_row = PrevRow::Notice;
+                                        state.trailing = 4.;
                                     }
                                     Row::Note(s) => {
                                         notice(ui, t.muted, icon::INFO, s);
                                         ui.add_space(4.);
-                                        prev_row = PrevRow::Notice;
-                                        trailing = 4.;
+                                        state.prev_row = PrevRow::Notice;
+                                        state.trailing = 4.;
                                     }
                                 });
-                                let y1 = ui.cursor().top();
-                                self.layout_cache.entries.insert(
-                                    i,
-                                    CachedRow {
-                                        height: (y1 - y0).max(0.),
-                                        end: i + 1,
-                                        sig,
-                                    },
-                                );
-                                #[cfg(test)]
-                                {
-                                    self.layout_cache.rendered_rows += 1;
-                                }
                                 if animating {
                                     next_pinned.insert(i);
                                 }
-                                prev_activity = is_visible_activity;
-                                i += 1;
+                                state.prev_activity = is_visible_activity;
+                                layout.record(ui, state);
+                                i = end;
                             }
-                            if prev_row == PrevRow::User
+                            if state.prev_row == PrevRow::User
                                 && (!self.thread_tail.is_empty()
                                     || self.can_review_reply()
                                     || !self.pending_approvals.is_empty()
@@ -731,10 +410,7 @@ impl Conversation {
                             if !self.thread_tail.is_empty() {
                                 prose::answer(ui, t, &self.thread_tail);
                             }
-                            if let Some(index) = self.failure_link(ui, t) {
-                                self.reveal_failure(index);
-                                ui.ctx().request_repaint();
-                            }
+                            let failure = self.failure_link(ui, t);
                             let show_recovery = self.can_review_reply();
                             self.recovery_ui.show_with_presence(
                                 ui,
@@ -813,6 +489,10 @@ impl Conversation {
                                 if let Some(a) = bar_action {
                                     action = Some(a);
                                 }
+                            }
+                            if let Some(index) = failure {
+                                self.reveal_failure(index);
+                                ui.ctx().request_repaint();
                             }
                             self.pinned_rows = next_pinned;
                             ui.add_space(if width < 500. { 2. } else { 18. });
@@ -1140,7 +820,7 @@ fn render_action_bar(
     t: Theme,
     id: Id,
     scroll_clip: Rect,
-    target: &ActionTarget,
+    target: &ActionTarget<'_>,
     text: &str,
     copied: bool,
     prev_bar: Option<Rect>,
@@ -1180,7 +860,11 @@ fn render_action_bar(
         Some(bar) => bridge.union(bar),
         None => bridge,
     };
-    let hover = ui.is_rect_visible(bounds) && ui.rect_contains_pointer(bounds);
+    let visible = ui.is_rect_visible(bounds);
+    if visible {
+        crate::design::motion::watch_hover_rect(ui, bounds);
+    }
+    let hover = visible && ui.rect_contains_pointer(bounds);
     let active = hover || menu_open || copied || focused_inside_bar;
     let presence = Presence::sample(
         ui.ctx(),
@@ -1362,7 +1046,7 @@ fn render_action_bar(
                     if presence.interactive && button.clicked() {
                         if second {
                             return Some(super::MessageAction::Branch(super::Branch {
-                                turn: target.turn.clone()?,
+                                turn: target.turn?.to_owned(),
                                 draft: target.mine.then(|| text.to_owned()),
                             }));
                         }
@@ -1373,12 +1057,12 @@ fn render_action_bar(
                 match override_choice {
                     Some(0) => {
                         return Some(super::MessageAction::OverrideRefusal {
-                            turn: target.turn.clone()?,
+                            turn: target.turn?.to_owned(),
                         })
                     }
                     Some(1) => {
                         return Some(super::MessageAction::OverrideWithNote {
-                            turn: target.turn.clone()?,
+                            turn: target.turn?.to_owned(),
                         })
                     }
                     _ => {}
@@ -2026,46 +1710,6 @@ fn is_burst_eligible(item: &Activity) -> bool {
         )
 }
 
-fn burst_range(
-    rows: &[Row],
-    start: usize,
-    show_reasoning: bool,
-    expand_tools: bool,
-) -> Option<(usize, Vec<usize>)> {
-    if expand_tools {
-        return None;
-    }
-    let Row::Activity(first) = rows.get(start)? else {
-        return None;
-    };
-    if !is_burst_eligible(first) {
-        return None;
-    }
-    let mut indices = vec![start];
-    let mut j = start + 1;
-    while j < rows.len() {
-        match &rows[j] {
-            Row::Activity(item) if is_burst_eligible(item) => {
-                indices.push(j);
-                j += 1;
-            }
-            Row::Summary { .. } if !show_reasoning => {
-                j += 1;
-            }
-            Row::Assistant(s) if s.is_empty() => {
-                j += 1;
-            }
-            Row::Error {
-                superseded: true, ..
-            } => {
-                j += 1;
-            }
-            _ => break,
-        }
-    }
-    (indices.len() >= 2).then_some((j, indices))
-}
-
 #[derive(Clone, Copy)]
 enum ToolCategory {
     Read,
@@ -2089,15 +1733,15 @@ fn tool_category(label: &str) -> ToolCategory {
     }
 }
 
-fn burst_summary(rows: &[Row], indices: &[usize]) -> String {
+fn burst_summary(rows: &[Row], count: usize) -> String {
     let mut reads = 0usize;
     let mut searches = 0usize;
     let mut edits = 0usize;
     let mut commands = 0usize;
     let mut web = 0usize;
     let mut tools = 0usize;
-    for &idx in indices {
-        let Row::Activity(item) = &rows[idx] else {
+    for row in rows {
+        let Row::Activity(item) = row else {
             continue;
         };
         match tool_category(&item.label) {
@@ -2125,7 +1769,7 @@ fn burst_summary(rows: &[Row], indices: &[usize]) -> String {
         parts.push(format!("{web} {}", tr("web")));
     }
     push_unit(&mut parts, tools, tr("tool"), tr("tools"));
-    format!("{} {} · {}", indices.len(), tr("steps"), parts.join(", "))
+    format!("{count} {} · {}", tr("steps"), parts.join(", "))
 }
 
 fn tool_burst(
@@ -2265,6 +1909,7 @@ mod virtualization_tests {
         // Subsequent frame at bottom culls offscreen rows strictly above overscan.
         conv.layout_cache.culled_rows = 0;
         conv.layout_cache.rendered_rows = 0;
+        conv.layout_cache.skipped_ranges = 0;
         let out = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 420.))),
@@ -2287,6 +1932,10 @@ mod virtualization_tests {
             "expected only visible + overscan rows rendered, got {}",
             conv.layout_cache.rendered_rows
         );
+        assert_eq!(
+            conv.layout_cache.skipped_ranges, 1,
+            "at the end, skip the entire measured prefix as a single range"
+        );
         assert!(out.shapes.iter().any(|s| matches!(
             &s.shape,
             Shape::Text(t) if t.galley.job.text.contains("Answer 79")
@@ -2299,6 +1948,140 @@ mod virtualization_tests {
         // Re-attaching clears per-row layout cache cleanly.
         conv.attach(&json!({"session": {"session_id": "fresh"}, "running": false}));
         assert!(conv.layout_cache.entries.is_empty());
+    }
+
+    fn transcript(ctx: &Context, conv: &mut Conversation, width: f32) -> egui::FullOutput {
+        let theme = Theme::new(Color32::BLUE, false, false);
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 420.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    conv.show(ui, &theme, true);
+                });
+            },
+        )
+    }
+
+    fn line(out: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == text => Some(t.pos),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn cached_history_keeps_search_anchor_while_the_stream_grows() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let mut conv = Conversation::default();
+        conv.attach(&json!({"session":{"session_id":"search"}}));
+        for n in 0..96 {
+            for (event, text) in [
+                ("turn_start", String::new()),
+                ("user", format!("Question {n}")),
+                ("assistant", format!("Exact answer {n}")),
+                ("turn_end", String::new()),
+            ] {
+                conv.frame(
+                    &json!({"session":"search","event":event,"turn_id":format!("t{n}"),
+                    "text":text,"reason":"done"}),
+                );
+            }
+        }
+        conv.frame(&json!({"session":"search","event":"turn_start","turn_id":"live"}));
+        conv.frame(&json!({"session":"search","event":"text","text":"First"}));
+        for _ in 0..3 {
+            transcript(&ctx, &mut conv, 580.);
+        }
+        assert!(conv.reveal_turn("t37", Some("assistant"), None));
+        transcript(&ctx, &mut conv, 580.);
+        let found = transcript(&ctx, &mut conv, 580.);
+        let anchor = line(&found, "Exact answer 37").expect("search target in view");
+        assert!((120.0..300.0).contains(&anchor.y));
+        let before = conv.layout_cache.height();
+        conv.layout_cache.rendered_rows = 0;
+        conv.layout_cache.skipped_ranges = 0;
+        conv.layout_cache.built_entries = 0;
+        for _ in 0..100 {
+            conv.frame(&json!({"session":"search","event":"text","text":" more"}));
+        }
+        conv.frame(&json!({"session":"search","event":"provider_request","request_id":"next"}));
+        let after = transcript(&ctx, &mut conv, 580.);
+        assert_eq!(line(&after, "Exact answer 37"), Some(anchor));
+        assert!(
+            conv.layout_cache.height() > before + 50.,
+            "new wrapping must be measured even after a provider boundary"
+        );
+        assert!(conv.layout_cache.rendered_rows < 45);
+        assert_eq!(conv.layout_cache.skipped_ranges, 2);
+        assert_eq!(
+            conv.layout_cache.built_entries, 0,
+            "reuse the structure for text deltas"
+        );
+        assert!(conv.pinned_rows.is_empty(), "the dirty tail was consumed");
+
+        // A reflow must discard old wrapping even far away from the viewport.
+        conv.layout_cache.rendered_rows = 0;
+        transcript(&ctx, &mut conv, 440.);
+        assert!(conv.layout_cache.rendered_rows >= 193);
+    }
+
+    #[test]
+    fn cached_tools_regroup_across_hidden_rows_when_a_receipt_arrives() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let mut conv = Conversation::default();
+        conv.attach(&json!({"session":{"session_id":"tools"}}));
+        conv.configure(false, false, false);
+        let send = |conv: &mut Conversation, mut event: serde_json::Value| {
+            event["session"] = json!("tools");
+            conv.frame(&event);
+        };
+        send(&mut conv, json!({"event":"turn_start","turn_id":"t"}));
+        send(
+            &mut conv,
+            json!({"event":"tool","call_id":"a","tool":"read","arguments":{"path":"a.rs"}}),
+        );
+        send(
+            &mut conv,
+            json!({"event":"result","call_id":"a","tool":"read","status":"succeeded","executed":true}),
+        );
+        send(
+            &mut conv,
+            json!({"event":"thinking","response_id":"m","summary":true,"text":"Hidden"}),
+        );
+        send(
+            &mut conv,
+            json!({"event":"tool","call_id":"b","tool":"read","arguments":{"path":"b.rs"}}),
+        );
+        let pending = transcript(&ctx, &mut conv, 660.);
+        assert!(line(&pending, "a.rs").is_some());
+        assert!(line(&pending, tr("Running")).is_some());
+        send(
+            &mut conv,
+            json!({"event":"result","call_id":"b","tool":"read","status":"succeeded","executed":true}),
+        );
+        let done = transcript(&ctx, &mut conv, 660.);
+        let label = format!("2 {} · 2 {}", tr("steps"), tr("reads"));
+        assert!(line(&done, &label).is_some());
+        assert_eq!(conv.layout_cache.entries.len(), 1);
+        let group = conv.layout_cache.entries[0].burst.as_deref().unwrap();
+        assert_eq!(group.count, 2);
+        conv.layout_cache.built_entries = 0;
+        transcript(&ctx, &mut conv, 660.);
+        assert_eq!(
+            conv.layout_cache.built_entries, 0,
+            "reuse the cached group and label"
+        );
+        conv.configure(false, true, false);
+        let shown = transcript(&ctx, &mut conv, 660.);
+        assert!(line(&shown, &label).is_none());
+        assert!(line(&shown, "a.rs").is_some());
+        assert!(line(&shown, "b.rs").is_some());
+        assert_eq!(conv.layout_cache.entries.len(), 3);
     }
 
     #[test]

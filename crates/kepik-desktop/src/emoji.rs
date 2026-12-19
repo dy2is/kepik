@@ -206,6 +206,22 @@ pub fn label(ui: &mut Ui, mut job: LayoutJob) -> egui::Response {
     response
 }
 
+fn draft_layout(ui: &Ui, draft: &str, width: f32) -> (Arc<Galley>, Vec<Stamp>) {
+    layout(
+        ui,
+        LayoutJob::simple(
+            draft.to_owned(),
+            FontId::proportional(17.),
+            ui.visuals().text_color(),
+            width,
+        ),
+    )
+}
+
+pub(super) fn draft_height(ui: &Ui, draft: &str, width: f32) -> f32 {
+    draft_layout(ui, draft, width).0.size().y
+}
+
 pub fn text_edit(
     ui: &mut Ui,
     draft: &mut String,
@@ -213,13 +229,7 @@ pub fn text_edit(
 ) -> egui::text_edit::TextEditOutput {
     let mut stamps = Vec::new();
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
-        let job = LayoutJob::simple(
-            buf.as_str().to_owned(),
-            FontId::proportional(17.),
-            ui.visuals().text_color(),
-            width,
-        );
-        let (galley, images) = layout(ui, job);
+        let (galley, images) = draft_layout(ui, buf.as_str(), width);
         stamps = images;
         galley
     };

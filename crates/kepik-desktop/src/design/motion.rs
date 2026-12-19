@@ -825,6 +825,93 @@ pub fn collapsible(
     presence
 }
 
+/// Welcome mascot pointer-watch geometry for native hover-gate wakeups.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MascotWatch {
+    pub layer_id: egui::LayerId,
+    pub scene_rect: Rect,
+    pub center: Pos2,
+    pub eye: Pos2,
+    pub scale: f32,
+}
+
+/// Per-frame pointer-sensitive regions not represented directly by `WidgetRects`.
+#[derive(Clone, Default)]
+pub struct HoverRegistry {
+    pub watch_rects: Vec<(egui::LayerId, Rect)>,
+    pub continuous_rects: Vec<(egui::LayerId, Rect)>,
+    pub mascot: Option<MascotWatch>,
+}
+
+const HOVER_REGISTRY_KEY: &str = "desktop_hover_registry";
+
+fn hover_registry_handle(ctx: &Context) -> std::sync::Arc<std::sync::Mutex<HoverRegistry>> {
+    let id = Id::new(HOVER_REGISTRY_KEY);
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::Mutex<HoverRegistry>>>(id)
+            .clone()
+    })
+}
+
+pub fn begin_hover_frame(ctx: &Context) {
+    let handle = hover_registry_handle(ctx);
+    if let Ok(mut reg) = handle.lock() {
+        reg.watch_rects.clear();
+        reg.continuous_rects.clear();
+        reg.mascot = None;
+    };
+}
+
+pub fn watch_hover_rect(ui: &Ui, rect: Rect) {
+    if !rect.is_positive() {
+        return;
+    }
+    let layer = ui.layer_id();
+    let clipped = rect.intersect(ui.clip_rect());
+    if !clipped.is_positive() {
+        return;
+    }
+    let handle = hover_registry_handle(ui.ctx());
+    if let Ok(mut reg) = handle.lock() {
+        reg.watch_rects.push((layer, clipped));
+    };
+}
+
+pub fn watch_continuous_hover_rect(ui: &Ui, rect: Rect) {
+    if !rect.is_positive() {
+        return;
+    }
+    let layer = ui.layer_id();
+    let clipped = rect.intersect(ui.clip_rect());
+    if !clipped.is_positive() {
+        return;
+    }
+    let handle = hover_registry_handle(ui.ctx());
+    if let Ok(mut reg) = handle.lock() {
+        reg.continuous_rects.push((layer, clipped));
+    };
+}
+
+pub fn watch_mascot(ui: &Ui, watch: MascotWatch) {
+    let handle = hover_registry_handle(ui.ctx());
+    if let Ok(mut reg) = handle.lock() {
+        reg.mascot = Some(watch);
+    };
+}
+
+pub fn with_hover_registry<R>(ctx: &Context, f: impl FnOnce(&HoverRegistry) -> R) -> R {
+    let id = Id::new(HOVER_REGISTRY_KEY);
+    let handle = ctx.data(|d| d.get_temp::<std::sync::Arc<std::sync::Mutex<HoverRegistry>>>(id));
+    if let Some(handle) = handle {
+        let guard = handle.lock();
+        if let Ok(reg) = guard {
+            return f(&reg);
+        }
+    }
+    let empty = HoverRegistry::default();
+    f(&empty)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

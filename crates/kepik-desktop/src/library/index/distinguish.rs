@@ -37,11 +37,7 @@ fn time_label(row: &Row, today: NaiveDate) -> String {
 pub(super) fn mark(rows: &mut [Row], today: NaiveDate) {
     let mut groups = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
-        let project = row
-            .cwd
-            .as_deref()
-            .filter(|p| !crate::spaces::managed(p))
-            .map(project_key);
+        let project = row.cwd.as_deref().filter(|_| !row.managed).map(project_key);
         let key = (row.group, project, beginning(&row.title).to_lowercase());
         groups.entry(key).or_insert_with(Vec::new).push(i);
     }

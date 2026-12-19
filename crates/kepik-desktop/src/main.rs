@@ -6,6 +6,8 @@ mod bridge;
 mod chrome;
 mod preferences;
 use preferences::{prefs_path, tr, Preferences};
+#[cfg(any(windows, test))]
+mod cadence;
 mod conversation;
 pub mod design;
 mod edit_recovery;
@@ -13,6 +15,8 @@ mod editor;
 mod effort;
 mod emoji;
 mod follow_up;
+#[cfg(test)]
+mod frame_tests;
 mod illustration;
 mod imports;
 mod keys;
@@ -39,6 +43,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    use cadence::run as run_native;
+    #[cfg(not(windows))]
+    use eframe::run_native;
     let project = initial_project(std::env::args_os().nth(1));
     let icon = IconData {
         rgba: include_bytes!(concat!(env!("OUT_DIR"), "/mark.rgba")).to_vec(),
@@ -54,7 +62,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([460., 530.]),
         ..Default::default()
     };
-    eframe::run_native(
+    run_native(
         "Kepik",
         options,
         Box::new(move |cc| {
@@ -1223,6 +1231,18 @@ impl eframe::App for Desktop {
                 }
             }
         }
+        self.paint(ctx);
+    }
+}
+
+impl Desktop {
+    fn paint(&mut self, ctx: &Context) {
+        // Continue draining the bridge, handling close and settling pending
+        // operations above. Restoration delivers a fresh viewport event.
+        if design::motion::is_window_minimized(ctx) {
+            return;
+        }
+        design::motion::begin_hover_frame(ctx);
         self.conversation.configure(
             self.prefs.smooth && self.theme.motion,
             self.prefs.summaries,

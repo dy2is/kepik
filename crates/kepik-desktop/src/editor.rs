@@ -2,12 +2,15 @@
 use super::*;
 use std::hash::{Hash, Hasher};
 
+const TEXT_MARGIN: Margin = Margin::symmetric(4, 2);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MeasureKey {
     draft_hash: u64,
     draft_len: usize,
     width_bits: u32,
     ppp_bits: u32,
+    typeface: Option<u8>,
 }
 
 fn hash_draft(draft: &str) -> u64 {
@@ -19,6 +22,8 @@ fn hash_draft(draft: &str) -> u64 {
 #[derive(Default)]
 pub(super) struct Editor {
     pub expanded: bool,
+    // Compare the actual TextEdit with its previous layout only. Its empty
+    // line and expanded width can both differ from the inline prediction.
     measured: Vec2,
     measure_cache: Option<(MeasureKey, f32)>,
     #[cfg(test)]
@@ -66,40 +71,30 @@ impl Editor {
     /// `dock_position` and the transcript rect, eliminating 1-frame height jumps
     /// on draft switch, paste, wrap, and resize.
     pub fn sync_height(&mut self, ui: &Ui, draft: &str, inner_width: f32) {
-        let inner_width = inner_width.max(1.);
         if draft.is_empty() {
-            self.measured = vec2(inner_width, 0.);
             self.measure_cache = None;
             return;
         }
+        let wrap_width = (inner_width - TEXT_MARGIN.sum().x).max(24.);
         let key = MeasureKey {
             draft_hash: hash_draft(draft),
             draft_len: draft.len(),
-            width_bits: inner_width.to_bits(),
+            width_bits: wrap_width.to_bits(),
             ppp_bits: ui.ctx().pixels_per_point().to_bits(),
+            typeface: preferences::typeface_key(ui.ctx()),
         };
-        if let Some((cached_key, cached_h)) = self.measure_cache {
-            if cached_key == key {
-                self.measured = vec2(inner_width, cached_h);
-                #[cfg(test)]
-                {
-                    self.measure_hits += 1;
-                }
-                return;
+        if self.measure_cache.is_some_and(|(cached, _)| cached == key) {
+            #[cfg(test)]
+            {
+                self.measure_hits += 1;
             }
+            return;
         }
         #[cfg(test)]
         {
             self.measure_misses += 1;
         }
-        let job = egui::text::LayoutJob::simple(
-            draft.to_owned(),
-            FontId::proportional(17.),
-            Color32::WHITE,
-            inner_width,
-        );
-        let h = ui.fonts(|f| f.layout_job(job)).size().y;
-        self.measured = vec2(inner_width, h);
+        let h = emoji::draft_height(ui, draft, wrap_width);
         self.measure_cache = Some((key, h));
     }
 
@@ -114,7 +109,8 @@ impl Editor {
         if empty {
             base
         } else {
-            (self.measured.y + 86.).clamp(base, cap)
+            let height = self.measure_cache.map_or(self.measured.y, |(_, h)| h);
+            (height + 86.).clamp(base, cap)
         }
     }
 
@@ -142,6 +138,7 @@ impl Editor {
         let out = emoji::text_edit(ui, draft, |edit| {
             edit.id(id)
                 .frame(false)
+                .margin(TEXT_MARGIN)
                 .font(design::type_scale::body_large())
                 .desired_rows(1)
                 .min_size(size)
@@ -161,17 +158,6 @@ impl Editor {
         if measured != self.measured {
             self.measured = measured;
             ui.ctx().request_repaint();
-        }
-        if !draft.is_empty() {
-            let key = MeasureKey {
-                draft_hash: hash_draft(draft),
-                draft_len: draft.len(),
-                width_bits: size.x.to_bits(),
-                ppp_bits: ui.ctx().pixels_per_point().to_bits(),
-            };
-            self.measure_cache = Some((key, measured.y));
-        } else {
-            self.measure_cache = None;
         }
         if std::mem::take(&mut self.reveal) || (reflow && out.response.has_focus()) {
             if let Some(range) = out.state.cursor.range(&out.galley) {
@@ -194,6 +180,33 @@ mod sync_tests {
     use super::*;
 
     #[test]
+    fn predicted_height_matches_the_editor_across_dpi_and_wrapping_changes() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let mut editor = Editor::default();
+        let mut draft = "Café 🦔\nTwo lines and a very long wrapping line. ".repeat(4);
+        for (width, scale) in [(460., 1.), (325., 1.25), (215., 1.5), (345., 2.)] {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    editor.sync_height(ui, &draft, ui.available_width());
+                    let predicted = editor.measure_cache.unwrap().1;
+                    editor.edit(ui, Id::new("draft"), &mut draft, false, "");
+                    assert_eq!(editor.measured.y, predicted, "width={width} scale={scale}");
+                });
+            });
+        }
+    }
+
+    #[test]
     fn sync_height_caches_identical_draft_and_updates_without_lag() {
         let ctx = Context::default();
         design::fonts(&ctx);
@@ -207,7 +220,7 @@ mod sync_tests {
                 });
             });
             if step == 0 {
-                assert!(editor.measured.y > 40.);
+                assert!(editor.measure_cache.unwrap().1 > 40.);
             }
         }
         assert_eq!(editor.measure_misses, 1);
@@ -220,7 +233,7 @@ mod sync_tests {
             });
         });
         assert_eq!(editor.measure_misses, 2);
-        assert!(editor.measured.y > 80.);
+        assert!(editor.measure_cache.unwrap().1 > 80.);
 
         editor.clear_cache();
         assert!(editor.measure_cache.is_none());

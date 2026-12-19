@@ -134,6 +134,7 @@ fn text_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, links: &[LinkSpan], ink
         .ctx()
         .graphics(|g| g.get(layer).map_or(0, |l| l.all_entries().count()));
     let response = label(ui, job);
+    crate::design::motion::watch_continuous_hover_rect(ui, response.rect);
     if !(response.hovered() || response.clicked()) {
         return;
     }
@@ -174,6 +175,10 @@ fn text_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, links: &[LinkSpan], ink
             ui.ctx().open_url(OpenUrl::new_tab(&link.url));
         }
     }
+}
+
+pub(crate) fn markdown(ui: &mut Ui, t: Theme, text: &str) {
+    render(ui, t, text, None);
 }
 
 fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {

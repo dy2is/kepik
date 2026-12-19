@@ -17,6 +17,11 @@ use panels::{action, group, subtitle};
 use serde::{Deserialize, Serialize};
 use typography::Typeface;
 
+pub(crate) fn typeface_key(ctx: &Context) -> Option<u8> {
+    ctx.data(|d| d.get_temp::<Typeface>(Id::new("desktop_typeface")))
+        .map(|face| face as u8)
+}
+
 pub(super) fn tr(label: &'static str) -> &'static str {
     locale::translate(label)
 }

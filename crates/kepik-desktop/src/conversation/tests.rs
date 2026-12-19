@@ -1227,6 +1227,14 @@ fn identical_failed_resumes_share_a_notice_and_keep_the_latest_play_target() {
             "turn_start",
             json!({"turn_id":"success","continued_from_turn":"last"}),
         );
+        assert!(matches!(
+            c.rows.last(),
+            Some(Row::Error {
+                superseded: true,
+                attempts: 2,
+                ..
+            })
+        ));
         send(&mut c, "assistant", json!({"text":"Ready"}));
         send(&mut c, "turn_end", json!({"reason":"done"}));
         assert!(c.reveal_turn("success", Some("assistant"), None));

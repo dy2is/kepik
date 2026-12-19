@@ -75,6 +75,8 @@ pub(crate) struct Row {
     pub id: String,
     pub title: String,
     pub cwd: Option<PathBuf>,
+    // Display metadata only. Authorization continues to use the actual path.
+    pub managed: bool,
     pub project_hint: Option<String>,
     pub time_hint: Option<String>,
     pub updated_at_ms: i64,
@@ -363,6 +365,7 @@ impl Index {
             if let Some(title) = mark.title.as_ref() {
                 row.title.clone_from(title);
             }
+            row.managed = cwd.is_some_and(|p| crate::spaces::managed(p));
             row.project_hint = cwd
                 .and_then(|path| self.project_hint(path))
                 .map(str::to_owned);

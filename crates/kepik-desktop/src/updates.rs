@@ -1091,15 +1091,7 @@ impl Updates {
                 });
             });
             ui.add_space(8.);
-            ui.add(
-                Label::new(
-                    RichText::new(&release.notes)
-                        .font(type_scale::body_medium())
-                        .color(t.text),
-                )
-                .wrap()
-                .selectable(true),
-            );
+            crate::conversation::markdown(ui, t, &release.notes);
         });
     }
 

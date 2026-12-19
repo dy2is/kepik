@@ -1406,13 +1406,14 @@ impl Desktop {
                     }
                     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                         self.reset_preferences_button(ui, true);
-                        if cfg!(windows) {
-                            ui.label(
+                        ui.add(
+                            Label::new(
                                 RichText::new(format!("Kepik v{}", kepik_updates::build_version()))
                                     .font(design::type_scale::label_medium())
                                     .color(t.muted),
-                            );
-                        }
+                            )
+                            .wrap(),
+                        );
                     });
                 });
         });
