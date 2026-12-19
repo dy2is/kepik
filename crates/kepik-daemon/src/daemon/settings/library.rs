@@ -22,11 +22,34 @@ impl Daemon {
         let home = self.config.kepik_home.clone();
         let cache = self.settings.library.clone();
         let running = self.running_session_ids();
+        let activity = p["if_activity_snapshot"]
+            .as_str()
+            .filter(|s| s.len() == 32)
+            .map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            cache
+            let mut cache = cache
                 .lock()
-                .map_err(|_| invalid("Conversation library unavailable."))?
-                .search_with_running(&home, query, &running)
+                .map_err(|_| invalid("Conversation library unavailable."))?;
+            let metadata = query.offset == 0 && query.terms.is_empty();
+            // A sidebar spinner only needs to know when a background actor
+            // stops. An explicit refresh or a search always checks the files.
+            if metadata
+                && cache.activity.as_ref().is_some_and(|(id, actors, at)| {
+                    activity.as_ref() == Some(id)
+                        && actors == &running
+                        && at.elapsed().as_secs() < 30
+                })
+            {
+                return Ok(json!({"activity_unchanged":true}));
+            }
+            let page = cache.search_with_running(&home, query, &running)?;
+            if metadata {
+                cache.activity = page["snapshot"]
+                    .as_str()
+                    .filter(|_| !running.is_empty() && page["partial"] == false)
+                    .map(|id| (id.to_owned(), running, Instant::now()));
+            }
+            Ok(page)
         })
         .await
         .map_err(|_| invalid("Conversation library unavailable."))?
@@ -115,6 +138,7 @@ struct Snapshot {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    activity: Option<(String, HashSet<String>, Instant)>,
     entries: HashMap<String, (Stamp, Option<Conversation>)>,
     snapshots: VecDeque<Snapshot>,
     #[cfg(test)]
@@ -1199,8 +1223,36 @@ mod tests {
         assert_eq!(find_row(rows, "active")["running"], true);
         assert_eq!(find_row(rows, "idle")["running"], false);
 
+        let probe =
+            json!({"op":"library","control":"test-ui","if_activity_snapshot":first["snapshot"]});
+        let scans = || d.settings.library.lock().unwrap().scans;
+        assert_eq!(
+            d.settings_request(&probe).await.unwrap(),
+            json!({"activity_unchanged":true})
+        );
+        assert_eq!(scans(), 1);
+        assert!(d
+            .settings_request(&json!({"op":"library","if_activity_snapshot":first["snapshot"]}))
+            .await
+            .is_err());
+        let refreshed = search(&d, "").await;
+        assert_eq!(scans(), 2);
+        let probe = json!({"op":"library","control":"test-ui","if_activity_snapshot":refreshed["snapshot"]});
+        d.settings
+            .library
+            .lock()
+            .unwrap()
+            .activity
+            .as_mut()
+            .unwrap()
+            .2 -= std::time::Duration::from_secs(31);
+        let expired = d.settings_request(&probe).await.unwrap();
+        assert_eq!(scans(), 3);
+        let probe =
+            json!({"op":"library","control":"test-ui","if_activity_snapshot":expired["snapshot"]});
         active_flag.store(false, Ordering::Release);
-        let second = search(&d, "").await;
+        let second = d.settings_request(&probe).await.unwrap();
+        assert_eq!(scans(), 4);
         let rows = second["sessions"].as_array().unwrap();
         assert_eq!(find_row(rows, "active")["running"], false);
         assert_eq!(find_row(rows, "idle")["running"], false);

@@ -57,7 +57,9 @@ pub(crate) enum SwitcherState {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionSwitcher {
     entries: Vec<SessionEntry>,
-    pub(crate) query: String,
+    query: String,
+    visible: Vec<usize>,
+    position: usize,
     pub(crate) filtering: bool,
     selected_id: Option<String>,
     /// The attached session, if any. Startup has none.
@@ -115,6 +117,8 @@ impl SessionSwitcher {
         Self {
             entries: Vec::new(),
             query: String::new(),
+            visible: Vec::new(),
+            position: 0,
             filtering: false,
             selected_id: current.map(str::to_owned),
             current: current.map(str::to_owned),
@@ -141,6 +145,7 @@ impl SessionSwitcher {
             .filter(|selected| ids.contains(selected))
             .cloned();
         self.selected_id = keep.or_else(|| initial_session_selection(&ids, None));
+        self.refilter(&ids);
         self.state = SwitcherState::Ready;
         Ok(())
     }
@@ -167,41 +172,32 @@ impl SessionSwitcher {
             .collect()
     }
 
-    /// Filtered entry indices in daemon order.
-    pub(crate) fn visible(&self) -> Vec<usize> {
-        session_filter_indices(&self.ids(), &self.labels(), &self.query)
+    /// Only a new listing or an edit changes these indices. Keep the
+    /// original selection when a filter temporarily hides it. Painting and
+    /// hover hit-testing use the same clamped position without cloning the
+    /// listing or repairing the selected identity.
+    fn refilter(&mut self, ids: &[String]) {
+        self.visible = if self.query.is_empty() {
+            (0..ids.len()).collect()
+        } else {
+            session_filter_indices(ids, &self.labels(), &self.query)
+        };
+        let mut selection = self.selected_id.clone();
+        self.position = picker_position_for_selection(ids, &self.visible, &mut selection);
     }
 
-    /// Position of the selection inside `visible()`.
-    pub(crate) fn selected_position(&mut self) -> usize {
-        let ids = self.ids();
-        let visible = self.visible();
-        picker_position_for_selection(&ids, &visible, &mut self.selected_id)
+    pub(crate) fn visible(&self) -> &[usize] {
+        &self.visible
     }
 
-    /// Read-only selection position for hover hit-testing (rank 5): the
-    /// paint and navigation own the selection repair; a pointer move must
-    /// never mutate presentation state.
     pub(crate) fn selected_position_clamped(&self) -> usize {
-        let ids = self.ids();
-        let visible = self.visible();
-        visible
-            .iter()
-            .position(|&raw_index| {
-                self.selected_id
-                    .as_ref()
-                    .is_some_and(|selected| ids[raw_index] == *selected)
-            })
-            .unwrap_or(0)
+        self.position
     }
 
     pub(crate) fn selected_entry(&self) -> Option<&SessionEntry> {
-        let visible = self.visible();
-        visible
-            .iter()
+        self.visible
+            .get(self.position)
             .map(|index| &self.entries[*index])
-            .find(|entry| Some(&entry.id) == self.selected_id.as_ref())
-            .or_else(|| visible.first().map(|index| &self.entries[*index]))
     }
 
     pub(crate) fn scroll(&mut self, motion: crate::scroll::Scroll) {
@@ -212,7 +208,7 @@ impl SessionSwitcher {
         {
             return;
         }
-        let position = self.selected_position();
+        let position = self.selected_position_clamped();
         let visible = self.visible();
         if visible.is_empty() {
             return;
@@ -224,6 +220,7 @@ impl SessionSwitcher {
         };
         if let Some(index) = visible.get(next) {
             self.selected_id = Some(self.entries[*index].id.clone());
+            self.position = next;
         }
     }
 }
@@ -268,12 +265,14 @@ pub(crate) fn handle_key(switcher: &mut SessionSwitcher, key: KeyEvent) -> Switc
                 switcher.filtering = false;
             } else {
                 switcher.query.clear();
+                switcher.refilter(&switcher.ids());
             }
             SwitcherKey::Changed
         }
         KeyCode::Esc => SwitcherKey::Close,
         KeyCode::Backspace if switcher.filtering => {
             switcher.query.pop();
+            switcher.refilter(&switcher.ids());
             SwitcherKey::Changed
         }
         KeyCode::Char(c)
@@ -283,6 +282,7 @@ pub(crate) fn handle_key(switcher: &mut SessionSwitcher, key: KeyEvent) -> Switc
                 return SwitcherKey::Ignored;
             }
             switcher.query.push(c);
+            switcher.refilter(&switcher.ids());
             SwitcherKey::Changed
         }
         KeyCode::Char('/') if plain => {
@@ -628,10 +628,9 @@ pub(crate) fn paint_switcher(
     theme: &Theme,
     motion: &crate::color_anim::RowMotion,
 ) {
-    let mut switcher = switcher.clone();
     let visible = switcher.visible();
     let Some(geometry) = switcher_geometry(surface.width(), surface.height(), visible.len()) else {
-        paint_switcher_fallback(surface, &mut switcher, theme);
+        paint_switcher_fallback(surface, switcher, theme);
         return;
     };
     let glyph = surface.glyph();
@@ -746,7 +745,7 @@ pub(crate) fn paint_switcher(
             let x = list.x + list.w.saturating_sub(text.chars().count()) / 2;
             surface.text(x, list.y, list.w, text, tone);
         } else if !visible.is_empty() {
-            let position = switcher.selected_position();
+            let position = switcher.selected_position_clamped();
             let window = picker_window(position, visible.len(), geometry.list_rows);
             for (offset, visible_index) in window.clone().enumerate() {
                 let entry = &switcher.entries()[visible[visible_index]];
@@ -890,11 +889,7 @@ fn paint_entry(
 
 /// Without room for an island the selection stays explicit in one band; the
 /// user still chooses with Enter or n, nothing is attached automatically.
-fn paint_switcher_fallback(
-    surface: &mut Surface<'_>,
-    switcher: &mut SessionSwitcher,
-    theme: &Theme,
-) {
+fn paint_switcher_fallback(surface: &mut Surface<'_>, switcher: &SessionSwitcher, theme: &Theme) {
     let Some(row) = crate::state::fallback_row(surface.height()) else {
         return;
     };
@@ -905,11 +900,10 @@ fn paint_switcher_fallback(
     };
     surface.fill(Rect::new(0, row, surface.width(), 1), style);
     let visible = switcher.visible().len();
-    let position = switcher.selected_position();
+    let position = switcher.selected_position_clamped();
     let label = switcher
         .selected_entry()
-        .map(|entry| entry.label.clone())
-        .unwrap_or_else(|| "no session".into());
+        .map_or("no session", |entry| entry.label.as_str());
     let text = format!(
         " SESSIONS {}/{visible} Enter attach · n new · {label}",
         (position + 1).min(visible)
@@ -993,6 +987,27 @@ mod tests {
             handle_key(&mut switcher, key(KeyCode::Esc)),
             SwitcherKey::Close
         );
+    }
+
+    #[test]
+    fn refilter_and_repaint_keep_the_original_selected_identity() {
+        let mut switcher = SessionSwitcher::loading(Some("s-old"));
+        switcher.set_listing(&listing()).unwrap();
+        let before = paint(100, 30, &switcher, GlyphTier::UnicodeSafe);
+        let selected = switcher.selected_position_clamped();
+        for c in "/model-b".chars() {
+            handle_key(&mut switcher, key(KeyCode::Char(c)));
+        }
+        assert_eq!(switcher.visible().len(), 1);
+        assert_eq!(switcher.selected_entry().unwrap().id, "s-live");
+        assert!(paint(100, 30, &switcher, GlyphTier::UnicodeSafe).contains("Live refactor"));
+        assert_eq!(switcher.selected_id.as_deref(), Some("s-old"));
+        handle_key(&mut switcher, key(KeyCode::Backspace));
+        assert_eq!(switcher.visible().len(), 3);
+        assert_eq!(switcher.selected_position_clamped(), selected);
+        handle_key(&mut switcher, key(KeyCode::Esc));
+        handle_key(&mut switcher, key(KeyCode::Esc));
+        assert_eq!(paint(100, 30, &switcher, GlyphTier::UnicodeSafe), before);
     }
 
     #[test]

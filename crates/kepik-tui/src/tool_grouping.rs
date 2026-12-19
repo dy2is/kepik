@@ -85,7 +85,15 @@ pub(crate) fn classify_status(status: Option<&str>) -> Outcome {
     let Some(status) = status else {
         return Outcome::Uncertain;
     };
-    match status.trim().to_ascii_lowercase().as_str() {
+    let status = status.trim();
+    let normalized;
+    let status = if status.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        normalized = status.to_ascii_lowercase();
+        normalized.as_str()
+    } else {
+        status
+    };
+    match status {
         "running" | "pending" | "queued" | "started" => Outcome::Running,
         // A slate serve is a verified-fresh cached read: a successful
         // observation, not an unknown outcome. Gate decisions read the same

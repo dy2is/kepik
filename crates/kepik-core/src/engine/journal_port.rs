@@ -172,14 +172,35 @@ impl SessionJournal {
         }
     }
 
+    /// Build the owned model view directly from the verified rows. In
+    /// particular, avoid cloning all tool payloads into a temporary vector of
+    /// SessionEvents before cloning them again for each context assembly.
+    pub(super) fn projection_values(&self) -> Vec<Value> {
+        match self {
+            Self::Flat(journal) => journal
+                .events()
+                .iter()
+                .map(JournalEvent::to_value)
+                .collect(),
+            Self::Native(journal) => journal
+                .events()
+                .iter()
+                .map(|event| Value::Object(flat_event(event).fields))
+                .collect(),
+        }
+    }
+
+    pub(super) fn projected_messages(&self) -> Vec<crate::provider::ChatMessage> {
+        match self {
+            Self::Flat(journal) => super::project_messages(journal.events()),
+            Self::Native(journal) => super::project_messages(journal.events()),
+        }
+    }
+
     /// Check persisted episodes against the one snapshot used for WorkState
     /// and context assembly. No second journal read, repair, or scratch write.
     pub(super) fn read_context_snapshot(&self) -> io::Result<ContextJournalSnapshot> {
-        let events: Vec<_> = self
-            .read_all()?
-            .iter()
-            .map(SessionEvent::to_value)
-            .collect();
+        let events = self.projection_values();
         let path = self.events_path();
         let rejected = persisted_episode::rejections(path, &events);
         Ok(ContextJournalSnapshot {
@@ -300,7 +321,7 @@ impl SessionJournal {
     /// never mutates the journal, never invokes a provider or effect).
     pub fn recover(&self) -> io::Result<crate::engine::recovery::RecoverySummary> {
         match self {
-            Self::Flat(journal) => crate::engine::recovery::recover_events(&journal.read_all()?),
+            Self::Flat(journal) => crate::engine::recovery::recover_events(journal.events()),
             Self::Native(journal) => {
                 crate::engine::recovery::recover_native_events(journal.events())
             }
@@ -419,6 +440,114 @@ mod tests {
         let home = tempdir().unwrap();
         let journal = NativeJournal::create_session(home.path(), "port", Map::new()).unwrap();
         (home, journal)
+    }
+
+    fn cloned_values(journal: &SessionJournal) -> Vec<Value> {
+        journal
+            .read_all()
+            .unwrap()
+            .iter()
+            .map(SessionEvent::to_value)
+            .collect()
+    }
+
+    #[test]
+    fn borrowed_projection_matches_owned_rows_on_both_backends() {
+        let flat_home = tempdir().unwrap();
+        let flat = SessionJournal::Flat(Journal::new(flat_home.path(), "port").unwrap());
+        let (_native_home, native) = native_home();
+        for mut journal in [flat, SessionJournal::Native(native)] {
+            for (kind, fields) in [
+                ("turn_start", json!({"turn_id":"t"})),
+                ("user", json!({"text":"test 🦔","nested":{"z":1,"a":2}})),
+                ("stream_text", json!({"payload":{"text":"draft"}})),
+                (
+                    "action",
+                    json!({"name":"read","call_id":"c","arguments":{"path":"a"}}),
+                ),
+                ("tool_result", json!({"call_id":"c","text":"evidence"})),
+                ("assistant", json!({"text":"answer"})),
+                ("turn_end", json!({"reason":"done"})),
+            ] {
+                journal.emit(kind, fields).unwrap();
+            }
+            let snapshot = journal.read_context_snapshot().unwrap();
+            // Persisted episode verification also depends on key order.
+            assert_eq!(
+                serde_json::to_vec(snapshot.raw_events()).unwrap(),
+                serde_json::to_vec(&cloned_values(&journal)).unwrap()
+            );
+            assert_eq!(
+                journal.projected_messages(),
+                crate::engine::project_messages(&journal.read_all().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual paired timing of synthetic journal projections"]
+    fn benchmark_borrowed_projection() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let home = tempdir().unwrap();
+        let mut flat = Journal::new(home.path(), "timing").unwrap();
+        let mut data = Vec::new();
+        let body = "x".repeat(1024);
+        for n in 0..4096 {
+            let kind = if n % 8 == 0 {
+                "assistant"
+            } else {
+                "stream_text"
+            };
+            let row = json!({"n":n,"kind":kind,"ts":n,"text":body,"usage":{"count":n}});
+            serde_json::to_writer(&mut data, &row).unwrap();
+            data.push(b'\n');
+        }
+        std::fs::write(flat.events_path(), &data).unwrap();
+        flat.refresh().unwrap();
+        let journal = SessionJournal::Flat(flat);
+        let previous = || {
+            let events = cloned_values(&journal);
+            black_box(persisted_episode::rejections(
+                journal.events_path(),
+                &events,
+            ));
+            black_box(events);
+            black_box(crate::engine::project_messages(
+                &journal.read_all().unwrap(),
+            ));
+        };
+        let current = || {
+            black_box(journal.read_context_snapshot().unwrap());
+            black_box(journal.projected_messages());
+        };
+        assert_eq!(journal.projection_values(), cloned_values(&journal));
+        let mut timings = [[0_u128; 10]; 2];
+        for pair in 0..=10 {
+            for side in [pair % 2, 1 - pair % 2] {
+                let start = Instant::now();
+                if side == 0 {
+                    previous();
+                } else {
+                    current();
+                }
+                if pair > 0 {
+                    timings[side][pair - 1] = start.elapsed().as_micros();
+                }
+            }
+        }
+        let median = timings.map(|mut samples| {
+            samples.sort_unstable();
+            (samples[4] + samples[5]) / 2
+        });
+        println!(
+            "projection rows={} bytes={} pairs=10 median_us old={} new={}",
+            journal.event_count(),
+            data.len(),
+            median[0],
+            median[1]
+        );
     }
 
     #[test]

@@ -2711,6 +2711,13 @@ pub struct ToolCardFrame<'a> {
     pub deterministic: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ToolCardSample {
+    pub seconds: u64,
+    pub phase: Option<usize>,
+    pub next_change: Option<Instant>,
+}
+
 enum ModelConfirmation {
     Ack,
     Meta {
@@ -3389,11 +3396,40 @@ impl ProjectionReducer {
         self.in_replay_mode = was_in_replay;
     }
 
-    /// Whether the reducer recorded client-observed timing for this activity entry.
-    pub(crate) fn has_tool_timing(&self, entry_id: &str) -> bool {
-        entry_id
-            .strip_prefix("activity:")
-            .is_some_and(|id| self.tool_timings.contains_key(id))
+    /// Only whole seconds and discrete spinner phases can change a card.
+    /// Resolve them without allocating any text or laying out a row.
+    pub(crate) fn tool_card_sample(
+        &self,
+        entry: &LedgerEntry,
+        now: Instant,
+        ambient_motion: bool,
+    ) -> Option<ToolCardSample> {
+        let timing = self.tool_timings.get(entry.id.strip_prefix("activity:")?)?;
+        let running = classify_status(entry.status.as_deref()) == Outcome::Running;
+        match timing {
+            ToolTiming::Live(started) if running => {
+                let elapsed = now.checked_duration_since(*started)?;
+                let cadence = MotionPolicy::new(ambient_motion, false, false).spinner_cadence();
+                let phase =
+                    cadence.map(|period| (elapsed.as_millis() / period.as_millis()) as usize);
+                let next_second = std::time::Duration::from_secs(elapsed.as_secs() + 1);
+                let next = cadence.map_or(next_second, |period| {
+                    let remaining = period.as_nanos() - elapsed.as_nanos() % period.as_nanos();
+                    next_second.min(elapsed + std::time::Duration::from_nanos(remaining as u64))
+                });
+                Some(ToolCardSample {
+                    seconds: elapsed.as_secs(),
+                    phase,
+                    next_change: started.checked_add(next),
+                })
+            }
+            ToolTiming::Settled(elapsed) if !running => Some(ToolCardSample {
+                seconds: elapsed.as_secs(),
+                phase: None,
+                next_change: None,
+            }),
+            _ => None,
+        }
     }
 
     /// Render a tool card with this session's observations. This is a paint
@@ -3408,29 +3444,9 @@ impl ProjectionReducer {
             EntryKind::Activity { marker } => marker,
             _ => '>',
         };
-        let running = classify_status(entry.status.as_deref()) == Outcome::Running;
-        let policy = MotionPolicy::new(frame.ambient_motion, false, frame.deterministic);
-        let (elapsed, phase) = if policy.deterministic() || marker == '~' {
-            (None, None)
-        } else {
-            match entry
-                .id
-                .strip_prefix("activity:")
-                .and_then(|id| self.tool_timings.get(id))
-            {
-                Some(ToolTiming::Live(started)) if running => {
-                    let elapsed = frame.now.checked_duration_since(*started);
-                    let phase = elapsed
-                        .zip(policy.spinner_cadence())
-                        .map(|(elapsed, cadence)| {
-                            (elapsed.as_millis() / cadence.as_millis()) as usize
-                        });
-                    (elapsed, phase)
-                }
-                Some(ToolTiming::Settled(elapsed)) if !running => (Some(*elapsed), None),
-                _ => (None, None),
-            }
-        };
+        let sample = (!frame.deterministic && marker != '~')
+            .then(|| self.tool_card_sample(entry, frame.now, frame.ambient_motion))
+            .flatten();
         timed_card_lines(
             entry,
             &CardContext {
@@ -3440,8 +3456,8 @@ impl ProjectionReducer {
                 marker,
                 expanded: frame.expanded,
             },
-            elapsed,
-            phase,
+            sample.map(|sample| std::time::Duration::from_secs(sample.seconds)),
+            sample.and_then(|sample| sample.phase),
         )
     }
 

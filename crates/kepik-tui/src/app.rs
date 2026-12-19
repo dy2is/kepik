@@ -391,6 +391,26 @@ struct TerminalEventPump {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// When the terminal and daemon both have wake channels, no paint is due
+/// until a real clock boundary or an input event. Keep a one-second size
+/// fallback for terminals that lose a resize notification. In-flight springs
+/// and work without a wake channel retain the adaptive frame clock.
+fn input_wait(
+    tick: Duration,
+    frame_due: bool,
+    now: std::time::Instant,
+    changes: [Option<std::time::Instant>; 4],
+) -> Duration {
+    if frame_due {
+        return tick;
+    }
+    changes
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.saturating_duration_since(now))
+        .fold(Duration::from_secs(1), Duration::min)
+}
+
 impl TerminalEventPump {
     fn spawn() -> io::Result<Self> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -400,12 +420,16 @@ impl TerminalEventPump {
             .name("kepik-tui-input".into())
             .spawn(move || {
                 use std::sync::atomic::Ordering;
-                // Short poll slice only bounds clean-exit join latency; real
-                // terminal input wakes `poll` immediately in the kernel.
-                const POLL_SLICE: Duration = Duration::from_millis(20);
+                // Input always wakes poll immediately. Use a short slice
+                // just after input so a quit key can join promptly. Long
+                // idle stretches only need a shutdown check ten times a second.
+                const AFTER_INPUT: Duration = Duration::from_millis(20);
+                const IDLE: Duration = Duration::from_millis(100);
+                let mut slice = IDLE;
                 while !thread_stop.load(Ordering::Acquire) {
-                    match event::poll(POLL_SLICE) {
+                    match event::poll(slice) {
                         Ok(true) => loop {
+                            slice = AFTER_INPUT;
                             let ev = event::read();
                             let is_err = ev.is_err();
                             if tx.send(ev).is_err() || is_err {
@@ -423,7 +447,7 @@ impl TerminalEventPump {
                                 }
                             }
                         },
-                        Ok(false) => {}
+                        Ok(false) => slice = IDLE,
                         Err(err) => {
                             let _ = tx.send(Err(err));
                             return;
@@ -1951,7 +1975,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 }
             }
         }
-        last_notice_snapshot = daemon_notice.clone();
+        if last_notice_snapshot != daemon_notice {
+            last_notice_snapshot.clone_from(&daemon_notice);
+        }
         // Remove the toast once its dismiss fade settles (deterministic mode
         // snaps to 0 instantly, so this clears the same frame).
         if turn_toast.as_ref().is_some_and(|toast| toast.dismissing)
@@ -2180,7 +2206,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         } else {
             None
         };
-        row_tracker.sync_hover(hover_hit, &mut springs, motion_now);
+        needs_render |= row_tracker.sync_hover(hover_hit, &mut springs, motion_now);
         press_hit = press_hit.filter(|(surface, _)| match surface {
             crate::color_anim::SurfaceId::Picker => view_state.model_picker.is_some(),
             crate::color_anim::SurfaceId::Palette => view_state.palette.is_some(),
@@ -2295,7 +2321,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         // SAME source the transcript paints — so the TURN word never drifts,
         // including after an attach replay (the reducer folds it into the
         // projection). Only live turns consult it (gate/offline/idle outrank
-        // tools), which bounds the per-frame scan.
+        // tools). The count follows ledger mutations even inside a replay batch.
         let running_tools = if matches!(
             view_state.generation,
             crate::state::GenerationState::Waiting | crate::state::GenerationState::Generating
@@ -2433,9 +2459,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         }
 
         // M3 Expressive rank 2: adaptive frame clock + drain-before-paint.
-        // The poll timeout is the clock tick — 16ms while springs animate or
-        // content streams (cuts display latency from the legacy 50ms), 33ms
-        // ambient-only, 50ms idle; deterministic mode pins the legacy 50ms.
+        // The live event pump and daemon both wake immediately. Only active
+        // springs need a frame cadence between incoming events. Deterministic
+        // mode keeps the synchronous 50 ms poll used for evidence captures.
         // Once any event arrives, ALL pending events are drained with
         // poll(0) — hover moves coalesced to the latest position — before
         // the next paint, and the loop never blocks while the queue holds
@@ -2446,14 +2472,31 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 view_state.generation,
                 crate::GenerationState::Waiting | crate::GenerationState::Generating
             );
-            let ambient_active = motion.spinner_cadence().is_some()
-                && wait_class.is_live_machine_wait()
-                && link_connected;
-            let tick = frame_clock.next_tick(
-                springs_active,
-                stream_live,
-                ambient_active,
-                paint_over_budget,
+            let tick =
+                frame_clock.next_tick(springs_active, stream_live, spinner_live, paint_over_budget);
+            let tick = input_wait(
+                tick,
+                terminal_events.is_none()
+                    || springs_active
+                    || gate_exit.is_some()
+                    || gate_press_started.is_some()
+                    || !client.is_connected()
+                    || reconnecting.is_some()
+                    || pending_theme_reload.is_some()
+                    || pending_steer_request.is_some(),
+                std::time::Instant::now(),
+                [
+                    motion
+                        .spinner_cadence()
+                        .filter(|_| spinner_live)
+                        .map(|period| animation_tick + period),
+                    wait_tracker.next_change(wait_now),
+                    view_state.next_tool_change,
+                    turn_toast
+                        .as_ref()
+                        .filter(|toast| !toast.dismissing)
+                        .map(|toast| toast.started + TURN_TOAST_DWELL),
+                ],
             );
             let mut ingest_event = |raw: io::Result<Event>| -> io::Result<()> {
                 let event = match raw? {
@@ -2488,11 +2531,10 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 tokio::select! {
                     biased;
                     maybe_ev = pump.rx.recv() => {
-                        if let Some(first) = maybe_ev {
-                            ingest_event(first)?;
-                            while let Ok(ev) = pump.rx.try_recv() {
-                                ingest_event(ev)?;
-                            }
+                        let first = maybe_ev.ok_or_else(|| io::Error::other("terminal input stopped"))?;
+                        ingest_event(first)?;
+                        while let Ok(ev) = pump.rx.try_recv() {
+                            ingest_event(ev)?;
                         }
                     }
                     () = client.wait_for_frame() => {
@@ -2518,6 +2560,17 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
             }
         }
         if let Some(event) = event_queue.pop_front() {
+            // A plain move never edits the draft or changes scroll position.
+            // Keep the pointer even over the transcript: a panel can open
+            // underneath it. The next hover hit decides whether to repaint.
+            if let Event::Mouse(mouse) = &event {
+                if mouse.kind == MouseEventKind::Moved {
+                    if view_state.settings.is_none() {
+                        last_pointer = Some((mouse.column, mouse.row));
+                    }
+                    continue;
+                }
+            }
             if let Some(mut settings) = view_state.settings.take() {
                 use crate::settings::Action;
                 let action = settings.event(
@@ -4275,6 +4328,29 @@ fn gate_press_frame(
 mod tests {
     use super::*;
     use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState, MouseEvent};
+
+    #[test]
+    fn event_driven_wait_wakes_on_the_first_visual_deadline() {
+        let now = std::time::Instant::now();
+        let frame = Duration::from_millis(16);
+        let ms = |n| Duration::from_millis(n);
+        let deadlines = [
+            Some(now + ms(490)),
+            Some(now + ms(227)),
+            None,
+            Some(now + ms(850)),
+        ];
+        assert_eq!(
+            input_wait(frame, false, now, [None; 4]),
+            Duration::from_secs(1)
+        );
+        assert_eq!(input_wait(frame, false, now, deadlines), ms(227));
+        assert_eq!(input_wait(frame, true, now, deadlines), frame);
+        assert_eq!(
+            input_wait(frame, false, now + ms(240), deadlines),
+            Duration::ZERO
+        );
+    }
 
     #[tokio::test]
     async fn reconnect_waits_for_second_queued_batch_and_preserves_terminal_order() {

@@ -359,7 +359,11 @@ impl Accounts {
             let _guard = if locked {
                 None
             } else {
-                Some(vault::try_lock(&self.home, name)?)
+                Some(vault::try_lock_bounded(
+                    &self.home,
+                    name,
+                    Duration::from_millis(250),
+                )?)
             };
             let current = vault::revision(&self.home, name)?;
             let pools = match current {
@@ -415,7 +419,7 @@ impl Accounts {
 
     pub fn edit<'a>(&'a self, provider: &'a str) -> io::Result<Update<'a>> {
         let name = slot(provider);
-        let lease = vault::try_lock(&self.home, name)?;
+        let lease = vault::try_lock_bounded(&self.home, name, Duration::from_millis(250))?;
         self.reload(name, true)?;
         let pool = self
             .state

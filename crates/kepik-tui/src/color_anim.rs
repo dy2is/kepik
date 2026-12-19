@@ -1010,16 +1010,18 @@ impl RowMotionTracker {
 
     /// Retarget the capability-gated hover hit. Hover is a DISCRETE snap, so
     /// this registers no spring at all; `_now` stays in the signature so the
-    /// per-frame caller keeps one shared clock across every sync.
+    /// per-frame caller keeps one shared clock across every sync. Only a
+    /// transition between rows (including enter/leave) needs a repaint.
     pub(crate) fn sync_hover(
         &mut self,
         hover: Option<(SurfaceId, usize)>,
         springs: &mut SpringRegistry,
         _now: Instant,
-    ) {
+    ) -> bool {
         if !self.hover_enabled {
-            return;
+            return false;
         }
+        let mut changed = false;
         for surface in [
             SurfaceId::Picker,
             SurfaceId::Palette,
@@ -1032,13 +1034,14 @@ impl RowMotionTracker {
             // therefore a DISCRETE snap (the static 8% wash), never an eased
             // crossfade — the least truthful gesture in the set earns the
             // least motion.
-            self.surfaces.entry(surface).or_default().hover.snap(
-                target,
-                hover_in_id(surface),
-                hover_out_id(surface),
-                springs,
-            );
+            let hover = &mut self.surfaces.entry(surface).or_default().hover;
+            if hover.current == target {
+                continue;
+            }
+            changed = true;
+            hover.snap(target, hover_in_id(surface), hover_out_id(surface), springs);
         }
+        changed
     }
 
     pub(crate) fn sync_press(
@@ -2204,7 +2207,9 @@ mod tests {
             StateLayer::Hover,
         );
 
-        track.sync_hover(Some((SurfaceId::Picker, 3)), &mut springs, now);
+        assert!(!track.sync_hover(None, &mut springs, now));
+        assert!(track.sync_hover(Some((SurfaceId::Picker, 3)), &mut springs, now));
+        assert!(!track.sync_hover(Some((SurfaceId::Picker, 3)), &mut springs, now));
         // No hover spring is registered in either direction.
         assert!(springs.value(hover_in_id(SurfaceId::Picker), now).is_none());
         assert!(springs
@@ -2231,7 +2236,7 @@ mod tests {
         // Moving the pointer is equally immediate: the old row drops back to
         // the static paint (no fade-out frame) while the new row is already
         // at the wash.
-        track.sync_hover(Some((SurfaceId::Picker, 4)), &mut springs, now);
+        assert!(track.sync_hover(Some((SurfaceId::Picker, 4)), &mut springs, now));
         let moved = track.snapshot(&theme, &luts, &springs, &budget, false, now);
         assert!(
             moved.row(SurfaceId::Picker, 3).is_none(),
@@ -2244,7 +2249,8 @@ mod tests {
         assert!(!springs.tick(now));
 
         // Leaving the surface clears the wash on that same frame.
-        track.sync_hover(None, &mut springs, now);
+        assert!(track.sync_hover(None, &mut springs, now));
+        assert!(!track.sync_hover(None, &mut springs, now));
         let cleared = track.snapshot(&theme, &luts, &springs, &budget, false, now);
         assert!(cleared.row(SurfaceId::Picker, 4).is_none());
         assert!(cleared.row(SurfaceId::Picker, 3).is_none());

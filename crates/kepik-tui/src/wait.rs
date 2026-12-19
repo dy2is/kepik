@@ -103,14 +103,7 @@ pub(crate) fn wait_class(
 /// replay, which the reducer folds into the projection before this is read.
 /// Presentation-only: reads the view, never writes it.
 pub(crate) fn projected_running_tools(view: &crate::state::ViewState) -> usize {
-    view.entries
-        .iter()
-        .filter(|entry| {
-            entry.id.starts_with("activity:")
-                && crate::tool_grouping::classify_status(entry.status.as_deref())
-                    == crate::tool_grouping::Outcome::Running
-        })
-        .count()
+    view.projected_running_tools()
 }
 
 /// Presentation-only facts the TURN lane paints, built once per frame in the
@@ -215,6 +208,17 @@ impl WaitTracker {
     pub(crate) fn stalled(&self, now: Instant) -> Option<Duration> {
         let quiet = now.duration_since(self.last_frame.max(self.wait_started?));
         (quiet >= STALL_THRESHOLD).then_some(quiet)
+    }
+
+    /// Whole-second facts have independent origins. A provider delta resets
+    /// only the stall clock, so its boundary can fall between elapsed ticks.
+    pub(crate) fn next_change(&self, now: Instant) -> Option<Instant> {
+        let start = self.wait_started?;
+        let quiet_start = self.last_frame.max(start);
+        let next_second = |origin: Instant| {
+            origin + Duration::from_secs(now.duration_since(origin).as_secs() + 1)
+        };
+        Some(next_second(start).min(next_second(quiet_start).max(quiet_start + STALL_THRESHOLD)))
     }
 }
 
@@ -367,6 +371,21 @@ mod tests {
             WaitClass::Tool,
             "mid-turn attach with an open tool must read Tool, not Thinking/Streaming"
         );
+    }
+
+    #[test]
+    fn next_change_follows_elapsed_and_stall_boundaries_independently() {
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let mut tracker = WaitTracker::new(start);
+        assert_eq!(tracker.next_change(start), None);
+        tracker.derive(GenerationState::Waiting, None, true, 0, start);
+        tracker.observe(&WireEvent::live("s", 1, "text", json!({})), time(470));
+        assert_eq!(tracker.next_change(time(491)), Some(time(1000)));
+        assert_eq!(tracker.next_change(time(10_020)), Some(time(10_470)));
+        assert_eq!(tracker.next_change(time(10_470)), Some(time(11_000)));
+        tracker.derive(GenerationState::Idle, None, true, 0, time(10_550));
+        assert_eq!(tracker.next_change(time(10_551)), None);
     }
 
     #[test]

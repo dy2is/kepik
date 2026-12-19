@@ -1958,9 +1958,9 @@ impl Daemon {
             .ok_or_else(|| invalid("attach requires session_id"))?;
         let mut journal = self.open_client_journal(session_id)?;
         journal.refresh()?;
-        let events = journal.read_all()?;
-        let recovery = recover_events(&events)?;
-        self.rebuild_pending_gates(session_id, &events);
+        let events = journal.events();
+        let recovery = recover_events(events)?;
+        self.rebuild_pending_gates(session_id, events);
         let meta = journal.meta();
         let summary = summary_from_journal(session_id, &journal, &meta);
         let actor_snapshot = self.actor_snapshot(session_id);
@@ -1976,10 +1976,10 @@ impl Daemon {
         let objective_reconciliations = actor_snapshot
             .as_ref()
             .map(|snapshot| snapshot.objective_reconciliations.clone())
-            .unwrap_or_else(|| objective_reconciliations_from_events(&events));
+            .unwrap_or_else(|| objective_reconciliations_from_events(events));
         let queue = actor_snapshot
             .map(|snapshot| snapshot.queue)
-            .unwrap_or_else(|| self.queue_snapshot(session_id, &events));
+            .unwrap_or_else(|| self.queue_snapshot(session_id, events));
         let last_event_n = events
             .iter()
             .filter_map(|event| event.n())
@@ -1995,9 +1995,9 @@ impl Daemon {
         // Replay, the live tail, and the context projection are all derived from
         // the SAME journal prefix (`events`, refreshed above), so a client can
         // never receive a context fact that its replay prefix contradicts.
-        let unverified = unverified_mutation_result_sequences(&events);
-        let replay = journal_replay(session_id, &events, since_event_n, &unverified, false);
-        let context = current_context_projection(&events);
+        let unverified = unverified_mutation_result_sequences(events);
+        let replay = journal_replay(session_id, events, since_event_n, &unverified, false);
+        let context = current_context_projection(events);
         self.remember_conversation(
             SessionSummary {
                 running: running_now,
@@ -2007,12 +2007,12 @@ impl Daemon {
         );
         let live_tail = if running_now || recovery_required {
             // Spool rows share the exact durable prefix with replay/context.
-            // The RAM tail can contain frames published AFTER `read_all()`;
+            // A live stream can contain frames published after this refresh;
             // mixing it into this attach would let a request start outrun its
             // `context` snapshot, then be deduped before the broadcast copy.
             // The attached socket receives post-prefix frames through its
             // subscribed live stream instead; do not borrow unbounded RAM.
-            durable_live_tail(session_id, &events, &unverified)
+            durable_live_tail(session_id, events, &unverified)
         } else {
             Vec::new()
         };
@@ -2235,11 +2235,11 @@ impl Daemon {
             .clamp(1, HISTORY_PAGE_LIMIT) as usize;
         let mut journal = self.open_client_journal(session_id)?;
         journal.refresh()?;
-        let all_events = journal.read_all()?;
+        let all_events = journal.events();
         let total = all_events.len();
-        let (turns, total_turns) = turn_summaries(&all_events, turn_limit);
+        let (turns, total_turns) = turn_summaries(all_events, turn_limit);
         let events = all_events
-            .into_iter()
+            .iter()
             .filter(|event| event.n().unwrap_or_default() >= start)
             .take(limit as usize)
             .map(|event| event.to_value())
@@ -2562,7 +2562,7 @@ impl Daemon {
         let session_id = session_id_from(params, "context")?;
         let mut journal = self.open_client_journal(session_id)?;
         journal.refresh()?;
-        let events = journal.read_all()?;
+        let events = journal.events();
         let user_messages = events
             .iter()
             .filter(|event| event.kind() == Some("user"))
@@ -2592,9 +2592,9 @@ impl Daemon {
         let since_event_n = params.get("since_event_n").and_then(Value::as_u64);
         let mut journal = self.open_client_journal(&session_id)?;
         journal.refresh()?;
-        let prefix = journal.read_all()?;
-        let unverified = unverified_mutation_result_sequences(&prefix);
-        let events = journal_replay(&session_id, &prefix, since_event_n, &unverified, true);
+        let prefix = journal.events();
+        let unverified = unverified_mutation_result_sequences(prefix);
+        let events = journal_replay(&session_id, prefix, since_event_n, &unverified, true);
         let cursor = events
             .iter()
             .filter_map(|event| event.journal_n)
@@ -4508,10 +4508,10 @@ impl Daemon {
     ) -> io::Result<(Vec<QueueItem>, Vec<ObjectiveReconciliationRecord>)> {
         let mut journal = self.open_client_journal(session_id)?;
         journal.refresh()?;
-        let events = journal.read_all()?;
+        let events = journal.events();
         Ok((
-            queue_items_from_events(&events),
-            objective_reconciliations_from_events(&events),
+            queue_items_from_events(events),
+            objective_reconciliations_from_events(events),
         ))
     }
 
@@ -4666,7 +4666,7 @@ impl Daemon {
         let journal = self.open_client_journal(session_id)?;
         // Both direct chat and idle queue promotion must cross the same
         // journal-derived recovery boundary before provider work starts.
-        let mut recovery = kepik_core::recover_events(&journal.read_all()?)?;
+        let mut recovery = kepik_core::recover_events(journal.events())?;
         // The promotion's own just-written claim is not an unresolved claim:
         // this call is what resolves it (to `promoted` or `expired`). Every
         // other steering fact still blocks the turn.

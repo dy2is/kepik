@@ -112,6 +112,9 @@ impl Palette {
         let Some(query) = composer.strip_prefix('/') else {
             return false;
         };
+        if query.eq_ignore_ascii_case(&self.query) {
+            return true;
+        }
         if query.contains('\n') {
             return false;
         }

@@ -1523,7 +1523,6 @@ impl Engine {
         if journal.is_folderless()? != workspace.is_none() {
             return Err(io::Error::other("Session workspace does not match this chat.").into());
         }
-        let journal = SessionJournal::Flat(journal);
         // Keep legacy provider construction after the fallible journal open.
         let client = make_client();
         let fs = workspace.map(FsTool::new).transpose()?;
@@ -1540,11 +1539,11 @@ impl Engine {
         };
 
         // Reload existing messages from journal if any
-        let messages = project_messages(&journal.read_all()?);
+        let messages = project_messages(journal.events());
 
         Ok(Self {
             client,
-            journal,
+            journal: SessionJournal::Flat(journal),
             workspace_files: fs,
             tool_host: Box::new(RejectingToolHost),
             model: model.to_string(),
@@ -1678,7 +1677,6 @@ impl Engine {
                 io::Error::other("A chat without a project cannot use a workspace host.").into(),
             );
         }
-        let journal = SessionJournal::Flat(journal);
         let client = ProviderClient::new(base_url, api_key);
         let fs = match tool_host.project_workspace() {
             Some(files) => files.clone(),
@@ -1692,10 +1690,10 @@ impl Engine {
             fs.workspace_root(),
             session_id,
         )?;
-        let messages = project_messages(&journal.read_all()?);
+        let messages = project_messages(journal.events());
         Ok(Self {
             client,
-            journal,
+            journal: SessionJournal::Flat(journal),
             workspace_files: Some(fs),
             tool_host,
             model: model.to_string(),
@@ -2203,7 +2201,10 @@ impl Engine {
     /// boundary entered. Derived, never authoritative: no control-flow
     /// decision may read a phase object.
     pub fn phase_projection(&self) -> io::Result<PhaseProjection> {
-        Ok(project_phase(&self.journal.read_all()?))
+        Ok(match &self.journal {
+            SessionJournal::Flat(journal) => project_phase(journal.events()),
+            SessionJournal::Native(journal) => project_phase(journal.events()),
+        })
     }
 
     /// H3 shared projection seam: the ONE function live turns and resumed
@@ -2669,8 +2670,7 @@ impl Engine {
             // full prior transcript: archived tool exchanges are only
             // recognizable against it.
             if self.messages.is_empty() {
-                let events = self.journal.read_all()?;
-                self.messages = project_messages(&events);
+                self.messages = self.journal.projected_messages();
             }
             self.client.begin_provider_turn(&self.model, &self.messages);
         }
@@ -2786,7 +2786,7 @@ impl Engine {
                 }
             }
             self.journal.refresh()?;
-            self.messages = project_messages(&self.journal.read_all()?);
+            self.messages = self.journal.projected_messages();
         }
         self.client.begin_provider_turn(&self.model, &self.messages);
         self.run_turn_loop(&id, boundary as i64, cancellation, &mut emit)
@@ -4420,12 +4420,7 @@ impl Engine {
         requests: &mut u32,
     ) -> Result<ReviewFlow, EngineError> {
         self.journal.refresh()?;
-        let events: Vec<Value> = self
-            .journal
-            .read_all()?
-            .iter()
-            .map(crate::engine::journal_port::SessionEvent::to_value)
-            .collect();
+        let events = self.journal.projection_values();
         let decision = review::decide(
             &self.review,
             &events,

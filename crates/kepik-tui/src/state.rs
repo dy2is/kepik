@@ -537,45 +537,12 @@ pub struct RenderLine {
     pub bg: Option<Color>,
 }
 
-/// One live tool card's cached paint rows plus the geometry and ledger source
-/// they were laid out from. Both are validated before reuse, so neither a
-/// stale sample (terminal resize, verbosity toggle) nor a late receipt can
-/// paint a row set that no longer describes the entry.
-#[derive(Clone)]
+/// The text of a timed tool card changes only at a whole second or a spinner
+/// phase. A narrow card can omit both, in which case we remember the sample
+/// but keep the static layout as the only source of rows.
 struct TimedCardRows {
-    width: usize,
-    expanded: bool,
-    source: TimedCardSource,
-    rows: Vec<RenderLine>,
-}
-
-/// The ledger fields a card paints, so a cached row set is reused only while
-/// its source is unchanged. This is what freezes a settled duration without
-/// freezing the card to a superseded status.
-#[derive(Clone, PartialEq)]
-struct TimedCardSource {
-    status: Option<String>,
-    raw_text: String,
-    label: Option<String>,
-    receipt_id: Option<String>,
-    output_omitted_chars: Option<usize>,
-    has_diff: bool,
-    running: bool,
-}
-
-impl TimedCardSource {
-    fn of(entry: &LedgerEntry) -> Self {
-        Self {
-            status: entry.status.clone(),
-            raw_text: entry.raw_text.clone(),
-            label: entry.label.clone(),
-            receipt_id: entry.receipt_id.clone(),
-            output_omitted_chars: entry.output_omitted_chars,
-            has_diff: entry.diff.is_some(),
-            running: crate::tool_grouping::classify_status(entry.status.as_deref())
-                == crate::tool_grouping::Outcome::Running,
-        }
-    }
+    sample: crate::reducer::ToolCardSample,
+    rows: Option<Vec<RenderLine>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -991,12 +958,16 @@ pub struct ViewState {
     /// normal mutators invalidate the affected suffix themselves.
     pub entries: Vec<LedgerEntry>,
     pub wrapped_lines: Vec<RenderLine>,
-    /// Presentation-only live tool-card rows, keyed by ledger entry id. The app
-    /// samples the honest client-observed elapsed/phase once per frame; a card
-    /// keeps its cached rows until the sample actually changes, so a ticking
-    /// card costs one card render per frame and one re-lay-out per real tick.
-    /// Empty in deterministic mode, which keeps captures byte-identical.
+    /// Ledger mutations update these indices before layout batching. Only
+    /// running or changed cards can have a new client-observed time sample.
+    running_tools: BTreeSet<usize>,
+    dirty_tools: BTreeSet<usize>,
     timed_cards: HashMap<String, TimedCardRows>,
+    pub(crate) next_tool_change: Option<std::time::Instant>,
+    #[cfg(test)]
+    sampled_cards: usize,
+    #[cfg(test)]
+    built_cards: usize,
     entry_line_starts: Vec<usize>,
     layout_width: u16,
     layout_theme: Option<Theme>,
@@ -1140,6 +1111,13 @@ impl ViewState {
             entries: Vec::new(),
             wrapped_lines: Vec::new(),
             timed_cards: HashMap::new(),
+            next_tool_change: None,
+            running_tools: BTreeSet::new(),
+            dirty_tools: BTreeSet::new(),
+            #[cfg(test)]
+            sampled_cards: 0,
+            #[cfg(test)]
+            built_cards: 0,
             entry_line_starts: Vec::new(),
             layout_width: terminal_width,
             layout_theme: None,
@@ -1649,6 +1627,9 @@ impl ViewState {
         self.entries.clear();
         self.wrapped_lines.clear();
         self.timed_cards.clear();
+        self.next_tool_change = None;
+        self.running_tools.clear();
+        self.dirty_tools.clear();
         self.thinking_card_overrides.clear();
         self.toggled_activity_ids.clear();
         self.entry_line_starts.clear();
@@ -1745,6 +1726,7 @@ impl ViewState {
         self.show_activity_details = !self.show_activity_details;
         self.tool_groups_expanded = self.show_activity_details;
         self.toggled_activity_ids.clear();
+        self.reindex_tool_cards();
         self.reflow_from(0, theme, false);
     }
 
@@ -1769,6 +1751,7 @@ impl ViewState {
                 if !self.toggled_activity_ids.remove(id) {
                     self.toggled_activity_ids.insert(id.clone());
                 }
+                self.invalidate_tool_card(index);
                 self.reflow_from(index, theme, false);
                 true
             }
@@ -1792,6 +1775,7 @@ impl ViewState {
     pub fn set_verbosity(&mut self, verbosity: crate::prefs::Verbosity, theme: &Theme) {
         if self.verbosity != verbosity {
             self.verbosity = verbosity;
+            self.reindex_tool_cards();
             self.reflow_from(0, theme, false);
         }
     }
@@ -1800,6 +1784,7 @@ impl ViewState {
     pub fn set_glyph_tier(&mut self, glyph: crate::capability::GlyphTier, theme: &Theme) {
         if self.glyph_tier != glyph {
             self.glyph_tier = glyph;
+            self.reindex_tool_cards();
             self.reflow_from(0, theme, false);
         }
     }
@@ -1985,6 +1970,7 @@ impl ViewState {
 
     /// Rebuild display rows after callers directly change public ledger data.
     pub fn recompute_layout(&mut self, theme: &Theme) {
+        self.reindex_tool_cards();
         if !self.thinking_card_overrides.is_empty() {
             let thinking_ids: HashSet<_> = self
                 .entries
@@ -2059,21 +2045,43 @@ impl ViewState {
         base_expanded ^ self.toggled_activity_ids.contains(&entry.id)
     }
 
-    /// Wire the live in-card tool timing into the transcript layout.
-    ///
-    /// `now` is the app's monotonic sample; `ambient_motion` is the resolved
-    /// motion policy (reduced motion and motion-off freeze the spinner glyph
-    /// while whole-second elapsed text keeps advancing), and `deterministic`
-    /// removes timing entirely so deterministic captures stay byte-stable.
-    /// Running cards are re-sampled every frame; a settled card keeps its
-    /// frozen rows until its geometry or expansion policy changes.
-    ///
-    /// Returns `true` only when a painted card actually changed and the
-    /// transcript was re-laid out — the caller repaints on real ticks (a 2 Hz
-    /// phase or a whole-second boundary), never on every loop iteration.
-    ///
-    /// This is a daemon-client paint path: it never writes ledger data, never
-    /// marks transcript content new, and never crosses the wire.
+    fn invalidate_tool_card(&mut self, index: usize) {
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        if !entry.id.starts_with("activity:") {
+            return;
+        }
+        self.timed_cards.remove(&entry.id);
+        self.dirty_tools.insert(index);
+        if crate::tool_grouping::classify_status(entry.status.as_deref())
+            == crate::tool_grouping::Outcome::Running
+        {
+            self.running_tools.insert(index);
+        } else {
+            self.running_tools.remove(&index);
+        }
+    }
+
+    /// The ledger is append-only between full layout rebuilds. Width, theme,
+    /// glyph, global card visibility and direct ledger edits invalidate every
+    /// sampled row, including frozen receipts.
+    fn reindex_tool_cards(&mut self) {
+        self.timed_cards.clear();
+        self.running_tools.clear();
+        self.dirty_tools.clear();
+        for index in 0..self.entries.len() {
+            self.invalidate_tool_card(index);
+        }
+    }
+
+    pub(crate) fn projected_running_tools(&self) -> usize {
+        self.running_tools.len()
+    }
+
+    /// Sample only changed activities and live clocks. Repaint on a visible
+    /// change, including the loss of timing when the transport disconnects.
+    /// No sample becomes ledger content or advances the new-content badge.
     pub fn sync_timed_tool_cards(
         &mut self,
         reducer: &crate::reducer::ProjectionReducer,
@@ -2082,124 +2090,93 @@ impl ViewState {
         ambient_motion: bool,
         deterministic: bool,
     ) -> bool {
-        if deterministic && self.timed_cards.is_empty() {
+        self.next_tool_change = None;
+        if deterministic {
+            if self.timed_cards.is_empty() {
+                return false;
+            }
+            let changed = self.timed_cards.values().any(|card| card.rows.is_some());
+            self.reindex_tool_cards();
+            if changed {
+                self.reflow_from(0, theme, false);
+            }
+            return changed;
+        }
+        if self.running_tools.is_empty() && self.dirty_tools.is_empty() {
             return false;
         }
         let width = self.card_width();
-        if !deterministic {
-            let mut matched_cached = 0usize;
-            let mut needs_rebuild = false;
-            for entry in &self.entries {
-                if !matches!(entry.kind, EntryKind::Activity { marker } if marker != '~') {
-                    continue;
-                }
-                let expanded = self.card_body_visible(entry);
-                let source = TimedCardSource::of(entry);
-                if source.running {
-                    needs_rebuild = true;
-                    break;
-                }
-                if let Some(cached) = self.timed_cards.get(&entry.id) {
-                    if cached.width == width
-                        && cached.expanded == expanded
-                        && cached.source == source
-                    {
-                        matched_cached += 1;
-                    } else {
-                        needs_rebuild = true;
-                        break;
-                    }
-                } else if reducer.has_tool_timing(&entry.id) {
-                    needs_rebuild = true;
-                    break;
-                }
-            }
-            if !needs_rebuild && matched_cached == self.timed_cards.len() {
-                return false;
-            }
-        }
-        let mut next: HashMap<String, TimedCardRows> = HashMap::new();
-        for entry in &self.entries {
-            let marker = match entry.kind {
-                EntryKind::Activity { marker } if marker != '~' => marker,
-                _ => continue,
-            };
-            let expanded = self.card_body_visible(entry);
-            let source = TimedCardSource::of(entry);
-            // A settled card's duration is frozen, so its rows are reused
-            // while nothing that paints them moved. A running card is always
-            // re-sampled: its whole point is that the clock advances. A
-            // receipt that lands later changes the source, so frozen rows can
-            // never outlive the fact they describe.
-            if let Some(cached) = self.timed_cards.get(&entry.id) {
-                if !source.running
-                    && cached.width == width
-                    && cached.expanded == expanded
-                    && cached.source == source
-                {
-                    next.insert(entry.id.clone(), cached.clone());
-                    continue;
-                }
-            }
-            if deterministic {
+        let mut first_changed = None;
+        for &index in self.dirty_tools.union(&self.running_tools) {
+            let entry = &self.entries[index];
+            let EntryKind::Activity { marker } = entry.kind else {
                 continue;
+            };
+            if marker == '~' {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.sampled_cards += 1;
+            }
+            let Some(sample) = reducer.tool_card_sample(entry, now, ambient_motion) else {
+                if self
+                    .timed_cards
+                    .remove(&entry.id)
+                    .is_some_and(|card| card.rows.is_some())
+                {
+                    first_changed.get_or_insert(index);
+                }
+                continue;
+            };
+            if let Some(next) = sample.next_change {
+                self.next_tool_change =
+                    Some(self.next_tool_change.map_or(next, |old| old.min(next)));
+            }
+            let cached = self.timed_cards.get(&entry.id);
+            if cached.is_some_and(|card| card.sample == sample) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.built_cards += 1;
             }
             let context = crate::tool_card::CardContext {
                 theme,
                 glyph: self.glyph_tier,
                 width,
                 marker,
-                expanded,
+                expanded: self.card_body_visible(entry),
             };
-            let rows = reducer.render_timed_tool_card(
+            let rows = crate::tool_card::timed_card_lines(
                 entry,
-                crate::reducer::ToolCardFrame {
-                    theme,
-                    glyph: self.glyph_tier,
-                    width,
-                    expanded,
-                    now,
-                    ambient_motion,
-                    deterministic: false,
-                },
+                &context,
+                Some(std::time::Duration::from_secs(sample.seconds)),
+                sample.phase,
             );
-            // A card with no observation to paint is byte-identical to the
-            // static card; keeping it out of the cache leaves the static path
-            // the single source for every untimed row.
-            if rows != crate::tool_card::card_lines(entry, &context) {
-                next.insert(
-                    entry.id.clone(),
-                    TimedCardRows {
-                        width,
-                        expanded,
-                        source,
-                        rows,
-                    },
-                );
+            let rows = (rows != crate::tool_card::card_lines(entry, &context)).then_some(rows);
+            if cached.and_then(|card| card.rows.as_ref()) != rows.as_ref() {
+                first_changed.get_or_insert(index);
             }
+            self.timed_cards
+                .insert(entry.id.clone(), TimedCardRows { sample, rows });
         }
-        // The first entry whose painted rows change owns the re-lay-out:
-        // everything after it is rebuilt, everything before it is untouched.
-        let first_changed = self.entries.iter().enumerate().find_map(|(index, entry)| {
-            match (self.timed_cards.get(&entry.id), next.get(&entry.id)) {
-                (Some(cached), Some(fresh)) => (cached.rows != fresh.rows).then_some(index),
-                (None, None) => None,
-                _ => Some(index),
-            }
-        });
-        let Some(first) = first_changed else {
-            // No surviving entry changed; stale ids are simply pruned.
-            self.timed_cards = next;
-            return false;
-        };
-        self.timed_cards = next;
-        self.reflow_from(first, theme, false);
-        true
+        self.dirty_tools.clear();
+        // Both sets are sorted, so the first changed card owns the suffix.
+        if let Some(first) = first_changed {
+            self.reflow_from(first, theme, false);
+            true
+        } else {
+            false
+        }
     }
 
     /// Entries before `first` retain their parsed/wrapped rows. Any width or
     /// palette change invalidates the whole layout, not the source ledger.
     fn reflow_from(&mut self, first: usize, theme: &Theme, content_changed: bool) {
+        if content_changed {
+            self.invalidate_tool_card(first);
+        }
         if self.layout_batch_depth > 0 {
             self.deferred_reflow_from = Some(
                 self.deferred_reflow_from
@@ -2219,8 +2196,10 @@ impl ViewState {
             .flatten();
         let layout_invalidated =
             self.layout_width != self.terminal_width || self.layout_theme.as_ref() != Some(theme);
+        if layout_invalidated {
+            self.reindex_tool_cards();
+        }
         let mut first = if layout_invalidated
-            || self.layout_theme.as_ref() != Some(theme)
             || first > self.entry_line_starts.len()
             || self.entry_line_starts.len() > self.entries.len()
         {
@@ -2791,12 +2770,12 @@ impl ViewState {
             // in-card 2 Hz spinner and honest elapsed seconds); every other
             // card, and every stale sample, paints the static rows.
             let width = max_width.saturating_sub(2);
-            if let Some(cached) = self.timed_cards.get(&entry.id).filter(|cached| {
-                cached.width == width
-                    && cached.expanded == card_expanded
-                    && cached.source == TimedCardSource::of(entry)
-            }) {
-                lines.extend(cached.rows.iter().cloned());
+            if let Some(rows) = self
+                .timed_cards
+                .get(&entry.id)
+                .and_then(|cached| cached.rows.as_ref())
+            {
+                lines.extend(rows.iter().cloned());
                 return;
             }
             lines.extend(crate::tool_card::card_lines(
@@ -3084,6 +3063,79 @@ mod tests {
 
     fn state() -> (ViewState, Theme) {
         (ViewState::new(120, 30), Theme::load())
+    }
+
+    #[test]
+    fn settled_history_is_not_resampled_and_only_changed_phases_rebuild_cards() {
+        use kepik_types::WireEvent;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let (mut view, theme) = state();
+        let mut reducer = crate::ProjectionReducer::default();
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        view.begin_layout_batch();
+        for n in 0..128 {
+            view.push_activity(
+                format!("activity:old-{n}"),
+                '>',
+                "old output".repeat(32),
+                "succeeded",
+                &theme,
+            );
+        }
+        for (n, id, ms) in [(1, "a", 0), (2, "b", 170)] {
+            reducer.reduce_at(
+                &WireEvent::live("s", n, "tool", json!({"call_id":id, "tool":"edit"})),
+                &mut view,
+                &theme,
+                time(ms),
+            );
+        }
+        view.end_layout_batch(&theme);
+        assert_eq!(view.projected_running_tools(), 2);
+        assert!(view.sync_timed_tool_cards(&reducer, &theme, time(180), true, false));
+        assert_eq!(view.built_cards, 2);
+        assert_eq!(view.next_tool_change, Some(time(500)));
+        view.sampled_cards = 0;
+        for ms in 200..500 {
+            assert!(!view.sync_timed_tool_cards(&reducer, &theme, time(ms), true, false));
+        }
+        assert_eq!(view.sampled_cards, 600);
+        assert_eq!(view.built_cards, 2, "no phase changed between samples");
+        assert!(view.sync_timed_tool_cards(&reducer, &theme, time(500), true, false));
+        assert_eq!(view.built_cards, 3, "only the first tool crossed a phase");
+        assert_eq!(view.next_tool_change, Some(time(670)));
+        for (n, id) in [(3, "b"), (4, "a")] {
+            reducer.reduce_at(
+                &WireEvent::live(
+                    "s",
+                    n,
+                    "result",
+                    json!({"call_id":id, "status":"succeeded","executed":true}),
+                ),
+                &mut view,
+                &theme,
+                time(810),
+            );
+        }
+        assert_eq!(view.projected_running_tools(), 0);
+        assert!(view.sync_timed_tool_cards(&reducer, &theme, time(820), true, false));
+        assert_eq!(view.next_tool_change, None);
+        view.sampled_cards = 0;
+        assert!(!view.sync_timed_tool_cards(&reducer, &theme, time(12_000), true, false));
+        assert_eq!(view.sampled_cards, 0, "idle must not walk the history");
+
+        // A public ledger edit may move indices. A rebuild and clear must
+        // never leave a stale pending index or a phantom running count.
+        view.entries.remove(0);
+        view.entries[0].status = Some("RuNniNg".into());
+        view.recompute_layout(&theme);
+        assert_eq!(view.projected_running_tools(), 1);
+        view.clear_visible_transcript();
+        assert_eq!(view.projected_running_tools(), 0);
+        assert!(!view.sync_timed_tool_cards(&reducer, &theme, time(13_000), true, false));
     }
 
     /// §6.4: the transcript record of a gate keeps its description and

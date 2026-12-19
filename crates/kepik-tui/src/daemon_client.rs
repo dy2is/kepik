@@ -199,6 +199,11 @@ impl DaemonClient {
                 let mut socket = writer.reunite(reader).expect("matching WebSocket halves");
                 let _ = tokio::time::timeout(WRITE_TIMEOUT, socket.flush()).await;
             }
+            // The first close notification may have been consumed while the
+            // close reply was flushing. Make the disconnected inbox visible
+            // before the final wake, including when the UI is parked.
+            drop(incoming);
+            reader_notify.notify_one();
         });
         Ok(Self {
             endpoint: url,

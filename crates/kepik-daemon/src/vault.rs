@@ -53,6 +53,28 @@ pub fn try_lock(home: &Path, slot: &str) -> io::Result<std::fs::File> {
     Ok(lock)
 }
 
+/// Acquire the per-slot vault lock with a short bounded retry so brief
+/// background writes (such as model-card enrichment) do not fail concurrent
+/// user account updates while still failing promptly on real long-held locks.
+pub fn try_lock_bounded(
+    home: &Path,
+    slot: &str,
+    timeout: std::time::Duration,
+) -> io::Result<std::fs::File> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match try_lock(home, slot) {
+            Ok(guard) => return Ok(guard),
+            Err(err) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 /// Check a sign-out lease without creating a marker for every dispatch.
 /// The marker contains no data. An abandoned file holds no OS lock.
 pub fn ensure_idle(home: &Path, slot: &str) -> io::Result<()> {

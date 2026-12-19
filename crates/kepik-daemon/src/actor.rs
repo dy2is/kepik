@@ -1619,8 +1619,8 @@ impl SessionActor {
         // to use a malformed session gives the actionable model guidance.
         require_real_model(journal.meta().get("model").and_then(Value::as_str))?;
         journal.refresh()?;
-        let events = journal.read_all()?;
-        let recovery = kepik_core::recover_events(&events)?;
+        let events = journal.events();
+        let recovery = kepik_core::recover_events(events)?;
         if journal.turn_is_open() || recovery.requires_operator_review() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -1644,8 +1644,8 @@ impl SessionActor {
             }
         }
         let defer_queue = self.queue.iter().any(|item| item.state == "queued")
-            && ended_at_usage_limit(&events, &recovery);
-        drop(events);
+            && ended_at_usage_limit(events, &recovery);
+        drop(journal);
         let running_guard = RunningFlagGuard::new(self.running.clone());
         let run_id = self.next_run_id;
         self.next_run_id = self.next_run_id.saturating_add(1);
@@ -2248,7 +2248,7 @@ impl SessionActor {
         }
         let decision = resolve_queue_reconciliation_decision(&mode, reconciliation.as_deref())?;
         let journal = self.daemon.open_client_journal(&self.session_id)?;
-        let rows = journal.read_all()?;
+        let rows = journal.events();
         // Cancelled items disappear from the restarted actor's snapshot, but
         // their acceptance still owns the client submission ID.
         if let Some((cqid, qid, accepted_text)) = cqid.as_deref().and_then(|cqid| {
@@ -2294,9 +2294,10 @@ impl SessionActor {
                 "objective_reconciliations": self.objective_reconciliations,
             }));
         }
-        kepik_core::SteeringLedger::from_journal_events(&rows)
+        kepik_core::SteeringLedger::from_journal_events(rows)
             .validate_enqueue_text(&text)
             .map_err(io::Error::other)?;
+        drop(journal);
         if self.reap_finished_turn() {
             self.running_turn = None;
         }
@@ -2438,11 +2439,26 @@ impl SessionActor {
         cancelled.state = "cancelled".into();
         cancelled.reason = Some("user".into());
         self.persist_queue_event("queue_cancelled", &cancelled)?;
-        self.queue[index] = cancelled.clone();
-        self.prune_terminal_history();
-        self.publish_queue("queue_cancelled", Some(&cancelled));
-        self.sync_queue_cache();
+        self.finish_queue_item(index, "queue_cancelled", &cancelled, None);
         Ok(json!({"accepted": true, "qid": qid, "queue": self.queue}))
+    }
+
+    /// Apply a journaled terminal transition. Pruning can shift every index
+    /// or even remove the transitioned item, so publish its exact saved value.
+    fn finish_queue_item(
+        &mut self,
+        index: usize,
+        kind: &str,
+        item: &QueueItem,
+        reconciliation: Option<&ObjectiveReconciliationRecord>,
+    ) {
+        self.queue[index] = item.clone();
+        if let Some(record) = reconciliation {
+            self.objective_reconciliations.push(record.clone());
+        }
+        self.prune_terminal_history();
+        self.sync_queue_cache();
+        self.publish_queue_with_reconciliation(kind, Some(item), reconciliation);
     }
 
     /// FIFO head eligible for a seam claim. An earlier `injecting` item (a
@@ -2573,17 +2589,7 @@ impl SessionActor {
             extra["objective_reconciliation"] = json!(record);
         }
         self.persist_queue_event_with("queue_injected", &injected, extra)?;
-        self.queue[index] = injected.clone();
-        if let Some(record) = merge_record.clone() {
-            self.objective_reconciliations.push(record);
-        }
-        self.prune_terminal_history();
-        self.sync_queue_cache();
-        self.publish_queue_with_reconciliation(
-            "queue_injected",
-            Some(&injected),
-            merge_record.as_ref(),
-        );
+        self.finish_queue_item(index, "queue_injected", &injected, merge_record.as_ref());
         Ok(())
     }
 
@@ -2593,16 +2599,16 @@ impl SessionActor {
         }
         let mut journal = self.daemon.open_client_journal(&self.session_id)?;
         journal.refresh()?;
-        let events = journal.read_all()?;
+        let events = journal.events();
         // The engine's `SteeringInjected` notification is best effort. A
         // marked steering `user` row is the delivery commit, so reconcile
         // from the journal before choosing anything to promote.
-        self.reconcile_delivered_steering(&events)?;
+        self.reconcile_delivered_steering(events)?;
         let Some(index) = self.queue.iter().position(|item| item.state == "queued") else {
             return Ok(());
         };
         require_real_model(journal.meta().get("model").and_then(Value::as_str))?;
-        let recovery = kepik_core::recover_events(&events)?;
+        let recovery = kepik_core::recover_events(events)?;
         if journal.turn_is_open()
             || recovery.requires_operator_review()
             || journal.pending_restore_intent()?.is_some()
@@ -2616,10 +2622,11 @@ impl SessionActor {
         // blocked route. A fresh idle submission may start only itself. If
         // work is waiting, leave the FIFO intact until an explicit chat turn.
         if submitted_qid != Some(self.queue[index].qid.as_str())
-            && ended_at_usage_limit(&events, &recovery)
+            && ended_at_usage_limit(events, &recovery)
         {
             return Ok(());
         }
+        drop(journal);
         let mut injecting = self.queue[index].clone();
         injecting.state = "injecting".into();
         injecting.seam = Some("idle".into());
@@ -2653,10 +2660,7 @@ impl SessionActor {
                 // non-editable and non-promotable rather than a memory-only
                 // terminal state the journal does not prove.
                 self.persist_queue_event("queue_updated", &expired)?;
-                self.queue[index] = expired;
-                self.prune_terminal_history();
-                self.sync_queue_cache();
-                self.publish_queue("queue_updated", Some(&self.queue[index]));
+                self.finish_queue_item(index, "queue_updated", &expired, None);
                 return Err(error);
             }
         };
@@ -2667,10 +2671,7 @@ impl SessionActor {
         promoted.state = "promoted".into();
         promoted.event_n = Some(run_id);
         self.persist_queue_event("queue_injected", &promoted)?;
-        self.queue[index] = promoted;
-        self.prune_terminal_history();
-        self.sync_queue_cache();
-        self.publish_queue("queue_injected", Some(&self.queue[index]));
+        self.finish_queue_item(index, "queue_injected", &promoted, None);
         Ok(())
     }
 
@@ -2700,10 +2701,7 @@ impl SessionActor {
                 injected.seam = Some("reconciled".into());
             }
             self.persist_queue_event("queue_injected", &injected)?;
-            self.queue[index] = injected;
-            self.prune_terminal_history();
-            self.sync_queue_cache();
-            self.publish_queue("queue_injected", Some(&self.queue[index]));
+            self.finish_queue_item(index, "queue_injected", &injected, None);
         }
         Ok(())
     }
@@ -4694,6 +4692,86 @@ mod tests {
             crate::wire::EVENT_SUBAGENT_TERMINAL.to_owned(),
             Some("sub_b".into())
         )));
+    }
+
+    fn actor_at_history_limit(root: &tempfile::TempDir) -> SessionActor {
+        let mut actor = idle_actor(root, "prune-boundary");
+        actor.promotion_suppressed = true;
+        actor.queue(Some("next prompt".into()), None, None).unwrap();
+        let pending = actor.queue.pop().unwrap();
+        for i in 0..MAX_TERMINAL_QUEUE_HISTORY {
+            actor.queue.push(QueueItem {
+                qid: format!("old-{i}"),
+                cqid: format!("old-{i}"),
+                state: "cancelled".into(),
+                ..pending.clone()
+            });
+        }
+        actor.queue.push(pending);
+        actor
+    }
+
+    // The single-thread runtime never polls the promoted worker before abort.
+    #[tokio::test(flavor = "current_thread")]
+    async fn terminal_queue_pruning_keeps_promotion_and_expiration_identity() {
+        for succeeds in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut actor = actor_at_history_limit(&root);
+            let qid = actor.queue.last().unwrap().qid.clone();
+            let mut live = actor.daemon.event_tx.subscribe();
+            actor.promotion_suppressed = false;
+            // The fixture uses the daemon home as its workspace, which
+            // deterministically fails the read-only slice isolation check.
+            actor.daemon.config.read_only_slice = !succeeds;
+            let result = actor.promote_next_queued(None);
+            let (kind, state) = if succeeds {
+                result.unwrap();
+                actor.running_turn.take().unwrap().handle.abort();
+                ("queue_injected", "promoted")
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+                assert!(actor.running_turn.is_none());
+                ("queue_updated", "expired")
+            };
+            assert_eq!(
+                live.try_recv().unwrap().payload["item"]["state"],
+                "injecting"
+            );
+            let frame = live.try_recv().unwrap();
+            assert_eq!(frame.event, kind);
+            assert_eq!(frame.payload["qid"], qid);
+            assert_eq!(frame.payload["item"]["state"], state);
+            let queue = frame.payload["queue"].as_array().unwrap();
+            assert_eq!(queue.len(), MAX_TERMINAL_QUEUE_HISTORY);
+            assert_eq!(queue.last(), Some(&frame.payload["item"]));
+            let events = rows(&actor);
+            let row = events.last().unwrap();
+            assert_eq!(row.kind(), Some(kind));
+            assert_eq!(row.get("qid"), Some(&frame.payload["qid"]));
+            assert_eq!(row.get("state"), Some(&frame.payload["item"]["state"]));
+        }
+    }
+
+    #[test]
+    fn terminal_queue_pruning_reconciles_the_delivered_item_and_keeps_its_successor() {
+        let root = tempfile::tempdir().unwrap();
+        let mut actor = actor_at_history_limit(&root);
+        let qid = actor.queue.last().unwrap().qid.clone();
+        let next = actor.queue(Some("later".into()), None, None).unwrap();
+        let mut live = actor.daemon.event_tx.subscribe();
+        let delivery = Journal::open_existing(root.path(), &actor.session_id)
+            .unwrap()
+            .emit("user", json!({"steer_qid":qid,"text":"next prompt"}))
+            .unwrap();
+        actor.reconcile_delivered_steering(&[delivery]).unwrap();
+        let frame = live.try_recv().unwrap();
+        assert_eq!(frame.event, "queue_injected");
+        assert_eq!(frame.payload["qid"], qid);
+        assert_eq!(frame.payload["item"]["state"], "injected");
+        let queue = frame.payload["queue"].as_array().unwrap();
+        assert_eq!(queue.len(), MAX_TERMINAL_QUEUE_HISTORY + 1);
+        assert_eq!(queue.last().unwrap()["qid"], next["qid"]);
+        assert_eq!(queue.last().unwrap()["state"], "queued");
     }
 
     #[test]
