@@ -213,6 +213,14 @@ fn is_kept_despite_empty_text(message: &ContextMessage) -> bool {
     if message.role == "tool" && message.tool_call_id.is_some() {
         return true;
     }
+    // Case 3: non-empty media payload (e.g. media-only user turns).
+    if message
+        .media
+        .as_ref()
+        .is_some_and(crate::memory::pager::py_truthy)
+    {
+        return true;
+    }
     false
 }
 
@@ -761,6 +769,23 @@ mod tests {
             map_projection(&view2, &scenario_stats()).is_err(),
             "a plain empty seat message must still raise DroppedSeat"
         );
+    }
+
+    #[test]
+    fn seat_on_media_only_user_message_is_not_dropped() {
+        let mut view = scenario_view();
+        view[8] = ContextMessage {
+            role: "user".into(),
+            text: String::new(),
+            media: Some(serde_json::json!([{"type": "image", "mime": "image/png", "data": "abc"}])),
+            ..Default::default()
+        };
+        let projected = map_projection(&view, &scenario_stats())
+            .expect("media-only user message at volatile-tail seat must not raise DroppedSeat");
+        assert!(projected
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.media.is_some()));
     }
 
     // ---- C3 regression: media/reasoning must NOT be silently zeroed ----
@@ -1454,9 +1479,7 @@ impl ContextPipeline {
             window: guard.window,
             default_max_output: crate::context_budget::default_max_output(8192, max_output_tokens),
             chars_per_token: Some(chars_per_token),
-            // The F6a1 deviation persists (`ModelProfile.model: &'static str`);
-            // the spine leaks the model name once per pipeline, probe precedent.
-            model: "",
+            model: intern_model_name(route.model),
         };
         let staging_note = guard.staging_note.clone();
         let PipelineState {
@@ -1672,6 +1695,23 @@ impl ScratchWriter for EpisodeRehearsalScratch<'_> {
 
 /// The probe's exact `Value` → `NativeEvent` converter (T9): one shape, so
 /// the spine's task projection reads the same bytes the probe corpus does.
+fn intern_model_name(model: &str) -> &'static str {
+    if model.is_empty() {
+        return "";
+    }
+    static INTERNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<&'static str>>,
+    > = std::sync::OnceLock::new();
+    let set = INTERNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = set.lock().expect("model interner lock poisoned");
+    if let Some(&existing) = guard.get(model) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(model.to_owned().into_boxed_str());
+    guard.insert(leaked);
+    leaked
+}
+
 fn to_native_events(values: &[Value]) -> Vec<NativeEvent> {
     values
         .iter()
@@ -2189,5 +2229,111 @@ mod scratch_writer_tests {
         assert_eq!(writer.stored_bytes("kepik-scratch://../events.jsonl"), None);
         // No journal handle: fail-open, nothing offloaded.
         assert_eq!(JournalScratch(None).offload("t7", body), None);
+    }
+
+    #[test]
+    fn trailing_empty_assistant_event_never_triggers_dropped_seat_in_assemble() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut journal = SessionJournal::Flat(Journal::new(home.path(), "s-empty-tail").unwrap());
+        journal
+            .emit("objective", serde_json::json!({"text": "finish task"}))
+            .unwrap();
+        journal
+            .emit("user", serde_json::json!({"text": "hello"}))
+            .unwrap();
+        journal
+            .emit(
+                "assistant",
+                serde_json::json!({"text": "", "thinking": "residual thought"}),
+            )
+            .unwrap();
+
+        let spine = ContextPipeline::open(
+            ContextSpineConfig { enabled: true },
+            home.path(),
+            workspace.path(),
+            "s-empty-tail",
+        )
+        .unwrap();
+        let snapshot = journal.read_context_snapshot().unwrap();
+        let prepared = spine
+            .assemble(
+                snapshot,
+                "t1",
+                &[],
+                "system",
+                None,
+                Some(&journal),
+                RouteIdentity {
+                    model: "claude-sonnet-4",
+                    protocol: Some("anthropic"),
+                    route: None,
+                },
+            )
+            .expect("trailing empty assistant row must not crash map_projection with DroppedSeat");
+        assert!(prepared
+            .projection
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == "hello"));
+    }
+
+    #[test]
+    fn context_pipeline_assemble_uses_route_model_for_effective_context_factor() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut journal = SessionJournal::Flat(Journal::new(home.path(), "s-model").unwrap());
+        journal
+            .emit("objective", serde_json::json!({"text": "goal"}))
+            .unwrap();
+        journal
+            .emit("user", serde_json::json!({"text": "hi"}))
+            .unwrap();
+
+        let spine = ContextPipeline::open(
+            ContextSpineConfig { enabled: true },
+            home.path(),
+            workspace.path(),
+            "s-model",
+        )
+        .unwrap();
+        let claude = spine
+            .assemble(
+                journal.read_context_snapshot().unwrap(),
+                "t1",
+                &[],
+                "system",
+                None,
+                Some(&journal),
+                RouteIdentity {
+                    model: "claude-sonnet-4",
+                    protocol: Some("anthropic"),
+                    route: None,
+                },
+            )
+            .unwrap();
+        let qwen = spine
+            .assemble(
+                journal.read_context_snapshot().unwrap(),
+                "t2",
+                &[],
+                "system",
+                None,
+                Some(&journal),
+                RouteIdentity {
+                    model: "qwen-3-coder",
+                    protocol: Some("openai"),
+                    route: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            qwen.stats.pressure.micro_compact.threshold_tokens
+                < claude.stats.pressure.micro_compact.threshold_tokens,
+            "qwen (0.55) threshold {} should be lower than claude (0.65) threshold {}",
+            qwen.stats.pressure.micro_compact.threshold_tokens,
+            claude.stats.pressure.micro_compact.threshold_tokens,
+        );
     }
 }

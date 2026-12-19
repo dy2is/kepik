@@ -16,7 +16,8 @@
 use super::engine_error::{classify_provider_error, ErrorClassification};
 use crate::cancellation::TurnCancellation;
 use crate::provider::{
-    ChatMessage, FinishReason, ProviderClient, ProviderError, ProviderEvent, RequestOptions, Usage,
+    ChatMessage, FinishReason, ProviderClient, ProviderError, ProviderEvent, ProviderProtocol,
+    RequestOptions, Usage,
 };
 use futures_util::StreamExt;
 
@@ -141,17 +142,26 @@ impl<'a> PolicyCaller<'a> {
                 ..Default::default()
             },
         ];
-        let options = RequestOptions {
-            tools: Vec::new(),
-            max_output_tokens: Some(max_tokens),
-            reasoning: None,
-        };
         // A review is a separate dispatch. Honor sign-out and renewal, but
         // never change the account or the model to obtain an optional review.
         let mut client = self.client.child_client();
         client
             .resolve_account(model, &[], None, false)
             .map_err(|error| PolicyCallError::from_provider(&error))?;
+        let protocol = client.resolved_protocol(model).ok();
+        let max_output_tokens = if protocol == Some(ProviderProtocol::OpenAi)
+            || (protocol == Some(ProviderProtocol::OpenAiResponses)
+                && client.uses_stateless_responses())
+        {
+            None
+        } else {
+            Some(max_tokens)
+        };
+        let options = RequestOptions {
+            tools: Vec::new(),
+            max_output_tokens,
+            reasoning: None,
+        };
         // Cancellation racing stream creation: the request may already
         // be in flight, so this counts as engaged (the pre-send check
         // above is the only unengaged cancellation).
@@ -246,7 +256,6 @@ async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::ProviderProtocol;
     use serde_json::{json, Value};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -519,5 +528,49 @@ mod tests {
             "a cancellation observed before any send is not an engagement"
         );
         assert_eq!(error.classification, ErrorClassification::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn policy_call_omits_max_output_tokens_on_openai_chat_and_stateless_responses() {
+        let chat_sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "{\"verdict\":\"complete\"}"}, "finish_reason": "stop"}]})
+        );
+        let (chat_url, chat_task) = one_shot(sse(chat_sse)).await;
+        let chat_client = ProviderClient::with_protocol(chat_url, "", ProviderProtocol::OpenAi);
+        let answer = PolicyCaller::new(&chat_client)
+            .policy_call(
+                "gpt-4o",
+                "system",
+                "payload",
+                4096,
+                &TurnCancellation::default(),
+            )
+            .await
+            .expect("OpenAI Chat policy call must omit max_output_tokens");
+        assert_eq!(answer.text, "{\"verdict\":\"complete\"}");
+        let chat_req = timeout(DEADLINE, chat_task).await.unwrap().unwrap();
+        assert!(chat_req.get("max_tokens").is_none());
+        assert!(chat_req.get("max_completion_tokens").is_none());
+        assert!(chat_req.get("max_output_tokens").is_none());
+
+        let (resp_url, resp_task) =
+            one_shot(sse(completed_stream("{\"verdict\":\"complete\"}"))).await;
+        let stateless_client =
+            ProviderClient::with_protocol(resp_url, "", ProviderProtocol::OpenAiResponses)
+                .with_stateless_tools(crate::provider::ResponseHistory::default());
+        let answer = PolicyCaller::new(&stateless_client)
+            .policy_call(
+                "gpt-5.3-codex",
+                "system",
+                "payload",
+                4096,
+                &TurnCancellation::default(),
+            )
+            .await
+            .expect("stateless Responses policy call must omit max_output_tokens");
+        assert_eq!(answer.text, "{\"verdict\":\"complete\"}");
+        let resp_req = timeout(DEADLINE, resp_task).await.unwrap().unwrap();
+        assert!(resp_req.get("max_output_tokens").is_none(), "{resp_req}");
     }
 }

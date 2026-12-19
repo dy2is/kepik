@@ -2161,7 +2161,10 @@ impl Engine {
     /// by the daemon catalog, not this seam; `None` is the provider limit for
     /// every route that accepts one.
     fn max_output_tokens_setting(&self, protocol: Option<ProviderProtocol>) -> Option<u64> {
-        if protocol == Some(ProviderProtocol::OpenAi) {
+        if protocol == Some(ProviderProtocol::OpenAi)
+            || (protocol == Some(ProviderProtocol::OpenAiResponses)
+                && self.client.uses_stateless_responses())
+        {
             return None;
         }
         let settings = self
@@ -5357,6 +5360,61 @@ mod effects_scope_advertisement_tests {
         assert_eq!(
             names,
             vec!["edit", "glob", "grep", "list_dir", "read", "write"]
+        );
+    }
+
+    #[test]
+    fn stateless_responses_omits_max_output_tokens_setting_even_when_configured() {
+        use super::Engine;
+        use crate::journal::Journal;
+        use crate::provider::{ProviderClient, ProviderProtocol};
+        use crate::tools::{FsTool, RejectingToolHost};
+        use tempfile::tempdir;
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        std::fs::write(
+            home.path().join("settings.json"),
+            r#"{"KEPIK_MAX_OUTPUT_TOKENS": 2048}"#,
+        )
+        .unwrap();
+        let journal = Journal::new(home.path(), "s-stateless-cap").unwrap();
+        let fs = FsTool::new(workspace.path()).unwrap();
+        let stateful = Engine::with_parts(
+            journal,
+            fs,
+            ProviderClient::with_protocol(
+                "http://127.0.0.1:9",
+                "",
+                ProviderProtocol::OpenAiResponses,
+            ),
+            Box::new(RejectingToolHost),
+            "gpt-5.3-codex",
+        )
+        .with_settings_home(home.path());
+        assert_eq!(
+            stateful.max_output_tokens_setting(Some(ProviderProtocol::OpenAiResponses)),
+            Some(2048)
+        );
+
+        let journal2 = Journal::new(home.path(), "s-stateless-cap-2").unwrap();
+        let fs2 = FsTool::new(workspace.path()).unwrap();
+        let stateless = Engine::with_parts(
+            journal2,
+            fs2,
+            ProviderClient::with_protocol(
+                "http://127.0.0.1:9",
+                "",
+                ProviderProtocol::OpenAiResponses,
+            )
+            .with_stateless_tools(crate::provider::ResponseHistory::default()),
+            Box::new(RejectingToolHost),
+            "gpt-5.3-codex",
+        )
+        .with_settings_home(home.path());
+        assert_eq!(
+            stateless.max_output_tokens_setting(Some(ProviderProtocol::OpenAiResponses)),
+            None
         );
     }
 }

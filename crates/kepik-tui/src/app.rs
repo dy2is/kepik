@@ -1965,7 +1965,18 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         }
         // The modal mirrors the reducer's pending gate; it never outlives it.
         let before = view_state.gate_modal.clone();
-        crate::gate_modal::sync(&mut view_state.gate_modal, reducer.pending_gate.as_ref());
+        crate::gate_modal::sync_with_scope(
+            &mut view_state.gate_modal,
+            reducer.pending_gate.as_ref(),
+            reducer
+                .pending_gate_scope
+                .as_ref()
+                .and_then(|scope| scope.key.as_deref()),
+            reducer
+                .pending_gate_scope
+                .as_ref()
+                .and_then(|scope| scope.label.as_deref()),
+        );
         if let Some(modal) = view_state.gate_modal.as_mut() {
             modal.sending = pending_gate_request.is_some();
         }

@@ -1927,6 +1927,60 @@ impl DaemonConfig {
         Ok(Some(files))
     }
 
+    /// Resolve a verified workspace `FsTool` for the effective turn posture.
+    /// When a `Staged` (`ask`) daemon is promoted live to `Auto` (`Project`) or
+    /// `FullAccess` (`Machine`), `self.project_files` was not opened at startup,
+    /// so construct and verify the workspace handle on demand.
+    pub(crate) fn project_files_for_posture(
+        &self,
+        workspace: &Path,
+        posture: EffectsPosture,
+    ) -> io::Result<Option<kepik_core::FsTool>> {
+        if self.folderless
+            || self.effects == EffectsPosture::Off
+            || self.read_only_slice
+            || !matches!(posture, EffectsPosture::Project | EffectsPosture::Machine)
+        {
+            return Ok(None);
+        }
+        if let Some(files) = self.project_files.as_ref() {
+            if workspace.canonicalize()? != files.workspace_root() {
+                return Err(invalid_startup(
+                    "project effects require the session workspace to match the launch directory",
+                ));
+            }
+            let state = verify_project_root(files, &self.kepik_home)?;
+            if posture == EffectsPosture::Machine {
+                kepik_core::tools::WorkspaceAccess::validate_machine_project(
+                    files.workspace_root(),
+                    &state,
+                )?;
+            }
+            return Ok(Some(files.clone()));
+        }
+        if self.effects != EffectsPosture::Staged {
+            return Err(invalid_startup(
+                "project effects require a verified launch directory",
+            ));
+        }
+        let files = kepik_core::FsTool::new(workspace).map_err(|error| {
+            invalid_startup(format!(
+                "project launch directory cannot be opened: {error}"
+            ))
+        })?;
+        if files.workspace_root().to_str().is_none() {
+            return Err(invalid_startup("project launch directory must be UTF-8"));
+        }
+        let state = verify_project_root(&files, &self.kepik_home)?;
+        if posture == EffectsPosture::Machine {
+            kepik_core::tools::WorkspaceAccess::validate_machine_project(
+                files.workspace_root(),
+                &state,
+            )?;
+        }
+        Ok(Some(files))
+    }
+
     /// Observable effects posture name (`off`, `staged`, `project`, `machine`, or `on`).
     pub fn effects_posture(&self) -> &'static str {
         self.effects.as_str()

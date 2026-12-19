@@ -592,6 +592,9 @@ impl super::Engine {
             // spawn a writing grandchild (depth 2 still cannot spawn at all).
             child = child.with_effects_scope(EffectsScope::WriteEdit);
         }
+        child.settings_home = self.settings_home.clone();
+        child.session_effort = self.session_effort.clone();
+        child.caps = self.caps.clone();
 
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1169,4 +1172,78 @@ fn cap_child_report(text: String) -> String {
         "\n\n[child report truncated for the parent context; the child journal holds the full reply]",
     );
     capped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caps::{CapabilityStore, CapsOptions};
+    use crate::journal::Journal;
+    use crate::provider::ProviderClient;
+    use crate::tools::FsTool;
+    use crate::Engine;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    #[test]
+    fn prepare_spawn_propagates_settings_home_session_effort_and_caps() {
+        let home = tempdir().unwrap();
+        let settings_home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Journal::new(home.path(), "parent-session").unwrap();
+        let host_journal = Arc::new(std::sync::Mutex::new(
+            Journal::new(home.path(), "parent-session").unwrap(),
+        ));
+        let fs = FsTool::new(workspace.path()).unwrap();
+        let host = crate::tools::runtime::RuntimeToolHost::for_project(
+            host_journal,
+            fs.clone(),
+            "parent-session",
+        );
+        let client = ProviderClient::new("http://127.0.0.1:0", "");
+        let store = Arc::new(
+            CapabilityStore::open(home.path(), "http://127.0.0.1:0", CapsOptions::default())
+                .unwrap(),
+        );
+        let mut engine = Engine::with_parts(journal, fs, client, Box::new(host), "claude-sonnet-4")
+            .with_subagents(true)
+            .with_settings_home(settings_home.path())
+            .with_session_effort(Some("high"));
+        engine.set_capabilities(store.clone());
+
+        let call = ToolCall {
+            id: "call-spawn-1".into(),
+            name: "spawn".into(),
+            arguments: json!({
+                "objective": "inspect module",
+                "deliverable": "short summary",
+                "task": "read README",
+                "mode": "ro",
+            }),
+            provider_index: 0,
+            args_repaired: false,
+            error: None,
+            provider_id: None,
+        };
+        let mut events = Vec::new();
+        let pending = engine
+            .prepare_spawn(&call, "turn-1", "group-1", None, &mut |ev| events.push(ev))
+            .unwrap();
+        let Pending::Run(child) = pending else {
+            panic!("expected Pending::Run");
+        };
+        assert_eq!(
+            child.engine.settings_home.as_deref(),
+            Some(settings_home.path())
+        );
+        assert_eq!(child.engine.session_effort.as_deref(), Some("high"));
+        assert!(
+            child
+                .engine
+                .caps
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &store)),
+            "child engine must share parent's capability store"
+        );
+    }
 }

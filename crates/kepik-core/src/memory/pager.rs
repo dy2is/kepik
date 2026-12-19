@@ -1591,7 +1591,12 @@ pub fn materialize(
                         .collect();
                     m.tool_calls = Some(filtered);
                 }
-                msgs.push(m);
+                // Match wire serialization (`provider.rs:1938-1942`): empty non-tool-call
+                // assistant turns (including thinking-only rows) cannot be sent or
+                // serve as cache seats at history.last().
+                if !m.text.is_empty() || m.tool_calls.is_some() {
+                    msgs.push(m);
+                }
             }
             "action" => {
                 let reconciled = ev
@@ -4079,5 +4084,24 @@ mod tests {
             py_number_str(&serde_json::Number::from_f64(1.5).unwrap()),
             "1.5"
         );
+    }
+
+    #[test]
+    fn materialize_skips_trailing_empty_and_thinking_only_assistant_rows() {
+        let events = vec![
+            serde_json::json!({"n": 0, "kind": "objective", "text": "goal"}),
+            serde_json::json!({"n": 1, "kind": "user", "text": "hello"}),
+            serde_json::json!({"n": 2, "kind": "assistant", "text": "", "thinking": "silent thought"}),
+            serde_json::json!({"n": 3, "kind": "assistant", "text": ""}),
+        ];
+        let msgs = materialize(
+            &events,
+            &FailingScratch,
+            None,
+            &MaterializeInputs::default(),
+        );
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "hello");
     }
 }

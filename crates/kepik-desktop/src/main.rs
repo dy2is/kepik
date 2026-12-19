@@ -212,6 +212,8 @@ struct Desktop {
     sheet: keys::Sheet,
     effort: effort::Effort,
     permissions: permissions::SessionPermissions,
+    global_permissions_pending: Option<u64>,
+    sync_permissions_on_ready: bool,
     advanced_access_open: bool,
     /// Last painted trigger rects for anchored composer popovers (`+`, Model, Effort).
     pub(crate) folder_anchor: Option<Rect>,
@@ -293,6 +295,8 @@ impl Desktop {
         }
         self.library.reset_requests();
         self.scope.expected = None;
+        self.permissions.pending = None;
+        self.global_permissions_pending = None;
         self.online = false;
         self.offline = false;
         self.send_on_attach = false;
@@ -348,6 +352,8 @@ impl Desktop {
             sheet: Default::default(),
             effort: Default::default(),
             permissions: permissions::SessionPermissions::with_default(prefs.permission_mode),
+            global_permissions_pending: None,
+            sync_permissions_on_ready: false,
             advanced_access_open: false,
             folder_anchor: None,
             model_anchor: None,
@@ -794,11 +800,11 @@ impl Desktop {
             return;
         }
         if method == "reasoning" {
-            if self.permissions.pending == Some(id) {
-                self.permissions_reply(id, result);
-            } else {
-                self.effort_reply(id, result);
-            }
+            self.effort_reply(id, result);
+            return;
+        }
+        if matches!(method, "permissions" | "set_session_permissions") {
+            self.permissions_reply(id, result);
             return;
         }
         if method == "models" {
@@ -1014,6 +1020,14 @@ impl Desktop {
                     self.settings(json!({"op":"status"}));
                     self.request("capabilities", json!({}));
                     self.refresh_sessions();
+                    let force_sync = std::mem::take(&mut self.sync_permissions_on_ready);
+                    if force_sync
+                        || self.prefs.permission_mode != permissions::PermissionMode::Auto
+                        || self.prefs.allow_network_in_auto
+                        || self.prefs.allow_read_outside_project
+                    {
+                        self.sync_global_permissions();
+                    }
                 }
                 Notice::Response { id, method, result } => self.response(id, &method, result),
                 Notice::Frame(value) => {
@@ -1091,6 +1105,9 @@ impl Desktop {
                     self.library.disconnected();
                     self.picker = models::Picker::default();
                     self.effort = Default::default();
+                    self.permissions =
+                        permissions::SessionPermissions::with_default(self.prefs.permission_mode);
+                    self.global_permissions_pending = None;
                 }
             }
         }

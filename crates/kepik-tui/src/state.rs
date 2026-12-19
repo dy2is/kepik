@@ -937,12 +937,14 @@ impl ContextObservation {
 
 /// Daemon effects policy, not a grant to mutate the current workspace.
 /// `Staged` is "Manual" (approval for each write); `Project` is "Auto"
-/// (workspace mutations enabled and approval-free).
+/// (workspace mutations enabled and approval-free); `Machine` is "Full"
+/// (direct host execution and full file access).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerEffectsPosture {
     Off,
     Staged,
     Project,
+    Machine,
 }
 
 /// Discrete effort planned for the next main request, not a send receipt.

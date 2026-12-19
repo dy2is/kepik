@@ -95,6 +95,7 @@ fn paint_composer_footer(row: &mut [CellState], view: &ViewState, theme: &Theme,
             }
             ComposerEffectsPosture::Staged => ("Manual", readable(theme.primary)),
             ComposerEffectsPosture::Project => ("Auto", readable(theme.primary)),
+            ComposerEffectsPosture::Machine => ("Full", readable(theme.tertiary)),
         });
     let start_width = mode.map_or(0, |(label, _)| label.width() + separator.width());
     let effort = view
@@ -4284,6 +4285,15 @@ mod tests {
             planned_effort: None,
         });
         assert!(footer(&view).trim_end().ends_with("Auto · fixture-model"));
+
+        view.composer = Some(ComposerMetadata {
+            model_revision: 4,
+            effects_posture: ComposerEffectsPosture::Machine,
+            planned_effort: Some(ComposerEffort::Medium),
+        });
+        assert!(footer(&view)
+            .trim_end()
+            .ends_with("Full · fixture-model · medium"));
     }
 
     #[test]

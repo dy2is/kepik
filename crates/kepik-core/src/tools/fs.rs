@@ -466,6 +466,9 @@ impl FsTool {
     /// Ensure a relative subdirectory chain exists beneath the workspace root
     /// without traversing or following symlinks or NTFS reparse points.
     pub fn ensure_dir_all(&self, relative_dir: &str) -> io::Result<PathBuf> {
+        if self.exclusions.is_some() {
+            self.check_path(&self.workspace_root.join(relative_dir))?;
+        }
         #[cfg(target_os = "linux")]
         {
             let components = crate::tools::capability::validate_relative(relative_dir)?;
@@ -478,7 +481,11 @@ impl FsTool {
         }
         #[cfg(windows)]
         {
-            windows_ensure_dir_all(&self.workspace_root, relative_dir)
+            windows_ensure_dir_all(
+                &self.workspace_root,
+                relative_dir,
+                self.exclusions.as_deref(),
+            )
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -626,21 +633,42 @@ impl FsTool {
         let (mut file, _) = self.open_read_target(path, label.unwrap_or(path))?;
         let original = read_utf8(&mut file)?;
         drop(file);
-        let start = original.find(needle).ok_or_else(|| {
+        let not_found = || {
             io::Error::new(
                 ErrorKind::AlreadyExists,
                 "edit precondition failed: old_str not found. Read the current lines and match them exactly.",
             )
-        })?;
-        // A second occurrence may overlap the first ("aaa" contains "aa" twice).
-        if original.rfind(needle) != Some(start) {
-            return Err(io::Error::new(
+        };
+        let multiple_matches = || {
+            io::Error::new(
                 ErrorKind::AlreadyExists,
                 "edit precondition failed: old_str matches multiple locations. Include more surrounding text.",
-            ));
-        }
-        let end = start + needle.len();
-        let size = (original.len() - needle.len()).saturating_add(replacement.len());
+            )
+        };
+        let (start, matched_len, effective_replacement): (usize, usize, std::borrow::Cow<'_, str>) =
+            if let Some(start) = original.find(needle) {
+                // A second occurrence may overlap the first ("aaa" contains "aa" twice).
+                if original.rfind(needle) != Some(start) {
+                    return Err(multiple_matches());
+                }
+                (start, needle.len(), std::borrow::Cow::Borrowed(replacement))
+            } else if original.contains("\r\n") && !needle.contains('\r') && needle.contains('\n') {
+                let crlf_needle = needle.replace('\n', "\r\n");
+                let start = original.find(&crlf_needle).ok_or_else(not_found)?;
+                if original.rfind(&crlf_needle) != Some(start) {
+                    return Err(multiple_matches());
+                }
+                let effective_replacement = if replacement.contains('\r') {
+                    std::borrow::Cow::Borrowed(replacement)
+                } else {
+                    std::borrow::Cow::Owned(replacement.replace('\n', "\r\n"))
+                };
+                (start, crlf_needle.len(), effective_replacement)
+            } else {
+                return Err(not_found());
+            };
+        let end = start + matched_len;
+        let size = (original.len() - matched_len).saturating_add(effective_replacement.len());
         if size > MAX_READ_BYTES as usize {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -649,7 +677,7 @@ impl FsTool {
         }
         let mut updated = String::with_capacity(size);
         updated.push_str(&original[..start]);
-        updated.push_str(replacement);
+        updated.push_str(&effective_replacement);
         updated.push_str(&original[end..]);
         let edit = self.edit_file(path, &original, &updated)?;
         // Return exactly the bytes committed under the lock, without reopening the path.
@@ -1388,7 +1416,11 @@ fn resolve_windows_parent(workspace_root: &Path, path: &str) -> io::Result<Windo
 }
 
 #[cfg(windows)]
-fn windows_ensure_dir_all(workspace_root: &Path, relative_dir: &str) -> io::Result<PathBuf> {
+fn windows_ensure_dir_all(
+    workspace_root: &Path,
+    relative_dir: &str,
+    exclusions: Option<&super::machine::MachineAccess>,
+) -> io::Result<PathBuf> {
     let components = windows_containment::validate_windows_relative_path(relative_dir)?;
     verify_windows_root_path(workspace_root)?;
     let canonical_root = fs::canonicalize(workspace_root)?;
@@ -1397,6 +1429,12 @@ fn windows_ensure_dir_all(workspace_root: &Path, relative_dir: &str) -> io::Resu
     let mut display_path = workspace_root.to_path_buf();
     for component in components {
         current.push(&component);
+        if exclusions.is_some_and(|grant| !grant.allows(&current)) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Protected state is unavailable to file tools",
+            ));
+        }
         match fs::create_dir(&current) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -1405,6 +1443,12 @@ fn windows_ensure_dir_all(workspace_root: &Path, relative_dir: &str) -> io::Resu
         verify_windows_no_reparse_dir(&current)?;
         let canonical_current = fs::canonicalize(&current)?;
         verify_windows_no_reparse_dir(&canonical_current)?;
+        if exclusions.is_some_and(|grant| !grant.allows(&canonical_current)) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "Protected state is unavailable to file tools",
+            ));
+        }
         if !windows_containment::is_contained_in_windows_root(
             &canonical_root.to_string_lossy(),
             &canonical_current.to_string_lossy(),
@@ -1928,6 +1972,50 @@ mod tests {
         let created = tool.ensure_dir_all("nested/deep/dir").unwrap();
         assert!(created.is_dir());
         assert!(tool.ensure_dir_all("../outside").is_err());
+    }
+
+    #[test]
+    fn ensure_dir_all_refuses_excluded_directories() {
+        let root = tempdir().unwrap();
+        let mut tool = FsTool::new(root.path()).unwrap();
+        let grant = super::super::machine::MachineAccess {
+            roots: vec![tool.workspace_root().to_owned()],
+            denied: vec![tool.workspace_root().join("private")],
+        };
+        tool.exclusions = Some(Arc::new(grant));
+
+        for excluded in [".kepik", ".kepik/nested", "private", "private/sub"] {
+            let err = tool.ensure_dir_all(excluded).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{excluded}");
+            assert!(!root.path().join(excluded).exists(), "{excluded}");
+        }
+        assert!(tool.ensure_dir_all("allowed/sub").unwrap().is_dir());
+    }
+
+    #[test]
+    fn edit_span_normalizes_lf_against_crlf_files_and_preserves_crlf() {
+        let root = tempdir().unwrap();
+        let tool = FsTool::new(root.path()).unwrap();
+        let file = root.path().join("crlf.txt");
+        fs::write(&file, "alpha\r\nbeta\r\ngamma\r\ndup\r\ndup\r\ndelta\r\n").unwrap();
+
+        let (_edit, updated) = tool
+            .edit_span("crlf.txt", "alpha\nbeta", "alpha\nupdated\nline", None)
+            .unwrap();
+        assert_eq!(
+            updated,
+            "alpha\r\nupdated\r\nline\r\ngamma\r\ndup\r\ndup\r\ndelta\r\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "alpha\r\nupdated\r\nline\r\ngamma\r\ndup\r\ndup\r\ndelta\r\n"
+        );
+
+        // Multiple normalized matches still fail ambiguity checks.
+        let ambig = tool
+            .edit_span("crlf.txt", "dup\n", "once\n", None)
+            .unwrap_err();
+        assert_eq!(ambig.kind(), ErrorKind::AlreadyExists);
     }
 
     #[test]

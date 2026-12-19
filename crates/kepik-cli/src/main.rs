@@ -1008,8 +1008,7 @@ fn validate_disposable_workspace(workspace: &Path) -> io::Result<PathBuf> {
     }
     let resolved = std::fs::canonicalize(workspace)
         .map_err(|_| usage_error("staged workspace must be an existing, accessible directory"))?;
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
+    let home = home_dir()
         .filter(|path| path.is_absolute())
         .and_then(|path| std::fs::canonicalize(path).ok())
         .ok_or_else(|| {
@@ -1098,18 +1097,24 @@ fn has_legacy_component(path: &Path) -> bool {
         .any(|component| matches!(component, Component::Normal(name) if name == ".kern"))
 }
 
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    if let Some(profile) = env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    None
+}
+
 fn native_state_root() -> PathBuf {
     if let Some(home) = env::var_os("KEPIK_HOME") {
         return PathBuf::from(home);
     }
-    if let Some(home) = env::var_os("HOME") {
-        return PathBuf::from(home).join(".kepik");
-    }
-    #[cfg(windows)]
-    if let Some(profile) = env::var_os("USERPROFILE") {
-        return PathBuf::from(profile).join(".kepik");
-    }
-    PathBuf::new()
+    home_dir()
+        .map(|home| home.join(".kepik"))
+        .unwrap_or_default()
 }
 
 fn doctor_report() -> serde_json::Value {
@@ -1613,10 +1618,10 @@ fn kern_home_is_legacy(root: &Path) -> bool {
     if has_legacy_component(root) {
         return true;
     }
-    let Some(home) = env::var_os("HOME") else {
+    let Some(home) = home_dir() else {
         return false;
     };
-    let legacy = Path::new(&home).join(".kern");
+    let legacy = home.join(".kern");
     match (std::fs::canonicalize(root), std::fs::canonicalize(legacy)) {
         (Ok(root), Ok(legacy)) => root.starts_with(legacy),
         _ => false,
@@ -1895,6 +1900,24 @@ mod tests {
         match previous {
             Some(value) => env::set_var("KEPIK_HOME", value),
             None => env::remove_var("KEPIK_HOME"),
+        }
+    }
+
+    #[test]
+    fn home_dir_resolves_when_home_is_set_and_handles_empty_gracefully() {
+        let _lock = env_lock();
+        let prev_home = env::var_os("HOME");
+        let dir = tempdir().unwrap();
+        env::set_var("HOME", dir.path());
+        assert_eq!(home_dir(), Some(dir.path().to_path_buf()));
+
+        env::remove_var("HOME");
+        #[cfg(not(windows))]
+        assert_eq!(home_dir(), None);
+
+        match prev_home {
+            Some(v) => env::set_var("HOME", v),
+            None => env::remove_var("HOME"),
         }
     }
 }

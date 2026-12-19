@@ -340,12 +340,71 @@ fn extract_network_host(prog: &str, args: &[String]) -> Option<String> {
     None
 }
 
+fn strip_approval_rule_header(mut raw: &str) -> &str {
+    loop {
+        let trimmed = raw.trim();
+        let Some(after_prefix) = trimmed.strip_prefix("approval rule ") else {
+            return trimmed;
+        };
+        let Some(family_idx) = after_prefix.find("for family '") else {
+            return trimmed;
+        };
+        let after_family = &after_prefix[family_idx + "for family '".len()..];
+        let Some(close_quote) = after_family.find('\'') else {
+            return trimmed;
+        };
+        let after_quote = &after_family[close_quote + 1..];
+        if let Some(inner) = after_quote
+            .strip_prefix("): ")
+            .or_else(|| after_quote.strip_prefix(": "))
+        {
+            raw = inner;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_generic_exec_placeholder(rest: &str) -> bool {
+    matches!(
+        rest.trim().to_ascii_lowercase().as_str(),
+        "" | "execution"
+            | "command"
+            | "shell"
+            | "script"
+            | "tool"
+            | "action"
+            | "approval"
+            | "process"
+    )
+}
+
+fn strip_command_prefix(raw: &str) -> Option<&str> {
+    let lower = raw.to_ascii_lowercase();
+    for prefix in [
+        "exec:", "exec ", "run:", "run ", "command:", "shell:", "py:", "py ",
+    ] {
+        if lower.starts_with(prefix) {
+            return Some(raw[prefix.len()..].trim());
+        }
+    }
+    None
+}
+
 fn normalize_parent_dir(path_str: &str) -> String {
     let trimmed = path_str.trim().trim_matches(|c| c == '"' || c == '\'');
-    let normalized = trimmed.replace('\\', "/");
+    let unescaped = trimmed.replace("\\\\", "\\");
+    let normalized = unescaped.replace('\\', "/");
     let parent = match normalized.rsplit_once('/') {
         Some(("", _)) => "/",
-        Some((dir, _)) if !dir.is_empty() => dir,
+        Some((dir, _)) if !dir.is_empty() => {
+            let trimmed_dir = dir.trim_end_matches('/');
+            if trimmed_dir.is_empty() {
+                "/"
+            } else {
+                trimmed_dir
+            }
+        }
         _ => ".",
     };
     parent.to_owned()
@@ -358,7 +417,7 @@ impl ApprovalScopeKey {
         description: &str,
         preview: Option<&str>,
     ) -> Option<Self> {
-        let desc = description.trim();
+        let desc = strip_approval_rule_header(description);
         let lower = desc.to_ascii_lowercase();
 
         // 1. File effects: `write <path>` or `edit <path>` (or `write: <path>`).
@@ -369,7 +428,7 @@ impl ApprovalScopeKey {
             {
                 let original_rest = &desc[desc.len() - rest.len()..];
                 let path = original_rest.split_whitespace().next()?;
-                if path.is_empty() {
+                if path.is_empty() || path.starts_with('[') {
                     return None;
                 }
                 let parent = normalize_parent_dir(path);
@@ -380,28 +439,32 @@ impl ApprovalScopeKey {
             }
         }
 
-        // 2. Shell / command execution.
-        let mut command_str = desc;
-        for prefix in ["exec:", "exec ", "run:", "run ", "command:", "shell:"] {
-            if lower.starts_with(prefix) {
-                command_str = desc[prefix.len()..].trim();
-                break;
+        // 2. Shell / command execution: parse explicit command prefixes when
+        //    they carry a concrete command; otherwise prefer preview so generic
+        //    or opaque descriptions never collapse onto `"approval"` or
+        //    `"execution"`.
+        if let Some(rest) = strip_command_prefix(desc) {
+            if !is_generic_exec_placeholder(rest) {
+                return Self::from_command(rest);
             }
         }
-        // If description was generic (e.g. "run command"), fall back to first line of preview.
-        if command_str.is_empty() {
-            if let Some(prev) = preview {
-                command_str = prev.lines().next().unwrap_or_default().trim();
-            }
-        }
-        Self::from_command(command_str)
+
+        let preview_line = preview
+            .and_then(|prev| prev.lines().next())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())?;
+        let preview_cmd = strip_command_prefix(preview_line).unwrap_or(preview_line);
+        Self::from_command(preview_cmd)
     }
 
     pub(crate) fn from_command(command: &str) -> Option<Self> {
         let tokens = tokenize_command(command.trim())?;
         let first = tokens.first()?;
         let prog = canonical_program(first);
-        if prog.is_empty() || DESTRUCTIVE_PROGRAMS.contains(&prog.as_str()) {
+        if prog.is_empty()
+            || DESTRUCTIVE_PROGRAMS.contains(&prog.as_str())
+            || matches!(prog.as_str(), "approval" | "execution" | "unknown")
+        {
             return None;
         }
         let args = &tokens[1..];
@@ -766,6 +829,44 @@ mod tests {
             ApprovalScopeKey::from_description_and_preview("write README.md", None).unwrap();
         assert_eq!(write.key, "write:.");
         assert_eq!(write.label, "write → .");
+    }
+
+    #[test]
+    fn smart_allowlist_strips_approval_rule_header_unescapes_windows_paths_and_uses_preview() {
+        let write_win = ApprovalScopeKey::from_description_and_preview(
+            "approval rule per_effect for family 'fs:write': write src\\\\a.rs",
+            None,
+        )
+        .unwrap();
+        assert_eq!(write_win.key, "write:src");
+        assert_eq!(write_win.label, "write → src");
+
+        let exec_ssh = ApprovalScopeKey::from_description_and_preview(
+            "approval rule per_effect for family 'process': exec execution",
+            Some("ssh marty@10.42.0.10 uname"),
+        )
+        .unwrap();
+        assert_eq!(exec_ssh.key, "ssh:10.42.0.10");
+        assert_eq!(exec_ssh.label, "ssh → 10.42.0.10");
+
+        for (desc, preview) in [
+            ("opaque description", None),
+            (
+                "approval rule per_effect for family 'process': exec execution",
+                None,
+            ),
+            (
+                "approval rule prompt (no family rule for 'exec'): exec execution",
+                None,
+            ),
+            ("run command", None),
+            ("approval required", Some("execution")),
+        ] {
+            assert!(
+                ApprovalScopeKey::from_description_and_preview(desc, preview).is_none(),
+                "expected None for opaque/generic approval ({desc:?}, {preview:?})"
+            );
+        }
     }
 
     #[test]

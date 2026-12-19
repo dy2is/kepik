@@ -434,8 +434,7 @@ fn default_kepik_home() -> io::Result<PathBuf> {
         }
         return Ok(root);
     }
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
+    let home = crate::home_dir()
         .filter(|home| home.is_absolute())
         .ok_or_else(|| usage_error("an absolute HOME is required to resolve KEPIK_HOME"))?;
     Ok(home.join(".kepik"))

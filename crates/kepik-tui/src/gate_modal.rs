@@ -73,6 +73,8 @@ pub(crate) struct GateModal {
     /// validation). Painted on the notice band below the island even though
     /// daemon notices stay queued while the gate owns the screen.
     pub(crate) notice: Option<&'static str>,
+    pub(crate) scope_key: Option<String>,
+    pub(crate) scope_label: Option<String>,
 }
 
 impl GateModal {
@@ -91,7 +93,19 @@ impl GateModal {
             approval_timeout_s: None,
             deterministic: crate::motion::MotionPolicy::resolve(false).deterministic(),
             notice: None,
+            scope_key: None,
+            scope_label: None,
         }
+    }
+
+    pub(crate) fn has_allow_similar_scope(&self) -> bool {
+        self.scope_key
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || self
+                .scope_label
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
     }
 
     fn free_row(&self) -> usize {
@@ -183,6 +197,19 @@ pub(crate) fn sync(slot: &mut Option<GateModal>, gate: Option<&PendingGate>) {
     }
 }
 
+pub(crate) fn sync_with_scope(
+    slot: &mut Option<GateModal>,
+    gate: Option<&PendingGate>,
+    scope_key: Option<&str>,
+    scope_label: Option<&str>,
+) {
+    sync(slot, gate);
+    if let Some(modal) = slot.as_mut() {
+        modal.scope_key = scope_key.map(str::to_owned);
+        modal.scope_label = scope_label.map(str::to_owned);
+    }
+}
+
 /// The configured duration is a policy, not a countdown. It is absent for
 /// Ask gates, unknown policy, and deterministic captures.
 fn approval_timeout_hint(modal: &GateModal) -> Option<String> {
@@ -247,7 +274,7 @@ pub(crate) fn handle_key(modal: &mut GateModal, key: KeyEvent) -> GateKey {
         }
     }
     let outcome = match modal.gate.kind {
-        GateKind::Approval => approval_key(key, plain),
+        GateKind::Approval => approval_key(modal, key, plain),
         GateKind::Ask if modal.editing => editor_key(modal, key, plain),
         GateKind::Ask => ask_key(modal, key, plain),
     };
@@ -257,10 +284,16 @@ pub(crate) fn handle_key(modal: &mut GateModal, key: KeyEvent) -> GateKey {
     outcome
 }
 
-fn approval_key(key: KeyEvent, plain: bool) -> GateKey {
+fn approval_key(modal: &GateModal, key: KeyEvent, plain: bool) -> GateKey {
     match key.code {
         KeyCode::Char('y') if plain => GateKey::Send(GateAction::Allow),
-        KeyCode::Char('a') if plain => GateKey::Send(GateAction::AllowFamily),
+        KeyCode::Char('a') if plain => {
+            if modal.has_allow_similar_scope() {
+                GateKey::Send(GateAction::AllowSimilar)
+            } else {
+                GateKey::Send(GateAction::AllowFamily)
+            }
+        }
         KeyCode::Char('n') if plain => GateKey::Send(GateAction::Deny),
         KeyCode::Esc => GateKey::Send(GateAction::Deny),
         KeyCode::Enter => GateKey::Notice("Enter never allows; press y to allow once or n to deny"),
@@ -3595,5 +3628,23 @@ mod tests {
         let modal = approval_modal(Some(300));
         let painted = text(&paint(80, 30, &modal, GlyphTier::Ascii));
         assert!(painted.contains("Timeout policy: 300s"), "{painted}");
+    }
+
+    #[test]
+    fn approval_key_a_sends_allow_similar_when_scope_present() {
+        let mut modal = GateModal::new(gate(GateKind::Approval, None, &[], false));
+        modal.scope_key = Some("ssh:10.42.0.10".into());
+        modal.scope_label = Some("ssh -> 10.42.0.10".into());
+        assert_eq!(
+            handle_key(&mut modal, key(KeyCode::Char('a'))),
+            GateKey::Send(GateAction::AllowSimilar)
+        );
+
+        let mut key_only = GateModal::new(gate(GateKind::Approval, None, &[], false));
+        key_only.scope_key = Some("cargo:test".into());
+        assert_eq!(
+            handle_key(&mut key_only, key(KeyCode::Char('a'))),
+            GateKey::Send(GateAction::AllowSimilar)
+        );
     }
 }

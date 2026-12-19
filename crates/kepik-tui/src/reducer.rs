@@ -567,6 +567,38 @@ fn parse_meta_model(payload: &Value) -> io::Result<(Option<String>, Option<Strin
     ))
 }
 
+fn parse_effects_posture(raw: &str) -> Option<ComposerEffectsPosture> {
+    match raw {
+        "off" => Some(ComposerEffectsPosture::Off),
+        "staged" => Some(ComposerEffectsPosture::Staged),
+        "project" => Some(ComposerEffectsPosture::Project),
+        "machine" => Some(ComposerEffectsPosture::Machine),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApprovalScope {
+    pub key: Option<String>,
+    pub label: Option<String>,
+}
+
+fn parse_gate_scope(value: &Value) -> Option<ApprovalScope> {
+    let key = value
+        .get("scope_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let label = value
+        .get("scope_label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (key.is_some() || label.is_some()).then_some(ApprovalScope { key, label })
+}
+
 /// Auxiliary metadata never changes the authoritative model or rejects its
 /// enclosing frame. Only exact discrete effort names are renderable.
 fn parse_composer_metadata(payload: &Value, model: &str) -> Option<ComposerMetadata> {
@@ -579,12 +611,7 @@ fn parse_composer_metadata(payload: &Value, model: &str) -> Option<ComposerMetad
         return None;
     }
     let model_revision = composer.get("model_revision")?.as_u64()?;
-    let effects_posture = match composer.get("effects_posture")?.as_str()? {
-        "off" => ComposerEffectsPosture::Off,
-        "staged" => ComposerEffectsPosture::Staged,
-        "project" => ComposerEffectsPosture::Project,
-        _ => return None,
-    };
+    let effects_posture = parse_effects_posture(composer.get("effects_posture")?.as_str()?)?;
     let planned_effort = match composer.get("planned_effort").and_then(Value::as_str) {
         Some("low") => Some(ComposerEffort::Low),
         Some("medium") => Some(ComposerEffort::Medium),
@@ -2766,6 +2793,7 @@ pub struct ProjectionReducer {
     pub view_only: Option<bool>,
     pub diagnostics: Vec<String>,
     pub pending_gate: Option<PendingGate>,
+    pub pending_gate_scope: Option<ApprovalScope>,
     /// Local projection generation, not a daemon or journal revision. Identical
     /// gate upserts preserve it; replacing/completing the pending gate changes it.
     pending_gate_generation: u64,
@@ -2848,11 +2876,15 @@ impl ProjectionReducer {
             .map(serde_json::from_value::<PendingGate>)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let gate_scopes = pending_gates
+            .iter()
+            .map(parse_gate_scope)
+            .collect::<Vec<_>>();
         // This compatibility helper predates revisioned attach results.  Its
         // typed input is an explicit complete snapshot, with legacy arrival
         // order only while no versioned queue snapshot is known.
         self.apply_queue_snapshot(queue.to_vec(), None, view);
-        self.reconcile_gates(&gates, view, theme);
+        self.reconcile_gates_with_scopes(&gates, &gate_scopes, view, theme);
         Ok(())
     }
 
@@ -2957,7 +2989,11 @@ impl ProjectionReducer {
                 );
             }
         }
-        let gates = parse_array("pending_gates")?
+        let raw_gates = parse_array("pending_gates")?;
+        let gate_scopes = raw_gates
+            .as_ref()
+            .map(|values| values.iter().map(parse_gate_scope).collect::<Vec<_>>());
+        let gates = raw_gates
             .map(|values| {
                 values
                     .into_iter()
@@ -3065,7 +3101,8 @@ impl ProjectionReducer {
             view.review = Some(review);
         }
         if let Some(gates) = gates {
-            self.reconcile_gates(&gates, view, theme);
+            let scopes = gate_scopes.unwrap_or_default();
+            self.reconcile_gates_with_scopes(&gates, &scopes, view, theme);
         }
         if let Some(queue) = queue {
             // Keep the queue and its revision together so an older attach
@@ -3149,7 +3186,13 @@ impl ProjectionReducer {
         changed
     }
 
-    fn reconcile_gates(&mut self, gates: &[PendingGate], view: &mut ViewState, theme: &Theme) {
+    fn reconcile_gates_with_scopes(
+        &mut self,
+        gates: &[PendingGate],
+        scopes: &[Option<ApprovalScope>],
+        view: &mut ViewState,
+        theme: &Theme,
+    ) {
         for entry in &mut view.entries {
             if matches!(entry.kind, crate::state::EntryKind::Gate)
                 && entry
@@ -3166,7 +3209,11 @@ impl ProjectionReducer {
         for gate in gates.iter().rev() {
             Self::upsert_gate_row(gate, view, theme);
         }
-        self.set_pending_gate(gates.first().cloned());
+        let first_scope = gates
+            .first()
+            .filter(|gate| gate.kind == GateKind::Approval)
+            .and_then(|_| scopes.first().cloned().flatten());
+        self.set_pending_gate_with_scope(gates.first().cloned(), first_scope);
         view.recompute_layout(theme);
     }
 
@@ -4301,13 +4348,16 @@ impl ProjectionReducer {
                 Self::upsert_gate_row(&gate, view, theme);
                 // Only set as pending during live mode. During replay, gates are
                 // reconciled from attach result's pending_gates after replay completes.
+                let scope = (gate.kind == GateKind::Approval)
+                    .then(|| parse_gate_scope(&event.payload))
+                    .flatten();
                 if !self.in_replay_mode {
                     // M3 Expressive rank 9 (bell policy): ring ONLY when the
                     // pending gate transitions None->Some or to a DIFFERENT
                     // gate (the generation bump). A re-synced identical gate
                     // never double-rings; replay/attach never reaches here.
                     let prior_generation = self.pending_gate_generation;
-                    self.set_pending_gate(Some(gate));
+                    self.set_pending_gate_with_scope(Some(gate), scope);
                     if self.pending_gate_generation != prior_generation {
                         self.should_emit_bell_on_gate = true;
                     }
@@ -4484,6 +4534,18 @@ impl ProjectionReducer {
                     apply_deepthink_frame(frame, &identity, view, theme);
                 }
             }
+            "permissions" => {
+                if let Some(posture) = event
+                    .payload
+                    .get("posture")
+                    .and_then(Value::as_str)
+                    .and_then(parse_effects_posture)
+                {
+                    if let Some(composer) = view.composer.as_mut() {
+                        composer.effects_posture = posture;
+                    }
+                }
+            }
             "resync_required" => {
                 // Session-scoped daemon marker: this client lagged the live
                 // broadcast and frames were dropped before the daemon closed
@@ -4523,10 +4585,19 @@ impl ProjectionReducer {
     }
 
     fn set_pending_gate(&mut self, gate: Option<PendingGate>) {
+        self.set_pending_gate_with_scope(gate, None);
+    }
+
+    fn set_pending_gate_with_scope(
+        &mut self,
+        gate: Option<PendingGate>,
+        scope: Option<ApprovalScope>,
+    ) {
         if self.pending_gate != gate {
             self.pending_gate_generation = self.pending_gate_generation.saturating_add(1);
             self.pending_gate = gate;
         }
+        self.pending_gate_scope = self.pending_gate.as_ref().and(scope);
     }
 
     /// Apply a positively acknowledged decision to the same gate projection
@@ -9731,5 +9802,123 @@ mod tests {
         assert_eq!(view.entries[0].raw_text, view.entries[1].raw_text);
         let second_fingerprint = &reducer.delivery_positions.values().next().unwrap().0;
         assert_ne!(&first_fingerprint, second_fingerprint);
+    }
+
+    #[test]
+    fn machine_effects_posture_and_permissions_event_update_composer_cleanly() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        reducer
+            .apply_attach_result(
+                &json!({
+                    "session": {"model": "gpt-6.2-sol"},
+                    "composer": {
+                        "model": "gpt-6.2-sol",
+                        "model_revision": 4,
+                        "effects_posture": "machine",
+                        "planned_effort": "high"
+                    },
+                    "replay": [],
+                    "live_tail": [],
+                    "pending_gates": [],
+                    "queue": [],
+                    "running": false,
+                    "recovery_required": false
+                }),
+                &mut view,
+                &theme,
+            )
+            .unwrap();
+        assert_eq!(
+            view.composer_metadata().copied(),
+            Some(ComposerMetadata {
+                model_revision: 4,
+                effects_posture: ComposerEffectsPosture::Machine,
+                planned_effort: Some(ComposerEffort::High),
+            })
+        );
+
+        reducer.reduce(
+            &WireEvent::live(
+                "session",
+                1,
+                "permissions",
+                json!({
+                    "session_id": "session",
+                    "mode": "ask",
+                    "override": "ask",
+                    "posture": "staged"
+                }),
+            ),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(
+            view.composer_metadata().copied(),
+            Some(ComposerMetadata {
+                model_revision: 4,
+                effects_posture: ComposerEffectsPosture::Staged,
+                planned_effort: Some(ComposerEffort::High),
+            })
+        );
+        assert!(
+            !view
+                .entries
+                .iter()
+                .any(|entry| entry.raw_text.contains("unrecognized daemon event")),
+            "permissions frame must not emit unknown-event warning"
+        );
+    }
+
+    #[test]
+    fn approve_request_and_attach_preserve_scope_metadata_for_gate_modal() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        reducer.reduce(
+            &WireEvent::live(
+                "s1",
+                1,
+                "approve_request",
+                json!({
+                    "gate_id": "g-ssh",
+                    "description": "ssh admin@10.42.0.10 uptime",
+                    "scope_key": "ssh:10.42.0.10",
+                    "scope_label": "ssh -> 10.42.0.10"
+                }),
+            ),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(
+            reducer.pending_gate_scope,
+            Some(ApprovalScope {
+                key: Some("ssh:10.42.0.10".into()),
+                label: Some("ssh -> 10.42.0.10".into()),
+            })
+        );
+
+        let mut modal = None;
+        crate::gate_modal::sync_with_scope(
+            &mut modal,
+            reducer.pending_gate.as_ref(),
+            reducer
+                .pending_gate_scope
+                .as_ref()
+                .and_then(|s| s.key.as_deref()),
+            reducer
+                .pending_gate_scope
+                .as_ref()
+                .and_then(|s| s.label.as_deref()),
+        );
+        let key_a = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(
+            crate::gate_modal::handle_key(modal.as_mut().unwrap(), key_a),
+            crate::gate_modal::GateKey::Send(crate::input::GateAction::AllowSimilar)
+        );
     }
 }

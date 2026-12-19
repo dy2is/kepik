@@ -137,11 +137,21 @@ impl DiscoveryTool {
     }
 
     #[cfg(any(target_os = "linux", windows))]
+    fn display_path(&self, relative: &str) -> PathBuf {
+        if relative == "." || relative.is_empty() {
+            self.root_display.clone()
+        } else {
+            self.root_display.join(relative)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
     fn directory(&self, relative: &str) -> io::Result<WalkDir> {
+        let check_path = self.display_path(relative);
         if self
             .exclusions
             .as_ref()
-            .is_some_and(|grant| !grant.allows(&self.root_display.join(relative)))
+            .is_some_and(|grant| !grant.allows(&check_path))
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -159,9 +169,10 @@ impl DiscoveryTool {
 
     #[cfg(any(target_os = "linux", windows))]
     fn visible(&self, prefix: &str, name: &std::ffi::OsStr) -> bool {
+        let dir = self.display_path(prefix);
         self.exclusions
             .as_ref()
-            .is_none_or(|policy| policy.allows(&self.root_display.join(prefix).join(name)))
+            .is_none_or(|policy| policy.allows(&dir.join(name)))
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -1560,5 +1571,41 @@ fn alpha_two() {}
             escape.kind(),
             ErrorKind::PermissionDenied | ErrorKind::InvalidInput
         ));
+    }
+
+    #[test]
+    fn windows_containment_and_dot_directory_avoid_trailing_curdir() {
+        use crate::tools::fs::windows_containment::is_contained_in_windows_root;
+
+        // Trailing `.` fails Windows containment, whereas clean root passes.
+        assert!(is_contained_in_windows_root(
+            r"C:\",
+            r"\\?\C:\Users\Dev\project"
+        ));
+        assert!(!is_contained_in_windows_root(
+            r"C:\",
+            r"\\?\C:\Users\Dev\project\."
+        ));
+
+        let (root, _tool) = fixture();
+        fs::write(root.path().join("visible.txt"), "hello\n").unwrap();
+        fs::create_dir(root.path().join(".kepik")).unwrap();
+        fs::write(root.path().join(".kepik/hidden.txt"), "secret\n").unwrap();
+
+        let mut fs_tool = crate::tools::FsTool::new(root.path()).unwrap();
+        let grant = crate::tools::machine::MachineAccess {
+            roots: vec![fs_tool.workspace_root().to_owned()],
+            denied: Vec::new(),
+        };
+        fs_tool.exclusions = Some(Arc::new(grant));
+        let discovery = DiscoveryTool::from_fstool(&fs_tool);
+
+        let dir = discovery
+            .directory(".")
+            .expect("directory('.') must succeed");
+        drop(dir);
+        let listing = discovery.list_dir(".").expect("list_dir('.') must succeed");
+        assert!(listing.text.contains("visible.txt"), "{}", listing.text);
+        assert!(!listing.text.contains(".kepik"), "{}", listing.text);
     }
 }

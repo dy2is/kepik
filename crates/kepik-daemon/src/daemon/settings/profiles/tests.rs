@@ -804,3 +804,26 @@ fn profiles_every_named_provider_keeps_parallel_accounts_and_their_own_switch_po
     }
     assert_eq!(named.len(), presets::PRESETS.len() + 5);
 }
+
+#[test]
+fn pool_advance_skips_already_exhausted_account_and_picks_healthy_account() {
+    let mut pool = Pool::default();
+    pool.add(Credential::Key("test-1".into()), None).unwrap();
+    pool.add(Credential::Key("test-2".into()), None).unwrap();
+    pool.add(Credential::Key("test-3".into()), None).unwrap();
+    pool.enable(true).unwrap();
+
+    // [#1 (exhausted), #2 (healthy), #3 (active -> hits limit)]
+    pool.accounts[0].exhausted = true;
+    let id1 = pool.accounts[0].id;
+    let id2 = pool.accounts[1].id;
+    let id3 = pool.accounts[2].id;
+    pool.active = Some(id3);
+
+    pool.advance("openai", id3).unwrap();
+    assert_eq!(pool.active, Some(id2));
+    assert_ne!(pool.active, Some(id1));
+    assert!(pool.accounts[0].exhausted);
+    assert!(!pool.accounts[1].exhausted);
+    assert!(pool.accounts[2].exhausted);
+}

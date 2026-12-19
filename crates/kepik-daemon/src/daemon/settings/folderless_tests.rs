@@ -65,7 +65,7 @@ async fn folderless_creation_replay_and_branching_keep_a_null_root() {
     assert_eq!(capabilities["tools"], json!([]));
     assert_eq!(capabilities["enabled_tools"], json!([]));
     assert_eq!(capabilities["effects_workspace"], Value::Null);
-    assert!(d.mcp_hub.is_none());
+    assert!(d.current_mcp_hub().is_none());
     for params in [
         json!({"model":"fixture","cwd":null}),
         json!({"model":"fixture","cwd":null,"control":"wrong"}),

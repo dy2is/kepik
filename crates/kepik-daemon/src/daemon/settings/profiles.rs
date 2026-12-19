@@ -722,7 +722,7 @@ impl Pool {
         if let Some(next) = self.accounts[index + 1..]
             .iter()
             .chain(&self.accounts[..index])
-            .find(|p| p.authorization(provider).is_some())
+            .find(|p| !p.exhausted && p.authorization(provider).is_some())
         {
             self.active = Some(next.id);
         }

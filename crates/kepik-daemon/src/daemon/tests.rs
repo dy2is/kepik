@@ -9749,7 +9749,7 @@ async fn load_skill_is_advertised_only_when_skills_exist_and_runs_in_scoped_host
     let fs = kepik_core::FsTool::new(project.path()).unwrap();
     let locks = Arc::new(Mutex::new(BTreeMap::new()));
     let scoped = build_scoped_effects_host(
-        &ScopedEffectsRoot::Project(&fs),
+        &ScopedEffectsRoot::Project(fs.clone()),
         journal,
         "skill-scoped-test",
         std::time::Duration::from_secs(30),

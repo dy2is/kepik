@@ -379,7 +379,7 @@ impl RuntimeToolHost {
             host.fs.exclusions = Some(Arc::new(grant));
             host.access = access;
         }
-        if EffectsScope::project_for(network) != EffectsScope::WriteEditExec {
+        if EffectsScope::for_workspace(access, network) != EffectsScope::WriteEditExec {
             return Ok(host);
         }
         let output_dir = journal
@@ -1559,6 +1559,17 @@ impl RuntimeToolHost {
                     .lock()
                     .expect("prewarmed read lock poisoned")
                     .clear();
+                if expected.is_empty() {
+                    if let Some(parent_rel) = std::path::Path::new(relative)
+                        .parent()
+                        .and_then(|p| p.to_str())
+                        .filter(|p| !p.is_empty() && *p != ".")
+                    {
+                        if let Err(error) = reader.ensure_dir_all(parent_rel) {
+                            return file_mutation_error(call, error);
+                        }
+                    }
+                }
                 match reader.edit_file(relative, expected, content) {
                     Ok(edit) => publication_result(call, path, edit, content),
                     Err(error) => file_mutation_error(call, error),
@@ -4692,5 +4703,51 @@ line-two-v2
         assert_eq!(r3.status, ToolStatus::Succeeded);
         assert!(r3.text.contains("line-one-v3"), "{}", r3.text);
         assert!(!r3.text.contains("line-one-v2"), "{}", r3.text);
+    }
+
+    #[tokio::test]
+    async fn write_creates_nested_parent_dirs_and_refuses_excluded_paths() {
+        let workspace = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(home.path(), "session").unwrap()));
+        let fs = FsTool::new(workspace.path()).unwrap();
+        let host = RuntimeToolHost::for_workspace_with_exec(
+            journal,
+            fs,
+            "session",
+            home.path(),
+            super::super::sandbox::NetworkMode::Isolated,
+            WorkspaceAccess::MachineFiles,
+        )
+        .unwrap();
+
+        let created = host
+            .execute(&call(
+                "write",
+                serde_json::json!({
+                    "path": "nested/sub/new_file.txt",
+                    "content": "hello nested\n",
+                }),
+            ))
+            .await;
+        assert_eq!(created.status, ToolStatus::Succeeded, "{}", created.text);
+        assert!(created.executed);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("nested/sub/new_file.txt")).unwrap(),
+            "hello nested\n"
+        );
+
+        let refused = host
+            .execute(&call(
+                "write",
+                serde_json::json!({
+                    "path": ".kepik/evil.txt",
+                    "content": "nope\n",
+                }),
+            ))
+            .await;
+        assert_ne!(refused.status, ToolStatus::Succeeded);
+        assert!(!refused.executed);
+        assert!(!workspace.path().join(".kepik").exists());
     }
 }

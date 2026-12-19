@@ -66,6 +66,59 @@ impl EffectsScope {
         Self::project_for(super::sandbox::NetworkMode::Isolated)
     }
 
+    /// Probe the effective process execution surface for `access` and `network`.
+    /// On Windows, `WorkspaceAccess::MachineCommands` (`TrustedHost` mode) runs
+    /// PowerShell directly on the host rather than inside MXC, so it probes
+    /// `windows_exec::trusted_status()` instead of MXC.
+    pub fn for_workspace(
+        access: super::machine::WorkspaceAccess,
+        network: super::sandbox::NetworkMode,
+    ) -> Self {
+        Self::for_workspace_with_probes(
+            access,
+            network,
+            |mode| {
+                #[cfg(windows)]
+                {
+                    super::sandbox::SandboxStatus::windows_for_mode(mode).available
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = mode;
+                    true
+                }
+            },
+            || {
+                #[cfg(windows)]
+                {
+                    super::windows_exec::trusted_status().available
+                }
+                #[cfg(not(windows))]
+                {
+                    true
+                }
+            },
+        )
+    }
+
+    fn for_workspace_with_probes(
+        access: super::machine::WorkspaceAccess,
+        network: super::sandbox::NetworkMode,
+        mxc_probe: impl Fn(super::sandbox::NetworkMode) -> bool,
+        trusted_probe: impl Fn() -> bool,
+    ) -> Self {
+        #[cfg(windows)]
+        if access == super::machine::WorkspaceAccess::MachineCommands {
+            return if trusted_probe() {
+                Self::WriteEditExec
+            } else {
+                Self::WriteEdit
+            };
+        }
+        let _ = (access, &trusted_probe);
+        Self::project_for_with_probe(network, mxc_probe)
+    }
+
     /// [`Self::project`] qualified for the mode actually configured: the
     /// Full policy needs its own MXC probe to advertise exec.
     pub fn project_for(network: super::sandbox::NetworkMode) -> Self {
@@ -866,6 +919,25 @@ mod tests {
         assert_eq!(
             EffectsScope::project_for_with_probe(NetworkMode::Isolated, isolated_only),
             EffectsScope::WriteEditExec
+        );
+        // MachineCommands uses the trusted-host probe instead of MXC.
+        assert_eq!(
+            EffectsScope::for_workspace_with_probes(
+                crate::tools::WorkspaceAccess::MachineCommands,
+                NetworkMode::Isolated,
+                |_| false,
+                || true,
+            ),
+            EffectsScope::WriteEditExec
+        );
+        assert_eq!(
+            EffectsScope::for_workspace_with_probes(
+                crate::tools::WorkspaceAccess::MachineCommands,
+                NetworkMode::Full,
+                |_| true,
+                || false,
+            ),
+            EffectsScope::WriteEdit
         );
     }
 

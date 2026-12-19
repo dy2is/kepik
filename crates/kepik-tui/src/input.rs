@@ -505,6 +505,7 @@ pub(crate) fn acknowledge_pending_send(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateAction {
     Allow,
+    AllowSimilar,
     AllowFamily,
     Deny,
     Dismiss,
@@ -525,6 +526,7 @@ impl GateAction {
     fn status(&self) -> String {
         match self {
             Self::Allow => "allow".into(),
+            Self::AllowSimilar => "allow_similar".into(),
             Self::AllowFamily => "allow_family".into(),
             Self::Deny => "deny".into(),
             Self::Dismiss => "dismissed".into(),
@@ -567,7 +569,7 @@ pub(crate) fn enqueue_pending_gate_send(
         })?;
         match &action {
             GateAction::Allow => json!({"id": id, "allow": true}),
-            GateAction::AllowFamily => {
+            GateAction::AllowSimilar | GateAction::AllowFamily => {
                 json!({"id": id, "allow": true, "persist": "always"})
             }
             GateAction::Deny => json!({"id": id, "allow": false}),

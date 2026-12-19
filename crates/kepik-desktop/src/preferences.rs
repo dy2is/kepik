@@ -571,7 +571,25 @@ impl Desktop {
                         tr("Wait for the current operation to finish before changing access.")
                             .into();
                 } else {
+                    let restarts_bridge =
+                        self.prefs.launch_differs(&fresh) && self.project.is_some();
+                    let permission_changed = self.prefs.permission_mode != fresh.permission_mode
+                        || self.prefs.allow_network_in_auto != fresh.allow_network_in_auto
+                        || self.prefs.allow_read_outside_project
+                            != fresh.allow_read_outside_project;
                     self.prefs = fresh;
+                    if self.session.is_empty() {
+                        self.permissions = permissions::SessionPermissions::with_default(
+                            self.prefs.permission_mode,
+                        );
+                    }
+                    if restarts_bridge {
+                        if permission_changed {
+                            self.sync_permissions_on_ready = true;
+                        }
+                    } else {
+                        self.sync_global_permissions();
+                    }
                 }
             }
             let until = if armed { 0. } else { ui.input(|i| i.time) + 5. };

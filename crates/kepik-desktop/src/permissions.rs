@@ -136,7 +136,7 @@ impl Desktop {
         if !self.online {
             return;
         }
-        let _ = self.request(
+        self.global_permissions_pending = self.request(
             "permissions",
             json!({
                 "scope": "global",
@@ -171,17 +171,28 @@ impl Desktop {
     }
 
     pub(crate) fn permissions_reply(&mut self, id: u64, result: Result<Value, String>) {
-        if self.permissions.pending != Some(id) {
+        if self.permissions.pending == Some(id) {
+            self.permissions.pending = None;
+            match result {
+                Ok(v) if v["session_id"] == self.session => {
+                    self.permissions =
+                        SessionPermissions::from_snapshot(&v, self.prefs.permission_mode);
+                }
+                Ok(_) => {}
+                Err(msg) => self.permissions.error = msg,
+            }
             return;
         }
-        self.permissions.pending = None;
-        match result {
-            Ok(v) if v["session_id"] == self.session => {
-                self.permissions =
-                    SessionPermissions::from_snapshot(&v, self.prefs.permission_mode);
+        if self.global_permissions_pending == Some(id) {
+            self.global_permissions_pending = None;
+            match result {
+                Ok(_) => {
+                    if self.permissions.pending.is_none() {
+                        self.permissions.error.clear();
+                    }
+                }
+                Err(msg) => self.permissions.error = msg,
             }
-            Ok(_) => {}
-            Err(msg) => self.permissions.error = msg,
         }
     }
 
@@ -682,5 +693,148 @@ mod tests {
                 assert_eq!(pill_mid, pill_end);
             }
         }
+    }
+
+    #[test]
+    fn set_session_permissions_reply_clears_pending_and_live_frames_apply() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Desktop::with_bridge(
+            &ctx,
+            dir.path().to_path_buf(),
+            bridge,
+            Preferences::default(),
+        );
+        app.online = true;
+        app.session = "chat-perm-1".into();
+
+        app.set_session_permission_mode(PermissionMode::Ask);
+        let (id, method, params) = peer.next().expect("expected set_session_permissions RPC");
+        assert_eq!(method, "set_session_permissions");
+        assert_eq!(params, json!({"session_id": "chat-perm-1", "mode": "ask"}));
+        assert_eq!(app.permissions.pending, Some(id));
+
+        // RPC reply arrives via Bridge -> Desktop::receive -> Desktop::response.
+        peer.reply(
+            id,
+            &method,
+            Ok(json!({
+                "session_id": "chat-perm-1",
+                "mode": "ask",
+                "override": "ask",
+                "allowlist": ["git:status"]
+            })),
+        );
+        app.receive(&ctx);
+        assert_eq!(app.permissions.pending, None);
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
+        assert!(app.permissions.is_override);
+        assert_eq!(app.permissions.allowlist, vec!["git:status".to_owned()]);
+
+        // Subsequent live permissions event frames are no longer blocked by pending.
+        peer.push(bridge::Notice::Frame(json!({
+            "event": "permissions",
+            "session_id": "chat-perm-1",
+            "mode": "full_access",
+            "override": "full_access",
+            "allowlist": ["git:status", "cargo:test"]
+        })));
+        app.receive(&ctx);
+        assert_eq!(app.permissions.mode, PermissionMode::FullAccess);
+        assert!(app.permissions.is_override);
+        assert_eq!(
+            app.permissions.allowlist,
+            vec!["git:status".to_owned(), "cargo:test".to_owned()]
+        );
+    }
+
+    #[test]
+    fn global_permissions_reply_handles_ok_and_err_without_clobbering_session() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = Preferences::default();
+        prefs.set_permission_mode(PermissionMode::FullAccess);
+        let mut app = Desktop::with_bridge(&ctx, dir.path().to_path_buf(), bridge, prefs);
+        app.online = true;
+        app.session = "chat-active".into();
+        app.permissions = SessionPermissions {
+            pending: None,
+            mode: PermissionMode::Ask,
+            is_override: true,
+            allowlist: vec!["cargo:test".into()],
+            session_id: "chat-active".into(),
+            error: "stale error".into(),
+        };
+
+        app.sync_global_permissions();
+        let (id_ok, method_ok, _) = peer.next().expect("expected permissions RPC");
+        assert_eq!(method_ok, "permissions");
+        assert_eq!(app.global_permissions_pending, Some(id_ok));
+
+        // Global reply has scope=global and no session_id; it must preserve active session state.
+        peer.reply(
+            id_ok,
+            &method_ok,
+            Ok(json!({
+                "scope": "global",
+                "mode": "full_access",
+                "default_mode": "full_access",
+                "posture": "machine"
+            })),
+        );
+        app.receive(&ctx);
+        assert_eq!(app.global_permissions_pending, None);
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
+        assert!(app.permissions.is_override);
+        assert_eq!(app.permissions.allowlist, vec!["cargo:test".to_owned()]);
+        assert!(app.permissions.error.is_empty());
+
+        // Global errors must not be silently dropped.
+        app.sync_global_permissions();
+        let (id_err, method_err, _) = peer.next().expect("expected permissions RPC");
+        peer.reply(id_err, &method_err, Err("permission sync denied".into()));
+        app.receive(&ctx);
+        assert_eq!(app.global_permissions_pending, None);
+        assert_eq!(app.permissions.error, "permission sync denied");
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
+    }
+
+    #[test]
+    fn ready_reconciles_non_default_permissions_and_offline_resets_session_state() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefs = Preferences::default();
+        prefs.set_permission_mode(PermissionMode::Ask);
+        let mut app = Desktop::with_bridge(&ctx, dir.path().to_path_buf(), bridge, prefs);
+        app.permissions.pending = Some(99);
+        app.permissions.is_override = true;
+        app.permissions.error = "prior error".into();
+
+        // Notice::Ready reconciles non-default global preferences with daemon.
+        peer.push(bridge::Notice::Ready);
+        app.receive(&ctx);
+        let mut saw_permissions = false;
+        while let Some((_, method, params)) = peer.next() {
+            if method == "permissions" {
+                saw_permissions = true;
+                assert_eq!(params["scope"], "global");
+                assert_eq!(params["mode"], "ask");
+            }
+        }
+        assert!(
+            saw_permissions,
+            "Notice::Ready should sync non-default permissions"
+        );
+
+        // Notice::Offline resets stale pending/override/error state.
+        peer.push(bridge::Notice::Offline("lost link".into()));
+        app.receive(&ctx);
+        assert_eq!(app.permissions.pending, None);
+        assert!(!app.permissions.is_override);
+        assert!(app.permissions.error.is_empty());
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
     }
 }

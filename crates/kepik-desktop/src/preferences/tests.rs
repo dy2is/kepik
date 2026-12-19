@@ -698,3 +698,55 @@ fn steps_per_turn_stepper_increments_and_decrements_within_bounds() {
     let out = run(&mut app, None);
     assert!(has_text(&out, &MAX_STEPS.to_string()));
 }
+
+#[test]
+fn reset_preferences_syncs_global_permissions_when_bridge_not_restarted() {
+    use egui::accesskit::{Action, ActionRequest};
+    let (bridge, mut peer) = bridge::fixture::pair();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    design::fonts(&ctx);
+    let prefs = Preferences {
+        allow_read_outside_project: true,
+        ..Default::default()
+    };
+    let mut app = Desktop::with_bridge(&ctx, PathBuf::from("chosen"), bridge, prefs);
+    app.online = true;
+
+    let mut click = None;
+    for _frame in 0..4 {
+        let mut input = RawInput::default();
+        if let Some(target) = click.take() {
+            input
+                .events
+                .push(Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                }));
+        }
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.reset_preferences_button(ui, false));
+        });
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let button = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.label() == Some(tr("Reset preferences")) || n.label() == Some(tr("Confirm reset"))
+            })
+            .map(|(id, _)| *id);
+        if app.prefs.allow_read_outside_project {
+            click = button;
+        }
+    }
+
+    assert!(!app.prefs.allow_read_outside_project);
+    let (_, method, params) = peer
+        .next()
+        .expect("expected global permissions sync RPC after reset");
+    assert_eq!(method, "permissions");
+    assert_eq!(params["scope"], "global");
+    assert_eq!(params["mode"], "auto");
+    assert_eq!(params["allow_read_outside_project"], false);
+}

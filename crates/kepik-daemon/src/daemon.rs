@@ -156,7 +156,7 @@ pub struct Daemon {
     session_allowlist: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
     connections: Arc<ConnectionMembership>,
     model_catalog: Arc<ModelCatalog>,
-    mcp_hub: Option<Arc<McpHttpHub>>,
+    mcp_hub: Arc<Mutex<McpHubCache>>,
     /// Session IDs currently locked in a DeepThink thinking / exploration phase
     /// (`EffectsScope::None` enforced).
     deepthink_thinking_locks: Arc<Mutex<BTreeMap<String, bool>>>,
@@ -642,6 +642,17 @@ struct ConnectionGuard {
     active_connections: Arc<tokio::sync::Notify>,
 }
 
+#[derive(Default)]
+struct McpHubCache {
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    hub: Option<Arc<McpHttpHub>>,
+}
+
+fn mcp_json_stamp(kepik_home: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let meta = std::fs::metadata(kepik_home.join("mcp.json")).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 #[derive(Debug, Clone)]
 struct BoundApprovalBinding {
     context_digest: String,
@@ -658,11 +669,16 @@ impl Daemon {
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
         config.validate_chat_scope()?;
         std::fs::create_dir_all(config.kepik_home.join("sessions"))?;
-        let mcp_hub = if config.folderless || config.paired_read_only() {
-            None
-        } else {
-            McpHttpHub::from_kepik_home(&config.kepik_home)
-        };
+        let mcp_hub = Arc::new(Mutex::new(
+            if config.folderless || config.paired_read_only() {
+                McpHubCache::default()
+            } else {
+                McpHubCache {
+                    stamp: mcp_json_stamp(&config.kepik_home),
+                    hub: McpHttpHub::from_kepik_home(&config.kepik_home),
+                }
+            },
+        ));
         let (event_tx, _) = broadcast::channel(256);
         Ok(Self {
             settings: Arc::new(settings::Settings::new(
@@ -1483,14 +1499,49 @@ impl Daemon {
         self.event_tx.subscribe()
     }
 
+    pub(crate) fn current_mcp_hub(&self) -> Option<Arc<McpHttpHub>> {
+        if self.config.folderless || self.config.paired_read_only() {
+            return None;
+        }
+        let current_stamp = mcp_json_stamp(&self.config.kepik_home);
+        let mut cache = self.mcp_hub.lock().expect("mcp hub cache lock poisoned");
+        if cache.stamp != current_stamp {
+            cache.hub = current_stamp
+                .as_ref()
+                .and_then(|_| McpHttpHub::from_kepik_home(&self.config.kepik_home));
+            cache.stamp = current_stamp;
+        }
+        cache.hub.clone()
+    }
+
     /// Observable capability report. Public only so integration fixtures can
     /// assert what the daemon advertises without opening a socket; it performs
     /// no effect and reveals no secret.
     pub fn capabilities_report(&self) -> Value {
-        self.capability_report_for(self.effects_capabilities())
+        self.capabilities_report_for_meta(&Map::new())
     }
 
+    fn capabilities_report_for_meta(&self, meta: &Map<String, Value>) -> Value {
+        let perms = self.resolve_turn_permissions(meta);
+        let capabilities = EffectsCapabilities::for_posture(perms.posture, perms.network);
+        self.capability_report_with_permissions(capabilities, perms.workspace_access, perms.network)
+    }
+
+    #[cfg(test)]
     fn capability_report_for(&self, capabilities: EffectsCapabilities) -> Value {
+        self.capability_report_with_permissions(
+            capabilities,
+            self.config.workspace_access(),
+            self.config.sandbox_exec_net(),
+        )
+    }
+
+    fn capability_report_with_permissions(
+        &self,
+        capabilities: EffectsCapabilities,
+        access: WorkspaceAccess,
+        network: kepik_core::NetworkMode,
+    ) -> Value {
         // The DeepThink controller routes EVERY chat turn through a path that
         // never exposes workspace tools (`composer_metadata` already suppresses
         // the main-chat reasoning plan for the same reason). Reporting the
@@ -1503,10 +1554,17 @@ impl Daemon {
                 .expect("deepthink adapters lock poisoned")
                 .is_some()
         });
-        let capabilities = if controller {
-            EffectsCapabilities::for_posture(EffectsPosture::Off, kepik_core::NetworkMode::Isolated)
+        let (capabilities, access, network) = if controller {
+            (
+                EffectsCapabilities::for_posture(
+                    EffectsPosture::Off,
+                    kepik_core::NetworkMode::Isolated,
+                ),
+                WorkspaceAccess::Project,
+                kepik_core::NetworkMode::Isolated,
+            )
         } else {
-            capabilities
+            (capabilities, access, network)
         };
         let mutating = capabilities.is_mutating();
         let project = capabilities.posture() == EffectsPosture::Project;
@@ -1518,13 +1576,8 @@ impl Daemon {
         let gates = ToolGates {
             subagents: self.config.subagents,
         };
-        let access = self.config.workspace_access();
-        let mut tools = builtin_descriptors_for_access(
-            capabilities.scope(),
-            gates,
-            self.config.sandbox_exec_net(),
-            access,
-        );
+        let mut tools =
+            builtin_descriptors_for_access(capabilities.scope(), gates, network, access);
         let command_root = if !capabilities.allows("exec") {
             "off"
         } else {
@@ -1550,7 +1603,8 @@ impl Daemon {
         if gates.subagents && (read_only || mutating) {
             enabled_tools.push("spawn");
         }
-        if let Some(hub) = &self.mcp_hub {
+        let mcp_hub = self.current_mcp_hub();
+        if let Some(hub) = &mcp_hub {
             if read_only || mutating {
                 tools.extend(hub.tool_descriptors());
                 enabled_tools.push("mcp_search");
@@ -1574,6 +1628,14 @@ impl Daemon {
         } else {
             "off"
         };
+        #[cfg(windows)]
+        let sandbox_status = if network == self.config.sandbox_exec_net() {
+            self.config.sandbox_status().clone()
+        } else {
+            kepik_core::SandboxStatus::windows_for_mode(network)
+        };
+        #[cfg(not(windows))]
+        let sandbox_status = self.config.sandbox_status().clone();
         json!({
             "folderless": self.config.folderless,
             "subagents_enabled": gates.subagents,
@@ -1596,27 +1658,26 @@ impl Daemon {
             // scoped write/edit host is installable. Default (`off`) stays false.
             "effectful_tools_enabled": mutating && scoped_effects_host_installable(),
             "sandbox": {
-                "kind": self.config.sandbox_status().kind,
-                "available": self.config.sandbox_status().available,
-                "network": self.config.sandbox_exec_net(),
+                "kind": sandbox_status.kind,
+                "available": sandbox_status.available,
+                "network": network,
                 "command_root": command_root,
                 "reason": match command_root {
                     "machine" => "Bounded commands start in the project and may access other local folders",
                     "project" => "Bounded commands have project file access",
                     _ => "No command capability granted",
                 },
-                "status_reason": self.config.sandbox_status().reason,
+                "status_reason": sandbox_status.reason,
             },
             "mcp": {
                 "enabled": !self.config.mcp_disabled(),
                 "reason": crate::config::MCP_DISABLED_REASON,
-                "http_servers": self
-                    .mcp_hub
+                "http_servers": mcp_hub
                     .as_ref()
                     .map(|hub| hub.server_names())
                     .unwrap_or_default(),
             },
-            "exec_network_default": self.config.sandbox_exec_net(),
+            "exec_network_default": network,
             "deepthink": {
                 "enabled": self.config.deepthink_enabled(),
                 "effort": self.config.deepthink_effort(),
@@ -1637,7 +1698,7 @@ impl Daemon {
                     _ => "File tools accept absolute local paths. Commands are unavailable.",
                 }
             } else if project {
-                if self.config.sandbox_exec_net() == kepik_core::NetworkMode::Full {
+                if network == kepik_core::NetworkMode::Full {
                     "project effects: rooted discovery, read, edit, write, and bounded sandboxed exec without per-command approval; network is enabled by operator configuration, outside paths are refused"
                 } else {
                     "project effects: rooted discovery, read, edit, write, and bounded sandboxed exec without per-command approval; network and outside paths are refused"
@@ -2339,7 +2400,15 @@ impl Daemon {
             .or_else(|| params.get("session"))
             .or_else(|| params.get("sid"))
             .and_then(Value::as_str);
-        let capabilities = self.capabilities_report();
+        let meta = session_id
+            .and_then(|sid| self.open_client_journal(sid).ok())
+            .map(|mut journal| {
+                let _ = journal.refresh();
+                journal.meta()
+            })
+            .unwrap_or_default();
+        let perms = self.resolve_turn_permissions(&meta);
+        let capabilities = self.capabilities_report_for_meta(&meta);
         let enabled_tools = capabilities
             .get("enabled_tools")
             .cloned()
@@ -2352,8 +2421,10 @@ impl Daemon {
             .get("tools_posture")
             .and_then(Value::as_str)
             .unwrap_or(effects_posture);
-        let read_only = !self.effects_capabilities().is_mutating()
-            && (self.config.read_only_slice || tools_posture == "read");
+        let effective_mutating =
+            EffectsCapabilities::for_posture(perms.posture, perms.network).is_mutating();
+        let read_only =
+            !effective_mutating && (self.config.read_only_slice || tools_posture == "read");
         Ok(json!({
             "session_id": session_id,
             "tools": enabled_tools,
@@ -4493,47 +4564,11 @@ impl Daemon {
 
         let turn_perms = self.resolve_turn_permissions(&meta);
         let effective_posture = turn_perms.posture;
-        let effective_workspace_access = turn_perms.workspace_access;
         let effective_network = turn_perms.network;
 
         // The mutating workspace boundary also applies to read-only controller
         // turns, even though those turns install no scoped host or broker.
-        let effects_root = match effective_posture {
-            EffectsPosture::Staged => {
-                if let Some(ws) = self.config.effects_workspace() {
-                    let root = ws
-                        .canonicalize()
-                        .map_err(|_| invalid("staged effects workspace cannot be resolved"))?;
-                    let session_workspace = turn_workspace()?
-                        .canonicalize()
-                        .map_err(|_| invalid("session workspace cannot be resolved"))?;
-                    if !session_workspace.starts_with(&root) {
-                        return Err(invalid(
-                            "staged effects require the session workspace to be inside the disposable effects workspace",
-                        ));
-                    }
-                    Some(ScopedEffectsRoot::Staged(root))
-                } else if turn_perms.mode == Some(permissions::PermissionMode::Ask) {
-                    let session_workspace = turn_workspace()?
-                        .canonicalize()
-                        .map_err(|_| invalid("session workspace cannot be resolved"))?;
-                    Some(ScopedEffectsRoot::Staged(session_workspace))
-                } else {
-                    return Err(invalid(
-                        "staged effects require a verified effects workspace",
-                    ));
-                }
-            }
-            EffectsPosture::Project => self
-                .config
-                .project_files_for(workspace()?)?
-                .map(ScopedEffectsRoot::Project),
-            EffectsPosture::Machine => self
-                .config
-                .project_files_for(workspace()?)?
-                .map(|files| ScopedEffectsRoot::Machine(files, effective_workspace_access)),
-            EffectsPosture::Off | EffectsPosture::On => None,
-        };
+        let effects_root = self.resolve_effects_root(turn_perms, workspace, turn_workspace)?;
         if let Some(root) = controller_scratch {
             let home = crate::config::env_home_os().map(PathBuf::from);
             let invalid_scratch =
@@ -4577,12 +4612,12 @@ impl Daemon {
                 &self.config.kepik_home,
                 effective_network,
             )?
-            .with_mcp_hub(self.mcp_hub.clone())
+            .with_mcp_hub(self.current_mcp_hub())
             .with_deepthink_guard(
                 self.config.deepthink_enabled(),
                 self.deepthink_thinking_locks.clone(),
             );
-            if matches!(root, ScopedEffectsRoot::Project(_)) {
+            if !thinking_locked {
                 if let Some(folder) = self.settings.reference.lock().unwrap().as_ref() {
                     scoped.inner.set_reference(folder);
                 }
@@ -4657,16 +4692,8 @@ impl Daemon {
                 &self.config.kepik_home,
                 session_id,
             )?));
-            let mut tool_host = match self.config.project_files_for(workspace()?)? {
-                Some(files) => {
-                    RuntimeToolHost::for_read_only_project(tool_journal, files.clone(), session_id)
-                }
-                None => RuntimeToolHost::new(tool_journal, workspace()?, session_id)?
-                    .with_read_only_tools(),
-            };
-            if let Some(hub) = &self.mcp_hub {
-                tool_host = tool_host.with_mcp_hub(hub.clone());
-            }
+            let tool_host =
+                self.build_read_only_slice_host(tool_journal, workspace()?, session_id)?;
             Engine::new_with_tool_host_spine(
                 &self.config.kepik_home,
                 session_id,
@@ -5469,16 +5496,85 @@ const fn scoped_effects_host_installable() -> bool {
     true
 }
 
+impl Daemon {
+    fn resolve_effects_root<'a>(
+        &self,
+        turn_perms: permissions::EffectiveTurnPermissions,
+        workspace: impl Fn() -> io::Result<&'a Path>,
+        turn_workspace: impl Fn() -> io::Result<&'a Path>,
+    ) -> io::Result<Option<ScopedEffectsRoot>> {
+        match turn_perms.posture {
+            EffectsPosture::Staged => {
+                if let Some(ws) = self.config.effects_workspace() {
+                    let root = ws
+                        .canonicalize()
+                        .map_err(|_| invalid("staged effects workspace cannot be resolved"))?;
+                    let session_workspace = turn_workspace()?
+                        .canonicalize()
+                        .map_err(|_| invalid("session workspace cannot be resolved"))?;
+                    if !session_workspace.starts_with(&root) {
+                        return Err(invalid(
+                            "staged effects require the session workspace to be inside the disposable effects workspace",
+                        ));
+                    }
+                    Ok(Some(ScopedEffectsRoot::Staged(root)))
+                } else if turn_perms.mode == Some(permissions::PermissionMode::Ask) {
+                    let session_workspace = turn_workspace()?
+                        .canonicalize()
+                        .map_err(|_| invalid("session workspace cannot be resolved"))?;
+                    Ok(Some(ScopedEffectsRoot::Staged(session_workspace)))
+                } else {
+                    Err(invalid(
+                        "staged effects require a verified effects workspace",
+                    ))
+                }
+            }
+            EffectsPosture::Project => Ok(self
+                .config
+                .project_files_for_posture(workspace()?, EffectsPosture::Project)?
+                .map(ScopedEffectsRoot::Project)),
+            EffectsPosture::Machine => Ok(self
+                .config
+                .project_files_for_posture(workspace()?, EffectsPosture::Machine)?
+                .map(|files| ScopedEffectsRoot::Machine(files, turn_perms.workspace_access))),
+            EffectsPosture::Off | EffectsPosture::On => Ok(None),
+        }
+    }
+
+    fn build_read_only_slice_host(
+        &self,
+        tool_journal: Arc<Mutex<Journal>>,
+        workspace: &Path,
+        session_id: &str,
+    ) -> io::Result<RuntimeToolHost> {
+        let mut tool_host = match self.config.project_files_for(workspace)? {
+            Some(files) => {
+                RuntimeToolHost::for_read_only_project(tool_journal, files.clone(), session_id)
+            }
+            None => {
+                RuntimeToolHost::new(tool_journal, workspace, session_id)?.with_read_only_tools()
+            }
+        };
+        if let Some(hub) = self.current_mcp_hub() {
+            tool_host = tool_host.with_mcp_hub(hub);
+        }
+        if let Some(folder) = self.settings.reference.lock().unwrap().as_ref() {
+            tool_host.set_reference(folder);
+        }
+        Ok(tool_host)
+    }
+}
+
 const STAGED_EFFECTS_BLOCKED_REASON: &str =
     "staged effects host wiring is not enabled in this build";
 
-enum ScopedEffectsRoot<'a> {
+enum ScopedEffectsRoot {
     Staged(PathBuf),
-    Project(&'a FsTool),
-    Machine(&'a FsTool, WorkspaceAccess),
+    Project(FsTool),
+    Machine(FsTool, WorkspaceAccess),
 }
 
-impl ScopedEffectsRoot<'_> {
+impl ScopedEffectsRoot {
     fn path(&self) -> &Path {
         match self {
             Self::Staged(root) => root,
@@ -5498,7 +5594,7 @@ impl ScopedEffectsRoot<'_> {
 /// on 2026-12-10. The wrapper adds the exact-name allowlist that refuses every
 /// other family BEFORE policy or dispatch is consulted.
 fn build_scoped_effects_host(
-    root: &ScopedEffectsRoot<'_>,
+    root: &ScopedEffectsRoot,
     journal: Arc<Mutex<Journal>>,
     session_id: &str,
     approval_timeout: std::time::Duration,
@@ -5671,6 +5767,10 @@ impl ToolHost for ScopedEffectsToolHost {
 
     fn project_workspace(&self) -> Option<&FsTool> {
         self.inner.project_workspace()
+    }
+
+    fn mcp_hub(&self) -> Option<Arc<McpHttpHub>> {
+        self.inner.mcp_hub()
     }
 
     fn extra_descriptors(&self) -> Vec<kepik_core::ToolDescriptor> {
@@ -6215,7 +6315,7 @@ mod effects_host_tests {
         let journal = Arc::new(Mutex::new(Journal::new(state.path(), "s_project").unwrap()));
         let files = FsTool::new(workspace).unwrap();
         let host = build_scoped_effects_host(
-            &ScopedEffectsRoot::Project(&files),
+            &ScopedEffectsRoot::Project(files.clone()),
             journal,
             "s_project",
             std::time::Duration::from_secs(300),
@@ -6241,7 +6341,7 @@ mod effects_host_tests {
         let journal = Arc::new(Mutex::new(Journal::new(state.path(), "s_fullnet").unwrap()));
         let files = FsTool::new(workspace.path()).unwrap();
         let host = build_scoped_effects_host(
-            &ScopedEffectsRoot::Project(&files),
+            &ScopedEffectsRoot::Project(files.clone()),
             journal,
             "s_fullnet",
             std::time::Duration::from_secs(300),
@@ -6628,6 +6728,247 @@ mod effects_host_tests {
             r"\\?\C:\Users\Dysis\kepik",
             r"C:\Users\Dysis\other"
         ));
+    }
+
+    #[test]
+    fn scoped_effects_tool_host_forwards_mcp_hub_to_subagents() {
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let files = FsTool::new(workspace.path()).unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(state.path(), "s_mcp").unwrap()));
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "docs".to_owned(),
+            kepik_core::McpServerConfig {
+                transport: Some("streamable_http".to_owned()),
+                url: Some("https://example.test/mcp".to_owned()),
+                ..Default::default()
+            },
+        );
+        let hub = Arc::new(McpHttpHub::from_servers(servers).unwrap());
+        let host = build_scoped_effects_host(
+            &ScopedEffectsRoot::Project(files),
+            journal,
+            "s_mcp",
+            std::time::Duration::from_secs(30),
+            state.path(),
+            kepik_core::NetworkMode::Isolated,
+        )
+        .unwrap()
+        .with_mcp_hub(Some(hub.clone()));
+
+        let forwarded =
+            ToolHost::mcp_hub(&host).expect("ScopedEffectsToolHost must forward mcp_hub");
+        assert_eq!(forwarded.server_names(), hub.server_names());
+    }
+
+    #[tokio::test]
+    async fn staged_daemon_promoted_to_auto_or_full_access_resolves_workspace_root() {
+        let state = tempdir().unwrap();
+        let work = tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(state.path());
+        config.enable_staged_effects(work.path()).unwrap();
+        let daemon = Daemon::new(config).unwrap();
+
+        for (sid, mode) in [("chat-auto", "auto"), ("chat-full", "full_access")] {
+            let reply = daemon
+                .handle_request(RpcRequest::new(
+                    sid,
+                    "new",
+                    json!({"session_id": sid, "model": "gpt-6.2-sol", "cwd": work.path()}),
+                ))
+                .await;
+            assert!(reply.error.is_none());
+            daemon
+                .permissions_request(&json!({"session_id": sid, "mode": mode}))
+                .await
+                .unwrap();
+        }
+
+        let auto_meta = daemon.open_client_journal("chat-auto").unwrap().meta();
+        let auto_perms = daemon.resolve_turn_permissions(&auto_meta);
+        assert_eq!(auto_perms.posture, EffectsPosture::Project);
+        let auto_root = daemon
+            .resolve_effects_root(auto_perms, || Ok(work.path()), || Ok(work.path()))
+            .unwrap();
+        assert!(
+            matches!(auto_root, Some(ScopedEffectsRoot::Project(ref fs)) if fs.workspace_root() == work.path().canonicalize().unwrap()),
+            "expected Some(ScopedEffectsRoot::Project) when Staged is promoted to Auto"
+        );
+
+        let full_meta = daemon.open_client_journal("chat-full").unwrap().meta();
+        let full_perms = daemon.resolve_turn_permissions(&full_meta);
+        assert_eq!(full_perms.posture, EffectsPosture::Machine);
+        let full_root = daemon
+            .resolve_effects_root(full_perms, || Ok(work.path()), || Ok(work.path()))
+            .unwrap();
+        assert!(
+            matches!(full_root, Some(ScopedEffectsRoot::Machine(ref fs, _)) if fs.workspace_root() == work.path().canonicalize().unwrap()),
+            "expected Some(ScopedEffectsRoot::Machine) when Staged is promoted to FullAccess"
+        );
+    }
+
+    #[test]
+    fn reference_folder_attaches_in_project_machine_staged_and_read_only_slice() {
+        let state = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let ref_dir = tempdir().unwrap();
+
+        let ref_files = FsTool::new(ref_dir.path()).unwrap();
+        let reference = Arc::new(kepik_core::tools::runtime::ReferenceFolder::new(ref_files));
+        let expected_name = reference.name().to_owned();
+
+        let project_files = FsTool::new(project.path()).unwrap();
+        for (root, thinking_locked, should_attach) in [
+            (
+                ScopedEffectsRoot::Project(project_files.clone()),
+                false,
+                true,
+            ),
+            (
+                ScopedEffectsRoot::Machine(project_files, WorkspaceAccess::MachineFiles),
+                false,
+                true,
+            ),
+            (
+                ScopedEffectsRoot::Staged(project.path().to_path_buf()),
+                false,
+                true,
+            ),
+            (
+                ScopedEffectsRoot::Staged(project.path().to_path_buf()),
+                true,
+                false,
+            ),
+        ] {
+            let journal = Arc::new(Mutex::new(
+                Journal::new(
+                    state.path(),
+                    &format!("ref_{should_attach}_{thinking_locked}"),
+                )
+                .unwrap(),
+            ));
+            let mut scoped = build_scoped_effects_host(
+                &root,
+                journal,
+                "ref_test",
+                std::time::Duration::from_secs(30),
+                state.path(),
+                kepik_core::NetworkMode::Isolated,
+            )
+            .unwrap();
+            if !thinking_locked {
+                scoped.inner.set_reference(&reference);
+            }
+            if should_attach {
+                assert_eq!(
+                    scoped.reference_name().as_deref(),
+                    Some(expected_name.as_str())
+                );
+            } else {
+                assert_eq!(scoped.reference_name(), None);
+            }
+        }
+
+        let mut ro_cfg = DaemonConfig::loopback(state.path());
+        ro_cfg.enable_project_effects(project.path()).unwrap();
+        ro_cfg.effects = EffectsPosture::Off;
+        ro_cfg.read_only_slice = true;
+        let ro_daemon = Daemon::new(ro_cfg).unwrap();
+        *ro_daemon.settings.reference.lock().unwrap() = Some(reference);
+        let ro_journal = Arc::new(Mutex::new(Journal::new(state.path(), "ro_ref").unwrap()));
+        let ro_host = ro_daemon
+            .build_read_only_slice_host(ro_journal, project.path(), "ro_ref")
+            .unwrap();
+        assert_eq!(
+            ro_host.reference_name().as_deref(),
+            Some(expected_name.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn capabilities_and_tools_reports_reflect_live_permissions_and_mcp_hot_reload() {
+        let state = tempdir().unwrap();
+        let work = tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(state.path());
+        config.enable_project_effects(work.path()).unwrap();
+        let daemon = Daemon::new(config).unwrap();
+
+        let reply = daemon
+            .handle_request(RpcRequest::new(
+                "new-ask",
+                "new",
+                json!({"session_id": "chat-ask", "model": "gpt-6.2-sol", "cwd": work.path()}),
+            ))
+            .await;
+        assert!(reply.error.is_none());
+        daemon
+            .permissions_request(&json!({"session_id": "chat-ask", "mode": "ask"}))
+            .await
+            .unwrap();
+
+        // Update global settings.json live to FullAccess.
+        daemon
+            .permissions_request(&json!({"scope": "global", "mode": "full_access"}))
+            .await
+            .unwrap();
+
+        let caps = daemon
+            .handle_request(RpcRequest::new("caps", "capabilities", json!({})))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(caps["effects_posture"], json!("machine"));
+        assert_eq!(caps["tools_posture"], json!("machine"));
+        assert_eq!(caps["sandbox"]["network"], json!("full"));
+        assert_eq!(caps["exec_network_default"], json!("full"));
+
+        // Global tools report reflects live FullAccess; session-scoped tools report respects Ask override.
+        let global_tools = daemon
+            .handle_request(RpcRequest::new("tools-global", "tools", json!({})))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(global_tools["effects_posture"], json!("machine"));
+        assert_eq!(global_tools["tools_posture"], json!("machine"));
+
+        let session_tools = daemon
+            .handle_request(RpcRequest::new(
+                "tools-ask",
+                "tools",
+                json!({"session_id": "chat-ask"}),
+            ))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(session_tools["effects_posture"], json!("staged"));
+        assert_eq!(session_tools["tools_posture"], json!("staged"));
+
+        // Hot-reload mcp.json when created, modified, and deleted without restarting daemon.
+        assert!(daemon.current_mcp_hub().is_none());
+        std::fs::write(
+            state.path().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"streamable_http","url":"https://docs.example.test/mcp"}}}"#,
+        )
+        .unwrap();
+        let caps_with_mcp = daemon.capabilities_report();
+        assert_eq!(caps_with_mcp["mcp"]["http_servers"], json!(["docs"]));
+        assert!(caps_with_mcp["enabled_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "mcp_search"));
+
+        std::fs::write(
+            state.path().join("mcp.json"),
+            r#"{"mcpServers":{"api":{"type":"streamable_http","url":"https://api.example.test/mcp"},"docs":{"type":"streamable_http","url":"https://docs.example.test/mcp"}}}"#,
+        )
+        .unwrap();
+        let hub = daemon.current_mcp_hub().unwrap();
+        assert_eq!(hub.server_names(), vec!["api", "docs"]);
+
+        std::fs::remove_file(state.path().join("mcp.json")).unwrap();
+        assert!(daemon.current_mcp_hub().is_none());
     }
 }
 

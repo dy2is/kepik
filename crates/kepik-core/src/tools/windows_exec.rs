@@ -495,6 +495,18 @@ fn trusted_host_output_scope_resolves_external_cited_paths_and_refuses_protected
     assert!(project_only_plan.output_scope().is_none());
 }
 
+#[test]
+fn plan_trusted_enforces_exec_source_utf16_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let max_command_units = 32767 - EXEC_SOURCE.len() - 1;
+    let oversized = "a".repeat(max_command_units);
+    let err = plan_trusted(temp.path(), temp.path(), None, &oversized)
+        .err()
+        .expect("oversized command must be rejected");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("too long"), "{err}");
+}
+
 #[cfg(test)]
 #[test]
 fn network_policy_matches_the_configured_mode() {
@@ -656,14 +668,10 @@ pub(super) fn plan(
         quote(POWERSHELL_RUNNER)
     );
     // Source is an environment value, separate from the fixed command line.
-    if line.encode_utf16().count() >= 32767
-        || EXEC_SOURCE.len() + 1 + command.encode_utf16().count() >= 32767
-    {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "Windows command line too long. Write a project script first.",
-        ));
+    if line.encode_utf16().count() >= 32767 {
+        return Err(command_line_too_long());
     }
+    check_exec_source_length(command)?;
     let mut request = base_request(line, network);
     request.working_directory = Some(cwd.clone());
     let mut policy = FilesystemPolicy {
@@ -856,6 +864,20 @@ pub(super) fn plan(
 /// Runs the user's real PowerShell (`pwsh.exe` or `powershell.exe`) directly
 /// on the host without MXC container isolation, while still pinning the
 /// working directory and enforcing a Win32 Job Object for process-tree kill.
+fn command_line_too_long() -> io::Error {
+    io::Error::new(
+        ErrorKind::InvalidInput,
+        "Windows command line too long. Write a project script first.",
+    )
+}
+
+fn check_exec_source_length(command: &str) -> io::Result<()> {
+    if EXEC_SOURCE.len() + 1 + command.encode_utf16().count() >= 32767 {
+        return Err(command_line_too_long());
+    }
+    Ok(())
+}
+
 pub(super) fn plan_trusted(
     root: &Path,
     _state: &Path,
@@ -865,6 +887,7 @@ pub(super) fn plan_trusted(
     if command.trim().is_empty() || command.contains('\0') {
         return Err(io::Error::new(ErrorKind::InvalidInput, "Invalid command"));
     }
+    check_exec_source_length(command)?;
     let shell = find_trusted_powershell()?;
     let pinned = pin(root)?;
     let cwd = normalize_windows_cwd(root)?;
