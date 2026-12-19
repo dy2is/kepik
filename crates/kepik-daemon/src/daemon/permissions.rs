@@ -65,6 +65,19 @@ pub(crate) fn load_permission_settings(home: &Path) -> PersistedPermissionSettin
         .unwrap_or_default()
 }
 
+/// Return the persisted global `permission_mode` only when `settings.json`
+/// explicitly defines one. Fresh `KEPIK_HOME` directories and legacy
+/// `settings.json` files without `permission_mode` return `None` so startup
+/// `DaemonConfig` postures (`KEPIK_EFFECTS=staged`, etc.) remain authoritative.
+pub(crate) fn load_explicit_permission_mode(home: &Path) -> Option<PermissionMode> {
+    let path = home.join("settings.json");
+    let bytes = std::fs::read(path).ok()?;
+    let root = serde_json::from_slice::<Value>(&bytes).ok()?;
+    root.get("permission_mode")
+        .and_then(Value::as_str)
+        .and_then(PermissionMode::parse)
+}
+
 pub(crate) fn save_permission_settings(
     home: &Path,
     settings: PersistedPermissionSettings,
@@ -449,12 +462,76 @@ impl ApprovalScopeKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EffectiveTurnPermissions {
+    pub(super) posture: EffectsPosture,
+    pub(super) workspace_access: WorkspaceAccess,
+    pub(super) network: kepik_core::NetworkMode,
+    pub(super) mode: Option<PermissionMode>,
+}
+
 impl Daemon {
     pub(super) fn session_permission_override(meta: &Map<String, Value>) -> Option<PermissionMode> {
         meta.get("permission_mode")
             .and_then(Value::as_str)
             .filter(|raw| *raw != "default")
             .and_then(PermissionMode::parse)
+    }
+
+    /// Resolve the effective posture, workspace access, and network ceiling for
+    /// a turn from `DaemonConfig`, live global `settings.json` (`permission_mode`
+    /// and `allow_network_in_auto`), and any per-session override.
+    pub(super) fn resolve_turn_permissions(
+        &self,
+        meta: &Map<String, Value>,
+    ) -> EffectiveTurnPermissions {
+        if self.config.folderless
+            || self.config.read_only_slice
+            || self.config.effects == EffectsPosture::Off
+        {
+            return EffectiveTurnPermissions {
+                posture: EffectsPosture::Off,
+                workspace_access: self.config.workspace_access(),
+                network: self.config.sandbox_exec_net(),
+                mode: None,
+            };
+        }
+        let session_override = Self::session_permission_override(meta);
+        let global_explicit = self.settings.explicit_permission_mode();
+        let effective_mode = session_override.or(global_explicit);
+        let posture = match effective_mode {
+            Some(mode) => mode.to_effects_posture(),
+            None => self.config.effects,
+        };
+        let workspace_access = match effective_mode {
+            Some(PermissionMode::FullAccess) => {
+                if cfg!(windows) {
+                    WorkspaceAccess::MachineCommands
+                } else {
+                    WorkspaceAccess::MachineFiles
+                }
+            }
+            Some(PermissionMode::Auto | PermissionMode::Ask) => WorkspaceAccess::Project,
+            None => self.config.workspace_access(),
+        };
+        let network = match effective_mode {
+            Some(PermissionMode::FullAccess) => kepik_core::NetworkMode::Full,
+            Some(PermissionMode::Auto) => {
+                if self.settings.permission_settings().allow_network_in_auto {
+                    kepik_core::NetworkMode::Full
+                } else {
+                    kepik_core::NetworkMode::Isolated
+                }
+            }
+            Some(PermissionMode::Ask) => kepik_core::NetworkMode::Isolated,
+            None => self.config.sandbox_exec_net(),
+        };
+        EffectiveTurnPermissions {
+            posture,
+            workspace_access,
+            network,
+            mode: effective_mode,
+        }
     }
 
     pub(crate) fn is_session_scope_allowed(&self, session_id: &str, scope_key: &str) -> bool {
@@ -795,5 +872,174 @@ mod tests {
         assert_eq!(reset_a["mode"], "ask");
         assert_eq!(reset_a["default_mode"], "ask");
         assert_eq!(reset_a["allow_network_in_auto"], true);
+    }
+
+    #[tokio::test]
+    async fn live_global_permission_mode_updates_turn_permissions_without_restart() {
+        let state = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(state.path());
+        config.enable_project_effects(work.path()).unwrap();
+        let daemon = Daemon::new(config).unwrap();
+
+        let reply = daemon
+            .handle_request(RpcRequest::new(
+                "new-default",
+                "new",
+                json!({"session_id": "chat-default", "model": "gpt-6.2-sol", "cwd": work.path()}),
+            ))
+            .await;
+        assert!(reply.error.is_none());
+        let reply = daemon
+            .handle_request(RpcRequest::new(
+                "new-pinned",
+                "new",
+                json!({"session_id": "chat-pinned", "model": "gpt-6.2-sol", "cwd": work.path()}),
+            ))
+            .await;
+        assert!(reply.error.is_none());
+        daemon
+            .permissions_request(&json!({"session_id": "chat-pinned", "mode": "ask"}))
+            .await
+            .unwrap();
+
+        // Update global permission_mode live to FullAccess (no daemon restart).
+        daemon
+            .permissions_request(&json!({"scope": "global", "mode": "full_access"}))
+            .await
+            .unwrap();
+        let default_meta = daemon.open_client_journal("chat-default").unwrap().meta();
+        let resolved = daemon.resolve_turn_permissions(&default_meta);
+        assert_eq!(resolved.posture, EffectsPosture::Machine);
+        assert_eq!(
+            resolved.workspace_access,
+            if cfg!(windows) {
+                WorkspaceAccess::MachineCommands
+            } else {
+                WorkspaceAccess::MachineFiles
+            }
+        );
+        assert_eq!(resolved.network, kepik_core::NetworkMode::Full);
+        assert_eq!(resolved.mode, Some(PermissionMode::FullAccess));
+
+        // Update global permission_mode live to Ask (falls back to Staged + Isolated).
+        daemon
+            .permissions_request(&json!({"scope": "global", "mode": "ask"}))
+            .await
+            .unwrap();
+        let resolved = daemon.resolve_turn_permissions(&default_meta);
+        assert_eq!(resolved.posture, EffectsPosture::Staged);
+        assert_eq!(resolved.workspace_access, WorkspaceAccess::Project);
+        assert_eq!(resolved.network, kepik_core::NetworkMode::Isolated);
+        assert_eq!(resolved.mode, Some(PermissionMode::Ask));
+
+        // Update global permission_mode live to Auto with allow_network_in_auto=true.
+        daemon
+            .permissions_request(&json!({
+                "scope": "global",
+                "mode": "auto",
+                "allow_network_in_auto": true
+            }))
+            .await
+            .unwrap();
+        let resolved = daemon.resolve_turn_permissions(&default_meta);
+        assert_eq!(resolved.posture, EffectsPosture::Project);
+        assert_eq!(resolved.workspace_access, WorkspaceAccess::Project);
+        assert_eq!(resolved.network, kepik_core::NetworkMode::Full);
+        assert_eq!(resolved.mode, Some(PermissionMode::Auto));
+
+        // Per-session override remains authoritative over global changes.
+        let pinned_meta = daemon.open_client_journal("chat-pinned").unwrap().meta();
+        let pinned = daemon.resolve_turn_permissions(&pinned_meta);
+        assert_eq!(pinned.posture, EffectsPosture::Staged);
+        assert_eq!(pinned.workspace_access, WorkspaceAccess::Project);
+        assert_eq!(pinned.network, kepik_core::NetworkMode::Isolated);
+        assert_eq!(pinned.mode, Some(PermissionMode::Ask));
+    }
+
+    #[tokio::test]
+    async fn full_access_daemon_downgrade_to_auto_or_ask_never_leaks_full_network() {
+        let state = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(state.path());
+        config.enable_machine_effects(work.path()).unwrap();
+        config.set_sandbox_exec_net(kepik_core::NetworkMode::Full);
+        config.sandbox_exec_root_machine = cfg!(windows);
+        let daemon = Daemon::new(config).unwrap();
+
+        for sid in ["chat-auto", "chat-ask"] {
+            let reply = daemon
+                .handle_request(RpcRequest::new(
+                    sid,
+                    "new",
+                    json!({"session_id": sid, "model": "gpt-6.2-sol", "cwd": work.path()}),
+                ))
+                .await;
+            assert!(reply.error.is_none());
+        }
+        daemon
+            .permissions_request(&json!({"session_id": "chat-auto", "mode": "auto"}))
+            .await
+            .unwrap();
+        daemon
+            .permissions_request(&json!({"session_id": "chat-ask", "mode": "ask"}))
+            .await
+            .unwrap();
+
+        let auto_meta = daemon.open_client_journal("chat-auto").unwrap().meta();
+        let auto_perms = daemon.resolve_turn_permissions(&auto_meta);
+        assert_eq!(auto_perms.posture, EffectsPosture::Project);
+        assert_eq!(auto_perms.workspace_access, WorkspaceAccess::Project);
+        assert_eq!(auto_perms.network, kepik_core::NetworkMode::Isolated);
+
+        let ask_meta = daemon.open_client_journal("chat-ask").unwrap().meta();
+        let ask_perms = daemon.resolve_turn_permissions(&ask_meta);
+        assert_eq!(ask_perms.posture, EffectsPosture::Staged);
+        assert_eq!(ask_perms.workspace_access, WorkspaceAccess::Project);
+        assert_eq!(ask_perms.network, kepik_core::NetworkMode::Isolated);
+    }
+
+    #[test]
+    fn staged_daemon_without_saved_permission_mode_preserves_staged_posture_and_off_never_escalates(
+    ) {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state.path().join("settings.json"),
+            r#"{"KEPIK_MODEL":"gpt-5.4"}"#,
+        )
+        .unwrap();
+        assert_eq!(load_explicit_permission_mode(state.path()), None);
+
+        let mut staged_cfg = DaemonConfig::loopback(state.path());
+        staged_cfg.effects = EffectsPosture::Staged;
+        let staged_daemon = Daemon::new(staged_cfg).unwrap();
+        let empty_meta = Map::new();
+        let staged_perms = staged_daemon.resolve_turn_permissions(&empty_meta);
+        assert_eq!(staged_perms.posture, EffectsPosture::Staged);
+        assert_eq!(staged_perms.workspace_access, WorkspaceAccess::Project);
+        assert_eq!(staged_perms.network, kepik_core::NetworkMode::Isolated);
+        assert_eq!(staged_perms.mode, None);
+
+        // Read-only / effects-off daemon must never escalate even if settings.json
+        // and session metadata request FullAccess.
+        save_permission_settings(
+            state.path(),
+            PersistedPermissionSettings {
+                permission_mode: PermissionMode::FullAccess,
+                allow_network_in_auto: true,
+                allow_read_outside_project: true,
+            },
+        )
+        .unwrap();
+        let mut off_cfg = DaemonConfig::loopback(state.path());
+        off_cfg.effects = EffectsPosture::Off;
+        let off_daemon = Daemon::new(off_cfg).unwrap();
+        let mut full_meta = Map::new();
+        full_meta.insert("permission_mode".into(), json!("full_access"));
+        let off_perms = off_daemon.resolve_turn_permissions(&full_meta);
+        assert_eq!(off_perms.posture, EffectsPosture::Off);
+        assert_eq!(off_perms.workspace_access, WorkspaceAccess::Project);
+        assert_eq!(off_perms.network, kepik_core::NetworkMode::Isolated);
+        assert_eq!(off_perms.mode, None);
     }
 }

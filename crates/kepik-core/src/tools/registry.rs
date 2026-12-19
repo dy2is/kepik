@@ -496,15 +496,25 @@ fn exec_descriptor(
     access: super::WorkspaceAccess,
 ) -> ToolDescriptor {
     let machine = access == super::WorkspaceAccess::MachineCommands;
-    let (shell, profile) = if cfg!(windows) || machine {
+    let ps_tip = "In Windows PowerShell 5.1, chain with ';' instead of '&&', and pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for quoted/multiline remote or python commands instead of inline quotes.";
+    let (shell, profile) = if machine {
+        (
+            "Windows PowerShell 5.1 (direct host)",
+            format!(
+                "Commands run directly on the host with normal HOME, USERPROFILE, host services, credentials, and tools available (not sandboxed paths). {ps_tip}"
+            ),
+        )
+    } else if cfg!(windows) {
         (
             "Windows PowerShell 5.1 in MXC",
-            "HOME, USERPROFILE and AppData are sandbox paths. TEMP and TMP expire after each call. Host services, credentials and tools may be unavailable. Check the target directly before inferring absence.",
+            format!(
+                "HOME, USERPROFILE and AppData are sandbox paths. TEMP and TMP expire after each call. Host services, credentials and tools may be unavailable. Check the target directly before inferring absence. {ps_tip}"
+            ),
         )
     } else {
         (
             "Bash (-e -o pipefail)",
-            "HOME is project-specific. TMPDIR and /tmp expire after each call. Host profiles and services may be unavailable.",
+            "HOME is project-specific. TMPDIR and /tmp expire after each call. Host profiles and services may be unavailable.".to_owned(),
         )
     };
     let connectivity = match network {
@@ -899,6 +909,11 @@ mod tests {
             assert!(machine.description.contains("absolute paths"));
             assert!(machine.description.contains("USERPROFILE"));
             assert!(machine.description.contains("services"));
+            assert!(machine.description.contains("direct host"));
+            assert!(machine.description.contains("chain with ';'"));
+            assert!(!machine.description.contains("in MXC"));
+            assert!(!machine.description.contains("sandbox paths"));
+            assert!(project.description.contains("expire after each call"));
             assert_eq!(
                 machine.description.contains("offline"),
                 mode == NetworkMode::Isolated
@@ -907,7 +922,6 @@ mod tests {
             for schema in [&project, &machine] {
                 assert!(schema.description.contains("HOME"));
                 assert!(schema.description.contains("fresh shell in the project"));
-                assert!(schema.description.contains("expire after each call"));
                 assert!(schema.description.contains("project-relative paths"));
                 let fields = &schema.input_schema["properties"];
                 let timeout = &fields["timeout_ms"];

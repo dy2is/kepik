@@ -283,7 +283,7 @@ impl NoProgress {
             if !hint.is_empty() {
                 hint.push(' ');
             }
-            hint.push_str("Consecutive batches contain failed or refused calls. Reuse completed results, verify partial effects and change the failing approach. Respect permission limits. If no supported path remains, report the blocker.");
+            hint.push_str("Consecutive batches failed or were refused. Stop stacking workarounds or speculative patches: inspect primary evidence (files, logs, or docs/web via MCP if available) to diagnose the root cause, verify partial effects, and change strategy. Respect permission limits; if no supported path remains, report the blocker.");
         }
         (!hint.is_empty()).then_some(hint)
     }
@@ -417,6 +417,42 @@ mod tests {
         }
         tracker.reset_advice();
         assert!(tracker.finish_batch(true).is_none());
+    }
+
+    #[test]
+    fn consecutive_failures_trigger_root_cause_nudge_and_reset_on_success() {
+        let mut tracker = NoProgress::new();
+        let mut failed = observation("exec", "stderr details");
+        failed.status = ToolStatus::Failed;
+
+        // Batch 1 failure: no consecutive-failure advisory yet.
+        tracker.after_result("f1", &failed);
+        assert!(tracker.finish_batch(true).is_none());
+
+        // Batch 2 consecutive failure: fires anti-band-aid root-cause advisory.
+        tracker.after_result("f2", &failed);
+        let advice = tracker
+            .finish_batch(true)
+            .expect("second consecutive failure must emit root-cause advisory");
+        assert!(advice.contains("Consecutive batches"));
+        assert!(advice.contains("Stop stacking workarounds"));
+        assert!(advice.contains("root cause"));
+        assert!(advice.contains("change strategy"));
+
+        // Batch 3 success: resets the consecutive failure counter.
+        tracker.after_result("ok", &observation("read", "clean read"));
+        assert!(tracker.finish_batch(true).is_none());
+
+        // Batch 4 single failure after reset: silent again.
+        tracker.after_result("f3", &failed);
+        assert!(tracker.finish_batch(true).is_none());
+
+        // Batch 5 second consecutive failure: fires again.
+        tracker.after_result("f4", &failed);
+        let advice_again = tracker
+            .finish_batch(true)
+            .expect("second consecutive failure after reset must emit advisory again");
+        assert!(advice_again.contains("root cause"));
     }
 
     #[test]

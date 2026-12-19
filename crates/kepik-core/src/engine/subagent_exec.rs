@@ -560,6 +560,9 @@ impl super::Engine {
         if let Some(hub) = self.tool_host.mcp_hub() {
             child_host = child_host.with_mcp_hub(hub);
         }
+        if let Some(skills) = self.tool_host.skill_catalog() {
+            child_host = child_host.with_skills(skills);
+        }
         let child_spine = build_context_spine_with(
             self.context_spine.is_some(),
             &kepik_home,

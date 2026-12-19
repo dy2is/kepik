@@ -1557,6 +1557,16 @@ impl Daemon {
                 enabled_tools.push("mcp_call");
             }
         }
+        if !self.config.folderless && (read_only || mutating) {
+            let skills = kepik_core::SkillCatalog::discover(
+                &self.config.kepik_home,
+                self.config.skills_workspace_root(),
+            );
+            if let Some(desc) = skills.tool_descriptor() {
+                tools.push(desc);
+                enabled_tools.push("load_skill");
+            }
+        }
         let tools_posture = if mutating {
             capabilities.posture().as_str()
         } else if read_only {
@@ -4471,29 +4481,10 @@ impl Daemon {
                 .map_or_else(workspace, |files| Ok(files.workspace_root()))
         };
 
-        let session_permission_override = Self::session_permission_override(&meta);
-        let effective_posture = if self.config.folderless || self.config.read_only_slice {
-            EffectsPosture::Off
-        } else if let Some(mode) = session_permission_override {
-            mode.to_effects_posture()
-        } else {
-            self.config.effects
-        };
-        let effective_workspace_access =
-            if session_permission_override == Some(permissions::PermissionMode::FullAccess) {
-                WorkspaceAccess::MachineCommands
-            } else {
-                self.config.workspace_access()
-            };
-        let effective_network = if session_permission_override
-            == Some(permissions::PermissionMode::FullAccess)
-            || (session_permission_override == Some(permissions::PermissionMode::Auto)
-                && self.settings.permission_settings().allow_network_in_auto)
-        {
-            kepik_core::NetworkMode::Full
-        } else {
-            self.config.sandbox_exec_net()
-        };
+        let turn_perms = self.resolve_turn_permissions(&meta);
+        let effective_posture = turn_perms.posture;
+        let effective_workspace_access = turn_perms.workspace_access;
+        let effective_network = turn_perms.network;
 
         // The mutating workspace boundary also applies to read-only controller
         // turns, even though those turns install no scoped host or broker.
@@ -4512,7 +4503,7 @@ impl Daemon {
                         ));
                     }
                     Some(ScopedEffectsRoot::Staged(root))
-                } else if session_permission_override == Some(permissions::PermissionMode::Ask) {
+                } else if turn_perms.mode == Some(permissions::PermissionMode::Ask) {
                     let session_workspace = turn_workspace()?
                         .canonicalize()
                         .map_err(|_| invalid("session workspace cannot be resolved"))?;
@@ -5673,6 +5664,10 @@ impl ToolHost for ScopedEffectsToolHost {
         self.inner.extra_descriptors()
     }
 
+    fn skill_catalog(&self) -> Option<Arc<kepik_core::SkillCatalog>> {
+        self.inner.skill_catalog()
+    }
+
     fn owns_receipts(&self) -> bool {
         self.inner.owns_receipts()
     }
@@ -5737,12 +5732,14 @@ impl ToolHost for ScopedEffectsToolHost {
         }
         let is_configured_mcp =
             self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
-        if !is_configured_mcp && !self.capabilities.allows(&call.name) {
+        let is_configured_skill = self.inner.has_skills() && call.name == "load_skill";
+        if !is_configured_mcp && !is_configured_skill && !self.capabilities.allows(&call.name) {
             return self.refuse(call);
         }
         if self.is_deepthink_thinking_locked()
             && call.name != "read"
             && !(self.inner.has_mcp_hub() && call.name == "mcp_search")
+            && !is_configured_skill
         {
             return self.refuse_thinking_phase(call);
         }
@@ -5759,12 +5756,14 @@ impl ToolHost for ScopedEffectsToolHost {
         }
         let is_configured_mcp =
             self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
-        if !is_configured_mcp && !self.capabilities.allows(&call.name) {
+        let is_configured_skill = self.inner.has_skills() && call.name == "load_skill";
+        if !is_configured_mcp && !is_configured_skill && !self.capabilities.allows(&call.name) {
             return self.refuse(call);
         }
         if self.is_deepthink_thinking_locked()
             && call.name != "read"
             && !(self.inner.has_mcp_hub() && call.name == "mcp_search")
+            && !is_configured_skill
         {
             return self.refuse_thinking_phase(call);
         }

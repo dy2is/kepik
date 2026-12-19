@@ -354,7 +354,7 @@ impl PolicyEngine {
                 _ => reject("proc operation must be status, logs, or kill"),
             },
             "fetch" | "search" | "scrape" => PolicyDecision::Allow,
-            "mcp_search" | "mcp_call" => PolicyDecision::Allow,
+            "mcp_search" | "mcp_call" | "load_skill" => PolicyDecision::Allow,
             "ask" => PolicyDecision::Allow,
             _ => reject(format!("tool '{}' is not registered", call.tool)),
         }

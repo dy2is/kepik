@@ -469,7 +469,7 @@ pub(super) fn project(events: &[Value], cutoff: u64) -> Observations {
                         possible_change = true;
                     }
                 }
-                Some("read" | "glob" | "grep" | "list_dir" | "mcp_search") => {}
+                Some("read" | "glob" | "grep" | "list_dir" | "mcp_search" | "load_skill") => {}
                 _ => {
                     discovery_open = false;
                     possible_change = true;

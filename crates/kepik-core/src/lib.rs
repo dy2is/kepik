@@ -13,6 +13,7 @@ pub mod model_catalog;
 pub mod probe;
 pub mod provider;
 pub mod quality;
+pub mod skills;
 pub mod steering;
 pub mod steering_ledger;
 pub mod steering_validation;
@@ -75,6 +76,7 @@ pub use recovery::{
 };
 pub use resilience::{RetryBudget, RetryClass};
 pub use scripted_provider::{ScriptedProvider, ScriptedRequest};
+pub use skills::{LoadedSkill, SkillCatalog, SkillEntry, SkillSource};
 pub use steering::{
     ClaimGrant, SeamClaimRequest, SharedSteeringPort, SteeringClaimPort, SteeringDelivery,
     SteeringItem, SteeringQueue, MAX_STEERING_ITEMS,

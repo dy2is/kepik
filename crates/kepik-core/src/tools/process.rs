@@ -2066,7 +2066,7 @@ mod tests {
                 paths,
                 Some(OutputScope {
                     grant: &grant,
-                    policy: &policy,
+                    policy: Some(&policy),
                 }),
             )
         };
@@ -2098,6 +2098,48 @@ mod tests {
         fs::hard_link(&outside, state.join("link")).unwrap();
         assert!(pending.finish()[1].error.is_some());
         assert!(observe(&paths).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trusted_host_cited_outputs_observe_external_path_and_refuse_protected_roots() {
+        use crate::tools::{machine::MachineAccess, windows_exec::OutputScope};
+        let temp = tempdir().unwrap();
+        let base =
+            super::super::sandbox::normalize_windows_cwd(&temp.path().canonicalize().unwrap())
+                .unwrap();
+        let project = base.join("project");
+        let state = base.join("private");
+        let external = base.join("diagnostics");
+        for folder in [&project, &state, &external] {
+            fs::create_dir(folder).unwrap();
+        }
+        let grant = MachineAccess::new(&state).unwrap();
+        let name = |p: &Path| p.to_str().unwrap().to_owned();
+        let observe = |paths: &[String]| {
+            CitedOutputs::for_command(
+                &project,
+                paths,
+                Some(OutputScope {
+                    grant: &grant,
+                    policy: None,
+                }),
+            )
+        };
+        let outside = external.join("out.log");
+        let initial = observe(&[name(&outside)]).expect("external cited_path must resolve");
+        fs::write(&outside, b"trusted-host-output").unwrap();
+        let after = initial.finish();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].changed, Some(true));
+        for forbidden in [
+            state.join("secret"),
+            external.join("alias~1/out"),
+            PathBuf::from("../diagnostics/out.log"),
+            PathBuf::from(".kepik/private"),
+        ] {
+            assert!(observe(&[name(&forbidden)]).is_err(), "{forbidden:?}");
+        }
     }
 
     #[test]

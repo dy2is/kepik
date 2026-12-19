@@ -9583,3 +9583,72 @@ async fn fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end() {
         .error
         .is_some());
 }
+
+#[tokio::test]
+async fn load_skill_is_advertised_only_when_skills_exist_and_runs_in_scoped_host() {
+    let home = tempdir().unwrap();
+    let project = tempdir().unwrap();
+
+    // 1. No skills -> capabilities report omits load_skill (zero-overhead invariant).
+    let mut cfg = DaemonConfig::loopback(home.path());
+    cfg.enable_project_effects(project.path()).unwrap();
+    let daemon = Daemon::new(cfg).unwrap();
+    let cap_empty = daemon.capabilities_report();
+    assert!(!cap_empty["enabled_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "load_skill"));
+
+    // 2. Add a workspace skill -> capabilities report advertises load_skill.
+    let ws_skill_dir = project.path().join(".kepik").join("skills").join("audit");
+    std::fs::create_dir_all(&ws_skill_dir).unwrap();
+    std::fs::write(
+        ws_skill_dir.join("SKILL.md"),
+        "---\nname: audit\ndescription: Security audit checklist\n---\nCheck trust boundaries.",
+    )
+    .unwrap();
+    let cap_with = daemon.capabilities_report();
+    assert!(cap_with["enabled_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "load_skill"));
+    assert!(cap_with["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "load_skill"));
+
+    // 3. ScopedEffectsToolHost executes load_skill even under DeepThink thinking lock.
+    let journal = Arc::new(Mutex::new(
+        Journal::new(home.path(), "skill-scoped-test").unwrap(),
+    ));
+    let fs = kepik_core::FsTool::new(project.path()).unwrap();
+    let locks = Arc::new(Mutex::new(BTreeMap::new()));
+    let scoped = build_scoped_effects_host(
+        &ScopedEffectsRoot::Project(&fs),
+        journal,
+        "skill-scoped-test",
+        std::time::Duration::from_secs(30),
+        home.path(),
+        kepik_core::NetworkMode::Isolated,
+    )
+    .unwrap()
+    .with_deepthink_guard(true, locks);
+
+    let call = kepik_core::provider::ToolCall {
+        id: "call-skill".into(),
+        name: "load_skill".into(),
+        arguments: json!({"name": "audit"}),
+        provider_index: 0,
+        args_repaired: false,
+        error: None,
+        provider_id: None,
+    };
+    let result = scoped.execute(&call).await;
+    assert_eq!(result.status, kepik_core::ToolStatus::Succeeded);
+    assert!(result.executed);
+    assert!(result.text.contains("Check trust boundaries."));
+    assert_eq!(result.meta["source"], "workspace");
+}

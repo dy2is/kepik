@@ -139,7 +139,7 @@ fn find_trusted_powershell() -> io::Result<PathBuf> {
     }
     if let Ok(os) = system_dir() {
         if let Some(drive) = os.ancestors().last() {
-            let pwsh7 = drive.join(r"Program Files\PowerShell\pwsh.exe");
+            let pwsh7 = drive.join(r"Program Files\PowerShell\7\pwsh.exe");
             if pwsh7.is_file() {
                 return Ok(pwsh7);
             }
@@ -191,21 +191,27 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// Use the exact policy sent to MXC. A file-only grant cannot reach here.
+    /// Return the machine-scoped output resolver for both `IsolatedMxc` (bound
+    /// to the exact MXC `FilesystemPolicy`) and `TrustedHost` (bound to the
+    /// `MachineAccess` grant directly). A file-only grant cannot reach here.
     pub(super) fn output_scope(&self) -> Option<OutputScope<'_>> {
-        let PlanKind::IsolatedMxc { request, .. } = &self.kind else {
-            return None;
-        };
-        Some(OutputScope {
-            grant: self.machine.as_ref()?,
-            policy: request.filesystem.as_ref()?,
-        })
+        let grant = self.machine.as_ref()?;
+        match &self.kind {
+            PlanKind::IsolatedMxc { request, .. } => Some(OutputScope {
+                grant,
+                policy: Some(request.filesystem.as_ref()?),
+            }),
+            PlanKind::TrustedHost { .. } => Some(OutputScope {
+                grant,
+                policy: None,
+            }),
+        }
     }
 }
 
 pub(super) struct OutputScope<'a> {
     pub(super) grant: &'a super::machine::MachineAccess,
-    pub(super) policy: &'a FilesystemPolicy,
+    pub(super) policy: Option<&'a FilesystemPolicy>,
 }
 
 impl OutputScope<'_> {
@@ -223,19 +229,24 @@ impl OutputScope<'_> {
         };
         let (volume, relative) = self.grant.target(&absolute)?;
         let target = path(&volume.join(&relative))?;
-        let includes = |roots: &[String]| roots.iter().any(|root| contains(root, &target));
-        if relative == "."
-            || !includes(&self.policy.readwrite_paths)
-            || includes(&self.policy.denied_paths)
-            || self
-                .policy
-                .readonly_paths
-                .iter()
-                .any(|root| Path::new(root).parent().is_some() && contains(root, &target))
-        {
+        if relative == "." {
             return Err(denied(
                 "Declared output is outside the command's writable folders",
             ));
+        }
+        if let Some(policy) = self.policy {
+            let includes = |roots: &[String]| roots.iter().any(|root| contains(root, &target));
+            if !includes(&policy.readwrite_paths)
+                || includes(&policy.denied_paths)
+                || policy
+                    .readonly_paths
+                    .iter()
+                    .any(|root| Path::new(root).parent().is_some() && contains(root, &target))
+            {
+                return Err(denied(
+                    "Declared output is outside the command's writable folders",
+                ));
+            }
         }
         if contains(&path(&project.root)?, &target) {
             return Ok((project.root.clone(), project.evidence_relative(&target)?));
@@ -334,7 +345,8 @@ const EXEC_SOURCE: &str = "KEPIK_EXEC_SOURCE";
 const POWERSHELL_RUNNER: &str = include_str!("windows_exec/runner.ps1");
 // Lightweight UTF-8 wrapper for TrustedHost PowerShell execution: reads the
 // command from KEPIK_EXEC_SOURCE, removes the env var before invoking, and
-// preserves the exact native or cmdlet exit code.
+// preserves the exact native or cmdlet exit code without turning exit-0 native
+// stderr (`NativeCommandError` / `NativeCommandErrorMessage`) into failure.
 const TRUSTED_POWERSHELL_WRAPPER: &str = concat!(
     "$ErrorActionPreference = 'Continue'; ",
     "$utf8 = [System.Text.UTF8Encoding]::new($false); ",
@@ -343,10 +355,15 @@ const TRUSTED_POWERSHELL_WRAPPER: &str = concat!(
     "$OutputEncoding = $utf8; ",
     "$__src = $env:KEPIK_EXEC_SOURCE; ",
     "Remove-Item Env:KEPIK_EXEC_SOURCE -ErrorAction SilentlyContinue; ",
+    "$Error.Clear(); ",
     "$global:LASTEXITCODE = 0; ",
     "& ([ScriptBlock]::Create($__src)); ",
-    "if (-not $?) { if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } else { exit 1 } }; ",
-    "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }; ",
+    "$__ok = $?; ",
+    "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ",
+    "if (-not $__ok) { ",
+    "$__last = if ($Error.Count -gt 0) { $Error[0].FullyQualifiedErrorId } else { $null }; ",
+    "if ($__last -notin 'NativeCommandError','NativeCommandErrorMessage') { exit 1 }; ",
+    "}; ",
     "exit 0"
 );
 
@@ -417,6 +434,67 @@ fn editor_paths_only_admit_versioned_installations() {
     }
 }
 
+#[test]
+fn trusted_host_output_scope_resolves_external_cited_paths_and_refuses_protected_roots() {
+    use super::capability::{Access, PathCapability};
+    use super::machine::MachineAccess;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = normalize_windows_cwd(&temp.path().canonicalize().unwrap()).unwrap();
+    let project = base.join("project");
+    let state = base.join("private");
+    let external = base.join("diagnostics");
+    for folder in [&project, &state, &external] {
+        fs::create_dir(folder).unwrap();
+    }
+    let grant = MachineAccess::new(&state).unwrap();
+    let project_cap = PathCapability::workspace(&project, Access::Read).unwrap();
+    let outside_file = external.join("out.log");
+    let outside_str = outside_file.to_str().unwrap();
+
+    let trusted_plan = Plan {
+        machine: Some(grant),
+        root: pin(&project).unwrap(),
+        kind: PlanKind::TrustedHost {
+            shell: PathBuf::from("pwsh.exe"),
+            cwd: project.clone(),
+            command: "echo ok".into(),
+        },
+    };
+    let scope = trusted_plan
+        .output_scope()
+        .expect("TrustedHost with MachineAccess must provide OutputScope");
+    let (resolved_root, resolved_rel) = scope
+        .resolve(&project_cap, outside_str)
+        .expect("TrustedHost must resolve external cited_path cleanly");
+    assert_eq!(resolved_root.join(&resolved_rel), outside_file);
+
+    for forbidden in [
+        state.join("secret"),
+        external.join("alias~1/out"),
+        PathBuf::from("../diagnostics/out.log"),
+        PathBuf::from(".kepik/private"),
+    ] {
+        assert!(
+            scope
+                .resolve(&project_cap, forbidden.to_str().unwrap())
+                .is_err(),
+            "expected protected/invalid path to be refused: {forbidden:?}"
+        );
+    }
+
+    let project_only_plan = Plan {
+        machine: None,
+        root: pin(&project).unwrap(),
+        kind: PlanKind::TrustedHost {
+            shell: PathBuf::from("pwsh.exe"),
+            cwd: project,
+            command: "echo ok".into(),
+        },
+    };
+    assert!(project_only_plan.output_scope().is_none());
+}
+
 #[cfg(test)]
 #[test]
 fn network_policy_matches_the_configured_mode() {
@@ -445,6 +523,43 @@ fn network_policy_matches_the_configured_mode() {
     // Any unrecognized mode fails closed to denied.
     let invalid = network_policy(NetworkMode::Invalid);
     assert_eq!(invalid.egress.unwrap().default, Some(NetworkAction::Deny));
+}
+
+#[test]
+fn trusted_powershell_wrapper_preserves_exit_codes_and_ignores_exit_zero_native_stderr() {
+    assert!(TRUSTED_POWERSHELL_WRAPPER.contains("$Error.Clear();"));
+    assert!(TRUSTED_POWERSHELL_WRAPPER.contains("$__ok = $?;"));
+    assert!(TRUSTED_POWERSHELL_WRAPPER
+        .contains("if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE };"));
+    assert!(TRUSTED_POWERSHELL_WRAPPER.contains("'NativeCommandError','NativeCommandErrorMessage'"));
+
+    if let Ok(shell) = find_trusted_powershell() {
+        let run = |src: &str| {
+            std::process::Command::new(&shell)
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    TRUSTED_POWERSHELL_WRAPPER,
+                ])
+                .env(EXEC_SOURCE, src)
+                .output()
+                .unwrap()
+        };
+
+        // Native command writing to stderr with exit code 0 must succeed (0).
+        let stderr_ok = run("cmd.exe /c \"echo informational stderr 1>&2 & exit 0\"");
+        assert_eq!(stderr_ok.status.code(), Some(0));
+
+        // Non-zero native exit code must be preserved verbatim.
+        let native_fail = run("cmd.exe /c \"exit 7\"");
+        assert_eq!(native_fail.status.code(), Some(7));
+
+        // Failing PowerShell cmdlet with $LASTEXITCODE == 0 must still fail (1).
+        let cmdlet_fail = run("Get-Item '__nonexistent_kepik_probe_path__'");
+        assert_eq!(cmdlet_fail.status.code(), Some(1));
+    }
 }
 
 /// MXC can deny a missing leaf, but rejects a missing intermediate directory
@@ -747,7 +862,7 @@ pub(super) fn plan_trusted(
     machine: Option<&super::machine::MachineAccess>,
     command: &str,
 ) -> io::Result<Plan> {
-    if command.trim().is_empty() || command.contains(' ') {
+    if command.trim().is_empty() || command.contains('\0') {
         return Err(io::Error::new(ErrorKind::InvalidInput, "Invalid command"));
     }
     let shell = find_trusted_powershell()?;

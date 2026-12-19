@@ -123,6 +123,10 @@ impl Settings {
         permissions::load_permission_settings(&self.home)
     }
 
+    pub(super) fn explicit_permission_mode(&self) -> Option<permissions::PermissionMode> {
+        permissions::load_explicit_permission_mode(&self.home)
+    }
+
     pub(super) fn set_permission_settings(
         &self,
         updated: permissions::PersistedPermissionSettings,

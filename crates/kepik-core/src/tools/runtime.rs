@@ -18,6 +18,7 @@ use super::registry::{
 use crate::cancellation::TurnCancellation;
 use crate::journal::Journal;
 use crate::provider::ToolCall;
+use crate::skills::SkillCatalog;
 use crate::tools::FsTool;
 use kepik_types::TerritoryLease;
 use serde_json::Value;
@@ -76,6 +77,12 @@ pub trait ToolHost: Send + Sync {
     /// so a child turn advertises the same `mcp_search`/`mcp_call` surface
     /// its parent has instead of a silently tool-less session.
     fn mcp_hub(&self) -> Option<Arc<super::mcp_http::McpHttpHub>> {
+        None
+    }
+
+    /// The discovered on-demand skill catalog this host serves, if any —
+    /// inherited by subagent children alongside the MCP hub.
+    fn skill_catalog(&self) -> Option<Arc<SkillCatalog>> {
         None
     }
 
@@ -200,6 +207,7 @@ pub struct RuntimeToolHost {
     active_effects: Arc<Mutex<HashMap<String, EffectLease>>>,
     process_supervisor: Option<Arc<ProcessSupervisor>>,
     mcp_hub: Option<Arc<McpHttpHub>>,
+    skills: Option<Arc<SkillCatalog>>,
     prewarmed_reads: Arc<Mutex<HashMap<String, (String, String)>>>,
     #[cfg(test)]
     post_effect_gate: Option<Arc<PostEffectGate>>,
@@ -414,6 +422,19 @@ impl RuntimeToolHost {
         approval_mode: ApprovalMode,
     ) -> Self {
         let session_id = session_id.into();
+        let skills = journal
+            .lock()
+            .ok()
+            .and_then(|j| {
+                let sessions_dir = j.session_dir().parent()?;
+                if sessions_dir.file_name() != Some(std::ffi::OsStr::new("sessions")) {
+                    return None;
+                }
+                sessions_dir.parent().map(std::path::Path::to_path_buf)
+            })
+            .map(|kepik_home| SkillCatalog::discover(&kepik_home, Some(fs.workspace_root())))
+            .filter(|catalog| !catalog.is_empty())
+            .map(Arc::new);
         Self {
             fs,
             access: WorkspaceAccess::Project,
@@ -442,6 +463,7 @@ impl RuntimeToolHost {
             active_effects: Arc::new(Mutex::new(HashMap::new())),
             process_supervisor: None,
             mcp_hub: None,
+            skills,
             prewarmed_reads: Arc::new(Mutex::new(HashMap::new())),
             reference: std::sync::Weak::new(),
             #[cfg(test)]
@@ -465,6 +487,19 @@ impl RuntimeToolHost {
     /// Returns `true` when one or more Streamable HTTP MCP servers are attached.
     pub fn has_mcp_hub(&self) -> bool {
         self.mcp_hub.is_some()
+    }
+
+    /// Attach an explicit on-demand skill catalog (e.g., inherited by a
+    /// subagent child or injected by tests). Empty catalogs leave `load_skill`
+    /// unadvertised (zero-overhead invariant).
+    pub fn with_skills(mut self, catalog: Arc<SkillCatalog>) -> Self {
+        self.skills = (!catalog.is_empty()).then_some(catalog);
+        self
+    }
+
+    /// Returns `true` when one or more on-demand skills are available.
+    pub fn has_skills(&self) -> bool {
+        self.skills.as_ref().is_some_and(|c| !c.is_empty())
     }
 
     pub fn set_reference(&mut self, reference: &Arc<ReferenceFolder>) {
@@ -849,10 +884,12 @@ impl RuntimeToolHost {
         }
         let is_configured_mcp =
             self.mcp_hub.is_some() && matches!(call.tool.as_str(), "mcp_search" | "mcp_call");
+        let is_configured_skill = self.has_skills() && call.tool == "load_skill";
         if self.read_only
             && call.tool != "read"
             && !matches!(call.tool.as_str(), "glob" | "grep" | "list_dir")
             && !is_configured_mcp
+            && !is_configured_skill
         {
             let mut result = ToolResult::rejected(
                 &call,
@@ -881,7 +918,11 @@ impl RuntimeToolHost {
                 self.persist_non_effect(&call, &mut result, "refused", identity);
                 return result;
             }
-            if call.tool != "spawn" && !is_configured_mcp && !scope.admits_name(&call.tool) {
+            if call.tool != "spawn"
+                && !is_configured_mcp
+                && !is_configured_skill
+                && !scope.admits_name(&call.tool)
+            {
                 let mut result = ToolResult::rejected(
                     &call,
                     ToolErrorKind::Constraint,
@@ -1210,6 +1251,7 @@ impl RuntimeToolHost {
             "exec" | "py" => "workspace:rw+process",
             "fetch" | "search" | "scrape" => "web:public",
             "mcp_search" | "mcp_call" => "mcp:http",
+            "load_skill" => "skills:ro",
             _ => "unknown",
         };
         // Durable effect-start boundary BEFORE any external work. If it cannot
@@ -1612,6 +1654,7 @@ impl RuntimeToolHost {
             "proc" => self.execute_proc(call).await,
             "mcp_search" => self.execute_mcp_search(call).await,
             "mcp_call" => self.execute_mcp_call(call).await,
+            "load_skill" => self.execute_load_skill(call),
             _ => ToolResult::rejected(
                 call,
                 ToolErrorKind::Constraint,
@@ -1620,6 +1663,50 @@ impl RuntimeToolHost {
                     call.tool
                 ),
             ),
+        }
+    }
+
+    fn execute_load_skill(&self, call: &ToolCallEnvelope) -> ToolResult {
+        let Some(catalog) = self.skills.as_ref().filter(|c| !c.is_empty()) else {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Constraint,
+                "no skills are configured; no effect was executed",
+            );
+        };
+        let name = match string_argument(call, "name") {
+            Ok(name) => name,
+            Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
+        };
+        match catalog.load(name) {
+            Ok(skill) => {
+                let mut text = format!(
+                    "# Skill: {}\nSource: {}\n",
+                    skill.name,
+                    skill.source.as_str()
+                );
+                if !skill.description.is_empty() {
+                    text.push_str(&format!("Description: {}\n", skill.description));
+                }
+                if !skill.instructions.is_empty() {
+                    text.push('\n');
+                    text.push_str(&skill.instructions);
+                }
+                let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+                result.meta = serde_json::json!({
+                    "name": skill.name,
+                    "description": skill.description,
+                    "source": skill.source.as_str(),
+                    "bytes": skill.instructions.len(),
+                    "read_only": true,
+                });
+                result
+            }
+            Err(error) => {
+                let mut result = ToolResult::failed(call, ToolErrorKind::Input, error);
+                result.meta = serde_json::json!({"read_only": true});
+                result
+            }
         }
     }
 
@@ -2047,14 +2134,23 @@ impl ToolHost for RuntimeToolHost {
     }
 
     fn extra_descriptors(&self) -> Vec<super::registry::ToolDescriptor> {
-        self.mcp_hub
+        let mut descriptors = self
+            .mcp_hub
             .as_ref()
             .map(|hub| hub.tool_descriptors())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(desc) = self.skills.as_ref().and_then(|s| s.tool_descriptor()) {
+            descriptors.push(desc);
+        }
+        descriptors
     }
 
     fn mcp_hub(&self) -> Option<Arc<super::mcp_http::McpHttpHub>> {
         self.mcp_hub.clone()
+    }
+
+    fn skill_catalog(&self) -> Option<Arc<SkillCatalog>> {
+        self.skills.clone()
     }
 
     fn reference_name(&self) -> Option<String> {
@@ -2452,6 +2548,21 @@ fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> 
                 if s.as_str().is_none_or(|s| s.len() > 128) {
                     return Err("mcp_search 'server' must be a string up to 128 bytes; no effect was executed".into());
                 }
+            }
+            Ok(())
+        }
+        "load_skill" => {
+            let name = string_argument(call, "name")?;
+            if name.trim().is_empty() {
+                return Err(
+                    "missing non-empty string argument 'name'; no effect was executed".into(),
+                );
+            }
+            if name.len() > crate::skills::MAX_SKILL_NAME_CHARS {
+                return Err(format!(
+                    "load_skill 'name' exceeds {} bytes; no effect was executed",
+                    crate::skills::MAX_SKILL_NAME_CHARS
+                ));
             }
             Ok(())
         }

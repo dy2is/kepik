@@ -1937,6 +1937,15 @@ impl DaemonConfig {
         self.effects_workspace.as_deref()
     }
 
+    /// Workspace root for discovering `.kepik/skills/<slug>/SKILL.md`, when
+    /// this daemon is bound to a project or staged workspace.
+    pub(crate) fn skills_workspace_root(&self) -> Option<&Path> {
+        self.project_files
+            .as_ref()
+            .map(kepik_core::FsTool::workspace_root)
+            .or(self.effects_workspace.as_deref())
+    }
+
     /// Only a staged workspace is public. Project cwd uses the paired handshake.
     pub fn effects_workspace_report(&self) -> Option<String> {
         self.effects_workspace
