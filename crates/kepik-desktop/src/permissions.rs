@@ -21,6 +21,14 @@ pub(crate) enum PermissionMode {
 impl PermissionMode {
     pub(crate) const ALL: [Self; 3] = [Self::Ask, Self::Auto, Self::FullAccess];
 
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Ask => 0,
+            Self::Auto => 1,
+            Self::FullAccess => 2,
+        }
+    }
+
     pub(crate) const fn wire_name(self) -> &'static str {
         match self {
             Self::Ask => "ask",
@@ -196,70 +204,218 @@ impl Desktop {
         self.respond_approval(gate_id, "allow");
     }
 
-    /// Compact 3-mode permission selector rendered in the composer bar.
-    /// Switches immediately with 1 click and zero double-confirmation dialogs.
-    pub(crate) fn permission_selector(&mut self, ui: &mut Ui, compact: bool) {
+    /// Sleek Material 3 Expressive 3-mode permission slider rendered in the
+    /// composer footer strip. Switches immediately with 1 click (zero
+    /// double-confirmation) and glides smoothly between modes via spring physics.
+    pub(crate) fn permission_selector(&mut self, ui: &mut Ui, compact: bool) -> Rect {
+        use crate::design::motion::{self, Spring};
+
         let t = self.theme;
-        let current = self.permissions.mode;
-        let height = 36.;
-        let pill_fill = t.raised;
+        let height = 32.;
+        let margin = 3.;
+        let gap = 2.;
+        let inner_h = height - 2. * margin;
+        let pad = if compact { 16. } else { 20. };
+        let min_seg = if compact { 42. } else { 46. };
+
+        let regular_font = type_scale::label_medium();
+        let active_font = type_scale::emphasized(regular_font.clone());
+        let labels = PermissionMode::ALL.map(|mode| {
+            if compact {
+                mode.short_label()
+            } else {
+                mode.label()
+            }
+        });
+        // Measure with the emphasized face so total track width and segment
+        // bounds stay rock-steady when switching the active mode.
+        let widths = labels.map(|label| {
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(label.into(), active_font.clone(), t.text)
+                .size()
+                .x;
+            (text_w + pad).max(min_seg)
+        });
+        let track_w = margin * 2. + widths.iter().sum::<f32>() + gap * 2.;
+        let (track_rect, _) = ui.allocate_exact_size(vec2(track_w, height), Sense::hover());
+
+        let mut segments = [Rect::NOTHING; 3];
+        let mut x = track_rect.left() + margin;
+        let top = track_rect.top() + margin;
+        for i in 0..3 {
+            segments[i] = Rect::from_min_size(pos2(x, top), vec2(widths[i], inner_h));
+            x += widths[i] + gap;
+        }
+
+        let slider_id = ui.id().with("permission-selector");
         let mut chosen = None;
+        let mut responses: [Option<Response>; 3] = [None, None, None];
+        for (i, mode) in PermissionMode::ALL.into_iter().enumerate() {
+            let response = ui.interact(segments[i], slider_id.with(i), Sense::click());
+            let enabled = response.enabled();
+            if response.clicked() && self.permissions.mode != mode {
+                chosen = Some(mode);
+            }
+            let response = if enabled {
+                response.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                response
+            };
+            let response = response.on_hover_text(mode.description());
+            responses[i] = Some(response);
+        }
 
-        Frame::NONE
-            .fill(pill_fill)
-            .corner_radius(shape::full(height))
-            .inner_margin(Margin::symmetric(3, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.;
-                    for mode in PermissionMode::ALL {
-                        let active = current == mode;
-                        let label = if compact {
-                            mode.short_label()
-                        } else {
-                            mode.label()
-                        };
-                        let font = if active {
-                            type_scale::emphasized(type_scale::label_medium())
-                        } else {
-                            type_scale::label_medium()
-                        };
-                        let text_w = ui
-                            .painter()
-                            .layout_no_wrap(label.into(), font.clone(), t.text)
-                            .size()
-                            .x;
-                        let seg_w = (text_w + if compact { 16. } else { 20. }).max(42.);
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(seg_w, height - 6.), Sense::click());
-                        let (bg, fg) = if active {
-                            if mode == PermissionMode::FullAccess {
-                                (t.tertiary_container, t.on_tertiary_container)
-                            } else {
-                                (t.accent, t.on_accent)
-                            }
-                        } else if response.hovered() {
-                            (t.primary.gamma_multiply(0.08), t.text)
-                        } else {
-                            (Color32::TRANSPARENT, t.muted)
-                        };
-                        ui.painter().rect_filled(rect, shape::full(height - 6.), bg);
-                        ui.painter()
-                            .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
-                        ui.ctx().accesskit_node_builder(response.id, |node| {
-                            node.set_label(mode.label());
-                        });
-                        if response.on_hover_text(mode.description()).clicked() && !active {
-                            chosen = Some(mode);
-                        }
-                    }
-                });
-            });
-
+        // Commit before sampling springs so reduced motion settles on the click
+        // frame and animated transitions start with zero frame latency.
         if let Some(mode) = chosen {
             self.set_session_permission_mode(mode);
         }
+
+        let current = self.permissions.mode;
+        let mut hovers = [0.; 3];
+        let mut presses = [0.; 3];
+        let mut focused = [false; 3];
+        for (i, mode) in PermissionMode::ALL.into_iter().enumerate() {
+            let r = responses[i].as_ref().expect("segment response");
+            let active = current == mode;
+            r.widget_info(|| {
+                WidgetInfo::selected(WidgetType::RadioButton, r.enabled(), active, mode.label())
+            });
+            hovers[i] = Spring::FastEffects.sample(
+                ui.ctx(),
+                r.id.with("hover"),
+                r.enabled() && r.hovered(),
+                t.motion,
+            );
+            presses[i] = motion::press(r, t.motion);
+            focused[i] = r.has_focus();
+        }
+
+        let pos = Spring::FastSpatial.sample_value(
+            ui.ctx(),
+            slider_id.with("pos"),
+            current.index() as f32,
+            t.motion,
+        );
+        let full_tone = Spring::FastEffects.sample(
+            ui.ctx(),
+            slider_id.with("full-tone"),
+            current == PermissionMode::FullAccess,
+            t.motion,
+        );
+
+        let p = ui.painter();
+        // 1. Track pill with a subtle Material 3 Expressive hairline outline.
+        p.rect(
+            track_rect,
+            shape::full(height),
+            t.container,
+            Stroke::new(1_f32, t.control_outline.gamma_multiply(0.35)),
+            StrokeKind::Inside,
+        );
+
+        let pill = sliding_pill_rect(segments, pos);
+        let pill_fill = t.accent.lerp_to_gamma(t.tertiary_container, full_tone);
+        let active_fg = t
+            .on_accent
+            .lerp_to_gamma(t.on_tertiary_container, full_tone);
+        let coverages = segments.map(|seg| segment_coverage(pill, seg));
+
+        // 2. Subtle hover/press wash on uncovered segments (behind the pill).
+        let seg_radius = shape::full(inner_h);
+        for i in 0..3 {
+            let wash = (0.08 * hovers[i]).max(0.10 * presses[i]) * (1. - coverages[i]);
+            if wash > 0.002 {
+                p.rect_filled(segments[i], seg_radius, t.text.gamma_multiply(wash));
+            }
+        }
+
+        // 3. Gliding active pill with subtle press corner morph & state wash.
+        let active_press = presses[current.index()];
+        let active_hover = hovers[current.index()];
+        let pill_radius = CornerRadius::same(
+            lerp(
+                f32::from(seg_radius)..=f32::from(shape::SMALL),
+                active_press,
+            )
+            .round() as u8,
+        );
+        p.rect_filled(pill, pill_radius, pill_fill);
+        let pill_state = (0.08 * active_hover).max(0.10 * active_press);
+        if pill_state > 0.002 {
+            p.rect_filled(pill, pill_radius, active_fg.gamma_multiply(pill_state));
+        }
+
+        // 4. Segment labels with smooth color transition as the pill sweeps by.
+        for i in 0..3 {
+            let cov = coverages[i];
+            let inactive_fg = t.muted.lerp_to_gamma(t.text, hovers[i]);
+            let fg = inactive_fg.lerp_to_gamma(active_fg, cov);
+            let font = if cov >= 0.5 {
+                active_font.clone()
+            } else {
+                regular_font.clone()
+            };
+            p.text(
+                segments[i].center(),
+                Align2::CENTER_CENTER,
+                labels[i],
+                font,
+                fg,
+            );
+            if focused[i] {
+                let ring = if cov >= 0.5 { active_fg } else { t.primary };
+                p.rect_stroke(
+                    segments[i].shrink(1.),
+                    seg_radius.saturating_sub(1),
+                    Stroke::new(2_f32, ring),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
+        track_rect
     }
+}
+
+/// Interpolate the active indicator rect across the three measured segment
+/// slots, morphing width smoothly while keeping spatial overshoot strictly
+/// inside the track's inner bounds.
+pub(crate) fn sliding_pill_rect(segments: [Rect; 3], pos: f32) -> Rect {
+    let [r0, r1, r2] = segments;
+    let (left, right) = if pos < 0. {
+        let over = (-pos).min(0.25);
+        let max_squash = (r0.width() * 0.12).min(8.);
+        (r0.left(), r0.right() - over * max_squash * 4.)
+    } else if pos <= 1. {
+        (
+            lerp(r0.left()..=r1.left(), pos),
+            lerp(r0.right()..=r1.right(), pos),
+        )
+    } else if pos <= 2. {
+        let k = pos - 1.;
+        (
+            lerp(r1.left()..=r2.left(), k),
+            lerp(r1.right()..=r2.right(), k),
+        )
+    } else {
+        let over = (pos - 2.).min(0.25);
+        let max_squash = (r2.width() * 0.12).min(8.);
+        (r2.left() + over * max_squash * 4., r2.right())
+    };
+    let left = left.clamp(r0.left(), r2.right());
+    let right = right.clamp(left, r2.right());
+    Rect::from_min_max(pos2(left, r0.top()), pos2(right, r0.bottom()))
+}
+
+fn segment_coverage(pill: Rect, seg: Rect) -> f32 {
+    let w = seg.width();
+    if w <= 0. {
+        return 0.;
+    }
+    let overlap = (pill.right().min(seg.right()) - pill.left().max(seg.left())).max(0.);
+    (overlap / w).clamp(0., 1.)
 }
 
 #[cfg(test)]
@@ -405,5 +561,126 @@ mod tests {
         assert_eq!(prefs.permission_mode, PermissionMode::Ask);
         assert_eq!(prefs.effective_access(), AccessLevel::Project);
         assert_eq!(prefs.exec_net_full, Some(false));
+    }
+
+    #[test]
+    fn sliding_pill_interpolates_across_segments_and_stays_inside_track_bounds() {
+        let segments = [
+            Rect::from_min_size(pos2(10., 4.), vec2(76., 26.)),
+            Rect::from_min_size(pos2(88., 4.), vec2(48., 26.)),
+            Rect::from_min_size(pos2(138., 4.), vec2(102., 26.)),
+        ];
+        assert_eq!(sliding_pill_rect(segments, 0.), segments[0]);
+        assert_eq!(sliding_pill_rect(segments, 1.), segments[1]);
+        assert_eq!(sliding_pill_rect(segments, 2.), segments[2]);
+
+        let mid_01 = sliding_pill_rect(segments, 0.5);
+        assert!(mid_01.left() > segments[0].left() && mid_01.left() < segments[1].left());
+        assert!(mid_01.width() > segments[1].width() && mid_01.width() < segments[0].width());
+
+        let mid_12 = sliding_pill_rect(segments, 1.5);
+        assert!(mid_12.left() > segments[1].left() && mid_12.left() < segments[2].left());
+        assert!(mid_12.width() > segments[1].width() && mid_12.width() < segments[2].width());
+
+        for over in [-0.15, -0.5, 2.15, 2.5] {
+            let pill = sliding_pill_rect(segments, over);
+            assert!(pill.left() >= segments[0].left(), "over={over}: {pill:?}");
+            assert!(pill.right() <= segments[2].right(), "over={over}: {pill:?}");
+            assert!(pill.width() >= 40., "over={over}: {pill:?}");
+        }
+    }
+
+    #[test]
+    fn permission_slider_animates_smoothly_and_snaps_with_reduced_motion() {
+        for motion in [true, false] {
+            let ctx = egui::Context::default();
+            crate::design::fonts(&ctx);
+            let (bridge, _peer) = fixture::pair();
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = Desktop::with_bridge(
+                &ctx,
+                dir.path().to_path_buf(),
+                bridge,
+                Preferences::default(),
+            );
+            app.online = true;
+            app.session = "chat-motion".into();
+            app.theme.motion = motion;
+
+            let theme = app.theme;
+            let render = |app: &mut Desktop, time: f64, click: Option<Pos2>| {
+                let mut input = RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 120.))),
+                    ..Default::default()
+                };
+                if let Some(pos) = click {
+                    input.events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        input.events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let mut track = Rect::NOTHING;
+                let out = ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        track = app.permission_selector(ui, false);
+                    });
+                });
+                let text_center = |label: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.job.text == label => {
+                                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                            }
+                            _ => None,
+                        })
+                        .expect("permission segment label")
+                };
+                // Active pill is the opaque inner filled rect (`height == 26.`).
+                let pill = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Rect(r)
+                            if (r.rect.height() - 26.).abs() < 0.5 && r.fill.a() == 255 =>
+                        {
+                            Some((r.rect, r.fill))
+                        }
+                        _ => None,
+                    })
+                    .expect("sliding permission pill");
+                (track, pill, text_center(PermissionMode::FullAccess.label()))
+            };
+
+            let (track_auto, (pill_auto, fill_auto), full_pos) = render(&mut app, 0., None);
+            assert_eq!(fill_auto, theme.accent);
+
+            let (track_click, (pill_click, _), _) = render(&mut app, 0.10, Some(full_pos));
+            assert_eq!(app.permissions.mode, PermissionMode::FullAccess);
+            assert_eq!(track_click.width(), track_auto.width());
+
+            let (_, (pill_mid, _), _) = render(&mut app, 0.145, None);
+            let (track_end, (pill_end, fill_end), _) = render(&mut app, 1.0, None);
+            assert_eq!(track_end.width(), track_auto.width());
+            assert_eq!(fill_end, theme.tertiary_container);
+            assert!(pill_end.center().x > pill_auto.center().x);
+
+            if motion {
+                assert!(
+                    pill_click.center().x < pill_mid.center().x
+                        && pill_mid.center().x < pill_end.center().x,
+                    "expected smooth glide: click={pill_click:?} mid={pill_mid:?} end={pill_end:?}"
+                );
+            } else {
+                assert_eq!(pill_click, pill_end);
+                assert_eq!(pill_mid, pill_end);
+            }
+        }
     }
 }

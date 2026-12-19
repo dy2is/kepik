@@ -97,6 +97,33 @@ impl Theme {
 pub fn hex(s: &str) -> Color32 {
     Color32::from_hex(s).expect("known palette")
 }
+
+/// Subtle Material 3 elevation shadow tuned for light and dark surfaces.
+pub fn elevation_shadow(t: Theme, level: u8, alpha: f32) -> Shadow {
+    let base = if t.dark { 0.44 } else { 0.16 };
+    let color = Color32::BLACK.gamma_multiply(base * alpha.clamp(0., 1.));
+    match level {
+        0 => Shadow::NONE,
+        1 => Shadow {
+            offset: [0, 2],
+            blur: 6,
+            spread: 0,
+            color,
+        },
+        2 => Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color,
+        },
+        _ => Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color,
+        },
+    }
+}
 #[path = "design/type.rs"]
 mod typefaces;
 use typefaces::typography;
@@ -223,7 +250,7 @@ pub fn control(
         );
     } else {
         let font = match kind {
-            Kind::Plain => FontId::proportional(15.),
+            Kind::Plain => type_scale::label_large(),
             _ if size.y >= 52. => type_scale::emphasized(type_scale::title_medium()),
             _ => type_scale::emphasized(type_scale::label_large()),
         };

@@ -1,4 +1,4 @@
-use super::parse::parse;
+use super::parse::{is_safe_http_url, parse};
 use super::*;
 
 fn parse_answer(source: &str) -> Vec<Block> {
@@ -10,6 +10,13 @@ fn text(block: &Block) -> &LayoutJob {
         panic!("expected a text block")
     };
     job
+}
+
+fn links(block: &Block) -> &[LinkSpan] {
+    let Body::Text { links, .. } = &block.body else {
+        panic!("expected a text block")
+    };
+    links
 }
 
 #[test]
@@ -93,26 +100,39 @@ fn table_keeps_alignment_inline_styles_and_escaped_pipes() {
         table.columns,
         [Alignment::Left, Alignment::Center, Alignment::Right]
     );
-    assert_eq!(table.rows[0][0].text, "File");
-    assert_eq!(table.rows[1][0].text, "a|b");
-    assert_eq!(table.rows[1][1].text, "ok");
-    let strong = &table.rows[1][1].sections[0].format;
+    assert_eq!(table.rows[0][0].job.text, "File");
+    assert_eq!(table.rows[1][0].job.text, "a|b");
+    assert_eq!(table.rows[1][1].job.text, "ok");
+    let strong = &table.rows[1][1].job.sections[0].format;
     assert_eq!(strong.font_id, crate::design::bold(14.));
     assert_eq!(strong.line_height, Some(20.));
     assert_eq!(
-        table.rows[0][0].sections[0].format.font_id,
+        table.rows[0][0].job.sections[0].format.font_id,
         ty::title_small()
     );
     assert_eq!(text(&blocks[1]).text, "next");
 }
 
 #[test]
-fn links_images_and_html_are_plain_selectable_text() {
-    let blocks = parse_answer("[docs](https://example.test/) ![alt](file:///missing) <b>literal</b> <https://example.test/>");
+fn safe_http_links_omit_raw_url_suffix_and_non_http_schemes_stay_inert() {
+    assert!(is_safe_http_url("https://example.test/path?q=1"));
+    assert!(is_safe_http_url("http://localhost:8080"));
+    assert!(!is_safe_http_url("file:///missing"));
+    assert!(!is_safe_http_url("javascript:alert(1)"));
+    assert!(!is_safe_http_url("data:text/html,hi"));
+    assert!(!is_safe_http_url("https://"));
+
+    let blocks = parse_answer(
+        "[docs](https://example.test/) ![alt](file:///missing) [bad](javascript:alert(1)) <b>literal</b> <https://example.test/>",
+    );
     assert_eq!(
         text(&blocks[0]).text,
-        "docs (https://example.test/) alt (file:///missing) <b>literal</b> https://example.test/"
+        "docs alt (file:///missing) bad (javascript:alert(1)) <b>literal</b> https://example.test/"
     );
+    let link_spans = links(&blocks[0]);
+    assert_eq!(link_spans.len(), 2);
+    assert_eq!(link_spans[0].url, "https://example.test/");
+    assert_eq!(link_spans[1].url, "https://example.test/");
 }
 
 #[test]
@@ -133,12 +153,17 @@ fn frame_cache_tracks_stream_and_palette_and_expires_unused_content() {
     assert!(!Arc::ptr_eq(&a, &cache.get(("**a", first))));
 }
 
-fn click_markdown(markdown: &str, pos: egui::Pos2) -> Vec<egui::OutputCommand> {
+fn interact_markdown(markdown: &str, pos: egui::Pos2) -> (Vec<egui::OutputCommand>, CursorIcon) {
     let ctx = egui::Context::default();
     crate::design::fonts(&ctx);
     let theme = Theme::new(Color32::BLUE, false, false);
     let mut commands = Vec::new();
-    for pressed in [None, Some(true), Some(false)] {
+    let mut hover_cursor = CursorIcon::Default;
+    // Frame 0 establishes widget rects; subsequent frames observe hover and click.
+    for (step, pressed) in [None, None, Some(true), Some(false)]
+        .into_iter()
+        .enumerate()
+    {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -160,18 +185,152 @@ fn click_markdown(markdown: &str, pos: egui::Pos2) -> Vec<egui::OutputCommand> {
                 answer(ui, theme, markdown);
             });
         });
+        if step == 1 {
+            hover_cursor = output.platform_output.cursor_icon;
+        }
         commands.extend(output.platform_output.commands);
     }
-    commands
+    (commands, hover_cursor)
 }
 
 #[test]
-fn copy_preserves_long_lines_and_clicking_link_has_no_side_effects() {
+fn copy_preserves_long_lines_and_http_links_open_on_click() {
     let source = format!("    {}\n  tail  \n", "long".repeat(90));
-    let copied = click_markdown(&format!("~~~text\n{source}~~~"), egui::pos2(248., 36.));
-    assert!(matches!(copied.as_slice(), [egui::OutputCommand::CopyText(text)] if *text==source));
-    let clicked = click_markdown("[example](https://example.test/)", egui::pos2(24., 20.));
-    assert!(clicked.is_empty());
+    let (copied, _) = interact_markdown(&format!("~~~text\n{source}~~~"), egui::pos2(248., 36.));
+    assert!(matches!(copied.as_slice(), [egui::OutputCommand::CopyText(text)] if *text == source));
+
+    let (clicked, cursor) =
+        interact_markdown("[example](https://example.test/)", egui::pos2(24., 20.));
+    assert_eq!(cursor, CursorIcon::PointingHand);
+    assert!(matches!(
+        clicked.as_slice(),
+        [egui::OutputCommand::OpenUrl(open)] if open.url == "https://example.test/" && open.new_tab
+    ));
+
+    let (outside, outside_cursor) = interact_markdown(
+        "prefix text here [example](https://example.test/)",
+        egui::pos2(20., 20.),
+    );
+    assert_eq!(outside_cursor, CursorIcon::Text);
+    assert!(outside.is_empty());
+
+    let (unsafe_js, js_cursor) =
+        interact_markdown("[bad](javascript:alert(1))", egui::pos2(20., 20.));
+    assert_eq!(js_cursor, CursorIcon::Text);
+    assert!(unsafe_js.is_empty());
+
+    let (unsafe_file, file_cursor) =
+        interact_markdown("[local](file:///etc/passwd)", egui::pos2(20., 20.));
+    assert_eq!(file_cursor, CursorIcon::Text);
+    assert!(unsafe_file.is_empty());
+}
+
+#[test]
+fn long_code_block_scrolls_horizontally_without_wrapping() {
+    let ctx = egui::Context::default();
+    crate::design::fonts(&ctx);
+    let theme = Theme::new(Color32::BLUE, false, false);
+    let long_line = format!("let value = \"{}\";", "abcdefghij".repeat(25));
+    let markdown = format!("~~~rust\n{long_line}\n~~~");
+    let render = |wheel: bool| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(320., 360.),
+            )),
+            ..Default::default()
+        };
+        input
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(100., 80.)));
+        if wheel {
+            input.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(-40., 0.),
+                modifiers: Default::default(),
+            });
+        }
+        let mut bounds = Rect::NOTHING;
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                answer(ui, theme, &markdown);
+                bounds = ui.min_rect();
+            });
+        });
+        assert!(bounds.right() <= 320.);
+        let header = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "rust" => Some(t.pos),
+                _ => None,
+            })
+            .unwrap();
+        let body = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == long_line => {
+                    assert_eq!(t.galley.rows.len(), 1);
+                    assert!(t.galley.size().x > 320.);
+                    Some(t.pos)
+                }
+                _ => None,
+            })
+            .unwrap();
+        (header, body)
+    };
+    let initial = render(false);
+    render(true);
+    let scrolled = render(false);
+    assert_eq!(scrolled.0, initial.0);
+    assert!(scrolled.1.x < initial.1.x);
+}
+
+#[test]
+fn highlight_code_tints_tokens_across_languages_and_unicode() {
+    let theme = Theme::new(Color32::BLUE, false, false);
+
+    let rust =
+        "fn main<'a>(x: &'a str) { // 💡\n    let n = 42;\n    let ok = true;\n    \"hi\";\n}";
+    let rust_job = highlight_code(rust, "rust", theme);
+    assert_eq!(rust_job.text, rust);
+    assert_eq!(rust_job.wrap.max_width, f32::INFINITY);
+    let color_of = |job: &LayoutJob, needle: &str| {
+        let start = job.text.find(needle).unwrap();
+        job.sections
+            .iter()
+            .find(|s| s.byte_range.contains(&start))
+            .unwrap()
+            .format
+            .color
+    };
+    assert_eq!(color_of(&rust_job, "fn"), theme.primary);
+    assert_eq!(color_of(&rust_job, "let"), theme.primary);
+    assert_eq!(color_of(&rust_job, "// 💡"), theme.muted);
+    assert_eq!(color_of(&rust_job, "42"), theme.secondary);
+    assert_eq!(color_of(&rust_job, "true"), theme.secondary);
+    assert_eq!(color_of(&rust_job, "\"hi\""), theme.tertiary);
+    assert_eq!(color_of(&rust_job, "str)"), theme.text);
+
+    let json = "{\"name\": \"kepik\", \"count\": 3, \"active\": false}";
+    let json_job = highlight_code(json, "json", theme);
+    assert_eq!(color_of(&json_job, "\"name\""), theme.secondary);
+    assert_eq!(color_of(&json_job, "\"kepik\""), theme.tertiary);
+    assert_eq!(color_of(&json_job, "3"), theme.secondary);
+    assert_eq!(color_of(&json_job, "false"), theme.secondary);
+
+    let sql = "-- query\nSELECT id FROM items WHERE active = 1;";
+    let sql_job = highlight_code(sql, "sql", theme);
+    assert_eq!(color_of(&sql_job, "-- query"), theme.muted);
+    assert_eq!(color_of(&sql_job, "SELECT"), theme.primary);
+    assert_eq!(color_of(&sql_job, "1"), theme.secondary);
+
+    let py = "# note\ndef run():\n    return 'ok'";
+    let py_job = highlight_code(py, "python", theme);
+    assert_eq!(color_of(&py_job, "# note"), theme.muted);
+    assert_eq!(color_of(&py_job, "def"), theme.primary);
+    assert_eq!(color_of(&py_job, "'ok'"), theme.tertiary);
 }
 
 #[test]

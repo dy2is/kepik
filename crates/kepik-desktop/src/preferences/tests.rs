@@ -623,3 +623,78 @@ fn language_segment_and_send_toggle_respond_to_clicks_in_a_narrow_panel() {
     assert_eq!(language, Language::French);
     assert!(ctrl_enter);
 }
+
+#[test]
+fn steps_per_turn_stepper_increments_and_decrements_within_bounds() {
+    use egui::accesskit::{Action, ActionRequest};
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    design::fonts(&ctx);
+    let (bridge, _peer) = bridge::fixture::pair();
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    app.theme.motion = false;
+    app.accounts.info = json!({"steps": 50});
+
+    let run = |app: &mut Desktop, action_target: Option<egui::accesskit::NodeId>| {
+        let mut input = RawInput::default();
+        if let Some(target) = action_target {
+            input
+                .events
+                .push(Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                }));
+        }
+        ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.);
+                app.turn_budget(ui);
+            });
+        })
+    };
+
+    let out = run(&mut app, None);
+    let find = |out: &FullOutput, label: &str| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some(label)).then_some(*id))
+    };
+    let has_text = |out: &FullOutput, text: &str| {
+        out.shapes.iter().any(|s| match &s.shape {
+            Shape::Text(t) => t.galley.job.text == text,
+            _ => false,
+        })
+    };
+    assert!(has_text(&out, "50"));
+    let plus = find(&out, tr("Increase steps")).expect("Increase steps button");
+    run(&mut app, Some(plus));
+    let out = run(&mut app, None);
+    assert!(has_text(&out, "55"));
+
+    let minus = find(&out, tr("Decrease steps")).expect("Decrease steps button");
+    run(&mut app, Some(minus));
+    let out = run(&mut app, None);
+    assert!(has_text(&out, "50"));
+
+    // Lower bound clamps at MIN_STEPS (1).
+    app.accounts.info = json!({"steps": MIN_STEPS});
+    let out = run(&mut app, None);
+    let minus_low = find(&out, tr("Decrease steps")).expect("Decrease button at min");
+    run(&mut app, Some(minus_low));
+    let out = run(&mut app, None);
+    assert!(has_text(&out, &MIN_STEPS.to_string()));
+
+    // Upper bound clamps at MAX_STEPS (500).
+    app.accounts.info = json!({"steps": MAX_STEPS});
+    let out = run(&mut app, None);
+    let plus_high = find(&out, tr("Increase steps")).expect("Increase button at max");
+    run(&mut app, Some(plus_high));
+    let out = run(&mut app, None);
+    assert!(has_text(&out, &MAX_STEPS.to_string()));
+}

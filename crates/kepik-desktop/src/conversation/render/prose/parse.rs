@@ -1,26 +1,49 @@
-//! CommonMark + GFM, projected into inert text and bounded layout primitives.
-//! No HTML interpretation, resource requests, clickable URIs or executable tasks.
-use super::{ty, Block, Body, Palette, Table};
+//! CommonMark + GFM, projected into bounded layout primitives and safe HTTP(S) links.
+//! No HTML interpretation, resource requests, arbitrary URI schemes or executable tasks.
+use super::{ty, Block, Body, Cell, LinkSpan, Palette, Table};
 use crate::design::bold;
 use egui::{text::LayoutJob, FontId, Stroke, TextFormat};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::mem::take;
 
+struct ActiveLink {
+    byte_start: usize,
+    char_start: usize,
+    url: String,
+    clickable: bool,
+}
+
 #[derive(Default)]
 struct Reader {
     blocks: Vec<Block>,
     job: LayoutJob,
+    links: Vec<LinkSpan>,
     lists: Vec<Option<u64>>,
     quotes: usize,
     heading: usize,
     strong: usize,
     emphasis: usize,
     strike: usize,
-    links: Vec<(usize, String)>,
+    active_links: Vec<ActiveLink>,
     marker: Option<String>,
     header: bool,
     table: Table,
     code: Option<(String, String)>,
+}
+
+pub(super) fn is_safe_http_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let rest = if let Some(prefix) = url.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")) {
+        &url[prefix.len()..]
+    } else if let Some(prefix) = url.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")) {
+        &url[prefix.len()..]
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
 }
 
 impl Reader {
@@ -35,10 +58,14 @@ impl Reader {
     fn flush(&mut self) {
         if !self.job.text.is_empty() {
             let job = take(&mut self.job);
+            let links = take(&mut self.links);
             self.push(Body::Text {
                 job,
+                links,
                 heading: self.heading > 0,
             });
+        } else {
+            self.links.clear();
         }
     }
 
@@ -54,11 +81,8 @@ impl Reader {
             _ if !self.table.rows.is_empty() => (ty::body_medium(), 20.),
             _ => (ty::body_large(), 24.),
         };
-        let color = if self.links.is_empty() {
-            p.text
-        } else {
-            p.primary
-        };
+        let clickable = self.active_links.iter().any(|link| link.clickable);
+        let color = if clickable { p.primary } else { p.text };
         let format = TextFormat {
             font_id: if mono {
                 FontId::monospace((font.size - 1.).max(14.))
@@ -127,32 +151,59 @@ impl Reader {
             Start(Tag::Strong) => self.strong += 1,
             Start(Tag::Emphasis) => self.emphasis += 1,
             Start(Tag::Strikethrough) => self.strike += 1,
-            Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                self.links
-                    .push((self.job.text.len(), dest_url.into_string()));
+            Start(Tag::Link { dest_url, .. }) => {
+                let url = dest_url.into_string();
+                let clickable = is_safe_http_url(&url);
+                self.active_links.push(ActiveLink {
+                    byte_start: self.job.text.len(),
+                    char_start: self.job.text.chars().count(),
+                    url,
+                    clickable,
+                });
+            }
+            Start(Tag::Image { dest_url, .. }) => {
+                self.active_links.push(ActiveLink {
+                    byte_start: self.job.text.len(),
+                    char_start: self.job.text.chars().count(),
+                    url: dest_url.into_string(),
+                    clickable: false,
+                });
             }
             End(TagEnd::Strong) => self.strong -= 1,
             End(TagEnd::Emphasis) => self.emphasis -= 1,
             End(TagEnd::Strikethrough) => self.strike -= 1,
             End(TagEnd::Link | TagEnd::Image) => {
-                if let Some((start, url)) = self.links.pop() {
-                    let label = &self.job.text[start..];
-                    if label != url && !url.is_empty() {
-                        let dest = if label.is_empty() {
-                            url
-                        } else {
-                            format!(" ({url})")
-                        };
-                        self.job.append(
-                            &dest,
-                            0.,
-                            TextFormat {
-                                font_id: ty::body_medium(),
-                                color: p.muted,
-                                line_height: Some(20.),
-                                ..Default::default()
-                            },
-                        );
+                if let Some(link) = self.active_links.pop() {
+                    if link.clickable {
+                        if self.job.text[link.byte_start..].is_empty() {
+                            self.append(p, &link.url, false);
+                        }
+                        let char_end = self.job.text.chars().count();
+                        if char_end > link.char_start {
+                            self.links.push(LinkSpan {
+                                chars: link.char_start..char_end,
+                                url: link.url,
+                            });
+                        }
+                    } else {
+                        let label = &self.job.text[link.byte_start..];
+                        if label != link.url && !link.url.is_empty() {
+                            let dest = if label.is_empty() {
+                                link.url
+                            } else {
+                                format!(" ({})", link.url)
+                            };
+                            self.job.append(
+                                &dest,
+                                0.,
+                                TextFormat {
+                                    font_id: ty::body_medium(),
+                                    color: p.muted,
+                                    line_height: Some(20.),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -176,7 +227,10 @@ impl Reader {
             }
             End(TagEnd::TableCell) => {
                 if let Some(row) = self.table.rows.last_mut() {
-                    row.push(take(&mut self.job));
+                    row.push(Cell {
+                        job: take(&mut self.job),
+                        links: take(&mut self.links),
+                    });
                 }
             }
             End(TagEnd::TableHead) => self.header = false,

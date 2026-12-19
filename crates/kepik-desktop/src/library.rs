@@ -104,6 +104,7 @@ pub(super) struct Library {
     marks: Marks,
     index: Index,
     filter: Filter,
+    sidebar_query: String,
     recent: Arc<[Row]>,
     results: Arc<[Row]>,
     generation: u64,

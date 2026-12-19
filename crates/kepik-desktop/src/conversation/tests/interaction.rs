@@ -934,3 +934,239 @@ fn context_notice_keeps_technical_detail_collapsed_and_copies_it_exactly() {
         .iter()
         .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == raw)));
 }
+
+#[test]
+fn completed_tool_burst_collapses_into_summary_pill_and_expands_per_group() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    for i in 0..4 {
+        let call_id = format!("r{i}");
+        send(
+            &mut c,
+            "tool",
+            json!({"call_id":call_id,"tool":"read","arguments":{"path":format!("src/file_{i}.rs")}}),
+        );
+        send(
+            &mut c,
+            "result",
+            json!({"call_id":call_id,"tool":"read","status":"succeeded","executed":true}),
+        );
+    }
+    for i in 0..2 {
+        let call_id = format!("e{i}");
+        send(
+            &mut c,
+            "tool",
+            json!({"call_id":call_id,"tool":"exec","arguments":{"cmd":format!("echo step{i}")}}),
+        );
+        send(
+            &mut c,
+            "result",
+            json!({"call_id":call_id,"tool":"exec","status":"succeeded","executed":true}),
+        );
+    }
+    send(&mut c, "assistant", json!({"text":"Middle"}));
+    send(
+        &mut c,
+        "tool",
+        json!({"call_id":"s1","tool":"grep","arguments":{"pattern":"needle"}}),
+    );
+    send(
+        &mut c,
+        "result",
+        json!({"call_id":"s1","tool":"grep","status":"succeeded","executed":true}),
+    );
+    send(
+        &mut c,
+        "tool",
+        json!({"call_id":"w1","tool":"edit","arguments":{"path":"src/lib.rs"}}),
+    );
+    send(
+        &mut c,
+        "result",
+        json!({"call_id":"w1","tool":"edit","status":"succeeded","executed":true}),
+    );
+    send(
+        &mut c,
+        "result",
+        json!({"call_id":"bad","tool":"exec","status":"failed","executed":true,"arguments":{"cmd":"false"}}),
+    );
+    send(
+        &mut c,
+        "tool",
+        json!({"call_id":"live","tool":"exec","arguments":{"cmd":"cargo test"}}),
+    );
+
+    let burst_one = format!(
+        "6 {} · 4 {}, 2 {}",
+        crate::tr("steps"),
+        crate::tr("reads"),
+        crate::tr("commands")
+    );
+    let burst_two = format!(
+        "2 {} · 1 {}, 1 {}",
+        crate::tr("steps"),
+        crate::tr("search"),
+        crate::tr("edit")
+    );
+
+    let render = |c: &mut Conversation, time: f64, click: Option<bool>, pointer: Pos2| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 1600.))),
+            time: Some(time),
+            events: vec![Event::PointerMoved(pointer)],
+            ..Default::default()
+        };
+        if let Some(pressed) = click {
+            input.events.push(Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| c.show(ui, &theme, true));
+        })
+    };
+
+    render(&mut c, 0., None, Pos2::ZERO);
+    let collapsed = render(&mut c, 0.1, None, Pos2::ZERO);
+    assert!(center(&collapsed, &burst_one).is_some());
+    assert!(center(&collapsed, &burst_two).is_some());
+    // Individual rows inside collapsed bursts are hidden, while failed & pending remain visible.
+    assert!(painted(&collapsed, "src/file_0.rs").is_none());
+    assert!(painted(&collapsed, "src/lib.rs").is_none());
+    assert!(painted(&collapsed, crate::tr("Failed")).is_some());
+    assert!(painted(&collapsed, crate::tr("Running")).is_some());
+
+    // Expand only the first burst.
+    let pill = center(&collapsed, &burst_one).unwrap();
+    render(&mut c, 0.2, Some(true), pill);
+    render(&mut c, 0.3, Some(false), pill);
+    let expanded = render(&mut c, 0.4, None, Pos2::ZERO);
+    assert!(painted(&expanded, "src/file_0.rs").is_some());
+    assert!(painted(&expanded, "src/lib.rs").is_none());
+
+    // Individual tool row inside the expanded burst still supports click-to-expand.
+    let row_pos = center(&expanded, "src/file_0.rs").unwrap();
+    render(&mut c, 0.5, Some(true), row_pos);
+    render(&mut c, 0.6, Some(false), row_pos);
+    let row_open = render(&mut c, 0.7, None, Pos2::ZERO);
+    assert!(painted(&row_open, crate::tr("No output was supplied.")).is_some());
+
+    // Collapse the first burst again.
+    let pill_again = center(&row_open, &burst_one).unwrap();
+    render(&mut c, 0.8, Some(true), pill_again);
+    render(&mut c, 0.9, Some(false), pill_again);
+    let recollapsed = render(&mut c, 1.0, None, Pos2::ZERO);
+    assert!(painted(&recollapsed, "src/file_0.rs").is_none());
+
+    // With expand_tools enabled, bursts are dissolved.
+    c.configure(false, false, true);
+    let all_open = render(&mut c, 1.1, None, Pos2::ZERO);
+    assert!(center(&all_open, &burst_one).is_none());
+    assert!(painted(&all_open, "src/file_0.rs").is_some());
+    assert!(painted(&all_open, "src/lib.rs").is_some());
+}
+
+#[test]
+fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
+    let ctx = context();
+    let mut c = attached();
+    let long_scope =
+        "/very/long/workspace/directory/tree/with/many/segments/src/target_module_file.rs";
+    send(
+        &mut c,
+        "ask_request",
+        json!({
+            "gate_id": "g1",
+            "kind": "edit",
+            "description": "Allow edit outside sandbox?",
+            "scope_key": "edit:file",
+            "scope_label": long_scope
+        }),
+    );
+    let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+
+    for width in [280., 540.] {
+        let mut bounds = Rect::NOTHING;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let max = ui.max_rect();
+                    c.show(ui, &theme, true);
+                    bounds = ui.min_rect();
+                    assert!(
+                        bounds.right() <= max.right() + 1.,
+                        "overflow at width {width}: {bounds:?} vs {max:?}"
+                    );
+                });
+            },
+        );
+        // Verify Switch to Full access uses Full access tertiary_container styling & 40pt height.
+        let full_text = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == crate::tr("Switch to Full access") => {
+                    Some(t)
+                }
+                _ => None,
+            })
+            .expect("Switch to Full access button text");
+        assert_eq!(
+            full_text.galley.job.sections[0].format.color,
+            theme.on_tertiary_container
+        );
+        let full_center = full_text.pos + full_text.galley.size() * 0.5;
+        let has_tertiary_bg = out.shapes.iter().any(|s| match &s.shape {
+            Shape::Rect(r) => {
+                r.fill == theme.tertiary_container
+                    && r.rect.contains(full_center)
+                    && (r.rect.height() - 40.).abs() < 0.5
+            }
+            _ => false,
+        });
+        assert!(has_tertiary_bg, "expected 40pt tertiary_container pill");
+    }
+
+    // Clicking Switch to Full access dispatches SwitchFullAccessAndApprove.
+    let out = show(&ctx, &mut c, 0.1, false, None);
+    let full_pos = center(&out, crate::tr("Switch to Full access")).unwrap();
+    let mut action = None;
+    for pressed in [true, false] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 400.))),
+            events: vec![
+                Event::PointerMoved(full_pos),
+                Event::PointerButton {
+                    pos: full_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(a) = c.show(ui, &theme, true) {
+                    action = Some(a);
+                }
+            });
+        });
+    }
+    assert_eq!(
+        action,
+        Some(super::MessageAction::SwitchFullAccessAndApprove {
+            gate_id: "g1".to_owned(),
+        })
+    );
+}

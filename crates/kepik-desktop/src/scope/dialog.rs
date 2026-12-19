@@ -38,10 +38,7 @@ impl Desktop {
     pub(crate) fn folder_actions(&mut self, ui: &mut Ui) {
         let t = self.theme;
         if self.importing.is_some() {
-            if t.motion {
-                ui.spinner();
-            }
-            ui.label(tr("Copying attachments…"));
+            design::motion::waiting(ui, t, tr("Copying attachments…"));
             return;
         }
         let project = self.explicit_project().is_some();

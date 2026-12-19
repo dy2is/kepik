@@ -74,6 +74,12 @@ pub mod type_scale {
     pub fn label_small() -> FontId {
         medium(11.)
     }
+    pub fn code_medium() -> FontId {
+        FontId::monospace(14.)
+    }
+    pub fn code_small() -> FontId {
+        FontId::monospace(12.)
+    }
 
     pub fn emphasized(face: FontId) -> FontId {
         if face.size >= 24. {
@@ -94,8 +100,7 @@ pub(super) fn typography(ctx: &Context) {
         s.text_styles.insert(TextStyle::Button, label_large());
         s.text_styles
             .insert(TextStyle::Heading, emphasized(headline_small()));
-        s.text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(14.));
+        s.text_styles.insert(TextStyle::Monospace, code_medium());
     });
 }
 pub fn fonts(ctx: &Context) {

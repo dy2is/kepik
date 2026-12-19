@@ -125,7 +125,7 @@ impl Desktop {
         let (_, area) = ui.allocate_space(vec2(ui.available_width(), 56.));
         let r = area.shrink2(vec2(side, 0.));
         let radius = shape::full(r.height());
-        ui.painter().rect_filled(r, radius, t.raised);
+        ui.painter().rect_filled(r, radius, t.high);
         if focused {
             ui.painter()
                 .rect_stroke(r, radius, Stroke::new(2_f32, t.primary), StrokeKind::Inside);
@@ -241,11 +241,12 @@ impl Desktop {
                 menu_width,
             );
             let popup = Popup::menu(&menu).frame(
-                Frame::popup(ui.style())
+                Frame::NONE
                     .fill(t.raised)
                     .inner_margin(6)
                     .corner_radius(shape::LARGE)
-                    .stroke(Stroke::NONE),
+                    .stroke(Stroke::new(1_f32, t.outline))
+                    .shadow(design::elevation_shadow(t, 2, 1.)),
             );
             popup.show(|ui| {
                 ui.set_width(264.);

@@ -548,3 +548,349 @@ fn a_history_result_with_a_project_only_proposes_access() {
     assert!(app.panel == Some(Panel::History));
     assert!(peer.next().is_none());
 }
+
+#[test]
+fn inline_sidebar_search_filters_live_and_restores_all_items_when_cleared() {
+    let (ctx, mut app, mut peer) = desktop();
+    let prefs = tempfile::tempdir().unwrap();
+    app.library
+        .load_marks(Some(prefs.path().join("desktop.json")));
+    ctx.enable_accesskit();
+    app.theme.motion = false;
+    app.library.marks.apply("s3", Change::Pin(true)).unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let older_ms = now_ms - 45 * 86_400_000;
+    app.library.publish(
+        &Request::default(),
+        &json!({
+            "sessions": [
+                {"session_id": "s0", "title": "Alpha notes", "cwd": null, "updated_at_ms": now_ms},
+                {"session_id": "s1", "title": "Budget review", "cwd": "/fixtures/Atlas", "updated_at_ms": older_ms},
+                {"session_id": "s2", "title": "Daily standup", "cwd": null, "snippet": "Discussing deployment checklist", "updated_at_ms": now_ms - 1000},
+                {"session_id": "s3", "title": "Pinned topic", "cwd": null, "updated_at_ms": older_ms - 1000}
+            ],
+            "next_offset": null,
+            "total": 4,
+            "snapshot": "fixture"
+        }),
+    );
+
+    let frame = |app: &mut Desktop, events: Vec<Event>| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 640.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                SidePanel::left("test-sidebar")
+                    .resizable(false)
+                    .exact_width(300.)
+                    .show(ctx, |ui| app.sidebar(ui));
+            },
+        )
+    };
+    let find_node = |out: &FullOutput, prefix: &str| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                n.label()
+                    .filter(|s| s.starts_with(prefix))
+                    .and_then(|_| n.bounds())
+            })
+    };
+    let has_text = |out: &FullOutput, needle: &str| {
+        fn visit(shape: &Shape, needle: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.job.text.contains(needle),
+                Shape::Vec(items) => items.iter().any(|s| visit(s, needle)),
+                _ => false,
+            }
+        }
+        out.shapes.iter().any(|s| visit(&s.shape, needle))
+    };
+    let click = |app: &mut Desktop, rect: accesskit::Rect| {
+        let pos = pos2(
+            (rect.x0 + rect.x1) as f32 * 0.5,
+            (rect.y0 + rect.y1) as f32 * 0.5,
+        );
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    };
+
+    frame(&mut app, vec![]);
+    let initial = frame(&mut app, vec![]);
+    assert!(app.panel.is_none() && peer.next().is_none());
+    for title in [
+        "Alpha notes",
+        "Budget review",
+        "Daily standup",
+        "Pinned topic",
+    ] {
+        assert!(has_text(&initial, title), "missing {title}");
+    }
+    assert!(has_text(&initial, tr("Pinned")));
+    assert!(has_text(&initial, tr("Today")));
+
+    // Focus the inline search input and filter by folder name (case-insensitive).
+    let search_bounds = find_node(&initial, tr("Search conversations")).expect("search input");
+    click(&mut app, search_bounds);
+    frame(&mut app, vec![Event::Text("atlas".into())]);
+    let after_folder = frame(&mut app, vec![]);
+    assert_eq!(app.library.sidebar_query, "atlas");
+    assert!(app.panel.is_none() && peer.next().is_none());
+    assert!(has_text(&after_folder, "Budget review"));
+    assert!(!has_text(&after_folder, "Alpha notes"));
+    assert!(!has_text(&after_folder, "Daily standup"));
+
+    // Clear via the trailing x button -> restores all conversations.
+    let clear_bounds = find_node(&after_folder, tr("Clear search")).expect("clear button");
+    click(&mut app, clear_bounds);
+    let restored = frame(&mut app, vec![]);
+    assert!(app.library.sidebar_query.is_empty());
+    assert!(app.panel.is_none() && peer.next().is_none());
+    for title in [
+        "Alpha notes",
+        "Budget review",
+        "Daily standup",
+        "Pinned topic",
+    ] {
+        assert!(has_text(&restored, title), "missing restored {title}");
+    }
+
+    // Filter by snippet and verify empty state, then clear + yield focus with Escape.
+    let after_snippet = frame(&mut app, vec![Event::Text("deployment".into())]);
+    assert!(has_text(&after_snippet, "Daily standup"));
+    assert!(!has_text(&after_snippet, "Alpha notes"));
+
+    let empty = frame(&mut app, vec![Event::Text("-zzz".into())]);
+    assert!(!has_text(&empty, "Daily standup"));
+    assert!(has_text(&empty, tr("No matching conversations")));
+
+    let esc_events = [true, false]
+        .map(|pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+        .into();
+    frame(&mut app, esc_events);
+    let after_esc = frame(&mut app, vec![]);
+    assert!(app.library.sidebar_query.is_empty());
+    assert!(app.panel.is_none() && peer.next().is_none());
+    for title in [
+        "Alpha notes",
+        "Budget review",
+        "Daily standup",
+        "Pinned topic",
+    ] {
+        assert!(has_text(&after_esc, title), "missing after Esc {title}");
+    }
+    assert!(find_node(&after_esc, tr("Clear search")).is_none());
+    // Further typing does not go into the search box because Esc yielded focus.
+    frame(&mut app, vec![Event::Text("ignored".into())]);
+    assert!(app.library.sidebar_query.is_empty());
+}
+
+#[test]
+fn sidebar_rows_reveal_more_actions_only_on_hover_focus_or_open_menu() {
+    let (ctx, mut app, _peer) = desktop();
+    ctx.enable_accesskit();
+    app.theme.motion = false;
+    let long_title = "Quarterly Architecture Review and Milestone Planning Notes";
+    app.library.publish(
+        &Request::default(),
+        &json!({
+            "sessions": [
+                {"session_id": "s0", "title": long_title, "cwd": null, "updated_at_ms": 1_762_350_000_000_i64}
+            ],
+            "next_offset": null,
+            "total": 1,
+            "snapshot": "fixture"
+        }),
+    );
+
+    let mut frame = |events: Vec<Event>| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 640.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                SidePanel::left("test-sidebar")
+                    .resizable(false)
+                    .exact_width(280.)
+                    .show(ctx, |ui| app.sidebar(ui));
+            },
+        )
+    };
+    let find_node = |out: &FullOutput, prefix: &str| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                n.label()
+                    .filter(|s| s.starts_with(prefix))
+                    .and_then(|_| n.bounds())
+            })
+    };
+    let has_dots = |out: &FullOutput| {
+        fn visit(shape: &Shape) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.job.text.contains(design::icons::DOTS_THREE),
+                Shape::Vec(items) => items.iter().any(visit),
+                _ => false,
+            }
+        }
+        out.shapes.iter().any(|s| visit(&s.shape))
+    };
+
+    // Resting state: no `...` button, full width given to the row title.
+    frame(vec![]);
+    let resting = frame(vec![]);
+    assert!(find_node(&resting, tr("Conversation options")).is_none());
+    assert!(!has_dots(&resting));
+    let resting_row = find_node(&resting, long_title).expect("resting row");
+    let resting_width = (resting_row.x1 - resting_row.x0) as f32;
+
+    // Hovering the row reveals `...` and reserves 48pt for it.
+    let body_pos = pos2(
+        (resting_row.x0 + 60.) as f32,
+        (resting_row.y0 + resting_row.y1) as f32 * 0.5,
+    );
+    frame(vec![Event::PointerMoved(body_pos)]);
+    let hovered = frame(vec![Event::PointerMoved(body_pos)]);
+    let more_bounds = find_node(&hovered, tr("Conversation options")).expect("revealed more");
+    assert!(has_dots(&hovered));
+    let hovered_row = find_node(&hovered, long_title).expect("hovered row");
+    let hovered_width = (hovered_row.x1 - hovered_row.x0) as f32;
+    assert!(
+        (resting_width - hovered_width - 48.).abs() < 1.5,
+        "resting={resting_width} hovered={hovered_width}"
+    );
+
+    // Moving onto the `...` area keeps `...` visible (zero hover-flicker).
+    let more_pos = pos2(
+        (more_bounds.x0 + more_bounds.x1) as f32 * 0.5,
+        (more_bounds.y0 + more_bounds.y1) as f32 * 0.5,
+    );
+    for _ in 0..3 {
+        let on_more = frame(vec![Event::PointerMoved(more_pos)]);
+        assert!(find_node(&on_more, tr("Conversation options")).is_some());
+        assert!(has_dots(&on_more));
+    }
+
+    // Clicking `...` opens the menu and keeps `...` visible even when pointer leaves the row.
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(more_pos),
+            Event::PointerButton {
+                pos: more_pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    let menu_open = frame(vec![Event::PointerMoved(pos2(420., 580.))]);
+    assert!(find_node(&menu_open, tr("Conversation options")).is_some());
+    assert!(find_node(&menu_open, tr("Rename")).is_some());
+
+    // Closing the menu restores the resting full-width row.
+    let esc = [true, false]
+        .map(|pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+        .into();
+    frame(esc);
+    let closed = frame(vec![Event::PointerMoved(pos2(420., 580.))]);
+    assert!(find_node(&closed, tr("Conversation options")).is_none());
+    assert!(!has_dots(&closed));
+
+    // Right-clicking a resting row still opens its context menu.
+    for pressed in [true, false] {
+        frame(vec![
+            Event::PointerMoved(body_pos),
+            Event::PointerButton {
+                pos: body_pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    let right_clicked = frame(vec![Event::PointerMoved(pos2(420., 580.))]);
+    assert!(find_node(&right_clicked, tr("Rename")).is_some());
+    let esc = [true, false]
+        .map(|pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+        .into();
+    frame(esc);
+    let after_right_click = frame(vec![Event::PointerMoved(pos2(420., 580.))]);
+    assert!(find_node(&after_right_click, tr("Conversation options")).is_none());
+
+    // Keyboard focus reveals `...` and Shift+F10 opens the context menu.
+    let tab: Vec<Event> = [true, false]
+        .map(|pressed| Event::Key {
+            key: Key::Tab,
+            physical_key: Some(Key::Tab),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+        .into();
+    // Tab through compose + search to reach the conversation row.
+    for _ in 0..4 {
+        let stepped = frame(tab.clone());
+        if find_node(&stepped, tr("Conversation options")).is_some() {
+            break;
+        }
+    }
+    let focused = frame(vec![]);
+    assert!(
+        find_node(&focused, tr("Conversation options")).is_some(),
+        "keyboard focus should reveal overflow button"
+    );
+    let shift_f10 = [true, false]
+        .map(|pressed| Event::Key {
+            key: Key::F10,
+            physical_key: Some(Key::F10),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        })
+        .into();
+    let shift_opened = frame(shift_f10);
+    assert!(find_node(&shift_opened, tr("Rename")).is_some());
+}

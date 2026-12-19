@@ -98,6 +98,9 @@ pub(super) fn prefs_path() -> Option<PathBuf> {
 
 const MIN_ZOOM: u8 = 85;
 const MAX_ZOOM: u8 = 130;
+const MIN_STEPS: u32 = 1;
+const MAX_STEPS: u32 = 500;
+const STEP_DELTA: u32 = 5;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -519,17 +522,6 @@ impl Desktop {
         }
         ui.spacing_mut().item_spacing.y = spacing;
         ui.add_space(16.);
-        heading(ui, t, ic::SLIDERS_HORIZONTAL, tr("Quick settings"));
-        group(ui, t, |ui| {
-            toggle(
-                ui,
-                t,
-                &mut self.prefs.ctrl_enter,
-                tr("Ctrl + Enter to send"),
-            );
-            self.motion_preference(ui);
-        });
-        ui.add_space(10.);
         if cfg!(windows) {
             heading(ui, t, ic::DOWNLOAD_SIMPLE, tr("Kepik updates"));
             group(ui, t, |ui| {
@@ -538,19 +530,40 @@ impl Desktop {
             });
             ui.add_space(12.);
         }
+        self.reset_preferences_button(ui, false);
+        subtitle(
+            ui,
+            t,
+            tr("Keeps your accounts, conversations and step limit."),
+        );
+        design::notices(ui, t, tr("Fonts and icons"), true);
+    }
+
+    pub(super) fn reset_preferences_button(&mut self, ui: &mut Ui, compact: bool) {
+        let t = self.theme;
         let confirm = ui.id().with("reset-preferences");
         let armed =
             ui.data(|d| d.get_temp::<f64>(confirm)).unwrap_or_default() > ui.input(|i| i.time);
-        if action(
-            ui,
-            t,
-            ic::ARROW_COUNTER_CLOCKWISE,
-            if armed {
-                tr("Confirm reset")
-            } else {
-                tr("Reset preferences")
-            },
-        ) {
+        let label = if armed {
+            tr("Confirm reset")
+        } else {
+            tr("Reset preferences")
+        };
+        let clicked = if compact {
+            control(
+                ui,
+                t,
+                ic::ARROW_COUNTER_CLOCKWISE,
+                label,
+                if armed { Kind::Tonal } else { Kind::Plain },
+                vec2(ui.available_width(), 44.),
+            )
+            .on_hover_text(tr("Keeps your accounts, conversations and step limit."))
+            .clicked()
+        } else {
+            action(ui, t, ic::ARROW_COUNTER_CLOCKWISE, label)
+        };
+        if clicked {
             if armed {
                 let fresh = Preferences::default();
                 if self.prefs.launch_differs(&fresh) && !self.can_change_access() {
@@ -566,12 +579,6 @@ impl Desktop {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(5));
         }
-        subtitle(
-            ui,
-            t,
-            tr("Keeps your accounts, conversations and step limit."),
-        );
-        design::notices(ui, t, tr("Fonts and icons"), true);
     }
 
     pub(super) fn chat_preferences(&mut self, ui: &mut Ui) {
@@ -699,7 +706,31 @@ impl Desktop {
         group(ui, t, |ui| self.turn_budget(ui));
     }
 
-    pub(super) fn display_preferences(&mut self, ui: &mut Ui) {
+    pub(super) fn display_preview(&self, ui: &mut Ui) {
+        let t = self.theme;
+        group(ui, t, |ui| {
+            heading(ui, t, ic::EYE, tr("Preview"));
+            Frame::NONE
+                .fill(t.surface)
+                .corner_radius(shape::LARGE)
+                .inner_margin(14)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Kepik   0123456789")
+                            .font(type_scale::title_large())
+                            .color(t.primary),
+                    );
+                    ui.label(
+                        RichText::new(tr("The quick brown fox jumps over the lazy dog."))
+                            .font(type_scale::body_large())
+                            .color(t.text),
+                    );
+                });
+        });
+    }
+
+    pub(super) fn display_preferences_body(&mut self, ui: &mut Ui, show_extras: bool) {
         let t = self.theme;
         group(ui, t, |ui| {
             heading(ui, t, ic::TRANSLATE, tr("Language"));
@@ -788,27 +819,17 @@ impl Desktop {
                 });
             });
         });
-        ui.add_space(6.);
-        group(ui, t, |ui| {
-            heading(ui, t, ic::EYE, tr("Preview"));
-            Frame::NONE
-                .fill(t.surface)
-                .corner_radius(shape::LARGE)
-                .inner_margin(14)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Kepik   0123456789")
-                            .font(type_scale::title_large())
-                            .color(t.primary),
-                    );
-                    ui.label(
-                        RichText::new(tr("The quick brown fox jumps over the lazy dog."))
-                            .font(type_scale::body_large())
-                            .color(t.text),
-                    );
+        if show_extras {
+            if cfg!(windows) {
+                ui.add_space(6.);
+                group(ui, t, |ui| {
+                    heading(ui, t, ic::DOWNLOAD_SIMPLE, tr("Kepik updates"));
+                    ui.label(format!("Kepik v{}", kepik_updates::build_version()));
+                    self.updates.settings(ui, t, &mut self.prefs.channel);
                 });
-        });
+            }
+            design::notices(ui, t, tr("Fonts and icons"), true);
+        }
     }
 
     fn turn_budget(&mut self, ui: &mut Ui) {
@@ -820,18 +841,41 @@ impl Desktop {
         if let Some(current) = current {
             // Keep edits local until Apply. Only a daemon reply changes the effective limit.
             let id = ui.id().with(("steps", &self.project, current));
-            let mut steps = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(current);
+            let max_steps = MAX_STEPS.max(current);
+            let mut steps = ui
+                .data(|d| d.get_temp::<u32>(id))
+                .unwrap_or(current)
+                .clamp(MIN_STEPS, max_steps);
             ui.add_enabled_ui(self.online && self.accounts.request.is_none(), |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().interact_size = vec2(110., 48.);
-                    ui.add(DragValue::new(&mut steps).range(1..=u32::MAX).speed(1));
-                    ui.add_enabled_ui(steps != current, |ui| {
-                        if control(ui, t, ic::CHECK, tr("Apply"), Kind::Tonal, vec2(134., 48.))
-                            .clicked()
-                        {
-                            self.settings(json!({"op":"steps","steps":steps}));
-                            steps = current;
+                    ui.add_enabled_ui(steps > MIN_STEPS, |ui| {
+                        if icon(ui, t, ic::MINUS, tr("Decrease steps")).clicked() {
+                            steps = steps.saturating_sub(STEP_DELTA).max(MIN_STEPS);
+                            ui.ctx().request_repaint();
                         }
+                    });
+                    if control(ui, t, "", &steps.to_string(), Kind::Tonal, vec2(74., 48.))
+                        .on_hover_text(tr("Reset to current limit"))
+                        .clicked()
+                    {
+                        steps = current;
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add_enabled_ui(steps < max_steps, |ui| {
+                        if icon(ui, t, ic::PLUS, tr("Increase steps")).clicked() {
+                            steps = steps.saturating_add(STEP_DELTA).min(max_steps);
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(steps != current, |ui| {
+                            if control(ui, t, ic::CHECK, tr("Apply"), Kind::Tonal, vec2(116., 48.))
+                                .clicked()
+                            {
+                                self.settings(json!({"op":"steps","steps":steps}));
+                                steps = current;
+                            }
+                        });
                     });
                 });
             });

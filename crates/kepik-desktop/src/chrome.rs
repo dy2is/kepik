@@ -292,7 +292,11 @@ impl Desktop {
                         let hot = response.hovered() || response.has_focus();
                         let red = idx == 2 && hot;
                         if hot {
-                            p.rect_filled(r, 13, if red { t.error } else { t.high });
+                            p.rect_filled(
+                                r,
+                                design::shape::MEDIUM,
+                                if red { t.error } else { t.high },
+                            );
                         }
                         let line = Stroke::new(1.3_f32, if red { t.on_error } else { t.text });
                         let sq = Rect::from_center_size(r.center(), Vec2::splat(11.));

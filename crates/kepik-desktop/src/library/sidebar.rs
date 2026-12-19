@@ -108,12 +108,138 @@ impl Desktop {
         }
     }
 
+    /// Inline M3E search pill for live filtering of loaded sidebar conversations.
+    fn sidebar_search(&mut self, ui: &mut Ui) {
+        let t = self.theme;
+        let id = ui.id().with("sidebar-search");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let width = (ui.available_width() - 4.).max(60.);
+        let (r, _) = ui.allocate_exact_size(vec2(width, 44.), Sense::hover());
+        let radius = shape::full(r.height());
+        let p = ui.painter();
+        p.rect_filled(r, radius, t.high);
+        if focused {
+            p.rect_stroke(r, radius, Stroke::new(2_f32, t.primary), StrokeKind::Inside);
+        }
+        p.text(
+            r.left_center() + vec2(22., 0.),
+            Align2::CENTER_CENTER,
+            ic::SEARCH,
+            design::symbol(20.),
+            if focused { t.primary } else { t.muted },
+        );
+        let empty = self.library.sidebar_query.is_empty();
+        let text_right = if empty {
+            let hint_key = self.prefs.keys.label(keys::Action::History);
+            let key_font = type_scale::label_medium();
+            let key_width = p
+                .layout_no_wrap(hint_key.clone(), key_font.clone(), t.muted)
+                .size()
+                .x;
+            let badge_w = key_width + 14.;
+            let badge = Rect::from_center_size(
+                pos2(r.right() - 10. - badge_w * 0.5, r.center().y),
+                vec2(badge_w, 24.),
+            );
+            if badge.left() > r.left() + 80. {
+                p.rect(
+                    badge,
+                    CornerRadius::same(shape::SMALL),
+                    t.container,
+                    Stroke::new(1_f32, t.outline.gamma_multiply(0.45)),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    hint_key,
+                    key_font,
+                    t.muted,
+                );
+                badge.left() - 8.
+            } else {
+                r.right() - 12.
+            }
+        } else {
+            r.right() - 42.
+        };
+        let name = tr("Search conversations");
+        let text = Rect::from_min_max(
+            pos2(r.left() + 40., r.top() + 4.),
+            pos2(text_right.max(r.left() + 48.), r.bottom() - 4.),
+        );
+        let font = type_scale::body_medium();
+        let hint =
+            if p.layout_no_wrap(name.into(), font.clone(), t.text).size().x + 4. > text.width() {
+                tr("Search")
+            } else {
+                name
+            };
+        let mut edit = ui.new_child(
+            UiBuilder::new()
+                .max_rect(text)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let response = edit.add(
+            TextEdit::singleline(&mut self.library.sidebar_query)
+                .id(id)
+                .hint_text(RichText::new(hint).font(font.clone()).color(t.muted))
+                .frame(false)
+                .char_limit(128)
+                .font(font)
+                .desired_width(text.width())
+                .margin(0),
+        );
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(accesskit::Role::SearchInput);
+            node.set_label(name);
+        });
+        if response.lost_focus()
+            && ui.is_enabled()
+            && self.panel.is_none()
+            && !Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.library.sidebar_query.clear();
+            ui.ctx().request_repaint();
+        }
+        if response.changed() {
+            ui.ctx().request_repaint();
+        }
+        let mut clear_hovered = false;
+        if !empty {
+            let action = Rect::from_center_size(r.right_center() - vec2(22., 0.), Vec2::splat(36.));
+            let mut end = ui.new_child(UiBuilder::new().max_rect(action));
+            let clear = icon_button(
+                &mut end,
+                t,
+                ic::X,
+                tr("Clear search"),
+                Kind::Plain,
+                Vec2::splat(36.),
+            );
+            clear_hovered = clear.hovered();
+            if clear.clicked() {
+                self.library.sidebar_query.clear();
+                response.request_focus();
+                ui.ctx().request_repaint();
+            }
+        }
+        if ui.is_enabled()
+            && !clear_hovered
+            && ui.rect_contains_pointer(r)
+            && ui.input(|i| i.pointer.primary_clicked())
+        {
+            response.request_focus();
+        }
+    }
+
     pub(crate) fn sidebar(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let outer = ui.max_rect();
         self.compose_button(ui, false);
         ui.add_space(10.);
-        self.search_button(ui, vec2(ui.available_width() - 4., 56.));
+        self.sidebar_search(ui);
         ui.add_space(8.);
         let top = ui.cursor().min.y;
         let bottom = outer.bottom();

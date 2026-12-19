@@ -71,7 +71,7 @@ fn initial_project(argument: Option<std::ffi::OsString>) -> Option<PathBuf> {
         .and_then(|path| path.canonicalize().ok())
         .filter(|path| path.is_dir())
 }
-#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
 enum Panel {
     Models,
     Settings,
@@ -88,6 +88,11 @@ enum Panel {
     Review,
     Rename,
     Exit,
+}
+impl Panel {
+    pub(crate) fn is_popover(self) -> bool {
+        matches!(self, Self::Folder | Self::Models | Self::Effort)
+    }
 }
 #[derive(Default)]
 struct Accounts {
@@ -155,6 +160,12 @@ struct Desktop {
     effort: effort::Effort,
     permissions: permissions::SessionPermissions,
     advanced_access_open: bool,
+    /// Last painted trigger rects for anchored composer popovers (`+`, Model, Effort).
+    pub(crate) folder_anchor: Option<Rect>,
+    pub(crate) model_anchor: Option<Rect>,
+    pub(crate) effort_anchor: Option<Rect>,
+    /// Prevent click-outside dismissal on the same frame a trigger toggled a popover.
+    pub(crate) popover_toggled: bool,
     importing: Option<spaces::Import>,
     error: String,
     review: Option<review::Review>,
@@ -285,6 +296,10 @@ impl Desktop {
             effort: Default::default(),
             permissions: permissions::SessionPermissions::with_default(prefs.permission_mode),
             advanced_access_open: false,
+            folder_anchor: None,
+            model_anchor: None,
+            effort_anchor: None,
+            popover_toggled: false,
             importing: None,
             error: String::new(),
             review: None,

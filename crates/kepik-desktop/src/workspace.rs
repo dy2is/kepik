@@ -263,12 +263,31 @@ fn reading_opacity(ctx: &Context, id: Id, empty: bool, motion: bool) -> (f32, f3
 
 impl Desktop {
     pub fn workspace(&mut self, ui: &mut Ui) {
-        if self.threads.inspecting() {
-            self.thread_view(ui);
-            return;
-        }
         let t = self.theme;
         let mut rect = ui.max_rect();
+        let wide_sheet = rect.width() >= 840.;
+        self.threads.side_sheet = self.threads.inspecting() && wide_sheet;
+        let mut side_sheet = None;
+        if self.threads.inspecting() {
+            if wide_sheet {
+                let sheet_w = (rect.width() * 0.42).clamp(320., 460.);
+                let gap = 12.;
+                side_sheet = Some(Rect::from_min_max(
+                    pos2(rect.right() - sheet_w, rect.top()),
+                    rect.max,
+                ));
+                rect = Rect::from_min_max(
+                    rect.min,
+                    pos2(
+                        (rect.right() - sheet_w - gap).max(rect.left() + 1.),
+                        rect.bottom(),
+                    ),
+                );
+            } else {
+                self.thread_view(ui, false);
+                return;
+            }
+        }
         if !self.editor.expanded
             && self.conversation.busy()
             && (0..self.conversation.agents().len()).any(|n| self.conversation.active(n))
@@ -277,7 +296,6 @@ impl Desktop {
             area(ui, "active_agents", header, |ui| self.active_agents(ui));
             rect.min.y = header.bottom();
         }
-        self.follow_up_bar(ui, &mut rect);
         let w = rect.width();
         let narrow = w < 605.;
         let expanded = self.editor.expanded;
@@ -290,21 +308,29 @@ impl Desktop {
         };
         let cx = rect.center().x;
         let needs_review = self.online && self.review.is_some() && self.conversation.blocked();
-        let error_h = if self.error.is_empty() && !needs_review {
-            0.
-        } else {
+        let error_h = if !self.error.is_empty() {
+            60.
+        } else if needs_review {
             56.
+        } else {
+            0.
         };
-        let bottom = rect.bottom() - error_h;
+        let notice_top = rect.bottom() - error_h;
+        const FOOTER_GAP: f32 = 8.;
+        const FOOTER_H: f32 = 32.;
+        let bottom = notice_top - FOOTER_GAP - FOOTER_H;
         let mut note = self
             .pending_override
             .as_ref()
             .map(|_| NoteHeader::new(ui.painter(), t, cw));
-        let reserve = if expanded {
+        let queue_h = self.follow_up_height();
+        let queue_reserve = if queue_h > 0. { queue_h + 8. } else { 0. };
+        let note_reserve = if expanded {
             0.
         } else {
             note.as_ref().map_or(0., NoteHeader::height)
         };
+        let reserve = note_reserve + queue_reserve;
         let docked_h =
             self.editor
                 .height(bottom - top - reserve, false, narrow, self.draft.is_empty());
@@ -317,7 +343,7 @@ impl Desktop {
         let start = top + banner_h + ((bottom - top - banner_h - welcome_h - 35.) * 0.42).max(0.);
         // Move top and height together so the action row never jumps up on
         // the first frame after sending. Keep the editor at its full width.
-        let animate = t.motion && !expanded && note.is_none() && error_h == 0.;
+        let animate = t.motion && !expanded && note.is_none() && error_h == 0. && queue_h == 0.;
         let dock = dock_position(
             ui.ctx(),
             self.conversation.is_empty(),
@@ -347,7 +373,7 @@ impl Desktop {
         }
         let edit_h = dock.y;
         let edit_y = if expanded {
-            top + 6.
+            top + 6. + queue_reserve
         } else if welcome {
             dock.x
         } else {
@@ -404,35 +430,26 @@ impl Desktop {
         }
         let mut edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
         if !expanded {
-            edit.min.y -= note.as_ref().map_or(0., NoteHeader::height);
+            edit.min.y -= note_reserve;
+        }
+        if queue_h > 0. {
+            let mut queue_rect = Rect::from_min_size(
+                pos2(edit.left(), edit.top() - queue_h - 8.),
+                vec2(cw, queue_h),
+            );
+            self.follow_up_bar(ui, &mut queue_rect);
         }
         self.composer(ui, edit, note);
-        if self.prefs.show_path
-            && self.explicit_project().is_some()
-            && welcome
-            && edit.bottom() + 30. < bottom
-        {
-            let path = middle_elide(
-                ui.painter(),
-                &self
-                    .project
-                    .as_deref()
-                    .map(scope::display_path)
-                    .unwrap_or_default(),
-                type_scale::body_medium(),
-                cw - 42.,
-            );
-            ui.painter().text(
-                pos2(edit.left() + 20., edit.bottom() + 22.),
-                Align2::LEFT_CENTER,
-                path,
-                type_scale::body_medium(),
-                t.muted,
-            );
+        let footer = Rect::from_min_size(
+            pos2(edit.left(), edit.bottom() + FOOTER_GAP),
+            vec2(cw, FOOTER_H),
+        );
+        if footer.bottom() <= notice_top + 1. {
+            self.composer_footer(ui, footer, welcome, narrow);
         }
         if needs_review && self.error.is_empty() {
             let bounds = Rect::from_min_max(
-                pos2(edit.left(), bottom + 3.),
+                pos2(edit.left(), notice_top + 3.),
                 pos2(edit.right(), rect.bottom()),
             );
             area(ui, "review_notice", bounds, |ui| {
@@ -455,76 +472,114 @@ impl Desktop {
             });
         } else if !self.error.is_empty() {
             let bounds = Rect::from_min_max(
-                pos2(edit.left(), bottom + 3.),
+                pos2(edit.left(), notice_top + 4.),
                 pos2(edit.right(), rect.bottom()),
             );
             area(ui, "notice", bounds, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let action = if self.offline {
-                        tr("Reconnect")
-                    } else if self.override_indeterminate_block {
-                        tr("Reload")
-                    } else {
-                        tr("Dismiss")
-                    };
-                    let compact = cw < 376. && !self.override_indeterminate_block;
-                    let button_w = if compact {
-                        48.
-                    } else {
-                        ui.painter()
-                            .layout_no_wrap(
-                                action.into(),
-                                type_scale::emphasized(type_scale::label_large()),
-                                t.text,
-                            )
-                            .size()
-                            .x
-                            .ceil()
-                            + 38.
-                    };
-                    let width = (cw - button_w - 16.).max(1.);
-                    let mut job = egui::text::LayoutJob::simple(
-                        self.error.chars().take(360).collect(),
-                        type_scale::body_medium(),
-                        t.error,
-                        width,
-                    );
-                    job.wrap.max_rows = 2;
-                    let text = ui.painter().layout_job(job);
-                    let (rect, message) =
-                        ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
-                    message
-                        .widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &self.error));
-                    message.on_hover_text(&self.error);
-                    ui.painter().galley(rect.min, text, t.error);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let button = if compact {
-                            let glyph = if self.offline {
-                                ic::ARROW_CLOCKWISE
-                            } else {
-                                ic::X
-                            };
-                            icon_button(ui, t, glyph, action, Kind::Soft, Vec2::splat(48.))
+                ui.painter().rect(
+                    bounds,
+                    shape::LARGE,
+                    t.error_container,
+                    Stroke::new(1.0_f32, t.error.gamma_multiply(0.3)),
+                    StrokeKind::Inside,
+                );
+                let inner = bounds.shrink2(vec2(14., 8.));
+                area(ui, "notice_inner", inner, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.;
+                        ui.label(
+                            RichText::new(ic::WARNING_CIRCLE)
+                                .font(design::symbol(20.))
+                                .color(t.on_error_container),
+                        );
+                        let action = if self.offline {
+                            tr("Reconnect")
+                        } else if self.override_indeterminate_block {
+                            tr("Reload")
                         } else {
-                            control(ui, t, "", action, Kind::Soft, vec2(button_w, 44.))
+                            tr("Dismiss")
                         };
-                        if button.clicked() {
-                            if self.offline {
-                                let next = Bridge::open(
-                                    self.project.clone(),
-                                    ui.ctx().clone(),
-                                    self.launch_prefs(),
-                                );
-                                std::mem::replace(&mut self.bridge, next).retire();
-                                self.offline = false;
-                            } else if self.override_indeterminate_block {
-                                self.attach(&self.session.clone());
-                                return;
+                        let compact = cw < 376. && !self.override_indeterminate_block;
+                        let button_w = if compact {
+                            40.
+                        } else {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    action.into(),
+                                    type_scale::emphasized(type_scale::label_large()),
+                                    t.text,
+                                )
+                                .size()
+                                .x
+                                .ceil()
+                                + 36.
+                        };
+                        let width = (ui.available_width() - button_w - 10.).max(1.);
+                        let mut job = egui::text::LayoutJob::simple(
+                            self.error.chars().take(360).collect(),
+                            type_scale::body_medium(),
+                            t.on_error_container,
+                            width,
+                        );
+                        job.wrap.max_rows = 2;
+                        let text = ui.painter().layout_job(job);
+                        let (text_rect, message) =
+                            ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
+                        message.widget_info(|| {
+                            WidgetInfo::labeled(WidgetType::Label, true, &self.error)
+                        });
+                        message.on_hover_text(&self.error);
+                        ui.painter()
+                            .galley(text_rect.min, text, t.on_error_container);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let button = if compact {
+                                let glyph = if self.offline {
+                                    ic::ARROW_CLOCKWISE
+                                } else {
+                                    ic::X
+                                };
+                                icon_button(ui, t, glyph, action, Kind::Soft, Vec2::splat(40.))
+                            } else {
+                                control(ui, t, "", action, Kind::Soft, vec2(button_w, 38.))
+                            };
+                            if button.clicked() {
+                                if self.offline {
+                                    let next = Bridge::open(
+                                        self.project.clone(),
+                                        ui.ctx().clone(),
+                                        self.launch_prefs(),
+                                    );
+                                    std::mem::replace(&mut self.bridge, next).retire();
+                                    self.offline = false;
+                                } else if self.override_indeterminate_block {
+                                    self.attach(&self.session.clone());
+                                    return;
+                                }
+                                self.error.clear();
                             }
-                            self.error.clear();
-                        }
+                        });
                     });
                 });
+            });
+        }
+        if let Some(sheet) = side_sheet {
+            ui.painter().rect_filled(
+                sheet,
+                CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: shape::LARGE,
+                    se: shape::LARGE,
+                },
+                t.container,
+            );
+            ui.painter().line_segment(
+                [sheet.left_top(), sheet.left_bottom()],
+                Stroke::new(1.0_f32, t.outline),
+            );
+            let inner = Rect::from_min_max(sheet.min + vec2(12., 4.), sheet.max - vec2(8., 4.));
+            area(ui, "agent_side_sheet", inner, |ui| {
+                self.thread_view(ui, true)
             });
         }
     }
@@ -661,32 +716,131 @@ impl Desktop {
         }
     }
 
+    fn composer_footer(&mut self, ui: &mut Ui, r: Rect, welcome: bool, narrow: bool) {
+        let t = self.theme;
+        let inner = Rect::from_min_max(
+            pos2(r.left() + 14., r.top()),
+            pos2(r.right() - 10., r.bottom()),
+        );
+        area(ui, "composer_footer", inner, |ui| {
+            let can_change = self.online && !self.locked() && self.accounts.request.is_none();
+            let slider_rect = ui
+                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(can_change, |ui| self.permission_selector(ui, narrow))
+                        .inner
+                })
+                .inner;
+            let left_w = (slider_rect.left() - inner.left() - 16.).max(0.);
+            let font = type_scale::body_small();
+            if self.prefs.show_path && self.explicit_project().is_some() && welcome {
+                if left_w >= 48. {
+                    let full = self
+                        .project
+                        .as_deref()
+                        .map(scope::display_path)
+                        .unwrap_or_default();
+                    let short = middle_elide(ui.painter(), &full, font.clone(), left_w);
+                    let galley = ui.painter().layout_no_wrap(short.clone(), font, t.muted);
+                    let bounds = Rect::from_min_size(
+                        pos2(inner.left(), inner.center().y - galley.size().y * 0.5),
+                        galley.size(),
+                    );
+                    ui.painter().galley(bounds.min, galley, t.muted);
+                    let resp = ui.interact(bounds, ui.id().with("footer-path"), Sense::hover());
+                    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &full));
+                    if short != full {
+                        resp.on_hover_text(full);
+                    }
+                }
+                return;
+            }
+            let keys = self.editor.bindings(self.prefs);
+            let busy = self.conversation.busy();
+            let configured = !self.model.is_empty() || self.default_model().is_some();
+            let hint = if self.stopping {
+                Some(tr("Stopping…"))
+            } else if busy
+                || !self.online
+                || self.conversation.blocked()
+                || self.override_indeterminate_block
+            {
+                None
+            } else if self.locked() {
+                Some(tr("Waiting for Kepik…"))
+            } else if !configured {
+                None
+            } else if self.play_target().is_some() {
+                Some(tr("Resume this turn"))
+            } else if !self.prefs.hints {
+                None
+            } else if keys.ctrl_enter {
+                Some(tr("Ctrl + Enter to send"))
+            } else {
+                Some(tr("Shift + Enter for a new line"))
+            };
+            if let Some(hint) = hint {
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(hint.into(), font.clone(), t.muted)
+                    .size()
+                    .x;
+                if left_w >= width {
+                    ui.painter().text(
+                        pos2(inner.left(), inner.center().y),
+                        Align2::LEFT_CENTER,
+                        hint,
+                        font,
+                        t.muted,
+                    );
+                }
+            }
+        });
+    }
+
     fn folder_button(&mut self, ui: &mut Ui, configured: bool) {
         let t = self.theme;
         let label = tr("Attach files or folders");
+        let height = 36.;
         let reserve =
-            if configured { 196. } else { 220. } + if self.has_effort() { 54. } else { 0. };
-        let width = (ui.available_width() - reserve).clamp(48., 196.);
+            if configured { 176. } else { 216. } + if self.has_effort() { 44. } else { 0. };
+        let max_w = (ui.available_width() - reserve).clamp(height, 168.);
         let action = ui
             .add_enabled_ui(self.can_navigate(), |ui| {
-                if self.explicit_project().is_some() && width >= 110. {
+                if self.explicit_project().is_some() && max_w >= 96. {
+                    let font = type_scale::emphasized(type_scale::label_large());
+                    let natural = ui
+                        .painter()
+                        .layout_no_wrap(self.project_name().into(), font.clone(), t.text)
+                        .size()
+                        .x;
+                    let width = (natural + 48.).clamp(84., max_w);
                     let name = middle_elide(
                         ui.painter(),
                         self.project_name(),
-                        type_scale::label_large(),
-                        width - 50.,
+                        font,
+                        (width - 46.).max(0.),
                     );
-                    let r = control(ui, t, ic::PLUS, &name, Kind::Tonal, vec2(width, 48.));
+                    let r = control(ui, t, ic::PLUS, &name, Kind::Tonal, vec2(width, height));
                     ui.ctx()
                         .accesskit_node_builder(r.id, |node| node.set_label(label));
                     r.on_hover_text(label)
                 } else {
-                    icon_button(ui, t, ic::PLUS, label, Kind::Tonal, Vec2::splat(48.))
+                    icon_button(ui, t, ic::PLUS, label, Kind::Tonal, Vec2::splat(height))
                 }
             })
             .inner;
+        let open = self.panel == Some(Panel::Folder);
+        ui.ctx()
+            .accesskit_node_builder(action.id, |node| node.set_expanded(open));
+        self.folder_anchor = Some(action.rect);
         if action.clicked() {
-            self.panel = Some(Panel::Folder);
+            if open {
+                self.close_popover();
+            } else {
+                self.cancel_picker_requests();
+                self.panel = Some(Panel::Folder);
+            }
+            self.popover_toggled = true;
         }
     }
 
@@ -751,7 +905,7 @@ impl Desktop {
             toggle_clicked =
                 icon_button(ui, t, glyph, &tip, Kind::Plain, Vec2::splat(48.)).clicked();
         });
-        let mut text = Rect::from_min_max(r.min + vec2(21., 15. + header), r.max - vec2(55., 61.));
+        let mut text = Rect::from_min_max(r.min + vec2(21., 15. + header), r.max - vec2(55., 58.));
         if self.editor.expanded && text.width() > 900. {
             text.set_width(900.);
             text.set_center(pos2(r.center().x, text.center().y));
@@ -795,12 +949,12 @@ impl Desktop {
             );
         });
         let bottom = Rect::from_min_max(
-            pos2(r.left() + 14., r.bottom() - 58.),
+            pos2(r.left() + 14., r.bottom() - 54.),
             r.max - vec2(10., 10.),
         );
         area(ui, "actions", bottom, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
+                ui.spacing_mut().item_spacing.x = 8.;
                 let configured = !self.model.is_empty() || self.default_model().is_some();
                 self.folder_button(ui, configured);
                 let room = ui.available_width();
@@ -819,54 +973,49 @@ impl Desktop {
                                 )
                                 .size()
                                 .x
-                                + 68.;
-                            let size = vec2(width.min(ui.available_width()), 48.);
+                                + 60.;
+                            let size = vec2(width.min(ui.available_width()), 40.);
                             let glyph = if size.x < width - 18. {
                                 ""
                             } else {
                                 ic::PLUGS_CONNECTED
                             };
-                            if control(ui, t, glyph, title, Kind::Primary, size)
-                                .on_hover_text(self.prefs.keys.label(keys::Action::Models))
-                                .clicked()
-                            {
-                                self.start_picker();
+                            let choose = control(ui, t, glyph, title, Kind::Primary, size)
+                                .on_hover_text(self.prefs.keys.label(keys::Action::Models));
+                            let open = self.panel == Some(Panel::Models);
+                            ui.ctx()
+                                .accesskit_node_builder(choose.id, |node| node.set_expanded(open));
+                            self.model_anchor = Some(choose.rect);
+                            if choose.clicked() {
+                                if open {
+                                    self.close_popover();
+                                } else {
+                                    self.start_picker();
+                                }
+                                self.popover_toggled = true;
                             }
                         });
                     });
                     return;
                 }
                 ui.add_enabled_ui(can_choose, |ui| {
-                    let compact = room < 560.;
-                    let has_perms = self.project.is_some();
-                    let perm_reserve = if has_perms {
-                        if compact {
-                            154.
+                    let compact_effort = room < 380.;
+                    let effort_reserve = if self.has_effort() {
+                        if compact_effort {
+                            44.
                         } else {
-                            214.
+                            132.
                         }
                     } else {
                         0.
                     };
-                    let reserve = perm_reserve
-                        + if self.has_effort() {
-                            if compact {
-                                54.
-                            } else {
-                                132.
-                            }
-                        } else {
-                            0.
-                        };
-                    self.model_button(
-                        ui,
-                        (room - if busy { 114. } else { 60. } - reserve).clamp(96., 246.),
-                    );
+                    let right_reserve = if busy { 104. } else { 54. };
+                    let model_max = (room - right_reserve - effort_reserve).clamp(84., 340.);
+                    self.model_button(ui, model_max);
                     if self.has_effort() {
-                        self.effort_button(ui, compact);
-                    }
-                    if has_perms {
-                        self.permission_selector(ui, compact);
+                        self.effort_button(ui, compact_effort);
+                    } else {
+                        self.effort_anchor = None;
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -877,68 +1026,38 @@ impl Desktop {
                             } else {
                                 tr("Stop this turn")
                             };
-                            if icon_button(ui, t, ic::STOP, tip, Kind::Stop, Vec2::splat(48.))
+                            if icon_button(ui, t, ic::STOP, tip, Kind::Stop, Vec2::splat(44.))
                                 .clicked()
                             {
                                 self.stop();
                             }
                         });
                     }
-                    {
-                        let ready = self.ready_to_send();
-                        ui.add_enabled_ui(ready, |ui| {
-                            let play = self.play_target().is_some();
-                            let tip = if play {
-                                tr("Resume this turn")
-                            } else if busy {
-                                tr("Send without stopping")
-                            } else if keys.ctrl_enter {
-                                tr("Ctrl + Enter to send")
-                            } else {
-                                tr("Send message   Enter")
-                            };
-                            if icon_button(
-                                ui,
-                                t,
-                                if play { "▶" } else { ic::ARROW_UP },
-                                tip,
-                                Kind::Primary,
-                                Vec2::splat(48.),
-                            )
-                            .clicked()
-                            {
-                                send = true;
-                            }
-                        });
-                    }
-                    let hint = if self.stopping {
-                        tr("Stopping…")
-                    } else if busy
-                        || !self.online
-                        || self.conversation.blocked()
-                        || self.override_indeterminate_block
-                    {
-                        return;
-                    } else if self.locked() {
-                        tr("Waiting for Kepik…")
-                    } else if self.play_target().is_some() {
-                        tr("Resume this turn")
-                    } else if !self.prefs.hints {
-                        return;
-                    } else if keys.ctrl_enter {
-                        tr("Ctrl + Enter to send")
-                    } else {
-                        tr("Shift + Enter for a new line")
-                    };
-                    let font = FontId::proportional(12.5);
-                    let width = ui
-                        .painter()
-                        .layout_no_wrap(hint.into(), font.clone(), t.muted)
-                        .size()
-                        .x;
-                    if ui.available_width() >= width + 16. {
-                        ui.label(RichText::new(hint).font(font).color(t.muted));
-                    }
+                    let ready = self.ready_to_send();
+                    ui.add_enabled_ui(ready, |ui| {
+                        let play = self.play_target().is_some();
+                        let tip = if play {
+                            tr("Resume this turn")
+                        } else if busy {
+                            tr("Send without stopping")
+                        } else if keys.ctrl_enter {
+                            tr("Ctrl + Enter to send")
+                        } else {
+                            tr("Send message   Enter")
+                        };
+                        if icon_button(
+                            ui,
+                            t,
+                            if play { "▶" } else { ic::ARROW_UP },
+                            tip,
+                            Kind::Primary,
+                            Vec2::splat(44.),
+                        )
+                        .clicked()
+                        {
+                            send = true;
+                        }
+                    });
                 });
             });
         });
@@ -1148,4 +1267,270 @@ fn operator_note_and_cancel_fit_above_the_first_line_at_minimum_width() {
         assert!(action.right() < width - 48.);
         assert!(message.bottom().max(action.bottom()) < input_y);
     }
+}
+
+#[test]
+fn permission_slider_stays_visible_on_empty_unconfigured_and_single_line_model_bar() {
+    use crate::permissions::PermissionMode;
+
+    let ctx = Context::default();
+    fonts(&ctx);
+
+    // 1. Blank, unconfigured, folderless welcome state ("Choose a model"):
+    //    the 3-mode permission slider must still appear and respond to 1 click.
+    let (bridge, _peer) = bridge::fixture::pair();
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    app.theme.motion = false;
+    let render = |app: &mut Desktop, width: f32, events: Vec<Event>| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.workspace(ui));
+            },
+        )
+    };
+    let out = render(&mut app, 920., vec![]);
+    let find_text = |out: &egui::FullOutput, label: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == label => Some((
+                Rect::from_min_size(t.pos, t.galley.size()),
+                t.galley.rows.len(),
+            )),
+            _ => None,
+        })
+    };
+    assert!(find_text(&out, tr("Choose a model")).is_some());
+    for mode in PermissionMode::ALL {
+        assert!(
+            find_text(&out, mode.label()).is_some(),
+            "missing {:?} on empty unconfigured workspace",
+            mode
+        );
+    }
+    assert_eq!(app.folder_anchor.expect("folder anchor").height(), 36.);
+    assert_eq!(app.model_anchor.expect("model CTA anchor").height(), 40.);
+
+    // Click Full access right from the blank unconfigured screen.
+    let (full_rect, _) = find_text(&out, PermissionMode::FullAccess.label()).unwrap();
+    let pt = full_rect.center();
+    for pressed in [true, false] {
+        render(
+            &mut app,
+            920.,
+            vec![
+                Event::PointerMoved(pt),
+                Event::PointerButton {
+                    pos: pt,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(app.permissions.mode, PermissionMode::FullAccess);
+
+    // 2. Configured model with a long name: single-line model pill (no 2-line wrap),
+    //    sleek 36px height, and footer hint never overlaps the right-aligned slider.
+    app.model = "deepseek/deepseek-v4.1-flash-1214-free".into();
+    let out = render(&mut app, 920., vec![]);
+    let (model_text_rect, rows) =
+        find_text(&out, "DeepSeek V4.1 Flash 1214 Free").expect("full single-line model name");
+    assert_eq!(rows, 1, "model label must never wrap to 2 lines");
+    assert!(model_text_rect.height() < 24.);
+    assert_eq!(app.model_anchor.expect("model pill anchor").height(), 36.);
+    let (hint_rect, _) = find_text(&out, tr("Shift + Enter for a new line")).expect("footer hint");
+    let (ask_rect, _) = find_text(&out, PermissionMode::Ask.label()).expect("ask segment");
+    assert!(
+        hint_rect.right() < ask_rect.left(),
+        "footer hint must stay cleanly left of the permission slider"
+    );
+}
+
+#[test]
+fn subagent_inspection_uses_side_sheet_on_wide_and_breadcrumb_on_compact() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    fonts(&ctx);
+    let (bridge, _peer) = bridge::fixture::pair();
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    app.theme.motion = false;
+    app.session = "root".into();
+    app.model = "openai/gpt-5".into();
+    app.draft = "keep drafting".into();
+    app.conversation.attach(&json!({
+        "session": {"session_id": "root", "running": true},
+        "running": true,
+        "replay": [
+            {"event": "turn_start", "session": "root", "turn_id": "t1"},
+            {"event": "subagent_spawn", "session": "root", "child_session_id": "child", "handle": "alpha", "name": "Oak"}
+        ]
+    }));
+    app.open_agent(0, true);
+
+    let render = |app: &mut Desktop, width: f32, events: Vec<Event>| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 680.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.workspace(ui));
+            },
+        )
+    };
+    let find_text = |out: &egui::FullOutput, label: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == label => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+    };
+
+    // Wide viewport (>= 840px): trailing side sheet alongside live parent workspace.
+    let out = render(&mut app, 1040., vec![]);
+    assert!(app.threads.side_sheet);
+    assert!(app.ready_to_send());
+    assert!(app.model_anchor.is_some());
+    let expected_sheet_w = (1040.0_f32 * 0.42).clamp(320., 460.);
+    let sheet_left = 1040. - expected_sheet_w - 24.;
+    let oak_in_sheet = out.shapes.iter().any(|s| match &s.shape {
+        Shape::Text(t) if t.galley.job.text == "Oak" => t.pos.x >= sheet_left,
+        _ => false,
+    });
+    assert!(
+        oak_in_sheet,
+        "Oak heading should appear in trailing side sheet"
+    );
+    assert!(find_text(&out, ic::X).is_some());
+    assert!(find_text(&out, ic::STOP).is_some());
+
+    // Compact viewport (< 840px): full-pane view with clickable breadcrumb & pinned Stop.
+    app.model_anchor = None;
+    let out = render(&mut app, 640., vec![]);
+    assert!(!app.threads.side_sheet);
+    assert!(app.model_anchor.is_none());
+    let conv_crumb = find_text(&out, tr("Conversation")).expect("Conversation breadcrumb");
+    assert!(find_text(&out, "›").is_some());
+    assert!(find_text(&out, "Oak").is_some());
+    assert!(find_text(&out, ic::STOP).is_some());
+
+    // Clicking the Conversation breadcrumb returns cleanly to the parent workspace.
+    let pt = conv_crumb.center();
+    for pressed in [true, false] {
+        render(
+            &mut app,
+            640.,
+            vec![
+                Event::PointerMoved(pt),
+                Event::PointerButton {
+                    pos: pt,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(!app.threads.inspecting());
+}
+
+#[test]
+fn docked_follow_up_queue_and_error_card_render_cleanly_around_composer() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let (bridge, _peer) = bridge::fixture::pair();
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    app.theme.motion = false;
+    app.session = "s1".into();
+    app.model = "openai/gpt-5".into();
+    app.conversation.attach(&json!({
+        "session": {"session_id": "s1", "running": true},
+        "running": true,
+        "replay": []
+    }));
+    app.conversation.queue.update(&json!({
+        "queue": [
+            {"qid": "q1", "text": "First queued follow-up", "state": "queued"},
+            {"qid": "q2", "text": "Second queued follow-up", "state": "queued"},
+            {"qid": "q3", "text": "Third queued follow-up", "state": "queued"},
+            {"qid": "q4", "text": "Fourth queued follow-up", "state": "queued"}
+        ]
+    }));
+    app.error = "Connection lost while streaming".into();
+
+    let out = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(920., 700.))),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.workspace(ui));
+        },
+    );
+    let t = app.theme;
+    let header = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(txt) if txt.galley.job.text == format!("{} (4)", tr("Queued")) => {
+                Some(Rect::from_min_size(txt.pos, txt.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("Queued (4) header");
+    let composer_rect = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == t.paper => Some(r.rect),
+            _ => None,
+        })
+        .expect("composer paper rect");
+    let queue_rect = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r)
+                if r.fill == t.container
+                    && r.corner_radius == CornerRadius::same(shape::LARGE)
+                    && r.rect.width() > 300. =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("docked queue container rect");
+    assert!(header.top() >= queue_rect.top() && header.bottom() <= queue_rect.bottom());
+    assert!(queue_rect.bottom() < composer_rect.top());
+    assert!(queue_rect.height() <= 132.5);
+    assert!(out.shapes.iter().any(|s| matches!(
+        &s.shape,
+        Shape::Text(txt) if txt.galley.job.text == "First queued follow-up"
+    )));
+
+    let error_card = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r)
+                if r.fill == t.error_container
+                    && r.corner_radius == CornerRadius::same(shape::LARGE) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("error_container card");
+    assert!(error_card.top() > composer_rect.bottom());
+    assert!((error_card.width() - composer_rect.width()).abs() < 2.);
 }

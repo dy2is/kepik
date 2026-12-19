@@ -57,12 +57,12 @@ impl Spring {
         step(1., 0., elapsed, damping, stiffness).0
     }
 
-    /// Each property needs a distinct, stable id. Effects are bounded.
-    /// Only spatial values can travel past the endpoint.
-    pub fn sample(self, ctx: &Context, id: Id, on: bool, motion: bool) -> f32 {
+    /// Continuous spring sampler for scalar targets (such as normalized
+    /// segment indices). Preserves velocity across interruptions and snaps
+    /// immediately when motion is reduced or after a missed frame.
+    pub fn sample_value(self, ctx: &Context, id: Id, target: f32, motion: bool) -> f32 {
         let time = ctx.input(|i| i.time);
         let frame = ctx.cumulative_frame_nr();
-        let target = if on { 1. } else { 0. };
         let rest = Motion {
             spring: self,
             target,
@@ -99,6 +99,13 @@ impl Spring {
         if active {
             ctx.request_repaint();
         }
+        value
+    }
+
+    /// Each property needs a distinct, stable id. Effects are bounded.
+    /// Only spatial values can travel past the endpoint.
+    pub fn sample(self, ctx: &Context, id: Id, on: bool, motion: bool) -> f32 {
+        let value = self.sample_value(ctx, id, if on { 1. } else { 0. }, motion);
         match self {
             Self::FastSpatial | Self::Spatial => value,
             Self::FastEffects | Self::Effects => value.clamp(0., 1.),
@@ -233,6 +240,37 @@ mod tests {
         assert_eq!(frame(1.13, true, false), 1.);
         assert_eq!(frame(1.14, true, true), 1.);
         assert_eq!(frame(1.15, false, false), 0.);
+    }
+
+    #[test]
+    fn sample_value_glides_across_stops_preserves_velocity_and_snaps_without_motion() {
+        let ctx = Context::default();
+        let frame = |time, target, motion| {
+            let mut x = 0.;
+            let _ = ctx.run(input(time), |ctx| {
+                x = Spring::FastSpatial.sample_value(ctx, Id::new("mode-pos"), target, motion);
+            });
+            x
+        };
+        // First appearance starts at rest on the current stop.
+        assert_eq!(frame(0., 1., true), 1.);
+        // Retargeting to stop 2 begins gliding smoothly across frames.
+        assert_eq!(frame(1., 2., true), 1.);
+        let mid = frame(1.05, 2., true);
+        assert!((1.4..1.75).contains(&mid), "mid={mid}");
+        // Spatial overshoot past 2.0 before settling cleanly at 2.0.
+        let peak = frame(1.14, 2., true);
+        assert!(peak > 2.0 && peak < 2.15, "peak={peak}");
+        assert_eq!(frame(2.0, 2., true), 2.);
+        // Mid-flight reversal preserves momentum before turning around.
+        assert_eq!(frame(2.5, 0., true), 2.);
+        let falling = frame(2.55, 0., true);
+        assert!(falling > 0.6 && falling < 1.3, "falling={falling}");
+        let reversed = frame(2.551, 2., true);
+        assert!(reversed < falling, "velocity should carry past reversal");
+        // Reduced motion snaps immediately and clears carried velocity.
+        assert_eq!(frame(2.56, 0., false), 0.);
+        assert_eq!(frame(2.57, 0., true), 0.);
     }
 
     #[test]

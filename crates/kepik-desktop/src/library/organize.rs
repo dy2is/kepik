@@ -45,15 +45,18 @@ impl Desktop {
         };
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), &label));
         let menu = Popup::menu(&r).frame(
-            Frame::popup(ui.style())
+            Frame::NONE
                 .fill(t.raised)
                 .corner_radius(shape::LARGE)
                 .inner_margin(6)
-                .stroke(Stroke::NONE),
+                .stroke(Stroke::new(1_f32, t.outline))
+                .shadow(design::elevation_shadow(t, 2, 1.)),
         );
         let popup = menu.get_id();
         if body.secondary_clicked()
-            || (body.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10)))
+            || r.secondary_clicked()
+            || ((body.has_focus() || r.has_focus())
+                && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10)))
         {
             Popup::open_id(ui.ctx(), popup);
         }
@@ -121,13 +124,37 @@ impl Desktop {
         let Some(selection) = self.library.selection.as_mut() else {
             return;
         };
-        let field = TextEdit::singleline(&mut selection.name)
-            .char_limit(160)
-            .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(16, 14))
-            .hint_text(tr("Conversation title"))
-            .show(ui);
+        let width = ui.available_width();
+        let frame = Frame::NONE
+            .fill(t.surface)
+            .corner_radius(shape::MEDIUM)
+            .show(ui, |ui| {
+                TextEdit::singleline(&mut selection.name)
+                    .char_limit(160)
+                    .frame(false)
+                    .font(design::type_scale::body_large())
+                    .vertical_align(Align::Center)
+                    .desired_width((width - 32.).max(1.))
+                    .min_size(vec2(width, 48.))
+                    .margin(Margin::symmetric(16, 12))
+                    .hint_text(RichText::new(tr("Conversation title")).color(t.muted))
+                    .show(ui)
+            });
+        let field = frame.inner;
         let response = field.response;
+        let stroke = if response.has_focus() {
+            Stroke::new(2_f32, t.primary)
+        } else if response.hovered() {
+            Stroke::new(1_f32, t.text)
+        } else {
+            Stroke::new(1_f32, t.control_outline)
+        };
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            shape::MEDIUM,
+            stroke,
+            StrokeKind::Inside,
+        );
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::TextEdit, true, tr("Conversation title"))
         });
@@ -165,5 +192,56 @@ impl Desktop {
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_dialog_renders_outlined_text_field_on_elevated_modal() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let (bridge, _peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.theme.motion = false;
+        app.theme.apply(&ctx);
+        app.library.selection = Some(Selection {
+            name: "Weekly notes".into(),
+            row: Row {
+                id: "s1".into(),
+                title: "Weekly notes".into(),
+                ..Default::default()
+            },
+            from_search: false,
+            focus: true,
+        });
+        app.panel = Some(Panel::Rename);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720., 640.));
+        let mut run = || {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.modal(ctx),
+            )
+        };
+        run();
+        let out = run();
+        let t = app.theme;
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Vec(items)
+                if items.iter().any(|i| matches!(i, Shape::Rect(r) if r.blur_width > 0.))
+                    && items.iter().any(|i| matches!(i, Shape::Rect(r) if r.fill == t.raised))
+        )));
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Rect(r)
+                if r.corner_radius == CornerRadius::same(shape::MEDIUM)
+                    && (r.stroke.color == t.primary || r.stroke.color == t.control_outline)
+        )));
     }
 }

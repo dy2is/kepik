@@ -109,7 +109,7 @@ fn mark_bytes(name: &str) -> Option<&'static [u8]> {
         "qwen"
     )
 }
-pub(super) fn mark(ui: &Ui, t: Theme, id: &str, center: Pos2) {
+fn mark_sized(ui: &Ui, t: Theme, id: &str, center: Pos2, size: f32) {
     let texture = brand(id).and_then(|name| {
         let key = Id::new(("brand", name));
         if let Some(texture) = ui.data(|d| d.get_temp::<TextureHandle>(key)) {
@@ -136,7 +136,7 @@ pub(super) fn mark(ui: &Ui, t: Theme, id: &str, center: Pos2) {
         };
         p.image(
             tex.id(),
-            Rect::from_center_size(center, Vec2::splat(21.)),
+            Rect::from_center_size(center, Vec2::splat(size)),
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             color,
         );
@@ -145,10 +145,14 @@ pub(super) fn mark(ui: &Ui, t: Theme, id: &str, center: Pos2) {
             center,
             Align2::CENTER_CENTER,
             ic::CPU,
-            design::symbol(21.),
+            design::symbol(size),
             t.primary,
         );
     }
+}
+
+pub(super) fn mark(ui: &Ui, t: Theme, id: &str, center: Pos2) {
+    mark_sized(ui, t, id, center, 21.);
 }
 
 #[derive(Default)]
@@ -244,52 +248,69 @@ impl Desktop {
         } else {
             pretty(id)
         };
-        let font = type_scale::emphasized(type_scale::label_large());
+        let height = 36.;
+        let font = type_scale::label_large();
         let natural = ui
             .painter()
             .layout_no_wrap(title.clone(), font.clone(), t.text)
             .size()
             .x;
-        let w = (natural + 76.).min(width).max(48.);
-        let (r, response) = ui.allocate_exact_size(vec2(w, 48.), Sense::click());
+        let w = (natural + 64.).min(width).max(height);
+        let (r, response) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+        let open = self.panel == Some(Panel::Models);
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), &title));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_expanded(open));
         let p = ui.painter();
         let state = design::Interaction::sample(&response, t);
         let radius = shape::button(Kind::Plain, r.height(), state.press);
-        p.rect_filled(r, radius, t.surface);
+        p.rect(
+            r,
+            radius,
+            t.surface,
+            Stroke::new(
+                if open { 1.5_f32 } else { 1_f32 },
+                if open { t.primary } else { t.outline },
+            ),
+            StrokeKind::Inside,
+        );
         state.paint(p, r, radius, t.text, t.primary);
         let start = r.left_center();
-        // On very small windows, preserve a useful name before the logo.
-        // Two short lines let adjacent versions remain distinguishable.
-        let show_label = w >= 88.;
-        let show_mark = !show_label || w >= 118.;
-        let arrow = w >= 56.;
+        let show_label = w >= 84.;
+        let show_mark = !show_label || w >= 112.;
+        let arrow = w >= 52.;
         if show_mark {
-            mark(
+            mark_sized(
                 ui,
                 t,
                 id,
                 if arrow {
-                    start + vec2(21., 0.)
+                    start + vec2(19., 0.)
                 } else {
                     r.center()
                 },
+                18.,
             );
         }
         if show_label {
-            let inset = if show_mark { 37. } else { 14. };
-            let mut job = egui::text::LayoutJob::simple(title, font, t.text, w - inset - 29.);
-            job.wrap.max_rows = 2;
-            let text = p.layout_job(job);
-            p.galley(start + vec2(inset, -text.size().y * 0.5), text, t.text);
+            let inset = if show_mark { 34. } else { 12. };
+            let avail = (w - inset - if arrow { 26. } else { 12. }).max(0.);
+            let displayed = workspace::middle_elide(p, &title, font.clone(), avail);
+            p.text(
+                start + vec2(inset, 0.),
+                Align2::LEFT_CENTER,
+                displayed,
+                font,
+                t.text,
+            );
         }
         if arrow {
             p.text(
-                r.right_center() - vec2(16., 0.),
+                r.right_center() - vec2(14., 0.),
                 Align2::CENTER_CENTER,
                 ic::CARET_DOWN,
-                design::symbol(16.),
+                design::symbol(15.),
                 t.muted,
             );
         }
@@ -300,12 +321,18 @@ impl Desktop {
             self.route,
             id
         );
+        self.model_anchor = Some(r);
         if response
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip)
             .clicked()
         {
-            self.start_picker();
+            if open {
+                self.close_popover();
+            } else {
+                self.start_picker();
+            }
+            self.popover_toggled = true;
         }
     }
     pub(super) fn model_catalog(
@@ -356,8 +383,9 @@ impl Desktop {
         panels::subtitle(ui, self.theme, tr("The new model may need to reprocess the conversation without cached context. The first reply may take longer and cost more."));
     }
 
-    pub(super) fn model_picker(&mut self, ui: &mut Ui) {
+    pub(super) fn model_picker(&mut self, ui: &mut Ui, max_h: f32) {
         let t = self.theme;
+        let top = ui.cursor().top();
         let sources = self.model_sources();
         if self.picker.pending.is_some()
             || self.accounts.request.is_some() && !self.accounts.refreshing()
@@ -376,11 +404,13 @@ impl Desktop {
                 panels::subtitle(ui, t, tr("Choose a connection"));
             }
             if !sources.is_empty() {
+                let used = (ui.cursor().top() - top).max(0.);
+                let list_h = (max_h - used - 56.).max(56.);
                 ScrollArea::vertical()
                     .id_salt("connections")
                     .animated(t.motion)
                     .auto_shrink([false, true])
-                    .max_height((ui.available_height() - 60.).max(56.))
+                    .max_height(list_h)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = shape::GAP;
                         for (i, (id, name)) in sources.iter().enumerate() {
@@ -423,6 +453,7 @@ impl Desktop {
                         }
                     });
             }
+            ui.add_space(4.);
             if panels::action(ui, t, ic::PLUS, tr("Add connection")) {
                 self.open_accounts();
             }
@@ -466,14 +497,20 @@ impl Desktop {
         let q = self.accounts.query.trim().to_lowercase();
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
         let recent = recent_models(&self.sessions, &self.accounts.models, &source);
+        let used = (ui.cursor().top() - top).max(0.);
+        let list_h = (max_h - used - 56.).max(72.);
 
         let picked = ScrollArea::vertical()
             .id_salt(("catalog", &source, &q))
             .animated(t.motion)
-            .max_height(ui.available_height().max(64.))
+            .max_height(list_h)
             .auto_shrink([false, true])
             .show(ui, |ui| self.model_catalog(ui, &source, &q, &recent))
             .inner;
+        ui.add_space(4.);
+        if panels::action(ui, t, ic::PLUS, tr("Add connection")) {
+            self.open_accounts();
+        }
         if let Some(model) = picked {
             self.select_model(&model);
         }

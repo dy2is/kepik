@@ -3,7 +3,7 @@
 use super::{Activity, Conversation, Row, Status};
 use crate::design::icons as icon;
 use crate::design::{
-    control, elide,
+    control, elevation_shadow, elide,
     motion::{chevron, Spring},
     shape, symbol, type_scale as ty, Interaction, Kind, Theme,
 };
@@ -58,17 +58,74 @@ impl Conversation {
                             // Calls are announced as a batch before serial dispatch.
                             // Only children with their own lifecycle can run together.
                             let mut busy = false;
-                            for i in 0..self.rows.len() {
-                                if reveal == Some(i) {
-                                    ui.scroll_to_cursor(Some(Align::TOP));
-                                }
+                            let mut prev_activity = false;
+                            let mut i = 0;
+                            while i < self.rows.len() {
                                 if !self.options.reasoning
                                     && matches!(self.rows[i], Row::Summary { .. })
                                 {
+                                    i += 1;
                                     continue;
                                 }
-                                let first = i == 0 || !matches!(self.rows[i - 1], Row::Activity(_));
-                                let last = !matches!(self.rows.get(i + 1), Some(Row::Activity(_)));
+                                if let Some((end, indices)) = burst_range(
+                                    &self.rows,
+                                    i,
+                                    self.options.reasoning,
+                                    self.options.expand_tools,
+                                ) {
+                                    if reveal.is_some_and(|r| indices.contains(&r)) {
+                                        self.open_bursts.insert(i);
+                                    }
+                                    let summary = burst_summary(&self.rows, &indices);
+                                    let mut open = self.open_bursts.contains(&i);
+                                    let session = &self.session;
+                                    let rows = &mut self.rows;
+                                    ui.push_id((session, "burst", i), |ui| {
+                                        tool_burst(ui, t, &summary, &mut open, |ui| {
+                                            let count = indices.len();
+                                            for (pos, &idx) in indices.iter().enumerate() {
+                                                if reveal == Some(idx) {
+                                                    ui.scroll_to_cursor(Some(Align::TOP));
+                                                }
+                                                let Row::Activity(item) = &mut rows[idx] else {
+                                                    continue;
+                                                };
+                                                ui.push_id((session, idx), |ui| {
+                                                    activity(
+                                                        ui,
+                                                        t,
+                                                        item,
+                                                        pos == 0,
+                                                        pos + 1 == count,
+                                                        active,
+                                                        false,
+                                                    );
+                                                });
+                                            }
+                                        });
+                                    });
+                                    if open {
+                                        self.open_bursts.insert(i);
+                                    } else {
+                                        self.open_bursts.remove(&i);
+                                    }
+                                    prev_activity = false;
+                                    i = end;
+                                    continue;
+                                }
+                                if reveal == Some(i) {
+                                    ui.scroll_to_cursor(Some(Align::TOP));
+                                }
+                                let first = !prev_activity;
+                                let next_is_burst = burst_range(
+                                    &self.rows,
+                                    i + 1,
+                                    self.options.reasoning,
+                                    self.options.expand_tools,
+                                )
+                                .is_some();
+                                let last = next_is_burst
+                                    || !matches!(self.rows.get(i + 1), Some(Row::Activity(_)));
                                 let point = self.branch_points.get(&i).filter(|_| can_branch);
                                 // The override affordance exists only on
                                 // the latest closed turn; older branch
@@ -76,6 +133,8 @@ impl Conversation {
                                 let can_override = point.is_some_and(|id| {
                                     self.latest_closed_turn() == Some(id.as_str())
                                 });
+                                let mut is_visible_activity = false;
+                                let mut is_empty_assistant = false;
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
                                     Row::User(s) => {
                                         let bubble = user(ui, t, s);
@@ -104,7 +163,9 @@ impl Conversation {
                                             action = Some(a);
                                         }
                                     }
-                                    Row::Assistant(_) => {}
+                                    Row::Assistant(_) => {
+                                        is_empty_assistant = true;
+                                    }
                                     Row::Assignment {
                                         objective,
                                         prompt,
@@ -133,6 +194,7 @@ impl Conversation {
                                         },
                                     ),
                                     Row::Activity(item) => {
+                                        is_visible_activity = true;
                                         let queued = busy && item.status == Status::Pending;
                                         busy |= item.status == Status::Pending;
                                         if let Some(n) = item.agent {
@@ -205,6 +267,10 @@ impl Conversation {
                                     }
                                     Row::Note(s) => notice(ui, t.muted, icon::INFO, s),
                                 });
+                                if !is_empty_assistant {
+                                    prev_activity = is_visible_activity;
+                                }
+                                i += 1;
                             }
                             if !self.thread_tail.is_empty() {
                                 prose::answer(ui, t, &self.thread_tail);
@@ -329,7 +395,7 @@ impl Conversation {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(preview)
-                                            .font(FontId::monospace(12.5))
+                                            .font(ty::code_small())
                                             .color(t.muted),
                                     )
                                     .wrap(),
@@ -339,24 +405,23 @@ impl Conversation {
                     ui.add_space(10.);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8., 8.);
+                        let max_w = ui.available_width().max(1.);
+                        let font = ty::emphasized(ty::label_large());
                         let allow_label = tr("Allow once");
-                        let allow_w = ui
+                        let allow_w = (ui
                             .painter()
-                            .layout_no_wrap(
-                                allow_label.into(),
-                                ty::emphasized(ty::label_large()),
-                                t.text,
-                            )
+                            .layout_no_wrap(allow_label.into(), font.clone(), t.text)
                             .size()
                             .x
-                            + 44.;
+                            + 44.)
+                            .min(max_w);
                         if control(
                             ui,
                             t,
                             icon::CHECK,
                             allow_label,
                             Kind::Primary,
-                            vec2(allow_w, 36.),
+                            vec2(allow_w, 40.),
                         )
                         .clicked()
                         {
@@ -366,24 +431,43 @@ impl Conversation {
                         }
 
                         if let Some(scope_label) = gate.scope_label.as_deref() {
-                            let similar_label = format!("{} ({scope_label})", tr("Always allow"));
-                            let similar_w = ui
+                            let prefix = tr("Always allow");
+                            let full = format!("{prefix} ({scope_label})");
+                            let full_w = ui
                                 .painter()
-                                .layout_no_wrap(
-                                    similar_label.clone(),
-                                    ty::emphasized(ty::label_large()),
-                                    t.text,
-                                )
+                                .layout_no_wrap(full.clone(), font.clone(), t.text)
                                 .size()
                                 .x
                                 + 44.;
+                            let (similar_label, similar_w) = if full_w <= max_w {
+                                (full, full_w)
+                            } else {
+                                let wrapper_w = ui
+                                    .painter()
+                                    .layout_no_wrap(format!("{prefix} ()"), font.clone(), t.text)
+                                    .size()
+                                    .x
+                                    + 44.;
+                                let label = if max_w > wrapper_w + 16. {
+                                    let short = crate::workspace::middle_elide(
+                                        ui.painter(),
+                                        scope_label,
+                                        font.clone(),
+                                        max_w - wrapper_w,
+                                    );
+                                    format!("{prefix} ({short})")
+                                } else {
+                                    elide(ui.painter(), &full, font.clone(), (max_w - 43.).max(1.))
+                                };
+                                (label, max_w)
+                            };
                             if control(
                                 ui,
                                 t,
                                 icon::CHECK_CIRCLE,
                                 &similar_label,
                                 Kind::Tonal,
-                                vec2(similar_w, 36.),
+                                vec2(similar_w.min(max_w), 40.),
                             )
                             .on_hover_text(format!(
                                 "{} · {scope_label}",
@@ -397,26 +481,21 @@ impl Conversation {
                             }
                         }
 
+                        ui.add_space(4.);
                         let full_label = tr("Switch to Full access");
-                        let full_w = ui
+                        let full_w = (ui
                             .painter()
                             .layout_no_wrap(
                                 full_label.into(),
-                                ty::emphasized(ty::label_large()),
-                                t.text,
+                                font.clone(),
+                                t.on_tertiary_container,
                             )
                             .size()
                             .x
-                            + 44.;
-                        if control(
-                            ui,
-                            t,
-                            icon::TERMINAL,
-                            full_label,
-                            Kind::Tonal,
-                            vec2(full_w, 36.),
-                        )
-                        .clicked()
+                            + 44.)
+                            .min(max_w);
+                        if full_access_control(ui, t, icon::TERMINAL, full_label, vec2(full_w, 40.))
+                            .clicked()
                         {
                             chosen = Some(super::MessageAction::SwitchFullAccessAndApprove {
                                 gate_id: gate.gate_id.clone(),
@@ -424,17 +503,14 @@ impl Conversation {
                         }
 
                         let deny_label = tr("Deny");
-                        let deny_w = ui
+                        let deny_w = (ui
                             .painter()
-                            .layout_no_wrap(
-                                deny_label.into(),
-                                ty::emphasized(ty::label_large()),
-                                t.text,
-                            )
+                            .layout_no_wrap(deny_label.into(), font, t.text)
                             .size()
                             .x
-                            + 36.;
-                        if control(ui, t, icon::X, deny_label, Kind::Plain, vec2(deny_w, 36.))
+                            + 36.)
+                            .min(max_w);
+                        if control(ui, t, icon::X, deny_label, Kind::Plain, vec2(deny_w, 40.))
                             .clicked()
                         {
                             chosen = Some(super::MessageAction::DenyGate {
@@ -475,8 +551,10 @@ impl Conversation {
         egui::Popup::menu(&link)
             .frame(
                 Frame::NONE
-                    .fill(t.container)
-                    .corner_radius(18)
+                    .fill(t.raised)
+                    .stroke(Stroke::new(1_f32, t.outline))
+                    .corner_radius(CornerRadius::same(shape::LARGE))
+                    .shadow(elevation_shadow(t, 2, 1.))
                     .inner_margin(6),
             )
             .show(|ui| {
@@ -586,9 +664,10 @@ fn actions(
                 .gap(4.)
                 .frame(
                     Frame::NONE
-                        .fill(t.container)
+                        .fill(t.raised)
                         .stroke(Stroke::new(1_f32, t.outline))
-                        .corner_radius(CornerRadius::same(shape::LARGE_PLUS))
+                        .corner_radius(CornerRadius::same(shape::LARGE))
+                        .shadow(elevation_shadow(t, 2, 1.))
                         .inner_margin(Margin::symmetric(6, 6)),
                 )
                 .show(|ui| {
@@ -1178,7 +1257,7 @@ fn activity(
                         .max_height(180.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            plain(ui, &item.target, FontId::monospace(14.), 20., t.text);
+                            plain(ui, &item.target, ty::code_medium(), 20., t.text);
                         });
                     copy(ui, t, &item.target);
                 } else if !item.target.is_empty() {
@@ -1231,22 +1310,10 @@ fn activity(
                             .stick_to_bottom(item.status == Status::Failed)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                plain(
-                                    ui,
-                                    item.displayed_output(),
-                                    FontId::monospace(14.),
-                                    20.,
-                                    t.text,
-                                );
+                                plain(ui, item.displayed_output(), ty::code_medium(), 20., t.text);
                             });
                     } else {
-                        plain(
-                            ui,
-                            item.displayed_output(),
-                            FontId::monospace(14.),
-                            20.,
-                            t.text,
-                        );
+                        plain(ui, item.displayed_output(), ty::code_medium(), 20., t.text);
                     }
                 } else if item.output.is_empty() {
                     let message = if queued {
@@ -1295,4 +1362,221 @@ fn activity(
     if last {
         ui.add_space(12.);
     }
+}
+
+fn full_access_control(
+    ui: &mut Ui,
+    t: Theme,
+    glyph: &str,
+    label: &str,
+    size: egui::Vec2,
+) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    if !label.is_empty() {
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), label));
+    }
+    let p = ui.painter();
+    let state = Interaction::sample(&r, t);
+    let radius = shape::button(Kind::Tonal, size.y, state.press);
+    p.rect_filled(rect, radius, t.tertiary_container);
+    state.paint(
+        p,
+        rect,
+        radius,
+        t.on_tertiary_container,
+        t.on_tertiary_container,
+    );
+    let font = ty::emphasized(ty::label_large());
+    let icon_w = if glyph.is_empty() { 0. } else { 27. };
+    let text = elide(p, label, font.clone(), (size.x - 16. - icon_w).max(0.));
+    let w = p
+        .layout_no_wrap(text.clone(), font.clone(), t.on_tertiary_container)
+        .size()
+        .x;
+    let x = rect.center().x - (w + icon_w) * 0.5;
+    if icon_w > 0. {
+        p.text(
+            pos2(x + 9., rect.center().y),
+            Align2::CENTER_CENTER,
+            glyph,
+            symbol(20.),
+            t.on_tertiary_container,
+        );
+    }
+    p.text(
+        pos2(x + icon_w, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        font,
+        t.on_tertiary_container,
+    );
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn is_burst_eligible(item: &Activity) -> bool {
+    item.agent.is_none()
+        && matches!(
+            item.status,
+            Status::Succeeded | Status::Cached | Status::Exited | Status::NoMatch
+        )
+}
+
+fn burst_range(
+    rows: &[Row],
+    start: usize,
+    show_reasoning: bool,
+    expand_tools: bool,
+) -> Option<(usize, Vec<usize>)> {
+    if expand_tools {
+        return None;
+    }
+    let Row::Activity(first) = rows.get(start)? else {
+        return None;
+    };
+    if !is_burst_eligible(first) {
+        return None;
+    }
+    let mut indices = vec![start];
+    let mut j = start + 1;
+    while j < rows.len() {
+        match &rows[j] {
+            Row::Activity(item) if is_burst_eligible(item) => {
+                indices.push(j);
+                j += 1;
+            }
+            Row::Summary { .. } if !show_reasoning => {
+                j += 1;
+            }
+            Row::Assistant(s) if s.is_empty() => {
+                j += 1;
+            }
+            _ => break,
+        }
+    }
+    (indices.len() >= 2).then_some((j, indices))
+}
+
+#[derive(Clone, Copy)]
+enum ToolCategory {
+    Read,
+    Search,
+    Edit,
+    Command,
+    Web,
+    Tool,
+}
+
+fn tool_category(label: &str) -> ToolCategory {
+    match label {
+        "read" | "list" | "list_dir" => ToolCategory::Read,
+        "glob" | "search" | "grep" => ToolCategory::Search,
+        "write" | "edit" | "apply_patch" => ToolCategory::Edit,
+        "exec" | "shell" | "bash" => ToolCategory::Command,
+        _ if label.starts_with("web_") || matches!(label, "fetch" | "web_search" | "web_fetch") => {
+            ToolCategory::Web
+        }
+        _ => ToolCategory::Tool,
+    }
+}
+
+fn burst_summary(rows: &[Row], indices: &[usize]) -> String {
+    let mut reads = 0usize;
+    let mut searches = 0usize;
+    let mut edits = 0usize;
+    let mut commands = 0usize;
+    let mut web = 0usize;
+    let mut tools = 0usize;
+    for &idx in indices {
+        let Row::Activity(item) = &rows[idx] else {
+            continue;
+        };
+        match tool_category(&item.label) {
+            ToolCategory::Read => reads += 1,
+            ToolCategory::Search => searches += 1,
+            ToolCategory::Edit => edits += 1,
+            ToolCategory::Command => commands += 1,
+            ToolCategory::Web => web += 1,
+            ToolCategory::Tool => tools += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    let push_unit = |parts: &mut Vec<String>, count: usize, singular: &str, plural: &str| {
+        if count == 1 {
+            parts.push(format!("1 {singular}"));
+        } else if count > 1 {
+            parts.push(format!("{count} {plural}"));
+        }
+    };
+    push_unit(&mut parts, reads, tr("read"), tr("reads"));
+    push_unit(&mut parts, searches, tr("search"), tr("searches"));
+    push_unit(&mut parts, edits, tr("edit"), tr("edits"));
+    push_unit(&mut parts, commands, tr("command"), tr("commands"));
+    if web > 0 {
+        parts.push(format!("{web} {}", tr("web")));
+    }
+    push_unit(&mut parts, tools, tr("tool"), tr("tools"));
+    format!("{} {} · {}", indices.len(), tr("steps"), parts.join(", "))
+}
+
+fn tool_burst(ui: &mut Ui, t: Theme, summary: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.);
+    let font = ty::emphasized(ty::label_large());
+    let width = (ui
+        .painter()
+        .layout_no_wrap(summary.into(), font.clone(), t.text)
+        .size()
+        .x
+        + 72.)
+        .min(ui.available_width());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
+    if response.clicked() {
+        *open = !*open;
+    }
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Button, response.enabled(), *open, summary)
+    });
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_expanded(*open));
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let state = Interaction::sample(&response, t);
+        let radius = shape::button(Kind::Soft, rect.height(), state.press);
+        let emphasis =
+            Spring::Effects.sample(ui.ctx(), response.id.with("surface"), *open, t.motion);
+        p.rect_filled(rect, radius, t.container.lerp_to_gamma(t.raised, emphasis));
+        state.paint(p, rect, radius, t.text, t.primary);
+        let y = rect.center().y;
+        p.text(
+            pos2(rect.left() + 18., y),
+            Align2::CENTER_CENTER,
+            icon::CHECK_CIRCLE,
+            symbol(18.),
+            t.success,
+        );
+        let title = elide(p, summary, font.clone(), (width - 68.).max(1.));
+        p.text(
+            pos2(rect.left() + 34., y),
+            Align2::LEFT_CENTER,
+            title,
+            font,
+            t.muted.lerp_to_gamma(t.text, emphasis),
+        );
+        let angle =
+            Spring::FastSpatial.sample(ui.ctx(), response.id.with("burst"), *open, t.motion);
+        chevron(p, pos2(rect.right() - 18., y), angle, t.muted);
+    }
+    if *open {
+        let body = Frame::new()
+            .inner_margin(Margin {
+                left: 16,
+                right: 0,
+                top: 4,
+                bottom: 4,
+            })
+            .show(ui, add);
+        let rect = body.response.rect;
+        rail(ui, rect, rect.left() + 6., t.outline);
+    }
+    ui.add_space(4.);
 }

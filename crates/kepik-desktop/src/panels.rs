@@ -12,6 +12,10 @@ pub(super) use custom::{CatalogWatch, ProviderDraft};
 #[cfg(test)]
 mod key_entry;
 
+thread_local! {
+    static LAST_VIEW_WIDTH: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+}
+
 const KEY_FIELD: &str = "settings-api-key";
 
 pub(super) fn clear_key_field(ctx: &Context) {
@@ -112,6 +116,48 @@ pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
     .clicked()
 }
 
+pub(super) fn destructive_button(ui: &mut Ui, t: Theme, label: &str, size: Vec2) -> Response {
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), label));
+    let state = design::Interaction::sample(&r, t);
+    let radius = design::shape::button(Kind::Primary, size.y, state.press);
+    let (fill, ink) = if r.enabled() {
+        (t.error, t.on_error)
+    } else {
+        (t.high, t.muted)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, radius, fill);
+    state.paint(p, rect, radius, ink, ink);
+    let font = design::type_scale::emphasized(design::type_scale::label_large());
+    let text = design::elide(p, label, font.clone(), (size.x - 16.).max(0.));
+    p.text(rect.center(), Align2::CENTER_CENTER, text, font, ink);
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(super) fn button_width(ui: &Ui, label: &str, min_w: f32) -> f32 {
+    let font = design::type_scale::emphasized(design::type_scale::label_large());
+    let w = ui
+        .painter()
+        .layout_no_wrap(label.into(), font, Color32::WHITE)
+        .size()
+        .x
+        .ceil();
+    (w + 40.).max(min_w)
+}
+
+fn is_settings_section(panel: Panel) -> bool {
+    matches!(
+        panel,
+        Panel::Settings
+            | Panel::Display
+            | Panel::Chat
+            | Panel::Project
+            | Panel::Keys
+            | Panel::Accounts
+    )
+}
+
 // The header stays put on page changes. Rapid backtracking should not pulse.
 #[derive(Clone, Copy)]
 struct PageChange {
@@ -175,7 +221,118 @@ fn transition(ctx: &Context, page: Id, depth: u8, enabled: bool) -> PageMotion {
     }
 }
 
+struct PopoverGeometry {
+    safe: Rect,
+    outer_width: f32,
+    pad: i8,
+    content_width: f32,
+    anchor_pos: Pos2,
+    max_total_height: f32,
+    body_max_height: f32,
+}
+
+fn popover_geometry(panel: Panel, anchor: Option<Rect>, view: Rect) -> PopoverGeometry {
+    let inset = 12.0_f32.min(view.width() * 0.25).min(view.height() * 0.25);
+    let safe = view.shrink(inset);
+    let pad: i8 = if view.width() < 500. { 14 } else { 16 };
+    let preferred_w: f32 = match panel {
+        Panel::Folder => 336.0,
+        Panel::Models => 408.0,
+        Panel::Effort => 280.0,
+        _ => 340.0,
+    };
+    let outer_width = preferred_w.min(safe.width()).max(safe.width().min(180.0));
+    let content_width = (outer_width - 2.0 * f32::from(pad)).max(120.0);
+
+    let (x, base_bottom) = match anchor {
+        Some(r) if r.is_positive() && r.top() > safe.top() + 80.0 => {
+            let x = r
+                .left()
+                .clamp(safe.left(), (safe.right() - outer_width).max(safe.left()));
+            let bottom = (r.top() - 8.0).clamp(safe.top() + 120.0, safe.bottom());
+            (x, bottom)
+        }
+        _ => {
+            // Headless test or first-frame fallback: bottom-center above the composer area.
+            let x = (view.center().x - outer_width * 0.5)
+                .clamp(safe.left(), (safe.right() - outer_width).max(safe.left()));
+            let bottom = (safe.bottom() - 88.0)
+                .max(safe.top() + safe.height().min(200.0))
+                .min(safe.bottom());
+            (x, bottom)
+        }
+    };
+
+    let avail_above = (base_bottom - safe.top()).max(120.0);
+    let max_total_height = match panel {
+        Panel::Folder => avail_above.min(420.0),
+        Panel::Models => avail_above.min(480.0),
+        Panel::Effort => avail_above.min(380.0),
+        _ => avail_above.min(420.0),
+    }
+    .min(safe.height());
+    let header_chrome = 2.0 * f32::from(pad) + 48.0;
+    let body_max_height = (max_total_height - header_chrome).max(88.0);
+
+    PopoverGeometry {
+        safe,
+        outer_width,
+        pad,
+        content_width,
+        anchor_pos: pos2(x, base_bottom),
+        max_total_height,
+        body_max_height,
+    }
+}
+
+fn reset_popover_motion(ctx: &Context) {
+    ctx.data_mut(|d| d.remove::<Panel>(Id::new("composer-popover-panel")));
+    let _ = design::motion::Spring::FastSpatial.sample(
+        ctx,
+        Id::new("composer-popover-open"),
+        false,
+        false,
+    );
+    let _ = design::motion::Spring::FastEffects.sample(
+        ctx,
+        Id::new("composer-popover-alpha"),
+        false,
+        false,
+    );
+}
+
+fn sample_popover_motion(ctx: &Context, panel: Panel, motion: bool) -> (f32, f32) {
+    let open_id = Id::new("composer-popover-open");
+    let alpha_id = Id::new("composer-popover-alpha");
+    let switched = ctx.data_mut(|d| {
+        let prev = d.get_temp::<Panel>(Id::new("composer-popover-panel"));
+        d.insert_temp(Id::new("composer-popover-panel"), panel);
+        prev.is_some_and(|p| p != panel)
+    });
+    if switched && motion {
+        let _ = design::motion::Spring::FastSpatial.sample(ctx, open_id, false, false);
+        let _ = design::motion::Spring::FastEffects.sample(ctx, alpha_id, false, false);
+    }
+    let k = design::motion::Spring::FastSpatial.sample(ctx, open_id, true, motion);
+    let alpha = design::motion::Spring::FastEffects.sample(ctx, alpha_id, true, motion);
+    (k, alpha)
+}
+
 impl Desktop {
+    /// Dismiss an open composer popover cleanly, cancelling any in-flight catalog
+    /// request and restoring keyboard focus to the composer.
+    pub(crate) fn close_popover(&mut self) {
+        self.cancel_picker_requests();
+        if self.panel == Some(Panel::Models) {
+            self.picker = models::Picker::default();
+            self.accounts.models.clear();
+            self.accounts.query.clear();
+            self.accounts.message.clear();
+        }
+        self.panel = None;
+        self.focus = true;
+    }
+
     /// Retire the local IDs before another picker can open. The bridge
     /// still drains both RPC replies, including a late browser result.
     pub(super) fn cancel_picker_requests(&mut self) {
@@ -199,7 +356,16 @@ impl Desktop {
         self.accounts.watch = Default::default();
     }
 
+    fn two_col_settings(&self, width: f32, panel: Panel) -> bool {
+        width >= 760.
+            && is_settings_section(panel)
+            && !(panel == Panel::Accounts && self.from_picker)
+    }
+
     fn back(&mut self) {
+        let two_col = self
+            .panel
+            .is_some_and(|p| self.two_col_settings(self.last_view_width(), p));
         self.cancel_picker_requests();
         if self.panel == Some(Panel::Grant) {
             self.cancel_grant();
@@ -209,14 +375,17 @@ impl Desktop {
             self.cancel_rename();
             return;
         }
-        if self.panel == Some(Panel::Models)
-            && self.picker.source.is_some()
-            && self.accounts.request.is_none()
-        {
+        if self.panel == Some(Panel::Models) && self.picker.source.is_some() {
+            let multi = self.model_sources().len() > 1;
             self.picker = models::Picker::default();
             self.accounts.models.clear();
             self.accounts.query.clear();
             self.accounts.message.clear();
+            if multi && self.accounts.request.is_none() {
+                return;
+            }
+            self.panel = None;
+            self.focus = true;
             return;
         }
         if self.panel == Some(Panel::Accounts) {
@@ -252,6 +421,9 @@ impl Desktop {
                 } else {
                     Some(Panel::Models)
                 }
+            } else if two_col {
+                self.focus = true;
+                None
             } else {
                 Some(Panel::Settings)
             };
@@ -267,27 +439,46 @@ impl Desktop {
             self.panel,
             Some(Panel::Project | Panel::Chat | Panel::Display | Panel::Keys)
         ) {
-            self.panel = Some(Panel::Settings);
+            if two_col {
+                self.panel = None;
+                self.focus = true;
+            } else {
+                self.panel = Some(Panel::Settings);
+            }
             return;
         }
         self.panel = None;
         self.focus = true;
+    }
+
+    fn last_view_width(&self) -> f32 {
+        // Updated during modal() from ctx.screen_rect().width().
+        LAST_VIEW_WIDTH.with(|w| w.get())
     }
     pub fn modal(&mut self, ctx: &Context) {
         let editing_key = matches!(
             self.accounts.entry,
             Some(Entry::Key(_) | Entry::Provider(_))
         );
-        let reveal = chrome::reveal(
-            ctx,
-            "dialog-motion",
-            self.panel.is_some(),
-            self.theme.motion,
-        );
+        let just_toggled = std::mem::take(&mut self.popover_toggled);
+        let popover = self.panel.filter(|p| p.is_popover());
+        let modal_open = self.panel.is_some() && popover.is_none();
+        let reveal = chrome::reveal(ctx, "dialog-motion", modal_open, self.theme.motion);
         let k = reveal.opacity;
         if self.panel != Some(Panel::Rename) {
             self.finish_rename();
         }
+        if let Some(panel) = popover {
+            if editing_key {
+                self.accounts.entry = None;
+                clear_key_field(ctx);
+            }
+            self.outgoing = None;
+            ctx.data_mut(|d| d.remove::<PageChange>(Id::new("settings-fade")));
+            self.composer_popover(ctx, panel, just_toggled);
+            return;
+        }
+        reset_popover_motion(ctx);
         let Some(panel) = self.panel else {
             if editing_key {
                 self.accounts.entry = None;
@@ -303,9 +494,16 @@ impl Desktop {
         };
         let t = self.theme;
         let view = ctx.screen_rect();
+        LAST_VIEW_WIDTH.with(|w| w.set(view.width()));
+        let two_col = self.two_col_settings(view.width(), panel);
+        let active_panel = if two_col && panel == Panel::Settings {
+            Panel::Display
+        } else {
+            panel
+        };
         let short = matches!(
             panel,
-            Panel::Exit | Panel::Rename | Panel::Grant | Panel::Folder | Panel::Review
+            Panel::Exit | Panel::Rename | Panel::Grant | Panel::Review
         );
         let full = !short && view.width() < 600.;
         let padding = if full {
@@ -317,7 +515,7 @@ impl Desktop {
         };
         let limit = match panel {
             Panel::History => 720.,
-            Panel::Grant | Panel::Exit | Panel::Folder | Panel::Rename => 448.,
+            Panel::Grant | Panel::Exit | Panel::Rename => 448.,
             _ => 540.,
         };
         let margin = if full {
@@ -327,8 +525,12 @@ impl Desktop {
         } else {
             24.
         };
-        let w = (view.width() - 2. * (padding as f32 + margin))
-            .clamp(240., if full { 600. } else { limit });
+        let w = if two_col {
+            ((view.width() - 48.).min(760.) - 2. * f32::from(padding)).max(240.)
+        } else {
+            (view.width() - 2. * (padding as f32 + margin))
+                .clamp(240., if full { 600. } else { limit })
+        };
         let h = (view.height() - 2. * (padding as f32 + margin) - 64.)
             .clamp(188., if full { view.height().max(188.) } else { 658. });
         let frame = Frame::NONE
@@ -337,11 +539,16 @@ impl Desktop {
             } else {
                 (16. + 12. * reveal.position).round() as u8
             })
-            .fill(t.surface.gamma_multiply(k))
+            .fill(t.raised.gamma_multiply(k))
             .stroke(if t.dark && !full {
                 Stroke::new(1_f32, t.outline.gamma_multiply(k))
             } else {
                 Stroke::NONE
+            })
+            .shadow(if full {
+                Shadow::NONE
+            } else {
+                design::elevation_shadow(t, 3, k)
             })
             .inner_margin(padding - i8::from(t.dark && !full));
         // A geometry change is still the same task. Keep text selection,
@@ -352,17 +559,17 @@ impl Desktop {
             panel == Panel::History,
         ));
         let offset = vec2(0., (1. - reveal.position) * 24.);
-        let depth = match panel {
-            Panel::Settings | Panel::Help | Panel::History | Panel::Exit | Panel::Effort => 0,
-            Panel::Models => u8::from(self.picker.source.is_some()),
+        let depth = match active_panel {
+            Panel::Settings | Panel::Help | Panel::History | Panel::Exit => 0,
             Panel::Accounts => {
-                1 + u8::from(self.accounts.managing())
+                u8::from(!two_col)
+                    + u8::from(self.accounts.managing())
                     + u8::from(self.accounts.entry.is_some() || self.accounts.catalog)
                     + u8::from(self.accounts.previewing())
             }
-            _ => 1,
+            _ => u8::from(!two_col),
         };
-        let page = Id::new((panel, depth, self.accounts.entry.is_some()));
+        let page = Id::new((active_panel, depth, self.accounts.entry.is_some()));
         let motion = transition(ctx, page, depth, t.motion);
         let before = self.prefs;
         let modal = Modal::new(id)
@@ -382,8 +589,12 @@ impl Desktop {
                 let bounds = ui.max_rect();
                 ui.scope_builder(UiBuilder::new().id_salt(page).max_rect(bounds), |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(bounds.expand(3.)));
-                    self.panel_header(ui, panel, w);
-                    motion.body(ui, |ui| self.panel_body(ui, panel, page, h));
+                    self.panel_header(ui, panel, w, two_col);
+                    if two_col {
+                        self.settings_two_col(ui, active_panel, page, h, motion);
+                    } else {
+                        motion.body(ui, |ui| self.panel_body(ui, panel, page, h));
+                    }
                 });
             });
         if before != self.prefs {
@@ -430,47 +641,192 @@ impl Desktop {
             clear_key_field(ctx);
         }
     }
-    fn panel_header(&mut self, ui: &mut Ui, panel: Panel, w: f32) {
+    fn composer_popover(&mut self, ctx: &Context, panel: Panel, just_toggled: bool) {
         let t = self.theme;
-        let provider = (panel == Panel::Accounts
+        let view = ctx.screen_rect();
+        let anchor = match panel {
+            Panel::Folder => self.folder_anchor,
+            Panel::Models => self.model_anchor,
+            Panel::Effort => self.effort_anchor,
+            _ => None,
+        };
+        let geo = popover_geometry(panel, anchor, view);
+        let (k, alpha) = sample_popover_motion(ctx, panel, t.motion);
+        let y_offset = (1.0 - k) * 14.0;
+        let pos = pos2(geo.anchor_pos.x, geo.anchor_pos.y + y_offset);
+        let any_popup_open = Popup::is_any_open(ctx);
+        let area_id = Id::new(("composer-popover", panel));
+        let page = Id::new((
+            "popover-page",
+            panel,
+            panel == Panel::Models && self.picker.source.is_some(),
+        ));
+        let frame = Frame::NONE
+            .fill(t.raised.gamma_multiply(alpha))
+            .stroke(Stroke::new(1_f32, t.outline.gamma_multiply(alpha)))
+            .corner_radius(CornerRadius::same(design::shape::LARGE_PLUS))
+            .shadow(design::elevation_shadow(t, 3, alpha))
+            .inner_margin(geo.pad);
+        let area = Area::new(area_id)
+            .order(Order::Foreground)
+            .movable(false)
+            .fade_in(false)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(pos)
+            .default_size(vec2(geo.outer_width, geo.max_total_height))
+            .constrain_to(geo.safe)
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.set_opacity(alpha);
+                    ui.set_width(geo.content_width);
+                    ui.set_max_width(geo.content_width);
+                    self.popover_header(ui, panel, geo.content_width);
+                    match panel {
+                        Panel::Folder => {
+                            ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                            ScrollArea::vertical()
+                                .id_salt(page)
+                                .animated(t.motion)
+                                .max_height(geo.body_max_height)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| self.folder_actions(ui));
+                        }
+                        Panel::Models => self.model_picker(ui, geo.body_max_height),
+                        Panel::Effort => {
+                            ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                            ScrollArea::vertical()
+                                .id_salt(page)
+                                .animated(t.motion)
+                                .max_height(geo.body_max_height)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| self.effort_options(ui));
+                        }
+                        _ => {}
+                    }
+                })
+            });
+        let popover_rect = area.response.rect;
+        if self.panel == Some(panel) {
+            if !any_popup_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.back();
+            } else if !just_toggled
+                && !any_popup_open
+                && popover_rect.is_positive()
+                && ctx.input(|i| i.pointer.any_pressed())
+            {
+                if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let can_choose =
+                        self.online && !self.locked() && self.accounts.request.is_none();
+                    let on_trigger = [
+                        self.can_navigate().then_some(self.folder_anchor).flatten(),
+                        can_choose.then_some(self.model_anchor).flatten(),
+                        can_choose.then_some(self.effort_anchor).flatten(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r.contains(pointer));
+                    if !popover_rect.contains(pointer) && !on_trigger {
+                        self.close_popover();
+                    }
+                }
+            }
+        }
+    }
+
+    fn popover_header(&mut self, ui: &mut Ui, panel: Panel, w: f32) {
+        let t = self.theme;
+        let name = match panel {
+            Panel::Folder => tr("Add to conversation"),
+            Panel::Models => tr("Choose a model"),
+            Panel::Effort => tr("Reasoning effort"),
+            _ => "",
+        };
+        let nested = panel == Panel::Models
+            && self.picker.source.is_some()
+            && self.model_sources().len() > 1;
+        ui.horizontal(|ui| {
+            ui.set_width(w);
+            if nested
+                && design::icon_button(
+                    ui,
+                    t,
+                    ic::ARROW_LEFT,
+                    tr("Back"),
+                    Kind::Plain,
+                    Vec2::splat(36.),
+                )
+                .clicked()
+            {
+                self.back();
+            }
+            let font = design::type_scale::emphasized(design::type_scale::title_medium());
+            let available = (ui.available_width() - 40.).max(1.);
+            let title = design::elide(ui.painter(), name, font.clone(), available);
+            let truncated = title != name;
+            let heading = ui.label(RichText::new(title).font(font));
+            if truncated {
+                ui.ctx()
+                    .accesskit_node_builder(heading.id, |node| node.set_value(name));
+                heading.on_hover_text(name);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if design::icon_button(ui, t, ic::X, tr("Close"), Kind::Plain, Vec2::splat(36.))
+                    .clicked()
+                {
+                    self.close_popover();
+                }
+            });
+        });
+        ui.add_space(8.);
+    }
+
+    fn panel_header(&mut self, ui: &mut Ui, panel: Panel, w: f32, two_col: bool) {
+        let t = self.theme;
+        let provider = (!two_col
+            && panel == Panel::Accounts
             && self.accounts.managing()
             && self.accounts.entry.is_none()
             && !self.accounts.catalog)
             .then(|| self.accounts.current_provider())
             .flatten();
-        let name = match panel {
-            Panel::Models => tr("Choose a model"),
-            Panel::Settings => tr("Settings"),
-            Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Confirm { .. })) => {
-                tr("Confirm action")
+        let name = if two_col {
+            tr("Settings")
+        } else {
+            match panel {
+                Panel::Models => tr("Choose a model"),
+                Panel::Settings => tr("Settings"),
+                Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Confirm { .. })) => {
+                    tr("Confirm action")
+                }
+                Panel::Accounts if self.accounts.previewing() => tr("Review models"),
+                Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Provider(_))) => {
+                    tr("Custom provider")
+                }
+                Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
+                Panel::Accounts if self.accounts.catalog => tr("Choose a model"),
+                Panel::Accounts => provider
+                    .as_ref()
+                    .map_or_else(|| tr("Accounts & models"), |p| p.label.as_str()),
+                Panel::Display => tr("Appearance"),
+                Panel::Chat => tr("Conversation"),
+                Panel::Project => tr("Project and tools"),
+                Panel::Help => tr("Keyboard shortcuts"),
+                Panel::Keys => tr("Edit shortcuts"),
+                Panel::Effort => tr("Reasoning effort"),
+                Panel::History => tr("Conversations"),
+                Panel::Exit => tr("Close Kepik?"),
+                Panel::Grant => self.grant_title(),
+                Panel::Review => tr("Review interruption"),
+                Panel::Rename => tr("Rename conversation"),
+                Panel::Folder => tr("Add to conversation"),
             }
-            Panel::Accounts if self.accounts.previewing() => tr("Review models"),
-            Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Provider(_))) => {
-                tr("Custom provider")
-            }
-            Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
-            Panel::Accounts if self.accounts.catalog => tr("Choose a model"),
-            Panel::Accounts => provider
-                .as_ref()
-                .map_or_else(|| tr("Accounts & models"), |p| p.label.as_str()),
-            Panel::Display => tr("Appearance"),
-            Panel::Chat => tr("Conversation"),
-            Panel::Project => tr("Project and tools"),
-            Panel::Help => tr("Keyboard shortcuts"),
-            Panel::Keys => tr("Edit shortcuts"),
-            Panel::Effort => tr("Reasoning effort"),
-            Panel::History => tr("Conversations"),
-            Panel::Exit => tr("Close Kepik?"),
-            Panel::Grant => self.grant_title(),
-            Panel::Review => tr("Review interruption"),
-            Panel::Rename => tr("Rename conversation"),
-            Panel::Folder => tr("Add to conversation"),
         };
         ui.horizontal(|ui| {
-            let nested = matches!(
-                panel,
-                Panel::Accounts | Panel::Display | Panel::Chat | Panel::Keys | Panel::Project
-            ) || (panel == Panel::Models && self.picker.source.is_some());
+            let nested = !two_col
+                && (matches!(
+                    panel,
+                    Panel::Accounts | Panel::Display | Panel::Chat | Panel::Keys | Panel::Project
+                ) || (panel == Panel::Models && self.picker.source.is_some()));
             if nested && icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked() {
                 self.back();
             }
@@ -528,16 +884,222 @@ impl Desktop {
         ui.add_space(12.);
     }
 
+    fn settings_two_col(
+        &mut self,
+        ui: &mut Ui,
+        active: Panel,
+        page: Id,
+        h: f32,
+        motion: PageMotion,
+    ) {
+        let t = self.theme;
+        let rail_w = 208.;
+        let gap = 16.;
+        let total = ui.available_rect_before_wrap();
+        let rail_rect = Rect::from_min_size(total.min, vec2(rail_w, h));
+        let content_rect = Rect::from_min_max(
+            pos2((rail_rect.right() + gap).min(total.right()), total.top()),
+            pos2(total.right(), (total.top() + h).min(total.bottom())),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
+            Frame::NONE
+                .fill(t.container)
+                .corner_radius(design::shape::LARGE)
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(rail_w - 16.);
+                    ui.set_min_height((h - 16.).max(1.));
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    let items = [
+                        (Panel::Display, ic::PALETTE, tr("Appearance")),
+                        (Panel::Chat, ic::CHAT_CIRCLE_TEXT, tr("Conversation")),
+                        (Panel::Project, ic::FOLDER_OPEN, tr("Project and tools")),
+                        (
+                            Panel::Accounts,
+                            ic::PLUGS_CONNECTED,
+                            tr("Accounts & models"),
+                        ),
+                        (Panel::Keys, ic::KEYBOARD, tr("Edit shortcuts")),
+                    ];
+                    let pill_w = ui.available_width();
+                    for (target, glyph, label) in items {
+                        let selected = active == target;
+                        let (r, resp) = ui.allocate_exact_size(vec2(pill_w, 44.), Sense::click());
+                        resp.widget_info(|| {
+                            WidgetInfo::selected(
+                                WidgetType::Button,
+                                resp.enabled(),
+                                selected,
+                                label,
+                            )
+                        });
+                        let state = design::Interaction::sample(&resp, t);
+                        let radius = CornerRadius::same(design::shape::full(44.));
+                        let (fill, ink, icon_font) = if selected {
+                            (t.accent, t.on_accent, design::filled_symbol(20.))
+                        } else {
+                            (Color32::TRANSPARENT, t.text, design::symbol(20.))
+                        };
+                        let p = ui.painter();
+                        if fill != Color32::TRANSPARENT {
+                            p.rect_filled(r, radius, fill);
+                        }
+                        state.paint(
+                            p,
+                            r,
+                            radius,
+                            if selected { t.on_accent } else { t.primary },
+                            t.primary,
+                        );
+                        p.text(
+                            r.left_center() + vec2(18., 0.),
+                            Align2::CENTER_CENTER,
+                            glyph,
+                            icon_font,
+                            if selected { t.on_accent } else { t.primary },
+                        );
+                        let font = if selected {
+                            design::type_scale::emphasized(design::type_scale::label_large())
+                        } else {
+                            design::type_scale::label_large()
+                        };
+                        let text = design::elide(p, label, font.clone(), (pill_w - 42.).max(1.));
+                        p.text(
+                            r.left_center() + vec2(34., 0.),
+                            Align2::LEFT_CENTER,
+                            text,
+                            font,
+                            ink,
+                        );
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            if target == Panel::Accounts {
+                                self.open_accounts();
+                            } else {
+                                self.sheet = Default::default();
+                                self.panel = Some(target);
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                        self.reset_preferences_button(ui, true);
+                        if cfg!(windows) {
+                            ui.label(
+                                RichText::new(format!("Kepik v{}", kepik_updates::build_version()))
+                                    .font(design::type_scale::label_medium())
+                                    .color(t.muted),
+                            );
+                        }
+                    });
+                });
+        });
+
+        ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
+            motion.body(ui, |ui| {
+                let nested_accounts = active == Panel::Accounts
+                    && (self.accounts.managing()
+                        || self.accounts.entry.is_some()
+                        || self.accounts.catalog);
+                let nested_keys = active == Panel::Keys && self.sheet.from_help;
+                let mut body_h = h;
+                if nested_accounts || nested_keys {
+                    let sub_title = if nested_keys {
+                        tr("Edit shortcuts").to_owned()
+                    } else if matches!(self.accounts.entry, Some(Entry::Confirm { .. })) {
+                        tr("Confirm action").to_owned()
+                    } else if self.accounts.previewing() {
+                        tr("Review models").to_owned()
+                    } else if matches!(self.accounts.entry, Some(Entry::Provider(_))) {
+                        tr("Custom provider").to_owned()
+                    } else if self.accounts.entry.is_some() {
+                        tr("Connection details").to_owned()
+                    } else if self.accounts.catalog {
+                        tr("Choose a model").to_owned()
+                    } else {
+                        self.accounts
+                            .current_provider()
+                            .map_or_else(String::new, |p| p.label)
+                    };
+                    let mut go_back = false;
+                    let mut provider_id = String::new();
+                    if self.accounts.managing()
+                        && self.accounts.entry.is_none()
+                        && !self.accounts.catalog
+                    {
+                        if let Some(p) = self.accounts.current_provider() {
+                            provider_id = p.id;
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        go_back = icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked();
+                        if !provider_id.is_empty() {
+                            let (r, _) = ui.allocate_exact_size(vec2(24., 28.), Sense::hover());
+                            models::mark(ui, t, &provider_id, r.center());
+                        }
+                        ui.label(
+                            RichText::new(sub_title)
+                                .font(design::type_scale::emphasized(
+                                    design::type_scale::title_medium(),
+                                ))
+                                .color(t.text),
+                        );
+                    });
+                    ui.add_space(6.);
+                    body_h = (h - 46.).max(96.);
+                    if go_back {
+                        self.back();
+                        return;
+                    }
+                }
+                match active {
+                    Panel::Display => {
+                        self.display_preview(ui);
+                        ui.add_space(8.);
+                        ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                        let scroll_h = ui.available_height().min(body_h).max(96.);
+                        ScrollArea::vertical()
+                            .id_salt(page)
+                            .animated(t.motion)
+                            .max_height(scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| self.display_preferences_body(ui, true));
+                    }
+                    Panel::Chat | Panel::Project | Panel::Keys => {
+                        ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                        ScrollArea::vertical()
+                            .id_salt(page)
+                            .animated(t.motion)
+                            .max_height(body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| match active {
+                                Panel::Chat => self.chat_preferences(ui),
+                                Panel::Project => self.project_preferences(ui),
+                                _ => self.shortcuts(ui, true),
+                            });
+                    }
+                    Panel::Accounts => self.connections(ui, body_h),
+                    _ => {}
+                }
+            });
+        });
+    }
+
     fn panel_body(&mut self, ui: &mut Ui, panel: Panel, page: Id, h: f32) {
         let t = self.theme;
         match panel {
-            Panel::Settings
-            | Panel::Display
-            | Panel::Chat
-            | Panel::Project
-            | Panel::Help
-            | Panel::Keys
-            | Panel::Effort => {
+            Panel::Display => {
+                self.display_preview(ui);
+                ui.add_space(8.);
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                let scroll_h = ui.available_height().min(h).max(96.);
+                ScrollArea::vertical()
+                    .id_salt(page)
+                    .animated(t.motion)
+                    .max_height(scroll_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.display_preferences_body(ui, false));
+            }
+            Panel::Settings | Panel::Chat | Panel::Project | Panel::Help | Panel::Keys => {
                 // Keep overflow discoverable at rest, including with keyboard navigation.
                 ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
                 ScrollArea::vertical()
@@ -549,12 +1111,10 @@ impl Desktop {
                         Panel::Settings => self.preferences(ui),
                         Panel::Chat => self.chat_preferences(ui),
                         Panel::Project => self.project_preferences(ui),
-                        Panel::Display => self.display_preferences(ui),
-                        Panel::Effort => self.effort_options(ui),
                         _ => self.shortcuts(ui, panel == Panel::Keys),
                     });
             }
-            Panel::Models => self.model_picker(ui),
+            Panel::Folder | Panel::Models | Panel::Effort => {}
             Panel::Accounts => self.connections(ui, h),
 
             Panel::History if self.archive_height(ui.ctx()) >= 0.5 => {
@@ -572,27 +1132,26 @@ impl Desktop {
             Panel::Grant => self.grant(ui, h),
             Panel::Review => self.project_review(ui, h),
             Panel::Rename => self.rename(ui),
-            Panel::Folder => {
-                ScrollArea::vertical()
-                    .id_salt(page)
-                    .animated(t.motion)
-                    .max_height(h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| self.folder_actions(ui));
-            }
             Panel::Exit => {
                 ui.label(tr("Closing stops active work and discards unsent drafts. Saved conversations stay on this device."));
                 ui.add_space(16.);
-                ui.horizontal(|ui| {
-                    if control(ui, t, "", tr("Keep open"), Kind::Primary, vec2(156., 46.)).clicked()
-                    {
-                        self.panel = None;
-                    }
-                    if control(ui, t, "", tr("Close"), Kind::Plain, vec2(110., 46.)).clicked() {
-                        self.close = true;
-                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                    }
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 48.),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        let close_w = button_width(ui, tr("Close"), 104.);
+                        let keep_w = button_width(ui, tr("Keep open"), 128.);
+                        if destructive_button(ui, t, tr("Close"), vec2(close_w, 48.)).clicked() {
+                            self.close = true;
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        if control(ui, t, "", tr("Keep open"), Kind::Soft, vec2(keep_w, 48.))
+                            .clicked()
+                        {
+                            self.panel = None;
+                        }
+                    },
+                );
             }
         }
     }
@@ -930,7 +1489,7 @@ fn provider_row(
                         let size = vec2(width, 40.);
                         let w = ui
                             .painter()
-                            .layout_no_wrap(name.into(), FontId::proportional(15.), t.text)
+                            .layout_no_wrap(name.into(), design::type_scale::label_large(), t.text)
                             .size()
                             .x;
                         let response = if w + 44. <= width {
@@ -1240,5 +1799,433 @@ mod motion_tests {
         assert_eq!(frame(2.04, "display", true), 1.);
         assert_eq!(frame(3., "settings", false), 1.);
         assert_eq!(frame(3.01, "settings", true), 1.);
+    }
+}
+
+#[cfg(test)]
+mod popover_tests {
+    use super::*;
+
+    fn test_app(ctx: &Context) -> (Desktop, bridge::fixture::Peer) {
+        let (bridge, peer) = bridge::fixture::pair();
+        design::fonts(ctx);
+        let mut app = Desktop::with_bridge(ctx, None, bridge, Preferences::default());
+        app.online = true;
+        app.theme.motion = false;
+        app.theme.apply(ctx);
+        app.session = "s_pop".into();
+        app.model = "openai/gpt-5".into();
+        app.route = "OpenAI API".into();
+        app.effort = effort::Effort::from_snapshot(&json!({
+            "session_id": "s_pop",
+            "model": "openai/gpt-5",
+            "supported": true,
+            "effort": "medium",
+            "override": "medium",
+            "levels": ["low", "medium", "high"]
+        }));
+        app.accounts.info = json!({
+            "default_available": true,
+            "default_model": "openai/gpt-5",
+            "keys": ["openai"]
+        });
+        (app, peer)
+    }
+
+    fn run_frame(ctx: &Context, app: &mut Desktop, size: Vec2, events: Vec<Event>) -> FullOutput {
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.workspace(ui));
+                app.modal(ctx);
+            },
+        )
+    }
+
+    fn click_pos(ctx: &Context, app: &mut Desktop, size: Vec2, pos: Pos2) -> FullOutput {
+        run_frame(
+            ctx,
+            app,
+            size,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            ctx,
+            app,
+            size,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        )
+    }
+
+    fn press_esc(ctx: &Context, app: &mut Desktop, size: Vec2) -> FullOutput {
+        run_frame(
+            ctx,
+            app,
+            size,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_frame(
+            ctx,
+            app,
+            size,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        )
+    }
+
+    fn elevated_surface_rect(
+        out: &FullOutput,
+        fill: Color32,
+        radius: Option<CornerRadius>,
+        stroke: Option<Color32>,
+    ) -> Option<Rect> {
+        out.shapes.iter().find_map(|s| {
+            let Shape::Vec(items) = &s.shape else {
+                return None;
+            };
+            let has_shadow = items
+                .iter()
+                .any(|item| matches!(item, Shape::Rect(r) if r.blur_width > 0.));
+            if !has_shadow {
+                return None;
+            }
+            items.iter().find_map(|item| match item {
+                Shape::Rect(r)
+                    if r.fill == fill
+                        && radius.is_none_or(|rad| r.corner_radius == rad)
+                        && stroke.is_none_or(|col| r.stroke.color == col) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+        })
+    }
+
+    fn composer_has_or_queued_focus(ctx: &Context, app: &Desktop) -> bool {
+        app.focus || ctx.memory(|m| m.has_focus(Id::new(("prompt", &app.session))))
+    }
+
+    fn has_fullscreen_scrim(out: &FullOutput, screen: Rect, t: Theme) -> bool {
+        let scrim = t.scrim.gamma_multiply(0.32);
+        out.shapes.iter().any(|s| match &s.shape {
+            Shape::Rect(r) => {
+                (r.rect.width() - screen.width()).abs() < 2.
+                    && (r.rect.height() - screen.height()).abs() < 2.
+                    && r.fill == scrim
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn composer_popovers_anchor_above_triggers_without_scrim_and_clamp_in_compact_viewports() {
+        for size in [vec2(1230., 810.), vec2(460., 530.)] {
+            let ctx = Context::default();
+            let (mut app, _peer) = test_app(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let safe = screen.shrink(11.);
+
+            // Initial frame populates all three composer trigger anchors.
+            run_frame(&ctx, &mut app, size, vec![]);
+            let anchors = [
+                (Panel::Folder, app.folder_anchor.expect("folder anchor")),
+                (Panel::Models, app.model_anchor.expect("model anchor")),
+                (Panel::Effort, app.effort_anchor.expect("effort anchor")),
+            ];
+
+            for (expected, anchor) in anchors {
+                click_pos(&ctx, &mut app, size, anchor.center());
+                assert_eq!(app.panel, Some(expected), "size={size:?}");
+                // Let the egui Area finish its first-frame sizing pass.
+                run_frame(&ctx, &mut app, size, vec![]);
+                let out = run_frame(&ctx, &mut app, size, vec![]);
+                assert!(
+                    !has_fullscreen_scrim(&out, screen, app.theme),
+                    "{expected:?} must not render a full-screen dark scrim"
+                );
+                let rect = elevated_surface_rect(
+                    &out,
+                    app.theme.raised,
+                    Some(CornerRadius::same(design::shape::LARGE_PLUS)),
+                    Some(app.theme.outline),
+                )
+                .unwrap_or_else(|| panic!("missing elevated popover container for {expected:?}"));
+                assert!(
+                    rect.bottom() <= anchor.top() + 1.,
+                    "{expected:?} should sit above trigger: popover={rect:?}, anchor={anchor:?}"
+                );
+                assert!(
+                    safe.contains_rect(rect),
+                    "{expected:?} overflowed viewport {size:?}: popover={rect:?}, safe={safe:?}"
+                );
+
+                // Clicking the same trigger again toggles the popover closed.
+                click_pos(&ctx, &mut app, size, anchor.center());
+                assert_eq!(
+                    app.panel, None,
+                    "{expected:?} should toggle closed on re-click"
+                );
+                assert!(
+                    composer_has_or_queued_focus(&ctx, &app),
+                    "closing {expected:?} should restore composer focus"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn composer_popover_outside_click_and_escape_step_back_and_close() {
+        let size = vec2(920., 680.);
+        let ctx = Context::default();
+        let (mut app, mut peer) = test_app(&ctx);
+        run_frame(&ctx, &mut app, size, vec![]);
+
+        // 1. Clicking outside Folder popover closes it cleanly.
+        let folder = app.folder_anchor.unwrap();
+        click_pos(&ctx, &mut app, size, folder.center());
+        assert_eq!(app.panel, Some(Panel::Folder));
+        run_frame(&ctx, &mut app, size, vec![]);
+        click_pos(&ctx, &mut app, size, pos2(20., 20.));
+        assert_eq!(app.panel, None);
+        assert!(composer_has_or_queued_focus(&ctx, &app));
+
+        // 2. Pressing Esc closes Effort popover cleanly.
+        let effort = app.effort_anchor.unwrap();
+        click_pos(&ctx, &mut app, size, effort.center());
+        assert_eq!(app.panel, Some(Panel::Effort));
+        run_frame(&ctx, &mut app, size, vec![]);
+        press_esc(&ctx, &mut app, size);
+        assert_eq!(app.panel, None);
+        assert!(composer_has_or_queued_focus(&ctx, &app));
+
+        // 3. Multi-source Model popover: Esc steps back from model list to source list,
+        //    then a second Esc closes it and restores composer focus.
+        let model = app.model_anchor.unwrap();
+        click_pos(&ctx, &mut app, size, model.center());
+        assert_eq!(app.panel, Some(Panel::Models));
+        assert!(app.picker.source.is_none());
+        app.picker.source = Some("openai".into());
+        app.accounts.models = vec![json!({"id": "openai/gpt-5"})];
+        run_frame(&ctx, &mut app, size, vec![]);
+        let out = run_frame(&ctx, &mut app, size, vec![]);
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(txt) if txt.galley.job.text == ic::ARROW_LEFT
+        )));
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(txt) if txt.galley.job.text == tr("Add connection")
+        )));
+        press_esc(&ctx, &mut app, size);
+        assert_eq!(app.panel, Some(Panel::Models));
+        assert!(app.picker.source.is_none());
+        press_esc(&ctx, &mut app, size);
+        assert_eq!(app.panel, None);
+        assert!(composer_has_or_queued_focus(&ctx, &app));
+
+        // 4. Single-source Model popover hides Back button, shows Add connection,
+        //    and closes directly on a single Esc.
+        app.accounts.info = json!({"default_available": true, "default_model": "openai/gpt-5"});
+        click_pos(&ctx, &mut app, size, model.center());
+        assert_eq!(app.panel, Some(Panel::Models));
+        assert_eq!(app.picker.source.as_deref(), Some(""));
+        let (id, method, _) = peer.next().expect("models request");
+        assert_eq!(method, "models");
+        peer.reply(id, &method, Ok(json!({"models": [{"id": "openai/gpt-5"}]})));
+        app.receive(&ctx);
+        run_frame(&ctx, &mut app, size, vec![]);
+        let out = run_frame(&ctx, &mut app, size, vec![]);
+        assert!(!out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(txt) if txt.galley.job.text == ic::ARROW_LEFT
+        )));
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(txt) if txt.galley.job.text == tr("Add connection")
+        )));
+        press_esc(&ctx, &mut app, size);
+        assert_eq!(app.panel, None);
+        assert!(composer_has_or_queued_focus(&ctx, &app));
+    }
+
+    #[test]
+    fn popover_unfold_motion_blooms_upward_and_respects_reduced_motion() {
+        let ctx = Context::default();
+        let step = |time: f64, open: Option<Panel>, motion: bool| {
+            let mut result = (0., 0.);
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| match open {
+                    Some(panel) => result = sample_popover_motion(ctx, panel, motion),
+                    None => reset_popover_motion(ctx),
+                },
+            );
+            result
+        };
+        assert_eq!(step(0.0, None, true), (0., 0.));
+        // Frame 1 starts from 0 (shifted down toward trigger) and blooms smoothly upward.
+        assert_eq!(step(1.0, Some(Panel::Folder), true), (0., 0.));
+        let (k_mid, alpha_mid) = step(1.05, Some(Panel::Folder), true);
+        assert!((0.3..1.05).contains(&k_mid), "k_mid={k_mid}");
+        assert!((0.5..=1.0).contains(&alpha_mid), "alpha_mid={alpha_mid}");
+        assert_eq!(step(2.0, Some(Panel::Folder), true), (1., 1.));
+
+        // Switching directly to another popover restarts the bloom cleanly.
+        assert_eq!(step(2.1, Some(Panel::Models), true), (0., 0.));
+        let (k_next, _) = step(2.15, Some(Panel::Models), true);
+        assert!(k_next > 0.3, "k_next={k_next}");
+
+        // Reduced motion snaps immediately to rest.
+        assert_eq!(step(2.2, None, false), (0., 0.));
+        assert_eq!(step(2.3, Some(Panel::Effort), false), (1., 1.));
+    }
+
+    #[test]
+    fn m3e_compliance_waiting_indicator_and_advanced_disclosure() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let (mut app, _peer) = test_app(&ctx);
+        app.project = Some(PathBuf::from("demo"));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720., 640.));
+
+        // 1. Folder attachment import renders Kepik's morphing M3E waiting mesh.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.importing = Some(rx);
+        app.panel = Some(Panel::Folder);
+        run_frame(&ctx, &mut app, screen.size(), vec![]);
+        let out = run_frame(&ctx, &mut app, screen.size(), vec![]);
+        assert!(out
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Mesh(_))));
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(txt) if txt.galley.job.text == tr("Copying attachments…")
+        )));
+        app.importing = None;
+        app.panel = None;
+
+        // 2. True modal renders on elevated t.raised surface with a 32% scrim, and the
+        //    Advanced disclosure row exposes AccessKit expanded state and toggles cleanly.
+        app.panel = Some(Panel::Project);
+        run_frame(&ctx, &mut app, screen.size(), vec![]);
+        let out = run_frame(&ctx, &mut app, screen.size(), vec![]);
+        let t = app.theme;
+        assert!(has_fullscreen_scrim(&out, screen, t));
+        assert!(elevated_surface_rect(&out, t.raised, None, None).is_some());
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let adv = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.label() == Some(tr("Advanced"))).then_some(n))
+            .expect("Advanced disclosure button in AccessKit tree");
+        assert_eq!(adv.is_expanded(), Some(false));
+        let bounds = adv.bounds().expect("Advanced bounds");
+        let pos = pos2(
+            (bounds.x0 + bounds.x1) as f32 * 0.5,
+            (bounds.y0 + bounds.y1) as f32 * 0.5,
+        );
+        click_pos(&ctx, &mut app, screen.size(), pos);
+        assert!(app.advanced_access_open);
+        let out = run_frame(&ctx, &mut app, screen.size(), vec![]);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let adv = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.label() == Some(tr("Advanced"))).then_some(n))
+            .expect("Advanced disclosure button after expand");
+        assert_eq!(adv.is_expanded(), Some(true));
+    }
+
+    #[test]
+    fn wide_settings_uses_two_column_rail_pinned_preview_and_standardized_exit_dialog() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let (mut app, _peer) = test_app(&ctx);
+        let size = vec2(900., 760.);
+
+        // 1. Wide desktop Settings opens 2-column rail defaulting to Appearance with pinned Preview.
+        app.panel = Some(Panel::Settings);
+        run_frame(&ctx, &mut app, size, vec![]);
+        let out = run_frame(&ctx, &mut app, size, vec![]);
+        let t = app.theme;
+        let has = |label: &str| {
+            out.shapes.iter().any(|s| match &s.shape {
+                Shape::Text(txt) => txt.galley.job.text == label,
+                _ => false,
+            })
+        };
+        assert!(has(tr("Appearance")));
+        assert!(has(tr("Conversation")));
+        assert!(has(tr("Project and tools")));
+        assert!(has(tr("Accounts & models")));
+        assert!(has(tr("Edit shortcuts")));
+        assert!(has(tr("Preview")));
+        assert!(!has(tr("Quick settings")));
+
+        // Modal expands up to 760px on wide viewports and Esc closes cleanly.
+        let modal_rect = elevated_surface_rect(&out, t.raised, None, None).expect("settings modal");
+        assert!((modal_rect.width() - 760.).abs() < 2., "{modal_rect:?}");
+        press_esc(&ctx, &mut app, size);
+        assert_eq!(app.panel, None);
+
+        // 2. Exit confirmation dialog right-aligns [Keep open (Soft)] [Close (Error)].
+        app.panel = Some(Panel::Exit);
+        run_frame(&ctx, &mut app, size, vec![]);
+        let out = run_frame(&ctx, &mut app, size, vec![]);
+        let text_rect = |label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(txt) if txt.galley.job.text == label => {
+                        Some(Rect::from_min_size(txt.pos, txt.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label:?}"))
+        };
+        let keep = text_rect(tr("Keep open"));
+        let close = text_rect(tr("Close"));
+        assert!(keep.right() < close.left());
+        assert!(out.shapes.iter().any(|s| match &s.shape {
+            Shape::Rect(r) => r.fill == t.error && r.rect.contains(close.center()),
+            _ => false,
+        }));
     }
 }

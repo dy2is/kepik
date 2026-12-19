@@ -63,7 +63,7 @@ impl Desktop {
     }
 
     pub(super) fn ready_to_send(&self) -> bool {
-        !self.threads.inspecting()
+        !self.threads.blocking()
             && self.online
             && !self.controls_locked()
             && !self.override_indeterminate_block
@@ -103,7 +103,7 @@ impl Desktop {
     fn remove_follow_up(&mut self, qid: String) {
         if !self.online
             || self.controls_locked()
-            || self.threads.inspecting()
+            || self.threads.blocking()
             || !self
                 .conversation
                 .queue
@@ -214,73 +214,86 @@ impl Desktop {
         }
     }
 
+    pub(super) fn follow_up_height(&self) -> f32 {
+        let n = self.conversation.queue.waiting.len();
+        if n == 0 {
+            0.
+        } else if n == 1 {
+            52.
+        } else {
+            let rows = n as f32 * 32. + (n.saturating_sub(1) as f32) * 2.;
+            (6. + 24. + 2. + rows + 6.).min(132.)
+        }
+    }
+
     pub(super) fn follow_up_bar(&mut self, ui: &mut Ui, rect: &mut Rect) {
+        let h = self.follow_up_height();
+        if h <= 0. {
+            return;
+        }
         let queue = &self.conversation.queue.waiting;
-        let Some(entry) = queue.first() else { return };
         let t = self.theme;
-        let bar = Rect::from_min_size(rect.left_top(), vec2(rect.width(), 52.));
-        rect.min.y = bar.bottom();
-        let width = (bar.width() - 10.).min(792.);
-        let bar = Rect::from_center_size(bar.center(), vec2(width, 48.));
-        let status = if entry.claimed {
-            tr("Sending follow-up…")
-        } else {
-            tr("Queued")
-        };
-        let label = if queue.len() > 1 {
-            format!("{status} ({})", queue.len())
-        } else {
-            status.to_string()
-        };
+        let card = Rect::from_min_size(rect.left_top(), vec2(rect.width(), h));
+        rect.min.y = card.bottom();
+        let can_cancel = self.online && !self.controls_locked() && !self.threads.blocking();
         let mut cancel = None;
-        // A queue advance during a press must not cancel the next message.
-        let key = format!("follow-up/{}/{}", self.session, entry.id);
-        workspace::area(ui, &key, bar, |ui| {
-            let progress = design::motion::Spring::FastEffects.sample(
-                ui.ctx(),
-                ui.id().with("claimed"),
-                entry.claimed,
-                t.motion,
-            );
-            ui.painter().rect_filled(
-                bar,
-                design::shape::LARGE,
-                t.high.lerp_to_gamma(t.accent, progress),
-            );
-            let ink = if entry.claimed { t.on_accent } else { t.text };
-            let status = if entry.claimed {
-                t.on_accent
+
+        if queue.len() == 1 {
+            let entry = &queue[0];
+            let label = if entry.claimed {
+                tr("Sending follow-up…")
             } else {
-                t.primary
+                tr("Queued")
             };
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
-                ui.add_space(8.);
-                ui.label(
-                    RichText::new(if entry.claimed { ic::SEND } else { ic::CLOCK })
-                        .font(design::symbol(20.))
-                        .color(status),
+            // A queue advance during a press must not cancel the next message.
+            let key = format!("follow-up/{}/{}", self.session, entry.id);
+            workspace::area(ui, &key, card, |ui| {
+                let progress = design::motion::Spring::FastEffects.sample(
+                    ui.ctx(),
+                    ui.id().with("claimed"),
+                    entry.claimed,
+                    t.motion,
                 );
-                ui.label(
-                    RichText::new(label)
-                        .font(type_scale::emphasized(type_scale::label_large()))
-                        .color(status),
+                ui.painter().rect(
+                    card,
+                    design::shape::LARGE,
+                    t.container.lerp_to_gamma(t.accent, progress),
+                    Stroke::new(1.0_f32, t.outline),
+                    StrokeKind::Inside,
                 );
-                let font = type_scale::body_medium();
-                let reserve = if entry.claimed { 16. } else { 58. };
-                let w = (ui.available_width() - reserve).max(1.);
-                let text = workspace::middle_elide(ui.painter(), &entry.text, font.clone(), w);
-                let preview = ui.add_sized(
-                    vec2(w, 44.),
-                    Label::new(RichText::new(text).font(font).color(ink)).truncate(),
-                );
-                ui.ctx()
-                    .accesskit_node_builder(preview.id, |node| node.set_label(entry.text.as_str()));
-                preview.on_hover_text(&entry.text);
-                if !entry.claimed {
-                    ui.add_enabled_ui(
-                        self.online && !self.controls_locked() && !self.threads.inspecting(),
-                        |ui| {
+                let ink = if entry.claimed { t.on_accent } else { t.text };
+                let status = if entry.claimed {
+                    t.on_accent
+                } else {
+                    t.primary
+                };
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.add_space(10.);
+                    ui.label(
+                        RichText::new(if entry.claimed { ic::SEND } else { ic::CLOCK })
+                            .font(design::symbol(20.))
+                            .color(status),
+                    );
+                    ui.label(
+                        RichText::new(label)
+                            .font(type_scale::emphasized(type_scale::label_large()))
+                            .color(status),
+                    );
+                    let font = type_scale::body_medium();
+                    let reserve = if entry.claimed { 16. } else { 58. };
+                    let w = (ui.available_width() - reserve).max(1.);
+                    let text = workspace::middle_elide(ui.painter(), &entry.text, font.clone(), w);
+                    let preview = ui.add_sized(
+                        vec2(w, 44.),
+                        Label::new(RichText::new(text).font(font).color(ink)).truncate(),
+                    );
+                    ui.ctx().accesskit_node_builder(preview.id, |node| {
+                        node.set_label(entry.text.as_str())
+                    });
+                    preview.on_hover_text(&entry.text);
+                    if !entry.claimed {
+                        ui.add_enabled_ui(can_cancel, |ui| {
                             if icon_button(
                                 ui,
                                 t,
@@ -293,11 +306,127 @@ impl Desktop {
                             {
                                 cancel = Some(entry.id.clone());
                             }
-                        },
-                    );
-                }
+                        });
+                    }
+                });
             });
-        });
+        } else {
+            let key = format!("follow-up-queue/{}", self.session);
+            workspace::area(ui, &key, card, |ui| {
+                ui.painter().rect(
+                    card,
+                    design::shape::LARGE,
+                    t.container,
+                    Stroke::new(1.0_f32, t.outline),
+                    StrokeKind::Inside,
+                );
+                let inner = card.shrink2(vec2(10., 5.));
+                workspace::area(ui, "follow-up-inner", inner, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.horizontal(|ui| {
+                        ui.set_height(22.);
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        ui.label(
+                            RichText::new(ic::CLOCK)
+                                .font(design::symbol(16.))
+                                .color(t.primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("{} ({})", tr("Queued"), queue.len()))
+                                .font(type_scale::emphasized(type_scale::label_medium()))
+                                .color(t.primary),
+                        );
+                    });
+                    ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                    ScrollArea::vertical()
+                        .id_salt(("follow-up-list", &self.session))
+                        .animated(t.motion)
+                        .max_height((inner.height() - 24.).max(32.))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            for (index, entry) in queue.iter().enumerate() {
+                                ui.push_id(&entry.id, |ui| {
+                                    let (row_rect, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 32.),
+                                        Sense::hover(),
+                                    );
+                                    let progress = design::motion::Spring::FastEffects.sample(
+                                        ui.ctx(),
+                                        ui.id().with("claimed"),
+                                        entry.claimed,
+                                        t.motion,
+                                    );
+                                    if progress > 0. {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            design::shape::SMALL,
+                                            t.high.lerp_to_gamma(t.accent, progress),
+                                        );
+                                    }
+                                    let ink = if entry.claimed { t.on_accent } else { t.text };
+                                    let badge_ink =
+                                        if entry.claimed { t.on_accent } else { t.muted };
+                                    let badge = if entry.claimed {
+                                        tr("Sending…").to_owned()
+                                    } else {
+                                        format!("#{}", index + 1)
+                                    };
+                                    workspace::area(ui, &entry.id, row_rect, |ui| {
+                                        ui.horizontal_centered(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.;
+                                            ui.add_space(4.);
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .font(type_scale::emphasized(
+                                                        type_scale::label_medium(),
+                                                    ))
+                                                    .color(badge_ink),
+                                            );
+                                            let font = type_scale::body_medium();
+                                            let reserve = if entry.claimed { 8. } else { 40. };
+                                            let w = (ui.available_width() - reserve).max(1.);
+                                            let text = workspace::middle_elide(
+                                                ui.painter(),
+                                                &entry.text,
+                                                font.clone(),
+                                                w,
+                                            );
+                                            let preview = ui.add_sized(
+                                                vec2(w, 30.),
+                                                Label::new(
+                                                    RichText::new(text).font(font).color(ink),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.ctx().accesskit_node_builder(preview.id, |node| {
+                                                node.set_label(entry.text.as_str())
+                                            });
+                                            preview.on_hover_text(&entry.text);
+                                            if !entry.claimed {
+                                                ui.add_enabled_ui(can_cancel, |ui| {
+                                                    if icon_button(
+                                                        ui,
+                                                        t,
+                                                        ic::X,
+                                                        tr("Remove queued message"),
+                                                        Kind::Plain,
+                                                        Vec2::splat(32.),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        cancel = Some(entry.id.clone());
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                });
+            });
+        }
         if let Some(qid) = cancel {
             self.remove_follow_up(qid)
         }

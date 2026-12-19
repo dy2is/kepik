@@ -122,7 +122,47 @@ fn tooltip(row: &Row, metadata: &str) -> String {
     parts.join("\n")
 }
 
+fn matches_sidebar_query(row: &Row, needle: &str) -> bool {
+    if name(row).to_lowercase().contains(needle) || row.title.to_lowercase().contains(needle) {
+        return true;
+    }
+    if row
+        .cwd
+        .as_deref()
+        .filter(|p| !crate::spaces::managed(p))
+        .is_some_and(|path| {
+            row.project_hint
+                .as_deref()
+                .is_some_and(|h| h.to_lowercase().contains(needle))
+                || scope::folder_name(path).to_lowercase().contains(needle)
+        })
+    {
+        return true;
+    }
+    row.snippet
+        .as_deref()
+        .is_some_and(|s| s.to_lowercase().contains(needle))
+}
+
 impl Desktop {
+    fn empty_sidebar_results(&self, ui: &mut Ui, h: f32) {
+        let t = self.theme;
+        ui.vertical_centered(|ui| {
+            ui.add_space(((h - 80.) * 0.28).max(16.));
+            ui.label(
+                RichText::new(ic::NO_RESULTS)
+                    .font(design::symbol(28.))
+                    .color(t.muted),
+            );
+            ui.add_space(6.);
+            ui.label(
+                RichText::new(tr("No matching conversations"))
+                    .font(type_scale::body_medium())
+                    .color(t.muted),
+            );
+        });
+    }
+
     // Replace the leading glyph instead of taking another 48 points from a
     // compact title. A child disclosure never opens the parent options menu.
     fn agent_disclosure(
@@ -178,14 +218,30 @@ impl Desktop {
 
     pub(super) fn rows(&mut self, ui: &mut Ui, full: bool, max_height: f32) {
         let t = self.theme;
-        let entries = if full {
-            self.library.results.clone()
+        let sidebar_filter = if full {
+            ""
         } else {
+            self.library.sidebar_query.trim()
+        };
+        let entries: Arc<[Row]> = if full {
+            self.library.results.clone()
+        } else if sidebar_filter.is_empty() {
             self.library.recent.clone()
+        } else {
+            let needle = sidebar_filter.to_lowercase();
+            self.library
+                .recent
+                .iter()
+                .filter(|row| matches_sidebar_query(row, &needle))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into()
         };
         if entries.is_empty() {
             if full {
                 self.empty_results(ui, max_height);
+            } else if !sidebar_filter.is_empty() {
+                self.empty_sidebar_results(ui, max_height);
             }
             return;
         }
@@ -197,6 +253,8 @@ impl Desktop {
         let plain = Query::default();
         let query = if full {
             Query::new(self.library.filter.query.trim())
+        } else if !sidebar_filter.is_empty() {
+            Query::new(sidebar_filter)
         } else {
             Query::default()
         };
@@ -255,14 +313,30 @@ impl Desktop {
                 }
                 let id = ui.id().with(("row", &row.id));
                 let options = !row.id.starts_with('@');
+                let more_id = id.with("more");
+                let popup_id = more_id.with("popup");
+                let row_hovered = ui.rect_contains_pointer(r);
+                let row_focused = ui.memory(|m| m.has_focus(id) || m.has_focus(more_id));
+                let menu_open = Popup::is_id_open(ui.ctx(), popup_id);
+                let show_more = options && (full || row_hovered || row_focused || menu_open);
                 let mut hit = r;
                 if children {
                     hit.min.x += 48.;
                 }
-                if options {
+                if show_more {
                     hit.max.x -= 48.;
                 }
                 let response = ui.interact(hit, id, Sense::click());
+                if response.gained_focus() && options && !show_more {
+                    ui.ctx().request_repaint();
+                }
+                let trigger_menu = options
+                    && (response.secondary_clicked()
+                        || (response.has_focus()
+                            && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10))));
+                if trigger_menu {
+                    Popup::open_id(ui.ctx(), popup_id);
+                }
                 let data = details(row, full);
                 let mut label = tooltip(row, &data);
                 if !can_open {
@@ -323,7 +397,9 @@ impl Desktop {
                         },
                     );
                 }
-                let content = Rect::from_min_max(r.min + vec2(50., 0.), hit.max - vec2(4., 0.));
+                let right_pad = if show_more { 4. } else { 12. };
+                let content =
+                    Rect::from_min_max(r.min + vec2(50., 0.), hit.max - vec2(right_pad, 0.));
                 let snippet = row.snippet.as_deref().filter(|_| full);
                 let mut y = match (data.is_empty(), snippet) {
                     (false, Some(_)) => 22.,
@@ -385,8 +461,8 @@ impl Desktop {
                         expand = true;
                     }
                 }
-                if options {
-                    let more = Rect::from_min_max(pos2(hit.right(), r.top()), r.max);
+                if show_more || trigger_menu {
+                    let more = Rect::from_min_max(pos2(r.right() - 48., r.top()), r.max);
                     self.more_actions(ui, row, more, &response);
                 }
                 response

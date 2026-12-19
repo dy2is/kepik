@@ -83,6 +83,9 @@ impl Desktop {
                 if mode != self.prefs.permission_mode {
                     // 1-click switch with ZERO double-confirmation dialog.
                     self.prefs.set_permission_mode(mode);
+                    if self.session.is_empty() {
+                        self.permissions.mode = mode;
+                    }
                     sync_needed = true;
                 }
                 ui.add_space(4.);
@@ -119,37 +122,46 @@ impl Desktop {
                 ui.add_space(6.);
 
                 // Collapsible "Advanced" drawer so power-user toggles never clutter the 3-mode selector.
-                let caret = if self.advanced_access_open {
-                    ic::CARET_DOWN
-                } else {
-                    ic::CARET_RIGHT
-                };
-                let adv_row = ui.horizontal(|ui| {
-                    let (r, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
-                    if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(r, shape::SMALL, t.primary.gamma_multiply(0.06));
-                    }
-                    ui.painter().text(
-                        pos2(r.left() + 12., r.center().y),
-                        Align2::CENTER_CENTER,
-                        caret,
-                        design::symbol(18.),
-                        t.muted,
-                    );
-                    ui.painter().text(
-                        pos2(r.left() + 28., r.center().y),
-                        Align2::LEFT_CENTER,
-                        tr("Advanced"),
-                        type_scale::emphasized(type_scale::label_large()),
-                        t.text,
-                    );
-                    resp
-                });
-                if adv_row.inner.clicked() {
+                let label = tr("Advanced");
+                let (r, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+                if resp.clicked() {
                     self.advanced_access_open = !self.advanced_access_open;
                 }
+                resp.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::Button,
+                        resp.enabled(),
+                        self.advanced_access_open,
+                        label,
+                    )
+                });
+                ui.ctx().accesskit_node_builder(resp.id, |node| {
+                    node.set_expanded(self.advanced_access_open)
+                });
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                let state = design::Interaction::sample(&resp, t);
+                let radius = CornerRadius::same(shape::MEDIUM);
+                state.paint(ui.painter(), r, radius, t.text, t.primary);
+                let angle = design::motion::Spring::FastSpatial.sample(
+                    ui.ctx(),
+                    resp.id.with("disclosure"),
+                    self.advanced_access_open,
+                    t.motion,
+                );
+                design::motion::chevron(
+                    ui.painter(),
+                    pos2(r.left() + 14., r.center().y),
+                    angle,
+                    t.muted,
+                );
+                ui.painter().text(
+                    pos2(r.left() + 30., r.center().y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    type_scale::emphasized(type_scale::label_large()),
+                    t.text,
+                );
 
                 if self.advanced_access_open {
                     ui.add_space(4.);

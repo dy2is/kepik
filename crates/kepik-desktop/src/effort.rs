@@ -65,6 +65,7 @@ impl Desktop {
     pub fn effort_button(&mut self, ui: &mut Ui, compact: bool) {
         let level = label(self.effort.state["effort"].as_str().unwrap_or_default());
         let tip = format!("{} · {level}", tr("Reasoning effort"));
+        let height = 36.;
         let button = if compact {
             design::icon_button(
                 ui,
@@ -72,21 +73,41 @@ impl Desktop {
                 ic::BRAIN,
                 &tip,
                 Kind::Plain,
-                Vec2::splat(48.),
+                Vec2::splat(height),
             )
         } else {
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(
+                    level.into(),
+                    design::type_scale::label_large(),
+                    self.theme.text,
+                )
+                .size()
+                .x;
+            let width = (text_w + 48.).clamp(76., 124.);
             control(
                 ui,
                 self.theme,
                 ic::BRAIN,
                 level,
                 Kind::Plain,
-                vec2(124., 48.),
+                vec2(width, height),
             )
             .on_hover_text(tip)
         };
+        let open = self.panel == Some(Panel::Effort);
+        ui.ctx()
+            .accesskit_node_builder(button.id, |node| node.set_expanded(open));
+        self.effort_anchor = Some(button.rect);
         if button.clicked() {
-            self.panel = Some(Panel::Effort);
+            if open {
+                self.close_popover();
+            } else {
+                self.cancel_picker_requests();
+                self.panel = Some(Panel::Effort);
+            }
+            self.popover_toggled = true;
         }
     }
     pub fn effort_options(&mut self, ui: &mut Ui) {

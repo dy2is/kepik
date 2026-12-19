@@ -69,6 +69,7 @@ pub(super) struct Inspector {
     stack: Vec<Thread>,
     pub expanded: bool,
     pub expand_on_attach: Option<String>,
+    pub side_sheet: bool,
 }
 
 struct Thread {
@@ -90,8 +91,16 @@ impl Inspector {
         !self.stack.is_empty()
     }
 
+    pub fn blocking(&self) -> bool {
+        self.inspecting() && !self.side_sheet
+    }
+
     pub fn back(&mut self) {
         self.stack.pop();
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.stack.truncate(len);
     }
 
     pub fn root(&mut self) {
@@ -100,6 +109,7 @@ impl Inspector {
 
     pub fn attached(&mut self, sid: &str) {
         self.root();
+        self.side_sheet = false;
         self.expanded = self.expand_on_attach.take().as_deref() == Some(sid);
     }
 
@@ -186,34 +196,160 @@ impl Desktop {
         }
     }
 
-    pub(super) fn thread_view(&mut self, ui: &mut Ui) {
+    pub(super) fn thread_view(&mut self, ui: &mut Ui, side_sheet: bool) {
         let t = self.theme;
-        let Some(view) = self.threads.stack.last_mut() else {
+        let Some(top) = self.threads.stack.last() else {
             return;
         };
+        let stack_len = self.threads.stack.len();
+        let parent = top.parent.clone();
+        let ordinal = top.ordinal;
+        let name = top.name.clone();
+        let crumbs: Vec<String> = self
+            .threads
+            .stack
+            .iter()
+            .map(|thread| thread.name.clone())
+            .collect();
+
         let mut back = false;
+        let mut close = false;
+        let mut stop_clicked = false;
+        let mut nav: Option<usize> = None;
+
         ui.add_space(6.);
         ui.horizontal(|ui| {
-            ui.add_space(8.);
-            back = icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked();
+            if !side_sheet {
+                ui.add_space(8.);
+            }
+            if !side_sheet || stack_len > 1 {
+                back = icon(ui, t, ic::ARROW_LEFT, tr("Back")).clicked();
+            }
             let (r, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
-            agent_mark::paint(ui.painter(), r, &view.parent, view.ordinal, t);
-            ui.label(
-                RichText::new(&view.name)
-                    .font(ty::emphasized(ty::title_medium()))
-                    .color(t.text),
-            );
-            ui.label(
-                RichText::new(tr("Sub-agent"))
-                    .font(ty::body_medium())
-                    .color(t.muted),
-            );
+            agent_mark::paint(ui.painter(), r, &parent, ordinal, t);
+            let reserve = if side_sheet || self.conversation.busy() {
+                48.
+            } else {
+                8.
+            };
+            let title_budget = (ui.available_width() - reserve).max(24.);
+            let title_font = ty::emphasized(ty::title_medium());
+            let sub_w = ui
+                .painter()
+                .layout_no_wrap(tr("Sub-agent").into(), ty::body_medium(), t.muted)
+                .size()
+                .x;
+            let show_sub = title_budget > sub_w + 96.;
+            let name_w = if show_sub {
+                (title_budget - sub_w - 10.).max(24.)
+            } else {
+                title_budget
+            };
+            let elided_name = elide(ui.painter(), &name, title_font.clone(), name_w);
+            let label = ui.label(RichText::new(&elided_name).font(title_font).color(t.text));
+            if elided_name != name {
+                label.on_hover_text(&name);
+            }
+            if show_sub {
+                ui.label(
+                    RichText::new(tr("Sub-agent"))
+                        .font(ty::body_medium())
+                        .color(t.muted),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if side_sheet {
+                    close = icon(ui, t, ic::X, tr("Close")).clicked();
+                } else if self.conversation.busy() {
+                    ui.add_enabled_ui(!self.stopping && self.online, |ui| {
+                        let tip = if self.stopping {
+                            tr("Stopping…")
+                        } else {
+                            tr("Stop this turn")
+                        };
+                        stop_clicked =
+                            design::icon_button(ui, t, ic::STOP, tip, Kind::Stop, Vec2::splat(40.))
+                                .clicked();
+                    });
+                }
+            });
         });
+
+        if !side_sheet || stack_len > 1 {
+            ui.horizontal_wrapped(|ui| {
+                if !side_sheet {
+                    ui.add_space(12.);
+                }
+                ui.spacing_mut().item_spacing = vec2(4., 2.);
+                if !side_sheet {
+                    let conv = ui
+                        .add(
+                            Label::new(
+                                RichText::new(tr("Conversation"))
+                                    .font(ty::label_large())
+                                    .color(t.primary),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if conv.clicked() {
+                        nav = Some(0);
+                    }
+                    ui.label(RichText::new("›").font(ty::label_large()).color(t.muted));
+                }
+                for (i, crumb) in crumbs.iter().enumerate() {
+                    if i > 0 {
+                        ui.label(RichText::new("›").font(ty::label_large()).color(t.muted));
+                    }
+                    let is_current = i + 1 == crumbs.len();
+                    if is_current {
+                        ui.label(
+                            RichText::new(crumb)
+                                .font(ty::emphasized(ty::label_large()))
+                                .color(t.text),
+                        );
+                    } else {
+                        let r = ui
+                            .add(
+                                Label::new(
+                                    RichText::new(crumb)
+                                        .font(ty::label_large())
+                                        .color(t.primary),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if r.clicked() {
+                            nav = Some(i + 1);
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.);
+        }
+
+        if stop_clicked {
+            self.stop();
+        }
+        if close {
+            self.threads.root();
+            ui.ctx().request_repaint();
+            return;
+        }
         if back {
             self.threads.back();
             ui.ctx().request_repaint();
             return;
         }
+        if let Some(len) = nav {
+            self.threads.truncate(len);
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        let Some(view) = self.threads.stack.last_mut() else {
+            return;
+        };
         if let Some(error) = &view.error {
             let retry = ui
                 .horizontal_wrapped(|ui| {

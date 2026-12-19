@@ -45,7 +45,7 @@ pub(super) fn choice(ui: &Ui, cells: &[(Rect, Response)], columns: usize) -> Opt
 pub(crate) fn search(ui: &mut Ui, t: Theme, query: &mut String, hint: &str) -> Response {
     let width = ui.available_width();
     let field = Frame::NONE
-        .fill(t.raised)
+        .fill(t.high)
         .corner_radius(shape::full(56.))
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {

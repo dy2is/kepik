@@ -198,6 +198,7 @@ pub struct Conversation {
     assignment: Option<String>,
     jump: bool,
     summaries: HashMap<String, usize>,
+    open_bursts: HashSet<usize>,
     options: DisplayOptions,
     ink: render::Ink,
 }
@@ -592,6 +593,9 @@ impl Conversation {
 
     pub fn configure(&mut self, smooth_streaming: bool, show_reasoning: bool, expand_tools: bool) {
         if self.options.expand_tools != expand_tools {
+            if !expand_tools {
+                self.open_bursts.clear();
+            }
             for row in &mut self.rows {
                 if let Row::Activity(item) = row {
                     item.open = expand_tools;

@@ -310,14 +310,17 @@ impl Desktop {
             ui.label(RichText::new(label).font(ty::emphasized(ty::title_medium())));
             subtitle(ui, t, explanation);
             ui.add_space(8.);
-            ui.horizontal(|ui| {
-                let size = vec2(
-                    (ui.available_width() - ui.spacing().item_spacing.x) * 0.5,
-                    48.,
-                );
-                cancel = control(ui, t, "", tr("Cancel"), Kind::Tonal, size).clicked();
-                confirm = control(ui, t, "", button, Kind::Plain, size).clicked();
-            });
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 48.),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let confirm_w = button_width(ui, button, 104.);
+                    let cancel_w = button_width(ui, tr("Cancel"), 96.);
+                    confirm = destructive_button(ui, t, button, vec2(confirm_w, 48.)).clicked();
+                    cancel =
+                        control(ui, t, "", tr("Cancel"), Kind::Soft, vec2(cancel_w, 48.)).clicked();
+                },
+            );
         });
         if confirm {
             let mut params = json!({"op":op,"provider":provider});
