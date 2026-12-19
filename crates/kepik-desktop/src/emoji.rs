@@ -15,20 +15,64 @@ fn candidate(c: char) -> bool {
         | '\u{fe0f}' | '\u{20e3}')
 }
 
-type Cache = HashMap<(String, u32), Option<TextureHandle>>;
+const MAX_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, Default)]
+struct Cache {
+    tick: u64,
+    ppp_bits: Option<u32>,
+    entries: HashMap<(String, u32), (u64, u32, Option<TextureHandle>)>,
+}
+
+impl Cache {
+    fn sync_scale(&mut self, ppp_bits: u32) {
+        if self.ppp_bits != Some(ppp_bits) {
+            self.ppp_bits = Some(ppp_bits);
+            self.entries
+                .retain(|_, (_, entry_ppp, _)| *entry_ppp == ppp_bits);
+        }
+    }
+
+    fn get(&mut self, key: &(String, u32)) -> Option<Option<TextureHandle>> {
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        self.tick = tick.wrapping_add(1);
+        entry.0 = tick;
+        Some(entry.2.clone())
+    }
+
+    fn insert(&mut self, key: (String, u32), ppp_bits: u32, value: Option<TextureHandle>) {
+        self.sync_scale(ppp_bits);
+        if self.entries.len() >= MAX_CACHE_ENTRIES && !self.entries.contains_key(&key) {
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        let tick = self.tick;
+        self.tick = tick.wrapping_add(1);
+        self.entries.insert(key, (tick, ppp_bits, value));
+    }
+}
 
 fn texture(ui: &Ui, cluster: &str, size: f32) -> Option<TextureHandle> {
     if cluster.len() > 128 || cluster.contains('\u{fe0e}') || !cluster.contains(candidate) {
         return None;
     }
-    let side = (size * ui.ctx().pixels_per_point() * 1.5)
-        .ceil()
-        .clamp(20., 96.) as u32;
+    let ppp = ui.ctx().pixels_per_point();
+    let ppp_bits = ppp.to_bits();
+    let side = (size * ppp * 1.5).ceil().clamp(20., 96.) as u32;
     let key = (cluster.to_owned(), side);
     let id = egui::Id::new("kepik.emoji");
-    if let Some(texture) =
-        ui.data_mut(|d| d.get_temp_mut_or_default::<Cache>(id).get(&key).cloned())
-    {
+    if let Some(texture) = ui.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<Cache>(id);
+        cache.sync_scale(ppp_bits);
+        cache.get(&key)
+    }) {
         return texture;
     }
     let texture = raster::image(cluster, side).map(|image| {
@@ -36,11 +80,8 @@ fn texture(ui: &Ui, cluster: &str, size: f32) -> Option<TextureHandle> {
             .load_texture("System emoji", image, egui::TextureOptions::LINEAR)
     });
     ui.data_mut(|d| {
-        let cache = d.get_temp_mut_or_default::<Cache>(id);
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(key, texture.clone());
+        d.get_temp_mut_or_default::<Cache>(id)
+            .insert(key, ppp_bits, texture.clone());
     });
     texture
 }
@@ -170,7 +211,6 @@ pub fn text_edit(
     draft: &mut String,
     configure: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>,
 ) -> egui::text_edit::TextEditOutput {
-    raster::preload();
     let mut stamps = Vec::new();
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, width: f32| {
         let job = LayoutJob::simple(
@@ -210,6 +250,41 @@ mod tests {
             assert!(images.is_empty());
             assert_eq!(galley, ui.fonts(|f| f.layout_job(job)));
         });
+    }
+
+    #[test]
+    fn plain_text_edit_never_loads_emoji_font_and_cache_evicts_lru_and_stale_dpi() {
+        let ctx = egui::Context::default();
+        let mut draft = String::from("Plain ASCII and café → text");
+        let before = raster::system_face_calls();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                text_edit(ui, &mut draft, |e| e);
+            });
+        });
+        assert_eq!(
+            raster::system_face_calls(),
+            before,
+            "seguiemj.ttf must not be queried when no emoji candidate is present"
+        );
+
+        // Verify bounded LRU eviction and stale DPI scale eviction without drop-all clear.
+        let mut cache = Cache::default();
+        let ppp1 = 1.0_f32.to_bits();
+        for i in 0..MAX_CACHE_ENTRIES + 10 {
+            cache.insert((format!("e{i}"), 32), ppp1, None);
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHE_ENTRIES);
+        assert!(cache.get(&("e0".to_owned(), 32)).is_none());
+        assert!(cache
+            .get(&(format!("e{}", MAX_CACHE_ENTRIES + 9), 32))
+            .is_some());
+
+        let ppp2 = 1.5_f32.to_bits();
+        cache.sync_scale(ppp2);
+        assert!(cache.entries.is_empty());
+        cache.insert(("x".to_owned(), 48), ppp2, None);
+        assert_eq!(cache.entries.len(), 1);
     }
 
     #[test]

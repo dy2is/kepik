@@ -9,10 +9,28 @@ pub(crate) struct Queue {
     waiting: Vec<Entry>,
 }
 
+#[derive(Clone)]
 struct Entry {
     id: String,
     text: String,
     claimed: bool,
+}
+
+#[derive(Clone)]
+struct FollowUpSnapshot {
+    session: String,
+    entries: Vec<Entry>,
+}
+
+fn queue_natural_height(n: usize) -> f32 {
+    if n == 0 {
+        0.
+    } else if n == 1 {
+        52.
+    } else {
+        let rows = n as f32 * 32. + (n.saturating_sub(1) as f32) * 2.;
+        (6. + 24. + 2. + rows + 6.).min(132.)
+    }
 }
 
 impl Queue {
@@ -214,221 +232,281 @@ impl Desktop {
         }
     }
 
-    pub(super) fn follow_up_height(&self) -> f32 {
-        let n = self.conversation.queue.waiting.len();
-        if n == 0 {
-            0.
-        } else if n == 1 {
-            52.
+    fn follow_up_retained(
+        &self,
+        ctx: &Context,
+    ) -> Option<design::motion::Retained<FollowUpSnapshot>> {
+        let current = (!self.conversation.queue.waiting.is_empty()).then(|| FollowUpSnapshot {
+            session: self.session.clone(),
+            entries: self.conversation.queue.waiting.clone(),
+        });
+        design::motion::retain(
+            ctx,
+            Id::new(("follow-up-bar", &self.session)),
+            current.as_ref(),
+            self.theme.motion,
+            design::motion::PresenceSpec::FAST,
+        )
+    }
+
+    pub(super) fn follow_up_height(&self, ctx: &Context) -> f32 {
+        let Some(retained) = self.follow_up_retained(ctx) else {
+            return 0.;
+        };
+        let natural = queue_natural_height(retained.value.entries.len());
+        if retained.presence.active {
+            natural
         } else {
-            let rows = n as f32 * 32. + (n.saturating_sub(1) as f32) * 2.;
-            (6. + 24. + 2. + rows + 6.).min(132.)
+            (natural * retained.presence.spatial.clamp(0., 1.)).round()
         }
     }
 
     pub(super) fn follow_up_bar(&mut self, ui: &mut Ui, rect: &mut Rect) {
-        let h = self.follow_up_height();
+        let Some(retained) = self.follow_up_retained(ui.ctx()) else {
+            return;
+        };
+        let presence = retained.presence;
+        let natural_h = queue_natural_height(retained.value.entries.len());
+        let k = presence.spatial.clamp(0., 1.);
+        let h = if presence.active {
+            natural_h
+        } else {
+            (natural_h * k).round()
+        };
         if h <= 0. {
             return;
         }
-        let queue = &self.conversation.queue.waiting;
+        let slide_y = if presence.active { 6. * (1. - k) } else { 0. };
+        let queue = &retained.value.entries;
+        let queue_session = &retained.value.session;
         let t = self.theme;
         let card = Rect::from_min_size(rect.left_top(), vec2(rect.width(), h));
+        let full_card = Rect::from_min_size(
+            rect.left_top() + vec2(0., slide_y),
+            vec2(rect.width(), natural_h),
+        );
         rect.min.y = card.bottom();
-        let can_cancel = self.online && !self.controls_locked() && !self.threads.blocking();
+        let can_cancel = presence.interactive
+            && self.online
+            && !self.controls_locked()
+            && !self.threads.blocking();
         let mut cancel = None;
 
-        if queue.len() == 1 {
-            let entry = &queue[0];
-            let label = if entry.claimed {
-                tr("Sending follow-up…")
-            } else {
-                tr("Queued")
-            };
-            // A queue advance during a press must not cancel the next message.
-            let key = format!("follow-up/{}/{}", self.session, entry.id);
-            workspace::area(ui, &key, card, |ui| {
-                let progress = design::motion::Spring::FastEffects.sample(
-                    ui.ctx(),
-                    ui.id().with("claimed"),
-                    entry.claimed,
-                    t.motion,
-                );
-                ui.painter().rect(
-                    card,
-                    design::shape::LARGE,
-                    t.container.lerp_to_gamma(t.accent, progress),
-                    Stroke::new(1.0_f32, t.outline),
-                    StrokeKind::Inside,
-                );
-                let ink = if entry.claimed { t.on_accent } else { t.text };
-                let status = if entry.claimed {
-                    t.on_accent
-                } else {
-                    t.primary
-                };
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    ui.add_space(10.);
-                    ui.label(
-                        RichText::new(if entry.claimed { ic::SEND } else { ic::CLOCK })
-                            .font(design::symbol(20.))
-                            .color(status),
-                    );
-                    ui.label(
-                        RichText::new(label)
-                            .font(type_scale::emphasized(type_scale::label_large()))
-                            .color(status),
-                    );
-                    let font = type_scale::body_medium();
-                    let reserve = if entry.claimed { 16. } else { 58. };
-                    let w = (ui.available_width() - reserve).max(1.);
-                    let text = workspace::middle_elide(ui.painter(), &entry.text, font.clone(), w);
-                    let preview = ui.add_sized(
-                        vec2(w, 44.),
-                        Label::new(RichText::new(text).font(font).color(ink)).truncate(),
-                    );
-                    ui.ctx().accesskit_node_builder(preview.id, |node| {
-                        node.set_label(entry.text.as_str())
-                    });
-                    preview.on_hover_text(&entry.text);
-                    if !entry.claimed {
-                        ui.add_enabled_ui(can_cancel, |ui| {
-                            if icon_button(
-                                ui,
-                                t,
-                                ic::X,
-                                tr("Remove queued message"),
-                                Kind::Plain,
-                                Vec2::splat(48.),
-                            )
-                            .clicked()
-                            {
-                                cancel = Some(entry.id.clone());
-                            }
-                        });
-                    }
-                });
-            });
-        } else {
-            let key = format!("follow-up-queue/{}", self.session);
-            workspace::area(ui, &key, card, |ui| {
-                ui.painter().rect(
-                    card,
-                    design::shape::LARGE,
-                    t.container,
-                    Stroke::new(1.0_f32, t.outline),
-                    StrokeKind::Inside,
-                );
-                let inner = card.shrink2(vec2(10., 5.));
-                workspace::area(ui, "follow-up-inner", inner, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    ui.horizontal(|ui| {
-                        ui.set_height(22.);
-                        ui.spacing_mut().item_spacing.x = 6.;
-                        ui.label(
-                            RichText::new(ic::CLOCK)
-                                .font(design::symbol(16.))
-                                .color(t.primary),
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt(("follow-up-presence", queue_session))
+                .max_rect(full_card),
+            |ui| {
+                if !presence.active {
+                    ui.set_clip_rect(ui.clip_rect().intersect(card));
+                }
+                ui.set_opacity(presence.effects);
+                if !presence.interactive {
+                    ui.disable();
+                }
+                if queue.len() == 1 {
+                    let entry = &queue[0];
+                    let label = if entry.claimed {
+                        tr("Sending follow-up…")
+                    } else {
+                        tr("Queued")
+                    };
+                    // A queue advance during a press must not cancel the next message.
+                    let key = format!("follow-up/{queue_session}/{}", entry.id);
+                    workspace::area(ui, &key, full_card, |ui| {
+                        let progress = design::motion::Spring::FastEffects.sample(
+                            ui.ctx(),
+                            ui.id().with("claimed"),
+                            entry.claimed,
+                            t.motion,
                         );
-                        ui.label(
-                            RichText::new(format!("{} ({})", tr("Queued"), queue.len()))
-                                .font(type_scale::emphasized(type_scale::label_medium()))
-                                .color(t.primary),
+                        ui.painter().rect(
+                            full_card,
+                            design::shape::LARGE,
+                            t.container.lerp_to_gamma(t.accent, progress),
+                            Stroke::new(1.0_f32, t.outline),
+                            StrokeKind::Inside,
                         );
-                    });
-                    ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
-                    ScrollArea::vertical()
-                        .id_salt(("follow-up-list", &self.session))
-                        .animated(t.motion)
-                        .max_height((inner.height() - 24.).max(32.))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.;
-                            for (index, entry) in queue.iter().enumerate() {
-                                ui.push_id(&entry.id, |ui| {
-                                    let (row_rect, _) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 32.),
-                                        Sense::hover(),
-                                    );
-                                    let progress = design::motion::Spring::FastEffects.sample(
-                                        ui.ctx(),
-                                        ui.id().with("claimed"),
-                                        entry.claimed,
-                                        t.motion,
-                                    );
-                                    if progress > 0. {
-                                        ui.painter().rect_filled(
-                                            row_rect,
-                                            design::shape::SMALL,
-                                            t.high.lerp_to_gamma(t.accent, progress),
-                                        );
+                        let ink = if entry.claimed { t.on_accent } else { t.text };
+                        let status = if entry.claimed {
+                            t.on_accent
+                        } else {
+                            t.primary
+                        };
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            ui.add_space(10.);
+                            ui.label(
+                                RichText::new(if entry.claimed { ic::SEND } else { ic::CLOCK })
+                                    .font(design::symbol(20.))
+                                    .color(status),
+                            );
+                            ui.label(
+                                RichText::new(label)
+                                    .font(type_scale::emphasized(type_scale::label_large()))
+                                    .color(status),
+                            );
+                            let font = type_scale::body_medium();
+                            let reserve = if entry.claimed { 16. } else { 58. };
+                            let w = (ui.available_width() - reserve).max(1.);
+                            let text =
+                                workspace::middle_elide(ui.painter(), &entry.text, font.clone(), w);
+                            let preview = ui.add_sized(
+                                vec2(w, 44.),
+                                Label::new(RichText::new(text).font(font).color(ink)).truncate(),
+                            );
+                            ui.ctx().accesskit_node_builder(preview.id, |node| {
+                                node.set_label(entry.text.as_str())
+                            });
+                            preview.on_hover_text(&entry.text);
+                            if !entry.claimed {
+                                ui.add_enabled_ui(can_cancel, |ui| {
+                                    if icon_button(
+                                        ui,
+                                        t,
+                                        ic::X,
+                                        tr("Remove queued message"),
+                                        Kind::Plain,
+                                        Vec2::splat(48.),
+                                    )
+                                    .clicked()
+                                    {
+                                        cancel = Some(entry.id.clone());
                                     }
-                                    let ink = if entry.claimed { t.on_accent } else { t.text };
-                                    let badge_ink =
-                                        if entry.claimed { t.on_accent } else { t.muted };
-                                    let badge = if entry.claimed {
-                                        tr("Sending…").to_owned()
-                                    } else {
-                                        format!("#{}", index + 1)
-                                    };
-                                    workspace::area(ui, &entry.id, row_rect, |ui| {
-                                        ui.horizontal_centered(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.;
-                                            ui.add_space(4.);
-                                            ui.label(
-                                                RichText::new(badge)
-                                                    .font(type_scale::emphasized(
-                                                        type_scale::label_medium(),
-                                                    ))
-                                                    .color(badge_ink),
-                                            );
-                                            let font = type_scale::body_medium();
-                                            let reserve = if entry.claimed { 8. } else { 40. };
-                                            let w = (ui.available_width() - reserve).max(1.);
-                                            let text = workspace::middle_elide(
-                                                ui.painter(),
-                                                &entry.text,
-                                                font.clone(),
-                                                w,
-                                            );
-                                            let preview = ui.add_sized(
-                                                vec2(w, 30.),
-                                                Label::new(
-                                                    RichText::new(text).font(font).color(ink),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.ctx().accesskit_node_builder(preview.id, |node| {
-                                                node.set_label(entry.text.as_str())
-                                            });
-                                            preview.on_hover_text(&entry.text);
-                                            if !entry.claimed {
-                                                ui.add_enabled_ui(can_cancel, |ui| {
-                                                    if icon_button(
-                                                        ui,
-                                                        t,
-                                                        ic::X,
-                                                        tr("Remove queued message"),
-                                                        Kind::Plain,
-                                                        Vec2::splat(32.),
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        cancel = Some(entry.id.clone());
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    });
                                 });
                             }
                         });
-                });
-            });
-        }
+                    });
+                } else {
+                    let key = format!("follow-up-queue/{queue_session}");
+                    workspace::area(ui, &key, full_card, |ui| {
+                        ui.painter().rect(
+                            full_card,
+                            design::shape::LARGE,
+                            t.container,
+                            Stroke::new(1.0_f32, t.outline),
+                            StrokeKind::Inside,
+                        );
+                        let inner = full_card.shrink2(vec2(10., 5.));
+                        workspace::area(ui, "follow-up-inner", inner, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            ui.horizontal(|ui| {
+                                ui.set_height(22.);
+                                ui.spacing_mut().item_spacing.x = 6.;
+                                ui.label(
+                                    RichText::new(ic::CLOCK)
+                                        .font(design::symbol(16.))
+                                        .color(t.primary),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{} ({})", tr("Queued"), queue.len()))
+                                        .font(type_scale::emphasized(type_scale::label_medium()))
+                                        .color(t.primary),
+                                );
+                            });
+                            ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+                            ScrollArea::vertical()
+                                .id_salt(("follow-up-list", queue_session))
+                                .animated(t.motion)
+                                .max_height((inner.height() - 24.).max(32.))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.;
+                                    for (index, entry) in queue.iter().enumerate() {
+                                        ui.push_id(&entry.id, |ui| {
+                                            let (row_rect, _) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 32.),
+                                                Sense::hover(),
+                                            );
+                                            let progress = design::motion::Spring::FastEffects
+                                                .sample(
+                                                    ui.ctx(),
+                                                    ui.id().with("claimed"),
+                                                    entry.claimed,
+                                                    t.motion,
+                                                );
+                                            if progress > 0. {
+                                                ui.painter().rect_filled(
+                                                    row_rect,
+                                                    design::shape::SMALL,
+                                                    t.high.lerp_to_gamma(t.accent, progress),
+                                                );
+                                            }
+                                            let ink =
+                                                if entry.claimed { t.on_accent } else { t.text };
+                                            let badge_ink =
+                                                if entry.claimed { t.on_accent } else { t.muted };
+                                            let badge = if entry.claimed {
+                                                tr("Sending…").to_owned()
+                                            } else {
+                                                format!("#{}", index + 1)
+                                            };
+                                            workspace::area(ui, &entry.id, row_rect, |ui| {
+                                                ui.horizontal_centered(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.;
+                                                    ui.add_space(4.);
+                                                    ui.label(
+                                                        RichText::new(badge)
+                                                            .font(type_scale::emphasized(
+                                                                type_scale::label_medium(),
+                                                            ))
+                                                            .color(badge_ink),
+                                                    );
+                                                    let font = type_scale::body_medium();
+                                                    let reserve =
+                                                        if entry.claimed { 8. } else { 40. };
+                                                    let w =
+                                                        (ui.available_width() - reserve).max(1.);
+                                                    let text = workspace::middle_elide(
+                                                        ui.painter(),
+                                                        &entry.text,
+                                                        font.clone(),
+                                                        w,
+                                                    );
+                                                    let preview = ui.add_sized(
+                                                        vec2(w, 30.),
+                                                        Label::new(
+                                                            RichText::new(text)
+                                                                .font(font)
+                                                                .color(ink),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.ctx().accesskit_node_builder(
+                                                        preview.id,
+                                                        |node| node.set_label(entry.text.as_str()),
+                                                    );
+                                                    preview.on_hover_text(&entry.text);
+                                                    if !entry.claimed {
+                                                        ui.add_enabled_ui(can_cancel, |ui| {
+                                                            if icon_button(
+                                                                ui,
+                                                                t,
+                                                                ic::X,
+                                                                tr("Remove queued message"),
+                                                                Kind::Plain,
+                                                                Vec2::splat(32.),
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                cancel = Some(entry.id.clone());
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    }
+                                });
+                        });
+                    });
+                }
+            },
+        );
         if let Some(qid) = cancel {
-            self.remove_follow_up(qid)
+            if presence.interactive {
+                self.remove_follow_up(qid);
+            }
         }
     }
 }

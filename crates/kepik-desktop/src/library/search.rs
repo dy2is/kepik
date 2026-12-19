@@ -106,7 +106,10 @@ impl Desktop {
         let focused = ui.memory(|m| m.has_focus(id)) || self.library.focus;
         let len = self.library.results.len();
         let mut enter = None;
-        if focused && len > 0 && self.panel == Some(Panel::History) && !Popup::is_any_open(ui.ctx())
+        if focused
+            && len > 0
+            && self.panel == Some(Panel::History)
+            && !design::motion::is_any_menu_open(ui.ctx())
         {
             ui.input_mut(|input| {
                 let cursor = &mut self.library.cursor;
@@ -243,16 +246,7 @@ impl Desktop {
                 true,
                 menu_width,
             );
-            let popup = Popup::menu(&menu).frame(
-                Frame::NONE
-                    .fill(t.raised)
-                    .inner_margin(6)
-                    .corner_radius(shape::LARGE)
-                    .stroke(Stroke::new(1_f32, t.outline))
-                    .shadow(design::elevation_shadow(t, 2, 1.)),
-            );
-            popup.show(|ui| {
-                ui.set_width(264.);
+            design::motion::menu_popup(ui, t, &menu, 264., |ui| {
                 ScrollArea::vertical()
                     .animated(t.motion)
                     .max_height(280.)

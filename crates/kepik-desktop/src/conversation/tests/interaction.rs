@@ -254,16 +254,20 @@ fn disclosure_turns_without_delaying_or_shifting_the_content() {
     let first = show(&ctx, &mut c, 0., true, None);
     assert!(mark(&first).x > 3.9);
     show(&ctx, &mut c, 0.1, true, Some(true));
-    let opened = show(&ctx, &mut c, 0.12, true, Some(false));
-    let anchor = center(&opened, "Read the dates").expect("visible on release");
+    let _opened = show(&ctx, &mut c, 0.12, true, Some(false));
     let midway = show(&ctx, &mut c, 0.17, true, None);
     assert!(mark(&midway).x > 1. && mark(&midway).y > 1.);
-    assert_eq!(center(&midway, "Read the dates"), Some(anchor));
-    let instant = show(&ctx, &mut c, 0.18, false, None);
+    assert!(center(&midway, "Read the dates").is_some());
+    let mut settled = midway;
+    for step in 1..=16 {
+        settled = show(&ctx, &mut c, 0.17 + step as f64 * 0.016, true, None);
+    }
+    let anchor = center(&settled, "Read the dates").expect("visible when settled");
+    let instant = show(&ctx, &mut c, 0.45, false, None);
     assert!(mark(&instant).y > 3.9);
     assert_eq!(center(&instant, "Read the dates"), Some(anchor));
-    show(&ctx, &mut c, 0.2, false, Some(true));
-    let closed = show(&ctx, &mut c, 0.22, false, Some(false));
+    show(&ctx, &mut c, 0.47, false, Some(true));
+    let closed = show(&ctx, &mut c, 0.49, false, Some(false));
     assert!(mark(&closed).x > 3.9);
     assert!(center(&closed, "Read the dates").is_none());
 }
@@ -660,9 +664,9 @@ fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
 
     let (hover, _) = frame(user, None, true);
     let hovered_assistant = center(&hover, "First reply").unwrap();
-    assert!(
-        (hovered_assistant.y - (assistant.y + 36.)).abs() < 0.5,
-        "hovering user unfolds 34px bar + 2px gap: idle={assistant:?}, hover={hovered_assistant:?}"
+    assert_eq!(
+        hovered_assistant, assistant,
+        "hovering user must never shift neighboring messages: idle={assistant:?}, hover={hovered_assistant:?}"
     );
     assert!(center(&hover, icon::GIT_BRANCH).is_none());
     let pencil = center(&hover, icon::PENCIL_SIMPLE).unwrap();
@@ -694,12 +698,14 @@ fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
     };
     assert_eq!(branch.turn, "t1");
     assert!(branch.draft.is_none());
-    let (folded, _) = frame(away, None, true);
-    assert!(center(&folded, icon::GIT_BRANCH).is_none());
-    assert_eq!(center(&folded, "First reply"), Some(assistant));
+    // While "Copied" feedback is active, the whole pill (including sibling icons) stays visible.
+    let (still_copied, _) = frame(away, None, true);
+    assert!(center(&still_copied, icon::CHECK).is_some());
+    assert!(center(&still_copied, icon::GIT_BRANCH).is_some());
+    assert_eq!(center(&still_copied, "First reply"), Some(assistant));
     assert!(center(&frame(user, None, false).0, icon::PENCIL_SIMPLE).is_none());
 
-    // With motion enabled, hovering unfolds smoothly through intermediate heights and folds back to 0px.
+    // With motion enabled, hovering fades/slides the floating strip in and out symmetrically with ZERO neighbor shift.
     let motion_ctx = context();
     let motion_theme = crate::design::Theme::new(Color32::BLUE, false, true);
     let mut run_at = |time: f64, point: Pos2| {
@@ -717,36 +723,30 @@ fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
             },
         )
     };
-    run_at(0.00, away);
-    let rest = run_at(0.016, away);
+    run_at(2.00, away);
+    let rest = run_at(2.016, away);
     let rest_y = center(&rest, "First reply").unwrap().y;
-    run_at(0.032, user);
-    let mid = run_at(0.048, user);
+    assert!(center(&rest, icon::COPY).is_none());
+    run_at(2.032, user);
+    let mid = run_at(2.048, user);
     let mid_y = center(&mid, "First reply").unwrap().y;
-    assert!(
-        mid_y > rest_y && mid_y < rest_y + 36.,
-        "expected intermediate unfold between {rest_y} and {}, got {mid_y}",
-        rest_y + 36.
-    );
-    let mut settled_y = mid_y;
+    assert_eq!(mid_y, rest_y, "zero neighbor shift during enter");
+    let mut settled = mid;
     for step in 4..=30 {
-        let out = run_at(step as f64 * 0.016, user);
-        settled_y = center(&out, "First reply").unwrap().y;
+        settled = run_at(2.0 + step as f64 * 0.016, user);
+        assert_eq!(center(&settled, "First reply").unwrap().y, rest_y);
     }
-    assert!(
-        (settled_y - (rest_y + 36.)).abs() < 0.5,
-        "expected settled unfold to 34px + gap, got {}",
-        settled_y - rest_y
-    );
-    let mut refold_y = settled_y;
-    for step in 31..=65 {
-        let out = run_at(step as f64 * 0.016, away);
-        refold_y = center(&out, "First reply").unwrap().y;
+    assert!(center(&settled, icon::COPY).is_some());
+    // Moving away exits symmetrically: stays visible briefly while fading, then unmounts cleanly.
+    let exiting = run_at(2.0 + 31.0 * 0.016, away);
+    assert!(center(&exiting, icon::COPY).is_some());
+    assert_eq!(center(&exiting, "First reply").unwrap().y, rest_y);
+    let mut refolded = exiting;
+    for step in 32..=65 {
+        refolded = run_at(2.0 + step as f64 * 0.016, away);
+        assert_eq!(center(&refolded, "First reply").unwrap().y, rest_y);
     }
-    assert!(
-        (refold_y - rest_y).abs() < 0.5,
-        "expected bar to fold back to 0px at rest: rest={rest_y}, refold={refold_y}"
-    );
+    assert!(center(&refolded, icon::COPY).is_none());
 }
 
 #[test]

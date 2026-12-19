@@ -1,10 +1,81 @@
 //! Single-line excerpts. Measure the actual styled text and keep the most
 //! specific match in view, even when it follows a long sentence.
 use super::*;
-use egui::{text::LayoutJob, Galley, TextFormat};
+use egui::{text::LayoutJob, util::cache::CacheTrait, Galley, TextFormat};
 use kepik_types::search::{Query, Text};
+use std::collections::HashMap;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+
+const MAX_EXCERPT_CACHE: usize = 512;
+
+#[derive(Default)]
+struct ExcerptCache {
+    generation: u32,
+    entries: HashMap<u64, (u32, Option<Arc<Galley>>)>,
+}
+
+impl ExcerptCache {
+    fn get(&mut self, key: u64) -> Option<Option<Arc<Galley>>> {
+        let entry = self.entries.get_mut(&key)?;
+        entry.0 = self.generation;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: u64, value: Option<Arc<Galley>>) {
+        if self.entries.len() < MAX_EXCERPT_CACHE || self.entries.contains_key(&key) {
+            self.entries.insert(key, (self.generation, value));
+        }
+    }
+}
+
+impl CacheTrait for ExcerptCache {
+    fn update(&mut self) {
+        let current = self.generation;
+        self.entries.retain(|_, (gen, _)| *gen == current);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fit_cached(
+    painter: &Painter,
+    raw: &str,
+    query_hash: u64,
+    query: &Query,
+    width: f32,
+    face: FontId,
+    ink: Color32,
+    highlight: (Color32, Color32),
+) -> Option<Arc<Galley>> {
+    if raw.is_empty() || width < 12. {
+        return None;
+    }
+    let width_px = (width * 2.).round() as i32;
+    let ppp_bits = painter.pixels_per_point().to_bits();
+    let key = egui::util::hash((raw, query_hash, width_px, &face, ink, highlight, ppp_bits));
+    if let Some(hit) = painter
+        .ctx()
+        .memory_mut(|m| m.caches.cache::<ExcerptCache>().get(key))
+    {
+        return hit;
+    }
+    let computed = fit(painter, raw, query, width, face, ink, highlight);
+    painter.ctx().memory_mut(|m| {
+        m.caches
+            .cache::<ExcerptCache>()
+            .insert(key, computed.clone())
+    });
+    computed
+}
 
 pub(super) fn fit(
     painter: &Painter,

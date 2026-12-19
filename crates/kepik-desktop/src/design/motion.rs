@@ -1,15 +1,34 @@
 //! Material motion for the desktop. Sample elapsed time, not frame counts.
 use super::Theme;
-use egui::{vec2, Color32, Context, Id, Mesh, Response, Sense, Ui, Vec2};
+use egui::{
+    vec2, Area, Color32, Context, CornerRadius, Frame, Id, Key, Mesh, Modifiers, Order, Pos2, Rect,
+    Response, Sense, Stroke, Ui, UiBuilder, Vec2,
+};
 use std::f32::consts::TAU;
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spring {
     FastSpatial,
     Spatial,
     FastEffects,
     Effects,
+}
+
+/// Returns true when the viewport is currently minimized.
+pub fn is_window_minimized(ctx: &Context) -> bool {
+    ctx.input(|i| i.viewport().minimized == Some(true))
+}
+
+/// Schedule a repaint only when the window is visible (not minimized).
+pub fn request_repaint_if_visible(ctx: &Context, after: Option<Duration>) {
+    if is_window_minimized(ctx) {
+        return;
+    }
+    match after {
+        Some(delay) => ctx.request_repaint_after(delay),
+        None => ctx.request_repaint(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -97,7 +116,7 @@ impl Spring {
             (m.x, true)
         });
         if active {
-            ctx.request_repaint();
+            request_repaint_if_visible(ctx, None);
         }
         value
     }
@@ -133,7 +152,7 @@ pub fn press(r: &Response, motion: bool) -> f32 {
         false
     });
     if pulse {
-        ctx.request_repaint();
+        request_repaint_if_visible(ctx, None);
     }
     let down = r.is_pointer_button_down_on() || pulse;
     Spring::Effects.sample(ctx, r.id.with("press-shape"), down, motion)
@@ -167,7 +186,7 @@ fn indicator(ui: &mut Ui, t: Theme) {
         return;
     }
     let time = if t.motion {
-        ui.ctx().request_repaint_after(Duration::from_millis(32));
+        request_repaint_if_visible(ui.ctx(), Some(Duration::from_millis(32)));
         ui.input(|i| i.time)
     } else {
         0.
@@ -207,6 +226,603 @@ pub fn waiting(ui: &mut Ui, t: Theme, label: &str) {
         indicator(ui, t);
         ui.add(egui::Label::new(egui::RichText::new(label).color(t.muted)).wrap());
     });
+}
+
+/// Paired spatial and effects springs for symmetric enter/exit animations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresenceSpec {
+    pub enter_spatial: Spring,
+    pub enter_effects: Spring,
+    pub exit_spatial: Spring,
+    pub exit_effects: Spring,
+}
+
+impl PresenceSpec {
+    pub const FAST: Self = Self {
+        enter_spatial: Spring::FastSpatial,
+        enter_effects: Spring::FastEffects,
+        exit_spatial: Spring::FastEffects,
+        exit_effects: Spring::FastEffects,
+    };
+
+    pub const STANDARD: Self = Self {
+        enter_spatial: Spring::Spatial,
+        enter_effects: Spring::Effects,
+        exit_spatial: Spring::FastEffects,
+        exit_effects: Spring::FastEffects,
+    };
+
+    pub const POPOVER: Self = Self {
+        enter_spatial: Spring::FastSpatial,
+        enter_effects: Spring::FastEffects,
+        exit_spatial: Spring::FastEffects,
+        exit_effects: Spring::FastEffects,
+    };
+}
+
+/// Sampled mount/visibility state for a symmetrically animated UI element.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Presence {
+    pub spatial: f32,
+    pub effects: f32,
+    pub active: bool,
+    pub mounted: bool,
+    pub interactive: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PresenceState {
+    spatial_x: f32,
+    spatial_v: f32,
+    effects_x: f32,
+    effects_v: f32,
+    target: f32,
+    time: f64,
+    frame: u64,
+    spec: PresenceSpec,
+    cached: Presence,
+}
+
+impl Presence {
+    pub const HIDDEN: Self = Self {
+        spatial: 0.,
+        effects: 0.,
+        active: false,
+        mounted: false,
+        interactive: false,
+    };
+
+    const SETTLED: Self = Self {
+        spatial: 1.,
+        effects: 1.,
+        active: true,
+        mounted: true,
+        interactive: true,
+    };
+
+    /// Sample enter/exit progress for `id`.
+    ///
+    /// Closed & unmounted widgets cost zero state and zero repaints.
+    pub fn sample(ctx: &Context, id: Id, open: bool, motion: bool, spec: PresenceSpec) -> Self {
+        let minimized = is_window_minimized(ctx);
+        if !motion || minimized {
+            if !open {
+                ctx.data_mut(|d| d.remove::<PresenceState>(id));
+                return Self::HIDDEN;
+            }
+            let time = ctx.input(|i| i.time);
+            let frame = ctx.cumulative_frame_nr();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    id,
+                    PresenceState {
+                        spatial_x: 1.,
+                        spatial_v: 0.,
+                        effects_x: 1.,
+                        effects_v: 0.,
+                        target: 1.,
+                        time,
+                        frame,
+                        spec,
+                        cached: Self::SETTLED,
+                    },
+                );
+            });
+            return Self::SETTLED;
+        }
+
+        let time = ctx.input(|i| i.time);
+        let frame = ctx.cumulative_frame_nr();
+        let target = if open { 1. } else { 0. };
+
+        let (result, repaint) = ctx.data_mut(|d| {
+            let Some(mut state) = d.get_temp::<PresenceState>(id) else {
+                if !open {
+                    // Fast-path: closed & unmounted costs zero allocations and zero repaints.
+                    return (Self::HIDDEN, false);
+                }
+                // Enter from unmounted always starts cleanly at 0 -> 1.
+                let seeded = Presence {
+                    spatial: 0.,
+                    effects: 0.,
+                    active: true,
+                    mounted: true,
+                    interactive: true,
+                };
+                d.insert_temp(
+                    id,
+                    PresenceState {
+                        spatial_x: 0.,
+                        spatial_v: 0.,
+                        effects_x: 0.,
+                        effects_v: 0.,
+                        target: 1.,
+                        time,
+                        frame,
+                        spec,
+                        cached: seeded,
+                    },
+                );
+                return (seeded, true);
+            };
+
+            if frame == state.frame && (state.target >= 0.5) == open {
+                return (state.cached, !is_settled(&state));
+            }
+
+            if frame > state.frame + 1 || time < state.time {
+                if !open {
+                    d.remove::<PresenceState>(id);
+                    return (Self::HIDDEN, false);
+                }
+                d.insert_temp(
+                    id,
+                    PresenceState {
+                        spatial_x: 1.,
+                        spatial_v: 0.,
+                        effects_x: 1.,
+                        effects_v: 0.,
+                        target: 1.,
+                        time,
+                        frame,
+                        spec,
+                        cached: Self::SETTLED,
+                    },
+                );
+                return (Self::SETTLED, false);
+            }
+
+            let dt = if frame == state.frame {
+                0.
+            } else {
+                (time - state.time).clamp(0., 1.) as f32
+            };
+
+            if dt > 0. {
+                let prev_open = state.target >= 0.5;
+                let (spatial_spring, effects_spring) = if prev_open {
+                    (state.spec.enter_spatial, state.spec.enter_effects)
+                } else {
+                    (state.spec.exit_spatial, state.spec.exit_effects)
+                };
+                if state.spatial_x != state.target || state.spatial_v != 0. {
+                    let (damping, stiffness) = spatial_spring.parameters();
+                    let (dx, v) = step(
+                        state.spatial_x - state.target,
+                        state.spatial_v,
+                        dt,
+                        damping,
+                        stiffness,
+                    );
+                    state.spatial_x = state.target + dx;
+                    state.spatial_v = v;
+                }
+                if state.effects_x != state.target || state.effects_v != 0. {
+                    let (damping, stiffness) = effects_spring.parameters();
+                    let (dx, v) = step(
+                        state.effects_x - state.target,
+                        state.effects_v,
+                        dt,
+                        damping,
+                        stiffness,
+                    );
+                    state.effects_x = state.target + dx;
+                    state.effects_v = v;
+                }
+            }
+
+            let clamped_effects = state.effects_x.clamp(0., 1.);
+            if !open
+                && clamped_effects <= 0.002
+                && state.spatial_x.abs() <= 0.002
+                && state.effects_v.abs() <= 0.02
+                && state.spatial_v.abs() <= 0.02
+            {
+                d.remove::<PresenceState>(id);
+                return (Self::HIDDEN, false);
+            }
+
+            let spatial_settled =
+                (state.spatial_x - target).abs() <= 0.002 && state.spatial_v.abs() <= 0.02;
+            let effects_settled =
+                (state.effects_x - target).abs() <= 0.002 && state.effects_v.abs() <= 0.02;
+            if open && spatial_settled && effects_settled {
+                d.insert_temp(
+                    id,
+                    PresenceState {
+                        spatial_x: 1.,
+                        spatial_v: 0.,
+                        effects_x: 1.,
+                        effects_v: 0.,
+                        target: 1.,
+                        time,
+                        frame,
+                        spec,
+                        cached: Self::SETTLED,
+                    },
+                );
+                return (Self::SETTLED, false);
+            }
+
+            let next = Presence {
+                spatial: state.spatial_x,
+                effects: clamped_effects,
+                active: open,
+                mounted: true,
+                interactive: open,
+            };
+            d.insert_temp(
+                id,
+                PresenceState {
+                    spatial_x: state.spatial_x,
+                    spatial_v: state.spatial_v,
+                    effects_x: state.effects_x,
+                    effects_v: state.effects_v,
+                    target,
+                    time,
+                    frame,
+                    spec,
+                    cached: next,
+                },
+            );
+            (next, true)
+        });
+
+        if repaint {
+            request_repaint_if_visible(ctx, None);
+        }
+        result
+    }
+
+    /// Returns true if `id` currently has mounted presence state in `ctx.data`.
+    pub fn is_mounted(ctx: &Context, id: Id) -> bool {
+        ctx.data(|d| d.get_temp::<PresenceState>(id).is_some())
+    }
+
+    /// Remove stored presence state for `id`.
+    pub fn clear(ctx: &Context, id: Id) {
+        ctx.data_mut(|d| d.remove::<PresenceState>(id));
+    }
+
+    /// Transfer active presence state from `from_id` to `to_id` so an outgoing
+    /// surface can finish exiting independently of a freshly re-entered `from_id`.
+    pub fn hand_off_exit(ctx: &Context, from_id: Id, to_id: Id) {
+        ctx.data_mut(|d| {
+            if let Some(mut state) = d.get_temp::<PresenceState>(from_id) {
+                d.remove::<PresenceState>(from_id);
+                state.target = 1.;
+                state.cached.active = false;
+                state.cached.interactive = false;
+                d.insert_temp(to_id, state);
+            }
+        });
+    }
+}
+
+fn is_settled(state: &PresenceState) -> bool {
+    (state.spatial_x - state.target).abs() <= 0.002
+        && state.spatial_v.abs() <= 0.02
+        && (state.effects_x - state.target).abs() <= 0.002
+        && state.effects_v.abs() <= 0.02
+}
+
+/// Cached `T` paired with its `Presence` for exit animations after `Option<T>` becomes `None`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Retained<T> {
+    pub value: T,
+    pub presence: Presence,
+}
+
+/// Framer-Motion-style `AnimatePresence` for `Option<&T>` data.
+///
+/// Caches `T` while `Some`, replays the cached `T` with `presence.interactive == false`
+/// while exiting `1 -> 0`, and drops `T` from `ctx.data` once unmounted.
+pub fn retain<T: Clone + Send + Sync + 'static>(
+    ctx: &Context,
+    id: Id,
+    current: Option<&T>,
+    motion: bool,
+    spec: PresenceSpec,
+) -> Option<Retained<T>> {
+    let presence = Presence::sample(ctx, id.with("presence"), current.is_some(), motion, spec);
+    let cache_id = id.with("retained");
+    if !presence.mounted {
+        ctx.data_mut(|d| d.remove::<T>(cache_id));
+        return None;
+    }
+    if let Some(val) = current {
+        ctx.data_mut(|d| d.insert_temp(cache_id, val.clone()));
+        return Some(Retained {
+            value: val.clone(),
+            presence,
+        });
+    }
+    ctx.data(|d| d.get_temp::<T>(cache_id))
+        .map(|value| Retained { value, presence })
+}
+
+#[derive(Clone, Copy)]
+struct ActiveMenu {
+    id: Id,
+    opened_frame: u64,
+    last_seen_frame: u64,
+}
+
+const ACTIVE_MENU_KEY: &str = "kepik.active_menu";
+
+/// Canonical menu popup ID derived from a trigger widget's `Id`.
+pub fn menu_id(trigger_id: Id) -> Id {
+    trigger_id.with("popup")
+}
+
+/// Open a `menu_popup` by its popup `Id` (derived via `menu_id(trigger.id)`).
+pub fn open_menu(ctx: &Context, id: Id) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            Id::new(ACTIVE_MENU_KEY),
+            ActiveMenu {
+                id,
+                opened_frame: frame,
+                last_seen_frame: frame,
+            },
+        );
+    });
+    request_repaint_if_visible(ctx, None);
+}
+
+/// Close a `menu_popup` by its popup `Id`.
+pub fn close_menu(ctx: &Context, id: Id) {
+    ctx.data_mut(|d| {
+        let key = Id::new(ACTIVE_MENU_KEY);
+        if d.get_temp::<ActiveMenu>(key).is_some_and(|m| m.id == id) {
+            d.remove::<ActiveMenu>(key);
+        }
+    });
+    request_repaint_if_visible(ctx, None);
+}
+
+/// Close any open `menu_popup` (and any raw `egui::Popup`).
+pub fn close_all_menus(ctx: &Context) {
+    ctx.data_mut(|d| d.remove::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)));
+    egui::Popup::close_all(ctx);
+}
+
+/// Returns true when the menu `id` is currently active (not merely exiting).
+pub fn is_menu_open(ctx: &Context, id: Id) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)))
+        .is_some_and(|m| m.id == id && frame <= m.last_seen_frame + 2)
+}
+
+/// Returns true when any `menu_popup` or `egui::Popup` is currently active.
+pub fn is_any_menu_open(ctx: &Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)))
+        .is_some_and(|m| frame <= m.last_seen_frame + 2)
+        || egui::Popup::is_any_open(ctx)
+}
+
+/// Returns true while menu `id` is active or still playing its exit animation.
+pub fn is_menu_mounted(ctx: &Context, id: Id) -> bool {
+    is_menu_open(ctx, id) || Presence::is_mounted(ctx, id.with("presence"))
+}
+
+/// Symmetric M3E menu popup anchored below/above `trigger.rect` clamped to `screen_rect`.
+///
+/// Handles click-on-trigger toggle, programmatic `open_menu`, click-outside close,
+/// `Esc` close, and `ui.close()` close. Disables interaction immediately upon close
+/// so pointer events pass through during exit.
+pub fn menu_popup<R>(
+    ui: &mut Ui,
+    t: Theme,
+    trigger: &Response,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let ctx = ui.ctx().clone();
+    let popup_id = menu_id(trigger.id);
+
+    if trigger.clicked() {
+        if is_menu_open(&ctx, popup_id) {
+            close_menu(&ctx, popup_id);
+        } else {
+            open_menu(&ctx, popup_id);
+        }
+    }
+
+    let active = is_menu_open(&ctx, popup_id);
+    if active {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            let key = Id::new(ACTIVE_MENU_KEY);
+            if let Some(mut m) = d.get_temp::<ActiveMenu>(key) {
+                if m.id == popup_id {
+                    m.last_seen_frame = frame;
+                    d.insert_temp(key, m);
+                }
+            }
+        });
+    }
+
+    let presence = Presence::sample(
+        &ctx,
+        popup_id.with("presence"),
+        active,
+        t.motion,
+        PresenceSpec::POPOVER,
+    );
+    let size_id = popup_id.with("size");
+    if !presence.mounted {
+        ctx.data_mut(|d| d.remove::<Vec2>(size_id));
+        return None;
+    }
+
+    let screen = ctx.screen_rect().shrink(8.);
+    let measured = ctx.data(|d| d.get_temp::<Vec2>(size_id));
+    let est_size = measured.unwrap_or(vec2(width, 160.));
+    let room_below = screen.bottom() - (trigger.rect.bottom() + 4.);
+    let room_above = (trigger.rect.top() - 4.) - screen.top();
+    let place_above = room_below < est_size.y && room_above > room_below;
+
+    let x = trigger.rect.left().clamp(
+        screen.left(),
+        (screen.right() - est_size.x).max(screen.left()),
+    );
+    let y = if place_above {
+        (trigger.rect.top() - 4. - est_size.y).max(screen.top())
+    } else {
+        (trigger.rect.bottom() + 4.).min((screen.bottom() - est_size.y).max(screen.top()))
+    };
+
+    let k = presence.spatial.clamp(0., 1.);
+    let alpha = presence.effects;
+    let slide = 6. * (1. - presence.spatial) * if place_above { 1. } else { -1. };
+    let pos = Pos2::new(x, y + slide);
+
+    let frame_style = Frame::NONE
+        .fill(t.raised.gamma_multiply(alpha))
+        .corner_radius(CornerRadius::same(super::shape::LARGE))
+        .inner_margin(6)
+        .stroke(Stroke::new(1_f32, t.outline.gamma_multiply(alpha)))
+        .shadow(super::elevation_shadow(t, 2, alpha));
+
+    let mut out: Option<(R, bool)> = None;
+    let area = Area::new(popup_id)
+        .order(Order::Foreground)
+        .movable(false)
+        .fade_in(false)
+        .interactable(presence.interactive)
+        .fixed_pos(pos)
+        .constrain(false)
+        .show(&ctx, |ui| {
+            if let Some(full_size) = measured {
+                if k < 0.999 {
+                    let clip_h = (full_size.y * k).max(1.);
+                    let clip_top = if place_above {
+                        pos.y + (full_size.y - clip_h)
+                    } else {
+                        pos.y
+                    };
+                    let clip =
+                        Rect::from_min_size(Pos2::new(pos.x, clip_top), vec2(full_size.x, clip_h))
+                            .expand(16.);
+                    ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                }
+            }
+            ui.set_opacity(alpha);
+            if !presence.interactive {
+                ui.disable();
+            }
+            frame_style.show(ui, |ui| {
+                ui.set_width(width);
+                let inner = ui.scope_builder(UiBuilder::new().closable(), |ui| {
+                    let res = add_contents(ui);
+                    (res, ui.should_close())
+                });
+                out = Some(inner.inner);
+            });
+        });
+
+    let actual_size = area.response.rect.size();
+    if actual_size.x > 0. && actual_size.y > 0. {
+        ctx.data_mut(|d| d.insert_temp(size_id, actual_size));
+    }
+
+    if presence.active {
+        let just_opened = ctx
+            .data(|d| d.get_temp::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)))
+            .is_some_and(|m| m.id == popup_id && m.opened_frame == ctx.cumulative_frame_nr());
+        let closed_by_inner = out.as_ref().is_some_and(|(_, c)| *c);
+        if closed_by_inner || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            close_menu(&ctx, popup_id);
+        } else if !just_opened && ctx.input(|i| i.pointer.any_pressed()) {
+            if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
+                if !area.response.rect.contains(pointer) && !trigger.rect.contains(pointer) {
+                    close_menu(&ctx, popup_id);
+                }
+            }
+        }
+    }
+
+    if presence.interactive {
+        out.map(|(res, _)| res)
+    } else {
+        None
+    }
+}
+
+/// Reusable symmetric M3E disclosure body container.
+///
+/// Measures natural height, clips to `(h * presence.spatial.clamp(0., 1.)).round()`,
+/// sets opacity to `presence.effects`, disables input when `!presence.interactive`,
+/// and unmounts cleanly at 0.
+pub fn collapsible(
+    ui: &mut Ui,
+    id: Id,
+    open: bool,
+    motion: bool,
+    add_body: impl FnOnce(&mut Ui),
+) -> Presence {
+    let presence = Presence::sample(
+        ui.ctx(),
+        id.with("presence"),
+        open,
+        motion,
+        PresenceSpec::FAST,
+    );
+    let height_id = id.with("height");
+    if !presence.mounted {
+        ui.ctx().data_mut(|d| d.remove::<f32>(height_id));
+        return presence;
+    }
+
+    let origin = ui.cursor().min;
+    let avail_w = ui.available_width().max(1.);
+    let prev_h = ui.ctx().data(|d| d.get_temp::<f32>(height_id));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id.with("body"))
+            .max_rect(Rect::from_min_size(origin, vec2(avail_w, 10_000.))),
+    );
+    let settled_open = presence.active && presence.spatial >= 0.999 && presence.effects >= 0.999;
+    if !settled_open {
+        let est_vis_h = (prev_h.unwrap_or(0.) * presence.spatial.clamp(0., 1.)).round();
+        let clip = Rect::from_min_size(origin, vec2(avail_w, est_vis_h));
+        child.set_clip_rect(ui.clip_rect().intersect(clip));
+    }
+    child.set_opacity(presence.effects);
+    if !presence.interactive {
+        child.disable();
+    }
+    add_body(&mut child);
+
+    let natural_h = child.min_rect().height().max(0.);
+    ui.ctx().data_mut(|d| d.insert_temp(height_id, natural_h));
+    let vis_h = (natural_h * presence.spatial.clamp(0., 1.)).round();
+    let span_w = child.min_rect().width().max(avail_w);
+    ui.advance_cursor_after_rect(Rect::from_min_size(origin, vec2(span_w, vis_h)));
+    presence
 }
 
 #[cfg(test)]
@@ -362,5 +978,301 @@ mod tests {
         };
         assert_ne!(frame(0., true), frame(0.18, true));
         assert_eq!(frame(1., false), frame(1.18, false));
+    }
+
+    #[test]
+    fn presence_handles_enter_reversal_idempotency_offscreen_unmount_and_minimized() {
+        let ctx = Context::default();
+        let id = Id::new("presence-test");
+        let run = |time: f64, open: bool, motion: bool, minimized: bool| {
+            let mut raw = input(time);
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .minimized = Some(minimized);
+            let mut out_p = Presence::HIDDEN;
+            let full = ctx.run(raw, |ctx| {
+                out_p = Presence::sample(ctx, id, open, motion, PresenceSpec::FAST);
+            });
+            let repaint = full
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.repaint_delay == Duration::ZERO);
+            (out_p, repaint)
+        };
+
+        // Warm up initial egui pass so subsequent frames measure only Presence repaints.
+        let _ = ctx.run(input(-1.0), |_| {});
+
+        // 1. Closed & unmounted fast-path: zero state, zero repaint.
+        let (p, repaint) = run(0.0, false, true, false);
+        assert_eq!(p, Presence::HIDDEN);
+        assert!(!repaint);
+        assert!(!Presence::is_mounted(&ctx, id));
+
+        // 2. Enter from unmounted always starts cleanly at 0 -> 1.
+        let (p, repaint) = run(1.0, true, true, false);
+        assert_eq!(p.spatial, 0.);
+        assert_eq!(p.effects, 0.);
+        assert!(p.active && p.mounted && p.interactive);
+        assert!(repaint);
+
+        // Same-frame idempotency: sampling twice in one pass does not double-step.
+        let mut p2 = Presence::HIDDEN;
+        let _ = ctx.run(input(1.05), |ctx| {
+            let a = Presence::sample(ctx, id, true, true, PresenceSpec::FAST);
+            let b = Presence::sample(ctx, id, true, true, PresenceSpec::FAST);
+            assert_eq!(a, b);
+            p2 = a;
+        });
+        assert!(p2.spatial > 0.3 && p2.effects > 0.5);
+
+        // 3. Mid-flight reversal: interactive becomes false immediately, velocity carries.
+        let (rev1, _) = run(1.051, false, true, false);
+        assert!(!rev1.active && !rev1.interactive && rev1.mounted);
+        let (rev2, _) = run(1.06, false, true, false);
+        assert!(rev2.effects < rev1.effects);
+
+        // 4. Auto-unmount once settled at 0 (no further repaints after egui's 2-pass window).
+        let (end, _) = run(1.4, false, true, false);
+        assert_eq!(end, Presence::HIDDEN);
+        assert!(!Presence::is_mounted(&ctx, id));
+        let (end2, repaint) = run(1.42, false, true, false);
+        assert_eq!(end2, Presence::HIDDEN);
+        assert!(!repaint);
+
+        // 5. Off-screen scroll guard: skipped frames snap settled or unmount immediately.
+        let _ = run(2.0, true, true, false);
+        let _ = ctx.run(input(2.02), |_| {});
+        let _ = ctx.run(input(2.04), |_| {});
+        let (snapped, repaint) = run(2.06, true, true, false);
+        assert_eq!(snapped.spatial, 1.);
+        assert_eq!(snapped.effects, 1.);
+        assert!(!repaint);
+
+        let _ = ctx.run(input(2.08), |_| {});
+        let (unmounted, repaint) = run(2.10, false, true, false);
+        assert_eq!(unmounted, Presence::HIDDEN);
+        assert!(!repaint);
+
+        // 6. Minimized window snaps cleanly and never schedules repaints.
+        let (min_open, repaint) = run(3.0, true, true, true);
+        assert_eq!(min_open.spatial, 1.);
+        assert_eq!(min_open.effects, 1.);
+        assert!(!repaint);
+        let (min_closed, repaint) = run(3.1, false, true, true);
+        assert_eq!(min_closed, Presence::HIDDEN);
+        assert!(!repaint);
+    }
+
+    #[test]
+    fn retain_caches_during_exit_and_drops_data_when_unmounted() {
+        let ctx = Context::default();
+        let id = Id::new("retain-test");
+        let run = |time: f64, item: Option<&str>| {
+            let mut res: Option<Retained<String>> = None;
+            let _ = ctx.run(input(time), |ctx| {
+                let owned = item.map(str::to_owned);
+                res = retain(ctx, id, owned.as_ref(), true, PresenceSpec::FAST);
+            });
+            res
+        };
+
+        assert!(run(0.0, None).is_none());
+        let enter = run(1.0, Some("v1.2.3")).unwrap();
+        assert_eq!(enter.value, "v1.2.3");
+        assert!(enter.presence.interactive);
+        let settled = run(2.0, Some("v1.2.3")).unwrap();
+        assert_eq!(settled.presence.effects, 1.);
+
+        // Data cleared: Retained replays cached value non-interactively during exit.
+        let _ = run(2.1, None).unwrap();
+        let exiting = run(2.15, None).unwrap();
+        assert_eq!(exiting.value, "v1.2.3");
+        assert!(!exiting.presence.interactive);
+        assert!(exiting.presence.mounted);
+        assert!(exiting.presence.effects > 0. && exiting.presence.effects < 1.);
+
+        // Once unmounted, cached T is removed from ctx.data.
+        assert!(run(2.5, None).is_none());
+        assert!(ctx
+            .data(|d| d.get_temp::<String>(id.with("retained")))
+            .is_none());
+    }
+
+    #[test]
+    fn menu_popup_toggles_closes_on_escape_outside_and_passes_clicks_while_exiting() {
+        let ctx = Context::default();
+        let theme = Theme::new(Color32::BLUE, false, true);
+        let action_clicks = std::cell::Cell::new(0usize);
+        let bg_clicks = std::cell::Cell::new(0usize);
+        let trigger_rect = std::cell::Cell::new(Rect::NOTHING);
+        let item_rect = std::cell::Cell::new(Rect::NOTHING);
+        let popup_id = std::cell::Cell::new(Id::NULL);
+
+        let step = |time: f64, events: Vec<Event>| {
+            let mut raw = input(time);
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 300.)));
+            raw.events = events;
+            ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let (_, bg) = ui.allocate_exact_size(vec2(120., 32.), Sense::click());
+                    if bg.clicked() {
+                        bg_clicks.set(bg_clicks.get() + 1);
+                    }
+                    let (_, trigger) = ui.allocate_exact_size(vec2(80., 32.), Sense::click());
+                    trigger_rect.set(trigger.rect);
+                    popup_id.set(menu_id(trigger.id));
+                    menu_popup(ui, theme, &trigger, 140., |ui| {
+                        let (r, btn) = ui.allocate_exact_size(vec2(130., 32.), Sense::click());
+                        item_rect.set(r);
+                        if btn.clicked() {
+                            action_clicks.set(action_clicks.get() + 1);
+                            ui.close();
+                        }
+                    });
+                });
+            })
+        };
+
+        let click = |pos: Pos2| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+
+        step(0.0, vec![]);
+        assert!(!is_any_menu_open(&ctx));
+
+        // Open via trigger click.
+        step(1.0, click(trigger_rect.get().center()));
+        let pid = popup_id.get();
+        assert!(is_menu_open(&ctx, pid));
+        assert!(is_any_menu_open(&ctx));
+        step(1.2, vec![]);
+        assert!(item_rect.get().is_positive());
+
+        // Click item -> closes via ui.close() and menu stops being interactive immediately.
+        step(1.3, click(item_rect.get().center()));
+        assert_eq!(action_clicks.get(), 1);
+        assert!(!is_menu_open(&ctx, pid));
+        assert!(!is_any_menu_open(&ctx));
+        assert!(is_menu_mounted(&ctx, pid));
+
+        // Clicking menu item rect while exiting must NOT fire action_clicks again.
+        step(1.33, click(item_rect.get().center()));
+        assert_eq!(action_clicks.get(), 1);
+        // Settle exit.
+        step(1.6, vec![]);
+        assert!(!is_menu_mounted(&ctx, pid));
+
+        // Open programmatically and close via Esc.
+        open_menu(&ctx, pid);
+        step(2.0, vec![]);
+        assert!(is_menu_open(&ctx, pid));
+        step(
+            2.1,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!is_menu_open(&ctx, pid));
+
+        // Settle, reopen, and close via click-outside.
+        step(2.5, vec![]);
+        step(2.6, click(trigger_rect.get().center()));
+        assert!(is_menu_open(&ctx, pid));
+        step(2.8, vec![]);
+        step(2.9, click(egui::pos2(350., 250.)));
+        assert!(!is_menu_open(&ctx, pid));
+        let _ = bg_clicks.get();
+    }
+
+    #[test]
+    fn collapsible_animates_height_and_disables_input_while_exiting() {
+        let ctx = Context::default();
+        let id = Id::new("collapsible-test");
+        let clicks = std::cell::Cell::new(0usize);
+        let btn_rect = std::cell::Cell::new(Rect::NOTHING);
+
+        let step = |time: f64, open: bool, events: Vec<Event>| {
+            let mut raw = input(time);
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 300.)));
+            raw.events = events;
+            let mut y_after = 0.;
+            let mut presence = Presence::HIDDEN;
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let top = ui.cursor().min.y;
+                    presence = collapsible(ui, id, open, true, |ui| {
+                        let (r, resp) = ui.allocate_exact_size(vec2(120., 60.), Sense::click());
+                        btn_rect.set(r);
+                        if resp.clicked() {
+                            clicks.set(clicks.get() + 1);
+                        }
+                    });
+                    y_after = ui.cursor().min.y - top;
+                });
+            });
+            (presence, y_after)
+        };
+
+        let (p0, h0) = step(0.0, false, vec![]);
+        assert!(!p0.mounted);
+        assert_eq!(h0, 0.);
+
+        let (p1, _) = step(1.0, true, vec![]);
+        assert!(p1.mounted);
+        let (p_mid, h_mid) = step(1.05, true, vec![]);
+        assert!(h_mid > 10. && h_mid < 62., "h_mid={h_mid}, p_mid={p_mid:?}");
+        let (p_full, h_full) = step(1.5, true, vec![]);
+        assert_eq!(p_full.spatial, 1.);
+        assert!((h_full - 60.).abs() <= 4., "h_full={h_full}");
+
+        // Start closing and try clicking inside: must NOT trigger click while exiting!
+        let _ = step(2.0, false, vec![]);
+        let target = btn_rect.get().center();
+        let (p_exit, h_exit) = step(
+            2.04,
+            false,
+            vec![
+                Event::PointerMoved(target),
+                Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(p_exit.mounted && !p_exit.interactive);
+        assert!(h_exit > 0. && h_exit < 60., "h_exit={h_exit}");
+        assert_eq!(clicks.get(), 0);
+
+        let (p_end, h_end) = step(2.4, false, vec![]);
+        assert!(!p_end.mounted);
+        assert_eq!(h_end, 0.);
     }
 }

@@ -5,6 +5,60 @@ mod catalog;
 use crate::design::icons as ic;
 pub(crate) use catalog::preview;
 
+#[derive(Clone, Default)]
+struct RecentModelsCache {
+    key: Option<(u64, u64, String)>,
+    models: Vec<String>,
+}
+
+fn sessions_hash(sessions: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sessions.len().hash(&mut h);
+    for row in sessions {
+        if let Some(history) = row["recent_models"].as_array() {
+            history.len().hash(&mut h);
+            for item in history {
+                item["provider"].as_str().hash(&mut h);
+                item["model"].as_str().hash(&mut h);
+                item["at"].as_i64().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn cached_recent_models(
+    ctx: &Context,
+    sessions: &[Value],
+    catalog: &[Value],
+    source: &str,
+) -> Vec<String> {
+    let s_hash = sessions_hash(sessions);
+    let m_hash = catalog::models_hash(catalog);
+    let cache_id = Id::new("kepik.recent_models_cache");
+    if let Some(cached) = ctx.data(|d| {
+        d.get_temp::<RecentModelsCache>(cache_id).and_then(|c| {
+            c.key
+                .as_ref()
+                .filter(|(sh, mh, src)| *sh == s_hash && *mh == m_hash && src == source)
+                .map(|_| c.models.clone())
+        })
+    }) {
+        return cached;
+    }
+    let computed: Vec<String> = recent_models(sessions, catalog, source)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<RecentModelsCache>(cache_id);
+        c.key = Some((s_hash, m_hash, source.to_owned()));
+        c.models = computed.clone();
+    });
+    computed
+}
+
 fn recent_models<'a>(sessions: &'a [Value], catalog: &[Value], source: &str) -> Vec<&'a str> {
     let mut used = Vec::new();
     for row in sessions {
@@ -534,7 +588,9 @@ impl Desktop {
         ui.add_space(4.);
         let q = self.accounts.query.trim().to_lowercase();
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
-        let recent = recent_models(&self.sessions, &self.accounts.models, &source);
+        let recent_owned =
+            cached_recent_models(ui.ctx(), &self.sessions, &self.accounts.models, &source);
+        let recent: Vec<&str> = recent_owned.iter().map(String::as_str).collect();
         let used = (ui.cursor().top() - top).max(0.);
         let list_h = (max_h - used).max(72.);
 
@@ -692,51 +748,9 @@ impl Desktop {
         let is_custom =
             !source.is_empty() && source == self.accounts.provider && self.accounts.is_custom();
 
-        struct Entry<'a> {
-            id: &'a str,
-            title: String,
-            data: &'a Value,
-        }
-        let mut recent_rows = Vec::new();
-        let mut other_rows = Vec::new();
-        for model in &self.accounts.models {
-            let Some(id) = model["id"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let title = model["label"]
-                .as_str()
-                .filter(|s| !s.is_empty() && *s != id)
-                .map(str::to_owned)
-                .unwrap_or_else(|| pretty(id));
-            if !query.is_empty() {
-                let mut text = format!("{title} {id}");
-                for (key, label) in FLAGS {
-                    if model[key] == true {
-                        text.push_str(&format!(" {key} {}", tr(label)));
-                    }
-                }
-                if let Some(n) = model["context_length"].as_u64() {
-                    text.push_str(&format!(" {n}"));
-                }
-                let text = text.to_lowercase();
-                if !query.split_whitespace().all(|word| text.contains(word)) {
-                    continue;
-                }
-            }
-            let entry = Entry {
-                id,
-                title,
-                data: model,
-            };
-            if query.is_empty() && recent.contains(&id) {
-                recent_rows.push(entry);
-            } else {
-                other_rows.push(entry);
-            }
-        }
-        recent_rows.sort_by_key(|m| recent.iter().position(|id| id == &m.id));
+        let index = catalog::cached_index(ui.ctx(), &self.accounts.models, query, recent);
         let t = self.theme;
-        if recent_rows.is_empty() && other_rows.is_empty() {
+        if index.recent.is_empty() && index.others.is_empty() {
             ui.add_space(8.);
             ui.label(
                 RichText::new(if self.accounts.models.is_empty() {
@@ -751,7 +765,7 @@ impl Desktop {
         }
 
         let mut picked = None;
-        for (heading, entries) in [(tr("Recent"), recent_rows), (tr("All"), other_rows)] {
+        for (heading, entries) in [(tr("Recent"), &index.recent), (tr("All"), &index.others)] {
             if entries.is_empty() {
                 continue;
             }
@@ -769,10 +783,15 @@ impl Desktop {
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = shape::GAP;
                 let w = ui.available_width();
-                for model in entries {
-                    let open = ui.make_persistent_id(("compact-details", model.id));
+                for &item_idx in entries {
+                    let model = &index.items[item_idx];
+                    let data = &self.accounts.models[model.index];
+                    let open = ui.make_persistent_id(("compact-details", model.id.as_str()));
                     let expanded = ui.data(|d| d.get_temp::<bool>(open).unwrap_or_default());
-                    if self.accounts.models.len() > 100 && !expanded {
+                    let body_id = open.with("body");
+                    let body_mounted =
+                        design::motion::Presence::is_mounted(ui.ctx(), body_id.with("presence"));
+                    if !expanded && !body_mounted {
                         let size = vec2(w, 36.);
                         let cell = Rect::from_min_size(ui.next_widget_position(), size);
                         if !ui.clip_rect().expand(100.).intersects(cell) {
@@ -780,16 +799,13 @@ impl Desktop {
                             continue;
                         }
                     }
-                    let selected = active == Some(model.id);
-                    let disabled_chat = model.data["chat"] == false;
-                    let has_info = FLAGS.iter().any(|(k, _)| !model.data[*k].is_null())
-                        || !model.data["context_length"].is_null()
-                        || !model.data["max_output_tokens"].is_null()
-                        || disabled_chat;
-                    let title = if is_custom && self.accounts.watch.added.contains(model.id) {
+                    let selected = active == Some(model.id.as_str());
+                    let disabled_chat = model.disabled_chat;
+                    let has_info = model.compact_info;
+                    let title = if is_custom && self.accounts.watch.added.contains(&model.id) {
                         format!("{} · {}", tr("New"), model.title)
                     } else {
-                        model.title
+                        model.title.clone()
                     };
                     let row_w = if has_info { (w - 30.).max(80.) } else { w };
                     let (ink, fill, icon_theme) = if selected {
@@ -808,7 +824,7 @@ impl Desktop {
                     };
                     let mut row_hovered = false;
                     let mut toggle_info = false;
-                    ui.push_id(model.id, |ui| {
+                    ui.push_id(model.id.as_str(), |ui| {
                         let row_resp = ui
                             .horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.;
@@ -838,7 +854,7 @@ impl Desktop {
                                 mark_sized(
                                     ui,
                                     icon_theme,
-                                    model.id,
+                                    &model.id,
                                     rect.left_center() + vec2(17., 0.),
                                     18.,
                                 );
@@ -873,12 +889,12 @@ impl Desktop {
                                 row_hovered = r.hovered();
                                 let r = r
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(model.id);
+                                    .on_hover_text(&model.id);
                                 if r.clicked() {
                                     if disabled_chat {
                                         toggle_info = true;
                                     } else {
-                                        picked = Some(model.id.to_owned());
+                                        picked = Some(model.id.clone());
                                     }
                                 }
                                 if has_info {
@@ -899,19 +915,26 @@ impl Desktop {
                                     if info_btn.clicked() {
                                         toggle_info = true;
                                     }
-                                    if row_hovered
+                                    let info_visible = row_hovered
                                         || info_btn.hovered()
                                         || info_btn.has_focus()
-                                        || expanded
-                                    {
-                                        let btn_ink = if expanded { t.primary } else { t.muted };
+                                        || expanded;
+                                    let info_alpha = design::motion::Spring::FastEffects.sample(
+                                        ui.ctx(),
+                                        open.with("info-alpha"),
+                                        info_visible,
+                                        t.motion,
+                                    );
+                                    if info_alpha > 0.01 {
+                                        let btn_ink = (if expanded { t.primary } else { t.muted })
+                                            .gamma_multiply(info_alpha);
                                         let btn_state = design::Interaction::sample(&info_btn, t);
                                         btn_state.paint(
                                             ui.painter(),
                                             info_rect.shrink2(vec2(0., 4.)),
                                             CornerRadius::same(14),
                                             btn_ink,
-                                            t.primary,
+                                            t.primary.gamma_multiply(info_alpha),
                                         );
                                         let turn = design::motion::Spring::FastSpatial.sample(
                                             ui.ctx(),
@@ -939,16 +962,16 @@ impl Desktop {
                         } else {
                             expanded
                         };
-                        if expanded {
+                        design::motion::collapsible(ui, body_id, expanded, t.motion, |ui| {
                             let mut meta = Vec::new();
                             if disabled_chat {
                                 meta.push(tr("Not a text chat model").to_owned());
                             }
-                            if let Some(ctx_len) = model.data["context_length"].as_u64() {
+                            if let Some(ctx_len) = data["context_length"].as_u64() {
                                 meta.push(format!("{} {ctx_len}", tr("Context")));
                             }
                             for (field, label) in FLAGS {
-                                if model.data[field] == true {
+                                if data[field] == true {
                                     meta.push(tr(label).to_owned());
                                 }
                             }
@@ -963,7 +986,7 @@ impl Desktop {
                                     ui.set_width((w - 20.).max(40.));
                                     ui.add(
                                         Label::new(
-                                            RichText::new(model.id)
+                                            RichText::new(&model.id)
                                                 .font(type_scale::label_medium())
                                                 .color(t.text),
                                         )
@@ -979,7 +1002,7 @@ impl Desktop {
                                         .wrap(),
                                     );
                                 });
-                        }
+                        });
                     });
                 }
             });

@@ -409,5 +409,73 @@ fn publish(stage: tempfile::TempDir, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn installed_size_kb(target: &Path) -> u32 {
+    let actual: u64 = NAMES
+        .iter()
+        .filter_map(|name| file_info(&target.join(name)).ok().flatten())
+        .map(|meta| meta.len())
+        .sum();
+    let bytes = if actual > 0 {
+        actual
+    } else {
+        PACKAGE.iter().map(|(len, _)| *len).sum()
+    };
+    (bytes / 1024).clamp(1, u64::from(u32::MAX)) as u32
+}
+
+pub fn uninstall(target: &Path, mut progress: impl FnMut(f32)) -> io::Result<()> {
+    check_directory(target)?;
+    match target.symlink_metadata() {
+        Ok(meta) if is_link(&meta) || !meta.is_dir() => {
+            return Err(invalid("Expected a plain directory"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            progress(1.0);
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
+    let lock = acquire_lock(target)?;
+    progress(0.1);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        for name in NAMES {
+            let path = target.join(name);
+            if file_info(&path)?.is_some() {
+                OpenOptions::new()
+                    .write(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .map_err(|e| Error::new(ErrorKind::WouldBlock, e))?;
+            }
+        }
+    }
+    let targets: Vec<_> = NAMES.into_iter().chain([MARKER]).collect();
+    for (index, name) in targets.iter().enumerate() {
+        let path = target.join(name);
+        if file_info(&path)?.is_some() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        progress(0.1 + 0.7 * (index + 1) as f32 / targets.len() as f32);
+    }
+    drop(lock);
+    match fs::remove_file(target.join(LOCK)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if fs::read_dir(target)?.next().is_none() {
+        let _ = fs::remove_dir(target);
+    }
+    progress(1.0);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

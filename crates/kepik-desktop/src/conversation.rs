@@ -180,6 +180,11 @@ pub struct Conversation {
     pending_approvals: Vec<PendingApproval>,
     seen: HashSet<String>,
     rows: Vec<Row>,
+    row_revisions: Vec<u64>,
+    layout_cache: render::LayoutCache,
+    pinned_rows: HashSet<usize>,
+    copied_action: Option<(usize, f64)>,
+    action_bar_rects: HashMap<usize, egui::Rect>,
     branch_points: HashMap<usize, String>,
     /// Most recently closed turn id. The override affordance exists
     /// only on this turn: the daemon refuses every older target.
@@ -188,6 +193,7 @@ pub struct Conversation {
     turn_starts: Vec<(String, usize)>,
     message_rows: HashMap<u64, usize>,
     reveal: Option<render::Reveal>,
+    reveal_row: Option<usize>,
     activities: HashMap<(bool, String), usize>,
     requests: HashSet<String>,
     agents: Vec<Agent>,
@@ -592,8 +598,24 @@ impl Conversation {
         self.branch_points.len()
     }
 
+    fn sync_revisions(&mut self) {
+        if self.row_revisions.len() != self.rows.len() {
+            self.row_revisions.resize(self.rows.len(), 0);
+        }
+    }
+
+    fn bump_row(&mut self, index: usize) {
+        self.sync_revisions();
+        if let Some(rev) = self.row_revisions.get_mut(index) {
+            *rev = rev.wrapping_add(1);
+        }
+        self.layout_cache.invalidate_from(index);
+    }
+
     pub fn configure(&mut self, smooth_streaming: bool, show_reasoning: bool, expand_tools: bool) {
+        let mut changed = self.options.reasoning != show_reasoning;
         if self.options.expand_tools != expand_tools {
+            changed = true;
             if !expand_tools {
                 self.open_bursts.clear();
             }
@@ -602,6 +624,9 @@ impl Conversation {
                     item.open = expand_tools;
                 }
             }
+        }
+        if changed {
+            self.layout_cache.clear();
         }
         self.options = DisplayOptions {
             smooth: smooth_streaming,
@@ -641,6 +666,7 @@ impl Conversation {
         journal_n: Option<u64>,
     ) -> bool {
         self.reveal = None;
+        self.reveal_row = None;
         self.reveal_command = None;
         if turn_id.is_empty() {
             return false;
@@ -690,6 +716,7 @@ impl Conversation {
         };
         let Some(row) = found else { return false };
         self.jump = false;
+        self.reveal_row = Some(start + row);
         self.reveal = Some(render::Reveal::new(start + row));
         true
     }
@@ -848,12 +875,22 @@ impl Conversation {
 
     fn finish_pending(&mut self) {
         self.streaming = None;
-        for i in self.activities.values() {
-            if let Row::Activity(item) = &mut self.rows[*i] {
-                if item.status == Status::Pending {
-                    item.status = Status::Unverified;
-                }
+        let changed: Vec<usize> = self
+            .activities
+            .values()
+            .copied()
+            .filter(|&i| {
+                matches!(
+                    self.rows.get(i),
+                    Some(Row::Activity(item)) if item.status == Status::Pending
+                )
+            })
+            .collect();
+        for i in changed {
+            if let Row::Activity(item) = &mut self.rows[i] {
+                item.status = Status::Unverified;
             }
+            self.bump_row(i);
         }
     }
 
@@ -883,6 +920,8 @@ impl Conversation {
             *attempts += 1;
             *superseded = false;
             self.rows.pop();
+            self.sync_revisions();
+            self.bump_row(self.turn_start.saturating_sub(1));
         }
     }
 
@@ -909,9 +948,12 @@ impl Conversation {
                 if turn.is_some() && self.turn.as_deref() == turn {
                     return;
                 }
-                for row in &mut self.rows {
+                for (idx, row) in self.rows.iter_mut().enumerate() {
                     if let Row::Error { superseded, .. } = row {
-                        *superseded = true;
+                        if !*superseded {
+                            *superseded = true;
+                            self.layout_cache.invalidate_from(idx);
+                        }
                     }
                 }
                 self.finish_pending();
@@ -1005,9 +1047,13 @@ impl Conversation {
                         matches!(reason, "interrupted" | "cancelled" | "error") && !self.view_only;
                     match reason {
                         "done" => {
-                            for row in &mut self.rows[self.turn_start..] {
+                            for (offset, row) in self.rows[self.turn_start..].iter_mut().enumerate()
+                            {
                                 if let Row::Error { superseded, .. } = row {
-                                    *superseded = true;
+                                    if !*superseded {
+                                        *superseded = true;
+                                        self.layout_cache.invalidate_from(self.turn_start + offset);
+                                    }
                                 }
                             }
                         }
@@ -1084,19 +1130,25 @@ impl Conversation {
                 if let Some(Row::Assistant(s)) = self.streaming.map(|i| &mut self.rows[i]) {
                     self.ink.arrive(s.len(), text.len());
                     s.push_str(text);
+                    if let Some(i) = self.streaming {
+                        self.bump_row(i);
+                    }
                 } else {
                     self.ink.arrive(0, text.len());
                     self.streaming = Some(self.rows.len());
                     self.rows.push(Row::Assistant(text.into()));
+                    self.sync_revisions();
                 }
             }
             "assistant" if !text.is_empty() => {
                 // Journal commits contain only one provider iteration.
                 let row = if let Some(i) = self.streaming.take() {
                     self.rows[i] = Row::Assistant(text.into());
+                    self.bump_row(i);
                     i
                 } else {
                     self.rows.push(Row::Assistant(text.into()));
+                    self.sync_revisions();
                     self.rows.len() - 1
                 };
                 self.record_message(event, row);
@@ -1142,12 +1194,14 @@ impl Conversation {
             if let Row::Summary { text: s, .. } = &mut self.rows[i] {
                 s.push_str(text);
             }
+            self.bump_row(i);
         } else if !text.trim().is_empty() {
             self.summaries.insert(id.into(), self.rows.len());
             self.rows.push(Row::Summary {
                 text: text.into(),
                 open: false,
             });
+            self.sync_revisions();
         }
     }
 
@@ -1176,8 +1230,10 @@ impl Conversation {
                 }
             }
             self.rows[index] = Row::Assistant(remaining.into());
+            self.layout_cache.invalidate_from(index);
         } else if !remaining.is_empty() {
             self.rows.push(Row::Assistant(remaining.into()));
+            self.sync_revisions();
         }
     }
 
@@ -1203,7 +1259,9 @@ impl Conversation {
     fn reveal_failure(&mut self, index: usize) {
         if let Some(Row::Activity(item)) = self.rows.get_mut(index) {
             item.open = true;
+            self.bump_row(index);
             self.reveal = None;
+            self.reveal_row = None;
             self.reveal_command = Some(index);
             self.jump = false;
         }
@@ -1306,5 +1364,6 @@ impl Conversation {
                 .flatten()
         });
         item.console = item.console_range(event);
+        self.bump_row(index);
     }
 }

@@ -45,3 +45,64 @@ fn unsupported_or_traversing_remembered_paths_are_ignored() {
     fs::write(marker, invalid.to_str().unwrap()).unwrap();
     assert_eq!(discover(dir.path(), &local), local.join("Programs/Kepik"));
 }
+
+#[test]
+fn cli_args_parse_upgrade_relaunch_and_uninstall() {
+    let default = PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Kepik");
+    let custom = PathBuf::from(r"D:\Apps\Kepik");
+    let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+
+    assert_eq!(
+        parse_args_with(
+            args(&[
+                "--update-existing",
+                r"D:\Apps\Kepik",
+                "0.6.0+preview.20",
+                "--relaunch"
+            ]),
+            default.clone(),
+            true,
+        ),
+        (
+            custom.clone(),
+            Startup::Upgrade {
+                previous: "0.6.0+preview.20".into(),
+                relaunch: true,
+            },
+        )
+    );
+    assert_eq!(
+        parse_args_with(
+            args(&["--update-existing", r"D:\Apps\Kepik", "0.6.0"]),
+            default.clone(),
+            true,
+        ),
+        (
+            custom.clone(),
+            Startup::Upgrade {
+                previous: "0.6.0".into(),
+                relaunch: false,
+            },
+        )
+    );
+    assert_eq!(
+        parse_args_with(
+            args(&["--update-existing", r"D:\Apps\Kepik", "0.6.0", "--relaunch"]),
+            default.clone(),
+            false,
+        ),
+        (default.clone(), Startup::Check)
+    );
+    assert_eq!(
+        parse_args_with(
+            args(&["--uninstall", r"D:\Apps\Kepik"]),
+            default.clone(),
+            true
+        ),
+        (custom, Startup::UninstallConfirm)
+    );
+    assert_eq!(
+        parse_args_with(args(&["--uninstall"]), default.clone(), true),
+        (default, Startup::UninstallConfirm)
+    );
+}

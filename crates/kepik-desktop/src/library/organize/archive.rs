@@ -17,13 +17,14 @@ impl Desktop {
     }
 
     pub(crate) fn archive_height(&self, ctx: &Context) -> f32 {
-        let fraction = design::motion::Spring::Spatial.sample(
+        let presence = design::motion::Presence::sample(
             ctx,
             Id::new("archive-height"),
             self.archived.is_some(),
             self.theme.motion,
+            design::motion::PresenceSpec::STANDARD,
         );
-        64. * fraction.clamp(0., 1.)
+        64. * presence.spatial.clamp(0., 1.)
     }
 
     pub(crate) fn archive_notice(&mut self, ctx: &Context) {

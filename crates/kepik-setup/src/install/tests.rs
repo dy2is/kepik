@@ -364,3 +364,39 @@ fn full_preview_installs_offline_and_repairs_without_sibling_files() {
         VERSION
     );
 }
+
+#[test]
+fn uninstall_removes_binaries_and_empty_target_while_preserving_other_files_and_data() {
+    let f = Fixture::new();
+    f.apply(Mode::Install).unwrap();
+    let user_data = f._root.path().join(".kepik");
+    fs::create_dir_all(&user_data).unwrap();
+    fs::write(user_data.join("sessions.db"), b"keep-me").unwrap();
+
+    let mut progress = Vec::new();
+    uninstall(&f.target, |p| progress.push(p)).unwrap();
+    assert_eq!(progress.last(), Some(&1.0));
+    assert!(!f.target.exists());
+    assert_eq!(fs::read(user_data.join("sessions.db")).unwrap(), b"keep-me");
+
+    // Re-running uninstall on an absent folder succeeds cleanly.
+    uninstall(&f.target, |_| {}).unwrap();
+
+    // Unrelated files in a shared folder prevent deleting the folder itself.
+    let f2 = Fixture::new();
+    f2.apply(Mode::Install).unwrap();
+    let unrelated = f2.target.join("other-tool.exe");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    uninstall(&f2.target, |_| {}).unwrap();
+    assert!(f2.target.is_dir());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+    for name in NAMES.into_iter().chain([MARKER, LOCK]) {
+        assert!(!f2.target.join(name).exists());
+    }
+}
+
+#[test]
+fn uninstall_rejects_invalid_or_traversing_paths() {
+    let err = uninstall(Path::new("relative/Kepik"), |_| {}).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+}

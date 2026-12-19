@@ -109,7 +109,20 @@ pub fn fonts(ctx: &Context) {
 
 pub fn font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
-    // Fill text gaps before egui's emoji fonts, including code blocks.
+    // Prune unused egui default fonts (Ubuntu-Light and monochrome emoji fonts)
+    // while keeping Hack for Monospace so code blocks keep full ASCII coverage.
+    for unused in ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"] {
+        defs.font_data.remove(unused);
+    }
+    for order in defs.families.values_mut() {
+        order.retain(|name| {
+            !matches!(
+                name.as_str(),
+                "Ubuntu-Light" | "NotoEmoji-Regular" | "emoji-icon-font"
+            )
+        });
+    }
+    // Fill text gaps before any fallback, including code blocks.
     // Material icons use separate families below and never consult this face.
     const SYMBOLS: &str = "DejaVu Sans Symbols";
     defs.font_data.insert(

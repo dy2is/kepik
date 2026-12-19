@@ -7,19 +7,19 @@ use rustybuzz::{
 use std::sync::OnceLock;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-// Start the font read when the composer appears, before the first keystroke.
-// On WSL the font lives on a separate filesystem. Failure to spawn merely
-// defers the same OnceLock initialization to the first color glyph.
-pub(super) fn preload() {
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("emoji-font".to_owned())
-            .spawn(system_face);
-    });
+#[cfg(test)]
+thread_local! {
+    static SYSTEM_FACE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn system_face_calls() -> usize {
+    SYSTEM_FACE_CALLS.with(|c| c.get())
 }
 
 fn system_face() -> Option<&'static Face<'static>> {
+    #[cfg(test)]
+    SYSTEM_FACE_CALLS.with(|c| c.set(c.get() + 1));
     static DATA: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     static FACE: OnceLock<Option<Face<'static>>> = OnceLock::new();
     FACE.get_or_init(|| {

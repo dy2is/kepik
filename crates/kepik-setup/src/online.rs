@@ -1,28 +1,37 @@
 use super::{Online, View};
-use kepik_updates::Release;
+use kepik_updates::{Release, ReleaseChannel};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 type Reply = std::io::Result<Option<Release>>;
 
+fn channel_slot(channel: ReleaseChannel) -> usize {
+    match channel {
+        ReleaseChannel::Stable => 0,
+        ReleaseChannel::Preview => 1,
+        ReleaseChannel::Nightly => 2,
+    }
+}
+
 #[derive(Default)]
 pub struct Lookup {
-    requested: Option<bool>,
+    requested: Option<ReleaseChannel>,
     waiting: Option<Receiver<Reply>>,
-    cache: [Option<Reply>; 2],
+    cache: [Option<Reply>; 3],
 }
+
 impl Lookup {
     pub fn refresh(&mut self, ctx: &egui::Context, v: &mut View) {
-        let nightly = v.nightly;
-        let slot = usize::from(nightly);
-        if self.requested != Some(nightly) {
-            self.requested = Some(nightly);
+        let channel = v.channel;
+        let slot = channel_slot(channel);
+        if self.requested != Some(channel) {
+            self.requested = Some(channel);
             self.waiting = None;
             if self.cache[slot].is_none() {
                 let (tx, rx) = mpsc::channel();
                 self.waiting = Some(rx);
                 let wake = ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send(kepik_updates::check(nightly));
+                    let _ = tx.send(kepik_updates::check_channel(channel));
                     wake.request_repaint();
                 });
             }
@@ -54,10 +63,25 @@ impl Lookup {
     }
 
     pub fn release(&self) -> Option<Release> {
-        self.cache[usize::from(self.requested?)]
+        self.cache[channel_slot(self.requested?)]
             .as_ref()?
             .as_ref()
             .ok()?
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_slots_are_distinct_and_within_cache() {
+        let slots = [
+            channel_slot(ReleaseChannel::Stable),
+            channel_slot(ReleaseChannel::Preview),
+            channel_slot(ReleaseChannel::Nightly),
+        ];
+        assert_eq!(slots, [0, 1, 2]);
     }
 }

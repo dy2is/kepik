@@ -163,65 +163,73 @@ impl Desktop {
                     t.text,
                 );
 
-                if self.advanced_access_open {
-                    ui.add_space(4.);
-                    Frame::NONE
-                        .fill(t.raised)
-                        .corner_radius(shape::MEDIUM)
-                        .inner_margin(10)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let mut net_auto = self.prefs.allow_network_in_auto
-                                || (self.prefs.exec_net_full.is_none()
-                                    && report
-                                        .as_ref()
-                                        .is_some_and(|r| r["sandbox"]["network"] == "full"));
-                            if toggle(
-                                ui,
-                                t,
-                                &mut net_auto,
-                                tr("Allow network access in Auto mode"),
-                            ) {
-                                self.prefs.allow_network_in_auto = net_auto;
-                                if self.prefs.permission_mode == PermissionMode::Auto {
-                                    self.prefs.exec_net_full = Some(net_auto);
+                design::motion::collapsible(
+                    ui,
+                    resp.id.with("body"),
+                    self.advanced_access_open,
+                    t.motion,
+                    |ui| {
+                        ui.add_space(4.);
+                        Frame::NONE
+                            .fill(t.raised)
+                            .corner_radius(shape::MEDIUM)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let mut net_auto = self.prefs.allow_network_in_auto
+                                    || (self.prefs.exec_net_full.is_none()
+                                        && report
+                                            .as_ref()
+                                            .is_some_and(|r| r["sandbox"]["network"] == "full"));
+                                if toggle(
+                                    ui,
+                                    t,
+                                    &mut net_auto,
+                                    tr("Allow network access in Auto mode"),
+                                ) {
+                                    self.prefs.allow_network_in_auto = net_auto;
+                                    if self.prefs.permission_mode == PermissionMode::Auto {
+                                        self.prefs.exec_net_full = Some(net_auto);
+                                    }
+                                    sync_needed = true;
                                 }
-                                sync_needed = true;
-                            }
-                            let mut read_outside = self.prefs.allow_read_outside_project;
-                            if toggle(
-                                ui,
-                                t,
-                                &mut read_outside,
-                                tr("Allow reading files outside the project"),
-                            ) {
-                                self.prefs.allow_read_outside_project = read_outside;
-                                sync_needed = true;
-                            }
-                            let can_run = self.prefs.effective_access() != AccessLevel::ReadOnly;
-                            let mut children = can_run
-                                && self.prefs.subagents_enabled.unwrap_or_else(|| {
-                                    report
-                                        .as_ref()
-                                        .and_then(|r| r["subagents_enabled"].as_bool())
-                                        .unwrap_or(true)
+                                let mut read_outside = self.prefs.allow_read_outside_project;
+                                if toggle(
+                                    ui,
+                                    t,
+                                    &mut read_outside,
+                                    tr("Allow reading files outside the project"),
+                                ) {
+                                    self.prefs.allow_read_outside_project = read_outside;
+                                    sync_needed = true;
+                                }
+                                let can_run =
+                                    self.prefs.effective_access() != AccessLevel::ReadOnly;
+                                let mut children = can_run
+                                    && self.prefs.subagents_enabled.unwrap_or_else(|| {
+                                        report
+                                            .as_ref()
+                                            .and_then(|r| r["subagents_enabled"].as_bool())
+                                            .unwrap_or(true)
+                                    });
+                                ui.add_enabled_ui(can_run, |ui| {
+                                    if toggle(ui, t, &mut children, tr("Allow sub-agents")) {
+                                        self.prefs.subagents_enabled = Some(children);
+                                    }
                                 });
-                            ui.add_enabled_ui(can_run, |ui| {
-                                if toggle(ui, t, &mut children, tr("Allow sub-agents")) {
-                                    self.prefs.subagents_enabled = Some(children);
+                                let mut spine =
+                                    self.prefs.context_spine_enabled.unwrap_or_else(|| {
+                                        report
+                                            .as_ref()
+                                            .and_then(|r| r["context_spine"].as_bool())
+                                            .unwrap_or(true)
+                                    });
+                                if toggle(ui, t, &mut spine, tr("Context spine (advanced)")) {
+                                    self.prefs.context_spine_enabled = Some(spine);
                                 }
                             });
-                            let mut spine = self.prefs.context_spine_enabled.unwrap_or_else(|| {
-                                report
-                                    .as_ref()
-                                    .and_then(|r| r["context_spine"].as_bool())
-                                    .unwrap_or(true)
-                            });
-                            if toggle(ui, t, &mut spine, tr("Context spine (advanced)")) {
-                                self.prefs.context_spine_enabled = Some(spine);
-                            }
-                        });
-                }
+                    },
+                );
             });
 
             if sync_needed {

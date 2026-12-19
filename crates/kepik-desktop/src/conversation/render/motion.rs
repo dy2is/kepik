@@ -105,7 +105,10 @@ pub(super) fn working(ui: &mut Ui, t: Theme, progress: Option<&str>) {
 
 pub(super) fn wave(ui: &Ui, t: Theme, x: f32, y: f32, width: f32) {
     let phase = if t.motion {
-        ui.ctx().request_repaint_after(Duration::from_millis(32));
+        crate::design::motion::request_repaint_if_visible(
+            ui.ctx(),
+            Some(Duration::from_millis(32)),
+        );
         ui.input(|input| (input.time * 4.2).rem_euclid(std::f64::consts::TAU) as f32)
     } else {
         0.

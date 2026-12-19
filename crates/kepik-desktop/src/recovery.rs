@@ -81,6 +81,14 @@ pub(crate) struct Recovery {
     refreshing: Option<u64>,
 }
 
+#[derive(Clone)]
+struct RecoverySnapshot {
+    review: bool,
+    active: bool,
+    waiting: bool,
+    reason: &'static str,
+}
+
 impl Recovery {
     pub(crate) fn from_snapshot(v: &Value, turn: Option<&str>) -> Self {
         Self {
@@ -139,11 +147,71 @@ impl Recovery {
         }
     }
 
-    pub(crate) fn show(&mut self, ui: &mut Ui, t: Theme, enabled: bool) {
-        ui.add_space(12.);
-        let width = ui.available_width();
+    pub(crate) fn show_with_presence(
+        &mut self,
+        ui: &mut Ui,
+        t: Theme,
+        open: bool,
+        enabled: bool,
+        session: &str,
+    ) {
+        let id = ui.make_persistent_id(("recovery-card", session));
         let review = self.stage == Stage::Review;
         let active = self.target.is_some() && matches!(self.stage, Stage::Ready | Stage::Review);
+        let waiting_state = self.pending() || (!enabled && self.refreshing.is_some());
+        let current = open.then(|| RecoverySnapshot {
+            review,
+            active,
+            waiting: waiting_state,
+            reason: self.reason(),
+        });
+        let Some(retained) = crate::design::motion::retain(
+            ui.ctx(),
+            id,
+            current.as_ref(),
+            t.motion,
+            crate::design::motion::PresenceSpec::STANDARD,
+        ) else {
+            ui.ctx().data_mut(|d| d.remove::<f32>(id.with("height")));
+            return;
+        };
+        let presence = retained.presence;
+        let snap = retained.value;
+        let height_id = id.with("height");
+        let prev_h = ui.ctx().data(|d| d.get_temp::<f32>(height_id));
+        let origin = ui.cursor().min;
+        let avail_w = ui.available_width().max(1.);
+        let k = presence.spatial.clamp(0., 1.);
+        let slide_y = if presence.active { 6. * (1. - k) } else { 0. };
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id.with("body")).max_rect(
+            egui::Rect::from_min_size(origin + vec2(0., slide_y), vec2(avail_w, 10_000.)),
+        ));
+        if !presence.active {
+            let est_vis_h = (prev_h.unwrap_or(0.) * k).round();
+            let clip = egui::Rect::from_min_size(origin, vec2(avail_w, est_vis_h));
+            child.set_clip_rect(ui.clip_rect().intersect(clip));
+        }
+        child.set_opacity(presence.effects);
+        if !presence.interactive {
+            child.disable();
+        }
+        self.render_card(&mut child, t, enabled, &snap);
+        let natural_h = (child.min_rect().bottom() - origin.y - slide_y).max(0.);
+        ui.ctx().data_mut(|d| d.insert_temp(height_id, natural_h));
+        let vis_h = if presence.active {
+            natural_h
+        } else {
+            (natural_h * k).round()
+        };
+        let span_w = child.min_rect().width().max(avail_w);
+        ui.advance_cursor_after_rect(egui::Rect::from_min_size(origin, vec2(span_w, vis_h)));
+    }
+
+    fn render_card(&mut self, ui: &mut Ui, t: Theme, enabled: bool, snap: &RecoverySnapshot) {
+        ui.add_space(12.);
+        let width = ui.available_width();
+        let review = snap.review;
+        let active = snap.active;
         Frame::NONE
             .fill(t.container)
             .corner_radius(shape::LARGE_PLUS)
@@ -151,7 +219,7 @@ impl Recovery {
             .show(ui, |ui| {
                 ui.set_width((width - 32.).max(1.));
                 ui.spacing_mut().item_spacing = vec2(8., 8.);
-                if self.pending() || (!enabled && self.refreshing.is_some()) {
+                if snap.waiting {
                     waiting(ui, t, tr("Updating conversation…"));
                     return;
                 }
@@ -161,7 +229,7 @@ impl Recovery {
                         tr("Your messages and draft will stay here. Nothing will be resent."),
                     )
                 } else {
-                    (tr("Unfinished reply"), self.reason())
+                    (tr("Unfinished reply"), snap.reason)
                 };
                 ui.add(
                     Label::new(

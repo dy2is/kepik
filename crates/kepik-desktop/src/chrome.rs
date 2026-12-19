@@ -1,7 +1,7 @@
 //! Native viewport commands with a single app-colored title strip.
 use super::*;
 use crate::design::icons as ic;
-use design::{icon, motion::Spring, type_scale};
+use design::{icon, type_scale};
 
 fn edge(bounds: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     use ResizeDirection::*;
@@ -38,22 +38,16 @@ pub(super) struct Reveal {
 }
 
 pub(super) fn reveal(ctx: &Context, key: &str, show: bool, motion: bool) -> Reveal {
-    let id = Id::new(key);
-    // Let incoming surfaces settle into place. A dismissed surface should
-    // leave quickly, without a second bounce back into view.
-    let travel = if show {
-        Spring::Spatial
-    } else {
-        Spring::FastEffects
-    };
-    let fade = if show {
-        Spring::Effects
-    } else {
-        Spring::FastEffects
-    };
+    let presence = design::motion::Presence::sample(
+        ctx,
+        Id::new(key),
+        show,
+        motion,
+        design::motion::PresenceSpec::STANDARD,
+    );
     Reveal {
-        position: travel.sample(ctx, id.with("position"), show, motion),
-        opacity: fade.sample(ctx, id.with("opacity"), show, motion),
+        position: presence.spatial,
+        opacity: presence.effects,
     }
 }
 

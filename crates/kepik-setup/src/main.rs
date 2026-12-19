@@ -9,13 +9,16 @@ mod native;
 mod online;
 #[path = "../../kepik-desktop/src/system_theme.rs"]
 mod system_theme;
+mod text;
 mod ui;
 include!("files.rs");
 include!(concat!(env!("OUT_DIR"), "/package.rs"));
 
 use egui::{Context, ViewportBuilder, ViewportCommand};
 use install::Mode;
+use kepik_updates::ReleaseChannel;
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
@@ -33,6 +36,9 @@ pub enum Stage {
     Finished,
     Incomplete,
     Error,
+    UninstallConfirm,
+    Uninstalling(f32),
+    Uninstalled,
 }
 
 impl From<Mode> for Stage {
@@ -50,10 +56,12 @@ pub enum Action {
     Download,
     Browse,
     Apply,
+    Uninstall,
     Launch,
     Retry,
     Close,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Online {
     Checking,
@@ -64,13 +72,15 @@ pub enum Online {
     Ahead(String),
     Unknown,
 }
+
 pub struct View {
-    pub nightly: bool,
+    pub channel: ReleaseChannel,
     pub online: Online,
     pub installed: Option<String>,
     pub theme: design::Theme,
     pub fr: bool,
     pub desktop: bool,
+    pub uninstalling: bool,
     pub path: PathBuf,
     pub stage: Stage,
     pub size_mb: f32,
@@ -88,31 +98,89 @@ enum Problem {
     Space,
     Failed,
     Shortcut,
-    Launch,
     Location,
+    Integration,
+    UninstallIntegration,
+    UninstallFailed,
+    Launch,
 }
+
 impl Problem {
     fn describe(self, fr: bool) -> &'static str {
-        let (en,french)=match self {
-            Self::Recovery=>("Recovery needed. Keep the .kepik-setup- folder and restore its previous files before retrying.", "Restauration incomplète. Conservez le dossier .kepik-setup- et récupérez les fichiers de previous."),
-            Self::Download=>("Could not verify the download. Your installation is unchanged.","Téléchargement non vérifié. Votre installation reste inchangée."),
-            Self::Package=>("Files are missing or could not be verified. Extract Kepik-windows-x64.zip in a new folder. Keep app next to KepikSetup.exe.",
-            "Fichiers absents ou non vérifiés. Extrayez Kepik-windows-x64.zip dans un nouveau dossier. Gardez app à côté de KepikSetup.exe."),
-            Self::Folder=>("Select a writable local folder without links.","Choisissez un dossier local accessible en écriture, sans lien."),
-            Self::Newer=>("A newer version is installed. Use a more recent installer.","Une version plus récente est installée. Utilisez un installeur plus récent."),
-            Self::Locked=>("Close Kepik and any other installer, then try again.","Fermez Kepik et tout autre installeur, puis réessayez."),
-            Self::Space=>("Free up space on this drive and retry.","Libérez de l’espace sur ce disque et réessayez."),
-            Self::Failed=>("Installation interrupted. Check the folder and Windows Security before trying again.","Installation interrompue. Vérifiez le dossier et Sécurité Windows avant de réessayer."),
-            Self::Shortcut=>("Kepik is installed. A shortcut could not be created.","Kepik est installé. Un raccourci n’a pas pu être créé."),
-            Self::Location=>("Kepik is installed. Select this folder again for future updates.","Kepik est installé. Resélectionnez ce dossier lors des mises à jour."),
-            Self::Launch=>("Windows could not open Kepik. Check Windows Security.","Windows n’a pas pu ouvrir Kepik. Consultez Sécurité Windows."),
-        };
-        if fr {
-            french
-        } else {
-            en
+        match self {
+            Self::Recovery => text::tr(
+                fr,
+                "Recovery needed. Keep the .kepik-setup- folder and restore its previous files before retrying.",
+                "Restauration incomplète. Conservez le dossier .kepik-setup- et récupérez les fichiers de previous.",
+            ),
+            Self::Download => text::tr(
+                fr,
+                "Could not verify the download. Your installation is unchanged.",
+                "Téléchargement non vérifié. Votre installation reste inchangée.",
+            ),
+            Self::Package => text::tr(
+                fr,
+                "Files are missing or could not be verified. Extract Kepik-windows-x64.zip in a new folder. Keep app next to KepikSetup.exe.",
+                "Fichiers absents ou non vérifiés. Extrayez Kepik-windows-x64.zip dans un nouveau dossier. Gardez app à côté de KepikSetup.exe.",
+            ),
+            Self::Folder => text::tr(
+                fr,
+                "Select a writable local folder without links.",
+                "Choisissez un dossier local accessible en écriture, sans lien.",
+            ),
+            Self::Newer => text::tr(
+                fr,
+                "A newer version is installed. Use a more recent installer.",
+                "Une version plus récente est installée. Utilisez un installeur plus récent.",
+            ),
+            Self::Locked => text::tr(
+                fr,
+                "Close Kepik and any other installer, then try again.",
+                "Fermez Kepik et tout autre installeur, puis réessayez.",
+            ),
+            Self::Space => text::tr(
+                fr,
+                "Free up space on this drive and retry.",
+                "Libérez de l’espace sur ce disque et réessayez.",
+            ),
+            Self::Failed => text::tr(
+                fr,
+                "Installation interrupted. Check the folder and Windows Security before trying again.",
+                "Installation interrompue. Vérifiez le dossier et Sécurité Windows avant de réessayer.",
+            ),
+            Self::Shortcut => text::tr(
+                fr,
+                "Kepik is installed. A shortcut could not be created.",
+                "Kepik est installé. Un raccourci n’a pas pu être créé.",
+            ),
+            Self::Location => text::tr(
+                fr,
+                "Kepik is installed. Select this folder again for future updates.",
+                "Kepik est installé. Resélectionnez ce dossier lors des mises à jour.",
+            ),
+            Self::Integration => text::tr(
+                fr,
+                "Kepik is installed, but PATH or uninstall registration could not be updated.",
+                "Kepik est installé, mais le PATH ou l’entrée de désinstallation n’a pas pu être mis à jour.",
+            ),
+            Self::UninstallIntegration => text::tr(
+                fr,
+                "Kepik files were removed, but some shortcuts or Windows entries could not be cleaned up.",
+                "Les fichiers de Kepik ont été supprimés, mais certains raccourcis ou entrées Windows n’ont pas pu être nettoyés.",
+            ),
+            Self::UninstallFailed => text::tr(
+                fr,
+                "Uninstall interrupted. Close Kepik and check folder permissions before trying again.",
+                "Désinstallation interrompue. Fermez Kepik et vérifiez les permissions du dossier avant de réessayer.",
+            ),
+            Self::Launch => text::tr(
+                fr,
+                "Windows could not open Kepik. Check Windows Security.",
+                "Windows n’a pas pu ouvrir Kepik. Consultez Sécurité Windows.",
+            ),
         }
     }
+
     fn from_io(err: io::Error) -> Self {
         match err.kind() {
             io::ErrorKind::StorageFull => Self::Space,
@@ -122,6 +190,15 @@ impl Problem {
             _ if install::rollback_incomplete(&err) => Self::Recovery,
             io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => Self::Folder,
             _ => Self::Failed,
+        }
+    }
+
+    fn from_uninstall_io(err: io::Error) -> Self {
+        match err.kind() {
+            io::ErrorKind::WouldBlock => Self::Locked,
+            _ if matches!(err.raw_os_error(), Some(32 | 33)) => Self::Locked,
+            io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => Self::Folder,
+            _ => Self::UninstallFailed,
         }
     }
 }
@@ -134,6 +211,7 @@ fn known(path: &Path) -> bool {
 fn location_file(local: &Path) -> PathBuf {
     local.join("Kepik/Setup/location.txt")
 }
+
 fn discover(profile: &Path, local: &Path) -> PathBuf {
     let default = local.join("Programs/Kepik");
     let remembered = location_file(local);
@@ -147,6 +225,11 @@ fn discover(profile: &Path, local: &Path) -> PathBuf {
             if known(&path) {
                 return path;
             }
+        }
+    }
+    if let Some(reg_path) = native::installed_location_from_registry() {
+        if known(&reg_path) {
+            return reg_path;
         }
     }
     [default.clone(), profile.join(".local/bin")]
@@ -174,6 +257,16 @@ fn remember(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn remove_remembered_location() -> io::Result<()> {
+    let (_, local) = native::location()?;
+    let file = location_file(&local);
+    match fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn choose(folder: PathBuf) -> PathBuf {
     if known(&folder)
         || folder
@@ -186,20 +279,111 @@ fn choose(folder: PathBuf) -> PathBuf {
     }
 }
 
+fn default_channel() -> ReleaseChannel {
+    if option_env!("KEPIK_PREVIEW_BUILD").is_some() {
+        ReleaseChannel::Preview
+    } else if kepik_updates::is_nightly() {
+        ReleaseChannel::Nightly
+    } else {
+        ReleaseChannel::Stable
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Startup {
+    Check,
+    Upgrade { previous: String, relaunch: bool },
+    UninstallConfirm,
+}
+
+fn parse_args_with(
+    args: Vec<OsString>,
+    discovered: PathBuf,
+    allow_in_app_update: bool,
+) -> (PathBuf, Startup) {
+    let mut iter = args.into_iter();
+    match iter.next() {
+        Some(cmd) if cmd == "--update-existing" && allow_in_app_update => {
+            if let (Some(folder), Some(old)) = (iter.next(), iter.next()) {
+                let relaunch = iter.next().is_some_and(|flag| flag == "--relaunch");
+                return (
+                    PathBuf::from(folder),
+                    Startup::Upgrade {
+                        previous: old.to_string_lossy().into_owned(),
+                        relaunch,
+                    },
+                );
+            }
+            (discovered, Startup::Check)
+        }
+        Some(cmd) if cmd == "--destination" => {
+            if let Some(folder) = iter.next() {
+                (PathBuf::from(folder), Startup::Check)
+            } else {
+                (discovered, Startup::Check)
+            }
+        }
+        Some(cmd) if cmd == "--uninstall" => {
+            let target = iter.next().map(PathBuf::from).unwrap_or(discovered);
+            (target, Startup::UninstallConfirm)
+        }
+        _ => (discovered, Startup::Check),
+    }
+}
+
+fn staging_root(exe: &Path) -> Option<&Path> {
+    let parent = exe.parent()?;
+    let name = parent.file_name()?.to_str()?;
+    name.starts_with("KepikUpdate-").then_some(parent)
+}
+
+fn cleanup_upgrade_staging(exe: &Path, source: &Path) {
+    if let Some(parent) = staging_root(exe) {
+        let _ = fs::remove_dir_all(source);
+        if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path != parent
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("KepikUpdate-"))
+                {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ExitCleanup {
+    StagingDir(PathBuf),
+    UninstallerExe(PathBuf),
+}
+
 enum Event {
     Ready(Mode, Option<String>),
     Progress(f32),
-    Finished(Option<Problem>),
-    Opened,
+    Finished(Option<Problem>, Option<ExitCleanup>),
+    Uninstalled(Option<Problem>, Option<ExitCleanup>),
+    Opened(Option<ExitCleanup>),
     Failed(Problem),
 }
+
 enum Task {
     Download(kepik_updates::Release),
-    Upgrade(String),
+    Upgrade { previous: String, relaunch: bool },
     Check,
     Apply(Mode, bool),
+    Uninstall,
     Launch,
 }
+
+fn is_lock_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::WouldBlock || matches!(err.raw_os_error(), Some(32 | 33))
+}
+
 fn run(task: Task, target: &Path, mut progress: impl FnMut(f32)) -> Result<Event, Problem> {
     let exe = std::env::current_exe().map_err(|_| Problem::Package)?;
     let source = exe.parent().ok_or(Problem::Package)?.join("app");
@@ -211,26 +395,51 @@ fn run(task: Task, target: &Path, mut progress: impl FnMut(f32)) -> Result<Event
             })
             .and_then(|p| p.start(target, false))
             .map_err(|_| Problem::Download)?;
-            Ok(Event::Opened)
+            Ok(Event::Opened(None))
         }
-        Task::Upgrade(previous) => {
+        Task::Upgrade { previous, relaunch } => {
             install::verify_source(&source).map_err(|_| Problem::Package)?;
             install::check_directory(target).map_err(Problem::from_io)?;
             kepik_updates::validate_upgrade(target, &previous).map_err(|_| Problem::Download)?;
             if install::inspect(target).map_err(Problem::from_io)? != Mode::Update {
                 return Err(Problem::Folder);
             }
-            // Allow the previous window and its paired daemon to finish closing.
-            for attempt in 0..=16 {
+            // Allow up to 10s (40 x 250ms) for kepik-desktop and kepik-daemon to exit cleanly.
+            const MAX_RETRIES: usize = 40;
+            let mut applied = false;
+            for attempt in 0..=MAX_RETRIES {
                 match install::apply(&source, target, Mode::Update, &mut progress) {
-                    Ok(()) => return Ok(Event::Finished(None)),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock && attempt < 16 => {
-                        std::thread::sleep(std::time::Duration::from_millis(250))
+                    Ok(()) => {
+                        applied = true;
+                        break;
+                    }
+                    Err(err) if is_lock_error(&err) && attempt < MAX_RETRIES => {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
                     }
                     Err(err) => return Err(Problem::from_io(err)),
                 }
             }
-            Err(Problem::Locked)
+            if !applied {
+                return Err(Problem::Locked);
+            }
+            let _ = remember(target);
+            let _ = native::register_path(target);
+            let size_kb = install::installed_size_kb(target);
+            let _ =
+                native::register_uninstall(target, &exe, kepik_updates::build_version(), size_kb);
+            cleanup_upgrade_staging(&exe, &source);
+            let exit_cleanup = staging_root(&exe).map(|p| ExitCleanup::StagingDir(p.to_path_buf()));
+            if relaunch {
+                if std::process::Command::new(target.join(NAMES[0]))
+                    .current_dir(target)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(Event::Opened(exit_cleanup));
+                }
+                return Ok(Event::Finished(Some(Problem::Launch), exit_cleanup));
+            }
+            Ok(Event::Finished(None, exit_cleanup))
         }
         Task::Check => {
             install::verify_source(&source).map_err(|_| Problem::Package)?;
@@ -259,7 +468,70 @@ fn run(task: Task, target: &Path, mut progress: impl FnMut(f32)) -> Result<Event
             if native::shortcuts(&target.join(NAMES[0]), desktop).is_err() {
                 warning = Some(Problem::Shortcut);
             }
-            Ok(Event::Finished(warning))
+            if native::register_path(target).is_err() && warning.is_none() {
+                warning = Some(Problem::Integration);
+            }
+            let size_kb = install::installed_size_kb(target);
+            if native::register_uninstall(target, &exe, kepik_updates::build_version(), size_kb)
+                .is_err()
+                && warning.is_none()
+            {
+                warning = Some(Problem::Integration);
+            }
+            let exit_cleanup = staging_root(&exe).map(|p| ExitCleanup::StagingDir(p.to_path_buf()));
+            Ok(Event::Finished(warning, exit_cleanup))
+        }
+        Task::Uninstall => {
+            let mut removed = false;
+            for attempt in 0..=4 {
+                match install::uninstall(target, &mut progress) {
+                    Ok(()) => {
+                        removed = true;
+                        break;
+                    }
+                    Err(err) if is_lock_error(&err) && attempt < 4 => {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    Err(err) => return Err(Problem::from_uninstall_io(err)),
+                }
+            }
+            if !removed {
+                return Err(Problem::Locked);
+            }
+            let mut warning = None;
+            if native::remove_shortcuts().is_err() {
+                warning = Some(Problem::UninstallIntegration);
+            }
+            if native::unregister_path(target).is_err() {
+                warning = Some(Problem::UninstallIntegration);
+            }
+            if remove_remembered_location().is_err() {
+                warning = Some(Problem::UninstallIntegration);
+            }
+            if native::unregister_uninstall().is_err() {
+                warning = Some(Problem::UninstallIntegration);
+            }
+            let exit_cleanup = native::location().ok().and_then(|(_, local)| {
+                let installed_uninstaller = native::uninstaller_path(&local);
+                let running_here = fs::canonicalize(&exe)
+                    .ok()
+                    .zip(fs::canonicalize(&installed_uninstaller).ok())
+                    .is_some_and(|(a, b)| a == b);
+                if running_here {
+                    Some(ExitCleanup::UninstallerExe(installed_uninstaller))
+                } else {
+                    if let Ok(()) = fs::remove_file(&installed_uninstaller) {
+                        if let Some(setup_dir) = installed_uninstaller.parent() {
+                            let _ = fs::remove_dir(setup_dir);
+                            if let Some(root_dir) = setup_dir.parent() {
+                                let _ = fs::remove_dir(root_dir);
+                            }
+                        }
+                    }
+                    None
+                }
+            });
+            Ok(Event::Uninstalled(warning, exit_cleanup))
         }
         Task::Launch => {
             if install::inspect(target).map_err(Problem::from_io)? != Mode::Current {
@@ -269,7 +541,7 @@ fn run(task: Task, target: &Path, mut progress: impl FnMut(f32)) -> Result<Event
                 .current_dir(target)
                 .spawn()
                 .map_err(|_| Problem::Launch)?;
-            Ok(Event::Opened)
+            Ok(Event::Opened(None))
         }
     }
 }
@@ -281,7 +553,20 @@ struct Setup {
     mode: Option<Mode>,
     problem: Option<Problem>,
     releases: online::Lookup,
+    exit_cleanup: Option<ExitCleanup>,
 }
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.exit_cleanup.take() {
+            match cleanup {
+                ExitCleanup::StagingDir(dir) => native::schedule_staging_dir_cleanup(&dir),
+                ExitCleanup::UninstallerExe(exe) => native::schedule_uninstaller_self_cleanup(&exe),
+            }
+        }
+    }
+}
+
 impl Setup {
     fn new(ctx: &Context) -> Self {
         design::fonts(ctx);
@@ -291,35 +576,36 @@ impl Setup {
             native::motion(),
         );
         theme.apply(ctx);
-        let path = native::location()
+        let discovered = native::location()
             .map(|(profile, local)| discover(&profile, &local))
             .unwrap_or_default();
-        let mut args = std::env::args_os().skip(1);
-        let (path, task) = match (args.next(), args.next(), args.next()) {
-            (Some(command), Some(folder), Some(old))
-                if command == "--update-existing" && kepik_updates::trusted_build() =>
-            {
-                (
-                    PathBuf::from(folder),
-                    Task::Upgrade(old.to_string_lossy().into_owned()),
-                )
-            }
-            (Some(command), Some(folder), _) if command == "--destination" => {
-                (PathBuf::from(folder), Task::Check)
-            }
-            _ => (path, Task::Check),
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let (path, startup) = parse_args_with(args, discovered, kepik_updates::can_in_app_update());
+        let uninstalling = matches!(startup, Startup::UninstallConfirm);
+        let installed = if uninstalling {
+            install::installed_version(&path)
+                .ok()
+                .flatten()
+                .map(|v| format!("v{v}"))
+        } else {
+            None
         };
         let mut app = Self {
             releases: Default::default(),
             view: View {
-                nightly: kepik_updates::is_nightly(),
+                channel: default_channel(),
                 online: Online::Checking,
-                installed: None,
+                installed,
                 theme,
                 fr: sys_locale::get_locale().is_some_and(|s| s.starts_with("fr")),
                 desktop: false,
+                uninstalling,
                 path,
-                stage: Stage::Checking,
+                stage: if uninstalling {
+                    Stage::UninstallConfirm
+                } else {
+                    Stage::Checking
+                },
                 size_mb: PACKAGE.iter().map(|(len, _)| *len).sum::<u64>() as f32 / 1_000_000.,
                 info: String::new(),
             },
@@ -327,8 +613,15 @@ impl Setup {
             rx: None,
             mode: None,
             problem: None,
+            exit_cleanup: None,
         };
-        app.begin(ctx, task);
+        match startup {
+            Startup::Check => app.begin(ctx, Task::Check),
+            Startup::Upgrade { previous, relaunch } => {
+                app.begin(ctx, Task::Upgrade { previous, relaunch });
+            }
+            Startup::UninstallConfirm => {}
+        }
         app
     }
 
@@ -338,8 +631,9 @@ impl Setup {
         self.problem = None;
         self.mode = None;
         self.view.stage = match task {
-            Task::Apply(..) | Task::Upgrade(_) => Stage::Working(0.),
+            Task::Apply(..) | Task::Upgrade { .. } => Stage::Working(0.),
             Task::Download(_) => Stage::Downloading(0.),
+            Task::Uninstall => Stage::Uninstalling(0.),
             _ => Stage::Checking,
         };
         let path = self.view.path.clone();
@@ -360,14 +654,18 @@ impl Setup {
             let event = match rx.try_recv() {
                 Ok(e) => e,
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => Event::Failed(Problem::Failed),
+                Err(_) => Event::Failed(if self.view.uninstalling {
+                    Problem::UninstallFailed
+                } else {
+                    Problem::Failed
+                }),
             };
             match event {
                 Event::Progress(p) => {
-                    self.view.stage = if matches!(self.view.stage, Stage::Downloading(_)) {
-                        Stage::Downloading(p)
-                    } else {
-                        Stage::Working(p)
+                    self.view.stage = match self.view.stage {
+                        Stage::Downloading(_) => Stage::Downloading(p),
+                        Stage::Uninstalling(_) => Stage::Uninstalling(p),
+                        _ => Stage::Working(p),
                     };
                     continue;
                 }
@@ -384,16 +682,32 @@ impl Setup {
                         Stage::Error
                     };
                 }
-                Event::Finished(warning) => {
+                Event::Finished(warning, cleanup) => {
                     self.problem = warning;
+                    if cleanup.is_some() {
+                        self.exit_cleanup = cleanup;
+                    }
                     self.view.stage = Stage::Finished;
                 }
-                Event::Opened => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Event::Uninstalled(warning, cleanup) => {
+                    self.problem = warning;
+                    if cleanup.is_some() {
+                        self.exit_cleanup = cleanup;
+                    }
+                    self.view.stage = Stage::Uninstalled;
+                }
+                Event::Opened(cleanup) => {
+                    if cleanup.is_some() {
+                        self.exit_cleanup = cleanup;
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
             }
             self.rx = None;
         }
     }
 }
+
 impl eframe::App for Setup {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         if let Some((accent, dark)) = self.appearance.poll(ctx) {
@@ -402,8 +716,11 @@ impl eframe::App for Setup {
             self.view.theme.apply(ctx);
         }
         self.poll(ctx);
-        let busy = matches!(self.view.stage, Stage::Working(_) | Stage::Downloading(_));
-        if !busy {
+        let busy = matches!(
+            self.view.stage,
+            Stage::Working(_) | Stage::Downloading(_) | Stage::Uninstalling(_)
+        );
+        if !busy && !self.view.uninstalling {
             self.releases.refresh(ctx, &mut self.view);
         }
         if busy && ctx.input(|i| i.viewport().close_requested()) {
@@ -413,10 +730,10 @@ impl eframe::App for Setup {
         if self.view.info != info {
             self.view.info = info.to_owned();
         }
-        let nightly = self.view.nightly;
+        let channel = self.view.channel;
         let fr = self.view.fr;
         let action = ui::show(ctx, &mut self.view);
-        if nightly != self.view.nightly {
+        if !self.view.uninstalling && channel != self.view.channel {
             self.releases.refresh(ctx, &mut self.view);
         }
         if fr != self.view.fr {
@@ -435,7 +752,7 @@ impl eframe::App for Setup {
         match action {
             Some(Action::Download) => {
                 if let Some(release) = self.releases.release() {
-                    if kepik_updates::trusted_build() && release.ordering().is_gt() {
+                    if kepik_updates::can_in_app_update() && release.is_newer() {
                         self.begin(ctx, Task::Download(release))
                     } else if release.open().is_err() {
                         self.problem = Some(Problem::Download);
@@ -445,11 +762,7 @@ impl eframe::App for Setup {
             }
             Some(Action::Browse) => {
                 if let Some(folder) = rfd::FileDialog::new()
-                    .set_title(if self.view.fr {
-                        "Dossier d’installation"
-                    } else {
-                        "Installation folder"
-                    })
+                    .set_title(text::folder_dialog_title(self.view.fr))
                     .pick_folder()
                 {
                     self.view.path = choose(folder);
@@ -461,10 +774,15 @@ impl eframe::App for Setup {
                     self.begin(ctx, Task::Apply(mode, self.view.desktop))
                 }
             }
+            Some(Action::Uninstall) => self.begin(ctx, Task::Uninstall),
             Some(Action::Launch) => self.begin(ctx, Task::Launch),
             Some(Action::Retry) => {
-                self.releases = Default::default();
-                self.begin(ctx, Task::Check)
+                if self.view.uninstalling {
+                    self.begin(ctx, Task::Uninstall);
+                } else {
+                    self.releases = Default::default();
+                    self.begin(ctx, Task::Check);
+                }
             }
             _ => {}
         }
@@ -490,7 +808,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Kepik Setup",
         options,
-        Box::new(|cc| Ok(Box::new(Setup::new(&cc.egui_ctx)))),
+        Box::new(|cc| {
+            native::apply_windows_rounded_corners();
+            Ok(Box::new(Setup::new(&cc.egui_ctx)))
+        }),
     )
 }
 

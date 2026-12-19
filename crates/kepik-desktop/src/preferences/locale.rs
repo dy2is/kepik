@@ -29,6 +29,10 @@ impl Language {
     }
 }
 
+pub(crate) fn is_french() -> bool {
+    FRENCH.load(Ordering::Relaxed)
+}
+
 pub(super) fn translate(label: &str) -> &str {
     if FRENCH.load(Ordering::Relaxed) {
         french(label)
@@ -288,6 +292,39 @@ pub(crate) fn french(label: &str) -> &str {
         "Get update" => "Obtenir la mise à jour",
         "Check now" => "Vérifier maintenant",
         "Update could not start. The current version was kept." => "La mise à jour n’a pas pu démarrer. La version actuelle est conservée.",
+        "Updates" => "Mises à jour",
+        "Update" => "Mise à jour",
+        "Restart" => "Redémarrer",
+        "Version, release channel and changelog" => "Version, canal de mise à jour et notes de version",
+        "Release channel" => "Canal de mise à jour",
+        "Release notes" => "Notes de version",
+        "Stable" => "Stable",
+        "Nightly" => "Nightly",
+        "Automatic update checks are paused." => "Les vérifications automatiques sont en pause.",
+        "Tested public releases recommended for everyday use." => "Versions publiques testées, recommandées au quotidien.",
+        "Early Windows builds with the latest features and fixes." => "Versions Windows anticipées avec les dernières nouveautés.",
+        "Automated daily builds with the newest changes." => "Compilations quotidiennes automatiques avec les derniers changements.",
+        "Automatic updates are off" => "Mises à jour automatiques désactivées",
+        "Check for updates" => "Vérifier les mises à jour",
+        "Checking for updates…" => "Recherche de mises à jour…",
+        "You’re up to date" => "Kepik est à jour",
+        "No releases on this channel yet" => "Aucune version sur ce canal pour le moment",
+        "Update available" => "Mise à jour disponible",
+        "Downloading and verifying files…" => "Téléchargement et vérification des fichiers…",
+        "Ready to install" => "Prêt à installer",
+        "Update check failed" => "Échec de la vérification",
+        "Download failed" => "Échec du téléchargement",
+        "Download & install" => "Télécharger et installer",
+        "Open release page" => "Ouvrir la page de version",
+        "View on GitHub" => "Voir sur GitHub",
+        "Restart to update" => "Redémarrer pour mettre à jour",
+        "Retry" => "Réessayer",
+        "Current version" => "Version actuelle",
+        "Installed" => "Installée",
+        "Published" => "Publiée le",
+        "Build" => "Build",
+        "Active channel" => "Canal actif",
+        "Could not open the release page in your browser." => "Impossible d’ouvrir la page de version dans votre navigateur.",
         "A decision is pending. Resolve it in the terminal or stop this turn." => "Une décision est en attente. Répondez dans le terminal ou arrêtez la réponse en cours.",
         "A step may call several tools. Applies to new turns until the project closes." => "Une étape peut mobiliser plusieurs outils. La limite s’applique aux prochaines réponses jusqu’à la fermeture du projet.",
         "API key" => "Clé API",
@@ -861,6 +898,48 @@ mod tests {
             "Could not save the key. Check the key and your local vault.",
         ] {
             assert_ne!(french(label), label, "missing French translation for {label}");
+        }
+    }
+
+    #[test]
+    fn updates_tab_strings_are_localized() {
+        for label in [
+            "Updates",
+            "Update",
+            "Restart",
+            "Version, release channel and changelog",
+            "Release channel",
+            "Release notes",
+            "Automatic update checks are paused.",
+            "Tested public releases recommended for everyday use.",
+            "Early Windows builds with the latest features and fixes.",
+            "Automated daily builds with the newest changes.",
+            "Automatic updates are off",
+            "Check for updates",
+            "Checking for updates…",
+            "You’re up to date",
+            "No releases on this channel yet",
+            "Update available",
+            "Downloading and verifying files…",
+            "Ready to install",
+            "Update check failed",
+            "Download failed",
+            "Download & install",
+            "Open release page",
+            "View on GitHub",
+            "Restart to update",
+            "Retry",
+            "Current version",
+            "Installed",
+            "Published",
+            "Active channel",
+            "Could not open the release page in your browser.",
+        ] {
+            assert_ne!(
+                french(label),
+                label,
+                "missing French translation for {label}"
+            );
         }
     }
 }

@@ -145,6 +145,13 @@ fn matches_sidebar_query(row: &Row, needle: &str) -> bool {
         .is_some_and(|s| s.to_lowercase().contains(needle))
 }
 
+#[derive(Clone)]
+struct SidebarFilterCache {
+    source: Arc<[Row]>,
+    query: String,
+    filtered: Arc<[Row]>,
+}
+
 impl Desktop {
     fn empty_sidebar_results(&self, ui: &mut Ui, h: f32) {
         let t = self.theme;
@@ -219,26 +226,33 @@ impl Desktop {
     }
 
     fn poll_running_library(&mut self, ctx: &Context) {
-        if !self.online
+        if design::motion::is_window_minimized(ctx)
+            || !self.online
             || self.library.metadata.is_some()
             || !self.library.has_background_running(&self.session)
         {
             self.library.running_poll_at = None;
             return;
         }
+        const CADENCE_SECS: f64 = 4.0;
         let now = ctx.input(|i| i.time);
         match self.library.running_poll_at {
             None => {
                 self.library.running_poll_at = Some(now);
-                ctx.request_repaint_after(Duration::from_secs(2));
+                design::motion::request_repaint_if_visible(ctx, Some(Duration::from_secs(4)));
             }
-            Some(last) if now - last >= 2.0 => {
+            Some(last) if now - last >= CADENCE_SECS => {
                 self.library.running_poll_at = Some(now);
                 self.refresh_sessions();
-                ctx.request_repaint_after(Duration::from_secs(2));
+                design::motion::request_repaint_if_visible(ctx, Some(Duration::from_secs(4)));
             }
             Some(last) => {
-                ctx.request_repaint_after(Duration::from_secs_f64((2.0 - (now - last)).max(0.1)));
+                design::motion::request_repaint_if_visible(
+                    ctx,
+                    Some(Duration::from_secs_f64(
+                        (CADENCE_SECS - (now - last)).max(0.1),
+                    )),
+                );
             }
         }
     }
@@ -251,19 +265,38 @@ impl Desktop {
         } else {
             self.library.sidebar_query.trim()
         };
+        let cache_id = Id::new("kepik.sidebar_filter_cache");
         let entries: Arc<[Row]> = if full {
             self.library.results.clone()
         } else if sidebar_filter.is_empty() {
+            ui.data_mut(|d| d.remove::<SidebarFilterCache>(cache_id));
             self.library.recent.clone()
+        } else if let Some(cached) = ui
+            .data(|d| d.get_temp::<SidebarFilterCache>(cache_id))
+            .filter(|c| Arc::ptr_eq(&c.source, &self.library.recent) && c.query == sidebar_filter)
+        {
+            cached.filtered
         } else {
             let needle = sidebar_filter.to_lowercase();
-            self.library
+            let filtered: Arc<[Row]> = self
+                .library
                 .recent
                 .iter()
                 .filter(|row| matches_sidebar_query(row, &needle))
                 .cloned()
                 .collect::<Vec<_>>()
-                .into()
+                .into();
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    cache_id,
+                    SidebarFilterCache {
+                        source: self.library.recent.clone(),
+                        query: sidebar_filter.to_owned(),
+                        filtered: filtered.clone(),
+                    },
+                );
+            });
+            filtered
         };
         if entries.is_empty() {
             if full {
@@ -278,10 +311,15 @@ impl Desktop {
         let mut child = None;
         let mut previous = None;
         let plain = Query::default();
-        let query = if full {
-            Query::new(self.library.filter.query.trim())
-        } else if !sidebar_filter.is_empty() {
-            Query::new(sidebar_filter)
+        let plain_hash = egui::util::hash("");
+        let query_str = if full {
+            self.library.filter.query.trim()
+        } else {
+            sidebar_filter
+        };
+        let query_hash = egui::util::hash(query_str);
+        let query = if !query_str.is_empty() {
+            Query::new(query_str)
         } else {
             Query::default()
         };
@@ -342,11 +380,22 @@ impl Desktop {
                 let id = ui.id().with(("row", &row.id));
                 let options = !row.id.starts_with('@');
                 let more_id = id.with("more");
-                let popup_id = more_id.with("popup");
+                let popup_id = design::motion::menu_id(more_id);
                 let row_hovered = ui.rect_contains_pointer(r);
                 let row_focused = ui.memory(|m| m.has_focus(id) || m.has_focus(more_id));
-                let menu_open = Popup::is_id_open(ui.ctx(), popup_id);
+                let menu_open = design::motion::is_menu_open(ui.ctx(), popup_id);
                 let show_more = options && (full || row_hovered || row_focused || menu_open);
+                let more_presence = if options {
+                    design::motion::Presence::sample(
+                        ui.ctx(),
+                        more_id.with("presence"),
+                        show_more,
+                        t.motion,
+                        design::motion::PresenceSpec::FAST,
+                    )
+                } else {
+                    design::motion::Presence::HIDDEN
+                };
                 let mut hit = r;
                 if children {
                     hit.min.x += 48.;
@@ -356,14 +405,14 @@ impl Desktop {
                 }
                 let response = ui.interact(hit, id, Sense::click());
                 if response.gained_focus() && options && !show_more {
-                    ui.ctx().request_repaint();
+                    design::motion::request_repaint_if_visible(ui.ctx(), None);
                 }
                 let trigger_menu = options
                     && (response.secondary_clicked()
                         || (response.has_focus()
                             && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10))));
                 if trigger_menu {
-                    Popup::open_id(ui.ctx(), popup_id);
+                    design::motion::open_menu(ui.ctx(), popup_id);
                 }
                 let data = details(row, full);
                 let mut label = tooltip(row, &data);
@@ -456,13 +505,19 @@ impl Desktop {
                 } else {
                     type_scale::body_medium()
                 };
-                let draw = |y: f32, raw: &str, face: FontId, color: Color32, terms: &Query| {
+                let draw = |y: f32,
+                            raw: &str,
+                            face: FontId,
+                            color: Color32,
+                            terms_hash: u64,
+                            terms: &Query| {
                     if !ui.is_rect_visible(content) {
                         return;
                     }
-                    if let Some(line) = excerpt::fit(
+                    if let Some(line) = excerpt::fit_cached(
                         p,
                         raw,
+                        terms_hash,
                         terms,
                         content.width(),
                         face,
@@ -473,10 +528,17 @@ impl Desktop {
                         p.galley(at, line, color);
                     }
                 };
-                draw(y, name(row), face, text, &query);
+                draw(y, name(row), face, text, query_hash, &query);
                 if let Some(snippet) = snippet {
                     y += 22.;
-                    draw(y, snippet, type_scale::body_medium(), supporting, &query);
+                    draw(
+                        y,
+                        snippet,
+                        type_scale::body_medium(),
+                        supporting,
+                        query_hash,
+                        &query,
+                    );
                 }
                 draw(
                     y + 20.,
@@ -491,6 +553,7 @@ impl Desktop {
                         type_scale::label_medium()
                     },
                     supporting,
+                    plain_hash,
                     &plain,
                 );
                 if can_open && response.clicked() {
@@ -504,9 +567,12 @@ impl Desktop {
                         expand = true;
                     }
                 }
-                if show_more || trigger_menu {
+                if more_presence.mounted
+                    || trigger_menu
+                    || design::motion::is_menu_mounted(ui.ctx(), popup_id)
+                {
                     let more = Rect::from_min_max(pos2(r.right() - 48., r.top()), r.max);
-                    self.more_actions(ui, row, more, &response);
+                    self.more_actions(ui, row, more, &response, more_presence);
                 }
                 response
                     .on_hover_cursor(if can_open {
@@ -550,7 +616,7 @@ fn paint_running_indicator(ui: &Ui, motion: bool, center: Pos2, ink: Color32) {
         p.circle_filled(center, 2.5, ink);
         return;
     }
-    ui.ctx().request_repaint();
+    design::motion::request_repaint_if_visible(ui.ctx(), Some(Duration::from_millis(45)));
     let time = ui.input(|i| i.time);
     let spin = (time * 3.2).rem_euclid(std::f64::consts::TAU) as f32;
     let sweep_wave = 0.5 - 0.5 * (time * 2.4).cos() as f32;
@@ -561,17 +627,86 @@ fn paint_running_indicator(ui: &Ui, motion: bool, center: Pos2, ink: Color32) {
 
     const STEPS: usize = 20;
     let radius = 5.6;
-    let points: Vec<Pos2> = (0..=STEPS)
-        .map(|step| {
-            let angle = start + span * (step as f32 / STEPS as f32);
-            center + Vec2::angled(angle) * radius
-        })
-        .collect();
-    if let (Some(&head), Some(&tail)) = (points.first(), points.last()) {
-        p.add(Shape::line(points, Stroke::new(1.9_f32, ink)));
-        p.circle_filled(head, 0.95, ink);
-        p.circle_filled(tail, 0.95, ink);
+    let mut points = [Pos2::ZERO; STEPS + 1];
+    for (step, slot) in points.iter_mut().enumerate() {
+        let angle = start + span * (step as f32 / STEPS as f32);
+        *slot = center + Vec2::angled(angle) * radius;
     }
+    let stroke = Stroke::new(1.9_f32, ink);
+    p.add(Shape::line(points.to_vec(), stroke));
+    p.circle_filled(points[0], 0.95, ink);
+    p.circle_filled(points[STEPS], 0.95, ink);
     let core = 2.0 + 0.55 * (time * 4.5).sin() as f32;
     p.circle_filled(center, core, ink);
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    #[test]
+    fn minimized_window_skips_running_poll_and_spinner_repaints() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let (bridge, _peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.online = true;
+        app.theme.motion = true;
+        app.library.set_running("bg-1", true);
+
+        // Warm up initial pass so viewport repaint output reflects only our minimized frame.
+        let _ = ctx.run(
+            RawInput {
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let mut raw = RawInput {
+            time: Some(1.0),
+            ..Default::default()
+        };
+        raw.viewports.entry(ViewportId::ROOT).or_default().minimized = Some(true);
+        let out = ctx.run(raw, |ctx| {
+            app.poll_running_library(ctx);
+            CentralPanel::default().show(ctx, |ui| {
+                paint_running_indicator(ui, true, pos2(20., 20.), Color32::WHITE);
+            });
+        });
+        assert!(app.library.running_poll_at.is_none());
+        assert!(out
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .is_some_and(|v| v.repaint_delay > Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn sidebar_filter_cache_reuses_filtered_arc_until_query_or_recent_changes() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let (bridge, _peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.library.set_running("r1", true);
+        app.library.sidebar_query = "r1".into();
+
+        let ptr = |ctx: &Context, app: &mut Desktop| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    app.rows(ui, false, 300.);
+                });
+            });
+            ctx.data(|d| {
+                d.get_temp::<SidebarFilterCache>(Id::new("kepik.sidebar_filter_cache"))
+                    .map(|c| Arc::as_ptr(&c.filtered) as *const () as usize)
+            })
+        };
+
+        let first = ptr(&ctx, &mut app).expect("cached sidebar rows");
+        let second = ptr(&ctx, &mut app).expect("reused sidebar rows");
+        assert_eq!(first, second);
+
+        app.library.sidebar_query = "other".into();
+        let third = ptr(&ctx, &mut app).expect("invalidated on query change");
+        assert_ne!(first, third);
+    }
 }

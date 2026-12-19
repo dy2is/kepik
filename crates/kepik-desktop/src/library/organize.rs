@@ -35,45 +35,63 @@ fn actions(ui: &mut Ui, t: Theme, row: &Row) -> Option<Action> {
 }
 
 impl Desktop {
-    pub(super) fn more_actions(&mut self, ui: &mut Ui, row: &Row, target: Rect, body: &Response) {
+    pub(super) fn more_actions(
+        &mut self,
+        ui: &mut Ui,
+        row: &Row,
+        target: Rect,
+        body: &Response,
+        more_presence: design::motion::Presence,
+    ) {
         let t = self.theme;
-        let r = ui.interact(target, body.id.with("more"), Sense::click());
+        let alpha = more_presence.effects.clamp(0., 1.);
+        let sense = if more_presence.interactive {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let r = ui.interact(target, body.id.with("more"), sense);
         let options = tr("Conversation options");
         let label = match &row.time_hint {
             Some(hint) => format!("{options} · {hint} · {}", row.title),
             None => format!("{options} · {}", row.title),
         };
-        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), &label));
-        let menu = Popup::menu(&r).frame(
-            Frame::NONE
-                .fill(t.raised)
-                .corner_radius(shape::LARGE)
-                .inner_margin(6)
-                .stroke(Stroke::new(1_f32, t.outline))
-                .shadow(design::elevation_shadow(t, 2, 1.)),
-        );
-        let popup = menu.get_id();
+        if more_presence.interactive {
+            r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+        }
+        let popup = design::motion::menu_id(r.id);
         if body.secondary_clicked()
             || r.secondary_clicked()
             || ((body.has_focus() || r.has_focus())
                 && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10)))
         {
-            Popup::open_id(ui.ctx(), popup);
+            design::motion::open_menu(ui.ctx(), popup);
         }
-        let state = design::Interaction::sample(&r, t);
-        let circle = Rect::from_center_size(target.center(), Vec2::splat(36.));
-        state.paint(ui.painter(), circle, 18.into(), t.text, t.primary);
-        ui.painter().text(
-            target.center(),
-            Align2::CENTER_CENTER,
-            ic::DOTS_THREE,
-            design::symbol(20.),
-            t.muted,
-        );
-        let _ = r.on_hover_text(tr("Conversation options"));
-        let Some(action) = menu
-            .show(|ui| actions(ui, t, row))
-            .and_then(|inner| inner.inner)
+        if alpha > 0.002 {
+            let state = design::Interaction::sample(&r, t);
+            let circle = Rect::from_center_size(target.center(), Vec2::splat(36.));
+            state.paint(
+                ui.painter(),
+                circle,
+                18.into(),
+                t.text.gamma_multiply(alpha),
+                t.primary.gamma_multiply(alpha),
+            );
+            ui.painter().text(
+                target.center(),
+                Align2::CENTER_CENTER,
+                ic::DOTS_THREE,
+                design::symbol(20.),
+                t.muted.gamma_multiply(alpha),
+            );
+        }
+        let r = if more_presence.interactive {
+            r.on_hover_text(tr("Conversation options"))
+        } else {
+            r
+        };
+        let Some(action) =
+            design::motion::menu_popup(ui, t, &r, 216., |ui| actions(ui, t, row)).flatten()
         else {
             return;
         };

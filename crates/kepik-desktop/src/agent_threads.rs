@@ -67,6 +67,8 @@ mod tests {
 #[derive(Default)]
 pub(super) struct Inspector {
     stack: Vec<Thread>,
+    exiting: Option<Thread>,
+    thread_gen: u64,
     pub expanded: bool,
     pub expand_on_attach: Option<String>,
     pub side_sheet: bool,
@@ -96,31 +98,56 @@ impl Inspector {
     }
 
     pub fn back(&mut self) {
-        self.stack.pop();
+        if let Some(popped) = self.stack.pop() {
+            if self.stack.is_empty() {
+                self.exiting = Some(popped);
+            } else {
+                self.exiting = None;
+            }
+            self.thread_gen = self.thread_gen.wrapping_add(1);
+        }
     }
 
     pub fn truncate(&mut self, len: usize) {
-        self.stack.truncate(len);
+        if len == 0 {
+            self.root();
+            return;
+        }
+        if len < self.stack.len() {
+            self.stack.truncate(len);
+            self.exiting = None;
+            self.thread_gen = self.thread_gen.wrapping_add(1);
+        }
     }
 
     pub fn root(&mut self) {
-        self.stack.clear();
+        if let Some(last) = self.stack.pop() {
+            self.stack.clear();
+            self.exiting = Some(last);
+            self.thread_gen = self.thread_gen.wrapping_add(1);
+        }
+    }
+
+    pub fn clear_exiting(&mut self) {
+        self.exiting = None;
     }
 
     pub fn attached(&mut self, sid: &str) {
-        self.root();
+        self.stack.clear();
+        self.exiting = None;
         self.side_sheet = false;
         self.expanded = self.expand_on_attach.take().as_deref() == Some(sid);
     }
 
     fn open(&mut self, root: &Conversation, ordinal: usize, from_root: bool) {
         if from_root {
-            self.root();
+            self.stack.clear();
         }
         let parent = self.stack.last().map_or(root, |t| &t.transcript);
         let Some(agent) = parent.agents().get(ordinal) else {
             return;
         };
+        self.exiting = None;
         self.stack.push(Thread {
             parent: parent.session_id().into(),
             child: agent.session.clone(),
@@ -134,6 +161,7 @@ impl Inspector {
             done: false,
             error: None,
         });
+        self.thread_gen = self.thread_gen.wrapping_add(1);
         self.expanded = true;
     }
 
@@ -182,7 +210,7 @@ impl Desktop {
         }
         let wait = view.due.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
-            ctx.request_repaint_after(wait);
+            design::motion::request_repaint_if_visible(ctx, Some(wait));
             return;
         }
         let mut params =
@@ -196,21 +224,35 @@ impl Desktop {
         }
     }
 
-    pub(super) fn thread_view(&mut self, ui: &mut Ui, side_sheet: bool) {
+    pub(super) fn thread_view(&mut self, ui: &mut Ui, side_sheet: bool, interactive: bool) {
         let t = self.theme;
-        let Some(top) = self.threads.stack.last() else {
+        let gen = self.threads.thread_gen;
+        let (stack_len, crumbs, top_snapshot) = if let Some(top) = self.threads.stack.last() {
+            let crumbs: Vec<String> = self
+                .threads
+                .stack
+                .iter()
+                .map(|thread| thread.name.clone())
+                .collect();
+            (
+                self.threads.stack.len(),
+                crumbs,
+                (top.parent.clone(), top.ordinal, top.name.clone()),
+            )
+        } else if let Some(exiting) = &self.threads.exiting {
+            (
+                1,
+                vec![exiting.name.clone()],
+                (
+                    exiting.parent.clone(),
+                    exiting.ordinal,
+                    exiting.name.clone(),
+                ),
+            )
+        } else {
             return;
         };
-        let stack_len = self.threads.stack.len();
-        let parent = top.parent.clone();
-        let ordinal = top.ordinal;
-        let name = top.name.clone();
-        let crumbs: Vec<String> = self
-            .threads
-            .stack
-            .iter()
-            .map(|thread| thread.name.clone())
-            .collect();
+        let (parent, ordinal, name) = top_snapshot;
 
         let mut back = false;
         let mut close = false;
@@ -328,28 +370,43 @@ impl Desktop {
             ui.add_space(4.);
         }
 
-        if stop_clicked {
-            self.stop();
-        }
-        if close {
-            self.threads.root();
-            ui.ctx().request_repaint();
-            return;
-        }
-        if back {
-            self.threads.back();
-            ui.ctx().request_repaint();
-            return;
-        }
-        if let Some(len) = nav {
-            self.threads.truncate(len);
-            ui.ctx().request_repaint();
-            return;
+        if interactive {
+            if stop_clicked {
+                self.stop();
+            }
+            if close {
+                self.threads.root();
+                ui.ctx().request_repaint();
+                return;
+            }
+            if back {
+                self.threads.back();
+                ui.ctx().request_repaint();
+                return;
+            }
+            if let Some(len) = nav {
+                self.threads.truncate(len);
+                ui.ctx().request_repaint();
+                return;
+            }
         }
 
-        let Some(view) = self.threads.stack.last_mut() else {
+        let Some(view) = self
+            .threads
+            .stack
+            .last_mut()
+            .or(self.threads.exiting.as_mut())
+        else {
             return;
         };
+        let switch_p = design::motion::Presence::sample(
+            ui.ctx(),
+            Id::new(("agent-thread-switch", gen)),
+            true,
+            t.motion,
+            design::motion::PresenceSpec::FAST,
+        );
+        ui.set_opacity(ui.opacity() * switch_p.effects);
         if let Some(error) = &view.error {
             let retry = ui
                 .horizontal_wrapped(|ui| {
@@ -357,7 +414,7 @@ impl Desktop {
                     icon(ui, t, ic::ARROW_CLOCKWISE, tr("Try again")).clicked()
                 })
                 .inner;
-            if retry {
+            if retry && interactive {
                 view.error = None;
                 view.due = Instant::now();
                 ui.ctx().request_repaint();
@@ -371,12 +428,19 @@ impl Desktop {
         if view.transcript.session_id().is_empty() && view.error.is_none() {
             design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
         } else if let Some(MessageAction::OpenAgent(n)) = view.transcript.show(ui, &t, false) {
-            self.open_agent(n, false);
-            ui.ctx().request_repaint();
+            if interactive {
+                self.open_agent(n, false);
+                ui.ctx().request_repaint();
+            }
         }
     }
 
-    pub(super) fn active_agents(&mut self, ui: &mut Ui) {
+    pub(super) fn active_agents_list(
+        &mut self,
+        ui: &mut Ui,
+        ordinals: &[usize],
+        interactive: bool,
+    ) {
         let t = self.theme;
         let mut selected = None;
         ScrollArea::horizontal()
@@ -389,29 +453,31 @@ impl Desktop {
                             .color(t.muted)
                             .font(ty::body_medium()),
                     );
-                    for (n, agent) in self.conversation.agents().iter().enumerate() {
-                        if self.conversation.active(n) {
-                            let width = ui
-                                .painter()
-                                .layout_no_wrap(
-                                    agent.name.clone(),
-                                    ty::emphasized(ty::label_large()),
-                                    t.text,
-                                )
-                                .size()
-                                .x;
-                            if agent_button(
-                                ui,
-                                t,
-                                &self.conversation,
-                                n,
-                                false,
-                                (width + 60.).min(170.),
+                    for &n in ordinals {
+                        let Some(agent) = self.conversation.agents().get(n) else {
+                            continue;
+                        };
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap(
+                                agent.name.clone(),
+                                ty::emphasized(ty::label_large()),
+                                t.text,
                             )
-                            .clicked()
-                            {
-                                selected = Some(n);
-                            }
+                            .size()
+                            .x;
+                        if agent_button(
+                            ui,
+                            t,
+                            &self.conversation,
+                            n,
+                            false,
+                            (width + 60.).min(170.),
+                        )
+                        .clicked()
+                            && interactive
+                        {
+                            selected = Some(n);
                         }
                     }
                 });

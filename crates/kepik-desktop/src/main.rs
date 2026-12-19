@@ -30,7 +30,9 @@ mod workspace;
 
 use bridge::{Bridge, Notice};
 use conversation::Conversation;
-use design::{fonts, Theme};
+#[cfg(test)]
+use design::fonts;
+use design::Theme;
 use egui::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -58,10 +60,32 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             #[cfg(windows)]
             apply_windows_rounded_corners(cc);
-            fonts(&cc.egui_ctx);
-            Ok(Box::new(Desktop::open(&cc.egui_ctx, project)))
+            Ok(Box::new(AppShell(Some(Desktop::open(
+                &cc.egui_ctx,
+                project,
+            )))))
         }),
     )
+}
+
+struct AppShell(Option<Desktop>);
+
+impl eframe::App for AppShell {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if let Some(app) = &mut self.0 {
+            app.update(ctx, frame);
+        }
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(mut app) = self.0.take() {
+            let mut updates = std::mem::take(&mut app.updates);
+            // Drop Desktop (and thus its Bridge) first so kepik-daemon.exe
+            // drains and exits cleanly before KepikSetup.exe launches.
+            drop(app);
+            updates.finish();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -133,6 +157,7 @@ enum Panel {
     Chat,
     Project,
     Keys,
+    Updates,
     Help,
     Effort,
     History,
@@ -205,6 +230,9 @@ struct Desktop {
     focus: bool,
     panel: Option<Panel>,
     outgoing: Option<panels::Outgoing>,
+    last_panel: Option<Panel>,
+    outgoing_seq: u64,
+    retired_picker: Option<(models::Picker, Vec<Value>)>,
     archived: Option<String>,
     accounts: Accounts,
     picker: models::Picker,
@@ -345,6 +373,9 @@ impl Desktop {
             focus: true,
             panel: None,
             outgoing: None,
+            last_panel: None,
+            outgoing_seq: 0,
+            retired_picker: None,
             archived: None,
             accounts: Accounts::default(),
             picker: models::Picker::default(),
@@ -1202,6 +1233,10 @@ impl eframe::App for Desktop {
         let wide = ctx.screen_rect().width() >= 840. && !self.prefs.compact;
         let t = self.theme;
         self.title_strip(ctx, wide);
+        if self.updates.take_open_request() {
+            self.sheet = Default::default();
+            self.panel = Some(Panel::Updates);
+        }
         let drawer = self.drawer(ctx, wide);
         self.archive_notice(ctx);
         CentralPanel::default()

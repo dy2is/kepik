@@ -207,14 +207,14 @@ impl Desktop {
         if response.lost_focus()
             && ui.is_enabled()
             && self.panel.is_none()
-            && !Popup::is_any_open(ui.ctx())
+            && !design::motion::is_any_menu_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.library.sidebar_query.clear();
-            ui.ctx().request_repaint();
+            design::motion::request_repaint_if_visible(ui.ctx(), None);
         }
         if response.changed() {
-            ui.ctx().request_repaint();
+            design::motion::request_repaint_if_visible(ui.ctx(), None);
         }
         let mut clear_hovered = false;
         if !empty {

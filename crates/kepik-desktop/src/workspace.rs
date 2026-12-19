@@ -1,6 +1,10 @@
 use super::*;
 use crate::design::icons as ic;
-use design::{control, icon_button, motion::Spring, shape, type_scale, Interaction, Kind};
+use design::{
+    control, icon_button,
+    motion::{retain, Presence, PresenceSpec, Spring},
+    shape, type_scale, Interaction, Kind,
+};
 use std::sync::Arc;
 
 /// Paths and project names are often distinguished by their suffix.
@@ -161,12 +165,12 @@ pub(super) fn paint_history_selection(
     }
     let ink = if selected { t.on_accent } else { t.primary };
     state.paint(painter, rect, radius, ink, ink);
-    if selected {
+    if shape > 0.01 {
         let marker = Rect::from_center_size(
             rect.left_center() + vec2(9., 0.),
-            vec2(4., lerp(6.0..=rect.height() * 0.52, shape)),
+            vec2(4., lerp(6.0..=rect.height() * 0.52, shape.clamp(0., 1.))),
         );
-        painter.rect_filled(marker, 2, t.on_accent);
+        painter.rect_filled(marker, 2, t.on_accent.gamma_multiply(fill));
     }
 }
 
@@ -264,323 +268,510 @@ fn reading_opacity(ctx: &Context, id: Id, empty: bool, motion: bool) -> (f32, f3
 impl Desktop {
     pub fn workspace(&mut self, ui: &mut Ui) {
         let t = self.theme;
-        let mut rect = ui.max_rect();
+        let full_rect = ui.max_rect();
+        let mut rect = full_rect;
         let wide_sheet = rect.width() >= 840.;
-        self.threads.side_sheet = self.threads.inspecting() && wide_sheet;
+        let inspecting = self.threads.inspecting();
+        self.threads.side_sheet = inspecting && wide_sheet;
+
+        let compact_open = inspecting && !wide_sheet;
+        let compact_p = Presence::sample(
+            ui.ctx(),
+            Id::new("agent-compact-view"),
+            compact_open,
+            t.motion,
+            PresenceSpec::STANDARD,
+        );
+        let compact_settled =
+            compact_open && compact_p.spatial >= 0.999 && compact_p.effects >= 0.999;
+        if compact_settled {
+            self.thread_view(ui, false, true);
+            return;
+        }
+
+        let sheet_open = inspecting && wide_sheet;
+        let sheet_p = Presence::sample(
+            ui.ctx(),
+            Id::new("agent-side-sheet"),
+            sheet_open,
+            t.motion,
+            PresenceSpec::STANDARD,
+        );
+        if !sheet_p.mounted && !compact_p.mounted && !inspecting {
+            self.threads.clear_exiting();
+        }
+
         let mut side_sheet = None;
-        if self.threads.inspecting() {
-            if wide_sheet {
-                let sheet_w = (rect.width() * 0.42).clamp(320., 460.);
-                let gap = 12.;
-                side_sheet = Some(Rect::from_min_max(
-                    pos2(rect.right() - sheet_w, rect.top()),
-                    rect.max,
-                ));
-                rect = Rect::from_min_max(
-                    rect.min,
-                    pos2(
-                        (rect.right() - sheet_w - gap).max(rect.left() + 1.),
-                        rect.bottom(),
-                    ),
-                );
+        if sheet_p.mounted {
+            let full_sheet_w = (rect.width() * 0.42).clamp(320., 460.);
+            let k = sheet_p.spatial.clamp(0., 1.);
+            let slide_x = full_sheet_w * (1. - k);
+            let sheet = Rect::from_min_max(
+                pos2(rect.right() - full_sheet_w + slide_x, rect.top()),
+                pos2(rect.right() + slide_x, rect.bottom()),
+            );
+            side_sheet = Some((sheet, sheet_p));
+            rect = Rect::from_min_max(
+                rect.min,
+                pos2(
+                    (rect.right() - (full_sheet_w + 12.) * k).max(rect.left() + 1.),
+                    rect.bottom(),
+                ),
+            );
+        }
+
+        ui.scope(|ui| {
+            if compact_open {
+                ui.disable();
+            }
+
+            let active_ordinals: Vec<usize> = if !self.editor.expanded && self.conversation.busy() {
+                (0..self.conversation.agents().len())
+                    .filter(|&n| self.conversation.active(n))
+                    .collect()
             } else {
-                self.thread_view(ui, false);
-                return;
+                Vec::new()
+            };
+            if let Some(ret) = retain(
+                ui.ctx(),
+                Id::new(("active-agents-bar", &self.session)),
+                (!active_ordinals.is_empty()).then_some(&active_ordinals),
+                t.motion,
+                PresenceSpec::FAST,
+            ) {
+                let k = ret.presence.spatial.clamp(0., 1.);
+                let h = (54. * k).round();
+                if h > 0. {
+                    let header = Rect::from_min_size(rect.min, vec2(rect.width(), h));
+                    let full_header = Rect::from_min_size(rect.min, vec2(rect.width(), 54.));
+                    area(ui, "active_agents", header, |ui| {
+                        ui.set_opacity(ret.presence.effects);
+                        if !ret.presence.interactive {
+                            ui.disable();
+                        }
+                        area(ui, "active_agents_inner", full_header, |ui| {
+                            self.active_agents_list(ui, &ret.value, ret.presence.interactive);
+                        });
+                    });
+                    rect.min.y = header.bottom();
+                }
             }
-        }
-        if !self.editor.expanded
-            && self.conversation.busy()
-            && (0..self.conversation.agents().len()).any(|n| self.conversation.active(n))
-        {
-            let header = Rect::from_min_size(rect.min, vec2(rect.width(), 54.));
-            area(ui, "active_agents", header, |ui| self.active_agents(ui));
-            rect.min.y = header.bottom();
-        }
-        let w = rect.width();
-        let narrow = w < 605.;
-        let expanded = self.editor.expanded;
-        let welcome = !expanded && self.conversation.is_empty();
-        let top = rect.top();
-        let cw = if expanded {
-            w - 10.
-        } else {
-            (w - 10.).min(792.)
-        };
-        let cx = rect.center().x;
-        let needs_review = self.online && self.review.is_some() && self.conversation.blocked();
-        let error_h = if !self.error.is_empty() {
-            60.
-        } else if needs_review {
-            56.
-        } else {
-            0.
-        };
-        let notice_top = rect.bottom() - error_h;
-        const FOOTER_GAP: f32 = 8.;
-        const FOOTER_H: f32 = 32.;
-        let bottom = notice_top - FOOTER_GAP - FOOTER_H;
-        let mut note = self
-            .pending_override
-            .as_ref()
-            .map(|_| NoteHeader::new(ui.painter(), t, cw));
-        let queue_h = self.follow_up_height();
-        let queue_reserve = if queue_h > 0. { queue_h + 8. } else { 0. };
-        let note_reserve = if expanded {
-            0.
-        } else {
-            note.as_ref().map_or(0., NoteHeader::height)
-        };
-        let reserve = note_reserve + queue_reserve;
-        let docked_h =
+
+            let w = rect.width();
+            let narrow = w < 605.;
+            let expand_p = Presence::sample(
+                ui.ctx(),
+                Id::new("composer-expand"),
+                self.editor.expanded,
+                t.motion,
+                PresenceSpec::STANDARD,
+            );
+            let expand_k = expand_p.spatial.clamp(0., 1.);
+            let expand_settled =
+                self.editor.expanded && expand_k >= 0.999 && expand_p.effects >= 0.999;
+            let inline_cw = (w - 10.).min(792.);
+            let expanded_cw = w - 10.;
+            let cw = lerp(inline_cw..=expanded_cw, expand_k);
+            let welcome = !expand_settled && self.conversation.is_empty();
+            let top = rect.top();
+            let cx = rect.center().x;
+
+            let current_error = (!self.error.is_empty()).then(|| self.error.clone());
+            let retained_error = retain(
+                ui.ctx(),
+                Id::new("workspace-error-banner"),
+                current_error.as_ref(),
+                t.motion,
+                PresenceSpec::FAST,
+            );
+            let needs_review = self.online
+                && self.review.is_some()
+                && self.conversation.blocked()
+                && self.error.is_empty();
+            let review_p = Presence::sample(
+                ui.ctx(),
+                Id::new("workspace-review-banner"),
+                needs_review,
+                t.motion,
+                PresenceSpec::FAST,
+            );
+            let err_h = retained_error.as_ref().map_or(0., |r| {
+                if r.presence.active {
+                    60.
+                } else {
+                    (60. * r.presence.spatial.clamp(0., 1.)).round()
+                }
+            });
+            let rev_h = if !review_p.mounted {
+                0.
+            } else if review_p.active {
+                56.
+            } else {
+                (56. * review_p.spatial.clamp(0., 1.)).round()
+            };
+            let error_h = err_h.max(rev_h);
+            let notice_top = rect.bottom() - error_h;
+            const FOOTER_GAP: f32 = 8.;
+            const FOOTER_H: f32 = 32.;
+            let bottom = notice_top - FOOTER_GAP - FOOTER_H;
+
+            let note_p = Presence::sample(
+                ui.ctx(),
+                Id::new(("note-header-presence", &self.session)),
+                self.pending_override.is_some(),
+                t.motion,
+                PresenceSpec::FAST,
+            );
+            let note = note_p.mounted.then(|| NoteHeader::new(ui.painter(), t, cw));
+            let note_natural_h = note.as_ref().map_or(0., NoteHeader::height);
+            let note_k = if note_p.active {
+                1.
+            } else {
+                note_p.spatial.clamp(0., 1.)
+            };
+            let note_reserve = (note_natural_h * note_k * (1. - expand_k)).round();
+
+            let queue_h = self.follow_up_height(ui.ctx());
+            let queue_reserve = if queue_h > 0. { queue_h + 8. } else { 0. };
+            let reserve = note_reserve + queue_reserve;
+
+            // Measure draft height synchronously before laying out dock_position
+            // and the transcript rect so draft switches, pastes, wraps, and
+            // resizes never suffer a 1-frame jump.
             self.editor
-                .height(bottom - top - reserve, false, narrow, self.draft.is_empty());
-        let welcome_h = self
-            .editor
-            .height(bottom - top, true, narrow, self.draft.is_empty());
-        // An offline notice and an undo action can coexist, even at the
-        // minimum window size. The editor always owns its full action row.
-        let banner_h = (bottom - top - welcome_h - 8.).clamp(0., if narrow { 116. } else { 164. });
-        let start = top + banner_h + ((bottom - top - banner_h - welcome_h - 35.) * 0.42).max(0.);
-        // Move top and height together so the action row never jumps up on
-        // the first frame after sending. Keep the editor at its full width.
-        let animate = t.motion && !expanded && note.is_none() && error_h == 0. && queue_h == 0.;
-        let dock = dock_position(
-            ui.ctx(),
-            self.conversation.is_empty(),
-            animate,
-            vec2(start, welcome_h),
-            vec2(bottom - docked_h - 6., docked_h),
-        );
-        let (intro, reading) = reading_opacity(
-            ui.ctx(),
-            ui.id().with(("reading", self.project.as_deref())),
-            self.conversation.is_empty(),
-            animate,
-        );
-        if !expanded && intro > 0. {
-            let y = if welcome { dock.x } else { start };
-            let banner = Rect::from_min_size(pos2(cx - cw * 0.5, y - banner_h), vec2(cw, banner_h));
-            self.welcome(ui, banner, narrow, welcome);
-            // Fade the completed illustration as a unit. Reducing the opacity
-            // of each primitive would expose the quills through the face.
-            if intro < 1. {
-                ui.painter().rect_filled(
-                    banner.expand(2.),
-                    0,
-                    t.surface.gamma_multiply(1. - intro),
-                );
+                .sync_height(ui, &self.draft, (inline_cw - 76.).max(1.));
+
+            let docked_h = self.editor.inline_height(
+                bottom - top - reserve,
+                false,
+                narrow,
+                self.draft.is_empty(),
+            );
+            let welcome_h =
+                self.editor
+                    .inline_height(bottom - top, true, narrow, self.draft.is_empty());
+            let expanded_h = (bottom - top - queue_reserve - 12.).max(112.);
+            // An offline notice and an undo action can coexist, even at the
+            // minimum window size. The editor always owns its full action row.
+            let banner_h =
+                (bottom - top - welcome_h - 8.).clamp(0., if narrow { 116. } else { 164. });
+            let start =
+                top + banner_h + ((bottom - top - banner_h - welcome_h - 35.) * 0.42).max(0.);
+            // Move top and height together so the action row never jumps up on
+            // the first frame after sending. Keep the editor at its full width.
+            let dock_animate = t.motion && !self.editor.expanded;
+            let dock = dock_position(
+                ui.ctx(),
+                self.conversation.is_empty(),
+                dock_animate,
+                vec2(start, welcome_h),
+                vec2(bottom - docked_h - 6., docked_h),
+            );
+            let (intro, reading) = reading_opacity(
+                ui.ctx(),
+                ui.id().with(("reading", self.project.as_deref())),
+                self.conversation.is_empty(),
+                t.motion,
+            );
+            let fade_under = 1. - expand_k;
+            if !expand_settled && intro > 0. && fade_under > 0.01 {
+                let y = if welcome { dock.x } else { start };
+                let banner =
+                    Rect::from_min_size(pos2(cx - cw * 0.5, y - banner_h), vec2(cw, banner_h));
+                self.welcome(ui, banner, narrow, welcome && expand_k < 0.5);
+                // Fade the completed illustration as a unit. Reducing the opacity
+                // of each primitive would expose the quills through the face.
+                let cover = 1. - intro * fade_under;
+                if cover > 0. {
+                    ui.painter()
+                        .rect_filled(banner.expand(2.), 0, t.surface.gamma_multiply(cover));
+                }
             }
-        }
-        let edit_h = dock.y;
-        let edit_y = if expanded {
-            top + 6. + queue_reserve
-        } else if welcome {
-            dock.x
-        } else {
-            let y = dock.x;
-            let history =
-                Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), y - reserve - 8.));
-            area(ui, "transcript", history, |ui| {
-                let opacity = ui.opacity() * reading;
-                if reading < 0.5 {
-                    ui.disable();
-                }
-                ui.set_opacity(opacity);
-                let available = self.online
-                    && !self.locked()
-                    && self.panel.is_none()
-                    && !self.override_indeterminate_block;
-                if let Some(action) = self.conversation.show(ui, &t, available) {
-                    match action {
-                        crate::conversation::MessageAction::OpenAgent(n) => {
-                            self.open_agent(n, true)
-                        }
-                        crate::conversation::MessageAction::Branch(branch) => self.branch(branch),
-                        crate::conversation::MessageAction::OverrideRefusal { turn } => {
-                            self.override_refusal(turn)
-                        }
-                        crate::conversation::MessageAction::OverrideWithNote { turn } => {
-                            self.arm_override_note(turn);
-                            if self.pending_override.is_some() {
-                                note = Some(NoteHeader::new(ui.painter(), t, cw));
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                        crate::conversation::MessageAction::ApproveGate { gate_id } => {
-                            self.respond_approval(&gate_id, "allow");
-                        }
-                        crate::conversation::MessageAction::ApproveSimilarGate { gate_id } => {
-                            self.respond_approval(&gate_id, "allow_similar");
-                        }
-                        crate::conversation::MessageAction::SwitchFullAccessAndApprove {
-                            gate_id,
-                        } => {
-                            self.switch_full_access_and_approve(&gate_id);
-                        }
-                        crate::conversation::MessageAction::DenyGate { gate_id } => {
-                            self.respond_approval(&gate_id, "deny");
-                        }
-                    }
-                }
-            });
-            y
-        };
-        if self.pending_override.is_none() {
-            note = None;
-        }
-        let mut edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
-        if !expanded {
-            edit.min.y -= note_reserve;
-        }
-        if queue_h > 0. {
-            let mut queue_rect = Rect::from_min_size(
-                pos2(edit.left(), edit.top() - queue_h - 8.),
-                vec2(cw, queue_h),
-            );
-            self.follow_up_bar(ui, &mut queue_rect);
-        }
-        self.composer(ui, edit, note);
-        let footer = Rect::from_min_size(
-            pos2(edit.left(), edit.bottom() + FOOTER_GAP),
-            vec2(cw, FOOTER_H),
-        );
-        if footer.bottom() <= notice_top + 1. {
-            self.composer_footer(ui, footer, welcome, narrow);
-        }
-        if needs_review && self.error.is_empty() {
-            let bounds = Rect::from_min_max(
-                pos2(edit.left(), notice_top + 3.),
-                pos2(edit.right(), rect.bottom()),
-            );
-            area(ui, "review_notice", bounds, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new(tr("Turn interrupted"))
-                            .font(type_scale::body_medium())
-                            .color(t.muted),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(!self.locked(), |ui| {
-                            if control(ui, t, "", tr("Review"), Kind::Tonal, vec2(128., 48.))
-                                .clicked()
-                            {
-                                self.panel = Some(Panel::Review);
-                            }
-                        });
-                    });
-                });
-            });
-        } else if !self.error.is_empty() {
-            let bounds = Rect::from_min_max(
-                pos2(edit.left(), notice_top + 4.),
-                pos2(edit.right(), rect.bottom()),
-            );
-            area(ui, "notice", bounds, |ui| {
-                ui.painter().rect(
-                    bounds,
-                    shape::LARGE,
-                    t.error_container,
-                    Stroke::new(1.0_f32, t.error.gamma_multiply(0.3)),
-                    StrokeKind::Inside,
+            let base_edit_y = if self.conversation.is_empty() {
+                dock.x
+            } else {
+                let y = dock.x;
+                let history = Rect::from_min_max(
+                    pos2(rect.left(), top),
+                    pos2(rect.right(), (y - reserve - 8.).max(top + 1.)),
                 );
-                let inner = bounds.shrink2(vec2(14., 8.));
-                area(ui, "notice_inner", inner, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.;
-                        ui.label(
-                            RichText::new(ic::WARNING_CIRCLE)
-                                .font(design::symbol(20.))
-                                .color(t.on_error_container),
-                        );
-                        let action = if self.offline {
-                            tr("Reconnect")
-                        } else if self.override_indeterminate_block {
-                            tr("Reload")
-                        } else {
-                            tr("Dismiss")
-                        };
-                        let compact = cw < 376. && !self.override_indeterminate_block;
-                        let button_w = if compact {
-                            40.
-                        } else {
-                            ui.painter()
-                                .layout_no_wrap(
-                                    action.into(),
-                                    type_scale::emphasized(type_scale::label_large()),
-                                    t.text,
-                                )
-                                .size()
-                                .x
-                                .ceil()
-                                + 36.
-                        };
-                        let width = (ui.available_width() - button_w - 10.).max(1.);
-                        let mut job = egui::text::LayoutJob::simple(
-                            self.error.chars().take(360).collect(),
-                            type_scale::body_medium(),
-                            t.on_error_container,
-                            width,
-                        );
-                        job.wrap.max_rows = 2;
-                        let text = ui.painter().layout_job(job);
-                        let (text_rect, message) =
-                            ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
-                        message.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Label, true, &self.error)
-                        });
-                        message.on_hover_text(&self.error);
-                        ui.painter()
-                            .galley(text_rect.min, text, t.on_error_container);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let button = if compact {
-                                let glyph = if self.offline {
-                                    ic::ARROW_CLOCKWISE
-                                } else {
-                                    ic::X
-                                };
-                                icon_button(ui, t, glyph, action, Kind::Soft, Vec2::splat(40.))
-                            } else {
-                                control(ui, t, "", action, Kind::Soft, vec2(button_w, 38.))
-                            };
-                            if button.clicked() {
-                                if self.offline {
-                                    let next = Bridge::open(
-                                        self.project.clone(),
-                                        ui.ctx().clone(),
-                                        self.launch_prefs(),
-                                    );
-                                    std::mem::replace(&mut self.bridge, next).retire();
-                                    self.offline = false;
-                                } else if self.override_indeterminate_block {
-                                    self.attach(&self.session.clone());
-                                    return;
+                if !expand_settled && fade_under > 0.01 {
+                    area(ui, "transcript", history, |ui| {
+                        let vis_opacity = reading * fade_under;
+                        let opacity = ui.opacity() * vis_opacity;
+                        if reading < 0.5 || expand_k > 0.5 {
+                            ui.disable();
+                        }
+                        ui.set_opacity(opacity);
+                        let available = self.online
+                            && !self.locked()
+                            && self.panel.is_none()
+                            && !self.override_indeterminate_block;
+                        if let Some(action) = self.conversation.show(ui, &t, available) {
+                            match action {
+                                crate::conversation::MessageAction::OpenAgent(n) => {
+                                    self.open_agent(n, true)
                                 }
-                                self.error.clear();
+                                crate::conversation::MessageAction::Branch(branch) => {
+                                    self.branch(branch)
+                                }
+                                crate::conversation::MessageAction::OverrideRefusal { turn } => {
+                                    self.override_refusal(turn)
+                                }
+                                crate::conversation::MessageAction::OverrideWithNote { turn } => {
+                                    // Defer applying NoteHeader layout until the next frame so
+                                    // history and composer rects never jump mid-frame.
+                                    self.arm_override_note(turn);
+                                    ui.ctx().request_repaint();
+                                }
+                                crate::conversation::MessageAction::ApproveGate { gate_id } => {
+                                    self.respond_approval(&gate_id, "allow");
+                                }
+                                crate::conversation::MessageAction::ApproveSimilarGate {
+                                    gate_id,
+                                } => {
+                                    self.respond_approval(&gate_id, "allow_similar");
+                                }
+                                crate::conversation::MessageAction::SwitchFullAccessAndApprove {
+                                    gate_id,
+                                } => {
+                                    self.switch_full_access_and_approve(&gate_id);
+                                }
+                                crate::conversation::MessageAction::DenyGate { gate_id } => {
+                                    self.respond_approval(&gate_id, "deny");
+                                }
                             }
+                        }
+                    });
+                }
+                y - note_reserve
+            };
+            let base_edit_h = if self.conversation.is_empty() {
+                dock.y
+            } else {
+                dock.y + note_reserve
+            };
+            let expanded_y = top + 6. + queue_reserve;
+            let edit_y = lerp(base_edit_y..=expanded_y, expand_k);
+            let edit_h = lerp(base_edit_h..=expanded_h, expand_k);
+            let edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
+            if queue_h > 0. {
+                let mut queue_rect = Rect::from_min_size(
+                    pos2(edit.left(), edit.top() - queue_h - 8.),
+                    vec2(cw, queue_h),
+                );
+                self.follow_up_bar(ui, &mut queue_rect);
+            }
+            self.composer(ui, edit, note, note_p, note_reserve);
+            let footer = Rect::from_min_size(
+                pos2(edit.left(), edit.bottom() + FOOTER_GAP),
+                vec2(cw, FOOTER_H),
+            );
+            if footer.bottom() <= notice_top + 1. {
+                self.composer_footer(ui, footer, welcome, narrow);
+            }
+            if review_p.mounted && retained_error.is_none() {
+                let k = review_p.spatial.clamp(0., 1.);
+                let slide_y = if review_p.active { 4. * (1. - k) } else { 0. };
+                let bounds = Rect::from_min_max(
+                    pos2(edit.left(), notice_top + 3. + slide_y),
+                    pos2(edit.right(), rect.bottom() + slide_y),
+                );
+                area(ui, "review_notice", bounds, |ui| {
+                    if !review_p.active {
+                        ui.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
+                            pos2(edit.left(), notice_top),
+                            pos2(edit.right(), rect.bottom()),
+                        )));
+                    }
+                    ui.set_opacity(review_p.effects);
+                    if !review_p.interactive {
+                        ui.disable();
+                    }
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            RichText::new(tr("Turn interrupted"))
+                                .font(type_scale::body_medium())
+                                .color(t.muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_enabled_ui(!self.locked(), |ui| {
+                                if control(ui, t, "", tr("Review"), Kind::Tonal, vec2(128., 48.))
+                                    .clicked()
+                                {
+                                    self.panel = Some(Panel::Review);
+                                }
+                            });
                         });
                     });
                 });
-            });
-        }
-        if let Some(sheet) = side_sheet {
-            ui.painter().rect_filled(
-                sheet,
-                CornerRadius {
-                    nw: 0,
-                    sw: 0,
-                    ne: shape::LARGE,
-                    se: shape::LARGE,
+            }
+            if let Some(retained) = retained_error {
+                let error_text = retained.value;
+                let p = retained.presence;
+                let k = p.spatial.clamp(0., 1.);
+                let slide_y = if p.active { 4. * (1. - k) } else { 0. };
+                let bounds = Rect::from_min_max(
+                    pos2(edit.left(), notice_top + 4. + slide_y),
+                    pos2(edit.right(), rect.bottom() + slide_y),
+                );
+                let clip_bounds = Rect::from_min_max(
+                    pos2(edit.left(), notice_top),
+                    pos2(edit.right(), rect.bottom()),
+                );
+                area(ui, "notice", bounds, |ui| {
+                    if !p.active {
+                        ui.set_clip_rect(ui.clip_rect().intersect(clip_bounds));
+                    }
+                    ui.set_opacity(p.effects);
+                    if !p.interactive {
+                        ui.disable();
+                    }
+                    ui.painter().rect(
+                        bounds,
+                        shape::LARGE,
+                        t.error_container.gamma_multiply(p.effects),
+                        Stroke::new(1.0_f32, t.error.gamma_multiply(0.3 * p.effects)),
+                        StrokeKind::Inside,
+                    );
+                    let inner = bounds.shrink2(vec2(14., 8.));
+                    area(ui, "notice_inner", inner, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.;
+                            ui.label(
+                                RichText::new(ic::WARNING_CIRCLE)
+                                    .font(design::symbol(20.))
+                                    .color(t.on_error_container),
+                            );
+                            let action = if self.offline {
+                                tr("Reconnect")
+                            } else if self.override_indeterminate_block {
+                                tr("Reload")
+                            } else {
+                                tr("Dismiss")
+                            };
+                            let compact = cw < 376. && !self.override_indeterminate_block;
+                            let button_w = if compact {
+                                40.
+                            } else {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        action.into(),
+                                        type_scale::emphasized(type_scale::label_large()),
+                                        t.text,
+                                    )
+                                    .size()
+                                    .x
+                                    .ceil()
+                                    + 36.
+                            };
+                            let width = (ui.available_width() - button_w - 10.).max(1.);
+                            let mut job = egui::text::LayoutJob::simple(
+                                error_text.chars().take(360).collect(),
+                                type_scale::body_medium(),
+                                t.on_error_container,
+                                width,
+                            );
+                            job.wrap.max_rows = 2;
+                            let text = ui.painter().layout_job(job);
+                            let (text_rect, message) =
+                                ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
+                            message.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Label, true, &error_text)
+                            });
+                            message.on_hover_text(&error_text);
+                            ui.painter()
+                                .galley(text_rect.min, text, t.on_error_container);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let button = if compact {
+                                    let glyph = if self.offline {
+                                        ic::ARROW_CLOCKWISE
+                                    } else {
+                                        ic::X
+                                    };
+                                    icon_button(ui, t, glyph, action, Kind::Soft, Vec2::splat(40.))
+                                } else {
+                                    control(ui, t, "", action, Kind::Soft, vec2(button_w, 38.))
+                                };
+                                if button.clicked() && p.interactive {
+                                    if self.offline {
+                                        let next = Bridge::open(
+                                            self.project.clone(),
+                                            ui.ctx().clone(),
+                                            self.launch_prefs(),
+                                        );
+                                        std::mem::replace(&mut self.bridge, next).retire();
+                                        self.offline = false;
+                                        self.error.clear();
+                                    } else if self.override_indeterminate_block {
+                                        self.attach(&self.session.clone());
+                                    } else {
+                                        self.error.clear();
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+            }
+        });
+
+        if let Some((sheet, sheet_p)) = side_sheet {
+            let clip = full_rect;
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("agent_side_sheet_outer")
+                    .max_rect(sheet),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                    ui.set_opacity(sheet_p.effects);
+                    if !sheet_p.interactive {
+                        ui.disable();
+                    }
+                    ui.painter().rect_filled(
+                        sheet,
+                        CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: shape::LARGE,
+                            se: shape::LARGE,
+                        },
+                        t.container.gamma_multiply(sheet_p.effects),
+                    );
+                    ui.painter().line_segment(
+                        [sheet.left_top(), sheet.left_bottom()],
+                        Stroke::new(1.0_f32, t.outline.gamma_multiply(sheet_p.effects)),
+                    );
+                    let inner =
+                        Rect::from_min_max(sheet.min + vec2(12., 4.), sheet.max - vec2(8., 4.));
+                    area(ui, "agent_side_sheet", inner, |ui| {
+                        self.thread_view(ui, true, sheet_p.interactive)
+                    });
                 },
-                t.container,
             );
-            ui.painter().line_segment(
-                [sheet.left_top(), sheet.left_bottom()],
-                Stroke::new(1.0_f32, t.outline),
+        }
+
+        if compact_p.mounted {
+            let slide_x = full_rect.width() * 0.14 * (1. - compact_p.spatial.clamp(0., 1.));
+            let view_rect = full_rect.translate(vec2(slide_x, 0.));
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("agent_compact_overlay")
+                    .max_rect(view_rect),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(full_rect));
+                    ui.painter().rect_filled(
+                        view_rect,
+                        0,
+                        t.surface.gamma_multiply(compact_p.effects),
+                    );
+                    ui.set_opacity(compact_p.effects);
+                    if !compact_p.interactive {
+                        ui.disable();
+                    }
+                    self.thread_view(ui, false, compact_p.interactive);
+                },
             );
-            let inner = Rect::from_min_max(sheet.min + vec2(12., 4.), sheet.max - vec2(8., 4.));
-            area(ui, "agent_side_sheet", inner, |ui| {
-                self.thread_view(ui, true)
-            });
         }
     }
 
@@ -846,7 +1037,14 @@ impl Desktop {
         }
     }
 
-    fn composer(&mut self, ui: &mut Ui, r: Rect, note: Option<NoteHeader>) {
+    fn composer(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        note: Option<NoteHeader>,
+        note_p: Presence,
+        note_reserve: f32,
+    ) {
         let t = self.theme;
         let busy = self.conversation.busy();
         let draft_id = if self.session.is_empty() {
@@ -879,11 +1077,38 @@ impl Desktop {
         ui.painter()
             .rect(r, radius, t.paper, stroke, StrokeKind::Inside);
 
-        let header = note.as_ref().map_or(0., NoteHeader::height);
-        if note.is_some_and(|notice| notice.show(ui, t, r)) {
-            self.pending_override = None;
-            self.focus = true;
-            ui.ctx().request_repaint();
+        let header = note_reserve;
+        if let Some(notice) = note {
+            if note_reserve > 0.5 {
+                let clip_r = Rect::from_min_size(r.min, vec2(r.width(), note_reserve + 4.));
+                let slide_y = if note_p.active {
+                    4. * (1. - note_p.spatial.clamp(0., 1.))
+                } else {
+                    0.
+                };
+                let clicked = ui
+                    .scope_builder(
+                        UiBuilder::new()
+                            .id_salt("note-header-wrap")
+                            .max_rect(r.translate(vec2(0., slide_y))),
+                        |ui| {
+                            if !note_p.active {
+                                ui.set_clip_rect(ui.clip_rect().intersect(clip_r));
+                            }
+                            ui.set_opacity(note_p.effects);
+                            if !note_p.interactive {
+                                ui.disable();
+                            }
+                            notice.show(ui, t, r.translate(vec2(0., slide_y)))
+                        },
+                    )
+                    .inner;
+                if clicked && note_p.interactive {
+                    self.pending_override = None;
+                    self.focus = true;
+                    ui.ctx().request_repaint();
+                }
+            }
         }
         let keys = self.editor.bindings(self.prefs);
         let toggle = Rect::from_min_size(r.right_top() + vec2(-53., 5.), Vec2::splat(48.));
@@ -1288,17 +1513,26 @@ fn selected_history_keeps_its_fill_on_hover_and_motion_can_snap() {
         });
         let fill = rects.clone().any(|r| r.fill == theme.accent);
         let marker = rects
-            .filter(|r| r.fill == theme.on_accent)
+            .filter(|r| {
+                (r.rect.width() - 4.).abs() < 0.5 && r.fill.a() > 0 && r.fill != theme.accent
+            })
             .map(|r| r.rect.height())
             .next();
         (fill, marker)
     };
     assert_eq!(render(0., false, true).1, None);
+    let _seed = render(0.08, true, true);
     let first = render(0.10, true, true).1.unwrap();
     let moving = render(0.14, true, true).1.unwrap();
     let (fill, settled) = render(0.15, true, false);
     assert!(fill && first < moving && moving < settled.unwrap());
-    assert_eq!(render(0.16, false, false), (false, None));
+    // Symmetric exit: vertical marker shrinks & fades out cleanly when deselected.
+    let _exit_seed = render(0.16, true, true);
+    let _exit_flip = render(0.18, false, true);
+    let exiting = render(0.20, false, true).1.unwrap();
+    assert!(exiting < settled.unwrap());
+    assert_eq!(render(0.50, false, true).1, None);
+    assert_eq!(render(0.52, false, false), (false, None));
 }
 
 #[test]
@@ -1613,4 +1847,94 @@ fn docked_follow_up_queue_and_error_card_render_cleanly_around_composer() {
         .expect("error_container card");
     assert!(error_card.top() > composer_rect.bottom());
     assert!((error_card.width() - composer_rect.width()).abs() < 2.);
+}
+
+#[test]
+fn synchronous_composer_height_and_symmetric_workspace_exits() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let (bridge, _peer) = bridge::fixture::pair();
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    app.theme.motion = true;
+    app.session = "s1".into();
+    app.model = "openai/gpt-5".into();
+    app.conversation.attach(&json!({
+        "session": {"session_id": "s1", "running": false},
+        "running": false,
+        "replay": [
+            {"event": "turn_start", "session": "s1", "turn_id": "t1"},
+            {"event": "user", "session": "s1", "turn_id": "t1", "text": "Hi"},
+            {"event": "assistant", "session": "s1", "turn_id": "t1", "text": "Hello"},
+            {"event": "turn_end", "session": "s1", "turn_id": "t1", "reason": "done"}
+        ]
+    }));
+
+    let render = |app: &mut Desktop, time: f64, width: f32| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 680.))),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.workspace(ui));
+            },
+        )
+    };
+    let composer_rect = |out: &egui::FullOutput, t: Theme| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == t.paper => Some(r.rect),
+                _ => None,
+            })
+            .expect("composer paper rect")
+    };
+
+    // 1. Synchronous composer height: switching to a multi-line draft computes exact height on frame 0.
+    render(&mut app, 0.0, 920.);
+    let empty_h = composer_rect(&render(&mut app, 0.016, 920.), app.theme).height();
+    app.draft = "Long wrapped message to force multiple lines immediately on switch. ".repeat(6);
+    let f0 = composer_rect(&render(&mut app, 0.032, 920.), app.theme).height();
+    let f1 = composer_rect(&render(&mut app, 0.048, 920.), app.theme).height();
+    assert!(
+        f0 > empty_h + 40.,
+        "expected immediate tall composer on frame 0, got {f0} vs {empty_h}"
+    );
+    assert!(
+        (f0 - f1).abs() < 1.0,
+        "zero 1-frame jump between frame 0 ({f0}) and frame 1 ({f1})"
+    );
+    app.draft.clear();
+
+    // 2. Error banner symmetric exit: stays mounted & fades out after clearing.
+    app.error = "Temporary network error".into();
+    for step in 0..20 {
+        render(&mut app, 0.1 + step as f64 * 0.016, 920.);
+    }
+    app.error.clear();
+    let exiting_err = render(&mut app, 0.45, 920.);
+    assert!(exiting_err.shapes.iter().any(|s| matches!(
+        &s.shape,
+        Shape::Text(txt) if txt.galley.job.text == "Temporary network error"
+    )));
+    let mut done_err = exiting_err;
+    for step in 0..30 {
+        done_err = render(&mut app, 0.466 + step as f64 * 0.016, 920.);
+    }
+    assert!(!done_err.shapes.iter().any(|s| matches!(
+        &s.shape,
+        Shape::Text(txt) if txt.galley.job.text == "Temporary network error"
+    )));
+
+    // 3. Expanded composer animates smoothly between inline and expanded widths/heights.
+    let inline_w = composer_rect(&render(&mut app, 1.0, 920.), app.theme).width();
+    app.editor.toggle();
+    let _seed = render(&mut app, 1.016, 920.);
+    let mid_expand_w = composer_rect(&render(&mut app, 1.05, 920.), app.theme).width();
+    assert!(
+        mid_expand_w > inline_w && mid_expand_w < 910.,
+        "expected intermediate expanded width, got {mid_expand_w} (inline={inline_w})"
+    );
 }

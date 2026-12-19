@@ -21,6 +21,9 @@ pub(super) fn tr(label: &'static str) -> &'static str {
     locale::translate(label)
 }
 
+#[allow(dead_code)]
+pub(super) type UpdateChannel = updates::Channel;
+
 pub(super) fn settings_message(op: &str, message: &str) -> String {
     // A provider or transport error may contain a rejected credential. For this
     // operation only render the daemon's fixed messages, including plan hints.
@@ -488,6 +491,16 @@ impl Desktop {
                 tr("Edit shortcuts"),
                 tr("Choose your own key combinations"),
             ),
+            (
+                Panel::Updates,
+                ic::DOWNLOAD_SIMPLE,
+                tr("Updates"),
+                if self.updates.has_attention() {
+                    tr("Update available")
+                } else {
+                    tr("Version, release channel and changelog")
+                },
+            ),
         ];
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = shape::GAP;
@@ -522,14 +535,6 @@ impl Desktop {
         }
         ui.spacing_mut().item_spacing.y = spacing;
         ui.add_space(16.);
-        if cfg!(windows) {
-            heading(ui, t, ic::DOWNLOAD_SIMPLE, tr("Kepik updates"));
-            group(ui, t, |ui| {
-                ui.label(format!("Kepik v{}", kepik_updates::build_version()));
-                self.updates.settings(ui, t, &mut self.prefs.channel);
-            });
-            ui.add_space(12.);
-        }
         self.reset_preferences_button(ui, false);
         subtitle(
             ui,
@@ -838,16 +843,13 @@ impl Desktop {
             });
         });
         if show_extras {
-            if cfg!(windows) {
-                ui.add_space(6.);
-                group(ui, t, |ui| {
-                    heading(ui, t, ic::DOWNLOAD_SIMPLE, tr("Kepik updates"));
-                    ui.label(format!("Kepik v{}", kepik_updates::build_version()));
-                    self.updates.settings(ui, t, &mut self.prefs.channel);
-                });
-            }
             design::notices(ui, t, tr("Fonts and icons"), true);
         }
+    }
+
+    pub(super) fn updates_preferences(&mut self, ui: &mut Ui) {
+        self.updates
+            .settings(ui, self.theme, &mut self.prefs.channel);
     }
 
     fn turn_budget(&mut self, ui: &mut Ui) {

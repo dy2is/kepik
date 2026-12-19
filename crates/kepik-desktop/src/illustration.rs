@@ -138,25 +138,69 @@ pub fn welcome(ui: &Ui, center: Pos2, s: f32, t: Theme) {
     let lift = Spring::Spatial.sample(ui.ctx(), ui.id().with("welcome-shape"), hot, t.motion);
     let mut mesh = Mesh::default();
     let tint = t.tertiary_container;
-    let origin = center - vec2(4., 2.) * s;
+    let origin = center - vec2(2., 0.) * s;
     mesh.colored_vertex(origin, tint);
     for j in 0..=192 {
         let angle = TAU * (j as f32) / 192.;
         let direction = Vec2::angled(angle);
         let lobes = (8. * angle - 0.42 - lift * 0.52).cos();
         let k = 1. + (0.064 + 0.026 * lift) * lobes;
-        let pt = origin + direction * vec2(94., 72.) * s * k;
+        let pt = origin + direction * Vec2::splat(84.) * s * k;
         mesh.colored_vertex(pt, tint);
         if j > 0 {
             mesh.add_triangle(0, j, j + 1);
         }
     }
     p.add(mesh);
-    let foot = center + vec2(0., 49.) * s;
+    let foot = center + vec2(0., 52.) * s;
     p.add(Shape::ellipse_filled(
         foot,
         vec2(67., 5.) * s,
         t.on_tertiary_container.gamma_multiply(0.16),
     ));
     mascot(ui, center + vec2(2., 2.) * s, s * 1.03, t, true, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn welcome_star_is_circular_and_balanced() {
+        let ctx = Context::default();
+        let t = Theme::new(hex("#0470D1"), true, false);
+        let center = pos2(240., 200.);
+        let scale = 1.25;
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                welcome(ui, center, scale, t);
+            });
+        });
+        let mesh = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.vertices.len() == 194 => Some(m),
+                _ => None,
+            })
+            .expect("welcome M3E star mesh");
+        let origin = mesh.vertices[0].pos;
+        assert!((origin - (center - vec2(2., 0.) * scale)).length() < 0.01);
+        let bounds =
+            Rect::from_points(&mesh.vertices[1..].iter().map(|v| v.pos).collect::<Vec<_>>());
+        assert!(
+            (bounds.width() - bounds.height()).abs() < 0.5,
+            "expected circular 8-lobed star, got {}x{}",
+            bounds.width(),
+            bounds.height()
+        );
+        let expected_radius = 84. * scale;
+        for v in &mesh.vertices[1..] {
+            let r = v.pos.distance(origin);
+            assert!(
+                (r - expected_radius).abs() <= expected_radius * 0.065,
+                "unexpected lobe radius {r} vs {expected_radius}"
+            );
+        }
+    }
 }

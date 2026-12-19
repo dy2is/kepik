@@ -1,8 +1,193 @@
 use super::*;
 use design::{shape, type_scale};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 mod details;
+
+const FLAGS: [(&str, &str); 7] = [
+    ("vision", "Vision"),
+    ("video", "Video"),
+    ("audio", "Audio"),
+    ("tools", "Tools"),
+    ("reasoning", "Reasoning"),
+    ("streaming", "Streaming"),
+    ("structured_output", "Structured output"),
+];
+
+#[derive(Clone)]
+pub(super) struct PreparedModel {
+    pub(super) index: usize,
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) searchable: String,
+    pub(super) summary: String,
+    pub(super) reported: bool,
+    pub(super) compact_info: bool,
+    pub(super) disabled_chat: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct CatalogIndex {
+    pub(super) recent: Vec<usize>,
+    pub(super) others: Vec<usize>,
+    pub(super) items: Arc<Vec<PreparedModel>>,
+}
+
+#[derive(Clone, Default)]
+struct CatalogCache {
+    base_hash: Option<u64>,
+    base: Option<Arc<Vec<PreparedModel>>>,
+    filter_key: Option<(u64, String, u64)>,
+    index: Option<Arc<CatalogIndex>>,
+    #[cfg(test)]
+    base_builds: usize,
+    #[cfg(test)]
+    filter_builds: usize,
+}
+
+pub(super) fn models_hash(models: &[Value]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    models.len().hash(&mut h);
+    for model in models {
+        model["id"].as_str().hash(&mut h);
+        model["label"].as_str().hash(&mut h);
+        model["chat"].as_bool().hash(&mut h);
+        model["manual"].as_bool().hash(&mut h);
+        model["context_length"].as_u64().hash(&mut h);
+        model["max_input_tokens"].as_u64().hash(&mut h);
+        model["max_output_tokens"].as_u64().hash(&mut h);
+        for (k, _) in FLAGS {
+            model[k].as_bool().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn build_prepared(models: &[Value]) -> Vec<PreparedModel> {
+    let mut out = Vec::with_capacity(models.len());
+    for (index, model) in models.iter().enumerate() {
+        let Some(id) = model["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let title = model["label"]
+            .as_str()
+            .filter(|s| !s.is_empty() && *s != id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| pretty(id));
+        let mut searchable = format!("{title} {id}");
+        for (key, label) in FLAGS {
+            if model[key] == true {
+                searchable.push_str(&format!(" {key} {}", tr(label)));
+            }
+        }
+        if let Some(n) = model["context_length"].as_u64() {
+            searchable.push_str(&format!(" {n}"));
+        }
+        let disabled_chat = model["chat"] == false;
+        let compact_info = FLAGS.iter().any(|(k, _)| !model[*k].is_null())
+            || !model["context_length"].is_null()
+            || !model["max_output_tokens"].is_null()
+            || disabled_chat;
+        out.push(PreparedModel {
+            index,
+            id: id.to_owned(),
+            title,
+            searchable: searchable.to_lowercase(),
+            summary: details::summary(model),
+            reported: details::reported(model),
+            compact_info,
+            disabled_chat,
+        });
+    }
+    out
+}
+
+pub(super) fn cached_index(
+    ctx: &Context,
+    models: &[Value],
+    query: &str,
+    recent: &[&str],
+) -> Arc<CatalogIndex> {
+    let m_hash = models_hash(models);
+    let mut r_h = std::collections::hash_map::DefaultHasher::new();
+    recent.hash(&mut r_h);
+    let recent_hash = r_h.finish();
+    let cache_id = Id::new("kepik.catalog_index_cache");
+    let query_lower = query.to_lowercase();
+
+    let hit = ctx.data(|d| {
+        d.get_temp::<CatalogCache>(cache_id).and_then(|c| {
+            c.filter_key
+                .as_ref()
+                .filter(|(mh, q, rh)| *mh == m_hash && q == &query_lower && *rh == recent_hash)
+                .and(c.index.clone())
+        })
+    });
+    if let Some(index) = hit {
+        return index;
+    }
+    let _ = details::matches as fn(&Value, &str, &str, &str) -> bool;
+
+    let base = ctx
+        .data(|d| {
+            d.get_temp::<CatalogCache>(cache_id)
+                .and_then(|c| (c.base_hash == Some(m_hash)).then_some(c.base).flatten())
+        })
+        .unwrap_or_else(|| {
+            let built = Arc::new(build_prepared(models));
+            ctx.data_mut(|d| {
+                let c = d.get_temp_mut_or_default::<CatalogCache>(cache_id);
+                c.base_hash = Some(m_hash);
+                c.base = Some(Arc::clone(&built));
+                #[cfg(test)]
+                {
+                    c.base_builds += 1;
+                }
+            });
+            built
+        });
+
+    let words: Vec<&str> = query_lower.split_whitespace().collect();
+    let mut recent_pos: HashMap<&str, usize> = HashMap::with_capacity(recent.len());
+    for (pos, &id) in recent.iter().enumerate() {
+        recent_pos.entry(id).or_insert(pos);
+    }
+
+    let mut recent_rows = Vec::new();
+    let mut other_rows = Vec::new();
+    for (item_idx, item) in base.iter().enumerate() {
+        if !words.is_empty() && !words.iter().all(|w| item.searchable.contains(w)) {
+            continue;
+        }
+        if words.is_empty() {
+            if let Some(&pos) = recent_pos.get(item.id.as_str()) {
+                recent_rows.push((pos, item_idx));
+                continue;
+            }
+        }
+        other_rows.push(item_idx);
+    }
+    recent_rows.sort_by_key(|(pos, _)| *pos);
+    let recent_indices: Vec<usize> = recent_rows.into_iter().map(|(_, i)| i).collect();
+
+    let built = Arc::new(CatalogIndex {
+        recent: recent_indices,
+        others: other_rows,
+        items: base,
+    });
+    ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<CatalogCache>(cache_id);
+        c.filter_key = Some((m_hash, query_lower, recent_hash));
+        c.index = Some(Arc::clone(&built));
+        #[cfg(test)]
+        {
+            c.filter_builds += 1;
+        }
+    });
+    built
+}
 
 /// Labels on the wire identify a route. A matching model ID alone is not
 /// evidence that a different connection is active.
@@ -30,12 +215,12 @@ pub(super) fn same_route(info: &Value, route: &str, source: &str) -> bool {
     !route.is_empty() && route == expected
 }
 
+#[cfg(test)]
 struct Model<'a> {
     id: &'a str,
-    title: String,
-    data: &'a Value,
 }
 
+#[cfg(test)]
 fn sections<'a>(models: &'a [Value], query: &str, recent: &[&str]) -> [Vec<Model<'a>>; 2] {
     let mut groups = [Vec::new(), Vec::new()];
     for model in models {
@@ -51,11 +236,7 @@ fn sections<'a>(models: &'a [Value], query: &str, recent: &[&str]) -> [Vec<Model
             continue;
         }
         let in_recent = query.is_empty() && recent.contains(&id);
-        groups[usize::from(!in_recent)].push(Model {
-            id,
-            title,
-            data: model,
-        });
+        groups[usize::from(!in_recent)].push(Model { id });
     }
     groups[0].sort_by_key(|model| recent.iter().position(|id| id == &model.id));
     groups
@@ -109,8 +290,8 @@ fn draw(
     active: Option<&str>,
     mut mode: Mode<'_>,
 ) -> Option<String> {
-    let [recent, others] = sections(models, query, recent);
-    if recent.is_empty() && others.is_empty() {
+    let index = cached_index(ui.ctx(), models, query, recent);
+    if index.recent.is_empty() && index.others.is_empty() {
         panels::subtitle(
             ui,
             t,
@@ -123,12 +304,12 @@ fn draw(
         return None;
     }
     let mut picked = None;
-    let rest = if recent.is_empty() {
+    let rest = if index.recent.is_empty() {
         tr("All models")
     } else {
         tr("More models")
     };
-    for (heading, entries) in [(tr("Recent"), recent), (rest, others)] {
+    for (heading, entries) in [(tr("Recent"), &index.recent), (rest, &index.others)] {
         if entries.is_empty() {
             continue;
         }
@@ -141,12 +322,17 @@ fn draw(
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = shape::GAP;
-            for (index, model) in entries.iter().enumerate() {
-                // Collapsed rows have fixed height. Avoid building thousands
-                // of offscreen icon buttons in large provider catalogs.
-                let open = ui.make_persistent_id(("details", model.id));
+            for (pos, &item_idx) in entries.iter().enumerate() {
+                let model = &index.items[item_idx];
+                let data = &models[model.index];
+                // Collapsed rows have fixed height. Avoid building offscreen
+                // icon buttons and widgets in provider catalogs of any size.
+                let open = ui.make_persistent_id(("details", model.id.as_str()));
                 let expanded = ui.data(|d| d.get_temp::<bool>(open).unwrap_or_default());
-                if entries.len() > 100 && !expanded {
+                let body_id = open.with("body");
+                let body_mounted =
+                    design::motion::Presence::is_mounted(ui.ctx(), body_id.with("presence"));
+                if !expanded && !body_mounted {
                     let size = vec2(ui.available_width(), 72.);
                     let cell = Rect::from_min_size(ui.next_widget_position(), size);
                     if !ui.clip_rect().expand(150.).intersects(cell) {
@@ -154,11 +340,12 @@ fn draw(
                         continue;
                     }
                 }
-                let selected = active == Some(model.id);
-                let info = !matches!(mode, Mode::Pick) || details::reported(model.data);
-                let preview = matches!(mode, Mode::Preview(_)) || model.data["chat"] == false;
-                let new = matches!(mode,Mode::Custom(added) if added.contains(model.id));
-                let title = if matches!(&mode,Mode::Preview(hidden) if hidden.contains(model.id)) {
+                let selected = active == Some(model.id.as_str());
+                let info = !matches!(mode, Mode::Pick) || model.reported;
+                let preview = matches!(mode, Mode::Preview(_)) || model.disabled_chat;
+                let new = matches!(mode, Mode::Custom(added) if added.contains(&model.id));
+                let title = if matches!(&mode, Mode::Preview(hidden) if hidden.contains(&model.id))
+                {
                     format!("{} · {}", tr("Hidden"), model.title)
                 } else if new {
                     format!("{} · {}", tr("New"), model.title)
@@ -166,17 +353,17 @@ fn draw(
                     model.title.clone()
                 };
                 let summary = if info {
-                    details::summary(model.data)
+                    model.summary.as_str()
                 } else {
-                    model.id.into()
+                    model.id.as_str()
                 };
                 let row = preferences::Item {
                     title: &title,
-                    detail: &summary,
+                    detail: summary,
                     selected: Some(selected),
                 };
-                ui.push_id(model.id, |ui| {
-                    let edges = (index == 0, index + 1 == entries.len());
+                ui.push_id(model.id.as_str(), |ui| {
+                    let edges = (pos == 0, pos + 1 == entries.len());
                     let render = |ui: &mut Ui| {
                         row.show(ui, t, edges, |ui, center, _| {
                             let ink = if selected {
@@ -188,7 +375,7 @@ fn draw(
                             } else {
                                 t
                             };
-                            mark(ui, ink, model.id, center);
+                            mark(ui, ink, &model.id, center);
                         })
                     };
                     let mut disclosure = None;
@@ -212,7 +399,7 @@ fn draw(
                     };
                     let clicked = response.clicked();
                     if clicked && !preview {
-                        picked = Some(model.id.to_owned());
+                        picked = Some(model.id.clone());
                     }
                     if let Some((rect, button)) = disclosure {
                         // Read pointer state before taking the egui data write lock.
@@ -255,21 +442,21 @@ fn draw(
                         button
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(label);
-                        if expanded {
+                        design::motion::collapsible(ui, body_id, expanded, t.motion, |ui| {
                             if let Mode::Preview(hidden) = &mut mode {
-                                let mut visible = !hidden.contains(model.id);
+                                let mut visible = !hidden.contains(&model.id);
                                 if design::toggle(ui, t, &mut visible, tr("Show in model picker")) {
                                     if visible {
-                                        hidden.remove(model.id);
+                                        hidden.remove(&model.id);
                                     } else {
-                                        hidden.insert(model.id.to_owned());
+                                        hidden.insert(model.id.clone());
                                     }
                                 }
                             }
-                            details::show(ui, t, model.data);
-                        }
+                            details::show(ui, t, data);
+                        });
                     }
-                    response.on_hover_text(model.id);
+                    response.on_hover_text(&model.id);
                 });
             }
         });
@@ -383,5 +570,49 @@ mod tests {
                 .expect("complete wire ID");
         }
         assert_eq!(picked.as_deref(), Some("second/model"));
+    }
+
+    #[test]
+    fn catalog_index_caches_across_frames_and_culls_even_below_100_models() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let t = Theme::new(Color32::BLUE, false, false);
+        t.apply(&ctx);
+        let models: Vec<Value> = (0..40)
+            .map(|i| json!({"id": format!("org/model-{i:02}"), "label": format!("Model {i:02}")}))
+            .collect();
+
+        for step in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 240.))),
+                time: Some(step as f64 * 0.05),
+                events: vec![Event::PointerMoved(pos2(40., 40. + step as f32))],
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ScrollArea::vertical().max_height(200.).show(ui, |ui| {
+                        show(ui, t, &models, "", &["org/model-00"], Some("org/model-00"));
+                    });
+                });
+            });
+            // Even with 40 models (<= 100), off-screen rows past 150px overscan are culled!
+            assert!(
+                !out.shapes.iter().any(|s| matches!(
+                    &s.shape,
+                    Shape::Text(txt) if txt.galley.job.text == "Model 39"
+                )),
+                "offscreen row Model 39 should be viewport-culled even when len <= 100"
+            );
+        }
+
+        let (base_builds, filter_builds) = ctx.data(|d| {
+            let c = d
+                .get_temp::<CatalogCache>(Id::new("kepik.catalog_index_cache"))
+                .expect("catalog index cache");
+            (c.base_builds, c.filter_builds)
+        });
+        assert_eq!(base_builds, 1);
+        assert_eq!(filter_builds, 1);
     }
 }

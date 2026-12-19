@@ -17,8 +17,9 @@ impl Screen {
                 theme,
                 fr: false,
                 desktop: false,
+                uninstalling: false,
                 installed: None,
-                nightly: false,
+                channel: ReleaseChannel::Stable,
                 online: Online::Offline,
                 path: r"C:\Users\Example\AppData\Local\Programs\Kepik".into(),
                 stage,
@@ -91,38 +92,53 @@ fn setup_radios_link_their_peers_and_report_selection_in_the_activation_frame() 
         .platform_output
         .accesskit_update
         .unwrap();
-    let [en, fr, stable, nightly] = ["EN", "FR", "Stable", "Nightly"].map(|label| {
-        let (id, node) = initial
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some(label))
-            .unwrap();
-        assert_eq!(node.role(), Role::RadioButton);
-        assert!(node.supports_action(Assist::Click));
-        assert!(node.supports_action(Assist::Focus));
-        *id
-    });
+    let [en, fr, stable, preview, nightly] =
+        ["EN", "FR", "Stable", "Preview", "Nightly"].map(|label| {
+            let (id, node) = initial
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap();
+            assert_eq!(node.role(), Role::RadioButton);
+            assert!(node.supports_action(Assist::Click));
+            assert!(node.supports_action(Assist::Focus));
+            *id
+        });
     let output = screen.frame(vec![request(fr, Assist::Click)]);
     assert!(screen.view.fr);
     let tree = output.platform_output.accesskit_update.unwrap();
-    for (a, b, first) in [(en, fr, false), (stable, nightly, true)] {
-        for (id, checked) in [(a, first), (b, !first)] {
-            let (_, node) = tree.nodes.iter().find(|(k, _)| *k == id).unwrap();
-            assert_eq!(node.radio_group(), &[a, b]);
-            assert_eq!(
-                node.toggled(),
-                Some(if checked {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-            );
-        }
+    for (id, group, checked) in [
+        (en, vec![en, fr], false),
+        (fr, vec![en, fr], true),
+        (stable, vec![stable, preview, nightly], true),
+        (preview, vec![stable, preview, nightly], false),
+        (nightly, vec![stable, preview, nightly], false),
+    ] {
+        let (_, node) = tree.nodes.iter().find(|(k, _)| *k == id).unwrap();
+        assert_eq!(node.radio_group(), group.as_slice());
+        assert_eq!(
+            node.toggled(),
+            Some(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        );
     }
     screen.frame(vec![request(stable, Assist::Focus)]);
     screen.frame(vec![]);
+    let changed_preview = screen.frame(vec![key(Key::ArrowRight)]);
+    assert_eq!(screen.view.channel, ReleaseChannel::Preview);
+    assert_eq!(
+        changed_preview
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .focus,
+        preview
+    );
     let changed = screen.frame(vec![key(Key::ArrowRight)]);
-    assert!(screen.view.nightly);
+    assert_eq!(screen.view.channel, ReleaseChannel::Nightly);
     let tree = changed.platform_output.accesskit_update.unwrap();
     assert_eq!(tree.focus, nightly);
     let node = &tree.nodes.iter().find(|(id, _)| *id == nightly).unwrap().1;
@@ -149,21 +165,29 @@ fn setup_radios_link_their_peers_and_report_selection_in_the_activation_frame() 
         .platform_output
         .accesskit_update
         .unwrap();
+    assert_eq!(tree.focus, preview);
+    assert_eq!(screen.view.channel, ReleaseChannel::Preview);
+    screen.frame(vec![]);
+    let tree = screen
+        .frame(vec![key(Key::ArrowUp)])
+        .platform_output
+        .accesskit_update
+        .unwrap();
     assert_eq!(tree.focus, stable);
-    assert!(!screen.view.nightly);
+    assert_eq!(screen.view.channel, ReleaseChannel::Stable);
 }
 
 #[test]
-fn narrow_french_channel_title_moves_above_both_choices() {
+fn narrow_french_channel_title_moves_above_all_choices() {
     let mut screen = Screen::new(Stage::Install);
     screen.view.fr = true;
     let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(226., 240.))),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(290., 240.))),
         ..Default::default()
     };
     let output = screen.ctx.run(input, |ctx| {
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-            assert_eq!(ui.available_width(), 226.);
+            assert_eq!(ui.available_width(), 290.);
             assert!(!releases(ui, &mut screen.view));
         });
     });
@@ -179,9 +203,18 @@ fn narrow_french_channel_title_moves_above_both_choices() {
     };
     let title = bounds("Versions GitHub");
     let stable = bounds("Stable");
+    let preview = bounds("Preview");
     let nightly = bounds("Nightly");
-    assert!(title.bottom() < stable.top() && title.bottom() < nightly.top());
-    assert!(bounds(ic::CHECK).right() < stable.left() && stable.right() < nightly.left());
+    assert!(
+        title.bottom() < stable.top()
+            && title.bottom() < preview.top()
+            && title.bottom() < nightly.top()
+    );
+    assert!(
+        bounds(ic::CHECK).right() < stable.left()
+            && stable.right() < preview.left()
+            && preview.right() < nightly.left()
+    );
 }
 
 #[test]
@@ -397,7 +430,15 @@ fn action_labels_and_progress_fit_both_languages() {
         (Stage::Downloading(0.92), "92%", "92%"),
         (Stage::Finished, "Open Kepik", "Ouvrir Kepik"),
         (Stage::Error, "Try again", "Réessayer"),
+        (Stage::UninstallConfirm, "Uninstall", "Désinstaller"),
+        (Stage::UninstallConfirm, "Cancel", "Annuler"),
+        (Stage::Uninstalling(0.45), "45%", "45%"),
+        (Stage::Uninstalled, "Close", "Fermer"),
     ] {
+        screen.view.uninstalling = matches!(
+            stage,
+            Stage::UninstallConfirm | Stage::Uninstalling(_) | Stage::Uninstalled
+        );
         screen.view.stage = stage;
         for (french, label) in [(true, fr), (false, en)] {
             screen.view.fr = french;
@@ -427,8 +468,24 @@ fn action_labels_and_progress_fit_both_languages() {
 #[test]
 fn github_download_is_independent_of_local_installation() {
     let mut screen = Screen::new(Stage::Install);
-    assert!(screen.click(770., 246.).is_none());
-    assert!(screen.view.nightly);
+    let label_center = |s: &mut Screen, label: &str| {
+        let out = s.frame(vec![]);
+        out.shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let nightly_pos = label_center(&mut screen, "Nightly");
+    let preview_pos = label_center(&mut screen, "Preview");
+    let stable_pos = label_center(&mut screen, "Stable");
+
+    assert!(screen.click(nightly_pos.x, nightly_pos.y).is_none());
+    assert_eq!(screen.view.channel, ReleaseChannel::Nightly);
     for status in [
         Online::Checking,
         Online::Missing,
@@ -444,21 +501,23 @@ fn github_download_is_independent_of_local_installation() {
     screen.view.online = Online::Newer("v0.7.0-nightly.20261214".into());
     assert!(matches!(screen.click(610., 291.), Some(Action::Download)));
     assert!(matches!(screen.click(610., 531.), Some(Action::Apply)));
-    assert!(screen.click(683., 246.).is_none());
-    assert!(!screen.view.nightly);
+    assert!(screen.click(preview_pos.x, preview_pos.y).is_none());
+    assert_eq!(screen.view.channel, ReleaseChannel::Preview);
+    assert!(screen.click(stable_pos.x, stable_pos.y).is_none());
+    assert_eq!(screen.view.channel, ReleaseChannel::Stable);
     screen.view.online = Online::Ahead("v0.5.0".into());
     assert!(matches!(screen.click(610., 291.), Some(Action::Download)));
     screen.view.stage = Stage::Working(0.35);
     assert!(screen.click(610., 291.).is_none());
-    assert!(screen.click(770., 246.).is_none());
-    assert!(!screen.view.nightly);
+    assert!(screen.click(nightly_pos.x, nightly_pos.y).is_none());
+    assert_eq!(screen.view.channel, ReleaseChannel::Stable);
 }
 
 #[test]
 fn french_nightly_download_is_visible_before_the_folder() {
     let mut screen = Screen::new(Stage::Repair);
     screen.view.fr = true;
-    screen.view.nightly = true;
+    screen.view.channel = ReleaseChannel::Nightly;
     screen.view.installed = Some("v0.6.0".into());
     let version = "v0.7.0-nightly.20261214+ab123cd";
     screen.view.online = Online::Newer(version.into());
@@ -502,4 +561,21 @@ fn incomplete_package_cannot_apply_or_change_destination() {
         assert!(screen.click(610., 364.).is_none());
         assert!(matches!(screen.click(610., 531.), Some(Action::Retry)));
     }
+}
+
+#[test]
+fn uninstall_confirm_shows_preserved_data_notice_and_triggers_actions() {
+    let mut screen = Screen::new(Stage::UninstallConfirm);
+    screen.view.uninstalling = true;
+    screen.view.installed = Some("v0.6.0+preview.21".into());
+    let output = screen.frame(vec![]);
+    assert!(output.shapes.iter().any(|entry| {
+        matches!(&entry.shape, Shape::Text(t) if t.galley.text().contains("~/.kepik"))
+    }));
+    // Folder is non-editable during uninstall.
+    assert!(screen.click(610., 270.).is_none());
+    assert!(matches!(screen.click(480., 531.), Some(Action::Close)));
+    assert!(matches!(screen.click(700., 531.), Some(Action::Uninstall)));
+    screen.view.stage = Stage::Uninstalled;
+    assert!(matches!(screen.click(610., 531.), Some(Action::Close)));
 }

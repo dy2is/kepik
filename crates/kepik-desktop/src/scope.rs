@@ -255,6 +255,8 @@ impl Desktop {
             self.draft = self.drafts.remove(id).unwrap_or_default();
             self.draft_scopes.remove(id);
             self.editor = Default::default();
+        } else {
+            self.editor.clear_cache();
         }
         if id.is_empty() || id.starts_with('@') {
             self.session.clear();

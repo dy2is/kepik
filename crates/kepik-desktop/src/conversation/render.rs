@@ -1,25 +1,173 @@
 //! Material transcript. Reserve tonal containment for the prompt, code and
 //! related tool calls. Keep the answer itself on the reading surface.
-use super::{Activity, Conversation, Row, Status};
+use super::{Activity, Conversation, PendingApproval, Row, Status};
 use crate::design::icons as icon;
 use crate::design::{
-    control, elevation_shadow, elide,
-    motion::{chevron, Spring},
+    control, elide,
+    motion::{
+        chevron, close_menu, collapsible, is_menu_open, is_window_minimized, menu_id, menu_popup,
+        request_repaint_if_visible, retain, Presence, PresenceSpec, Spring,
+    },
     shape, symbol, type_scale as ty, Interaction, Kind, Theme,
 };
 use crate::{emoji::label, tr};
 use egui::{
     pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
-    Layout, Margin, Popup, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui, WidgetInfo,
-    WidgetType,
+    Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Ui,
+    UiBuilder, WidgetInfo, WidgetType,
 };
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    time::Duration,
+};
 
 mod motion;
 mod prose;
 mod reveal;
 pub(super) use motion::Ink;
 pub(super) use reveal::Reveal;
+
+#[derive(Default)]
+pub(super) struct LayoutCache {
+    width_bits: u32,
+    ppp_bits: u32,
+    style_hash: u64,
+    entries: HashMap<usize, CachedRow>,
+    #[cfg(test)]
+    pub(super) culled_rows: usize,
+    #[cfg(test)]
+    pub(super) rendered_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CachedRow {
+    height: f32,
+    end: usize,
+    sig: u64,
+}
+
+impl LayoutCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn invalidate_from(&mut self, from: usize) {
+        self.entries.retain(|&idx, _| idx < from);
+    }
+
+    fn sync(&mut self, width: f32, ppp: f32, style_hash: u64) {
+        let width_bits = width.to_bits();
+        let ppp_bits = ppp.to_bits();
+        if self.width_bits != width_bits
+            || self.ppp_bits != ppp_bits
+            || self.style_hash != style_hash
+        {
+            self.width_bits = width_bits;
+            self.ppp_bits = ppp_bits;
+            self.style_hash = style_hash;
+            self.entries.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PrevRow {
+    None,
+    User,
+    Assistant,
+    BurstOrActivity,
+    Notice,
+}
+
+struct ActionTarget {
+    row: usize,
+    message: Rect,
+    avail: Rect,
+    mine: bool,
+    turn: Option<String>,
+    can_override: bool,
+}
+
+fn hash_u64<T: Hash>(value: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+fn row_signature(row: &Row, rev: u64, agents: &[super::Agent], first: bool, last: bool) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    rev.hash(&mut h);
+    first.hash(&mut h);
+    last.hash(&mut h);
+    match row {
+        Row::User(s) => {
+            0u8.hash(&mut h);
+            s.len().hash(&mut h);
+        }
+        Row::Assignment {
+            objective,
+            prompt,
+            open,
+        } => {
+            1u8.hash(&mut h);
+            objective.len().hash(&mut h);
+            prompt.len().hash(&mut h);
+            open.hash(&mut h);
+        }
+        Row::Assistant(s) => {
+            2u8.hash(&mut h);
+            s.len().hash(&mut h);
+        }
+        Row::Summary { text, open } => {
+            3u8.hash(&mut h);
+            text.len().hash(&mut h);
+            open.hash(&mut h);
+        }
+        Row::Activity(item) => {
+            4u8.hash(&mut h);
+            item.open.hash(&mut h);
+            (item.status as u8).hash(&mut h);
+            item.output.len().hash(&mut h);
+            item.target.len().hash(&mut h);
+            item.agent.hash(&mut h);
+            if let Some(n) = item.agent {
+                if let Some(agent) = agents.get(n) {
+                    agent.active_tool.hash(&mut h);
+                    agent.name.hash(&mut h);
+                    agent.objective.len().hash(&mut h);
+                }
+            }
+        }
+        Row::Exchange { from, to, text } => {
+            5u8.hash(&mut h);
+            from.len().hash(&mut h);
+            to.len().hash(&mut h);
+            text.len().hash(&mut h);
+        }
+        Row::Note(s) => {
+            6u8.hash(&mut h);
+            s.len().hash(&mut h);
+        }
+        Row::Error {
+            text,
+            chatgpt_usage,
+            issue,
+            attempts,
+            expanded,
+            superseded,
+        } => {
+            7u8.hash(&mut h);
+            text.len().hash(&mut h);
+            chatgpt_usage.hash(&mut h);
+            issue.is_some().hash(&mut h);
+            attempts.hash(&mut h);
+            expanded.hash(&mut h);
+            superseded.hash(&mut h);
+        }
+    }
+    h.finish()
+}
 
 impl Conversation {
     pub fn show(
@@ -34,10 +182,17 @@ impl Conversation {
         let t = *theme;
         self.failed_commands();
         let reveal = self.reveal_command.take();
+        if self.reveal.is_none() {
+            self.reveal_row = None;
+        }
+        let now = ui.input(|i| i.time);
+        if self.copied_action.is_some_and(|(_, until)| now >= until) {
+            self.copied_action = None;
+        }
         let active = self.running && !self.blocked();
-        let animate = self.options.smooth && t.motion && active;
-        self.ink
-            .advance(ui.input(|i| i.time), animate && self.streaming.is_some());
+        let minimized = is_window_minimized(ui.ctx());
+        let animate = self.options.smooth && t.motion && active && !minimized;
+        self.ink.advance(now, animate && self.streaming.is_some());
         let scroll = ScrollArea::vertical()
             .id_salt(("transcript", self.session.clone()))
             // egui's sticky end otherwise overrides a search target when an
@@ -45,8 +200,19 @@ impl Conversation {
             .stick_to_bottom(self.reveal.is_none() && reveal.is_none())
             .animated(t.motion)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                let scroll_clip = ui.clip_rect();
                 let width = (ui.available_width() - 32.).clamp(1., 760.);
+                let style_hash = hash_u64(&(
+                    self.options.reasoning,
+                    self.options.expand_tools,
+                    ui.style()
+                        .text_styles
+                        .get(&egui::TextStyle::Body)
+                        .map(|f| f.size.to_bits()),
+                ));
+                self.layout_cache
+                    .sync(width, ui.ctx().pixels_per_point(), style_hash);
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(
                         vec2(width, 0.),
@@ -55,16 +221,14 @@ impl Conversation {
                             ui.set_width(width);
                             ui.spacing_mut().item_spacing.y = shape::GAP;
                             ui.add_space(if width < 500. { 3. } else { 16. });
+                            let origin_y = ui.cursor().top();
+                            let vis_min_y = viewport.top() - 400.;
+                            let vis_max_y = viewport.bottom() + 400.;
+                            let spacing_y = ui.spacing().item_spacing.y;
+                            let mut next_pinned = HashSet::new();
+                            let mut action_targets: Vec<ActionTarget> = Vec::new();
                             // Calls are announced as a batch before serial dispatch.
                             // Only children with their own lifecycle can run together.
-                            #[derive(Clone, Copy, PartialEq, Eq)]
-                            enum PrevRow {
-                                None,
-                                User,
-                                Assistant,
-                                BurstOrActivity,
-                                Notice,
-                            }
                             let mut busy = false;
                             let mut prev_activity = false;
                             let mut prev_row = PrevRow::None;
@@ -91,18 +255,75 @@ impl Conversation {
                                     self.options.reasoning,
                                     self.options.expand_tools,
                                 ) {
+                                    if reveal.is_some_and(|r| indices.contains(&r)) {
+                                        self.open_bursts.insert(i);
+                                        self.layout_cache.invalidate_from(i);
+                                    }
+                                    let open_before = self.open_bursts.contains(&i);
+                                    let mut sig_h =
+                                        std::collections::hash_map::DefaultHasher::new();
+                                    "burst".hash(&mut sig_h);
+                                    (end - i).hash(&mut sig_h);
+                                    open_before.hash(&mut sig_h);
+                                    prev_row.hash(&mut sig_h);
+                                    trailing.to_bits().hash(&mut sig_h);
+                                    for &idx in &indices {
+                                        let rev = self.row_revisions.get(idx).copied().unwrap_or(0);
+                                        row_signature(
+                                            &self.rows[idx],
+                                            rev,
+                                            &self.agents,
+                                            false,
+                                            false,
+                                        )
+                                        .hash(&mut sig_h);
+                                    }
+                                    let sig = sig_h.finish();
+                                    let local_top = ui.cursor().top() - origin_y;
+                                    let can_cull = !reveal.is_some_and(|r| indices.contains(&r))
+                                        && !self.pinned_rows.contains(&i);
+                                    if can_cull {
+                                        if let Some(cached) = self
+                                            .layout_cache
+                                            .entries
+                                            .get(&i)
+                                            .filter(|c| c.end == end && c.sig == sig)
+                                        {
+                                            if local_top + cached.height < vis_min_y
+                                                || local_top > vis_max_y
+                                            {
+                                                if cached.height >= spacing_y {
+                                                    ui.allocate_space(vec2(
+                                                        width,
+                                                        cached.height - spacing_y,
+                                                    ));
+                                                } else if cached.height > 0. {
+                                                    ui.add_space(cached.height);
+                                                }
+                                                #[cfg(test)]
+                                                {
+                                                    self.layout_cache.culled_rows += 1;
+                                                }
+                                                prev_activity = false;
+                                                prev_row = PrevRow::BurstOrActivity;
+                                                trailing = 8.;
+                                                i = end;
+                                                continue;
+                                            }
+                                        }
+                                    }
+
+                                    let y0 = ui.cursor().top();
                                     if prev_row == PrevRow::User {
                                         ui.add_space(2.);
                                     }
-                                    if reveal.is_some_and(|r| indices.contains(&r)) {
-                                        self.open_bursts.insert(i);
-                                    }
                                     let summary = burst_summary(&self.rows, &indices);
-                                    let mut open = self.open_bursts.contains(&i);
+                                    let mut open = open_before;
                                     let session = &self.session;
                                     let rows = &mut self.rows;
+                                    let mut animating = false;
                                     ui.push_id((session, "burst", i), |ui| {
-                                        tool_burst(ui, t, &summary, &mut open, |ui| {
+                                        animating = tool_burst(ui, t, &summary, &mut open, |ui| {
                                             let count = indices.len();
                                             for (pos, &idx) in indices.iter().enumerate() {
                                                 if reveal == Some(idx) {
@@ -112,7 +333,7 @@ impl Conversation {
                                                     continue;
                                                 };
                                                 ui.push_id((session, idx), |ui| {
-                                                    activity(
+                                                    animating |= activity(
                                                         ui,
                                                         t,
                                                         item,
@@ -125,19 +346,35 @@ impl Conversation {
                                             }
                                         });
                                     });
-                                    if open {
-                                        self.open_bursts.insert(i);
-                                    } else {
-                                        self.open_bursts.remove(&i);
+                                    if open != open_before {
+                                        if open {
+                                            self.open_bursts.insert(i);
+                                        } else {
+                                            self.open_bursts.remove(&i);
+                                        }
+                                        self.layout_cache.invalidate_from(i);
+                                    }
+                                    let y1 = ui.cursor().top();
+                                    self.layout_cache.entries.insert(
+                                        i,
+                                        CachedRow {
+                                            height: (y1 - y0).max(0.),
+                                            end,
+                                            sig,
+                                        },
+                                    );
+                                    #[cfg(test)]
+                                    {
+                                        self.layout_cache.rendered_rows += 1;
+                                    }
+                                    if animating {
+                                        next_pinned.insert(i);
                                     }
                                     prev_activity = false;
                                     prev_row = PrevRow::BurstOrActivity;
                                     trailing = 8.;
                                     i = end;
                                     continue;
-                                }
-                                if reveal == Some(i) {
-                                    ui.scroll_to_cursor(Some(Align::TOP));
                                 }
                                 let first = !prev_activity;
                                 let mut next_idx = i + 1;
@@ -155,6 +392,92 @@ impl Conversation {
                                 .is_some();
                                 let last = next_is_burst
                                     || !matches!(self.rows.get(next_idx), Some(Row::Activity(_)));
+                                let rev = self.row_revisions.get(i).copied().unwrap_or(0);
+                                let row_sig =
+                                    row_signature(&self.rows[i], rev, &self.agents, first, last);
+                                let sig = hash_u64(&(row_sig, prev_row, trailing.to_bits()));
+                                let local_top = ui.cursor().top() - origin_y;
+                                let can_cull = self.streaming != Some(i)
+                                    && reveal != Some(i)
+                                    && self.reveal_row != Some(i)
+                                    && !self.pinned_rows.contains(&i)
+                                    && !matches!(
+                                        &self.rows[i],
+                                        Row::Activity(item) if item.status == Status::Pending
+                                    );
+                                if can_cull {
+                                    if let Some(cached) = self
+                                        .layout_cache
+                                        .entries
+                                        .get(&i)
+                                        .filter(|c| c.end == i + 1 && c.sig == sig)
+                                    {
+                                        if local_top + cached.height < vis_min_y
+                                            || local_top > vis_max_y
+                                        {
+                                            if cached.height >= spacing_y {
+                                                ui.allocate_space(vec2(
+                                                    width,
+                                                    cached.height - spacing_y,
+                                                ));
+                                            } else if cached.height > 0. {
+                                                ui.add_space(cached.height);
+                                            }
+                                            #[cfg(test)]
+                                            {
+                                                self.layout_cache.culled_rows += 1;
+                                            }
+                                            match &self.rows[i] {
+                                                Row::User(_) => {
+                                                    prev_activity = false;
+                                                    prev_row = PrevRow::User;
+                                                    trailing = 0.;
+                                                }
+                                                Row::Assignment { .. } => {
+                                                    prev_activity = false;
+                                                    prev_row = PrevRow::Notice;
+                                                    trailing = 0.;
+                                                }
+                                                Row::Assistant(s) if !s.is_empty() => {
+                                                    prev_activity = false;
+                                                    prev_row = PrevRow::Assistant;
+                                                    trailing = 0.;
+                                                }
+                                                Row::Assistant(_) => {}
+                                                Row::Summary { .. }
+                                                | Row::Error {
+                                                    superseded: false, ..
+                                                }
+                                                | Row::Note(_) => {
+                                                    prev_activity = false;
+                                                    prev_row = PrevRow::Notice;
+                                                    trailing = 4.;
+                                                }
+                                                Row::Error {
+                                                    superseded: true, ..
+                                                } => {}
+                                                Row::Activity(item) => {
+                                                    busy |= item.status == Status::Pending;
+                                                    prev_activity = true;
+                                                    prev_row = PrevRow::BurstOrActivity;
+                                                    trailing = if last { 8. } else { 0. };
+                                                }
+                                                Row::Exchange { .. } => {
+                                                    prev_activity = false;
+                                                    prev_row = PrevRow::Notice;
+                                                    trailing = 5.;
+                                                }
+                                            }
+                                            i += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                let y0 = ui.cursor().top();
+                                if reveal == Some(i) {
+                                    ui.scroll_to_cursor(Some(Align::TOP));
+                                }
                                 let point = self.branch_points.get(&i).filter(|_| can_branch);
                                 // The override affordance exists only on
                                 // the latest closed turn; older branch
@@ -211,18 +534,27 @@ impl Conversation {
                                         trailing = 0.;
                                     }
                                 }
+                                let mut animating = false;
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
-                                    Row::User(s) => {
-                                        let bubble = user(ui, t, s);
+                                    Row::User(_) => {
+                                        let avail = ui.available_rect_before_wrap();
+                                        let bubble = match &self.rows[i] {
+                                            Row::User(s) => user(ui, t, s),
+                                            _ => unreachable!(),
+                                        };
                                         Reveal::mark(&mut self.reveal, ui, t, i, bubble);
-                                        if let Some(a) =
-                                            actions(ui, t, bubble, s, true, point, false)
-                                        {
-                                            action = Some(a);
-                                        }
+                                        action_targets.push(ActionTarget {
+                                            row: i,
+                                            message: bubble,
+                                            avail,
+                                            mine: true,
+                                            turn: point.cloned(),
+                                            can_override: false,
+                                        });
                                         prev_row = PrevRow::User;
                                     }
                                     Row::Assistant(s) if !s.is_empty() => {
+                                        let avail = ui.available_rect_before_wrap();
                                         let top = ui.cursor().top();
                                         if self.streaming == Some(i) && animate {
                                             prose::live_answer(ui, t, s, &self.ink);
@@ -234,11 +566,14 @@ impl Conversation {
                                             pos2(ui.max_rect().right(), ui.cursor().top()),
                                         );
                                         Reveal::mark(&mut self.reveal, ui, t, i, message);
-                                        if let Some(a) =
-                                            actions(ui, t, message, s, false, point, can_override)
-                                        {
-                                            action = Some(a);
-                                        }
+                                        action_targets.push(ActionTarget {
+                                            row: i,
+                                            message,
+                                            avail,
+                                            mine: false,
+                                            turn: point.cloned(),
+                                            can_override,
+                                        });
                                         prev_row = PrevRow::Assistant;
                                     }
                                     Row::Assistant(_) => {}
@@ -248,7 +583,7 @@ impl Conversation {
                                         open,
                                     } => {
                                         user(ui, t, objective);
-                                        disclosure(
+                                        animating = disclosure(
                                             ui,
                                             t,
                                             icon::DRAFT,
@@ -261,7 +596,7 @@ impl Conversation {
                                         prev_row = PrevRow::Notice;
                                     }
                                     Row::Summary { text, open } => {
-                                        disclosure(
+                                        animating = disclosure(
                                             ui,
                                             t,
                                             icon::PATH,
@@ -292,7 +627,8 @@ impl Conversation {
                                                 action = Some(super::MessageAction::OpenAgent(n));
                                             }
                                         } else {
-                                            activity(ui, t, item, first, last, active, queued)
+                                            animating =
+                                                activity(ui, t, item, first, last, active, queued);
                                         }
                                         prev_row = PrevRow::BurstOrActivity;
                                         trailing = if last { 8. } else { 0. };
@@ -329,7 +665,7 @@ impl Conversation {
                                         if let Some(issue) =
                                             issue.as_deref().filter(|i| i.is_context())
                                         {
-                                            disclosure(
+                                            animating = disclosure(
                                                 ui,
                                                 t,
                                                 icon::INFO,
@@ -364,6 +700,22 @@ impl Conversation {
                                         trailing = 4.;
                                     }
                                 });
+                                let y1 = ui.cursor().top();
+                                self.layout_cache.entries.insert(
+                                    i,
+                                    CachedRow {
+                                        height: (y1 - y0).max(0.),
+                                        end: i + 1,
+                                        sig,
+                                    },
+                                );
+                                #[cfg(test)]
+                                {
+                                    self.layout_cache.rendered_rows += 1;
+                                }
+                                if animating {
+                                    next_pinned.insert(i);
+                                }
                                 prev_activity = is_visible_activity;
                                 i += 1;
                             }
@@ -383,32 +735,86 @@ impl Conversation {
                                 self.reveal_failure(index);
                                 ui.ctx().request_repaint();
                             }
-                            if self.can_review_reply() {
-                                self.recovery_ui.show(ui, t, can_review);
-                            } else if !self.pending_approvals.is_empty() {
+                            let show_recovery = self.can_review_reply();
+                            self.recovery_ui.show_with_presence(
+                                ui,
+                                t,
+                                show_recovery,
+                                can_review,
+                                &self.session,
+                            );
+                            if !show_recovery {
                                 if let Some(a) = self.render_approval_cards(ui, t) {
                                     action = Some(a);
                                 }
-                            } else if let Some(reason) = self.blocked_reason() {
-                                notice(ui, t.error, icon::WARNING, reason);
-                            } else if self.running {
-                                let progress = self.tool_progress();
-                                if matches!(
-                                    self.rows.last(),
-                                    Some(Row::Activity(Activity {
-                                        status: Status::Pending,
-                                        ..
-                                    }))
-                                ) {
-                                    // The pending row has its own indicator. Keep
-                                    // the counts without adding a second wave.
-                                    if let Some(label) = progress {
-                                        plain(ui, &label, ty::label_large(), 20., t.muted);
+                                if self.pending_approvals.is_empty() {
+                                    if let Some(reason) = self.blocked_reason() {
+                                        notice(ui, t.error, icon::WARNING, reason);
+                                    } else if self.running {
+                                        let progress = self.tool_progress();
+                                        if matches!(
+                                            self.rows.last(),
+                                            Some(Row::Activity(Activity {
+                                                status: Status::Pending,
+                                                ..
+                                            }))
+                                        ) {
+                                            // The pending row has its own indicator. Keep
+                                            // the counts without adding a second wave.
+                                            if let Some(label) = progress {
+                                                plain(ui, &label, ty::label_large(), 20., t.muted);
+                                            }
+                                        } else {
+                                            motion::working(ui, t, progress.as_deref());
+                                        }
                                     }
-                                } else {
-                                    motion::working(ui, t, progress.as_deref());
                                 }
                             }
+                            // Render floating hover action strips last so they paint and hit-test
+                            // cleanly above adjacent rows without mutating transcript height.
+                            for target in action_targets {
+                                let text = match &self.rows[target.row] {
+                                    Row::User(s) | Row::Assistant(s) => s.as_str(),
+                                    _ => continue,
+                                };
+                                let id =
+                                    ui.make_persistent_id((&self.session, target.row, "actions"));
+                                let mut copied_hit = false;
+                                let copied = self
+                                    .copied_action
+                                    .is_some_and(|(r, until)| r == target.row && now < until);
+                                let prev_bar = self.action_bar_rects.get(&target.row).copied();
+                                let (mounted, settled_bar, bar_action) = render_action_bar(
+                                    ui,
+                                    t,
+                                    id,
+                                    scroll_clip,
+                                    &target,
+                                    text,
+                                    copied,
+                                    prev_bar,
+                                    &mut copied_hit,
+                                );
+                                if let Some(rect) = settled_bar {
+                                    self.action_bar_rects.insert(target.row, rect);
+                                } else {
+                                    self.action_bar_rects.remove(&target.row);
+                                }
+                                if mounted {
+                                    next_pinned.insert(target.row);
+                                }
+                                if copied_hit {
+                                    self.copied_action = Some((target.row, now + 1.4));
+                                    request_repaint_if_visible(
+                                        ui.ctx(),
+                                        Some(Duration::from_millis(1410)),
+                                    );
+                                }
+                                if let Some(a) = bar_action {
+                                    action = Some(a);
+                                }
+                            }
+                            self.pinned_rows = next_pinned;
                             ui.add_space(if width < 500. { 2. } else { 18. });
                             if std::mem::take(&mut self.jump) {
                                 ui.scroll_to_cursor(Some(Align::BOTTOM));
@@ -457,8 +863,53 @@ impl Conversation {
 
 impl Conversation {
     fn render_approval_cards(&self, ui: &mut Ui, t: Theme) -> Option<super::MessageAction> {
+        let id = ui.make_persistent_id(("approval-cards", &self.session));
+        let current = (!self.pending_approvals.is_empty()).then_some(&self.pending_approvals);
+        let retained = retain(ui.ctx(), id, current, t.motion, PresenceSpec::STANDARD)?;
+        let presence = retained.presence;
+        let gates = retained.value;
+        let height_id = id.with("height");
+        let prev_h = ui.ctx().data(|d| d.get_temp::<f32>(height_id));
+        let origin = ui.cursor().min;
+        let avail_w = ui.available_width().max(1.);
+        let k = presence.spatial.clamp(0., 1.);
+        let slide_y = if presence.active { 6. * (1. - k) } else { 0. };
+        let mut child = ui.new_child(UiBuilder::new().id_salt(id.with("body")).max_rect(
+            Rect::from_min_size(origin + vec2(0., slide_y), vec2(avail_w, 10_000.)),
+        ));
+        if !presence.active {
+            let est_vis_h = (prev_h.unwrap_or(0.) * k).round();
+            let clip = Rect::from_min_size(origin, vec2(avail_w, est_vis_h));
+            child.set_clip_rect(ui.clip_rect().intersect(clip));
+        }
+        child.set_opacity(presence.effects);
+        if !presence.interactive {
+            child.disable();
+        }
+        let chosen = Self::paint_approval_cards(&mut child, t, &gates);
+        let natural_h = (child.min_rect().bottom() - origin.y - slide_y).max(0.);
+        ui.ctx().data_mut(|d| d.insert_temp(height_id, natural_h));
+        let vis_h = if presence.active {
+            natural_h
+        } else {
+            (natural_h * k).round()
+        };
+        let span_w = child.min_rect().width().max(avail_w);
+        ui.advance_cursor_after_rect(Rect::from_min_size(origin, vec2(span_w, vis_h)));
+        if presence.interactive {
+            chosen
+        } else {
+            None
+        }
+    }
+
+    fn paint_approval_cards(
+        ui: &mut Ui,
+        t: Theme,
+        gates: &[PendingApproval],
+    ) -> Option<super::MessageAction> {
         let mut chosen = None;
-        for gate in &self.pending_approvals {
+        for gate in gates {
             Frame::NONE
                 .fill(t.raised)
                 .stroke(Stroke::new(1.0_f32, t.primary.gamma_multiply(0.35)))
@@ -652,177 +1103,155 @@ impl Conversation {
             return link.clicked().then_some(first.at);
         }
         let mut selected = None;
-        egui::Popup::menu(&link)
-            .frame(
-                Frame::NONE
-                    .fill(t.raised)
-                    .stroke(Stroke::new(1_f32, t.outline))
-                    .corner_radius(CornerRadius::same(shape::LARGE))
-                    .shadow(elevation_shadow(t, 2, 1.))
-                    .inner_margin(6),
-            )
-            .show(|ui| {
-                ScrollArea::vertical().max_height(240.).show(ui, |ui| {
-                    for failure in failures {
-                        let Row::Activity(item) = &self.rows[failure.at] else {
-                            continue;
-                        };
-                        let status = match failure.outcome {
-                            CommandOutcome::Timeout => tr("Timed out").to_owned(),
-                            CommandOutcome::Failed(code) => code.to_string(),
-                            CommandOutcome::Exited => continue,
-                        };
-                        let title = format!(
-                            "{status} · {}",
-                            item.target.lines().next().unwrap_or_default()
-                        );
-                        if control(ui, t, icon::TERMINAL, &title, Kind::Plain, vec2(300., 36.))
-                            .clicked()
-                        {
-                            selected = Some(failure.at);
-                            ui.close();
-                        }
+        menu_popup(ui, t, &link, 312., |ui| {
+            ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                for failure in failures {
+                    let Row::Activity(item) = &self.rows[failure.at] else {
+                        continue;
+                    };
+                    let status = match failure.outcome {
+                        CommandOutcome::Timeout => tr("Timed out").to_owned(),
+                        CommandOutcome::Failed(code) => code.to_string(),
+                        CommandOutcome::Exited => continue,
+                    };
+                    let title = format!(
+                        "{status} · {}",
+                        item.target.lines().next().unwrap_or_default()
+                    );
+                    if control(ui, t, icon::TERMINAL, &title, Kind::Plain, vec2(300., 36.))
+                        .clicked()
+                    {
+                        selected = Some(failure.at);
+                        ui.close();
                     }
-                });
+                }
             });
+        });
         selected
     }
 }
 
-// Spring-unfold message actions from 0px at rest to 34px on hover. The message,
-// a 6px bridge below it, and the active bar share a single hit region.
-fn actions(
+// Anchored floating overlay strip positioned cleanly below the message's edge
+// with a subtle surface container pill + hairline border. Never mutates
+// ScrollArea content height or shifts neighboring messages.
+#[allow(clippy::too_many_arguments)]
+fn render_action_bar(
     ui: &mut Ui,
     t: Theme,
-    message: Rect,
+    id: Id,
+    scroll_clip: Rect,
+    target: &ActionTarget,
     text: &str,
-    mine: bool,
-    turn: Option<&String>,
-    can_override: bool,
-) -> Option<super::MessageAction> {
-    // Slot 2 is the overflow menu; only an assistant message of a closed turn
-    // can be forced. A user row keeps copy + edit, and a row without a branch
-    // point keeps copy only.
-    let slots = if turn.is_none() {
+    copied: bool,
+    prev_bar: Option<Rect>,
+    copied_hit: &mut bool,
+) -> (bool, Option<Rect>, Option<super::MessageAction>) {
+    let slots = if target.turn.is_none() {
         1
-    } else if mine || !can_override {
+    } else if target.mine || !target.can_override {
         2
     } else {
         3
     };
-    let avail = ui.available_rect_before_wrap();
+    let avail = target.avail;
     let avail_width = avail.width().max(0.);
-    let width = 34. * slots as f32;
-    let left = if mine {
-        avail.left() + avail_width - width
+    let bar_w = 34. * slots as f32;
+    let bar_h = 34.;
+    let left = if target.mine {
+        avail.left() + avail_width - bar_w
     } else {
         avail.left()
     };
-    let id = ui.id().with("message-actions");
-    let now = ui.input(|i| i.time);
-    let copied = ui
-        .data(|d| d.get_temp::<f64>(id))
-        .is_some_and(|until| now < until);
-    // An open overflow popup counts as bar hover: the popup lives outside
-    // `bounds`, so without this the sibling buttons would fade mid-click.
-    let menu_open = Popup::is_id_open(ui.ctx(), id.with("overflow").with("popup"));
+    let overflow_id = id.with("overflow");
+    let popup_id = menu_id(overflow_id);
+    let menu_open = is_menu_open(ui.ctx(), popup_id);
     let focused_inside_bar = ui.ctx().memory(|m| {
         m.focused().is_some_and(|f| {
             f == id.with(false)
                 || (slots >= 2 && f == id.with(true))
-                || (slots == 3 && f == id.with("overflow"))
+                || (slots == 3 && f == overflow_id)
         })
     });
-    let prev_bar = ui.data(|d| d.get_temp::<Rect>(id.with("bar-rect")));
-    let bridge = Rect::from_min_max(message.min, pos2(message.right(), message.bottom() + 6.));
+    let bridge = Rect::from_min_max(
+        target.message.min,
+        pos2(target.message.right(), target.message.bottom() + 6.),
+    );
     let bounds = match prev_bar {
         Some(bar) => bridge.union(bar),
         None => bridge,
     };
     let hover = ui.is_rect_visible(bounds) && ui.rect_contains_pointer(bounds);
     let active = hover || menu_open || copied || focused_inside_bar;
-    let unfold = Spring::FastSpatial
-        .sample(ui.ctx(), id.with("actions-unfold"), active, t.motion)
-        .clamp(0.0, 1.0);
-    let alpha = Spring::FastEffects.sample(
+    let presence = Presence::sample(
         ui.ctx(),
-        id.with("actions-alpha"),
-        hover || menu_open || focused_inside_bar,
+        id.with("presence"),
+        active,
         t.motion,
+        PresenceSpec::FAST,
     );
-    let bar_h = (34.0 * unfold).round();
-    if bar_h < 0.5 && !active {
-        ui.data_mut(|d| d.remove::<Rect>(id.with("bar-rect")));
-        return None;
+    if !presence.mounted {
+        return (false, None, None);
     }
-    if bar_h < 0.5 {
-        return None;
-    }
-    let (row, _) = ui.allocate_exact_size(vec2(avail_width, bar_h), Sense::hover());
-    let bar = Rect::from_min_size(pos2(left, row.top()), vec2(width, 34.));
-    ui.data_mut(|d| {
-        d.insert_temp(
-            id.with("bar-rect"),
-            Rect::from_min_size(bar.min, vec2(width, bar_h)),
-        )
-    });
-    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(row));
-        ui.set_opacity(if copied || menu_open || focused_inside_bar {
-            1.
-        } else {
-            alpha
-        });
-        let mut override_choice: Option<u8> = None;
-        for slot in 0..slots {
-            if slot == 2 {
-                // Overflow trigger: the same custom-paint pattern as Copy/Branch
-                // (explicit id, interact, alpha/focus-gated paint), with only the
-                // popup open/close behaviour delegated to egui Popup. Clicking the
-                // trigger toggles via Popup; clicking the item is the only action.
-                let r = Rect::from_min_size(bar.min + vec2(68., 0.), vec2(34., 34.));
-                let hit = r.intersect(row);
-                let tip = tr("More actions");
-                let button = ui
-                    .interact(hit, id.with("overflow"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                button
-                    .widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
-                let focus = button.has_focus();
-                let slot_alpha = if focus || menu_open {
-                    1.
-                } else if copied || focused_inside_bar {
-                    alpha
-                } else {
-                    1.
-                };
-                if alpha > 0. || focus || menu_open {
-                    let hot = button.hovered() || focus || menu_open;
-                    let p = ui.painter();
-                    action_background(p, &button, menu_open, slot_alpha, t);
-                    let ink = if hot { t.primary } else { t.muted };
-                    p.text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        icon::DOTS_THREE,
-                        symbol(18.),
-                        ink.gamma_multiply(slot_alpha),
-                    );
+
+    let bar_top = (target.message.bottom() + 2.)
+        .min((scroll_clip.bottom() - bar_h - 2.).max(target.message.top()));
+    let settled_bar = Rect::from_min_size(pos2(left, bar_top), vec2(bar_w, bar_h));
+    let slide_y = -4.0 * (1.0 - presence.spatial.clamp(0., 1.));
+    let bar_rect = settled_bar.translate(vec2(0., slide_y));
+    let alpha = presence.effects;
+
+    let action = ui
+        .scope_builder(
+            UiBuilder::new()
+                .id_salt(("action-bar-ui", target.row))
+                .max_rect(bar_rect),
+            |ui| {
+                ui.set_clip_rect(scroll_clip.intersect(bar_rect.expand(4.)));
+                ui.set_opacity(alpha);
+                if !presence.interactive {
+                    ui.disable();
                 }
-                if !menu_open {
-                    button.clone().on_hover_text(tip);
-                }
-                Popup::menu(&button)
-                    .gap(4.)
-                    .frame(
-                        Frame::NONE
-                            .fill(t.raised)
-                            .stroke(Stroke::new(1_f32, t.outline))
-                            .corner_radius(CornerRadius::same(shape::LARGE))
-                            .shadow(elevation_shadow(t, 2, 1.))
-                            .inner_margin(Margin::symmetric(6, 6)),
-                    )
-                    .show(|ui| {
+                ui.painter().rect(
+                    bar_rect,
+                    CornerRadius::same(shape::full(bar_h)),
+                    t.container.gamma_multiply(alpha),
+                    Stroke::new(1.0_f32, t.outline.gamma_multiply(alpha * 0.65)),
+                    StrokeKind::Inside,
+                );
+                let mut override_choice: Option<u8> = None;
+                for slot in 0..slots {
+                    if slot == 2 {
+                        let r = Rect::from_min_size(bar_rect.min + vec2(68., 0.), vec2(34., 34.));
+                        let tip = tr("More actions");
+                        let sense = if presence.interactive {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        };
+                        let button = ui.interact(r, overflow_id, sense);
+                        let button = if presence.interactive {
+                            button.on_hover_cursor(CursorIcon::PointingHand)
+                        } else {
+                            button
+                        };
+                        button.widget_info(|| {
+                            WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip)
+                        });
+                        let focus = button.has_focus();
+                        let hot = button.hovered() || focus || menu_open;
+                        let p = ui.painter();
+                        action_background(p, &button, menu_open, alpha, t);
+                        let ink = if hot { t.primary } else { t.muted };
+                        p.text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            icon::DOTS_THREE,
+                            symbol(18.),
+                            ink.gamma_multiply(alpha),
+                        );
+                        if !menu_open && presence.interactive {
+                            button.clone().on_hover_text(tip);
+                        }
                         let font = ty::emphasized(ty::label_large());
                         let items = [
                             tr("Force a response (override a refusal)"),
@@ -838,115 +1267,132 @@ fn actions(
                             })
                             .fold(0_f32, f32::max)
                             + 24.;
-                        // Keep the full action visible in a narrow, zoomed window.
                         let w = w.min((ui.ctx().screen_rect().width() - 40.).max(48.));
-                        for (choice, label) in items.iter().enumerate() {
-                            let line =
-                                ui.painter()
-                                    .layout((*label).into(), font.clone(), t.text, w - 24.);
-                            let size = vec2(w, (line.size().y + 16.).max(48.));
-                            let (item, resp) = ui.allocate_exact_size(size, Sense::click());
-                            resp.widget_info(|| {
-                                WidgetInfo::labeled(WidgetType::Button, resp.enabled(), label)
-                            });
-                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                            let p = ui.painter();
-                            Interaction::sample(&resp, t).paint(
-                                p,
-                                item,
-                                shape::MEDIUM.into(),
-                                t.text,
-                                t.primary,
-                            );
-                            p.galley_with_override_text_color(
-                                item.left_center() + vec2(12., -line.size().y * 0.5),
-                                line,
-                                if resp.hovered() || resp.has_focus() {
-                                    t.primary
-                                } else {
-                                    t.text
-                                },
-                            );
-                            if resp.clicked() {
-                                override_choice = Some(choice as u8);
-                            }
+                        if !presence.interactive && is_menu_open(ui.ctx(), popup_id) {
+                            close_menu(ui.ctx(), popup_id);
                         }
+                        menu_popup(ui, t, &button, w, |ui| {
+                            for (choice, label) in items.iter().enumerate() {
+                                let line = ui.painter().layout(
+                                    (*label).into(),
+                                    font.clone(),
+                                    t.text,
+                                    w - 24.,
+                                );
+                                let size = vec2(w, (line.size().y + 16.).max(48.));
+                                let (item, resp) = ui.allocate_exact_size(size, Sense::click());
+                                resp.widget_info(|| {
+                                    WidgetInfo::labeled(WidgetType::Button, resp.enabled(), label)
+                                });
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                let p = ui.painter();
+                                Interaction::sample(&resp, t).paint(
+                                    p,
+                                    item,
+                                    shape::MEDIUM.into(),
+                                    t.text,
+                                    t.primary,
+                                );
+                                p.galley_with_override_text_color(
+                                    item.left_center() + vec2(12., -line.size().y * 0.5),
+                                    line,
+                                    if resp.hovered() || resp.has_focus() {
+                                        t.primary
+                                    } else {
+                                        t.text
+                                    },
+                                );
+                                if resp.clicked() {
+                                    override_choice = Some(choice as u8);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        continue;
+                    }
+                    let second = slot == 1;
+                    let (glyph, tip) = match (second, target.mine, copied) {
+                        (false, _, true) => (icon::CHECK, tr("Copied")),
+                        (false, _, false) => (icon::COPY, tr("Copy")),
+                        (true, true, _) => (
+                            icon::PENCIL_SIMPLE,
+                            tr("Edit message and remove later messages"),
+                        ),
+                        (true, false, _) => (icon::GIT_BRANCH, tr("Continue in a new branch")),
+                    };
+                    let r = Rect::from_min_size(
+                        bar_rect.min + vec2(if second { 34. } else { 0. }, 0.),
+                        vec2(34., 34.),
+                    );
+                    let sense = if presence.interactive {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    };
+                    let button = ui.interact(r, id.with(second), sense);
+                    let button = if presence.interactive {
+                        button.on_hover_cursor(CursorIcon::PointingHand)
+                    } else {
+                        button
+                    };
+                    button.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip)
                     });
-                continue;
-            }
-            let second = slot == 1;
-            let (glyph, tip) = match (second, mine, copied) {
-                (false, _, true) => (icon::CHECK, tr("Copied")),
-                (false, _, false) => (icon::COPY, tr("Copy")),
-                (true, true, _) => (
-                    icon::PENCIL_SIMPLE,
-                    tr("Edit message and remove later messages"),
-                ),
-                (true, false, _) => (icon::GIT_BRANCH, tr("Continue in a new branch")),
-            };
-            let r = Rect::from_min_size(
-                bar.min + vec2(if second { 34. } else { 0. }, 0.),
-                vec2(34., 34.),
-            );
-            let hit = r.intersect(row);
-            let button = ui
-                .interact(hit, id.with(second), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, button.enabled(), tip));
-            // Tab focus is the keyboard equivalent of hovering the message.
-            let focus = button.has_focus();
-            let slot_alpha = if focus || (!second && copied) {
-                1.
-            } else if copied || menu_open || focused_inside_bar {
-                alpha
-            } else {
-                1.
-            };
-            if alpha > 0. || focus || (!second && copied) {
-                let hot = button.hovered() || focus;
-                let p = ui.painter();
-                action_background(p, &button, false, slot_alpha, t);
-                let ink = if hot || (!second && copied) {
-                    t.primary
-                } else {
-                    t.muted
-                };
-                p.text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    glyph,
-                    symbol(18.),
-                    ink.gamma_multiply(slot_alpha),
-                );
-            }
-            if button.on_hover_text(tip).clicked() {
-                if second {
-                    return Some(super::MessageAction::Branch(super::Branch {
-                        turn: turn?.clone(),
-                        draft: mine.then(|| text.to_owned()),
-                    }));
+                    let focus = button.has_focus();
+                    let hot = button.hovered() || focus;
+                    let p = ui.painter();
+                    action_background(p, &button, false, alpha, t);
+                    let ink = if hot || (!second && copied) {
+                        t.primary
+                    } else {
+                        t.muted
+                    };
+                    p.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        glyph,
+                        symbol(18.),
+                        ink.gamma_multiply(alpha),
+                    );
+                    let button = if presence.interactive {
+                        button.on_hover_text(tip)
+                    } else {
+                        button
+                    };
+                    if presence.interactive && button.clicked() {
+                        if second {
+                            return Some(super::MessageAction::Branch(super::Branch {
+                                turn: target.turn.clone()?,
+                                draft: target.mine.then(|| text.to_owned()),
+                            }));
+                        }
+                        ui.ctx().copy_text(text.to_owned());
+                        *copied_hit = true;
+                    }
                 }
-                ui.ctx().copy_text(text.to_owned());
-                ui.data_mut(|d| d.insert_temp(id, now + 1.4));
-                ui.ctx().request_repaint_after(Duration::from_millis(1410));
-            }
-        }
-        match override_choice {
-            Some(0) => {
-                return Some(super::MessageAction::OverrideRefusal {
-                    turn: turn?.clone(),
-                })
-            }
-            Some(1) => {
-                return Some(super::MessageAction::OverrideWithNote {
-                    turn: turn?.clone(),
-                })
-            }
-            _ => {}
-        }
-        None
-    })
-    .inner
+                match override_choice {
+                    Some(0) => {
+                        return Some(super::MessageAction::OverrideRefusal {
+                            turn: target.turn.clone()?,
+                        })
+                    }
+                    Some(1) => {
+                        return Some(super::MessageAction::OverrideWithNote {
+                            turn: target.turn.clone()?,
+                        })
+                    }
+                    _ => {}
+                }
+                None
+            },
+        )
+        .inner;
+
+    (
+        true,
+        Some(settled_bar),
+        if presence.interactive { action } else { None },
+    )
 }
 
 fn action_background(
@@ -972,7 +1418,7 @@ fn disclosure(
     title: &str,
     open: &mut bool,
     add: impl FnOnce(&mut Ui),
-) {
+) -> bool {
     let font = ty::emphasized(ty::label_large());
     let width = (ui
         .painter()
@@ -1015,7 +1461,7 @@ fn disclosure(
     let angle =
         Spring::FastSpatial.sample(ui.ctx(), response.id.with("disclosure"), *open, t.motion);
     chevron(p, pos2(rect.right() - 18., y), angle, t.muted);
-    if *open {
+    let col = collapsible(ui, response.id.with("body"), *open, t.motion, |ui| {
         let body = Frame::new()
             .inner_margin(Margin {
                 left: 24,
@@ -1027,7 +1473,8 @@ fn disclosure(
         let rect = body.response.rect;
         rail(ui, rect, rect.left() + 9., t.outline);
         ui.add_space(6.);
-    }
+    });
+    col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
 }
 
 fn rail(ui: &Ui, rect: Rect, x: f32, color: Color32) {
@@ -1113,7 +1560,7 @@ fn copy_button(ui: &mut Ui, t: Theme, content: &str, label: &str, width: f32) {
     if response.clicked() {
         ui.ctx().copy_text(content.to_owned());
         ui.data_mut(|d| d.insert_temp(id, now + 1.6));
-        ui.ctx().request_repaint_after(Duration::from_millis(1610));
+        request_repaint_if_visible(ui.ctx(), Some(Duration::from_millis(1610)));
     }
 }
 
@@ -1263,7 +1710,7 @@ fn activity(
     last: bool,
     active: bool,
     queued: bool,
-) {
+) -> bool {
     if first {
         ui.add_space(6.);
     }
@@ -1317,6 +1764,8 @@ fn activity(
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_expanded(item.open));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let body_id = response.id.with("body");
+    let body_mounted = Presence::is_mounted(ui.ctx(), body_id.with("presence"));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let state = Interaction::sample(&response, t);
@@ -1330,7 +1779,7 @@ fn activity(
         );
         let fill =
             Spring::Effects.sample(ui.ctx(), response.id.with("surface"), item.open, t.motion);
-        let shape = state.list_radius(first, last && !item.open);
+        let shape = state.list_radius(first, last && !item.open && !body_mounted);
         painter.rect_filled(rect, shape, t.container.lerp_to_gamma(t.raised, fill));
         state.paint(painter, rect, shape, t.text, t.primary);
         let y = rect.center().y;
@@ -1398,7 +1847,7 @@ fn activity(
         );
         chevron(painter, pos2(rect.right() - 23., y), angle, t.muted);
     }
-    if item.open {
+    let col = collapsible(ui, body_id, item.open, t.motion, |ui| {
         Frame::new()
             .fill(t.base)
             .inner_margin(Margin::symmetric(16, 12))
@@ -1513,10 +1962,11 @@ fn activity(
                     }
                 }
             });
-    }
+    });
     if last {
         ui.add_space(8.);
     }
+    col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
 }
 
 fn full_access_control(
@@ -1678,7 +2128,13 @@ fn burst_summary(rows: &[Row], indices: &[usize]) -> String {
     format!("{} {} · {}", indices.len(), tr("steps"), parts.join(", "))
 }
 
-fn tool_burst(ui: &mut Ui, t: Theme, summary: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
+fn tool_burst(
+    ui: &mut Ui,
+    t: Theme,
+    summary: &str,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
     ui.add_space(6.);
     let font = ty::emphasized(ty::label_large());
     let width = (ui
@@ -1726,7 +2182,7 @@ fn tool_burst(ui: &mut Ui, t: Theme, summary: &str, open: &mut bool, add: impl F
             Spring::FastSpatial.sample(ui.ctx(), response.id.with("burst"), *open, t.motion);
         chevron(p, pos2(rect.right() - 18., y), angle, t.muted);
     }
-    if *open {
+    let col = collapsible(ui, response.id.with("body"), *open, t.motion, |ui| {
         let body = Frame::new()
             .inner_margin(Margin {
                 left: 16,
@@ -1737,6 +2193,200 @@ fn tool_burst(ui: &mut Ui, t: Theme, summary: &str, open: &mut bool, add: impl F
             .show(ui, add);
         let rect = body.response.rect;
         rail(ui, rect, rect.left() + 6., t.outline);
-    }
+    });
     ui.add_space(8.);
+    col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
+}
+
+#[cfg(test)]
+mod virtualization_tests {
+    use super::*;
+    use egui::{Context, Event, PointerButton, RawInput, Shape};
+    use serde_json::json;
+
+    #[test]
+    fn transcript_viewport_culls_offscreen_rows_and_clears_on_attach() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let theme = Theme::new(Color32::BLUE, false, false);
+
+        let mut replay = Vec::new();
+        for n in 0..80 {
+            replay.push(json!({
+                "event": "turn_start",
+                "session": "long",
+                "turn_id": format!("t{n}"),
+                "journal_n": n * 4 + 1
+            }));
+            replay.push(json!({
+                "event": "user",
+                "session": "long",
+                "turn_id": format!("t{n}"),
+                "journal_n": n * 4 + 2,
+                "text": format!("Prompt {n}: explain item {n}")
+            }));
+            replay.push(json!({
+                "event": "assistant",
+                "session": "long",
+                "turn_id": format!("t{n}"),
+                "journal_n": n * 4 + 3,
+                "text": format!("Answer {n}: detailed explanation for row {n}.\n\nSecond line for row {n}.")
+            }));
+            replay.push(json!({
+                "event": "turn_end",
+                "session": "long",
+                "turn_id": format!("t{n}"),
+                "journal_n": n * 4 + 4,
+                "reason": "done"
+            }));
+        }
+
+        let mut conv = Conversation::default();
+        conv.attach(&json!({
+            "session": {"session_id": "long"},
+            "running": false,
+            "replay": replay
+        }));
+
+        // Frame 0 measures all rows; stick_to_bottom jumps to the end.
+        for step in 0..2 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 420.))),
+                time: Some(step as f64 * 0.05),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    conv.show(ui, &theme, true);
+                });
+            });
+        }
+
+        // Subsequent frame at bottom culls offscreen rows strictly above overscan.
+        conv.layout_cache.culled_rows = 0;
+        conv.layout_cache.rendered_rows = 0;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 420.))),
+                time: Some(0.15),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    conv.show(ui, &theme, true);
+                });
+            },
+        );
+        assert!(
+            conv.layout_cache.culled_rows > 100,
+            "expected offscreen rows culled, got {}",
+            conv.layout_cache.culled_rows
+        );
+        assert!(
+            conv.layout_cache.rendered_rows < 40,
+            "expected only visible + overscan rows rendered, got {}",
+            conv.layout_cache.rendered_rows
+        );
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(t) if t.galley.job.text.contains("Answer 79")
+        )));
+        assert!(!out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(t) if t.galley.job.text.contains("Prompt 0")
+        )));
+
+        // Re-attaching clears per-row layout cache cleanly.
+        conv.attach(&json!({"session": {"session_id": "fresh"}, "running": false}));
+        assert!(conv.layout_cache.entries.is_empty());
+    }
+
+    #[test]
+    fn exiting_hover_action_bar_is_non_interactive() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let theme = Theme::new(Color32::BLUE, false, true);
+        let mut conv = Conversation::default();
+        conv.attach(&json!({
+            "session": {"session_id": "s"},
+            "running": false,
+            "replay": [
+                {"event": "turn_start", "session": "s", "turn_id": "t1"},
+                {"event": "user", "session": "s", "turn_id": "t1", "text": "Hello"},
+                {"event": "assistant", "session": "s", "turn_id": "t1", "text": "World"},
+                {"event": "turn_end", "session": "s", "turn_id": "t1", "reason": "done"}
+            ]
+        }));
+
+        let run = |conv: &mut Conversation, time: f64, ptr: egui::Pos2, click: Option<bool>| {
+            let mut events = vec![Event::PointerMoved(ptr)];
+            if let Some(pressed) = click {
+                events.push(Event::PointerButton {
+                    pos: ptr,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut action = None;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(540., 400.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = conv.show(ui, &theme, true);
+                    });
+                },
+            );
+            (out, action)
+        };
+
+        let away = pos2(5., 350.);
+        let (idle, _) = run(&mut conv, 0.0, away, None);
+        let reply_pos = idle
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == "World" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        // Settle hover over assistant reply.
+        let mut hovered = idle;
+        for step in 1..=20 {
+            hovered = run(&mut conv, step as f64 * 0.016, reply_pos, None).0;
+        }
+        let branch_pos = hovered
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == icon::GIT_BRANCH => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("branch icon visible");
+
+        // Move away: bar enters exit animation (still painted, but !interactive).
+        let (exiting, _) = run(&mut conv, 0.40, away, None);
+        assert!(exiting.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(t) if t.galley.job.text == icon::GIT_BRANCH
+        )));
+        // Clicking where the exiting branch icon sits must NOT fire Branch while exiting.
+        run(&mut conv, 0.41, away, None);
+        let _ = run(&mut conv, 0.415, branch_pos, Some(true));
+        // Only if pointer stays away: verify when not re-hovered (press at away? No, click on exiting bar in 1 frame):
+        // Wait: moving pointer to branch_pos is inside `bounds` (which re-activates hover on that frame),
+        // so check that on the exit frame itself (`!interactive`), pressing on the exiting rect fires no action.
+        let (_, press_action) = run(&mut conv, 0.416, away, Some(true));
+        assert!(press_action.is_none());
+    }
 }

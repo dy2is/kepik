@@ -8,17 +8,11 @@ use crate::{
         bold, control, elide, icons as ic, motion::Spring, shape, symbol, toggle, type_scale,
         Interaction, Kind, Theme,
     },
+    text::{self, tr},
     Action, Online, Stage, View,
 };
 use egui::*;
-
-fn tr(fr: bool, english: &'static str, french: &'static str) -> &'static str {
-    if fr {
-        french
-    } else {
-        english
-    }
-}
+use kepik_updates::ReleaseChannel;
 
 pub fn show(ctx: &Context, v: &mut View) -> Option<Action> {
     CentralPanel::default()
@@ -56,12 +50,7 @@ pub fn show(ctx: &Context, v: &mut View) -> Option<Action> {
                         .show(ui, |ui| {
                             let t = v.theme;
                             let action = body(ui, v, rect.height());
-                            crate::design::notices(
-                                ui,
-                                t,
-                                tr(v.fr, "Fonts and icons", "Polices et icônes"),
-                                false,
-                            );
+                            crate::design::notices(ui, t, text::fonts_and_icons(v.fr), false);
                             action
                         })
                         .inner
@@ -76,8 +65,8 @@ pub fn show(ctx: &Context, v: &mut View) -> Option<Action> {
         .inner
 }
 
-// Both choices always reserve space for a check, including the inactive one.
-fn pair_width(ui: &Ui, labels: [(&str, &str); 2]) -> f32 {
+// All choices always reserve space for a check, including inactive ones.
+fn group_width<const N: usize>(ui: &Ui, labels: [(&str, &str); N], pad: f32, min_seg: f32) -> f32 {
     let font = type_scale::emphasized(type_scale::label_large());
     let widest = labels
         .into_iter()
@@ -88,27 +77,28 @@ fn pair_width(ui: &Ui, labels: [(&str, &str); 2]) -> f32 {
                 .x
         })
         .fold(0., f32::max);
-    2. * (widest.ceil() + 40.).max(60.) + shape::GAP
+    N as f32 * (widest.ceil() + pad).max(min_seg) + shape::GAP * (N.saturating_sub(1) as f32)
 }
 
-fn segments(
+fn segments<const N: usize>(
     ui: &Ui,
     t: Theme,
     track: Rect,
-    labels: [(&str, &str); 2],
-    selected: &mut bool,
+    labels: [(&str, &str); N],
+    selected: &mut usize,
 ) -> bool {
-    let width = (track.width() - shape::GAP) * 0.5;
+    let gaps = N.saturating_sub(1) as f32;
+    let width = (track.width() - shape::GAP * gaps) / N as f32;
     let id = ui.id().with(labels[0].0);
-    let buttons = [0, 1].map(|i| {
+    let buttons = std::array::from_fn::<_, N, _>(|i| {
         let start = track.min + vec2(i as f32 * (width + shape::GAP), 0.);
         let rect = Rect::from_min_size(start, vec2(width, track.height()));
         ui.interact(rect, id.with(i), Sense::click())
     });
-    // Resolve the group before painting either choice or sending its state to AccessKit.
+    // Resolve the group before painting any choice or sending its state to AccessKit.
     let prior = *selected;
     if let Some(i) = buttons.iter().position(Response::clicked) {
-        *selected = i == 1;
+        *selected = i;
     } else if let Some(i) = buttons.iter().position(Response::has_focus) {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -120,41 +110,38 @@ fn segments(
                 },
             )
         });
-        // A two-choice radio group wraps to its neighbor in either direction.
-        if ui.input_mut(|input| {
-            [
-                Key::ArrowRight,
-                Key::ArrowDown,
-                Key::ArrowLeft,
-                Key::ArrowUp,
-            ]
-            .into_iter()
-            .any(|key| input.consume_key(Modifiers::NONE, key))
-        }) {
-            *selected = i == 0;
-            buttons[1 - i].request_focus();
+        let next = ui.input_mut(|input| {
+            input.consume_key(Modifiers::NONE, Key::ArrowRight)
+                || input.consume_key(Modifiers::NONE, Key::ArrowDown)
+        });
+        let prev = ui.input_mut(|input| {
+            input.consume_key(Modifiers::NONE, Key::ArrowLeft)
+                || input.consume_key(Modifiers::NONE, Key::ArrowUp)
+        });
+        if next || prev {
+            let target = if next { (i + 1) % N } else { (i + N - 1) % N };
+            *selected = target;
+            buttons[target].request_focus();
         }
     }
 
     let p = ui.painter();
     let font = type_scale::emphasized(type_scale::label_large());
+    let group_ids: Vec<_> = buttons.iter().map(|b| b.id.value().into()).collect();
     for (i, b) in buttons.iter().enumerate() {
         let (label, tip) = labels[i];
-        let on = *selected == (i == 1);
+        let on = *selected == i;
         b.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, b.enabled(), on, label));
         ui.ctx().accesskit_node_builder(b.id, |node| {
             node.set_description(tip);
-            node.set_radio_group(vec![
-                buttons[0].id.value().into(),
-                buttons[1].id.value().into(),
-            ]);
+            node.set_radio_group(group_ids.clone());
         });
         if b.gained_focus() {
             b.scroll_to_me(None);
         }
         let state = Interaction::sample(b, t);
         let k = Spring::FastEffects.sample(ui.ctx(), b.id.with("checked"), on, t.motion);
-        let radius = shape::connected(i == 0, i == 1, track.height(), k, state.press);
+        let radius = shape::connected(i == 0, i + 1 == N, track.height(), k, state.press);
         let (fill, ink, focus) = if on {
             (t.accent, t.on_accent, t.on_accent)
         } else {
@@ -166,14 +153,14 @@ fn segments(
         let start = b.rect.center() - galley.size() * 0.5;
         if on {
             p.text(
-                pos2(start.x - 10., b.rect.center().y),
+                pos2(start.x - 7., b.rect.center().y),
                 Align2::CENTER_CENTER,
                 ic::CHECK,
-                symbol(16.),
+                symbol(13.),
                 ink.gamma_multiply(k),
             );
         }
-        p.galley(start + vec2(10. * k, 0.), galley, ink);
+        p.galley(start + vec2(7. * k, 0.), galley, ink);
         b.clone()
             .on_hover_text(tip)
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -185,7 +172,7 @@ fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
     let t = v.theme;
     let bar = Rect::from_min_size(bounds.min, vec2(bounds.width(), 56.));
     let languages = [("EN", "English"), ("FR", "Français")];
-    let width = pair_width(ui, languages).max(110.);
+    let width = group_width(ui, languages, 40., 60.).max(110.);
     let track = Rect::from_center_size(
         bar.right_center() - vec2(116. + width * 0.5, 0.),
         vec2(width, 48.),
@@ -211,8 +198,13 @@ fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
             ui.ctx().send_viewport_cmd(command);
         }
     }
-    segments(ui, t, track, languages, &mut v.fr);
-    let busy = matches!(v.stage, Stage::Working(_) | Stage::Downloading(_));
+    let mut lang_idx = usize::from(v.fr);
+    segments(ui, t, track, languages, &mut lang_idx);
+    v.fr = lang_idx == 1;
+    let busy = matches!(
+        v.stage,
+        Stage::Working(_) | Stage::Downloading(_) | Stage::Uninstalling(_)
+    );
     let controls = Rect::from_center_size(bar.right_center() - vec2(54., 0.), vec2(100., 48.));
     ui.scope_builder(
         UiBuilder::new()
@@ -224,7 +216,7 @@ fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
                 ui,
                 t,
                 ic::MINUS,
-                tr(v.fr, "Minimize", "Réduire"),
+                text::window_minimize(v.fr),
                 Kind::Plain,
                 Vec2::splat(48.),
             )
@@ -237,7 +229,7 @@ fn toolbar(ui: &mut Ui, bounds: Rect, v: &mut View) -> bool {
                     ui,
                     t,
                     ic::X,
-                    tr(v.fr, "Close", "Fermer"),
+                    text::window_close(v.fr),
                     Kind::Plain,
                     Vec2::splat(48.),
                 )
@@ -296,15 +288,33 @@ fn heading(ui: &mut Ui, v: &View) {
             },
         ),
         Incomplete => (tr(fr,"Check the installation files","Vérifiez les fichiers"), &v.info),
+        Error if v.uninstalling => (
+            tr(fr, "Uninstall interrupted", "Désinstallation interrompue"),
+            &v.info,
+        ),
         Error => (
             tr(fr, "Setup interrupted", "Installation interrompue"),
             &v.info,
         ),
+        UninstallConfirm => text::uninstall_confirm_heading(fr),
+        Uninstalling(_) => text::uninstall_working_heading(fr),
+        Uninstalled => {
+            let (done_title, done_details) = text::uninstall_done_heading(fr);
+            (
+                done_title,
+                if v.info.is_empty() {
+                    done_details
+                } else {
+                    &v.info
+                },
+            )
+        }
     };
     let t = v.theme;
     let (glyph, ink) = match v.stage {
-        Current | Finished if v.info.is_empty() => (ic::CHECK_CIRCLE, t.success),
-        Incomplete | Error | Finished => (ic::WARNING_CIRCLE, t.error),
+        Current | Finished | Uninstalled if v.info.is_empty() => (ic::CHECK_CIRCLE, t.success),
+        Incomplete | Error | Finished | Uninstalled => (ic::WARNING_CIRCLE, t.error),
+        UninstallConfirm | Uninstalling(_) => (ic::TRASH, t.error),
         _ => (ic::WINDOWS_LOGO, t.primary),
     };
     ui.horizontal(|ui| {
@@ -336,6 +346,14 @@ fn heading(ui: &mut Ui, v: &View) {
         let units = tr(fr, "MB", "Mo");
         let summary = if matches!(v.stage, Incomplete) {
             tr(fr, "Incomplete package", "Installation incomplète").to_owned()
+        } else if v.uninstalling
+            || matches!(v.stage, UninstallConfirm | Uninstalling(_) | Uninstalled)
+        {
+            if let Some(installed) = &v.installed {
+                format!("{}    ·    {installed}", text::uninstall_badge(fr))
+            } else {
+                text::uninstall_badge(fr).to_owned()
+            }
         } else if matches!(v.stage, Downloading(_)) {
             match &v.online {
                 Online::Ahead(version) | Online::Newer(version) => {
@@ -403,11 +421,18 @@ fn folder_text(p: &Painter, path: &str, font: &FontId, width: f32) -> String {
 fn folder(ui: &mut Ui, v: &View) -> bool {
     let path = v.path.to_string_lossy().replace('/', r"\");
     let t = v.theme;
-    let editable = !matches!(
-        v.stage,
-        Stage::Working(_) | Stage::Downloading(_) | Stage::Finished | Stage::Checking
-    );
-    let label = tr(v.fr, "Installation folder", "Dossier d’installation");
+    let editable = !v.uninstalling
+        && !matches!(
+            v.stage,
+            Stage::Working(_)
+                | Stage::Downloading(_)
+                | Stage::Finished
+                | Stage::Checking
+                | Stage::UninstallConfirm
+                | Stage::Uninstalling(_)
+                | Stage::Uninstalled
+        );
+    let label = text::folder_dialog_title(v.fr);
     let (r, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), 68.),
         if editable {
@@ -416,7 +441,7 @@ fn folder(ui: &mut Ui, v: &View) -> bool {
             Sense::hover()
         },
     );
-    let browse = tr(v.fr, "Choose a folder", "Choisir un dossier");
+    let browse = text::folder_choose(v.fr);
     let b = if editable {
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, browse));
         response.on_hover_cursor(CursorIcon::PointingHand)
@@ -425,7 +450,7 @@ fn folder(ui: &mut Ui, v: &View) -> bool {
     };
     let p = ui.painter();
     let state = Interaction::sample(&b, t);
-    let joined = has_shortcut(v.stage);
+    let joined = has_shortcut(v.stage) || v.stage == Stage::UninstallConfirm;
     let radius = shape::list(true, !joined, state.hover, state.press);
     p.rect_filled(r, radius, t.container);
     ui.ctx().accesskit_node_builder(b.id, |node| {
@@ -486,14 +511,14 @@ fn progress(ui: &mut Ui, v: &View, fraction: f32) {
     };
     let percent = value * 100.;
     let text = format!("{}%", percent.floor() as u32);
-    let label = if matches!(v.stage, Stage::Downloading(_)) {
-        tr(v.fr, "Download progress", "Progression du téléchargement")
-    } else {
-        tr(
+    let label = match v.stage {
+        Stage::Downloading(_) => tr(v.fr, "Download progress", "Progression du téléchargement"),
+        Stage::Uninstalling(_) => text::uninstall_progress(v.fr),
+        _ => tr(
             v.fr,
             "Installation progress",
             "Progression de l’installation",
-        )
+        ),
     };
     response.widget_info(|| {
         let mut info =
@@ -542,20 +567,19 @@ fn progress(ui: &mut Ui, v: &View, fraction: f32) {
 fn releases(ui: &mut Ui, v: &mut View) -> bool {
     let fr = v.fr;
     let t = v.theme;
-    let channel = tr(fr, "GitHub releases", "Versions GitHub");
+    let channel = text::github_releases(fr);
+    let options = text::channel_options(fr);
     let labels = [
-        ("Stable", tr(fr, "Stable releases", "Versions stables")),
-        (
-            "Nightly",
-            tr(fr, "Nightly builds", "Versions de développement"),
-        ),
+        (options[0].1, options[0].2),
+        (options[1].1, options[1].2),
+        (options[2].1, options[2].2),
     ];
     let width = ui.available_width();
-    let pair = pair_width(ui, labels);
+    let group = group_width(ui, labels, 28., 50.);
     let title = ui
         .painter()
         .layout(channel.into(), type_scale::title_medium(), t.text, width);
-    let stacked = title.size().x + 16. + pair > width;
+    let stacked = title.size().x + 16. + group > width;
     let extra = if stacked { title.size().y + 8. } else { 0. };
     let (row, response) = ui.allocate_exact_size(vec2(width, 48. + extra), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, channel));
@@ -570,13 +594,18 @@ fn releases(ui: &mut Ui, v: &mut View) -> bool {
             if stacked {
                 row.left()
             } else {
-                row.right() - pair
+                row.right() - group
             },
             row.top() + extra,
         ),
         row.max,
     );
-    let changed = segments(ui, t, track, labels, &mut v.nightly);
+    let mut selected = options
+        .iter()
+        .position(|(ch, _, _)| *ch == v.channel)
+        .unwrap_or(0);
+    let changed = segments(ui, t, track, labels, &mut selected);
+    v.channel = options[selected].0;
     ui.add_space(shape::GAP);
     // The parent starts the new query after this frame. Never offer the previous
     // channel's download against a newly selected channel.
@@ -586,83 +615,34 @@ fn releases(ui: &mut Ui, v: &mut View) -> bool {
         &v.online
     };
     let (glyph, status, ink) = match online {
-        Online::Checking => (
-            ic::CLOCK,
-            tr(fr, "Checking GitHub…", "Recherche sur GitHub…").to_owned(),
-            t.muted,
-        ),
+        Online::Checking => (ic::CLOCK, text::checking_github(fr).to_owned(), t.muted),
         Online::Offline => (
             ic::CLOUD_SLASH,
-            tr(
-                fr,
-                "Offline. GitHub is unavailable.",
-                "Hors ligne. GitHub est inaccessible.",
-            )
-            .to_owned(),
+            text::offline_github(fr).to_owned(),
             t.muted,
         ),
-        Online::Unknown => (
-            ic::INFO,
-            tr(
-                fr,
-                "Couldn’t check the online version.",
-                "Impossible de vérifier la version en ligne.",
-            )
-            .to_owned(),
-            t.muted,
-        ),
-        Online::Missing => (
-            ic::INFO,
-            tr(
-                fr,
-                "No releases in this channel yet.",
-                "Aucune version publiée pour ce canal.",
-            )
-            .to_owned(),
-            t.muted,
-        ),
+        Online::Unknown => (ic::INFO, text::unknown_online(fr).to_owned(), t.muted),
+        Online::Missing => (ic::INFO, text::missing_release(fr).to_owned(), t.muted),
         Online::Latest(version) => (
             ic::CLOUD_CHECK,
-            format!("{} {version}", tr(fr, "Latest release", "Dernière version")),
+            format!("{} {version}", text::latest_release(fr)),
             t.success,
         ),
-        Online::Ahead(version) if v.nightly => (
+        Online::Ahead(version) if v.channel != ReleaseChannel::Stable => (
             ic::INFO,
-            format!(
-                "{} {version}",
-                tr(
-                    fr,
-                    "Local package is newer than",
-                    "Version locale plus récente que"
-                )
-            ),
+            format!("{} {version}", text::local_newer_than(fr)),
             t.muted,
         ),
         Online::Newer(version) | Online::Ahead(version) => {
             let label = if matches!(online, Online::Ahead(_)) {
-                format!(
-                    "{} {version}",
-                    tr(
-                        fr,
-                        "Get older stable",
-                        "Obtenir la version stable antérieure"
-                    )
-                )
+                format!("{} {version}", text::get_older_stable(fr))
             } else {
-                format!("{} {version}", tr(fr, "Get", "Obtenir"))
+                format!("{} {version}", text::get_release(fr))
             };
             let tip = if matches!(online, Online::Ahead(_)) {
-                tr(
-                    fr,
-                    "Open this older stable release on GitHub",
-                    "Voir cette ancienne version stable sur GitHub",
-                )
+                text::open_older_stable_tip(fr)
             } else {
-                tr(
-                    fr,
-                    "Get this release on GitHub",
-                    "Obtenir cette version sur GitHub",
-                )
+                text::get_release_tip(fr)
             };
             return control(
                 ui,
@@ -706,6 +686,122 @@ fn has_shortcut(stage: Stage) -> bool {
     )
 }
 
+fn preserved_notice(ui: &mut Ui, v: &View) {
+    let t = v.theme;
+    let note = text::preserved_user_data(v.fr);
+    Frame::NONE
+        .fill(t.container)
+        .corner_radius(shape::list(false, true, 0., 0.))
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.;
+                ui.label(
+                    RichText::new(ic::CHECK_CIRCLE)
+                        .font(symbol(20.))
+                        .color(t.success),
+                );
+                ui.add(Label::new(RichText::new(note).size(14.).color(t.text)).wrap());
+            });
+        });
+}
+
+fn uninstall_body(ui: &mut Ui, v: &View, height: f32, top: f32) -> Option<Action> {
+    use Stage::*;
+    let fr = v.fr;
+    let t = v.theme;
+    let gap = |ui: &mut Ui, y: f32| {
+        ui.add_space((top + y - ui.cursor().top()).max(12.));
+    };
+    let busy = matches!(v.stage, Uninstalling(_));
+    ui.add_space(if busy { height * 0.15 } else { 6. });
+    heading(ui, v);
+    gap(ui, if busy { height * 0.56 } else { height * 0.36 });
+    folder(ui, v);
+    match v.stage {
+        UninstallConfirm => {
+            ui.add_space(shape::GAP);
+            preserved_notice(ui, v);
+            gap(ui, height - 92.);
+            if ui.available_width() < 360. {
+                if control(
+                    ui,
+                    t,
+                    "",
+                    text::cancel(fr),
+                    Kind::Tonal,
+                    vec2(ui.available_width(), 48.),
+                )
+                .clicked()
+                {
+                    return Some(Action::Close);
+                }
+                ui.add_space(8.);
+                return control(
+                    ui,
+                    t,
+                    ic::TRASH,
+                    text::uninstall_button(fr),
+                    Kind::Primary,
+                    vec2(ui.available_width(), 56.),
+                )
+                .clicked()
+                .then_some(Action::Uninstall);
+            }
+            ui.horizontal(|ui| {
+                let w = ui.available_width() * 0.42;
+                if control(ui, t, "", text::cancel(fr), Kind::Tonal, vec2(w, 56.)).clicked() {
+                    return Some(Action::Close);
+                }
+                control(
+                    ui,
+                    t,
+                    ic::TRASH,
+                    text::uninstall_button(fr),
+                    Kind::Primary,
+                    vec2(ui.available_width(), 56.),
+                )
+                .clicked()
+                .then_some(Action::Uninstall)
+            })
+            .inner
+        }
+        Uninstalling(fraction) => {
+            ui.add_space(12.);
+            progress(ui, v, fraction);
+            None
+        }
+        Uninstalled => {
+            gap(ui, height - 92.);
+            control(
+                ui,
+                t,
+                "",
+                text::window_close(fr),
+                Kind::Primary,
+                vec2(ui.available_width(), 56.),
+            )
+            .clicked()
+            .then_some(Action::Close)
+        }
+        Error => {
+            gap(ui, height - 92.);
+            control(
+                ui,
+                t,
+                ic::ARROW_CLOCKWISE,
+                tr(fr, "Try again", "Réessayer"),
+                Kind::Primary,
+                vec2(ui.available_width(), 56.),
+            )
+            .clicked()
+            .then_some(Action::Retry)
+        }
+        _ => None,
+    }
+}
+
 fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
     use Stage::*;
     let fr = v.fr;
@@ -715,6 +811,9 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
         ui.add_space((top + y - ui.cursor().top()).max(12.));
     };
     ui.spacing_mut().item_spacing.y = 0.;
+    if v.uninstalling || matches!(v.stage, UninstallConfirm | Uninstalling(_) | Uninstalled) {
+        return uninstall_body(ui, v, height, top);
+    }
     let busy = matches!(v.stage, Checking | Working(_) | Downloading(_));
     ui.add_space(if busy { height * 0.15 } else { 6. });
     heading(ui, v);
@@ -783,16 +882,7 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
                 .corner_radius(shape::list(false, true, 0., 0.))
                 .inner_margin(Margin::symmetric(16, 4))
                 .show(ui, |ui| {
-                    toggle(
-                        ui,
-                        t,
-                        &mut v.desktop,
-                        tr(
-                            fr,
-                            "Create a desktop shortcut",
-                            "Créer un raccourci sur le Bureau",
-                        ),
-                    );
+                    toggle(ui, t, &mut v.desktop, text::desktop_shortcut(fr));
                 });
         }
     }
@@ -819,7 +909,8 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
             tr(fr, "Try again", "Réessayer"),
             Action::Retry,
         ),
-        Incomplete | Checking | Working(_) | Downloading(_) => unreachable!(),
+        Incomplete | Checking | Working(_) | Downloading(_) | UninstallConfirm
+        | Uninstalling(_) | Uninstalled => unreachable!(),
     };
     let label = if matches!(v.stage, Install | Update | Repair) {
         format!("{label} v{}", kepik_updates::build_version())

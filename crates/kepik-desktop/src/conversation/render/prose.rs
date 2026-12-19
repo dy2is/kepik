@@ -5,10 +5,15 @@ use egui::{
     pos2,
     text::LayoutJob,
     vec2, Align, Color32, CursorIcon, FontId, Frame, Galley, Layout, Margin, OpenUrl, Pos2, Rect,
-    RichText, ScrollArea, Stroke, TextFormat, Ui,
+    RichText, ScrollArea, Shape, Stroke, TextFormat, Ui,
 };
 use pulldown_cmark::Alignment;
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    ops::Range,
+    sync::Arc,
+};
 
 mod parse;
 #[cfg(test)]
@@ -108,6 +113,14 @@ fn link_rects(galley: &Galley, origin: Pos2, chars: &Range<usize>) -> Vec<Rect> 
     rects
 }
 
+fn find_text_shape(shape: &Shape) -> Option<(Arc<Galley>, Pos2)> {
+    match shape {
+        Shape::Text(txt) => Some((txt.galley.clone(), txt.pos)),
+        Shape::Vec(items) => items.iter().rev().find_map(find_text_shape),
+        _ => None,
+    }
+}
+
 fn text_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, links: &[LinkSpan], ink: Option<&Ink>) {
     if let Some(ink) = ink {
         ink.tint(&mut job, ui.input(|i| i.time), t.primary);
@@ -116,32 +129,36 @@ fn text_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, links: &[LinkSpan], ink
         label(ui, job);
         return;
     }
-    let wrap_width = ui.available_width();
-    let response = label(ui, job.clone());
-    job.wrap.max_width = wrap_width;
-    let galley = ui.fonts(|f| f.layout_job(job));
-    let aligned = ui
-        .layout()
-        .align_size_within_rect(galley.size(), response.rect);
-    let origin = match galley.job.halign {
-        Align::Min => aligned.left_top(),
-        Align::Center => aligned.center_top(),
-        Align::Max => aligned.right_top(),
-    };
+    let layer = ui.layer_id();
+    let before = ui
+        .ctx()
+        .graphics(|g| g.get(layer).map_or(0, |l| l.all_entries().count()));
+    let response = label(ui, job);
+    if !(response.hovered() || response.clicked()) {
+        return;
+    }
     let pointer = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
-    let hit = (response.hovered() || response.clicked())
-        .then_some(pointer)
-        .flatten()
-        .filter(|pos| ui.clip_rect().contains(*pos))
-        .and_then(|pos| {
-            links.iter().find_map(|link| {
-                let rects = link_rects(&galley, origin, &link.chars);
-                rects
-                    .iter()
-                    .any(|r| r.contains(pos))
-                    .then_some((link, rects))
-            })
-        });
+    let Some(pos) = pointer.filter(|pos| ui.clip_rect().contains(*pos)) else {
+        return;
+    };
+    let placed = ui.ctx().graphics(|g| {
+        g.get(layer).and_then(|l| {
+            l.all_entries()
+                .skip(before)
+                .filter_map(|entry| find_text_shape(&entry.shape))
+                .last()
+        })
+    });
+    let Some((galley, origin)) = placed else {
+        return;
+    };
+    let hit = links.iter().find_map(|link| {
+        let rects = link_rects(&galley, origin, &link.chars);
+        rects
+            .iter()
+            .any(|r| r.contains(pos))
+            .then_some((link, rects))
+    });
     if let Some((link, rects)) = hit {
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -313,9 +330,131 @@ impl LangKind {
     }
 }
 
+const CODE_CACHE_CAPACITY: usize = 128;
+const CODE_FONT_SIZE: f32 = 14.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CodeThemeKey {
+    text: Color32,
+    primary: Color32,
+    secondary: Color32,
+    tertiary: Color32,
+    muted: Color32,
+}
+
+impl From<Theme> for CodeThemeKey {
+    fn from(t: Theme) -> Self {
+        Self {
+            text: t.text,
+            primary: t.primary,
+            secondary: t.secondary,
+            tertiary: t.tertiary,
+            muted: t.muted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CodeCacheKey {
+    code_hash: u64,
+    lang_hash: u64,
+    theme: CodeThemeKey,
+    font_size_bits: u32,
+}
+
+#[derive(Clone)]
+struct CachedHighlight {
+    last_used: u64,
+    lang: String,
+    job: Arc<LayoutJob>,
+}
+
+#[derive(Clone, Default)]
+struct HighlightCache {
+    tick: u64,
+    entries: HashMap<CodeCacheKey, CachedHighlight>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl HighlightCache {
+    fn key(code: &str, lang: &str, t: Theme) -> CodeCacheKey {
+        let hash_str = |s: &str| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        CodeCacheKey {
+            code_hash: hash_str(code),
+            lang_hash: hash_str(lang),
+            theme: CodeThemeKey::from(t),
+            font_size_bits: CODE_FONT_SIZE.to_bits(),
+        }
+    }
+
+    fn get(&mut self, key: &CodeCacheKey, code: &str, lang: &str) -> Option<Arc<LayoutJob>> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.lang != lang || entry.job.text != code {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        Some(Arc::clone(&entry.job))
+    }
+
+    fn insert(&mut self, key: CodeCacheKey, lang: &str, job: Arc<LayoutJob>) {
+        if self.entries.len() >= CODE_CACHE_CAPACITY && !self.entries.contains_key(&key) {
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        self.entries.insert(
+            key,
+            CachedHighlight {
+                last_used: self.tick,
+                lang: lang.to_owned(),
+                job,
+            },
+        );
+    }
+}
+
+fn cached_highlight(ui: &Ui, code: &str, lang: &str, t: Theme) -> Arc<LayoutJob> {
+    let key = HighlightCache::key(code, lang, t);
+    let cache_id = egui::Id::new("kepik.prose.highlight_cache");
+    if let Some(job) = ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<HighlightCache>(cache_id)
+            .get(&key, code, lang)
+    }) {
+        return job;
+    }
+    let job = Arc::new(highlight_code(code, lang, t));
+    ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<HighlightCache>(cache_id)
+            .insert(key, lang, Arc::clone(&job));
+    });
+    job
+}
+
 fn code_format(color: Color32) -> TextFormat {
     TextFormat {
-        font_id: FontId::monospace(14.),
+        font_id: FontId::monospace(CODE_FONT_SIZE),
         line_height: Some(20.),
         color,
         ..Default::default()
@@ -714,10 +853,15 @@ fn code(ui: &mut Ui, t: Theme, language: &str, source: &str, ink: Option<&Ink>) 
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(body_width);
-            let mut job = highlight_code(source.strip_suffix('\n').unwrap_or(source), language, t);
-            if let Some(ink) = ink {
-                ink.tint(&mut job, ui.input(|i| i.time), t.primary);
-            }
+            let trimmed = source.strip_suffix('\n').unwrap_or(source);
+            let cached_job = cached_highlight(ui, trimmed, language, t);
+            let job = if let Some(ink) = ink {
+                let mut tinted = (*cached_job).clone();
+                ink.tint(&mut tinted, ui.input(|i| i.time), t.primary);
+                tinted
+            } else {
+                (*cached_job).clone()
+            };
             ScrollArea::horizontal()
                 .id_salt("code")
                 .min_scrolled_width(1.)
@@ -732,4 +876,50 @@ fn code(ui: &mut Ui, t: Theme, language: &str, source: &str, ink: Option<&Ink>) 
                     }
                 });
         });
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn code_highlight_cache_hits_across_frames_and_invalidates_on_theme_change() {
+        let ctx = egui::Context::default();
+        crate::design::fonts(&ctx);
+        let light = Theme::new(Color32::BLUE, false, false);
+        let dark = Theme::new(Color32::BLUE, true, false);
+        let markdown = "~~~rust\nfn main() { let x = 42; }\n~~~";
+
+        for (step, (theme, ptr)) in [
+            (light, pos2(10., 10.)),
+            (light, pos2(80., 60.)),
+            (light, pos2(82., 62.)),
+            (dark, pos2(82., 62.)),
+            (dark, pos2(12., 12.)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 300.))),
+                time: Some(step as f64 * 0.05),
+                events: vec![egui::Event::PointerMoved(ptr)],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    answer(ui, theme, markdown);
+                });
+            });
+        }
+
+        let (hits, misses) = ctx.data(|d| {
+            let c = d
+                .get_temp::<HighlightCache>(egui::Id::new("kepik.prose.highlight_cache"))
+                .expect("highlight cache populated");
+            (c.hits, c.misses)
+        });
+        assert_eq!(misses, 2, "only initial light and dark frames should lex");
+        assert_eq!(hits, 3, "unchanged frames must reuse cached LayoutJob");
+    }
 }

@@ -1,4 +1,4 @@
-//! Validate the embedded Authenticode signature and pin the publisher's DER certificate.
+//! Verify the Windows Authenticode signature and pin the publisher's DER certificate.
 //! The leaf is read from the same WinTrust state that approved the file.
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
@@ -17,7 +17,7 @@ pub fn verify(path: &Path, pin: &str) -> io::Result<()> {
     if !digest.eq_ignore_ascii_case(pin) {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
-            "Unexpected signing certificate",
+            "Authenticode signature mismatch: unexpected signing certificate",
         ));
     }
     Ok(())
