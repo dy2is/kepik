@@ -10,8 +10,11 @@ pub(super) fn diagnostic(envelope: &Value) -> Option<&'static str> {
         "reasoning" => Some("check reasoning settings"),
         "model" => Some("check model access"),
         "tools" => Some("check tool schema"),
+        "input" if param.ends_with(".prompt_cache_breakpoint") => {
+            Some("check prompt caching options")
+        }
         "input" => Some("check input format"),
-        "prompt_cache_options" => Some("check prompt caching options"),
+        "prompt_cache_options" | "prompt_cache_breakpoint" => Some("check prompt caching options"),
         "max_output_tokens" => Some("check output token limit"),
         _ => match error["code"].as_str()? {
             "invalid_function_parameters" => Some("invalid_function_parameters"),
@@ -30,10 +33,22 @@ pub(super) fn diagnostic(envelope: &Value) -> Option<&'static str> {
 /// hint. Never change the model, reasoning effort, storage, tools or prompt.
 pub(super) fn omit_rejected_hint(request: &mut Value, envelope: &Value) -> bool {
     let error = &envelope["error"];
-    if !matches!(
-        error["code"].as_str(),
-        Some("unsupported_parameter" | "unknown_parameter" | "unsupported_value")
-    ) || !matches!(error["type"].as_str(), None | Some("invalid_request_error"))
+    let code_ok = match error["code"].as_str() {
+        Some(
+            "unsupported_parameter"
+            | "unknown_parameter"
+            | "unsupported_value"
+            | "invalid_value"
+            | "invalid_type"
+            | "invalid_parameter"
+            | "invalid_request_error"
+            | "subscription_sharing_unsupported_capability",
+        ) => true,
+        None => error["code"].is_null() && error["type"].as_str() == Some("invalid_request_error"),
+        Some(_) => false,
+    };
+    if !code_ok
+        || !matches!(error["type"].as_str(), None | Some("invalid_request_error"))
         || [
             "response",
             "output",
@@ -62,10 +77,12 @@ pub(super) fn omit_rejected_hint(request: &mut Value, envelope: &Value) -> bool 
             .remove("summary");
         return true;
     }
-    if !(matches!(param, "prompt_cache_options" | "prompt_cache_options.mode")
-        || (param.starts_with("input[") && param.ends_with(".prompt_cache_breakpoint")))
-        || request["prompt_cache_options"]["mode"] != "explicit"
-    {
+    let is_cache_param = param == "prompt_cache_options"
+        || param.starts_with("prompt_cache_options.")
+        || param.starts_with("prompt_cache_options[")
+        || param == "prompt_cache_breakpoint"
+        || param.ends_with(".prompt_cache_breakpoint");
+    if !is_cache_param || request["prompt_cache_options"]["mode"] != "explicit" {
         return false;
     }
     request
@@ -158,7 +175,11 @@ async fn rejected_summary_is_retried_once_without_losing_effort() {
         .unwrap();
     let server = tokio::spawn(async move {
         for step in 0..2 {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("expected retry request on rejected hint")
+                    .unwrap();
             let mut bytes = Vec::new();
             let mut buf = [0; 2048];
             let body = loop {
@@ -177,6 +198,165 @@ async fn rejected_summary_is_retried_once_without_losing_effort() {
             assert_eq!(body["store"], false);
             let error = r#"{"error":{"code":"unsupported_parameter","type":"invalid_request_error","param":"reasoning.summary","message":"secret"}}"#;
             let response=format!("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",error.len(),error);
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let result = client
+        .stream_openai_responses(
+            "fixture".into(),
+            vec![ChatMessage {
+                role: "user".into(),
+                content: "hello".into(),
+                ..Default::default()
+            }],
+            &RequestOptions {
+                reasoning: Some(ReasoningConfig::Effort(ReasoningEffort::High)),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+    let err = result.err().expect("second rejection").to_string();
+    assert!(
+        err.contains("unsupported reasoning summary") && !err.contains("secret"),
+        "{err}"
+    );
+    server.await.unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cache_fallback_accepts_validation_code_variants_and_refuses_non_validation_errors() {
+    use serde_json::json;
+    let part =
+        json!({"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit"}});
+    let template = json!({
+        "prompt_cache_options": {"mode": "explicit"},
+        "input": [
+            {"role": "user", "content": [part]},
+            {"type": "function_call_output", "call_id": "c", "output": [part]}
+        ]
+    });
+    for accepted in [
+        json!({"error":{"type":"invalid_request_error","code":"invalid_value","param":"prompt_cache_options"}}),
+        json!({"error":{"type":"invalid_request_error","code":null,"param":"prompt_cache_options"}}),
+        json!({"error":{"type":"invalid_request_error","code":"invalid_parameter","param":"prompt_cache_options.ttl"}}),
+        json!({"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","param":"prompt_cache_options.mode"}}),
+        json!({"error":{"type":"invalid_request_error","code":"invalid_value","param":"input[0].content[0].prompt_cache_breakpoint"}}),
+        json!({"error":{"type":"invalid_request_error","code":"unsupported_parameter","param":"prompt_cache_breakpoint"}}),
+    ] {
+        let mut req = template.clone();
+        assert!(omit_rejected_hint(&mut req, &accepted), "{accepted}");
+        assert!(req.get("prompt_cache_options").is_none(), "{accepted}");
+        assert_eq!(
+            req["input"][0]["content"],
+            json!([{"type":"input_text","text":"hello"}])
+        );
+        assert_eq!(
+            req["input"][1]["output"],
+            json!([{"type":"input_text","text":"hello"}])
+        );
+        assert_eq!(
+            diagnostic(&accepted),
+            Some("check prompt caching options"),
+            "{accepted}"
+        );
+    }
+    for rejected in [
+        json!({"error":{"type":"invalid_request_error","code":"invalid_prompt","param":"prompt_cache_options"}}),
+        json!({"error":{"type":"invalid_request_error","code":400,"param":"prompt_cache_options"}}),
+        json!({"error":{"code":null,"param":"prompt_cache_options"}}),
+        json!({"error":{"type":"server_error","code":null,"param":"prompt_cache_options"}}),
+        json!({"error":{"type":"invalid_request_error","code":"invalid_value","param":"tools"}}),
+    ] {
+        let mut req = template.clone();
+        assert!(!omit_rejected_hint(&mut req, &rejected), "{rejected}");
+        assert_eq!(req, template, "{rejected}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sequential_hint_omission_strips_summary_and_cache_independently() {
+    use serde_json::json;
+    let part =
+        json!({"type":"input_text","text":"hello","prompt_cache_breakpoint":{"mode":"explicit"}});
+    let mut req = json!({
+        "model": "gpt-6.2-sol",
+        "store": false,
+        "reasoning": {"effort": "high", "summary": "auto"},
+        "prompt_cache_options": {"mode": "explicit"},
+        "input": [{"role": "user", "content": [part]}]
+    });
+    let summary_err =
+        json!({"error":{"type":"invalid_request_error","code":null,"param":"reasoning.summary"}});
+    let cache_err = json!({"error":{"type":"invalid_request_error","code":"invalid_value","param":"prompt_cache_options"}});
+    assert!(omit_rejected_hint(&mut req, &summary_err));
+    assert_eq!(req["reasoning"], json!({"effort": "high"}));
+    assert_eq!(req["prompt_cache_options"], json!({"mode": "explicit"}));
+    assert!(!omit_rejected_hint(&mut req, &summary_err));
+
+    assert!(omit_rejected_hint(&mut req, &cache_err));
+    assert!(req.get("prompt_cache_options").is_none());
+    assert_eq!(
+        req["input"][0]["content"],
+        json!([{"type":"input_text","text":"hello"}])
+    );
+    assert_eq!(req["reasoning"], json!({"effort": "high"}));
+    assert!(!omit_rejected_hint(&mut req, &cache_err));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn null_code_and_invalid_value_hint_rejections_retry_once_and_preserve_diagnostic() {
+    use super::{
+        ChatMessage, ProviderClient, ProviderProtocol, ReasoningConfig, ReasoningEffort,
+        RequestOptions,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = ProviderClient::with_protocol(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "fixture",
+        ProviderProtocol::OpenAiResponses,
+    )
+    .with_stateless_tools(Default::default());
+    client.client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let server = tokio::spawn(async move {
+        for step in 0..2 {
+            let (mut socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                    .await
+                    .expect("expected retry request on rejected hint")
+                    .unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0; 2048];
+            let body = loop {
+                let read = socket.read(&mut buf).await.unwrap();
+                assert_ne!(read, 0);
+                bytes.extend_from_slice(&buf[..read]);
+                if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&bytes[i + 4..]) {
+                        break value;
+                    }
+                }
+            };
+            assert_eq!(body["reasoning"]["effort"], "high");
+            assert_eq!(body["reasoning"]["summary"] == "auto", step == 0);
+            // OpenAI often sends `code: null` alongside `type: "invalid_request_error"`.
+            let error = r#"{"error":{"code":null,"type":"invalid_request_error","param":"reasoning.summary","message":"secret"}}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                error.len(),
+                error
+            );
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });

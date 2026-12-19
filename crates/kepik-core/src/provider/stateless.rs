@@ -330,6 +330,18 @@ impl ProviderClient {
         self.responses_history = Some(history);
         self
     }
+
+    /// Disable explicit Responses prompt-cache controls (`prompt_cache_options`
+    /// and `prompt_cache_breakpoint`), leaving caching implicit. Required for
+    /// routes such as the ChatGPT plan that reject explicit cache options.
+    pub fn without_explicit_prompt_cache(mut self) -> Self {
+        self.explicit_prompt_cache_disabled = true;
+        self
+    }
+
+    pub fn explicit_prompt_cache_enabled(&self) -> bool {
+        !self.explicit_prompt_cache_disabled
+    }
     pub(crate) fn child_client(&self) -> Self {
         let mut child = self.clone();
         child.text_history = None;
@@ -374,8 +386,10 @@ impl ProviderClient {
     ) -> Result<Value, ProviderError> {
         let mut body = Self::openai_responses_body(model, &[], options, true)?;
         body["input"] = Value::Array(history.input(model, messages)?);
-        if let Some(view) = projected {
-            mark_reusable_history(&mut body, &self.base_url, model, view);
+        if !self.explicit_prompt_cache_disabled {
+            if let Some(view) = projected {
+                mark_reusable_history(&mut body, &self.base_url, model, view);
+            }
         }
         // OpenAI omits public summaries unless explicitly requested.
         // https://developers.openai.com/api/docs/guides/reasoning
@@ -400,8 +414,9 @@ impl ProviderClient {
 /// from lookups (first two and latest fifty explicit markers). Rotating just
 /// four markers on the client would rewrite the start of a growing history.
 /// https://developers.openai.com/api/docs/guides/prompt-caching
-// GPT-6.3 Astra rejects explicit cache options on the ChatGPT plan. Keep
-// the original input intact and use implicit caching on that model.
+// ChatGPT plan routes opt out via `without_explicit_prompt_cache()`, and
+// models not verified for explicit cache markers (such as GPT-6.3 Astra)
+// keep the original input intact and rely on implicit caching.
 fn mark_reusable_history(body: &mut Value, base_url: &str, model: &str, view: &ProjectedRequest) {
     if base_url != "https://api.openai.com"
         || !matches!(
@@ -794,6 +809,77 @@ mod tests {
         assert_eq!(body["input"][3]["output"], "first");
         assert_eq!(body["input"][4]["output"][0]["text"], "second");
         assert_eq!(body["input"][5]["content"], "changing");
+    }
+
+    #[test]
+    fn without_explicit_prompt_cache_omits_cache_controls_including_children() {
+        let view = ProjectedRequest {
+            system: "Keep tools scoped.".into(),
+            messages: vec![
+                ChatMessage {
+                    role: "user".into(),
+                    content: "anchor".into(),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "variable".into(),
+                    ..Default::default()
+                },
+            ],
+            cache_breakpoints: vec![0],
+        };
+        let messages = prefixed_with_system(&view);
+        let default_client = ProviderClient::new("https://api.openai.com", "")
+            .with_stateless_tools(Default::default());
+        assert!(default_client.explicit_prompt_cache_enabled());
+        let default_body = default_client
+            .stateless_body(
+                default_client.responses_history.as_ref().unwrap(),
+                "gpt-6.2-sol",
+                &messages,
+                &RequestOptions::default(),
+                Some(&view),
+            )
+            .unwrap();
+        assert_eq!(
+            default_body["prompt_cache_options"],
+            json!({"mode": "explicit"})
+        );
+
+        let plan_client = default_client.without_explicit_prompt_cache();
+        assert!(!plan_client.explicit_prompt_cache_enabled());
+        let child = plan_client.child_client();
+        assert!(!child.explicit_prompt_cache_enabled());
+        for client in [&plan_client, &child] {
+            let history = client.responses_history.as_ref().unwrap();
+            for model in [
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-sol",
+                "gpt-6.1-terra",
+                "gpt-6.3-astra",
+            ] {
+                let body = client
+                    .stateless_body(
+                        history,
+                        model,
+                        &messages,
+                        &RequestOptions::default(),
+                        Some(&view),
+                    )
+                    .unwrap();
+                assert!(
+                    body.get("prompt_cache_options").is_none(),
+                    "{model} unexpectedly emitted prompt_cache_options"
+                );
+                assert_eq!(
+                    body["input"],
+                    Value::Array(history.input(model, &messages).unwrap()),
+                    "{model} unexpectedly rewrote input with cache breakpoints"
+                );
+            }
+        }
     }
 
     #[test]

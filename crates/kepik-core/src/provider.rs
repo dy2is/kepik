@@ -867,6 +867,7 @@ pub struct ProviderClient {
     api_key: String,
     protocol: Option<ProviderProtocol>,
     responses_storage_disabled: bool,
+    explicit_prompt_cache_disabled: bool,
     responses_history: Option<ResponseHistory>,
     text_history: Option<stateless::TextHistory>,
     /// Header deadline for streaming requests (D1). Production always uses
@@ -884,6 +885,7 @@ impl ProviderClient {
             api_key: api_key.into(),
             protocol: None,
             responses_storage_disabled: false,
+            explicit_prompt_cache_disabled: false,
             responses_history: None,
             text_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
@@ -903,6 +905,7 @@ impl ProviderClient {
             api_key: api_key.into(),
             protocol: Some(protocol),
             responses_storage_disabled: false,
+            explicit_prompt_cache_disabled: false,
             responses_history: None,
             text_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
@@ -934,6 +937,7 @@ impl ProviderClient {
             api_key,
             protocol: Some(protocol),
             responses_storage_disabled: false,
+            explicit_prompt_cache_disabled: false,
             responses_history: None,
             text_history: None,
             headers_timeout: STREAM_HEADERS_TIMEOUT,
@@ -1455,7 +1459,7 @@ impl ProviderClient {
             )?
         };
         let url = format!("{}/v1/responses", self.base_url);
-        let mut adjusted = false;
+        let mut adjustments = 0u8;
         let (response, request_id, retry_after) = loop {
             let mut request = self.client.post(&url).json(&body);
             if !self.api_key.is_empty() {
@@ -1480,16 +1484,27 @@ impl ProviderClient {
                 let mut code = envelope.as_ref().and_then(responses_error_code);
                 if status == reqwest::StatusCode::BAD_REQUEST {
                     if let Some(error) = &envelope {
-                        if !adjusted
+                        let allows_hint_fallback = matches!(
+                            code,
+                            None | Some(
+                                "invalid_request_error"
+                                    | "subscription_sharing_unsupported_capability"
+                            )
+                        );
+                        if adjustments < 2
                             && retry_after.is_none()
                             && replay.is_some()
-                            && code.is_none()
+                            && allows_hint_fallback
                             && validation::omit_rejected_hint(&mut body, error)
                         {
-                            adjusted = true;
+                            adjustments += 1;
                             continue;
                         }
-                        code = code.or_else(|| validation::diagnostic(error));
+                        if matches!(code, None | Some("invalid_request_error")) {
+                            if let Some(diag) = validation::diagnostic(error) {
+                                code = Some(diag);
+                            }
+                        }
                     }
                 }
                 return Err(ProviderError::Responses(ResponsesFailure {

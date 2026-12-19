@@ -1045,7 +1045,8 @@ impl Daemon {
                             a.access.clone(),
                             ProviderProtocol::OpenAiResponses,
                         )
-                        .map_err(error)?,
+                        .map_err(error)?
+                        .without_explicit_prompt_cache(),
                         true,
                     )
                 }
@@ -1333,6 +1334,10 @@ mod tests {
             client.resolved_protocol(model).unwrap(),
             ProviderProtocol::OpenAiResponses
         );
+        assert!(
+            !client.explicit_prompt_cache_enabled(),
+            "ChatGPT plan routes must disable explicit prompt caching"
+        );
         let reply = d
             .settings_request(&json!({
                 "control":"test-ui","op":"repeat","session_id":sid,"cwd":cwd.path()
@@ -1360,6 +1365,47 @@ mod tests {
         d.settings.accounts.fixture("chatgpt", None);
         d.settings.fixture_key("openai", "fixture-api");
         assert!(d.selected_client(sid, &meta, model).is_err());
+    }
+
+    #[tokio::test]
+    async fn chatgpt_plan_disables_explicit_cache_while_openai_api_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        d.settings
+            .accounts
+            .fixture("chatgpt", Some(Credential::ChatGpt(Account::fixture())));
+        d.settings.fixture_key("openai", "fixture-api");
+
+        let chatgpt_meta = serde_json::json!({
+            "connection": "chatgpt",
+            "model": "gpt-6.2-sol",
+            "cwd": cwd.path(),
+            "parent": null
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let chatgpt_client = d
+            .selected_client("s_chatgpt", &chatgpt_meta, "gpt-6.2-sol")
+            .unwrap()
+            .unwrap();
+        assert!(!chatgpt_client.explicit_prompt_cache_enabled());
+
+        let openai_meta = serde_json::json!({
+            "connection": "openai",
+            "model": "gpt-6.2-sol",
+            "cwd": cwd.path(),
+            "parent": null
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let openai_client = d
+            .selected_client("s_openai", &openai_meta, "gpt-6.2-sol")
+            .unwrap()
+            .unwrap();
+        assert!(openai_client.explicit_prompt_cache_enabled());
     }
 
     #[tokio::test]
