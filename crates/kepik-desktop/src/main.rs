@@ -79,6 +79,71 @@ fn main() -> eframe::Result {
 struct AppShell(Option<Desktop>);
 
 impl eframe::App for AppShell {
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        let Some(lost) = input
+            .events
+            .iter()
+            .rposition(|e| matches!(e, Event::WindowFocused(false)))
+        else {
+            return;
+        };
+        // The native window can lose capture before a release arrives.
+        // Cancel the old gesture before egui resolves this batch against
+        // last frame's widgets. Keep keyboard and subsequent pointer input.
+        // Preserve a completed click that reached us just before focus left.
+        let pending = input.events[..lost].iter().rev().find_map(|e| match e {
+            Event::PointerButton { pressed, .. } => Some(*pressed),
+            _ => None,
+        });
+        if !pending.unwrap_or_else(|| ctx.input(|i| i.pointer.any_down())) {
+            input.events.insert(lost, Event::PointerGone);
+            return;
+        }
+        let held = ctx.is_using_pointer();
+        ctx.stop_dragging();
+        ctx.input_mut(|i| i.pointer = Default::default());
+        let mut index = 0;
+        input.events.retain(|e| {
+            index += 1;
+            index > lost
+                || !matches!(
+                    e,
+                    Event::PointerMoved(_)
+                        | Event::PointerButton { .. }
+                        | Event::PointerGone
+                        | Event::MouseMoved(_)
+                )
+        });
+        // A new press can already be in this pass. Retire the cached
+        // interaction first. No button is held, so this cannot click.
+        if held {
+            if let Some((
+                i,
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers,
+                },
+            )) = input
+                .events
+                .iter()
+                .enumerate()
+                .find(|(_, e)| matches!(e, Event::PointerButton { .. }))
+            {
+                input.events.insert(
+                    i,
+                    Event::PointerButton {
+                        pos: *pos,
+                        button: *button,
+                        modifiers: *modifiers,
+                        pressed: false,
+                    },
+                );
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         if let Some(app) = &mut self.0 {
             app.update(ctx, frame);
@@ -192,6 +257,7 @@ struct Accounts {
     watch: panels::CatalogWatch,
     message: String,
     request: Option<(u64, String)>,
+    switch_origin: Option<Panel>,
 }
 enum Entry {
     Provider(Box<panels::ProviderDraft>),
@@ -238,9 +304,9 @@ struct Desktop {
     focus: bool,
     panel: Option<Panel>,
     outgoing: Option<panels::Outgoing>,
-    last_panel: Option<Panel>,
-    outgoing_seq: u64,
-    retired_picker: Option<(models::Picker, Vec<Value>)>,
+    panel_paint: Option<panels::Outgoing>,
+    // A committed change outlives the picker, unlike its catalog request.
+    model_switch: Option<u64>,
     archived: Option<String>,
     accounts: Accounts,
     picker: models::Picker,
@@ -326,6 +392,7 @@ impl Desktop {
         self.capabilities_report = None;
         self.tools.clear();
         self.accounts.request = None;
+        self.model_switch = None;
         if let Some(info) = self.accounts.info.as_object_mut() {
             info.remove("reference");
         }
@@ -381,9 +448,8 @@ impl Desktop {
             focus: true,
             panel: None,
             outgoing: None,
-            last_panel: None,
-            outgoing_seq: 0,
-            retired_picker: None,
+            panel_paint: None,
+            model_switch: None,
             archived: None,
             accounts: Accounts::default(),
             picker: models::Picker::default(),
@@ -462,6 +528,9 @@ impl Desktop {
             if catalog {
                 self.accounts.catalog = true;
             }
+            if matches!(op.as_str(), "start" | "repeat" | "switch_model") {
+                self.accounts.switch_origin = self.panel;
+            }
             self.accounts.request = Some((id, op));
             true
         } else {
@@ -482,7 +551,7 @@ impl Desktop {
             || self.conversation.recovery_ui.pending()
             || self.opening.is_some()
             || self.effort.pending.is_some()
-            || self.picker.switching.is_some()
+            || self.model_switch.is_some()
             || self.submitting.is_some()
             || self
                 .accounts
@@ -696,6 +765,7 @@ impl Desktop {
             self.accounts.request = Some((expected, op));
             return;
         }
+        let switch_origin = self.accounts.switch_origin.take();
         let value = match result {
             Ok(v) => v,
             Err(e) => {
@@ -707,7 +777,11 @@ impl Desktop {
                     self.accounts.catalog = false;
                 }
                 let e = preferences::settings_message(&op, &e);
-                if op == "repeat" || self.panel.is_none() {
+                if op == "repeat"
+                    || self.panel.is_none()
+                    || (matches!(op.as_str(), "start" | "switch_model")
+                        && self.panel != switch_origin)
+                {
                     self.error = e;
                     return;
                 }
@@ -733,13 +807,15 @@ impl Desktop {
                     self.model = model.into();
                     self.route = route.into();
                     self.custom_route = value["custom_provider_id"].as_str().map(str::to_owned);
-                    self.accounts.catalog = false;
-                    self.panel = None;
+                    if self.panel == switch_origin {
+                        self.accounts.catalog = false;
+                        self.panel = None;
+                        self.focus = true;
+                    }
                     if !self.override_indeterminate_block {
                         self.error.clear();
                     }
                     self.load_effort();
-                    self.focus = true;
                     self.refresh_sessions();
                     return;
                 }
@@ -752,10 +828,14 @@ impl Desktop {
                 .as_str()
                 .filter(|id| self.unused_session_id(id))
             {
-                self.accounts.models.clear();
-                self.accounts.query.clear();
                 self.carry_draft = op == "start";
-                self.attach(sid);
+                if self.panel == switch_origin {
+                    self.accounts.models.clear();
+                    self.accounts.query.clear();
+                    self.attach(sid);
+                } else {
+                    self.request_attachment(sid);
+                }
             } else {
                 self.accounts.message = tr("Session was not created.").into();
             }
@@ -863,11 +943,14 @@ impl Desktop {
             return;
         }
         if method == "model" {
-            if self.picker.switching != Some(id) {
+            if self.model_switch != Some(id) {
                 return;
             }
-            self.picker.switching = None;
-            self.panel = None;
+            self.model_switch = None;
+            if self.panel == Some(Panel::Models) {
+                self.panel = None;
+                self.focus = true;
+            }
             match result {
                 Ok(v)
                     if v["accepted"] == true
@@ -879,7 +962,6 @@ impl Desktop {
                         self.error.clear();
                     }
                     self.load_effort();
-                    self.focus = true;
                     self.refresh_sessions();
                 }
                 Ok(_) => self.error = tr("Incomplete session snapshot.").into(),
@@ -988,7 +1070,9 @@ impl Desktop {
                     .as_str()
                     .filter(|id| self.unused_session_id(id))
                 {
-                    self.attach(sid)
+                    // The initial model choice already dismissed its picker.
+                    // The user may have opened another panel in the meantime.
+                    self.request_attachment(sid);
                 } else {
                     self.send_on_attach = false;
                     self.carry_draft = false;
@@ -1143,6 +1227,7 @@ impl Desktop {
                     self.scope.expected = None;
                     self.library.disconnected();
                     self.picker = models::Picker::default();
+                    self.model_switch = None;
                     self.effort = Default::default();
                     self.permissions =
                         permissions::SessionPermissions::with_default(self.prefs.permission_mode);

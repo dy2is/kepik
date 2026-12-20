@@ -552,8 +552,8 @@ impl Desktop {
     pub(super) fn reset_preferences_button(&mut self, ui: &mut Ui, compact: bool) {
         let t = self.theme;
         let confirm = ui.id().with("reset-preferences");
-        let armed =
-            ui.data(|d| d.get_temp::<f64>(confirm)).unwrap_or_default() > ui.input(|i| i.time);
+        let deadline = ui.data(|d| d.get_temp::<f64>(confirm));
+        let armed = deadline.is_some_and(|until| design::motion::before_deadline(ui.ctx(), until));
         let label = if armed {
             tr("Confirm reset")
         } else {
@@ -604,8 +604,7 @@ impl Desktop {
             }
             let until = if armed { 0. } else { ui.input(|i| i.time) + 5. };
             ui.data_mut(|d| d.insert_temp(confirm, until));
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs(5));
+            ui.ctx().request_repaint();
         }
     }
 

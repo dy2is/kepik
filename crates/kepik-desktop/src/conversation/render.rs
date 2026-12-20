@@ -5,8 +5,8 @@ use crate::design::icons as icon;
 use crate::design::{
     control, elide,
     motion::{
-        chevron, close_menu, collapsible, is_menu_open, is_window_minimized, menu_id, menu_popup,
-        request_repaint_if_visible, retain, Presence, PresenceSpec, Spring,
+        before_deadline, chevron, close_menu, collapsible, is_menu_open, is_window_minimized,
+        menu_id, menu_popup, retain, Presence, PresenceSpec, Spring,
     },
     shape, symbol, type_scale as ty, Interaction, Kind, Theme,
 };
@@ -16,7 +16,7 @@ use egui::{
     Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Ui,
     UiBuilder, WidgetInfo, WidgetType,
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 mod motion;
 mod prose;
@@ -55,7 +55,10 @@ impl Conversation {
             self.reveal_row = None;
         }
         let now = ui.input(|i| i.time);
-        if self.copied_action.is_some_and(|(_, until)| now >= until) {
+        if self
+            .copied_action
+            .is_some_and(|(_, until)| !before_deadline(ui.ctx(), until))
+        {
             self.copied_action = None;
         }
         let active = self.running && !self.blocked();
@@ -481,10 +484,7 @@ impl Conversation {
                                 }
                                 if copied_hit {
                                     self.copied_action = Some((target.row, now + 1.4));
-                                    request_repaint_if_visible(
-                                        ui.ctx(),
-                                        Some(Duration::from_millis(1410)),
-                                    );
+                                    ui.ctx().request_repaint();
                                 }
                                 if let Some(a) = bar_action {
                                     action = Some(a);
@@ -562,10 +562,7 @@ impl Conversation {
             let clip = Rect::from_min_size(origin, vec2(avail_w, est_vis_h));
             child.set_clip_rect(ui.clip_rect().intersect(clip));
         }
-        child.set_opacity(presence.effects);
-        if !presence.interactive {
-            child.disable();
-        }
+        presence.apply(&mut child);
         let chosen = Self::paint_approval_cards(&mut child, t, &gates);
         let natural_h = (child.min_rect().bottom() - origin.y - slide_y).max(0.);
         ui.ctx().data_mut(|d| d.insert_temp(height_id, natural_h));
@@ -882,7 +879,6 @@ fn render_action_bar(
     let settled_bar = Rect::from_min_size(pos2(left, bar_top), vec2(bar_w, bar_h));
     let slide_y = -4.0 * (1.0 - presence.spatial.clamp(0., 1.));
     let bar_rect = settled_bar.translate(vec2(0., slide_y));
-    let alpha = presence.effects;
 
     let action = ui
         .scope_builder(
@@ -891,15 +887,12 @@ fn render_action_bar(
                 .max_rect(bar_rect),
             |ui| {
                 ui.set_clip_rect(scroll_clip.intersect(bar_rect.expand(4.)));
-                ui.set_opacity(alpha);
-                if !presence.interactive {
-                    ui.disable();
-                }
+                presence.apply(ui);
                 ui.painter().rect(
                     bar_rect,
                     CornerRadius::same(shape::full(bar_h)),
-                    t.container.gamma_multiply(alpha),
-                    Stroke::new(1.0_f32, t.outline.gamma_multiply(alpha * 0.65)),
+                    t.container,
+                    Stroke::new(1.0_f32, t.outline.gamma_multiply(0.65)),
                     StrokeKind::Inside,
                 );
                 let mut override_choice: Option<u8> = None;
@@ -924,14 +917,14 @@ fn render_action_bar(
                         let focus = button.has_focus();
                         let hot = button.hovered() || focus || menu_open;
                         let p = ui.painter();
-                        action_background(p, &button, menu_open, alpha, t);
+                        action_background(p, &button, menu_open, t);
                         let ink = if hot { t.primary } else { t.muted };
                         p.text(
                             r.center(),
                             Align2::CENTER_CENTER,
                             icon::DOTS_THREE,
                             symbol(18.),
-                            ink.gamma_multiply(alpha),
+                            ink,
                         );
                         if !menu_open && presence.interactive {
                             button.clone().on_hover_text(tip);
@@ -1025,19 +1018,13 @@ fn render_action_bar(
                     let focus = button.has_focus();
                     let hot = button.hovered() || focus;
                     let p = ui.painter();
-                    action_background(p, &button, false, alpha, t);
+                    action_background(p, &button, false, t);
                     let ink = if hot || (!second && copied) {
                         t.primary
                     } else {
                         t.muted
                     };
-                    p.text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        glyph,
-                        symbol(18.),
-                        ink.gamma_multiply(alpha),
-                    );
+                    p.text(r.center(), Align2::CENTER_CENTER, glyph, symbol(18.), ink);
                     let button = if presence.interactive {
                         button.on_hover_text(tip)
                     } else {
@@ -1079,20 +1066,14 @@ fn render_action_bar(
     )
 }
 
-fn action_background(
-    p: &egui::Painter,
-    button: &egui::Response,
-    selected: bool,
-    alpha: f32,
-    t: Theme,
-) {
+fn action_background(p: &egui::Painter, button: &egui::Response, selected: bool, t: Theme) {
     let state = Interaction::sample(button, t);
     let rect = button.rect.shrink(1.);
     let radius = shape::button(Kind::Plain, rect.height(), state.press);
     if selected {
         p.rect_filled(rect, radius, t.high);
     }
-    state.paint(p, rect, radius, t.primary.gamma_multiply(alpha), t.primary);
+    state.paint(p, rect, radius, t.primary, t.primary);
 }
 
 fn disclosure(
@@ -1220,9 +1201,11 @@ fn copy(ui: &mut Ui, t: Theme, content: &str) {
 fn copy_button(ui: &mut Ui, t: Theme, content: &str, label: &str, width: f32) {
     let id = ui.next_auto_id().with("copied");
     let now = ui.input(|i| i.time);
-    let active = ui
-        .data(|d| d.get_temp::<f64>(id))
-        .is_some_and(|until| now < until);
+    let until = ui.data(|d| d.get_temp::<f64>(id));
+    let active = until.is_some_and(|end| before_deadline(ui.ctx(), end));
+    if until.is_some() && !active {
+        ui.data_mut(|d| d.remove::<f64>(id));
+    }
     let (glyph, title) = if active {
         (icon::CHECK, tr("Copied"))
     } else {
@@ -1244,7 +1227,7 @@ fn copy_button(ui: &mut Ui, t: Theme, content: &str, label: &str, width: f32) {
     if response.clicked() {
         ui.ctx().copy_text(content.to_owned());
         ui.data_mut(|d| d.insert_temp(id, now + 1.6));
-        request_repaint_if_visible(ui.ctx(), Some(Duration::from_millis(1610)));
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1851,6 +1834,50 @@ mod virtualization_tests {
     use super::*;
     use egui::{Context, Event, PointerButton, RawInput, Shape};
     use serde_json::json;
+
+    #[test]
+    fn copied_indication_rearms_after_intermediate_repaints() {
+        use std::time::Duration;
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let theme = Theme::new(Color32::BLUE, false, true);
+        let sample = |time, seed: bool| {
+            let out = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if seed {
+                            let id = ui.next_auto_id().with("copied");
+                            ui.data_mut(|d| d.insert_temp(id, 1.6_f64));
+                        }
+                        copy_button(ui, theme, "fixture", "Copy", 112.);
+                    });
+                },
+            );
+            let copied = out
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == tr("Copied")));
+            (
+                copied,
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            )
+        };
+        sample(0., true);
+        sample(0.1, false);
+        let (visible, delay) = sample(0.8, false);
+        assert!(visible);
+        assert!(
+            delay > Duration::ZERO && delay <= Duration::from_millis(800),
+            "delay={delay:?}"
+        );
+        let (visible, delay) = sample(1.59, false);
+        assert!(visible && delay <= Duration::from_millis(11));
+        assert!(!sample(1.61, false).0);
+    }
 
     #[test]
     fn transcript_viewport_culls_offscreen_rows_and_clears_on_attach() {

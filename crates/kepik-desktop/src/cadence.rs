@@ -2,12 +2,12 @@
 //! streams, and skip redundant OpenGL redraws when pointer movement cannot alter
 //! any visible hover state, cursor icon, tooltip, or animation.
 //!
-//! There is no periodic timer: eframe owns all wakeups and sleeps indefinitely
-//! on a quiet window.
+//! A quiet window sleeps indefinitely. There is no periodic timer.
 use crate::design::motion::{is_any_menu_open, with_hover_registry, MascotWatch};
-use egui::{Context, LayerId, Pos2};
+use egui::{Context, LayerId, Pos2, Vec2};
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
+use winit::event_loop::ControlFlow;
 
 struct Cadence {
     interval: Duration,
@@ -40,21 +40,33 @@ impl Cadence {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct MascotState {
+    quills: bool,
+    flower: bool,
+    sector: u8,
+    direction: Vec2,
+}
+
 fn mascot_state(
     ctx: &Context,
     top_layer: Option<LayerId>,
     watch: MascotWatch,
     pos: Pos2,
-) -> (bool, bool, u8) {
-    let local_pos = ctx
-        .layer_transform_from_global(watch.layer_id)
-        .map_or(pos, |t| t * pos);
-    let inside_scene = top_layer == Some(watch.layer_id) && watch.scene_rect.contains(local_pos);
-    if !inside_scene {
-        return (false, false, 255);
-    }
-    let quills = local_pos.distance(watch.center) < 100. * watch.scale;
-    let star = local_pos.distance(watch.center) < 96. * watch.scale;
+) -> MascotState {
+    use crate::illustration::{scene_position, welcome_body, FLOWER_RADIUS, QUILL_RADIUS};
+    let Some(local_pos) = scene_position(ctx, watch.layer_id, watch.scene_rect, top_layer, pos)
+    else {
+        return MascotState {
+            quills: false,
+            flower: false,
+            sector: 255,
+            direction: Vec2::ZERO,
+        };
+    };
+    let (body, scale) = welcome_body(watch.center, watch.scale);
+    let quills = local_pos.distance(body) < QUILL_RADIUS * scale;
+    let flower = local_pos.distance(watch.center) < FLOWER_RADIUS * watch.scale;
     let delta = local_pos - watch.eye;
     let sector = if delta.length_sq() < 1e-4 {
         254
@@ -65,7 +77,12 @@ fn mascot_state(
         let norm = (delta.y.atan2(delta.x) + PI) / TAU;
         ((norm * 16.0).floor() as i32).rem_euclid(16) as u8
     };
-    (quills, star, sector)
+    MascotState {
+        quills,
+        flower,
+        sector,
+        direction: delta.normalized(),
+    }
 }
 
 /// Decision for a single `CursorMoved` event when no mouse button is held.
@@ -73,8 +90,32 @@ fn mascot_state(
 enum PointerGateDecision {
     /// Visual state cannot change: defer cursor position without scheduling a redraw.
     Defer,
+    /// Same gaze sector during motion. Paint the exact direction once the burst stops.
+    Settle,
     /// Visual state may change: deliver at display cadence.
     Repaint,
+}
+
+// A deferred gaze only needs one wake after the last sample. While winit is
+// asleep, borrow its deadline without discarding an earlier eframe request.
+// Restore its original wait mode on *any* wake, even unrelated native input.
+#[derive(Default)]
+struct GazeWake {
+    deadline: Option<Instant>,
+    restore: Option<ControlFlow>,
+}
+
+impl GazeWake {
+    fn before_wait(&mut self, flow: ControlFlow) -> Option<ControlFlow> {
+        let when = self.deadline?;
+        match flow {
+            ControlFlow::Poll => return None,
+            ControlFlow::WaitUntil(earlier) if earlier <= when => return None,
+            _ => {}
+        }
+        self.restore = Some(flow);
+        Some(ControlFlow::WaitUntil(when))
+    }
 }
 
 /// Track membership of the painted hit regions. These are frozen until
@@ -86,7 +127,7 @@ struct HoverGate {
     bypass: bool,
     screen: Option<egui::Rect>,
     top_layer: Option<LayerId>,
-    mascot: Option<(MascotWatch, (bool, bool, u8))>,
+    mascot: Option<(MascotWatch, MascotState)>,
     regions: Vec<(egui::Rect, bool)>,
     continuous: Vec<egui::Rect>,
     layers: Vec<LayerId>,
@@ -107,14 +148,22 @@ impl HoverGate {
                 .regions
                 .iter()
                 .any(|(rect, inside)| rect.contains(pos) != *inside)
-            || self.mascot.is_some_and(|(watch, state)| {
-                mascot_state(ctx, self.top_layer, watch, pos) != state
-            })
         {
-            PointerGateDecision::Repaint
-        } else {
-            PointerGateDecision::Defer
+            return PointerGateDecision::Repaint;
         }
+        if let Some((watch, old)) = self.mascot {
+            let state = mascot_state(ctx, self.top_layer, watch, pos);
+            if state.quills != old.quills
+                || state.flower != old.flower
+                || state.sector != old.sector
+            {
+                return PointerGateDecision::Repaint;
+            }
+            if state.direction != old.direction {
+                return PointerGateDecision::Settle;
+            }
+        }
+        PointerGateDecision::Defer
     }
 
     fn after_paint(&mut self, ctx: &Context) {
@@ -180,10 +229,10 @@ impl HoverGate {
         self.last_painted_pos = None;
     }
 
-    fn finish_frame(&mut self, ctx: &Context, deferred: Option<Pos2>) -> bool {
+    fn finish_frame(&mut self, ctx: &Context, deferred: Option<Pos2>) -> PointerGateDecision {
         self.after_paint(ctx);
-        // A button may have appeared under the parked cursor during layout.
-        deferred.is_some_and(|p| self.on_cursor_moved(ctx, p) == PointerGateDecision::Repaint)
+        // The layout may have moved a control or the gaze origin under a parked cursor.
+        deferred.map_or(PointerGateDecision::Defer, |p| self.on_cursor_moved(ctx, p))
     }
 }
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -296,6 +345,7 @@ pub(super) fn run(
         pending: Vec<(WindowId, WindowEvent)>,
         deferred_cursor: Option<(WindowId, WindowEvent)>,
         cursor_in_flight: bool,
+        gaze: GazeWake,
         hover_gate: HoverGate,
         cadence: Cadence,
     }
@@ -337,6 +387,7 @@ pub(super) fn run(
         }
 
         fn flush_queued_inputs(&mut self, el: &ActiveEventLoop) {
+            self.gaze.deadline = None;
             for (window, input) in self.pending.drain(..) {
                 self.app.window_event(el, window, input);
             }
@@ -370,13 +421,16 @@ pub(super) fn run(
                 if let Some(surface) = self.surface.get() {
                     let ppp = surface.ctx.pixels_per_point().max(0.1);
                     let logical = egui::pos2(position.x as f32 / ppp, position.y as f32 / ppp);
-                    if self.hover_gate.on_cursor_moved(&surface.ctx, logical)
-                        == PointerGateDecision::Defer
-                        && self.pending.is_empty()
-                        && !self.cursor_in_flight
-                    {
-                        self.deferred_cursor = Some((id, event));
-                        return;
+                    self.gaze.deadline = None;
+                    if self.pending.is_empty() && !self.cursor_in_flight {
+                        let decision = self.hover_gate.on_cursor_moved(&surface.ctx, logical);
+                        if decision != PointerGateDecision::Repaint {
+                            if decision == PointerGateDecision::Settle {
+                                self.gaze.deadline = Some(Instant::now() + self.cadence.interval);
+                            }
+                            self.deferred_cursor = Some((id, event));
+                            return;
+                        }
                     }
                     // A fresher CursorMoved supersedes any previously deferred cursor.
                     self.deferred_cursor = None;
@@ -388,9 +442,11 @@ pub(super) fn run(
             // queued leave must invalidate the signature even if painted later.
             if matches!(event, WindowEvent::CursorLeft { .. }) {
                 self.deferred_cursor = None;
+                self.gaze.deadline = None;
                 self.hover_gate.clear_pointer();
             }
             if matches!(event, WindowEvent::MouseWheel { .. }) {
+                self.gaze.deadline = None;
                 if let Some(cursor) = self.deferred_cursor.take() {
                     self.pending.push(cursor);
                 }
@@ -446,8 +502,14 @@ pub(super) fn run(
                         }
                         _ => None,
                     };
-                    if self.hover_gate.finish_frame(&surface.ctx, deferred) {
-                        self.flush_queued_inputs(el);
+                    match self.hover_gate.finish_frame(&surface.ctx, deferred) {
+                        PointerGateDecision::Repaint => self.flush_queued_inputs(el),
+                        PointerGateDecision::Settle => {
+                            self.gaze
+                                .deadline
+                                .get_or_insert_with(|| Instant::now() + self.cadence.interval);
+                        }
+                        PointerGateDecision::Defer => self.gaze.deadline = None,
                     }
                 }
                 return;
@@ -497,11 +559,24 @@ pub(super) fn run(
         }
 
         fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
+            if let Some(flow) = self.gaze.restore.take() {
+                el.set_control_flow(flow);
+            }
             self.app.new_events(el, cause);
+            if self
+                .gaze
+                .deadline
+                .is_some_and(|when| when <= Instant::now())
+            {
+                self.flush_queued_inputs(el);
+            }
         }
 
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
             self.app.about_to_wait(el);
+            if let Some(flow) = self.gaze.before_wait(el.control_flow()) {
+                el.set_control_flow(flow);
+            }
         }
 
         fn suspended(&mut self, el: &ActiveEventLoop) {
@@ -556,6 +631,7 @@ pub(super) fn run(
         pending: Vec::new(),
         deferred_cursor: None,
         cursor_in_flight: false,
+        gaze: GazeWake::default(),
         hover_gate: HoverGate::default(),
         cadence: Cadence::new(None),
     };
@@ -735,7 +811,7 @@ mod tests {
             );
             let forward = gate.finish_frame(&ctx, Some(parked));
             assert_eq!(gate.last_painted_pos, Some(origin));
-            assert_eq!(forward, frame == 4);
+            assert_eq!(forward == PointerGateDecision::Repaint, frame == 4);
         }
     }
 
@@ -781,6 +857,11 @@ mod tests {
             gate.on_cursor_moved(&ctx, pos2(210., 303.)),
             PointerGateDecision::Defer
         );
+        // A final position within one gaze sector still changes the glint.
+        assert_eq!(
+            gate.on_cursor_moved(&ctx, pos2(200., 157.)),
+            PointerGateDecision::Settle
+        );
         // Large angular sweep updates gaze sector smoothly.
         assert_eq!(
             gate.on_cursor_moved(&ctx, pos2(200., 120.)),
@@ -789,6 +870,168 @@ mod tests {
         // Entering the quills hover radius (100px) triggers spring immediately.
         assert_eq!(
             gate.on_cursor_moved(&ctx, pos2(505., 303.)),
+            PointerGateDecision::Repaint
+        );
+    }
+
+    #[test]
+    fn welcome_hover_wake_preserves_earlier_repaint_deadlines() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(2);
+        let when = start + Duration::from_millis(16);
+        let mut wake = GazeWake::default();
+        assert_eq!(wake.before_wait(ControlFlow::Wait), None);
+        wake.deadline = Some(when);
+        assert_eq!(wake.before_wait(ControlFlow::Poll), None);
+        assert_eq!(wake.before_wait(ControlFlow::WaitUntil(start)), None);
+        assert_eq!(
+            wake.before_wait(ControlFlow::WaitUntil(later)),
+            Some(ControlFlow::WaitUntil(when))
+        );
+        assert_eq!(wake.restore.take(), Some(ControlFlow::WaitUntil(later)));
+        assert_eq!(
+            wake.before_wait(ControlFlow::Wait),
+            Some(ControlFlow::WaitUntil(when))
+        );
+        assert_eq!(wake.restore.take(), Some(ControlFlow::Wait));
+    }
+
+    // Exercise Desktop::paint and its real nested workspace. A synthetic
+    // MascotWatch alone cannot tell whether the illustration sees the pointer.
+    #[test]
+    fn welcome_hover_paints_and_settles_without_polling_the_pointer() {
+        use egui::{Shape, ViewportId};
+        for (width, dpi, hz) in [(1230., 1., 60.), (460., 2., 120.)] {
+            let ctx = Context::default();
+            crate::design::fonts(&ctx);
+            let (bridge, _peer) = crate::bridge::fixture::pair();
+            let mut app = crate::Desktop::with_bridge(&ctx, None, bridge, Default::default());
+            app.online = true;
+            let mut gate = HoverGate::default();
+            let mut time = 0.;
+            let mut settle = |app: &mut crate::Desktop, mut events: Vec<Event>| {
+                let mut samples = Vec::new();
+                if let Some(Event::PointerMoved(pos)) = events.first() {
+                    assert_eq!(
+                        gate.on_cursor_moved(&ctx, *pos),
+                        PointerGateDecision::Repaint
+                    );
+                }
+                loop {
+                    time += 1. / hz;
+                    let mut raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 810.))),
+                        time: Some(time),
+                        events: std::mem::take(&mut events),
+                        focused: false,
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(dpi);
+                    let out = ctx.run(raw, |ctx| app.paint(ctx));
+                    gate.after_paint(&ctx);
+                    let flower = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Mesh(m) if m.vertices.len() == 194 => Some(&m.vertices),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let origin = flower[0].pos;
+                    let quill = out
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Path(p)
+                                if p.points.len() == 3
+                                    && p.fill == crate::design::hex("#D44E14") =>
+                            {
+                                Some(p.points[1].y)
+                            }
+                            _ => None,
+                        })
+                        .min_by(f32::total_cmp)
+                        .unwrap();
+                    let eye = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Circle(c)
+                                if c.fill == egui::Color32::WHITE
+                                    && c.center.distance(origin) < 60. =>
+                            {
+                                Some(c.center)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    samples.push((origin, eye, quill, flower[6].pos));
+                    if out.viewport_output[&ViewportId::ROOT].repaint_delay > Duration::ZERO {
+                        return samples;
+                    }
+                    assert!(samples.len() < 180, "welcome never settled");
+                }
+            };
+            let rest = *settle(&mut app, vec![]).last().unwrap();
+            let enter = settle(&mut app, vec![Event::PointerMoved(rest.0)]);
+            let hot = *enter.last().unwrap();
+            assert!(
+                hot.1.x < rest.1.x - 0.4,
+                "gaze stayed still: {rest:?} -> {hot:?}"
+            );
+            assert!(
+                hot.2 < rest.2 - 4. && hot.3.distance(rest.3) > 1.,
+                "quills or flower stayed still"
+            );
+            assert!(enter
+                .iter()
+                .any(|s| s.2 < rest.2 && s.2 > hot.2 && s.3 != rest.3 && s.3 != hot.3));
+
+            app.panel = Some(crate::Panel::Settings);
+            assert_eq!(settle(&mut app, vec![]).last(), Some(&rest));
+            app.panel = None;
+            assert_eq!(settle(&mut app, vec![]).last(), Some(&hot));
+
+            let exit = settle(&mut app, vec![Event::PointerGone]);
+            assert!(exit
+                .iter()
+                .any(|s| s.2 < rest.2 && s.2 > hot.2 && s.3 != rest.3 && s.3 != hot.3));
+            assert_eq!(exit.last(), Some(&rest));
+            app.theme.motion = false;
+            assert!(settle(&mut app, vec![Event::PointerMoved(rest.0)])
+                .iter()
+                .all(|s| *s == rest));
+        }
+    }
+
+    #[test]
+    fn welcome_hover_gate_distinguishes_the_flower_edge_from_the_quills() {
+        let ctx = Context::default();
+        let mut gate = HoverGate::default();
+        let center = pos2(400., 300.);
+        let scale = 0.96;
+        let inside = center + vec2(95., 0.) * scale;
+        let outside = center + vec2(97., 0.) * scale;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+            events: vec![Event::PointerMoved(inside)],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            begin_hover_frame(ctx);
+            CentralPanel::default().show(ctx, |ui| {
+                let t = crate::design::Theme::new(crate::design::hex("#0470D1"), true, true);
+                crate::illustration::welcome(ui, center, scale, t);
+            });
+        });
+        gate.after_paint(&ctx);
+        assert!(gate.mascot.is_some());
+        // Both positions have the same gaze sector and lifted quills.
+        assert_eq!(
+            gate.on_cursor_moved(&ctx, outside),
             PointerGateDecision::Repaint
         );
     }

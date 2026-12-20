@@ -310,7 +310,7 @@ impl Desktop {
             && snapshot["running"] == true
             && !self.conversation.busy();
         self.stopping = false;
-        self.focus = true;
+        self.focus = self.panel.is_none();
         self.error = self
             .edit_warning
             .take()
@@ -519,6 +519,7 @@ impl Desktop {
         self.scope = Transition::default();
         self.accounts = Default::default();
         self.picker = Default::default();
+        self.model_switch = None;
         self.from_picker = false;
         self.tools.clear();
         self.capabilities_report = None;

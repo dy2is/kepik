@@ -31,6 +31,18 @@ pub fn request_repaint_if_visible(ctx: &Context, after: Option<Duration>) {
     }
 }
 
+/// A deadline can lose its wake to an earlier repaint in the same pass.
+/// Re-arm it whenever the timed state is drawn, until it actually expires.
+pub fn before_deadline(ctx: &Context, until: f64) -> bool {
+    let remaining = ctx.input(|i| until - i.time);
+    if remaining > 0. {
+        request_repaint_if_visible(ctx, Some(Duration::from_secs_f64(remaining)));
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Motion {
     spring: Spring,
@@ -157,7 +169,7 @@ impl Spring {
 pub fn press(r: &Response, motion: bool) -> f32 {
     let ctx = &r.ctx;
     let now = ctx.input(|i| i.time);
-    let stamp = r.id.with("press-until");
+    let stamp = r.id.with("press-until").with(ctx.viewport_id());
     let clicked = r.clicked();
     let pulse = ctx.data_mut(|d| {
         if motion && r.enabled() {
@@ -304,6 +316,16 @@ struct PresenceState {
 }
 
 impl Presence {
+    /// Retire interaction without egui's extra disabled tint. Preserve the
+    /// parent's fade and clipping when this is a nested transition.
+    pub fn apply(self, ui: &mut Ui) {
+        let opacity = ui.opacity() * self.effects;
+        if !self.interactive {
+            ui.disable();
+        }
+        ui.set_opacity(opacity);
+    }
+
     pub const HIDDEN: Self = Self {
         spatial: 0.,
         effects: 0.,
@@ -324,6 +346,7 @@ impl Presence {
     ///
     /// Closed & unmounted widgets cost zero state and zero repaints.
     pub fn sample(ctx: &Context, id: Id, open: bool, motion: bool, spec: PresenceSpec) -> Self {
+        let id = id.with(ctx.viewport_id());
         let minimized = is_window_minimized(ctx);
         if !motion || minimized {
             if !open {
@@ -516,26 +539,14 @@ impl Presence {
 
     /// Returns true if `id` currently has mounted presence state in `ctx.data`.
     pub fn is_mounted(ctx: &Context, id: Id) -> bool {
+        let id = id.with(ctx.viewport_id());
         ctx.data(|d| d.get_temp::<PresenceState>(id).is_some())
     }
 
     /// Remove stored presence state for `id`.
     pub fn clear(ctx: &Context, id: Id) {
+        let id = id.with(ctx.viewport_id());
         ctx.data_mut(|d| d.remove::<PresenceState>(id));
-    }
-
-    /// Transfer active presence state from `from_id` to `to_id` so an outgoing
-    /// surface can finish exiting independently of a freshly re-entered `from_id`.
-    pub fn hand_off_exit(ctx: &Context, from_id: Id, to_id: Id) {
-        ctx.data_mut(|d| {
-            if let Some(mut state) = d.get_temp::<PresenceState>(from_id) {
-                d.remove::<PresenceState>(from_id);
-                state.target = 1.;
-                state.cached.active = false;
-                state.cached.interactive = false;
-                d.insert_temp(to_id, state);
-            }
-        });
     }
 }
 
@@ -565,7 +576,7 @@ pub fn retain<T: Clone + Send + Sync + 'static>(
     spec: PresenceSpec,
 ) -> Option<Retained<T>> {
     let presence = Presence::sample(ctx, id.with("presence"), current.is_some(), motion, spec);
-    let cache_id = id.with("retained");
+    let cache_id = id.with("retained").with(ctx.viewport_id());
     if !presence.mounted {
         ctx.data_mut(|d| d.remove::<T>(cache_id));
         return None;
@@ -597,10 +608,11 @@ pub fn menu_id(trigger_id: Id) -> Id {
 
 /// Open a `menu_popup` by its popup `Id` (derived via `menu_id(trigger.id)`).
 pub fn open_menu(ctx: &Context, id: Id) {
+    let key = Id::new(ACTIVE_MENU_KEY).with(ctx.viewport_id());
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
         d.insert_temp(
-            Id::new(ACTIVE_MENU_KEY),
+            key,
             ActiveMenu {
                 id,
                 opened_frame: frame,
@@ -613,8 +625,8 @@ pub fn open_menu(ctx: &Context, id: Id) {
 
 /// Close a `menu_popup` by its popup `Id`.
 pub fn close_menu(ctx: &Context, id: Id) {
+    let key = Id::new(ACTIVE_MENU_KEY).with(ctx.viewport_id());
     ctx.data_mut(|d| {
-        let key = Id::new(ACTIVE_MENU_KEY);
         if d.get_temp::<ActiveMenu>(key).is_some_and(|m| m.id == id) {
             d.remove::<ActiveMenu>(key);
         }
@@ -624,21 +636,24 @@ pub fn close_menu(ctx: &Context, id: Id) {
 
 /// Close any open `menu_popup` (and any raw `egui::Popup`).
 pub fn close_all_menus(ctx: &Context) {
-    ctx.data_mut(|d| d.remove::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)));
+    let key = Id::new(ACTIVE_MENU_KEY).with(ctx.viewport_id());
+    ctx.data_mut(|d| d.remove::<ActiveMenu>(key));
     egui::Popup::close_all(ctx);
 }
 
 /// Returns true when the menu `id` is currently active (not merely exiting).
 pub fn is_menu_open(ctx: &Context, id: Id) -> bool {
+    let key = Id::new(ACTIVE_MENU_KEY).with(ctx.viewport_id());
     let frame = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)))
+    ctx.data(|d| d.get_temp::<ActiveMenu>(key))
         .is_some_and(|m| m.id == id && frame <= m.last_seen_frame + 2)
 }
 
 /// Returns true when any `menu_popup` or `egui::Popup` is currently active.
 pub fn is_any_menu_open(ctx: &Context) -> bool {
+    let key = Id::new(ACTIVE_MENU_KEY).with(ctx.viewport_id());
     let frame = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)))
+    ctx.data(|d| d.get_temp::<ActiveMenu>(key))
         .is_some_and(|m| frame <= m.last_seen_frame + 2)
         || egui::Popup::is_any_open(ctx)
 }
@@ -674,8 +689,8 @@ pub fn menu_popup<R>(
     let active = is_menu_open(&ctx, popup_id);
     if active {
         let frame = ctx.cumulative_frame_nr();
+        let key = Id::new(ACTIVE_MENU_KEY).with(ctx.viewport_id());
         ctx.data_mut(|d| {
-            let key = Id::new(ACTIVE_MENU_KEY);
             if let Some(mut m) = d.get_temp::<ActiveMenu>(key) {
                 if m.id == popup_id {
                     m.last_seen_frame = frame;
@@ -692,7 +707,7 @@ pub fn menu_popup<R>(
         t.motion,
         PresenceSpec::POPOVER,
     );
-    let size_id = popup_id.with("size");
+    let size_id = popup_id.with("size").with(ctx.viewport_id());
     if !presence.mounted {
         ctx.data_mut(|d| d.remove::<Vec2>(size_id));
         return None;
@@ -716,16 +731,15 @@ pub fn menu_popup<R>(
     };
 
     let k = presence.spatial.clamp(0., 1.);
-    let alpha = presence.effects;
     let slide = 6. * (1. - presence.spatial) * if place_above { 1. } else { -1. };
     let pos = Pos2::new(x, y + slide);
 
     let frame_style = Frame::NONE
-        .fill(t.raised.gamma_multiply(alpha))
+        .fill(t.raised)
         .corner_radius(CornerRadius::same(super::shape::LARGE))
         .inner_margin(6)
-        .stroke(Stroke::new(1_f32, t.outline.gamma_multiply(alpha)))
-        .shadow(super::elevation_shadow(t, 2, alpha));
+        .stroke(Stroke::new(1_f32, t.outline))
+        .shadow(super::elevation_shadow(t, 2, 1.));
 
     let mut out: Option<(R, bool)> = None;
     let area = Area::new(popup_id)
@@ -750,10 +764,7 @@ pub fn menu_popup<R>(
                     ui.set_clip_rect(ui.clip_rect().intersect(clip));
                 }
             }
-            ui.set_opacity(alpha);
-            if !presence.interactive {
-                ui.disable();
-            }
+            presence.apply(ui);
             frame_style.show(ui, |ui| {
                 ui.set_width(width);
                 let inner = ui.scope_builder(UiBuilder::new().closable(), |ui| {
@@ -770,8 +781,9 @@ pub fn menu_popup<R>(
     }
 
     if presence.active {
+        let key = Id::new(ACTIVE_MENU_KEY).with(ctx.viewport_id());
         let just_opened = ctx
-            .data(|d| d.get_temp::<ActiveMenu>(Id::new(ACTIVE_MENU_KEY)))
+            .data(|d| d.get_temp::<ActiveMenu>(key))
             .is_some_and(|m| m.id == popup_id && m.opened_frame == ctx.cumulative_frame_nr());
         let closed_by_inner = out.as_ref().is_some_and(|(_, c)| *c);
         if closed_by_inner || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -811,7 +823,7 @@ pub fn collapsible(
         motion,
         PresenceSpec::FAST,
     );
-    let height_id = id.with("height");
+    let height_id = id.with("height").with(ui.ctx().viewport_id());
     if !presence.mounted {
         ui.ctx().data_mut(|d| d.remove::<f32>(height_id));
         return presence;
@@ -831,10 +843,7 @@ pub fn collapsible(
         let clip = Rect::from_min_size(origin, vec2(avail_w, est_vis_h));
         child.set_clip_rect(ui.clip_rect().intersect(clip));
     }
-    child.set_opacity(presence.effects);
-    if !presence.interactive {
-        child.disable();
-    }
+    presence.apply(&mut child);
     add_body(&mut child);
 
     let natural_h = child.min_rect().height().max(0.);
@@ -941,6 +950,101 @@ mod tests {
         RawInput {
             time: Some(time),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn closing_disclosure_keeps_its_painted_alpha_and_inherits_the_parent() {
+        let ctx = Context::default();
+        let sample = |time, open, parent| {
+            let mut opacity = None;
+            let _ = ctx.run(input(time), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.set_opacity(parent);
+                    let presence = collapsible(ui, Id::new("card"), open, true, |child| {
+                        assert_eq!(child.is_enabled(), open);
+                        opacity = Some(child.opacity());
+                        child.add_space(60.);
+                    });
+                    if let Some(alpha) = opacity {
+                        assert!(
+                            (alpha - parent * presence.effects).abs() < 1e-5,
+                            "painted alpha={alpha} parent={parent} effects={}",
+                            presence.effects
+                        );
+                    }
+                });
+            });
+            opacity
+        };
+        sample(0., true, 1.);
+        assert_eq!(sample(1., true, 1.), Some(1.));
+        assert_eq!(sample(1.1, false, 1.), Some(1.));
+        assert!((0.1..0.5).contains(&sample(1.12, false, 0.5).unwrap()));
+        assert_eq!(sample(1.6, false, 1.), None);
+    }
+
+    #[test]
+    fn identical_control_ids_in_other_viewports_do_not_interrupt_motion() {
+        let ctx = Context::default();
+        let other = egui::ViewportId::from_hash_of("second");
+        let root = egui::ViewportId::ROOT;
+        let sample = |viewport_id, time, open| {
+            let mut raw = input(time);
+            raw.viewport_id = viewport_id;
+            raw.viewports.insert(other, Default::default());
+            let mut value = None;
+            let _ = ctx.run(raw, |ctx| {
+                let key = Id::new("control");
+                value = Some((
+                    Spring::FastSpatial.sample(ctx, key, open, true),
+                    Presence::sample(ctx, key, open, true, PresenceSpec::FAST),
+                ));
+            });
+            value.unwrap()
+        };
+        sample(root, 0., false);
+        sample(root, 1., true);
+        let (off, hidden) = sample(other, 1.01, false);
+        assert_eq!(off, 0.);
+        assert_eq!(hidden, Presence::HIDDEN);
+        let (thumb, panel) = sample(root, 1.05, true);
+        assert!((0.4..0.7).contains(&thumb));
+        assert!((thumb - panel.spatial).abs() < 1e-5);
+    }
+
+    #[test]
+    fn redraws_drive_springs_through_the_last_sample_and_then_stop() {
+        for hz in [30., 60., 120., 144., 240.] {
+            let ctx = Context::default();
+            let id = Id::new("sample");
+            let mut time = 0.;
+            for target in [false, true, false] {
+                let mut samples = Vec::new();
+                for n in 0..300 {
+                    let mut passes = Vec::new();
+                    let out = ctx.run(input(time), |ctx| {
+                        let x = Spring::Spatial.sample(ctx, id, target, true);
+                        if n == 1 && passes.is_empty() {
+                            ctx.request_discard("measure the same layout twice");
+                        }
+                        passes.push(x);
+                    });
+                    assert!(passes.iter().all(|&x| x == passes[0]));
+                    samples.push(passes[0]);
+                    time += if n == 2 { 0.042 } else { 1. / hz };
+                    if out.viewport_output[&egui::ViewportId::ROOT].repaint_delay > Duration::ZERO {
+                        break;
+                    }
+                }
+                let goal = if target { 1. } else { 0. };
+                if samples[0] != goal {
+                    assert!(samples.iter().any(|&x| x > 0. && x < 1.));
+                }
+                assert_eq!(samples.last(), Some(&goal));
+                assert!(samples.len() < 300);
+                time += 5.;
+            }
         }
     }
 
@@ -1224,7 +1328,7 @@ mod tests {
         // Once unmounted, cached T is removed from ctx.data.
         assert!(run(2.5, None).is_none());
         assert!(ctx
-            .data(|d| d.get_temp::<String>(id.with("retained")))
+            .data(|d| d.get_temp::<String>(id.with("retained").with(egui::ViewportId::ROOT)))
             .is_none());
     }
 

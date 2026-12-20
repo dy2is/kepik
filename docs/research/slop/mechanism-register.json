@@ -549,6 +549,30 @@
       "removal_condition": "Remove when native text rendering supports system color glyphs and an equivalent inert Markdown renderer."
     },
     {
+      "id": "desktop.motion",
+      "owner": "kepik-desktop",
+      "contract": "Deliver the last visible pointer state and finish motion in its own viewport. Retain only paint for a dismissed panel, release its controls immediately and respect reduced motion.",
+      "paths": [
+        "crates/kepik-desktop/src/cadence.rs",
+        "crates/kepik-desktop/src/illustration.rs",
+        "crates/kepik-desktop/src/design/motion.rs",
+        "crates/kepik-desktop/src/main.rs",
+        "crates/kepik-desktop/src/panels.rs",
+        "crates/kepik-desktop/src/panels/outgoing.rs",
+        "crates/kepik-desktop/src/models.rs",
+        "crates/kepik-desktop/src/panels/popover_tests/motion.rs"
+      ],
+      "tests": [
+        "cadence::tests::welcome_hover_paints_and_settles_without_polling_the_pointer",
+        "panels::popover_tests::motion::picker_body_travels_with_the_top_and_leaves_no_controls_or_paint",
+        "frame_tests::visible_stream_tint_settles_without_the_working_indicator",
+        "frame_tests::focus_loss_cancels_stale_clicks_and_preserves_a_new_press"
+      ],
+      "negative_control": "panels::popover_tests::motion::dismiss_press_does_not_activate_the_control_behind_it",
+      "cost": "S",
+      "removal_condition": "Remove when native event scheduling and panel transitions preserve clipped geometry, reversal, input cancellation and exact final frames without polling."
+    },
+    {
       "id": "desktop.preferences",
       "owner": "kepik-desktop",
       "contract": "Persist presentation and keyboard choices independently of the daemon and preserve exact model IDs.",

@@ -347,10 +347,7 @@ impl Desktop {
                     let header = Rect::from_min_size(rect.min, vec2(rect.width(), h));
                     let full_header = Rect::from_min_size(rect.min, vec2(rect.width(), 54.));
                     area(ui, "active_agents", header, |ui| {
-                        ui.set_opacity(ret.presence.effects);
-                        if !ret.presence.interactive {
-                            ui.disable();
-                        }
+                        ret.presence.apply(ui);
                         area(ui, "active_agents_inner", full_header, |ui| {
                             self.active_agents_list(ui, &ret.value, ret.presence.interactive);
                         });
@@ -603,10 +600,7 @@ impl Desktop {
                             pos2(edit.right(), rect.bottom()),
                         )));
                     }
-                    ui.set_opacity(review_p.effects);
-                    if !review_p.interactive {
-                        ui.disable();
-                    }
+                    review_p.apply(ui);
                     ui.horizontal_centered(|ui| {
                         ui.label(
                             RichText::new(tr("Turn interrupted"))
@@ -642,10 +636,7 @@ impl Desktop {
                     if !p.active {
                         ui.set_clip_rect(ui.clip_rect().intersect(clip_bounds));
                     }
-                    ui.set_opacity(p.effects);
-                    if !p.interactive {
-                        ui.disable();
-                    }
+                    p.apply(ui);
                     ui.painter().rect(
                         bounds,
                         shape::LARGE,
@@ -743,10 +734,7 @@ impl Desktop {
                     .max_rect(sheet),
                 |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(clip));
-                    ui.set_opacity(sheet_p.effects);
-                    if !sheet_p.interactive {
-                        ui.disable();
-                    }
+                    sheet_p.apply(ui);
                     ui.painter().rect_filled(
                         sheet,
                         CornerRadius {
@@ -784,10 +772,7 @@ impl Desktop {
                         0,
                         t.surface.gamma_multiply(compact_p.effects),
                     );
-                    ui.set_opacity(compact_p.effects);
-                    if !compact_p.interactive {
-                        ui.disable();
-                    }
+                    compact_p.apply(ui);
                     self.thread_view(ui, false, compact_p.interactive);
                 },
             );
@@ -1114,10 +1099,7 @@ impl Desktop {
                             if !note_p.active {
                                 ui.set_clip_rect(ui.clip_rect().intersect(clip_r));
                             }
-                            ui.set_opacity(note_p.effects);
-                            if !note_p.interactive {
-                                ui.disable();
-                            }
+                            note_p.apply(ui);
                             notice.show(ui, t, r.translate(vec2(0., slide_y)))
                         },
                     )

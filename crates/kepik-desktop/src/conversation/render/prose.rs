@@ -216,6 +216,14 @@ fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {
             })
             .response
             .rect;
+        // The working indicator can be clipped while the last visible
+        // text is still settling. Own the wake until Ink clears the tint.
+        if ink.is_some_and(Ink::active)
+            && matches!(block.body, Body::Text { .. } | Body::Code { .. })
+            && ui.is_rect_visible(rect)
+        {
+            crate::design::motion::request_repaint_if_visible(ui.ctx(), None);
+        }
         if block.quotes > 0 && inset > 6 {
             let x = rect.left() + inset as f32 - 10.;
             rail(ui, rect, x, t.secondary);

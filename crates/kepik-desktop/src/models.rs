@@ -212,7 +212,6 @@ pub(super) fn mark(ui: &Ui, t: Theme, id: &str, center: Pos2) {
 #[derive(Default)]
 pub(super) struct Picker {
     pub pending: Option<u64>,
-    pub switching: Option<u64>,
     pub source: Option<String>,
     focus: bool,
 }
@@ -286,7 +285,7 @@ impl Desktop {
             self.carry_draft = self.opening.is_some();
             self.panel = None;
         } else {
-            self.picker.switching =
+            self.model_switch =
                 self.request("model", json!({"session_id":self.session,"model":model}));
         }
     }
@@ -459,9 +458,14 @@ impl Desktop {
         let t = self.theme;
         let top = ui.cursor().top();
         let sources = self.model_sources();
+        let switching = self.model_switch.is_some()
+            || self
+                .accounts
+                .request
+                .as_ref()
+                .is_some_and(|(_, op)| matches!(op.as_str(), "start" | "switch_model"));
         if self.picker.pending.is_some()
-            || self.accounts.request.is_some() && !self.accounts.refreshing()
-            || self.picker.switching.is_some()
+            || self.accounts.request.is_some() && !self.accounts.refreshing() && !switching
         {
             design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
             return;
@@ -545,6 +549,15 @@ impl Desktop {
         ui.allocate_ui(vec2(ui.available_width(), 38.), |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
+                // Keep the list and scroll anchor in place while the daemon
+                // acknowledges a choice. Only the search row becomes status.
+                if switching {
+                    ui.allocate_ui(vec2(ui.available_width(), 34.), |ui| {
+                        ui.set_height(34.);
+                        design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
+                    });
+                    return;
+                }
                 if nested
                     && design::icon_button(
                         ui,
@@ -594,6 +607,9 @@ impl Desktop {
         let used = (ui.cursor().top() - top).max(0.);
         let list_h = (max_h - used).max(72.);
 
+        if switching {
+            ui.disable();
+        }
         let picked = ScrollArea::vertical()
             .id_salt(("catalog", &source, &q))
             .animated(t.motion)
@@ -608,9 +624,24 @@ impl Desktop {
         }
     }
 
-    pub(super) fn model_picker_footer(&mut self, ui: &mut Ui, width: f32, height: f32) {
+    pub(super) fn model_picker_footer(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        height: f32,
+        close_left: bool,
+    ) {
         let t = self.theme;
-        ui.allocate_ui(vec2(width, height), |ui| {
+        // The fused close target stays over the invoker. In a constrained
+        // viewport the panel can open towards the left instead.
+        let left = Layout::left_to_right(Align::Center);
+        let right = Layout::right_to_left(Align::Center);
+        let (actions, close) = if close_left {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        ui.allocate_ui_with_layout(vec2(width, height), actions, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
                 let add_label = tr("Add connection");
@@ -645,10 +676,12 @@ impl Desktop {
                     t.muted,
                 );
                 if add_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    self.cancel_picker_requests();
+                    self.picker = Picker::default();
                     self.open_accounts();
                 }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(close, |ui| {
                     let active_id = if self.model.is_empty() {
                         self.default_model().unwrap_or_default()
                     } else {
@@ -667,7 +700,10 @@ impl Desktop {
                     let max_pill_w = ui.available_width().max(64.);
                     let has_mark = !active_id.is_empty() && max_pill_w >= 88.;
                     let lead = if has_mark { 24. } else { 10. };
-                    let pill_w = (text_w + lead + 24.).clamp(64., max_pill_w);
+                    // The initial "Choose a model" trigger is wider than its
+                    // compact footer label. Keep the same center clickable.
+                    let trigger_w = self.model_anchor.map_or(0., |r| r.width());
+                    let pill_w = (text_w + lead + 24.).max(trigger_w).clamp(64., max_pill_w);
                     let (pill_rect, pill_resp) =
                         ui.allocate_exact_size(vec2(pill_w, 30.), Sense::click());
                     pill_resp.widget_info(|| {

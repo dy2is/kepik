@@ -1,33 +1,63 @@
 //! The night watch. The eye follows the pointer, and the quills lift on hover.
-use crate::design::{hex, motion::Spring, Theme};
+use crate::design::{
+    hex,
+    motion::{watch_mascot, MascotWatch, Spring},
+    Theme,
+};
 use egui::*;
 use std::f32::consts::TAU;
+
+pub const QUILL_RADIUS: f32 = 100.;
+pub const FLOWER_RADIUS: f32 = 96.;
+
+/// The watch uses the flower's coordinates. The mascot is slightly larger
+/// and shifted relative to it, including its quill response and gaze origin.
+pub fn welcome_body(center: Pos2, scale: f32) -> (Pos2, f32) {
+    (center + vec2(2., 2.) * scale, scale * 1.03)
+}
+
+fn scene_rect(ui: &Ui) -> Rect {
+    // The workspace paints the banner before allocating any widgets in its
+    // scope. Its min_rect (used by ui_contains_pointer) is still empty here.
+    ui.clip_rect().intersect(ui.max_rect())
+}
+
+pub fn scene_position(
+    ctx: &Context,
+    layer: LayerId,
+    scene: Rect,
+    top_layer: Option<LayerId>,
+    pos: Pos2,
+) -> Option<Pos2> {
+    if top_layer != Some(layer) || !scene.is_positive() {
+        return None;
+    }
+    let local = ctx
+        .layer_transform_from_global(layer)
+        .map_or(pos, |t| t * pos);
+    scene.contains(local).then_some(local)
+}
+
+fn scene_pointer(ui: &Ui) -> Option<Pos2> {
+    let pos = ui.input(|i| i.pointer.hover_pos())?;
+    scene_position(
+        ui.ctx(),
+        ui.layer_id(),
+        scene_rect(ui),
+        ui.ctx().layer_id_at(pos),
+        pos,
+    )
+}
 
 pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bool) {
     let p = ui.painter();
     let at = |x: f32, y: f32| center + vec2(x - 100., y - 64.) * s;
-    // Keep the empty canvas quiet behind a dialog. Only the welcome
-    // illustration reacts, never the small app mark or a reduced-motion view.
-    if scene && t.motion {
-        crate::design::motion::watch_mascot(
-            ui,
-            crate::design::motion::MascotWatch {
-                layer_id: ui.layer_id(),
-                scene_rect: ui.clip_rect().intersect(ui.max_rect()),
-                center,
-                eye: at(134., 67.),
-                scale: s,
-            },
-        );
-    }
-    let pointer = (scene && t.motion && ui.ui_contains_pointer())
-        .then(|| ui.input(|i| i.pointer.hover_pos()))
-        .flatten();
+    let pointer = (scene && t.motion).then(|| scene_pointer(ui)).flatten();
     let lift = if scene {
         Spring::Spatial.sample(
             ui.ctx(),
             ui.id().with("quills"),
-            pointer.is_some_and(|pt| pt.distance(center) < 100. * s),
+            pointer.is_some_and(|pt| pt.distance(center) < QUILL_RADIUS * s),
             t.motion,
         )
     } else {
@@ -143,10 +173,21 @@ pub fn mascot(ui: &Ui, center: Pos2, s: f32, t: Theme, scene: bool, backdrop: bo
 /// inward curves stay smooth. Only the pointer response changes the silhouette.
 pub fn welcome(ui: &Ui, center: Pos2, s: f32, t: Theme) {
     let p = ui.painter();
-    let hot = ui.ui_contains_pointer()
-        && ui
-            .input(|i| i.pointer.hover_pos())
-            .is_some_and(|point| point.distance(center) < 96. * s);
+    let (body, scale) = welcome_body(center, s);
+    if t.motion {
+        watch_mascot(
+            ui,
+            MascotWatch {
+                layer_id: ui.layer_id(),
+                scene_rect: scene_rect(ui),
+                center,
+                eye: body + vec2(34., 3.) * scale,
+                scale: s,
+            },
+        );
+    }
+    let hot = t.motion
+        && scene_pointer(ui).is_some_and(|point| point.distance(center) < FLOWER_RADIUS * s);
     let lift = Spring::Spatial.sample(ui.ctx(), ui.id().with("welcome-shape"), hot, t.motion);
     let mut mesh = Mesh::default();
     let tint = t.tertiary_container;
@@ -170,7 +211,7 @@ pub fn welcome(ui: &Ui, center: Pos2, s: f32, t: Theme) {
         vec2(67., 5.) * s,
         t.on_tertiary_container.gamma_multiply(0.16),
     ));
-    mascot(ui, center + vec2(2., 2.) * s, s * 1.03, t, true, false);
+    mascot(ui, body, scale, t, true, false);
 }
 
 #[cfg(test)]

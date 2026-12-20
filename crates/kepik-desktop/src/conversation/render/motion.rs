@@ -38,6 +38,10 @@ impl Ink {
         self.pending = 0;
     }
 
+    pub(super) fn active(&self) -> bool {
+        !self.arrivals.is_empty()
+    }
+
     // Only the tint changes. The first frame contains the entire received
     // string, including combining marks and joined emoji.
     pub(super) fn tint(&self, job: &mut LayoutJob, now: f64, primary: Color32) {

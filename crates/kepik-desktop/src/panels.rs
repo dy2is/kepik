@@ -3,6 +3,7 @@ use crate::design::icons as ic;
 use design::{control, icon, Kind};
 
 mod outgoing;
+use outgoing::ExitKind;
 pub(super) use outgoing::Outgoing;
 
 mod accounts;
@@ -229,6 +230,33 @@ struct PopoverGeometry {
     trigger_height: f32,
 }
 
+impl PopoverGeometry {
+    fn frame(&self, k: f32) -> (Rect, CornerRadius) {
+        let start = self.start_rect;
+        let target = self.target_rect;
+        let min = start.min + k * (target.min - start.min);
+        let max = start.max + k * (target.max - start.max);
+        let rect = Rect::from_min_max(min.max(self.safe.min), max.min(self.safe.max));
+        let start_r = f32::from(design::shape::full(self.trigger_height));
+        let end_r = f32::from(design::shape::LARGE_PLUS);
+        let radius = lerp(start_r..=end_r, k.clamp(0., 1.)).round() as u8;
+        (rect, CornerRadius::same(radius))
+    }
+
+    fn body_clip(&self, rect: Rect) -> (Rect, f32) {
+        let inner = rect.shrink(1.);
+        let divider = (rect.bottom() - self.trigger_height - 0.5).max(rect.top());
+        (
+            Rect::from_min_max(inner.min, pos2(inner.right(), divider.max(inner.top()))),
+            divider,
+        )
+    }
+
+    fn close_left(&self) -> bool {
+        self.start_rect.center().x <= self.target_rect.center().x
+    }
+}
+
 fn popover_geometry(
     panel: Panel,
     anchor: Option<Rect>,
@@ -306,22 +334,15 @@ fn modal_presence_id(modal_id: Id) -> Id {
     modal_id.with("presence")
 }
 
-fn reset_popover_motion(ctx: &Context) {
-    ctx.data_mut(|d| d.remove::<Panel>(Id::new("composer-popover-panel")));
-    for panel in [Panel::Folder, Panel::Models, Panel::Effort] {
-        design::motion::Presence::clear(ctx, popover_presence_id(panel));
+fn panel_presence_id(panel: Panel) -> Id {
+    if panel.is_popover() {
+        popover_presence_id(panel)
+    } else {
+        modal_presence_id(modal_group_id(panel))
     }
 }
 
 fn sample_popover_motion(ctx: &Context, panel: Panel, motion: bool) -> (f32, f32) {
-    let prev = ctx.data_mut(|d| {
-        let prev = d.get_temp::<Panel>(Id::new("composer-popover-panel"));
-        d.insert_temp(Id::new("composer-popover-panel"), panel);
-        prev
-    });
-    if let Some(old) = prev.filter(|&p| p != panel) {
-        design::motion::Presence::clear(ctx, popover_presence_id(old));
-    }
     let presence = design::motion::Presence::sample(
         ctx,
         popover_presence_id(panel),
@@ -338,9 +359,8 @@ impl Desktop {
     pub(crate) fn close_popover(&mut self) {
         self.cancel_picker_requests();
         if self.panel == Some(Panel::Models) {
-            let picker = std::mem::take(&mut self.picker);
-            let models = std::mem::take(&mut self.accounts.models);
-            self.retired_picker = Some((picker, models));
+            self.picker = models::Picker::default();
+            self.accounts.models.clear();
             self.accounts.query.clear();
             self.accounts.message.clear();
         }
@@ -396,7 +416,7 @@ impl Desktop {
             self.accounts.models.clear();
             self.accounts.query.clear();
             self.accounts.message.clear();
-            if multi && self.accounts.request.is_none() {
+            if multi && self.accounts.request.is_none() && self.model_switch.is_none() {
                 return;
             }
             self.panel = None;
@@ -470,10 +490,6 @@ impl Desktop {
         // Updated during modal() from ctx.screen_rect().width().
         LAST_VIEW_WIDTH.with(|w| w.get())
     }
-    fn next_exit_id(&mut self) -> Id {
-        self.outgoing_seq = self.outgoing_seq.wrapping_add(1);
-        Id::new(("outgoing-exit", self.outgoing_seq))
-    }
 
     pub fn modal(&mut self, ctx: &Context) {
         let editing_key = matches!(
@@ -481,106 +497,8 @@ impl Desktop {
             Some(Entry::Key(_) | Entry::Provider(_))
         );
         let just_toggled = std::mem::take(&mut self.popover_toggled);
-        let prev = self.last_panel;
         let curr = self.panel;
-
-        // Path 2: `self.panel` closed or switched outside `modal()` (e.g. trigger
-        // button toggle, RPC attach/model switch, or direct state update).
-        // Capture `old` once into an off-layer so open frames do zero cloning.
-        if let Some(old) = prev.filter(|&old| curr != Some(old)) {
-            let same_modal_group = !old.is_popover()
-                && curr.is_some_and(|next| {
-                    !next.is_popover() && modal_group_id(old) == modal_group_id(next)
-                });
-            if !same_modal_group {
-                if self.theme.motion && !design::motion::is_window_minimized(ctx) {
-                    let exit_id = self.next_exit_id();
-                    let capture_id = Id::new("outgoing-capture");
-                    let capture_layer = LayerId::new(Order::Foreground, capture_id);
-                    if old.is_popover() {
-                        let presence = design::motion::Presence::sample(
-                            ctx,
-                            popover_presence_id(old),
-                            true,
-                            true,
-                            design::motion::PresenceSpec::POPOVER,
-                        );
-                        let restored = if old == Panel::Models
-                            && self.accounts.models.is_empty()
-                            && self.picker.source.is_none()
-                        {
-                            self.retired_picker.take().map(|(picker, models)| {
-                                (
-                                    std::mem::replace(&mut self.picker, picker),
-                                    std::mem::replace(&mut self.accounts.models, models),
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        let (_, geo, cur_rect, start_r, end_r) = self.render_popover_area(
-                            ctx,
-                            old,
-                            presence.spatial,
-                            presence.effects,
-                            false,
-                            Some(capture_id),
-                        );
-                        if let Some((prev_picker, prev_models)) = restored {
-                            self.picker = prev_picker;
-                            self.accounts.models = prev_models;
-                        }
-                        self.outgoing = Outgoing::record_popover(
-                            ctx,
-                            old,
-                            exit_id,
-                            capture_layer,
-                            geo.start_rect,
-                            geo.target_rect,
-                            cur_rect,
-                            geo.safe,
-                            presence.effects,
-                            start_r,
-                            end_r,
-                            self.theme,
-                            true,
-                        );
-                        design::motion::Presence::hand_off_exit(
-                            ctx,
-                            popover_presence_id(old),
-                            exit_id,
-                        );
-                    } else {
-                        let old_modal_id = modal_group_id(old);
-                        let old_presence_id = modal_presence_id(old_modal_id);
-                        let presence = design::motion::Presence::sample(
-                            ctx,
-                            old_presence_id,
-                            true,
-                            true,
-                            design::motion::PresenceSpec::STANDARD,
-                        );
-                        let (_, offset, alpha) =
-                            self.render_modal_surface(ctx, old, presence, Some(capture_id));
-                        self.outgoing = Outgoing::record_modal(
-                            ctx,
-                            old,
-                            exit_id,
-                            capture_layer,
-                            offset,
-                            alpha,
-                            true,
-                        );
-                        design::motion::Presence::hand_off_exit(ctx, old_presence_id, exit_id);
-                    }
-                } else if old.is_popover() {
-                    design::motion::Presence::clear(ctx, popover_presence_id(old));
-                } else {
-                    design::motion::Presence::clear(ctx, modal_presence_id(modal_group_id(old)));
-                }
-            }
-        }
-        self.retired_picker = None;
+        self.retire_panel(ctx);
 
         if self.panel != Some(Panel::Rename) {
             self.finish_rename();
@@ -598,8 +516,6 @@ impl Desktop {
         }
 
         let Some(panel) = curr else {
-            reset_popover_motion(ctx);
-            self.last_panel = None;
             if self.outgoing.is_none() {
                 ctx.data_mut(|d| d.remove::<PageChange>(Id::new("settings-fade")));
             }
@@ -609,11 +525,9 @@ impl Desktop {
         if panel.is_popover() {
             ctx.data_mut(|d| d.remove::<PageChange>(Id::new("settings-fade")));
             self.composer_popover(ctx, panel, just_toggled);
-            self.last_panel = self.panel;
             return;
         }
 
-        reset_popover_motion(ctx);
         let modal_id = modal_group_id(panel);
         let presence_id = modal_presence_id(modal_id);
         let presence = design::motion::Presence::sample(
@@ -623,29 +537,11 @@ impl Desktop {
             self.theme.motion,
             design::motion::PresenceSpec::STANDARD,
         );
-        let (layer_id, offset, alpha) = self.render_modal_surface(ctx, panel, presence, None);
-
-        // Path 1: `self.panel` closed or switched during this frame inside `modal()`.
-        if self.panel != Some(panel) {
-            let switched_same_group = self
-                .panel
-                .is_some_and(|next| !next.is_popover() && modal_group_id(next) == modal_id);
-            if !switched_same_group {
-                if self.theme.motion && !design::motion::is_window_minimized(ctx) {
-                    let exit_id = self.next_exit_id();
-                    self.outgoing =
-                        Outgoing::record_modal(ctx, panel, exit_id, layer_id, offset, alpha, false);
-                    design::motion::Presence::hand_off_exit(ctx, presence_id, exit_id);
-                    design::motion::request_repaint_if_visible(ctx, None);
-                } else {
-                    design::motion::Presence::clear(ctx, presence_id);
-                }
-            }
-            if self.panel.is_some() {
-                design::motion::request_repaint_if_visible(ctx, None);
-            }
+        let (layer, offset, alpha) = self.render_modal_surface(ctx, panel, presence);
+        self.remember_panel(ctx, panel, layer, ExitKind::Modal { offset, alpha });
+        if self.panel.is_some() && self.panel != Some(panel) {
+            design::motion::request_repaint_if_visible(ctx, None);
         }
-        self.last_panel = self.panel;
 
         if self.panel != Some(Panel::Accounts) {
             self.accounts.entry = None;
@@ -665,15 +561,12 @@ impl Desktop {
         ctx: &Context,
         panel: Panel,
         presence: design::motion::Presence,
-        capture_id: Option<Id>,
     ) -> (LayerId, Vec2, f32) {
         let t = self.theme;
         let k = presence.effects;
         let pos_k = presence.spatial;
         let view = ctx.screen_rect();
-        if capture_id.is_none() {
-            LAST_VIEW_WIDTH.with(|w| w.set(view.width()));
-        }
+        LAST_VIEW_WIDTH.with(|w| w.set(view.width()));
         let two_col = self.two_col_settings(view.width(), panel);
         let active_panel = if two_col && panel == Panel::Settings {
             Panel::Display
@@ -743,44 +636,7 @@ impl Desktop {
             _ => u8::from(!two_col),
         };
         let page = Id::new((active_panel, depth, self.accounts.entry.is_some()));
-        let motion = if capture_id.is_some() {
-            PageMotion::STILL
-        } else {
-            transition(ctx, page, depth, t.motion)
-        };
-
-        if let Some(cap_id) = capture_id {
-            let cap_layer = LayerId::new(Order::Foreground, cap_id);
-            ctx.layer_painter(cap_layer)
-                .rect_filled(view, 0, t.scrim.gamma_multiply(0.32 * k));
-            let area = Area::new(cap_id)
-                .order(Order::Foreground)
-                .movable(false)
-                .fade_in(false)
-                .interactable(false)
-                .anchor(Align2::CENTER_CENTER, offset)
-                .show(ctx, |ui| {
-                    ui.disable();
-                    ui.set_opacity(k);
-                    frame.show(ui, |ui| {
-                        ui.set_width(w);
-                        if !short {
-                            ui.set_height(h + 64.);
-                        }
-                        let bounds = ui.max_rect();
-                        ui.scope_builder(UiBuilder::new().id_salt(page).max_rect(bounds), |ui| {
-                            ui.set_clip_rect(ui.clip_rect().intersect(bounds.expand(3.)));
-                            self.panel_header(ui, panel, w, two_col);
-                            if two_col {
-                                self.settings_two_col(ui, active_panel, page, h, motion);
-                            } else {
-                                motion.body(ui, |ui| self.panel_body(ui, panel, page, h));
-                            }
-                        });
-                    });
-                });
-            return (area.response.layer_id, offset, k);
-        }
+        let motion = transition(ctx, page, depth, t.motion);
 
         let before = self.prefs;
         let modal = Modal::new(id)
@@ -834,15 +690,43 @@ impl Desktop {
         (modal.response.layer_id, offset, k)
     }
 
+    fn popover_triggers(&self) -> impl Iterator<Item = Rect> {
+        let enabled = self.online && self.accounts.request.is_none();
+        let folder = enabled && !self.controls_locked();
+        let choose = enabled && !self.locked();
+        [
+            folder.then_some(self.folder_anchor).flatten(),
+            choose.then_some(self.model_anchor).flatten(),
+            choose.then_some(self.effort_anchor).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Keep adjacent composer triggers available. A press anywhere else
+    /// outside the menu must only dismiss it, even when released over a button.
+    fn popover_backdrop(&self, ui: &Ui, view: Rect) {
+        let id = ui.id().with("dismiss");
+        let Some(row) = self.popover_triggers().reduce(Rect::union) else {
+            ui.interact(view, id, Sense::CLICK);
+            return;
+        };
+        let (above, rest) = view.split_top_bottom_at_y(row.top());
+        let (strip, below) = rest.split_top_bottom_at_y(row.bottom());
+        let (left, rest) = strip.split_left_right_at_x(row.left());
+        let (_, right) = rest.split_left_right_at_x(row.right());
+        for (i, rect) in [above, below, left, right].into_iter().enumerate() {
+            ui.interact(rect, id.with(i), Sense::CLICK);
+        }
+    }
+
     fn render_popover_area(
         &mut self,
         ctx: &Context,
         panel: Panel,
         k: f32,
         alpha: f32,
-        interactable: bool,
-        layer_id_override: Option<Id>,
-    ) -> (Response, PopoverGeometry, Rect, f32, f32) {
+    ) -> (Response, ExitKind) {
         let t = self.theme;
         let view = ctx.screen_rect();
         let anchor = match panel {
@@ -861,19 +745,8 @@ impl Desktop {
             _ => 180.0,
         };
         let geo = popover_geometry(panel, anchor, view, body_h + trigger_h + 1.0);
-        let cur_min = pos2(
-            lerp(geo.start_rect.min.x..=geo.target_rect.min.x, k),
-            lerp(geo.start_rect.min.y..=geo.target_rect.min.y, k),
-        );
-        let cur_max = pos2(
-            lerp(geo.start_rect.max.x..=geo.target_rect.max.x, k),
-            lerp(geo.start_rect.max.y..=geo.target_rect.max.y, k),
-        );
-        let cur_rect = Rect::from_min_max(cur_min.max(geo.safe.min), cur_max.min(geo.safe.max));
-        let start_r = f32::from(design::shape::full(geo.trigger_height));
-        let end_r = f32::from(design::shape::LARGE_PLUS);
-        let corner_r = lerp(start_r..=end_r, k.clamp(0., 1.)).round() as u8;
-        let area_id = layer_id_override.unwrap_or_else(|| Id::new(("composer-popover", panel)));
+        let (cur_rect, radius) = geo.frame(k);
+        let area_id = Id::new(("composer-popover", panel));
         let page = Id::new((
             "popover-page",
             panel,
@@ -882,7 +755,7 @@ impl Desktop {
         let frame = Frame::NONE
             .fill(t.raised.gamma_multiply(alpha))
             .stroke(Stroke::new(1_f32, t.outline.gamma_multiply(alpha)))
-            .corner_radius(CornerRadius::same(corner_r))
+            .corner_radius(radius)
             .shadow(design::elevation_shadow(
                 t,
                 3,
@@ -892,24 +765,18 @@ impl Desktop {
             .order(Order::Foreground)
             .movable(false)
             .fade_in(false)
-            .interactable(interactable)
             .fixed_pos(cur_rect.min)
             .constrain(false)
             .show(ctx, |ui| {
-                if !interactable {
-                    ui.disable();
-                }
+                self.popover_backdrop(ui, view);
                 frame.show(ui, |ui| {
+                    let body_start =
+                        ctx.graphics(|g| g.get(ui.layer_id()).map_or(0, |list| list.next_idx().0));
                     let frame_inner = (cur_rect.size() - Vec2::splat(2.0)).max(Vec2::ZERO);
                     ui.set_min_size(frame_inner);
                     ui.set_max_size(frame_inner);
                     let inner_clip = cur_rect.shrink(1.0);
-                    let divider_y =
-                        (cur_rect.bottom() - geo.trigger_height - 0.5).max(cur_rect.top());
-                    let body_clip = Rect::from_min_max(
-                        inner_clip.min,
-                        pos2(inner_clip.right(), divider_y.max(inner_clip.top())),
-                    );
+                    let (body_clip, divider_y) = geo.body_clip(cur_rect);
                     let body_w = (geo.target_rect.width() - 16.0).max(120.0);
                     let body_max_h =
                         (geo.target_rect.height() - geo.trigger_height - 17.0).max(40.0);
@@ -945,7 +812,7 @@ impl Desktop {
                         }
                     }
 
-                    ui.painter().hline(
+                    let divider = ui.painter().hline(
                         inner_clip.left()..=inner_clip.right(),
                         divider_y,
                         Stroke::new(1_f32, t.outline.gamma_multiply(0.45 * alpha)),
@@ -962,19 +829,30 @@ impl Desktop {
                         let mut strip_ui = ui.new_child(UiBuilder::new().max_rect(strip_rect));
                         strip_ui.set_clip_rect(inner_clip);
                         strip_ui.multiply_opacity(alpha);
-                        self.popover_bottom_strip(&mut strip_ui, panel, geo.start_rect, strip_rect);
+                        self.popover_bottom_strip(&mut strip_ui, panel, &geo, strip_rect);
                     }
+                    body_start..divider.0
                 })
             });
-        (area.response, geo, cur_rect, start_r, end_r)
+        (
+            area.response,
+            ExitKind::Popover {
+                geo,
+                captured: cur_rect,
+                alpha,
+                raised: t.raised,
+                outline: t.outline,
+                shadow: design::elevation_shadow(t, 3, 1.),
+                body: area.inner.inner,
+            },
+        )
     }
 
     fn composer_popover(&mut self, ctx: &Context, panel: Panel, just_toggled: bool) {
         let t = self.theme;
         let (k, alpha) = sample_popover_motion(ctx, panel, t.motion);
         let any_popup_open = design::motion::is_any_menu_open(ctx);
-        let (area_resp, geo, cur_rect, start_r, end_r) =
-            self.render_popover_area(ctx, panel, k, alpha, true, None);
+        let (area_resp, paint) = self.render_popover_area(ctx, panel, k, alpha);
         let popover_rect = area_resp.rect;
         if self.panel == Some(panel) {
             if !any_popup_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -985,63 +863,33 @@ impl Desktop {
                 && ctx.input(|i| i.pointer.any_pressed())
             {
                 if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
-                    let can_folder =
-                        self.online && !self.controls_locked() && self.accounts.request.is_none();
-                    let can_choose =
-                        self.online && !self.locked() && self.accounts.request.is_none();
-                    let on_trigger = [
-                        can_folder.then_some(self.folder_anchor).flatten(),
-                        can_choose.then_some(self.model_anchor).flatten(),
-                        can_choose.then_some(self.effort_anchor).flatten(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|r| r.contains(pointer));
+                    let on_trigger = self.popover_triggers().any(|r| r.contains(pointer));
                     if !popover_rect.contains(pointer) && !on_trigger {
                         self.close_popover();
                     }
                 }
             }
         }
-        // Path 1: closed or switched inside `composer_popover()` (Esc, outside click,
-        // Close pill, Add connection, Open a project, etc.).
-        if self.panel != Some(panel) {
-            if t.motion && !design::motion::is_window_minimized(ctx) {
-                let exit_id = self.next_exit_id();
-                self.outgoing = Outgoing::record_popover(
-                    ctx,
-                    panel,
-                    exit_id,
-                    area_resp.layer_id,
-                    geo.start_rect,
-                    geo.target_rect,
-                    cur_rect,
-                    geo.safe,
-                    alpha,
-                    start_r,
-                    end_r,
-                    t,
-                    false,
-                );
-                design::motion::Presence::hand_off_exit(ctx, popover_presence_id(panel), exit_id);
-            } else {
-                design::motion::Presence::clear(ctx, popover_presence_id(panel));
-            }
-            design::motion::request_repaint_if_visible(ctx, None);
-        }
+        self.remember_panel(ctx, panel, area_resp.layer_id, paint);
     }
 
     fn popover_bottom_strip(
         &mut self,
         ui: &mut Ui,
         panel: Panel,
-        start_rect: Rect,
+        geo: &PopoverGeometry,
         strip_rect: Rect,
     ) {
         let t = self.theme;
+        let start_rect = geo.start_rect;
         match panel {
             Panel::Models => {
-                self.model_picker_footer(ui, strip_rect.width(), strip_rect.height());
+                self.model_picker_footer(
+                    ui,
+                    strip_rect.width(),
+                    strip_rect.height(),
+                    geo.close_left(),
+                );
             }
             Panel::Folder => {
                 let font = design::type_scale::emphasized(design::type_scale::label_large());
@@ -2223,6 +2071,7 @@ mod motion_tests {
 
 #[cfg(test)]
 mod popover_tests {
+    mod motion;
     use super::*;
 
     fn test_app(ctx: &Context) -> (Desktop, bridge::fixture::Peer) {
@@ -2411,10 +2260,7 @@ mod popover_tests {
                 );
 
                 // Clicking the fused close control in the bottom strip toggles the popover closed.
-                let close_pt = match expected {
-                    Panel::Models => pos2(rect.right() - 28., anchor.center().y),
-                    _ => anchor.center(),
-                };
+                let close_pt = anchor.center();
                 click_pos(&ctx, &mut app, size, close_pt);
                 assert_eq!(
                     app.panel, None,
@@ -2517,7 +2363,9 @@ mod popover_tests {
                 },
                 |ctx| match open {
                     Some(panel) => result = sample_popover_motion(ctx, panel, motion),
-                    None => reset_popover_motion(ctx),
+                    None => {
+                        design::motion::Presence::clear(ctx, popover_presence_id(Panel::Folder))
+                    }
                 },
             );
             result
@@ -2675,7 +2523,7 @@ mod popover_tests {
     }
 
     #[test]
-    fn outgoing_never_clones_while_open_and_animates_modal_and_popover_exits() {
+    fn outgoing_only_mounts_on_dismissal_and_animates_modal_and_popover_exits() {
         let ctx = Context::default();
         let (mut app, _peer) = test_app(&ctx);
         app.theme.motion = true;
@@ -2703,13 +2551,13 @@ mod popover_tests {
         // Warmup frame populates anchors.
         step(&mut app, 0.05, vec![]);
 
-        // 1. Open Settings modal: zero Outgoing cloning while modal stays open.
+        // 1. Open Settings modal: no exiting layer while the modal stays open.
         app.panel = Some(Panel::Settings);
         for _ in 0..8 {
             step(&mut app, 0.05, vec![]);
             assert!(
                 app.outgoing.is_none(),
-                "open modal must not clone Outgoing every frame"
+                "open modal must not mount an exiting layer"
             );
         }
 

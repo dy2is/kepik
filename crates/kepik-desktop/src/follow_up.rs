@@ -300,10 +300,7 @@ impl Desktop {
                 if !presence.active {
                     ui.set_clip_rect(ui.clip_rect().intersect(card));
                 }
-                ui.set_opacity(presence.effects);
-                if !presence.interactive {
-                    ui.disable();
-                }
+                presence.apply(ui);
                 if queue.len() == 1 {
                     let entry = &queue[0];
                     let label = if entry.claimed {
