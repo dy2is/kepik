@@ -18,11 +18,11 @@ pub enum ActivityClickTarget {
     Group(String),
 }
 
-/// Limits for the daemon-owned TODO projection. These are wire-independent
-/// presentation limits: malformed or oversized snapshots are rejected or
-/// clipped before they can grow the TUI state without bound.
-pub const TODO_MAX_ITEMS: usize = 16;
-pub const TODO_TEXT_MAX: usize = 160;
+/// Mirror the daemon's complete plan bounds so the counter covers every step.
+pub const TODO_MAX_ITEMS: usize = 32;
+pub const TODO_TEXT_MAX: usize = 240;
+pub const WORKING_NOTES_MAX: usize = 24;
+pub const WORKING_NOTE_TEXT_MAX: usize = 320;
 pub const TODO_ID_MAX: usize = 128;
 pub const TODO_STATUS_MAX: usize = 64;
 pub const REVIEW_VERDICT_MAX: usize = 64;
@@ -156,6 +156,12 @@ pub struct TaskItem {
     /// The Python wire field is `verified`; this name keeps the projection
     /// useful to clients without pretending a receipt is locally verified.
     pub verification: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingNote {
+    pub label: &'static str,
+    pub text: String,
 }
 
 /// Bounded projection of a daemon-reported territory lease held by a sub-agent.
@@ -1000,6 +1006,8 @@ pub struct ViewState {
     /// Latest complete daemon TODO snapshot. It is replaced atomically; the
     /// TUI never appends, merges, or infers tasks locally.
     pub tasks: Vec<TaskItem>,
+    /// Public notes only, shown alongside the plan in the Tasks inspector.
+    pub working_notes: Vec<WorkingNote>,
     /// Latest complete daemon completion-review snapshot. Absent review
     /// frames preserve the prior snapshot; malformed frames are rejected by
     /// the reducer before this field is changed.
@@ -1140,6 +1148,7 @@ impl ViewState {
             spinner_phase: 0,
             queue_depth: 0,
             tasks: Vec::new(),
+            working_notes: Vec::new(),
             review: None,
             swarm: SwarmView::default(),
             deepthink: DeepThinkView::default(),

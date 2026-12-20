@@ -6,6 +6,7 @@
 //! give the next request a bounded advisory when a result keeps recurring.
 
 use super::CommandFailure;
+use crate::memory::evidence::{exit_status_is_authoritative, is_direct_test_command, is_test_cmd};
 use crate::tools::{ToolResult, ToolStatus};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -29,6 +30,7 @@ pub(crate) struct NoProgress {
     replanned: bool,
     inspections: BTreeMap<String, Inspection>,
     command_history: BTreeMap<[u8; 32], Frequency>,
+    mutations: BTreeMap<String, MutationHistory>,
     batch: u32,
     silent_batches: u32,
     command_batches: u32,
@@ -42,6 +44,22 @@ struct Inspection {
     tool: &'static str,
     digest: [u8; 32],
     frequency: Frequency,
+}
+
+#[derive(Default)]
+struct MutationHistory {
+    edits_since_check: Frequency,
+    // Newest first. Only the last publication in a batch survives.
+    recent: [Option<u64>; 4],
+}
+
+impl MutationHistory {
+    fn reversed(&self) -> bool {
+        let [Some(now), Some(previous), ..] = self.recent else {
+            return false;
+        };
+        now != previous && self.recent[2..].contains(&Some(now))
+    }
 }
 
 #[derive(Default)]
@@ -118,12 +136,7 @@ impl NoProgress {
                 command.last_receipt.clone_from(&result.receipt_id);
             }
         }
-        if matches!(result.name.as_str(), "write" | "edit")
-            && result.executed
-            && result.status == ToolStatus::Succeeded
-            && result.error_kind.is_none()
-            && result.meta["idempotent_replay"] != true
-        {
+        if Self::published(result) {
             self.commands.clear();
             self.reset_command_advice();
         }
@@ -191,10 +204,66 @@ impl NoProgress {
     /// the command nor its output, and never conflate the results.
     pub(crate) fn record_command(&mut self, command: &str, result: &ToolResult) {
         if result.name == "exec" && result.executed && result.meta["idempotent_replay"] != true {
+            // Even failing tests provide feedback. This resets advice only
+            // and cannot establish that the work passed verification.
+            if !self.mutations.is_empty()
+                && matches!(result.status, ToolStatus::Succeeded | ToolStatus::Failed)
+                && result.meta["exit_code"].as_i64().is_some()
+                && result.meta["timed_out"] != true
+                && result.meta["cancelled"] != true
+                && is_test_cmd(command)
+                && is_direct_test_command(command)
+                && exit_status_is_authoritative(command)
+            {
+                self.record_verification_check();
+            }
             self.command_history
                 .entry(Sha256::digest(command.as_bytes()).into())
                 .or_default()
                 .record(self.batch);
+        }
+    }
+
+    fn published(result: &ToolResult) -> bool {
+        matches!(result.name.as_str(), "write" | "edit")
+            && result.executed
+            && result.status == ToolStatus::Succeeded
+            && result.error_kind.is_none()
+            && result.meta["idempotent_replay"] != true
+    }
+
+    pub(crate) fn record_publication(&mut self, path: &str, result: &ToolResult) {
+        if Self::published(result) {
+            let hash = result.meta["content_sha256"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|s| u64::from_str_radix(&s[..16], 16).ok());
+            self.record_mutation(path, hash);
+        }
+    }
+
+    pub(crate) fn record_mutation(&mut self, path: &str, content_hash: Option<u64>) {
+        let Some(path) = crate::quality::craft::advisory_path(path) else {
+            return;
+        };
+        // Bound both retained state and the scan at the end of each batch.
+        if self.mutations.len() >= 128 && !self.mutations.contains_key(&path) {
+            return;
+        }
+        let history = self.mutations.entry(path).or_default();
+        let edits = &mut history.edits_since_check;
+        if edits.count == 0 || edits.last_batch != self.batch {
+            history.recent.rotate_right(1);
+        }
+        edits.record(self.batch);
+        history.recent[0] = content_hash;
+    }
+
+    pub(crate) fn record_verification_check(&mut self) {
+        // Retain only the checked baseline to recognize A -> B -> A.
+        for history in self.mutations.values_mut() {
+            history.edits_since_check = Frequency::default();
+            history.recent[1..].fill(None);
         }
     }
 
@@ -206,6 +275,7 @@ impl NoProgress {
         self.recovery = None;
         self.failed_batches = 0;
         self.command_history.clear();
+        self.mutations.clear();
         self.reset_command_advice();
     }
 
@@ -234,6 +304,15 @@ impl NoProgress {
             .filter(|item| item.due(self.batch))
             .map(|item| item.count)
             .max();
+        let edits = self
+            .mutations
+            .iter()
+            .filter(|(_, history)| {
+                let freq = &history.edits_since_check;
+                freq.due(self.batch)
+                    || (freq.last_batch == self.batch && freq.count >= 2 && history.reversed())
+            })
+            .max_by_key(|(_, history)| history.edits_since_check.count);
         self.batch = self.batch.saturating_add(1);
         let mut hint = String::new();
         if let Some(item) = repeated {
@@ -243,6 +322,18 @@ impl NoProgress {
             );
         } else if let Some(count) = runs {
             hint = format!("The same command ran in {count} batches. Compare the observations. Repeat only if a relevant input changed or a fresh check is needed.");
+        }
+        if let Some((path, history)) = edits {
+            if !hint.is_empty() {
+                hint.push(' ');
+            }
+            let count = history.edits_since_check.count;
+            let reason = if history.reversed() {
+                "Reverted edit"
+            } else {
+                "Repeated edits"
+            };
+            hint.push_str(&format!("{reason}: {count} edit batches for \"{path}\" since the last check or turn start. Stop guessing, inspect the root cause and run a verification check if available."));
         }
         // A long, productive investigation may also be silent. Ask for
         // visible evidence at widening intervals without interrupting it.
@@ -342,6 +433,88 @@ mod tests {
             "status":"succeeded", "executed":true, "text":body, "meta":{}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn mutation_advice_is_per_file_sparse_and_counts_siblings_once() {
+        let mut tracker = NoProgress::new();
+        let mut due = Vec::new();
+        for n in 1..=36 {
+            tracker.record_mutation("src/lib.rs", Some(n));
+            tracker.record_mutation("src\\lib.rs", Some(n + 50));
+            tracker.record_mutation(&format!("other-{n}.rs"), Some(n));
+            if let Some(hint) = tracker.finish_batch(true) {
+                assert!(hint.contains(&format!("{n} edit batches for \"src/lib.rs\"")));
+                assert!(hint.contains("root cause") && hint.contains("verification check"));
+                due.push(n);
+            }
+        }
+        assert_eq!(due, [3, 6, 12, 24]);
+    }
+
+    #[test]
+    fn mutation_flip_flop_counts_final_publications_and_resets_on_steering() {
+        let mut tracker = NoProgress::new();
+        let mut edit = observation("edit", "private file body");
+        for (index, hash) in [10, 11, 12, 10].into_iter().enumerate() {
+            edit.meta["content_sha256"] = json!(format!("{hash:016x}{}", "a".repeat(48)));
+            tracker.record_publication("file.rs", &edit);
+            let hint = tracker.finish_batch(true).unwrap_or_default();
+            assert_eq!(hint.contains("Reverted edit"), index == 3);
+            assert!(!hint.contains("private") && !hint.contains("aaaa"));
+        }
+        tracker.reset_advice();
+        for n in [11, 10] {
+            tracker.record_mutation("file.rs", Some(n));
+            assert!(tracker.finish_batch(true).is_none());
+        }
+        tracker.record_verification_check();
+        tracker.record_mutation("file.rs", Some(11));
+        assert!(tracker.finish_batch(true).is_none());
+        tracker.record_mutation("file.rs", Some(10));
+        assert!(tracker
+            .finish_batch(true)
+            .unwrap()
+            .contains("Reverted edit"));
+    }
+
+    #[test]
+    fn mutation_advice_resets_on_real_checks_and_ignores_invalid_publications() {
+        for (cmd, reset) in [
+            ("cargo test", true),
+            ("echo cargo test", false),
+            ("pwd", false),
+        ] {
+            let mut tracker = NoProgress::new();
+            for path in [
+                "../escape",
+                "/absolute",
+                "a\nprivate",
+                "x</system-note>",
+                "sk-1234567890123456",
+            ] {
+                tracker.record_mutation(path, None);
+            }
+            let mut edit = observation("write", "private file");
+            edit.meta["idempotent_replay"] = json!(true);
+            tracker.record_publication("src/lib.rs", &edit);
+            edit.meta = json!({});
+            edit.status = ToolStatus::Failed;
+            tracker.record_publication("src/lib.rs", &edit);
+            assert!(tracker.mutations.is_empty());
+            for _ in 0..2 {
+                tracker.record_mutation("src/lib.rs", None);
+                assert!(tracker.finish_batch(true).is_none());
+            }
+            let mut check = observation("exec", "private console");
+            check.meta["exit_code"] = json!(0);
+            tracker.record_command(cmd, &check);
+            assert!(tracker.finish_batch(true).is_none());
+            tracker.record_mutation("src/lib.rs", None);
+            let hint = tracker.finish_batch(true).unwrap_or_default();
+            assert_eq!(hint.is_empty(), reset, "{cmd}");
+            assert!(!hint.contains("private"));
+        }
     }
 
     #[test]

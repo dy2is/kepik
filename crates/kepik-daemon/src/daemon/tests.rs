@@ -5639,7 +5639,10 @@ async fn production_default_resolves_read_only_and_refuses_write_without_mutatio
     let daemon = Daemon::new(config).unwrap();
     let capabilities = daemon.capabilities_report();
     assert_eq!(capabilities["tools_posture"], json!("read"));
-    assert_eq!(capabilities["enabled_tools"], json!(["read"]));
+    assert_eq!(
+        capabilities["enabled_tools"],
+        json!(["read", "update_plan", "load_skill"])
+    );
     let target = workspace.path().join("must-not-exist.txt");
     let session_id = rpc(
         &daemon,
@@ -5668,14 +5671,16 @@ async fn production_default_resolves_read_only_and_refuses_write_without_mutatio
         .map(|tool| tool["function"]["name"].clone())
         .collect();
     // Slice 1.1: the read posture advertises the read-only slice exactly:
-    // `read` plus the discovery family, in registry order.
+    // `read` plus discovery and the two session-only tools, in registry order.
     assert_eq!(
         advertised,
         vec![
             json!("read"),
             json!("glob"),
             json!("grep"),
-            json!("list_dir")
+            json!("list_dir"),
+            json!("load_skill"),
+            json!("update_plan")
         ]
     );
     assert!(!target.exists(), "a refused write must not create a file");
@@ -5805,7 +5810,10 @@ async fn subagents_gate_controls_advertisement_and_child_execution_at_the_bounda
     let (off_gate, off_capabilities, off_bodies, off_events, off_live) =
         subagents_gate_turn(None).await;
     assert!(!off_gate, "unset KEPIK_SUBAGENTS must be OFF");
-    assert_eq!(off_capabilities["enabled_tools"], json!(["read"]));
+    assert_eq!(
+        off_capabilities["enabled_tools"],
+        json!(["read", "update_plan", "load_skill"])
+    );
     let off_catalog: Vec<&str> = off_capabilities["tools"]
         .as_array()
         .unwrap()
@@ -5820,7 +5828,14 @@ async fn subagents_gate_controls_advertisement_and_child_execution_at_the_bounda
     // `read` in every read posture; order follows the canonical registry.
     assert_eq!(
         advertised_tool_names(&off_bodies[0]),
-        ["read", "glob", "grep", "list_dir"]
+        [
+            "read",
+            "glob",
+            "grep",
+            "list_dir",
+            "load_skill",
+            "update_plan"
+        ]
     );
     assert_eq!(off_bodies.len(), 1, "gate OFF: exactly one parent request");
     assert!(
@@ -5839,7 +5854,10 @@ async fn subagents_gate_controls_advertisement_and_child_execution_at_the_bounda
     let (on_gate, on_capabilities, on_bodies, on_events, on_live) =
         subagents_gate_turn(Some("on")).await;
     assert!(on_gate, "KEPIK_SUBAGENTS=on must be ON");
-    assert_eq!(on_capabilities["enabled_tools"], json!(["read", "spawn"]));
+    assert_eq!(
+        on_capabilities["enabled_tools"],
+        json!(["read", "spawn", "update_plan", "load_skill"])
+    );
     let on_catalog: Vec<&str> = on_capabilities["tools"]
         .as_array()
         .unwrap()
@@ -6072,7 +6090,9 @@ async fn completion_review_is_plumbed_and_off_by_default() {
                     && event
                         .get("text")
                         .and_then(Value::as_str)
-                        .is_some_and(|text| text.contains("open plan items"))
+                        .is_some_and(|text| {
+                            text.contains("open steps authorized by the current request")
+                        })
             })
             .count();
         (bodies.len(), review_notes)
@@ -9700,6 +9720,53 @@ async fn fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end() {
         .await
         .error
         .is_some());
+}
+
+#[tokio::test]
+async fn session_tools_report_and_attach_use_the_durable_prefix() {
+    let root = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let mut config = DaemonConfig::loopback(root.path());
+    config.enable_project_effects(project.path()).unwrap();
+    config.session_tools = true;
+    config.review_min_diff_lines = 25;
+    assert_eq!(config.review_config("test-model").min_diff_lines, 25);
+    let daemon = Daemon::new(config).unwrap();
+    let report = daemon.capabilities_report();
+    assert_eq!(report["review_enabled"], false);
+    for name in ["load_skill", "update_plan"] {
+        assert!(report["enabled_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == name));
+    }
+    let created = daemon
+        .handle_request(RpcRequest::new(
+            "new",
+            "new",
+            json!({"cwd":project.path(), "model":"test-model"}),
+        ))
+        .await
+        .result
+        .unwrap();
+    let session = created["session"]["session_id"].as_str().unwrap();
+    let mut j = kepik_core::journal::Journal::open_existing(root.path(), session).unwrap();
+    let snapshot = json!({"items":[{"id":"s1","status":"active","text":"Measure"}],
+        "notes":[{"id":1,"text":"Ready"}]});
+    j.emit("todo", snapshot.clone()).unwrap();
+    let reply = daemon
+        .handle_request(RpcRequest::new(
+            "attach",
+            "attach",
+            json!({"session_id":session,"since_event_n":5000}),
+        ))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(reply["todo"], snapshot["items"]);
+    assert_eq!(reply["working_notes"], snapshot["notes"]);
+    assert_eq!(reply["replay"], json!([]));
 }
 
 #[tokio::test]

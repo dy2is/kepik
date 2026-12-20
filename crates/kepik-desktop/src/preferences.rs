@@ -236,6 +236,9 @@ pub(super) struct Preferences {
     pub(super) exec_root_machine: Option<bool>,
     pub(super) subagents_enabled: Option<bool>,
     pub(super) context_spine_enabled: Option<bool>,
+    /// Leave the operator's review policy alone until the first explicit edit.
+    #[serde(default)]
+    pub(super) review_enabled: Option<bool>,
     pub channel: updates::Channel,
     accent: Accent,
     cmf_accent: Option<Accent>,
@@ -268,6 +271,7 @@ impl Default for Preferences {
             exec_root_machine: None,
             subagents_enabled: None,
             context_spine_enabled: None,
+            review_enabled: None,
             channel: Default::default(),
             accent: Accent::System,
             cmf_accent: None,
@@ -500,11 +504,7 @@ impl Desktop {
                 Panel::Updates,
                 ic::DOWNLOAD_SIMPLE,
                 tr("Updates"),
-                if self.updates.has_attention() {
-                    tr("Update available")
-                } else {
-                    tr("Version, release channel and changelog")
-                },
+                self.updates.settings_summary(),
             ),
         ];
         let spacing = ui.spacing().item_spacing.y;

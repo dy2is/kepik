@@ -11,6 +11,9 @@ use std::{
     process::Command,
 };
 
+mod manifest;
+
+const MAX_ASSET_SIZE: u64 = 256 * 1024 * 1024;
 const FILES: [&str; 5] = [
     "KepikSetup.exe",
     "kepik-desktop.exe",
@@ -70,7 +73,7 @@ fn artifact(assets: &[Asset], name: &str) -> io::Result<(u64, String)> {
             ),
         ));
     }
-    if !(1..=256 * 1024 * 1024).contains(&entry.size) {
+    if !(1..=MAX_ASSET_SIZE).contains(&entry.size) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Release asset {name} has invalid size {} bytes", entry.size),
@@ -296,15 +299,15 @@ pub fn acquire(
             "In-app updates are only supported on Windows",
         ));
     }
-    let entries = validate_assets(&release.assets)?;
-    let (setup_size, setup_digest) = entries[0].clone();
-    let total = entries.iter().map(|(n, _)| n).sum::<u64>();
+    let http = client(120)?;
+    let entries = manifest::resolve(release, |tag| manifest::fetch(&http, tag))?;
+    let total: Option<u64> = entries.iter().map(|entry| entry.size).sum();
+    let mut setup = None;
     let directory = tempfile::Builder::new().prefix("KepikUpdate-").tempdir()?;
     let app = directory.path().join("app");
     fs::create_dir(&app)?;
-    let http = client(120)?;
     let mut completed = 0;
-    for (name, (size, digest)) in FILES.into_iter().zip(entries) {
+    for (index, (name, entry)) in FILES.into_iter().zip(entries).enumerate() {
         let dir = if name == FILES[0] {
             directory.path()
         } else {
@@ -314,17 +317,29 @@ pub fn acquire(
         let url = format!("{REPO}/releases/download/{}/{name}", release.tag());
         let reply = http.get(url).send().map_err(send_error)?;
         let reply = check_response(reply, &format!("Downloading {name}"))?;
+        let size = match entry.size {
+            Some(size) => size,
+            None => manifest::content_length(reply.headers(), name)?,
+        };
         let mut file = File::create_new(&path)?;
-        copy_checked(reply, &mut file, size, &digest, name, |n| {
-            progress((completed + n) as f32 / total as f32)
+        copy_checked(reply, &mut file, size, &entry.digest, name, |n| {
+            progress(match total {
+                Some(total) => (completed + n) as f32 / total as f32,
+                // SHA256SUMS has no sizes. Give each file an equal share.
+                None => (index as f32 + n as f32 / size as f32) / FILES.len() as f32,
+            })
         })?;
         file.sync_all()?;
         drop(file);
         if trusted_build() {
             verify(&path)?;
         }
+        if name == FILES[0] {
+            setup = Some((size, entry.digest));
+        }
         completed += size;
     }
+    let (setup_size, setup_digest) = setup.expect("validated manifest includes setup");
     Ok(Prepared {
         directory,
         channel: release.channel,
@@ -339,7 +354,7 @@ pub fn acquire(
 mod tests {
     use super::*;
 
-    fn valid_asset(name: &str, bytes: &[u8]) -> Asset {
+    pub(super) fn valid_asset(name: &str, bytes: &[u8]) -> Asset {
         Asset {
             name: name.into(),
             state: "uploaded".into(),
@@ -436,10 +451,11 @@ mod tests {
     #[test]
     fn prepared_command_args_and_preview_upgrade_checks() {
         let dir = tempfile::tempdir().unwrap();
+        let current = version();
         let prepared = Prepared {
             directory: dir,
             channel: ReleaseChannel::Preview,
-            version: semver::Version::new(0, 6, 1),
+            version: semver::Version::new(current.major, current.minor, current.patch + 1),
             preview_build: Some(21),
             setup_size: 2,
             setup_digest: "0".repeat(64),

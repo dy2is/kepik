@@ -319,6 +319,17 @@ fn request(socket: &mut TcpStream) -> Option<Value> {
     Some(serde_json::from_slice(&body).unwrap())
 }
 
+fn assert_session_tools_only(request: &Value) {
+    let mut names = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["load_skill", "update_plan"]);
+}
+
 fn provider(listener: TcpListener) -> Vec<Value> {
     let mut requests = Vec::new();
     listener.set_nonblocking(true).unwrap();
@@ -406,7 +417,7 @@ fn owned_daemon_folderless_recovery_after_a_dropped_turn() {
             };
             socket.set_nonblocking(false).unwrap();
             if let Some(body) = request(&mut socket) {
-                assert!(body.get("tools").is_none());
+                assert_session_tools_only(&body);
                 assert!(body["messages"].to_string().contains("Lost connection"));
                 arrived.send(socket).unwrap();
                 return;
@@ -591,7 +602,7 @@ fn owned_daemon_folderless_chat_continues_in_project_and_recovers_after_restart(
     assert!(guidance.contains("folder icon"));
     assert!(guidance.contains("confirm access"));
     for request in &requests[..2] {
-        assert!(request.get("tools").is_none());
+        assert_session_tools_only(request);
         let body = request.to_string();
         assert!(!body.contains("private canary"));
         assert!(!body.contains(project.path().file_name().unwrap().to_str().unwrap()));

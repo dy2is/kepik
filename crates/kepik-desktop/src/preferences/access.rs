@@ -48,7 +48,7 @@ impl Desktop {
                 subtitle(
                     ui,
                     t,
-                    tr("No folder attached: tools are off in folderless chats."),
+                    tr("No folder attached. File access and commands are off."),
                 );
                 return;
             }
@@ -227,6 +227,28 @@ impl Desktop {
                                 if toggle(ui, t, &mut spine, tr("Context spine (advanced)")) {
                                     self.prefs.context_spine_enabled = Some(spine);
                                 }
+                                let mut review = can_run
+                                    && self.prefs.review_enabled.unwrap_or_else(|| {
+                                        report
+                                            .as_ref()
+                                            .and_then(|r| r["review_enabled"].as_bool())
+                                            .unwrap_or(false)
+                                    });
+                                ui.add_enabled_ui(can_run, |ui| {
+                                    if toggle(
+                                        ui,
+                                        t,
+                                        &mut review,
+                                        tr("Critical diff reviewer (large changes)"),
+                                    ) {
+                                        self.prefs.review_enabled = Some(review);
+                                    }
+                                });
+                                subtitle(
+                                    ui,
+                                    t,
+                                    tr("Reviews large or uncertain changes. Extra model calls may incur charges."),
+                                );
                             });
                     },
                 );

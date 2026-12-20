@@ -505,7 +505,7 @@ mod platform {
                 ) as usize;
                 if count > 0
                     && count < buf.len()
-                    && stored == PathBuf::from(OsString::from_wide(&buf[..count]))
+                    && stored == Path::new(&OsString::from_wide(&buf[..count]))
                 {
                     return Ok(());
                 }

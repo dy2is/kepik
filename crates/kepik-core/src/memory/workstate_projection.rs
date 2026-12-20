@@ -1121,8 +1121,16 @@ impl TaskProjection {
                     self.typed_task_events_seen = true;
                     self.fold_typed(&event.payload, event.seq)?;
                 }
-                "todo" if !self.typed_task_events_seen => {
-                    self.fold_legacy(&event.payload, event.seq)?
+                "todo" => {
+                    // Legacy engines paired task changes with a lossy todo
+                    // mirror. A combined session snapshot is authoritative.
+                    if !self.typed_task_events_seen
+                        || event.payload.get("notes").is_some_and(Value::is_array)
+                    {
+                        self.fold_legacy(&event.payload, event.seq)?;
+                    }
+                    // Session plans persist both sections in a single append.
+                    self.fold_note_field(&event.payload, event.seq, "notes");
                 }
                 "objective" => self.fold_objective(&event.payload, event.seq),
                 "user" => self.fold_user_objective(&event.payload, event.seq),
@@ -1311,7 +1319,11 @@ impl TaskProjection {
     }
 
     fn fold_note(&mut self, event: &Map<String, Value>, ev: u64) {
-        let Some(items) = event.get("items").and_then(Value::as_array) else {
+        self.fold_note_field(event, ev, "items");
+    }
+
+    fn fold_note_field(&mut self, event: &Map<String, Value>, ev: u64, field: &str) {
+        let Some(items) = event.get(field).and_then(Value::as_array) else {
             return;
         };
         let mut active = HashSet::new();
@@ -3910,6 +3922,48 @@ mod tests {
         append_obj(&mut journal, "objective", serde_json::json!({"text": null}));
         let state = TaskProjection::reduce(journal.events()).unwrap();
         assert_eq!(state.objective, "42");
+    }
+
+    #[test]
+    fn combined_plan_survives_typed_history_cache_and_explicit_clear() {
+        let root = tempdir().unwrap();
+        let mut journal = NativeJournal::create_session(root.path(), "s", Map::new()).unwrap();
+        append_obj(
+            &mut journal,
+            "task",
+            serde_json::json!({"op":"replace","items":[]}),
+        );
+        append_obj(
+            &mut journal,
+            "todo",
+            serde_json::json!({
+                "items":[{"id":"s1","text":"Measure","status":"active"}],
+                "notes":[{"id":1,"kind":"finding","text":"Quiet at rest"}]
+            }),
+        );
+        let projection = TaskProjection::reduce(journal.events()).unwrap();
+        let cache = root.path().join("plan.sqlite3");
+        let identity = WorkStateCacheIdentity {
+            source_journal_sha256: native_event_prefix_sha256(journal.events()).unwrap(),
+            event_count: journal.events().len() as u64,
+            branch_token: "fixture-branch".into(),
+        };
+        rebuild_workstate_cache(&cache, &projection, &identity).unwrap();
+        let mut loaded = load_current_workstate_cache(&cache, &identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.tasks["s1"].status, "active");
+        assert_eq!(loaded.notes["1"].text, "Quiet at rest");
+        append_obj(
+            &mut journal,
+            "todo",
+            serde_json::json!({"items":[],"notes":[]}),
+        );
+        loaded
+            .reduce_tail(&journal.events()[identity.event_count as usize..])
+            .unwrap();
+        assert_eq!(loaded.tasks["s1"].status, "dropped");
+        assert_eq!(loaded.notes["1"].status, "stale");
     }
 
     #[test]

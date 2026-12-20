@@ -12,14 +12,15 @@ use std::{
     time::Duration,
 };
 
+mod feed;
 mod package;
 #[cfg(windows)]
 mod signature;
 pub use package::{acquire, can_in_app_update, trusted_build, validate_upgrade, Prepared};
 
-const API: &str = "https://api.github.com/repos/dy2is/kepik/releases";
+const INDEX: &str = "https://raw.githubusercontent.com/dy2is/kepik/kepik-updates/v1.json";
 const REPO: &str = "https://github.com/dy2is/kepik";
-const MAX_METADATA: u64 = 8 * 1024 * 1024;
+const MAX_METADATA: u64 = 128 * 1024;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_NOTES_BYTES: usize = 8 * 1024;
 const MAX_PUBLISHED_CHARS: usize = 32;
@@ -65,6 +66,7 @@ pub struct Release {
     version: Version,
     preview_build: Option<u64>,
     assets: Vec<Asset>,
+    from_feed: bool,
 }
 
 impl Release {
@@ -239,6 +241,7 @@ fn select(record: Record, channel: ReleaseChannel) -> Option<Release> {
         version,
         preview_build,
         assets: record.assets,
+        from_feed: false,
     })
 }
 
@@ -285,11 +288,55 @@ pub(crate) fn send_error(err: reqwest::Error) -> io::Error {
     }
 }
 
-pub(crate) fn status_error(status: StatusCode, rate_limited: bool, context: &str) -> io::Error {
-    if rate_limited || status == StatusCode::TOO_MANY_REQUESTS {
+#[derive(Debug)]
+struct RateLimit {
+    message: String,
+    delay: Duration,
+}
+
+impl std::fmt::Display for RateLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for RateLimit {}
+
+/// Minimum wait before retrying a throttled release check.
+pub fn retry_delay(error: &io::Error) -> Option<Duration> {
+    error
+        .get_ref()?
+        .downcast_ref::<RateLimit>()
+        .map(|limit| limit.delay)
+}
+
+fn rate_delay(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    now: i64,
+) -> Option<Duration> {
+    let value = |name: &str| headers.get(name)?.to_str().ok()?.parse::<i64>().ok();
+    let remaining = value("x-ratelimit-remaining");
+    let retry = value("retry-after");
+    if status != StatusCode::TOO_MANY_REQUESTS
+        && !(status == StatusCode::FORBIDDEN && (remaining == Some(0) || retry.is_some()))
+    {
+        return None;
+    }
+    let reset = value("x-ratelimit-reset")
+        .filter(|_| remaining == Some(0))
+        .map(|epoch| epoch.saturating_sub(now).saturating_add(1));
+    let seconds = retry.max(reset).unwrap_or(3600).clamp(60, 86400);
+    Some(Duration::from_secs(seconds as u64))
+}
+
+fn status_error(status: StatusCode, delay: Option<Duration>, context: &str) -> io::Error {
+    if let Some(delay) = delay {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{context}: GitHub API rate limit exceeded (HTTP {status}); try again later"),
+            RateLimit {
+                message: format!("{context}: GitHub rate limit exceeded (HTTP {status})"),
+                delay,
+            },
         )
     } else if status == StatusCode::FORBIDDEN {
         io::Error::new(
@@ -311,14 +358,8 @@ pub(crate) fn check_response(response: Response, context: &str) -> io::Result<Re
     if status.is_success() {
         return Ok(response);
     }
-    let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
-        || (status == StatusCode::FORBIDDEN
-            && response
-                .headers()
-                .get("x-ratelimit-remaining")
-                .and_then(|v| v.to_str().ok())
-                == Some("0"));
-    Err(status_error(status, rate_limited, context))
+    let delay = rate_delay(status, response.headers(), chrono::Utc::now().timestamp());
+    Err(status_error(status, delay, context))
 }
 
 fn json<T: serde::de::DeserializeOwned>(response: Response, context: &str) -> io::Result<T> {
@@ -328,7 +369,7 @@ fn json<T: serde::de::DeserializeOwned>(response: Response, context: &str) -> io
     if bytes.len() as u64 > MAX_METADATA {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{context}: GitHub release metadata exceeded 8 MiB limit"),
+            format!("{context}: GitHub release metadata exceeded 128 KiB limit"),
         ));
     }
     serde_json::from_slice(&bytes).map_err(|err| {
@@ -339,51 +380,18 @@ fn json<T: serde::de::DeserializeOwned>(response: Response, context: &str) -> io
     })
 }
 
-/// Blocking, called on a dedicated worker. GitHub Latest excludes prereleases.
-/// Nightly and Preview use separate listings. Never substitute one channel for another.
+/// Read one small public index. Neither the app nor Setup uses the REST API.
+/// If the index is unreachable or predates a missed publication, try Atom.
 pub fn check_channel(channel: ReleaseChannel) -> io::Result<Option<Release>> {
     let client = client(12)?;
-    let get = |url: String| {
-        client
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .map_err(send_error)
-    };
-    if channel == ReleaseChannel::Stable {
-        let r = get(format!("{API}/latest"))?;
-        if r.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let record: Record = json(r, "Checking stable release")?;
-        return select(record, ReleaseChannel::Stable)
-            .map(Some)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Latest GitHub release metadata did not match expected stable tag format",
-                )
-            });
-    }
-    for page in 1..=4 {
-        let r = get(format!("{API}?per_page=50&page={page}"))?;
-        let data: Vec<Record> = json(r, "Checking GitHub releases")?;
-        let last = data.len() < 50;
-        if let Some(release) = data
-            .into_iter()
-            .filter_map(|r| select(r, channel))
-            .max_by(Release::cmp_release)
-        {
-            return Ok(Some(release));
-        }
-        if last {
-            return Ok(None);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Incomplete release listing: no matching release found in the latest 200 releases",
-    ))
+    let index = client
+        .get(INDEX)
+        .send()
+        .map_err(send_error)
+        .and_then(|r| json(r, "Checking release index"));
+    feed::lookup(index, channel, chrono::Utc::now().timestamp(), || {
+        feed::latest(&client, channel)
+    })
 }
 
 /// Compatibility wrapper for callers that only distinguish stable vs nightly.
@@ -586,20 +594,24 @@ mod tests {
 
     #[test]
     fn status_errors_are_descriptive_and_distinct() {
-        let rate_limited = status_error(StatusCode::FORBIDDEN, true, "Checking releases");
+        let rate_limited = status_error(
+            StatusCode::FORBIDDEN,
+            Some(Duration::from_secs(90)),
+            "Checking releases",
+        );
         assert_eq!(rate_limited.kind(), io::ErrorKind::PermissionDenied);
         assert!(rate_limited.to_string().contains("rate limit"));
         assert!(rate_limited.to_string().contains("403"));
 
-        let forbidden = status_error(StatusCode::FORBIDDEN, false, "Checking releases");
+        let forbidden = status_error(StatusCode::FORBIDDEN, None, "Checking releases");
         assert_eq!(forbidden.kind(), io::ErrorKind::PermissionDenied);
         assert!(forbidden.to_string().contains("403"));
 
-        let not_found = status_error(StatusCode::NOT_FOUND, false, "Downloading asset");
+        let not_found = status_error(StatusCode::NOT_FOUND, None, "Downloading asset");
         assert_eq!(not_found.kind(), io::ErrorKind::NotFound);
         assert!(not_found.to_string().contains("404"));
 
-        let server_err = status_error(StatusCode::INTERNAL_SERVER_ERROR, false, "Checking");
+        let server_err = status_error(StatusCode::INTERNAL_SERVER_ERROR, None, "Checking");
         assert!(server_err.to_string().contains("500"));
     }
 }

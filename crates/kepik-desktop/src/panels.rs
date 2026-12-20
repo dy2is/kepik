@@ -1376,18 +1376,6 @@ impl Desktop {
                         if show_dot {
                             let dot_center = r.right_center() - vec2(16., 0.);
                             let dot_color = if selected { t.on_accent } else { t.primary };
-                            if t.motion && attention {
-                                design::motion::request_repaint_if_visible(
-                                    ui.ctx(),
-                                    Some(std::time::Duration::from_millis(60)),
-                                );
-                                let pulse = 0.5 + 0.5 * (ui.input(|i| i.time) * 3.2).sin() as f32;
-                                p.circle_filled(
-                                    dot_center,
-                                    (4. + 3.5 * pulse) * dot_k,
-                                    dot_color.gamma_multiply(0.28 * (1. - 0.5 * pulse) * dot_k),
-                                );
-                            }
                             p.circle_filled(
                                 dot_center,
                                 4. * dot_k,

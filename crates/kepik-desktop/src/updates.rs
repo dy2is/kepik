@@ -86,10 +86,37 @@ impl Channel {
 
 enum Message {
     Found(Option<Release>),
-    CheckFailed(String),
+    CheckFailed(Option<Duration>),
     Progress(f32),
     Ready(Prepared),
     DownloadFailed(String),
+}
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const MAX_RETRY: Duration = Duration::from_secs(6 * 3600);
+const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Clone)]
+enum Failure {
+    Check { rate_limited: bool },
+    Other(String),
+}
+
+impl Failure {
+    fn description(&self, automatic: bool) -> String {
+        let cause = match self {
+            Self::Check { rate_limited: true } => tr("GitHub temporarily limited update requests."),
+            Self::Check {
+                rate_limited: false,
+            } => tr("Kepik couldn’t check GitHub for new releases."),
+            Self::Other(message) => return message.clone(),
+        };
+        if automatic {
+            format!("{cause} {}", tr("Kepik will try again automatically."))
+        } else {
+            cause.to_owned()
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -107,7 +134,6 @@ enum Status {
 
 #[derive(Clone)]
 struct PillSnapshot {
-    tag: String,
     label: String,
     tooltip: String,
     status: Status,
@@ -119,12 +145,13 @@ pub(super) struct Updates {
     managed: bool,
     channel: Option<Channel>,
     next: Option<Instant>,
+    failures: u32,
     rx: Option<Receiver<Message>>,
     release: Option<Release>,
     checked_release: Option<Release>,
     status: Status,
     progress: f32,
-    error: Option<String>,
+    error: Option<Failure>,
     pending: Option<Prepared>,
     open_requested: bool,
     pill_reveal: f32,
@@ -154,11 +181,18 @@ impl Updates {
 
     pub fn has_attention(&self) -> bool {
         !self.managed
-            && self.release.is_some()
-            && matches!(
-                self.status,
-                Status::Available | Status::Download(_) | Status::Ready | Status::Failed
-            )
+            && (self.release.is_some()
+                || (self.next.is_some() && matches!(self.error, Some(Failure::Check { .. }))))
+    }
+
+    pub fn settings_summary(&self) -> &'static str {
+        if !self.has_attention() {
+            tr("Version, release channel and changelog")
+        } else if self.release.is_some() {
+            tr("Update available")
+        } else {
+            tr("Update check failed")
+        }
     }
 
     pub fn take_open_request(&mut self) -> bool {
@@ -166,15 +200,17 @@ impl Updates {
     }
 
     fn check(&mut self, ctx: &Context, channel: Channel) {
-        self.channel = Some(channel);
-        self.rx = None;
-        self.release = None;
-        self.checked_release = None;
-        self.pending = None;
-        self.error = None;
-        self.progress = 0.;
-        self.status = Status::Idle;
-        self.next = None;
+        if self.channel != Some(channel) {
+            self.channel = Some(channel);
+            self.rx = None;
+            self.release = None;
+            self.checked_release = None;
+            self.error = None;
+            self.failures = 0;
+            self.progress = 0.;
+            self.status = Status::Idle;
+            self.next = None;
+        }
         let Some(release_channel) = channel.release_channel() else {
             return;
         };
@@ -182,10 +218,10 @@ impl Updates {
     }
 
     fn start_check(&mut self, ctx: &Context, release_channel: ReleaseChannel) {
-        self.rx = None;
-        self.release = None;
-        self.checked_release = None;
-        self.pending = None;
+        // Only a successful refresh or a channel change supersedes a known release.
+        if self.rx.is_some() || self.pending.is_some() || self.managed {
+            return;
+        }
         self.error = None;
         self.progress = 0.;
         self.status = Status::Checking;
@@ -196,7 +232,7 @@ impl Updates {
         std::thread::spawn(move || {
             let reply = match kepik_updates::check_channel(release_channel) {
                 Ok(release) => Message::Found(release),
-                Err(err) => Message::CheckFailed(err.to_string()),
+                Err(err) => Message::CheckFailed(kepik_updates::retry_delay(&err)),
             };
             let _ = tx.send(reply);
             wake.request_repaint();
@@ -207,11 +243,15 @@ impl Updates {
         if self.managed {
             return;
         }
+        // Keep the original deadline while away. Focus restoration already
+        // generates a frame, so there is no need to tick in the background.
+        let foreground = ctx.input(|i| i.focused && i.viewport().minimized != Some(true));
         // A preference reset must not discard an approved update. The user
         // can still cancel it explicitly from Settings.
         if self.pending.is_none()
             && !matches!(self.status, Status::Download(_))
-            && (self.channel != Some(channel) || self.next.is_some_and(|t| Instant::now() >= t))
+            && (self.channel != Some(channel)
+                || (foreground && self.next.is_some_and(|t| Instant::now() >= t)))
         {
             self.check(ctx, channel);
         }
@@ -219,33 +259,42 @@ impl Updates {
             let msg = match rx.try_recv() {
                 Ok(msg) => msg,
                 Err(TryRecvError::Empty) => break,
-                Err(_) => Message::CheckFailed("Update worker stopped unexpectedly".to_owned()),
+                Err(_) if matches!(self.status, Status::Download(_)) => {
+                    Message::DownloadFailed(tr("Download failed").to_owned())
+                }
+                Err(_) => Message::CheckFailed(None),
             };
+            let mut delay = CHECK_INTERVAL;
             match msg {
-                Message::Found(Some(release)) if release.is_newer() => {
-                    self.checked_release = Some(release.clone());
-                    self.release = Some(release);
+                Message::Found(release) => {
+                    self.failures = 0;
                     self.error = None;
-                    self.status = Status::Available;
+                    self.release = release.as_ref().filter(|r| r.is_newer()).cloned();
+                    self.status = if self.release.is_some() {
+                        Status::Available
+                    } else if release.is_some() {
+                        Status::Latest
+                    } else {
+                        Status::Empty
+                    };
+                    self.checked_release = release;
                 }
-                Message::Found(Some(release)) => {
-                    self.checked_release = Some(release);
-                    self.release = None;
-                    self.error = None;
-                    self.status = Status::Latest;
-                }
-                Message::Found(None) => {
-                    self.checked_release = None;
-                    self.release = None;
-                    self.error = None;
-                    self.status = Status::Empty;
-                }
-                Message::CheckFailed(err) => {
-                    self.error = Some(err);
-                    self.status = Status::Failed;
+                Message::CheckFailed(retry_after) => {
+                    delay = (RETRY_INTERVAL * (1 << self.failures.min(5)))
+                        .min(MAX_RETRY)
+                        .max(retry_after.unwrap_or_default());
+                    self.failures = self.failures.saturating_add(1);
+                    self.error = Some(Failure::Check {
+                        rate_limited: retry_after.is_some(),
+                    });
+                    self.status = if self.release.is_some() {
+                        Status::Available
+                    } else {
+                        Status::Failed
+                    };
                 }
                 Message::DownloadFailed(err) => {
-                    self.error = Some(err);
+                    self.error = Some(Failure::Other(err));
                     self.progress = 0.;
                     self.status = Status::Failed;
                 }
@@ -262,11 +311,13 @@ impl Updates {
                 }
             }
             self.rx = None;
-            if self.pending.is_none() {
-                let delay = Duration::from_secs(6 * 3600);
-                self.next = Some(Instant::now() + delay);
-                ctx.request_repaint_after(delay);
-            }
+            self.schedule(channel, delay);
+        }
+
+        // An intervening repaint can replace the original wake-up. Re-arm
+        // the same deadline, never a periodic UI timer.
+        if let Some(deadline) = self.next.filter(|_| foreground) {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
 
         let motion = ctx.style().animation_time > 0.;
@@ -274,13 +325,27 @@ impl Updates {
         let _ = self.sample_pill(ctx, motion, current);
     }
 
+    fn schedule(&mut self, channel: Channel, delay: Duration) {
+        self.next = if self.pending.is_none() && channel != Channel::Off {
+            Instant::now().checked_add(delay)
+        } else {
+            None
+        };
+    }
+
     fn current_pill(&self) -> Option<PillSnapshot> {
         if !self.has_attention() {
             return None;
         }
-        let release = self.release.as_ref()?;
+        let Some(release) = self.release.as_ref() else {
+            return Some(PillSnapshot {
+                label: tr("Updates").to_owned(),
+                tooltip: tr("Update check failed").to_owned(),
+                status: Status::Failed,
+                ready: false,
+            });
+        };
         Some(PillSnapshot {
-            tag: release.tag(),
             label: self.pill_label(),
             tooltip: format!("Kepik {}\n{}", release.tag(), self.status_tooltip()),
             status: self.status,
@@ -366,10 +431,10 @@ impl Updates {
 
     fn open_release_in_browser(&mut self, release: &Release) {
         if let Err(err) = release.open() {
-            self.error = Some(format!(
+            self.error = Some(Failure::Other(format!(
                 "{} ({err})",
                 tr("Could not open the release page in your browser.")
-            ));
+            )));
             self.status = Status::Failed;
         }
     }
@@ -425,7 +490,6 @@ impl Updates {
         anim_w: f32,
         interactive: bool,
     ) -> Response {
-        let _ = &snap.tag;
         let label = &snap.label;
         let tip = &snap.tooltip;
         let font = type_scale::emphasized(type_scale::label_medium());
@@ -845,22 +909,23 @@ impl Updates {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8., 8.);
             match self.status {
+                Status::Failed if release.is_none() => {}
                 Status::Checking => {}
                 Status::Download(_) => {
                     let cancel_label = tr("Cancel");
-                    let w = crate::panels::button_width(ui, cancel_label, 112.);
+                    let w = action_width(ui, cancel_label, 112.);
                     if design::control(ui, t, ic::X, cancel_label, Kind::Soft, vec2(w, 42.))
                         .clicked()
                     {
                         self.rx = None;
                         self.progress = 0.;
                         self.status = Status::Available;
-                        self.next = Some(Instant::now() + Duration::from_secs(6 * 3600));
+                        self.schedule(channel, CHECK_INTERVAL);
                     }
                 }
                 Status::Ready => {
                     let restart_label = tr("Restart to update");
-                    let w = crate::panels::button_width(ui, restart_label, 168.);
+                    let w = action_width(ui, restart_label, 168.);
                     if design::control(
                         ui,
                         t,
@@ -874,21 +939,21 @@ impl Updates {
                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                     }
                     let cancel_label = tr("Cancel");
-                    let cw = crate::panels::button_width(ui, cancel_label, 96.);
+                    let cw = action_width(ui, cancel_label, 96.);
                     if design::control(ui, t, ic::X, cancel_label, Kind::Plain, vec2(cw, 44.))
                         .clicked()
                     {
                         self.pending = None;
                         self.progress = 0.;
                         self.status = Status::Available;
-                        self.next = Some(Instant::now() + Duration::from_secs(6 * 3600));
+                        self.schedule(channel, CHECK_INTERVAL);
                     }
                 }
                 Status::Available | Status::Failed if release.is_some() => {
                     let rel = release.unwrap();
                     if kepik_updates::can_in_app_update() {
                         let dl_label = tr("Download & install");
-                        let w = crate::panels::button_width(ui, dl_label, 176.);
+                        let w = action_width(ui, dl_label, 176.);
                         if design::control(
                             ui,
                             t,
@@ -902,7 +967,7 @@ impl Updates {
                             self.fetch(ui.ctx());
                         }
                         let gh_label = tr("View on GitHub");
-                        let gw = crate::panels::button_width(ui, gh_label, 132.);
+                        let gw = action_width(ui, gh_label, 132.);
                         if design::control(
                             ui,
                             t,
@@ -917,7 +982,7 @@ impl Updates {
                         }
                     } else {
                         let open_label = tr("Open release page");
-                        let w = crate::panels::button_width(ui, open_label, 168.);
+                        let w = action_width(ui, open_label, 168.);
                         if design::control(
                             ui,
                             t,
@@ -934,7 +999,7 @@ impl Updates {
                 }
                 _ => {
                     let check_label = tr("Check for updates");
-                    let w = crate::panels::button_width(ui, check_label, 164.);
+                    let w = action_width(ui, check_label, 164.);
                     if design::control(
                         ui,
                         t,
@@ -956,7 +1021,8 @@ impl Updates {
         });
     }
 
-    fn error_banner(&mut self, ui: &mut Ui, t: Theme, channel: Channel, err: &str) {
+    fn error_banner(&mut self, ui: &mut Ui, t: Theme, channel: Channel, err: &Failure) {
+        let retry_download = self.release.is_some() && !matches!(err, Failure::Check { .. });
         Frame::NONE
             .fill(t.error_container)
             .corner_radius(CornerRadius::same(shape::LARGE_PLUS))
@@ -975,7 +1041,7 @@ impl Updates {
                     );
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        let heading = if self.release.is_some() {
+                        let heading = if retry_download {
                             tr("Download failed")
                         } else {
                             tr("Update check failed")
@@ -987,7 +1053,7 @@ impl Updates {
                         );
                         ui.add(
                             Label::new(
-                                RichText::new(err)
+                                RichText::new(err.description(self.next.is_some()))
                                     .font(type_scale::body_medium())
                                     .color(t.on_error_container),
                             )
@@ -1016,7 +1082,7 @@ impl Updates {
                         );
                         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                             self.error = None;
-                            if self.release.is_some() {
+                            if retry_download {
                                 self.fetch(ui.ctx());
                             } else {
                                 let target = channel
@@ -1109,6 +1175,12 @@ impl Updates {
             }
         }
     }
+}
+
+// design::control reserves 27 pt for the icon and 16 pt for text insets.
+// The standard text button only reserves 40 pt.
+fn action_width(ui: &Ui, label: &str, min_width: f32) -> f32 {
+    crate::panels::button_width(ui, label, min_width) + 8.
 }
 
 fn info_chip(ui: &mut Ui, fill: Color32, ink: Color32, text: &str) {
@@ -1368,6 +1440,38 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "queries public releases, run with an older Preview build"]
+    fn public_preview_keeps_available_button_after_refresh_failure() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let mut updates = Updates {
+            channel: Some(Channel::Preview),
+            ..Default::default()
+        };
+        let release = kepik_updates::check_channel(ReleaseChannel::Preview)
+            .unwrap()
+            .unwrap();
+        println!("{} -> {}", kepik_updates::build_version(), release.tag());
+        assert!(release.is_newer(), "run with an older Preview build");
+        for msg in [
+            Message::Found(Some(release)),
+            Message::CheckFailed(Some(Duration::from_secs(900))),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(msg).unwrap();
+            updates.rx = Some(rx);
+            updates.status = Status::Checking;
+            let _ = ctx.run(Default::default(), |ctx| {
+                updates.poll(ctx, Channel::Preview)
+            });
+            assert_eq!(updates.status, Status::Available);
+            assert!(updates.has_attention() && updates.current_pill().is_some());
+        }
+        let _ = ctx.run(Default::default(), |ctx| updates.poll(ctx, Channel::Off));
+        assert!(updates.current_pill().is_none());
+    }
+
+    #[test]
     fn managed_package_never_starts_a_github_check() {
         let mut updates = Updates {
             managed: true,
@@ -1420,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_checks_and_errors_do_not_create_title_bar_noise() {
+    fn idle_checks_and_manual_errors_do_not_create_title_bar_noise() {
         let mut updates = Updates::default();
         for status in [
             Status::Idle,
@@ -1438,32 +1542,179 @@ mod tests {
     }
 
     #[test]
-    fn updates_tab_renders_error_banner_and_channel_selector_without_panic() {
+    fn automatic_check_failure_warns_without_claiming_an_update_and_rearms_deadline() {
         let ctx = Context::default();
         design::fonts(&ctx);
         let theme = Theme::new(egui::Color32::BLUE, false, false);
         theme.apply(&ctx);
         let mut updates = Updates {
-            status: Status::Failed,
-            error: Some("GitHub API rate limit exceeded (HTTP 403)".into()),
+            channel: Some(Channel::Preview),
+            status: Status::Checking,
             ..Default::default()
         };
+        let (tx, rx) = mpsc::channel();
+        let wait = Duration::from_secs(3600);
+        tx.send(Message::CheckFailed(Some(wait))).unwrap();
+        updates.rx = Some(rx);
         let mut channel = Channel::Preview;
+        let start = Instant::now();
         let out = ctx.run(Default::default(), |ctx| {
+            updates.poll(ctx, channel);
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.set_width(480.);
+                updates.badge(ui, theme);
                 updates.settings(ui, theme, &mut channel);
             });
         });
+        let deadline = updates.next.unwrap();
+        assert!(deadline >= start + wait && deadline <= Instant::now() + wait);
+        assert!(updates.width() > 0.);
+        assert_eq!(updates.settings_summary(), tr("Update check failed"));
+        assert!(!updates.take_open_request());
         let has = |needle: &str| {
             out.shapes.iter().any(|s| match &s.shape {
                 Shape::Text(txt) => txt.galley.job.text.contains(needle),
                 _ => false,
             })
         };
-        assert!(has("GitHub API rate limit exceeded (HTTP 403)"));
+        assert!(has(tr("Updates")));
+        assert!(has(tr("GitHub temporarily limited update requests.")));
+        assert!(has(tr("Kepik will try again automatically.")));
+        assert!(!has(tr("Update available")));
         assert!(has(tr("Retry")));
         assert!(has(Channel::Preview.label()));
+
+        // Unrelated frames must neither consume nor postpone the wake-up.
+        let mut idle = || ctx.run(Default::default(), |ctx| updates.poll(ctx, channel));
+        let _ = idle();
+        let _ = idle();
+        let out = idle();
+        let wake = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            wake > wait - Duration::from_secs(10) && wake <= wait,
+            "{wake:?}"
+        );
+        assert_eq!(updates.next, Some(deadline));
+        assert!(updates.rx.is_none());
+    }
+
+    #[test]
+    fn background_updates_sleep_until_foreground_without_resetting_the_deadline() {
+        let ctx = Context::default();
+        let mut updates = Updates {
+            channel: Some(Channel::Preview),
+            ..Default::default()
+        };
+        let frame = |updates: &mut Updates, focused, minimized| {
+            let mut input = egui::RawInput {
+                focused,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .minimized = Some(minimized);
+            ctx.run(input, |ctx| updates.poll(ctx, Channel::Preview))
+                .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        };
+        updates.schedule(Channel::Preview, CHECK_INTERVAL);
+        let deadline = updates.next;
+        for (focused, minimized) in [(false, false), (true, true), (false, true)] {
+            for _ in 0..3 {
+                frame(&mut updates, focused, minimized);
+            }
+            assert_eq!(frame(&mut updates, focused, minimized), Duration::MAX);
+            assert_eq!(updates.next, deadline);
+            assert!(updates.rx.is_none());
+        }
+        for _ in 0..3 {
+            frame(&mut updates, true, false);
+        }
+        let remaining = frame(&mut updates, true, false);
+        assert!(
+            remaining <= CHECK_INTERVAL && remaining > CHECK_INTERVAL - Duration::from_secs(10)
+        );
+        assert_eq!(updates.next, deadline);
+        assert!(updates.rx.is_none());
+    }
+
+    #[test]
+    fn failed_checks_back_off_and_recover_while_off_stays_manual() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        Theme::new(egui::Color32::BLUE, false, false).apply(&ctx);
+        let mut updates = Updates {
+            channel: Some(Channel::Preview),
+            ..Default::default()
+        };
+        let complete = |updates: &mut Updates, msg, channel| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(msg).unwrap();
+            updates.rx = Some(rx);
+            updates.next = None;
+            updates.status = Status::Checking;
+            let _ = ctx.run(Default::default(), |ctx| updates.poll(ctx, channel));
+        };
+        for minutes in [15, 30, 60, 120, 240, 360, 360] {
+            let start = Instant::now();
+            complete(&mut updates, Message::CheckFailed(None), Channel::Preview);
+            let delay = Duration::from_secs(60 * minutes);
+            let deadline = updates.next.unwrap();
+            assert!(deadline >= start + delay && deadline <= Instant::now() + delay);
+            assert!(updates.has_attention());
+        }
+        complete(&mut updates, Message::Found(None), Channel::Preview);
+        assert_eq!(updates.status, Status::Empty);
+        assert_eq!(updates.failures, 0);
+        assert!(updates.error.is_none() && !updates.has_attention());
+        let _ = ctx.run(Default::default(), |ctx| updates.poll(ctx, Channel::Off));
+        assert!(updates.next.is_none());
+        complete(&mut updates, Message::CheckFailed(None), Channel::Off);
+        assert!(updates.next.is_none() && !updates.has_attention());
+        assert!(!updates
+            .error
+            .unwrap()
+            .description(false)
+            .contains(tr("Kepik will try again automatically.")));
+    }
+
+    #[test]
+    fn update_actions_fit_french_and_english_labels() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let theme = Theme::new(egui::Color32::BLUE, false, false);
+        theme.apply(&ctx);
+        for action in [
+            "Check for updates",
+            "Download & install",
+            "Restart to update",
+            "Open release page",
+            "View on GitHub",
+        ] {
+            for label in [action, locale::french(action)] {
+                let out = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let w = action_width(ui, label, 0.);
+                        design::control(
+                            ui,
+                            theme,
+                            ic::ARROWS_CLOCKWISE,
+                            label,
+                            Kind::Primary,
+                            vec2(w, 44.),
+                        );
+                    });
+                });
+                assert!(
+                    out.shapes.iter().any(
+                        |s| matches!(&s.shape, Shape::Text(txt) if txt.galley.job.text == label)
+                    ),
+                    "{label}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1478,7 +1729,6 @@ mod tests {
             ..Default::default()
         };
         let sample = PillSnapshot {
-            tag: "v9.9.9".into(),
             label: tr("Update").to_owned(),
             tooltip: "Kepik v9.9.9\nDownload & install".into(),
             status: Status::Available,

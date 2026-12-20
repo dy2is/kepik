@@ -222,6 +222,7 @@ fn base_config() -> review::ReviewConfig {
         enabled: true,
         review_model: None,
         skip_if_verified: true,
+        min_diff_lines: 0,
         fresh_review: false,
         available_input: None,
         known_good_commands: Vec::new(),
@@ -670,6 +671,60 @@ async fn red_suite_string_3_passed_1_failed_does_not_count_as_verified() {
     assert_eq!(reviews[0].get("verdict"), Some(&json!("complete")));
 }
 // ---- 9. the fresh reviewer sees only objective+changes+answer -------------------
+
+#[tokio::test]
+async fn repeated_file_edits_advise_the_next_request_without_extra_calls() {
+    let mut replies = Vec::new();
+    for n in 1..=3 {
+        replies.push(Response::sse(tool_stream(vec![tool(
+            &format!("w{n}"),
+            "write",
+            json!({"path":"src/lib.rs","content":format!("// {n}")}),
+        )])));
+    }
+    replies.push(chat_answer("Edited src/lib.rs."));
+    let main = ScriptedProvider::start(replies).await;
+    let review = ScriptedProvider::start(Vec::new()).await;
+    let mut harness = ReviewHarness::new(
+        &main,
+        &review,
+        review::ReviewConfig::default(),
+        None,
+        None,
+        "",
+        0,
+    );
+    harness.run().await.0.unwrap();
+    let requests = main.finish().await;
+    assert_eq!(requests.len(), 4);
+    for (n, request) in requests.iter().enumerate() {
+        assert_eq!(request.to_string().contains("3 edit batches"), n == 3);
+    }
+    assert!(review.finish().await.is_empty());
+}
+
+#[tokio::test]
+async fn tiny_file_change_skips_both_opted_in_review_calls() {
+    let config = review::ReviewConfig {
+        min_diff_lines: 2,
+        fresh_review: true,
+        ..base_config()
+    };
+    let main = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(vec![tool(
+            "w1",
+            "write",
+            json!({"path":"a.txt","content":"new material"}),
+        )])),
+        chat_answer("Edited a.txt."),
+    ])
+    .await;
+    let review = ScriptedProvider::start(Vec::new()).await;
+    let mut harness = ReviewHarness::new(&main, &review, config, None, None, "", 0);
+    harness.run().await.0.unwrap();
+    assert!(review.finish().await.is_empty());
+    assert_eq!(main.finish().await.len(), 2);
+}
 
 #[tokio::test]
 async fn fresh_review_sees_no_conversation_and_needs_work_from_fresh_wins() {

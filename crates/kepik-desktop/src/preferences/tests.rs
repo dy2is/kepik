@@ -74,11 +74,12 @@ fn access_panel_preserves_inherited_values_until_a_real_click() {
     app.advanced_access_open = true;
     app.capabilities_report = Some(json!({
         "effects_posture":"project", "subagents_enabled":false, "context_spine":false,
+        "review_enabled":true,
         "sandbox":{"available":true, "network":"full","command_root":"project","kind":"windows_mxc"}
     }));
     let before = app.prefs;
     let mut click = None;
-    for frame in 0..4 {
+    for frame in 0..6 {
         let mut input = RawInput::default();
         if let Some(target) = click.take() {
             input
@@ -93,6 +94,21 @@ fn access_panel_preserves_inherited_values_until_a_real_click() {
             CentralPanel::default().show(ctx, |ui| app.access_preferences(ui));
         });
         let tree = out.platform_output.accesskit_update.unwrap();
+        let (review_id, reviewer) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(tr("Critical diff reviewer (large changes)")))
+            .unwrap();
+        if frame < 4 {
+            assert_eq!(reviewer.toggled(), Some(Toggled::True));
+            assert_eq!(app.prefs.review_enabled, None);
+            if frame == 3 {
+                click = Some(*review_id);
+            }
+        } else {
+            assert_eq!(reviewer.toggled(), Some(Toggled::False));
+            assert_eq!(app.prefs.review_enabled, Some(false));
+        }
         let (id, network) = tree
             .nodes
             .iter()
@@ -113,6 +129,26 @@ fn access_panel_preserves_inherited_values_until_a_real_click() {
             assert_eq!(app.prefs.exec_root_machine, None);
             assert!(before.launch_differs(&app.prefs));
         }
+    }
+}
+
+#[test]
+fn review_preference_round_trips_and_requires_a_new_launch() {
+    let inherited: Preferences = serde_json::from_str(r#"{"compact":true}"#).unwrap();
+    assert_eq!(inherited.review_enabled, None);
+    for enabled in [true, false] {
+        let explicit = Preferences {
+            review_enabled: Some(enabled),
+            ..inherited
+        };
+        let restored: Preferences =
+            serde_json::from_value(serde_json::to_value(explicit).unwrap()).unwrap();
+        assert_eq!(restored, explicit);
+        assert!(inherited.launch_differs(&restored));
+        assert_eq!(
+            bridge::LaunchPrefs::from_prefs(&restored).review_enabled,
+            Some(enabled)
+        );
     }
 }
 

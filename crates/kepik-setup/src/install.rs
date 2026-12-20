@@ -230,10 +230,7 @@ impl Package<'_> {
                     .ok()
             };
             v.cmp_precedence(release)
-                .then_with(|| match (build(&v), build(release)) {
-                    (Some(old), Some(new)) => old.cmp(&new),
-                    _ => Ordering::Equal,
-                })
+                .then_with(|| build(&v).cmp(&build(release)))
         });
         if version == Some(Ordering::Greater) {
             return Err(Error::new(ErrorKind::InvalidData, Failure::Newer));

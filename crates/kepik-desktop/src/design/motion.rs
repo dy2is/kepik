@@ -41,6 +41,26 @@ struct Motion {
     frame: u64,
 }
 
+// egui's temporary widget data lives until shutdown. Store the springs together
+// so scrolling through new rows does not leave a boxed Motion per property.
+#[derive(Clone, Default)]
+struct Springs {
+    frame: u64,
+    entries: egui::IdMap<Motion>,
+}
+
+impl Springs {
+    fn sample_state(&mut self, id: Id, rest: Motion) -> &mut Motion {
+        if self.frame != rest.frame {
+            self.frame = rest.frame;
+            // A control returning after a missed frame starts at rest. Keep
+            // the previous frame through every layout pass of this one.
+            self.entries.retain(|_, m| rest.frame <= m.frame + 1);
+        }
+        self.entries.entry(id).or_insert(rest)
+    }
+}
+
 // Exact damped oscillator for unit mass. The critical case is the limit
 // of sin(w*t)/w at w = 0. Keep velocity when the destination changes.
 fn step(x: f32, velocity: f32, dt: f32, damping: f32, stiffness: f32) -> (f32, f32) {
@@ -80,8 +100,8 @@ impl Spring {
     /// segment indices). Preserves velocity across interruptions and snaps
     /// immediately when motion is reduced or after a missed frame.
     pub fn sample_value(self, ctx: &Context, id: Id, target: f32, motion: bool) -> f32 {
-        let time = ctx.input(|i| i.time);
-        let frame = ctx.cumulative_frame_nr();
+        let (time, viewport) = ctx.input(|i| (i.time, i.raw.viewport_id));
+        let frame = ctx.cumulative_frame_nr_for(viewport);
         let rest = Motion {
             spring: self,
             target,
@@ -91,9 +111,9 @@ impl Spring {
             frame,
         };
         let (value, active) = ctx.data_mut(|d| {
-            let m = d.get_temp_mut_or(id, rest);
-            // A control returning after being hidden starts at its current state.
-            if !motion || frame > m.frame + 1 || time < m.time {
+            let springs = d.get_temp_mut_or_default::<Springs>(viewport.0);
+            let m = springs.sample_state(id, rest);
+            if !motion || time < m.time {
                 *m = rest;
                 return (target, false);
             }
@@ -922,6 +942,27 @@ mod tests {
             time: Some(time),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn scrolling_releases_old_springs_without_interrupting_visible_controls() {
+        let ctx = Context::default();
+        let thumb = Id::new("thumb");
+        for page in 0..64 {
+            let _ = ctx.run(input(page as f64 * 0.01), |ctx| {
+                for row in 0..32 {
+                    Spring::FastEffects.sample(ctx, Id::new((page, row)), false, true);
+                }
+                let x = Spring::FastSpatial.sample(ctx, thumb, page > 0, true);
+                if page == 2 {
+                    assert!((x - (1. - Spring::FastSpatial.remaining(0.01))).abs() < 1e-5);
+                }
+            });
+        }
+        ctx.data_mut(|d| {
+            let springs = d.get_temp_mut_or_default::<Springs>(egui::ViewportId::ROOT.0);
+            assert_eq!(springs.entries.len(), 2 * 32 + 1);
+        });
     }
 
     #[test]

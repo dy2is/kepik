@@ -3,6 +3,7 @@ use crate::tr;
 use kepik_types::command::{
     failures, file_observation, file_summary, process_meta, CommandOutcome, Failure, FileChecks,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -163,8 +164,61 @@ impl PendingApproval {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PlanStepStatus {
+    #[default]
+    Pending,
+    #[serde(alias = "in_progress")]
+    Active,
+    Done,
+    Blocked,
+}
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct PlanStepView {
+    #[serde(default)]
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub status: PlanStepStatus,
+    pub done_when: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct WorkingNoteView {
+    pub text: String,
+    pub kind: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PlanState {
+    pub steps: Vec<PlanStepView>,
+    pub notes: Vec<WorkingNoteView>,
+}
+
+impl PlanState {
+    pub fn completed_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| s.status == PlanStepStatus::Done)
+            .count()
+    }
+
+    pub fn active_step(&self) -> Option<&PlanStepView> {
+        self.steps
+            .iter()
+            .find(|s| s.status == PlanStepStatus::Active)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty() && self.notes.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct Conversation {
+    plan: Option<PlanState>,
     pub(crate) queue: crate::follow_up::Queue,
     session: String,
     turn: Option<String>,
@@ -272,6 +326,11 @@ impl Activity {
         let path = field(args, "path").lines().next().unwrap_or_default();
         let pattern = field(args, "pattern").lines().next().unwrap_or_default();
         match tool {
+            "load_skill" => field(args, "name")
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .into(),
             "exec" => args["cmd"]
                 .as_str()
                 .unwrap_or_else(|| field(args, "command"))
@@ -593,6 +652,30 @@ fn gate_id(event: &Value) -> &str {
 }
 
 impl Conversation {
+    pub(crate) fn plan(&self) -> Option<&PlanState> {
+        self.plan.as_ref()
+    }
+
+    // Missing arrays leave their respective projection untouched. An explicit
+    // empty array clears it, including on a reconnect after the last turn.
+    fn update_plan(&mut self, steps: &Value, notes: &Value) {
+        // A malformed combined row must not replace either list.
+        let (Ok(steps), Ok(notes)) = (
+            Option::<Vec<PlanStepView>>::deserialize(steps),
+            Option::<Vec<WorkingNoteView>>::deserialize(notes),
+        ) else {
+            return;
+        };
+        let mut plan = self.plan.take().unwrap_or_default();
+        if let Some(items) = steps {
+            plan.steps = items;
+        }
+        if let Some(items) = notes {
+            plan.notes = items;
+        }
+        self.plan = (!plan.is_empty()).then_some(plan);
+    }
+
     #[cfg(test)]
     pub(crate) fn branch_count(&self) -> usize {
         self.branch_points.len()
@@ -623,6 +706,7 @@ impl Conversation {
 
     pub fn is_empty(&self) -> bool {
         !self.running
+            && self.plan.is_none()
             && !self.blocked()
             && self.rows.iter().all(|row| {
                 matches!(
@@ -828,6 +912,8 @@ impl Conversation {
             }
             self.frame(event);
         }
+        // The daemon snapshot is newer than replay, even when both arrays are empty.
+        self.update_plan(&result["todo"], &result["working_notes"]);
         self.queue.update(result);
         self.ink = render::Ink::default();
         // A historical suspension may have been settled since it occurred.
@@ -1077,6 +1163,10 @@ impl Conversation {
                     }
                 }
             }
+            "todo" if event["items"].is_array() => {
+                self.update_plan(&event["items"], &event["notes"])
+            }
+            "note" if event["items"].is_array() => self.update_plan(&Value::Null, &event["items"]),
             _ if self.ended => {}
             "user" | "user_accepted" => {
                 let row = match self.assignment.take() {

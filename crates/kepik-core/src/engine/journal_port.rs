@@ -161,6 +161,15 @@ impl SessionJournal {
         }
     }
 
+    /// Both backends expose borrowed fields. Never duplicate large tool
+    /// results to locate the latest checklist.
+    pub(super) fn plan_snapshot(&self) -> crate::tools::plan::PlanSnapshot {
+        match self {
+            Self::Flat(journal) => crate::tools::plan::project_records(journal.events()),
+            Self::Native(journal) => crate::tools::plan::project_records(journal.events()),
+        }
+    }
+
     /// Borrow the flat journal directly. Only the staged backend needs an
     /// envelope conversion before the completion gate can inspect receipts.
     pub(super) fn evidence_events(&self) -> std::borrow::Cow<'_, [JournalEvent]> {

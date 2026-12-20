@@ -638,9 +638,13 @@
     {
       "id": "setup.updates",
       "owner": "kepik-updates",
-      "contract": "Keep GitHub release channels separate. Only stage explicitly requested updates with matching sizes, SHA-256 digests and pinned Authenticode signatures.",
+      "contract": "Select complete releases per channel using a public index with Latest or Atom fallback without REST calls from clients. Preserve known offers on transient errors. Only stage explicitly requested updates with matching sizes and SHA-256 digests. Enforce Authenticode on pinned builds.",
       "paths": [
         "crates/kepik-updates/src/lib.rs",
+        "crates/kepik-updates/src/feed.rs",
+        "crates/kepik-updates/src/package/manifest.rs",
+        "release/update_index.py",
+        ".github/workflows/update-index.yml",
         "crates/kepik-updates/src/package.rs",
         "crates/kepik-updates/src/signature.rs",
         "crates/kepik-setup/src/online.rs",
@@ -649,12 +653,18 @@
       "tests": [
         "tests::channels_do_not_mix_even_with_inconsistent_metadata",
         "package::tests::exact_asset_bytes_and_metadata_are_required",
-        "updates::tests::idle_checks_and_errors_do_not_create_title_bar_noise",
+        "feed::tests::fresh_index_uses_one_request_and_stale_index_checks_for_missed_publications",
+        "feed::tests::feed_checks_arbitrary_versions_without_rest",
+        "feed::tests::stable_fallback_requires_the_official_latest_redirect_without_atom",
+        "feed::tests::quota_errors_keep_server_deadline_instead_of_reporting_latest",
+        "updates::tests::automatic_check_failure_warns_without_claiming_an_update_and_rearms_deadline",
+        "updates::tests::background_updates_sleep_until_foreground_without_resetting_the_deadline",
+        "updates::tests::idle_checks_and_manual_errors_do_not_create_title_bar_noise",
         "updates::tests::managed_package_never_starts_a_github_check"
       ],
-      "negative_control": "Removing the digest check must fail the equal-length modified download fixture. Removing the draft filter must expose the draft fixture.",
+      "negative_control": "Removing the digest check must fail the equal-length modified download fixture. Removing the draft filter must expose the draft fixture. Removing the retry deadline must break the automatic check fixture. Scheduling a background wake must fail the foreground fixture.",
       "cost": "M",
-      "removal_condition": "Remove when a platform store provides authenticated, opt-in updates across both channels."
+      "removal_condition": "Remove when a platform store provides authenticated, opt-in updates across all channels."
     },
     {
       "id": "desktop.project_bridge",

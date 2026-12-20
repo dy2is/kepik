@@ -32,7 +32,7 @@ fn edge(bounds: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) fn edge_cursor(bounds: Rect, point: Pos2) -> Option<CursorIcon> {
     edge(bounds, point).map(|(_, icon)| icon)
 }

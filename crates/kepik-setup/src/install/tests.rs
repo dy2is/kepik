@@ -300,6 +300,7 @@ fn stable_and_nightly_follow_semver_without_cross_channel_downgrades() {
     let nightly = "0.7.0-nightly.20261214.1";
     for (older, newer) in [
         ("0.6.0", nightly),
+        ("0.6.0", "0.6.0+preview.1"),
         ("0.6.0+preview.9", "0.6.0+preview.10"),
         (nightly, "0.7.0"),
         ("0.7.0-nightly.20261214.9", "0.7.0-nightly.20261214.10"),

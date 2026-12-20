@@ -2334,6 +2334,18 @@ fn publication_result(
         return result;
     }
 
+    // Only fingerprint a published, unmasked file. The change-set fold
+    // already recognizes this receipt field for both writes and edits.
+    result.meta["content_sha256"] = crate::quality::verdict::sha256_hex(content.as_bytes()).into();
+    append_published_page(&mut result, &edit, content);
+    if let Some(advice) = crate::quality::craft::publication_feedback(path, content) {
+        result.text.push('\n');
+        result.text.push_str(&advice);
+    }
+    result
+}
+
+fn append_published_page(result: &mut ToolResult, edit: &super::fs::EditResult, content: &str) {
     // Stay below the first context pressure floor. On a large file prefer
     // the changed line over a prefix unrelated to the edit.
     const PAGE_BYTES: usize = 1800;
@@ -2341,7 +2353,7 @@ fn publication_result(
     let total = content.lines().count();
     if total == 0 {
         result.text.push_str(" (empty file)");
-        return result;
+        return;
     }
     let changed = edit.first_changed_line.min(total - 1);
     let mut first = if content.len().saturating_add(total * 7) <= budget {
@@ -2367,7 +2379,7 @@ fn publication_result(
                     " ({total} lines, line {} exceeds preview budget)",
                     changed + 1
                 ));
-                return result;
+                return;
             }
         }
         last = i + 1;
@@ -2378,7 +2390,6 @@ fn publication_result(
         .text
         .push_str(&format!("  ({total} lines, showing {lo}-{last}){body}"));
     result.meta["published_lines"] = serde_json::json!([lo, last, total]);
-    result
 }
 
 fn read_window(args: &Value) -> (usize, usize) {
@@ -3439,6 +3450,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_advice_and_digest_follow_the_final_unmasked_file() {
+        let (host, _, workspace) = project_file_host();
+        std::fs::write(workspace.path().join("lib.rs"), "fn main() {\n}\n").unwrap();
+        let result = host
+            .execute(&call(
+                "edit",
+                serde_json::json!({
+                    "path": "lib.rs", "old_str": "}", "new_str": "todo!()\n}"
+                }),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.text.contains("lib.rs:2 [craft.placeholder_stub]"));
+        assert_eq!(
+            result.meta["content_sha256"],
+            crate::quality::verdict::sha256_hex(b"fn main() {\ntodo!()\n}\n")
+        );
+        assert_eq!(super::super::fs::read_range(&result.text), Some((1, 3, 3)));
+    }
+
+    #[tokio::test]
     async fn published_page_tracks_changed_lines_and_withholds_redactions() {
         let (host, journal, workspace) = project_file_host();
         let target = workspace.path().join("a");
@@ -3467,7 +3499,7 @@ mod tests {
             .execute(&call(
                 "write",
                 serde_json::json!({
-                    "path":"test","content":"[secret]private\nvalue[/secret]"
+                    "path":"test.rs","content":"todo!()\n[secret]private\nvalue[/secret]"
                 }),
             ))
             .await;
@@ -3475,6 +3507,8 @@ mod tests {
         assert!(hidden.meta["published_lines"].is_null());
         assert!(!hidden.text.contains("private"));
         assert!(hidden.meta["diff"].is_null());
+        assert!(hidden.meta["content_sha256"].is_null());
+        assert!(!hidden.text.contains("Craft advisories"));
         assert!(hidden.meta["redacted"].is_string());
     }
 

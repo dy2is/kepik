@@ -1642,11 +1642,27 @@ impl Daemon {
                 enabled_tools.push("mcp_call");
             }
         }
-        if !self.config.folderless && (read_only || mutating) {
-            let skills = kepik_core::SkillCatalog::discover(
-                &self.config.kepik_home,
-                self.config.skills_workspace_root(),
-            );
+        let session_tools = self.config.session_tools
+            && !controller
+            && (self.config.folderless || read_only || mutating);
+        if session_tools {
+            tools.push(kepik_core::tools::registry::plan_descriptor());
+            enabled_tools.push("update_plan");
+        }
+        if session_tools || (!self.config.folderless && (read_only || mutating)) {
+            let skills = if self.config.folderless {
+                kepik_core::SkillCatalog::builtins()
+            } else if session_tools {
+                kepik_core::SkillCatalog::discover_with_builtins(
+                    &self.config.kepik_home,
+                    self.config.skills_workspace_root(),
+                )
+            } else {
+                kepik_core::SkillCatalog::discover(
+                    &self.config.kepik_home,
+                    self.config.skills_workspace_root(),
+                )
+            };
             if let Some(desc) = skills.tool_descriptor() {
                 tools.push(desc);
                 enabled_tools.push("load_skill");
@@ -1670,6 +1686,8 @@ impl Daemon {
         json!({
             "folderless": self.config.folderless,
             "subagents_enabled": gates.subagents,
+            "review_enabled": self.config.review_enabled,
+            "session_tools": session_tools,
             "context_spine": self.config.context_spine,
             "tools": tools,
             "approval_timeout_s": self.config.approval_timeout_secs(),
@@ -1719,7 +1737,7 @@ impl Daemon {
                 "thinking_effects_scope": "none",
             },
             "reason": if self.config.folderless {
-                "Chat without a project. No file or tool access."
+                "Chat without a project. File access and commands are off."
             } else if project && !capabilities.allows("exec") {
                 "project effects: rooted discovery, read, edit and write without per-command approval. Shell execution requires an isolated backend."
             } else if machine {
@@ -2083,6 +2101,11 @@ impl Daemon {
             .filter(|id| id.starts_with("custom-"))
         {
             result["custom_provider_id"] = json!(provider);
+        }
+        let plan = kepik_core::tools::plan::project_plan_snapshot(events);
+        if self.config.session_tools || !plan.is_empty() {
+            result["todo"] = json!(plan.items);
+            result["working_notes"] = json!(plan.notes);
         }
         result["turn_steps"] = json!(self.settings.steps());
         result["active_objective"] = serde_json::to_value(&active_objective).unwrap_or(Value::Null);
@@ -4952,6 +4975,7 @@ impl Daemon {
                 .or_else(|| kepik_core::context_budget::known_model_context_window(&model)),
         )
         // B4(b1): the same resolved subagent gate on every engine branch.
+        .with_session_tools(self.config.session_tools && !text_only && !deepthink_controller_active)
         .with_subagents(self.config.subagents && !text_only)
         // Product-boundary completion review (default OFF).
         .with_completion_review(self.config.review_config(&model))

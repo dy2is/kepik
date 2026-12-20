@@ -1457,6 +1457,8 @@ pub struct DaemonConfig {
     pub(crate) mcp_disabled: bool,
     /// Completion review posture. Default OFF; `KEPIK_REVIEW=on` enables it and
     /// `KEPIK_REVIEW_MODEL` optionally selects the reviewer model.
+    pub(crate) session_tools: bool,
+    pub(crate) review_min_diff_lines: usize,
     pub(crate) review_enabled: bool,
     pub(crate) review_model: Option<String>,
     pub(crate) review_skip_if_verified: bool,
@@ -1590,6 +1592,18 @@ impl DaemonConfig {
             == kepik_core::tools::WorkspaceAccess::MachineCommands;
         config.sandbox_status = startup.sandbox_status;
         config.mcp_disabled = startup.mcp_disabled;
+        config.session_tools = match std::env::var_os("KEPIK_SESSION_TOOLS") {
+            Some(value) => parse_bool_flag("KEPIK_SESSION_TOOLS", value)?,
+            None => true,
+        };
+        config.review_min_diff_lines = match std::env::var_os("KEPIK_REVIEW_MIN_DIFF_LINES") {
+            Some(value) => os_string_to_string("KEPIK_REVIEW_MIN_DIFF_LINES", value)?
+                .parse::<usize>()
+                .map_err(|_| {
+                    invalid_startup("KEPIK_REVIEW_MIN_DIFF_LINES must be a nonnegative integer")
+                })?,
+            None => 0,
+        };
         config.review_enabled = match std::env::var_os("KEPIK_REVIEW") {
             Some(value) => parse_bool_flag("KEPIK_REVIEW", value)?,
             None => false,
@@ -1626,6 +1640,7 @@ impl DaemonConfig {
     ) -> kepik_core::engine::review::ReviewConfig {
         kepik_core::engine::review::ReviewConfig {
             enabled: self.review_enabled,
+            min_diff_lines: self.review_min_diff_lines,
             review_model: self
                 .review_model
                 .clone()
@@ -1690,6 +1705,8 @@ impl DaemonConfig {
             sandbox_exec_root_machine: false,
             sandbox_status: snapshot_sandbox_status(kepik_core::NetworkMode::Isolated),
             mcp_disabled: true,
+            session_tools: false,
+            review_min_diff_lines: 0,
             review_enabled: false,
             review_model: None,
             review_skip_if_verified: true,

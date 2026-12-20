@@ -87,6 +87,7 @@ pub(crate) fn dispatch(view: &mut ViewState, motion: Scroll, gate_exit: bool) ->
         let data = crate::inspector::InspectorData {
             queue: &view.queue_items,
             tasks: &view.tasks,
+            working_notes: &view.working_notes,
             review: view.review.as_ref(),
         };
         inspector.navigate(motion, data, width, height);

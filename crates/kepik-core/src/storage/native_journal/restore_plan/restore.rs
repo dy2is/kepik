@@ -6,6 +6,14 @@ use super::*;
 
 type ReceiptBytes = BTreeMap<String, Option<Vec<u8>>>;
 
+fn text_only_history(events: &[NativeEvent]) -> bool {
+    events.iter().all(|event| match event.kind.as_str() {
+        "action" | "tool_result" => crate::storage::session_tool_row(&event.payload),
+        "effect_started" => false,
+        _ => true,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NativeRestoreReport {
     pub operation_id: String,
@@ -307,7 +315,9 @@ impl NativeJournal {
                 .or_else(|| event.payload.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if matches!(tool, "read" | "map" | "search" | "todo" | "note") {
+            if matches!(tool, "read" | "map" | "search" | "todo" | "note")
+                || crate::storage::session_tool_row(&event.payload)
+            {
                 continue;
             }
             if (tool == "edit" || (include_creations && tool == "write"))
@@ -499,11 +509,7 @@ impl NativeJournal {
             .ok_or_else(|| {
                 io::Error::new(ErrorKind::InvalidInput, "text undo has no user message")
             })?;
-        if self.valid_bytes != self.disk_bytes
-            || self.events[cut..]
-                .iter()
-                .any(|event| matches!(event.kind.as_str(), "action" | "tool_result"))
-        {
+        if self.valid_bytes != self.disk_bytes || !text_only_history(&self.events[cut..]) {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
                 "text-only native undo requires complete effect-free history",
@@ -611,6 +617,9 @@ impl NativeJournal {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             let args = event.payload.get("arguments");
+            if crate::storage::session_tool_row(&event.payload) {
+                continue;
+            }
             match tool {
                 "read" | "map" | "search" | "todo" | "note" => continue,
                 "exec" | "py" => {
@@ -681,10 +690,7 @@ impl NativeJournal {
         let dropped = self.events.len() - cut;
         let plan = if let Some((id, _)) = selected.first() {
             self.plan_restore(*id, &workspace)?
-        } else if self.events[cut..]
-            .iter()
-            .all(|event| !matches!(event.kind.as_str(), "action" | "tool_result"))
-        {
+        } else if text_only_history(&self.events[cut..]) {
             self.plan_text_only_undo(&workspace)?
         } else {
             report
@@ -3537,6 +3543,88 @@ mod tests {
             before,
             "no user means no phantom terminal"
         );
+    }
+
+    #[test]
+    fn session_tools_preserve_text_checkpoint_and_receipt_undo() {
+        for mode in ["text", "checkpoint", "receipt"] {
+            let root = tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            fs::create_dir(&workspace).unwrap();
+            let target = workspace.join("a");
+            fs::write(&target, b"before").unwrap();
+            let mut journal = NativeJournal::create_session(root.path(), "s", Map::new()).unwrap();
+            let append = |journal: &mut NativeJournal, kind: &str, data: Value| {
+                journal
+                    .append(kind, data.as_object().unwrap().clone())
+                    .unwrap();
+            };
+            append(&mut journal, "user", serde_json::json!({"text":mode}));
+            for name in ["load_skill", "update_plan"] {
+                append(
+                    &mut journal,
+                    "action",
+                    serde_json::json!({"name":name,"call_id":name}),
+                );
+                if name == "update_plan" {
+                    append(&mut journal, "todo", serde_json::json!({"items":[]}));
+                }
+                append(
+                    &mut journal,
+                    "tool_result",
+                    serde_json::json!({"name":name,"call_id":name,"status":"succeeded","executed":true}),
+                );
+            }
+            if mode == "checkpoint" {
+                journal
+                    .checkpoint(std::slice::from_ref(&target), Some(&workspace))
+                    .unwrap();
+            }
+            if mode != "text" {
+                append(
+                    &mut journal,
+                    "action",
+                    serde_json::json!({"tool":"edit","call_id":"e","arguments":{
+                        "path":"a","old_str":"before","new_str":"after"
+                    }}),
+                );
+                fs::write(&target, b"after").unwrap();
+                append(
+                    &mut journal,
+                    "tool_result",
+                    serde_json::json!({"tool":"edit","call_id":"e","status":"succeeded","executed":true}),
+                );
+            }
+            journal.append("turn_end", Map::new()).unwrap();
+            let report = journal.undo_verified_files_staged(&workspace).unwrap();
+            assert_eq!(report.removed_text, mode);
+            assert_eq!(fs::read(&target).unwrap(), b"before");
+            assert!(!journal.events.iter().any(|event| event.kind == "todo"));
+        }
+    }
+
+    #[test]
+    fn session_tools_never_qualify_other_effects_for_text_undo() {
+        for (kind, data) in [
+            ("action", serde_json::json!({"name":"update_plan_extra"})),
+            (
+                "action",
+                serde_json::json!({"tool":"load_skill","name":"write"}),
+            ),
+            (
+                "tool_result",
+                serde_json::json!({"tool":"write","meta":{"read_only":true}}),
+            ),
+            ("effect_started", serde_json::json!({"name":"update_plan"})),
+        ] {
+            let root = tempdir().unwrap();
+            let mut journal = NativeJournal::create_session(root.path(), "s", Map::new()).unwrap();
+            journal.append("user", Map::new()).unwrap();
+            journal
+                .append(kind, data.as_object().unwrap().clone())
+                .unwrap();
+            assert!(!text_only_history(&journal.events));
+        }
     }
 
     #[test]

@@ -33,6 +33,8 @@ winresource = "0.1"
 [dev-dependencies]
 tempfile.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["UI_ViewManagement", "Win32_System_WinRT", "Win32_Storage_Packaging_Appx", "Win32_Graphics_Gdi"] }

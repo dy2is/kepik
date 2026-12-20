@@ -1254,7 +1254,9 @@ impl Journal {
                 .or_else(|| event.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            if matches!(tool, "read" | "map" | "search" | "todo" | "note") {
+            if matches!(tool, "read" | "map" | "search" | "todo" | "note")
+                || super::session_tool_row(event.raw_fields())
+            {
                 continue;
             }
             if !matches!(tool, "edit" | "write") {
@@ -3242,6 +3244,11 @@ mod tests {
         journal
             .emit("checkpoint", serde_json::json!({"id":checkpoint}))
             .unwrap();
+        for name in ["load_skill", "update_plan"] {
+            journal
+                .emit("action", serde_json::json!({"name":name,"call_id":name}))
+                .unwrap();
+        }
         fs::write(&file, b"after\n").unwrap();
         fs::write(&created, b"new\n").unwrap();
         journal
@@ -3253,7 +3260,7 @@ mod tests {
         let report = journal.undo_checkpointed_turn(workspace.path()).unwrap();
         assert_eq!(report.removed_text, "undo me");
         assert_eq!(report.removed_media, Some(serde_json::json!(["image"])));
-        assert_eq!(report.dropped, 3);
+        assert_eq!(report.dropped, 5);
         assert!(report
             .restored
             .contains(&file.to_string_lossy().into_owned()));

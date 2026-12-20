@@ -5,10 +5,8 @@
 //! There is no periodic timer: eframe owns all wakeups and sleeps indefinitely
 //! on a quiet window.
 use crate::design::motion::{is_any_menu_open, with_hover_registry, MascotWatch};
-use egui::{Context, CursorIcon, LayerId, Pos2};
-use std::collections::hash_map::DefaultHasher;
+use egui::{Context, LayerId, Pos2};
 use std::f32::consts::{PI, TAU};
-use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 struct Cadence {
@@ -42,27 +40,6 @@ impl Cadence {
     }
 }
 
-/// Compact, order-independent snapshot of everything that pointer position `pos`
-/// can affect on the currently painted frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HoverSignature {
-    edge: Option<u8>,
-    top_layer: Option<LayerId>,
-    widgets_hash: u64,
-    watch_hash: u64,
-    mascot: Option<(bool, bool, u8)>,
-}
-
-fn cursor_icon_discriminant(icon: CursorIcon) -> u8 {
-    match icon {
-        CursorIcon::ResizeNwSe => 1,
-        CursorIcon::ResizeNeSw => 2,
-        CursorIcon::ResizeVertical => 3,
-        CursorIcon::ResizeHorizontal => 4,
-        _ => 5,
-    }
-}
-
 fn mascot_state(
     ctx: &Context,
     top_layer: Option<LayerId>,
@@ -91,39 +68,6 @@ fn mascot_state(
     (quills, star, sector)
 }
 
-fn should_bypass_hover_gate(
-    ctx: &Context,
-    pos: Pos2,
-    last_painted_pos: Option<Pos2>,
-    pointer_down: bool,
-) -> bool {
-    if pointer_down
-        || ctx.is_using_pointer()
-        || ctx.dragged_id().is_some()
-        || ctx.is_popup_open()
-        || is_any_menu_open(ctx)
-    {
-        return true;
-    }
-    let has_tooltip = ctx.viewport(|v| !v.prev_pass.tooltips.widget_tooltips.is_empty());
-    if has_tooltip {
-        return true;
-    }
-    with_hover_registry(ctx, |reg| {
-        reg.continuous_rects.iter().any(|&(layer_id, rect)| {
-            let transform = ctx.layer_transform_from_global(layer_id);
-            let local_cur = transform.map_or(pos, |t| t * pos);
-            if rect.contains(local_cur) {
-                return true;
-            }
-            last_painted_pos.is_some_and(|prev| {
-                let local_prev = transform.map_or(prev, |t| t * prev);
-                rect.contains(local_prev)
-            })
-        })
-    })
-}
-
 /// Decision for a single `CursorMoved` event when no mouse button is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PointerGateDecision {
@@ -133,124 +77,116 @@ enum PointerGateDecision {
     Repaint,
 }
 
+/// Track membership of the painted hit regions. These are frozen until
+/// the next paint. Checking a new position needs no widget IDs or hashing.
 #[derive(Default)]
 struct HoverGate {
-    last_cursor_logical: Option<Pos2>,
     last_painted_pos: Option<Pos2>,
-    last_painted_sig: Option<HoverSignature>,
     pointer_down: bool,
-    // Reusable scratch buffers to keep per-CursorMoved signature evaluation allocation-free.
-    layer_ids: Vec<LayerId>,
-    local_positions: Vec<(LayerId, Pos2)>,
+    bypass: bool,
+    screen: Option<egui::Rect>,
+    top_layer: Option<LayerId>,
+    mascot: Option<(MascotWatch, (bool, bool, u8))>,
+    regions: Vec<(egui::Rect, bool)>,
+    continuous: Vec<egui::Rect>,
+    layers: Vec<LayerId>,
 }
 
 impl HoverGate {
-    fn compute_signature(&mut self, ctx: &Context, pos: Pos2) -> HoverSignature {
-        let screen = ctx.screen_rect();
-        let edge = crate::chrome::edge_cursor(screen, pos).map(cursor_icon_discriminant);
-        let top_layer = ctx.layer_id_at(pos);
-        let interact_radius = ctx.style().interaction.interact_radius;
-
-        // Collect layer transforms outside `ctx.viewport(...)` so we never re-enter
-        // egui's internal Context RwLock while holding the viewport guard.
-        self.layer_ids.clear();
-        ctx.viewport(|v| {
-            self.layer_ids.extend(v.prev_pass.widgets.layer_ids());
-        });
-        self.local_positions.clear();
-        for &layer_id in &self.layer_ids {
-            let local = ctx
-                .layer_transform_from_global(layer_id)
-                .map_or(pos, |t| t * pos);
-            self.local_positions.push((layer_id, local));
-        }
-
-        let mut widgets_hash = 0_u64;
-        ctx.viewport(|v| {
-            for &(layer_id, local_pos) in &self.local_positions {
-                for w in v.prev_pass.widgets.get_layer(layer_id) {
-                    if !w.interact_rect.is_positive() {
-                        continue;
-                    }
-                    if !w.interact_rect.expand(interact_radius).contains(local_pos) {
-                        continue;
-                    }
-                    let exact = w.interact_rect.contains(local_pos);
-                    let mut h = DefaultHasher::new();
-                    layer_id.hash(&mut h);
-                    w.id.hash(&mut h);
-                    w.enabled.hash(&mut h);
-                    w.sense.bits().hash(&mut h);
-                    exact.hash(&mut h);
-                    // Order-independent accumulation so HashMap layer order never flickers.
-                    widgets_hash = widgets_hash.wrapping_add(h.finish());
-                }
-            }
-        });
-
-        let (watch_hash, mascot) = with_hover_registry(ctx, |reg| {
-            let mut wh = 0_u64;
-            for (idx, &(layer_id, rect)) in reg.watch_rects.iter().enumerate() {
-                if top_layer != Some(layer_id) {
-                    continue;
-                }
-                let local_pos = ctx
-                    .layer_transform_from_global(layer_id)
-                    .map_or(pos, |t| t * pos);
-                if rect.contains(local_pos) {
-                    let mut h = DefaultHasher::new();
-                    idx.hash(&mut h);
-                    layer_id.hash(&mut h);
-                    wh = wh.wrapping_add(h.finish());
-                }
-            }
-            let mascot = reg
-                .mascot
-                .map(|watch| mascot_state(ctx, top_layer, watch, pos));
-            (wh, mascot)
-        });
-
-        HoverSignature {
-            edge,
-            top_layer,
-            widgets_hash,
-            watch_hash,
-            mascot,
-        }
-    }
-
     fn on_cursor_moved(&mut self, ctx: &Context, pos: Pos2) -> PointerGateDecision {
-        self.last_cursor_logical = Some(pos);
-        if should_bypass_hover_gate(ctx, pos, self.last_painted_pos, self.pointer_down) {
-            return PointerGateDecision::Repaint;
-        }
-        let Some(prev_sig) = self.last_painted_sig else {
+        let (Some(previous), Some(screen)) = (self.last_painted_pos, self.screen) else {
             return PointerGateDecision::Repaint;
         };
-        let sig = self.compute_signature(ctx, pos);
-        if sig == prev_sig {
-            PointerGateDecision::Defer
-        } else {
+        if self.pointer_down
+            || self.bypass
+            || self.continuous.iter().any(|r| r.contains(pos))
+            || crate::chrome::edge_cursor(screen, pos)
+                != crate::chrome::edge_cursor(screen, previous)
+            || ctx.layer_id_at(pos) != self.top_layer
+            || self
+                .regions
+                .iter()
+                .any(|(rect, inside)| rect.contains(pos) != *inside)
+            || self.mascot.is_some_and(|(watch, state)| {
+                mascot_state(ctx, self.top_layer, watch, pos) != state
+            })
+        {
             PointerGateDecision::Repaint
+        } else {
+            PointerGateDecision::Defer
         }
     }
 
     fn after_paint(&mut self, ctx: &Context) {
-        self.last_painted_pos = self.last_cursor_logical;
-        self.last_painted_sig = self
-            .last_cursor_logical
-            .map(|pos| self.compute_signature(ctx, pos));
+        // The newest OS position can still be deferred. Compare future moves
+        // against the position actually used to draw the controls.
+        self.last_painted_pos = ctx.input(|i| i.pointer.hover_pos());
+        let Some(pos) = self.last_painted_pos else {
+            return;
+        };
+        self.bypass = ctx.is_using_pointer()
+            || ctx.dragged_id().is_some()
+            || ctx.is_popup_open()
+            || is_any_menu_open(ctx)
+            || ctx.viewport(|v| !v.prev_pass.tooltips.widget_tooltips.is_empty());
+        if self.bypass {
+            return;
+        }
+        self.screen = Some(ctx.screen_rect());
+        self.top_layer = ctx.layer_id_at(pos);
+        self.regions.clear();
+        self.continuous.clear();
+        self.layers.clear();
+        let radius = ctx.style().interaction.interact_radius;
+        ctx.viewport(|v| self.layers.extend(v.prev_pass.widgets.layer_ids()));
+        for &layer in &self.layers {
+            // Resolve transforms before entering viewport's context lock.
+            let transform = ctx.layer_transform_to_global(layer);
+            ctx.viewport(|v| {
+                for widget in v.prev_pass.widgets.get_layer(layer) {
+                    if !widget.interact_rect.is_positive() {
+                        continue;
+                    }
+                    for rect in [widget.interact_rect, widget.interact_rect.expand(radius)] {
+                        let rect = transform.map_or(rect, |t| t * rect);
+                        self.regions.push((rect, rect.contains(pos)));
+                    }
+                }
+            });
+        }
+        with_hover_registry(ctx, |reg| {
+            let global = |layer, rect| {
+                ctx.layer_transform_to_global(layer)
+                    .map_or(rect, |t| t * rect)
+            };
+            for &(layer, rect) in &reg.watch_rects {
+                if self.top_layer == Some(layer) {
+                    let rect = global(layer, rect);
+                    self.regions.push((rect, rect.contains(pos)));
+                }
+            }
+            for &(layer, rect) in &reg.continuous_rects {
+                let rect = global(layer, rect);
+                self.bypass |= rect.contains(pos);
+                self.continuous.push(rect);
+            }
+            self.mascot = reg
+                .mascot
+                .map(|watch| (watch, mascot_state(ctx, self.top_layer, watch, pos)));
+        });
     }
 
     fn clear_pointer(&mut self) {
-        self.pointer_down = false;
-        self.last_cursor_logical = None;
         self.last_painted_pos = None;
-        self.last_painted_sig = None;
+    }
+
+    fn finish_frame(&mut self, ctx: &Context, deferred: Option<Pos2>) -> bool {
+        self.after_paint(ctx);
+        // A button may have appeared under the parked cursor during layout.
+        deferred.is_some_and(|p| self.on_cursor_moved(ctx, p) == PointerGateDecision::Repaint)
     }
 }
-
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn push_coalesced_pointer(
     pending: &mut Vec<(winit::window::WindowId, winit::event::WindowEvent)>,
     id: winit::window::WindowId,
@@ -259,6 +195,15 @@ fn push_coalesced_pointer(
 ) {
     use winit::event::{MouseScrollDelta, WindowEvent};
     if !pointer_down {
+        // A leave immediately followed by re-entry between frames does not
+        // change hover state. Never merge across a wheel or button event.
+        if let WindowEvent::CursorEntered { device_id } = &event {
+            if matches!(pending.last(), Some((window, WindowEvent::CursorLeft { device_id: last })) if *window == id && last == device_id)
+            {
+                pending.pop();
+                return;
+            }
+        }
         if let WindowEvent::CursorMoved { .. } = event {
             if let Some((last_id, last_ev)) = pending.last_mut() {
                 if *last_id == id && matches!(last_ev, WindowEvent::CursorMoved { .. }) {
@@ -312,14 +257,15 @@ fn push_coalesced_pointer(
     pending.push((id, event));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn run(
     name: &str,
-    mut options: eframe::NativeOptions,
+    options: eframe::NativeOptions,
     create: eframe::AppCreator<'_>,
 ) -> eframe::Result {
     use eframe::UserEvent;
     use std::cell::OnceCell;
+    #[cfg(windows)]
     use windows::Win32::{
         Foundation::HWND,
         Graphics::Gdi::{MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST},
@@ -328,27 +274,34 @@ pub(super) fn run(
         application::ApplicationHandler,
         event::{ElementState, StartCause, WindowEvent},
         event_loop::{ActiveEventLoop, DeviceEvents, EventLoop},
+        window::WindowId,
+    };
+    #[cfg(windows)]
+    use winit::{
         platform::windows::MonitorHandleExtWindows,
         raw_window_handle::{HasWindowHandle, RawWindowHandle},
-        window::WindowId,
     };
 
     struct Surface {
         ctx: egui::Context,
+        #[cfg(windows)]
         hwnd: Option<HWND>,
     }
 
     struct Window<'a> {
         app: eframe::EframeWinitApplication<'a>,
         surface: &'a OnceCell<Surface>,
+        #[cfg(windows)]
         monitor: Option<HMONITOR>,
         pending: Vec<(WindowId, WindowEvent)>,
         deferred_cursor: Option<(WindowId, WindowEvent)>,
+        cursor_in_flight: bool,
         hover_gate: HoverGate,
         cadence: Cadence,
     }
 
     impl Window<'_> {
+        #[cfg(windows)]
         fn update_display(&mut self, el: &ActiveEventLoop, force: bool) {
             // SAFETY: Eframe owns the root window on this event loop thread.
             // The handle is used only while processing live window events.
@@ -384,11 +337,12 @@ pub(super) fn run(
         }
 
         fn flush_queued_inputs(&mut self, el: &ActiveEventLoop) {
-            if let Some((window, cursor)) = self.deferred_cursor.take() {
-                self.app.window_event(el, window, cursor);
-            }
             for (window, input) in self.pending.drain(..) {
                 self.app.window_event(el, window, input);
+            }
+            if let Some((window, cursor)) = self.deferred_cursor.take() {
+                self.cursor_in_flight = true;
+                self.app.window_event(el, window, cursor);
             }
         }
     }
@@ -396,10 +350,18 @@ pub(super) fn run(
     impl ApplicationHandler<UserEvent> for Window<'_> {
         fn resumed(&mut self, el: &ActiveEventLoop) {
             self.app.resumed(el);
+            #[cfg(windows)]
             self.update_display(el, true);
         }
 
         fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+            // X11 sends raw axes alongside CursorMoved. egui-winit ignores
+            // these, but flushing a deferred cursor here would wake every frame.
+            #[cfg(target_os = "linux")]
+            if matches!(event, WindowEvent::AxisMotion { .. }) {
+                return;
+            }
+
             if let WindowEvent::MouseInput { state, .. } = &event {
                 self.hover_gate.pointer_down = *state == ElementState::Pressed;
             }
@@ -410,15 +372,29 @@ pub(super) fn run(
                     let logical = egui::pos2(position.x as f32 / ppp, position.y as f32 / ppp);
                     if self.hover_gate.on_cursor_moved(&surface.ctx, logical)
                         == PointerGateDecision::Defer
+                        && self.pending.is_empty()
+                        && !self.cursor_in_flight
                     {
                         self.deferred_cursor = Some((id, event));
                         return;
                     }
                     // A fresher CursorMoved supersedes any previously deferred cursor.
                     self.deferred_cursor = None;
+                    self.cursor_in_flight = true;
                 }
             }
 
+            // Preserve event order across scrolls, exits and clicks. A
+            // queued leave must invalidate the signature even if painted later.
+            if matches!(event, WindowEvent::CursorLeft { .. }) {
+                self.deferred_cursor = None;
+                self.hover_gate.clear_pointer();
+            }
+            if matches!(event, WindowEvent::MouseWheel { .. }) {
+                if let Some(cursor) = self.deferred_cursor.take() {
+                    self.pending.push(cursor);
+                }
+            }
             let pointer = matches!(
                 event,
                 WindowEvent::CursorMoved { .. }
@@ -445,16 +421,34 @@ pub(super) fn run(
             }
 
             if matches!(event, WindowEvent::RedrawRequested) {
-                if let (Some(when), Some(_)) =
-                    (self.cadence.defer_until(Instant::now()), self.surface.get())
-                {
-                    self.wake_at(el, when);
-                    return;
+                // Other platforms already pace frames through native vsync.
+                if cfg!(windows) {
+                    if let (Some(when), Some(_)) =
+                        (self.cadence.defer_until(Instant::now()), self.surface.get())
+                    {
+                        self.wake_at(el, when);
+                        return;
+                    }
                 }
-                self.flush_queued_inputs(el);
+                // Feeding an unchanged position back into egui here requests
+                // another paint. At high polling rates this can self-sustain
+                // indefinitely, even across a completely blank surface.
+                for (window, input) in self.pending.drain(..) {
+                    self.app.window_event(el, window, input);
+                }
                 self.app.window_event(el, id, event);
+                self.cursor_in_flight = false;
                 if let Some(surface) = self.surface.get() {
-                    self.hover_gate.after_paint(&surface.ctx);
+                    let deferred = match &self.deferred_cursor {
+                        Some((_, WindowEvent::CursorMoved { position, .. })) => {
+                            let ppp = surface.ctx.pixels_per_point().max(0.1);
+                            Some(egui::pos2(position.x as f32 / ppp, position.y as f32 / ppp))
+                        }
+                        _ => None,
+                    };
+                    if self.hover_gate.finish_frame(&surface.ctx, deferred) {
+                        self.flush_queued_inputs(el);
+                    }
                 }
                 return;
             }
@@ -473,18 +467,17 @@ pub(super) fn run(
             }
 
             match &event {
+                #[cfg(windows)]
                 WindowEvent::Moved(_) => self.update_display(el, false),
+                #[cfg(windows)]
                 WindowEvent::Focused(true) | WindowEvent::ScaleFactorChanged { .. } => {
                     self.update_display(el, true);
                 }
                 WindowEvent::Focused(false) => {
                     self.deferred_cursor = None;
                     self.hover_gate.clear_pointer();
+                    self.hover_gate.pointer_down = false;
                     self.cadence.next = None;
-                }
-                WindowEvent::CursorLeft { .. } => {
-                    self.deferred_cursor = None;
-                    self.hover_gate.clear_pointer();
                 }
                 _ if pointer => {}
                 // Resizes require synchronous presentation on Windows. Do
@@ -530,19 +523,25 @@ pub(super) fn run(
     event_loop.listen_device_events(DeviceEvents::Never);
     // Let the event loop wait for the next frame instead of blocking the
     // UI thread in the driver's buffer swap. Keep input dispatch responsive.
-    options.vsync = false;
+    #[cfg(windows)]
+    let options = eframe::NativeOptions {
+        vsync: false,
+        ..options
+    };
     let surface = OnceCell::new();
     let app = eframe::create_native(
         name,
         options,
         Box::new(|cc| {
             let app = create(cc)?;
+            #[cfg(windows)]
             let hwnd = cc.window_handle().ok().and_then(|h| match h.as_raw() {
                 RawWindowHandle::Win32(w) => Some(HWND(w.hwnd.get() as _)),
                 _ => None,
             });
             let _ = surface.set(Surface {
                 ctx: cc.egui_ctx.clone(),
+                #[cfg(windows)]
                 hwnd,
             });
             Ok(app)
@@ -552,9 +551,11 @@ pub(super) fn run(
     let mut window = Window {
         app,
         surface: &surface,
+        #[cfg(windows)]
         monitor: None,
         pending: Vec::new(),
         deferred_cursor: None,
+        cursor_in_flight: false,
         hover_gate: HoverGate::default(),
         cadence: Cadence::new(None),
     };
@@ -643,7 +644,6 @@ mod tests {
 
         let mut gate = HoverGate::default();
         paint(Some(pos2(40., 40.)));
-        gate.last_cursor_logical = Some(pos2(40., 40.));
         gate.after_paint(&ctx);
 
         // Moving across empty background skips redundant OpenGL redraws.
@@ -693,7 +693,6 @@ mod tests {
         );
         // Holding any mouse button bypasses hover gating for silky drag/selection.
         paint(Some(pos2(40., 40.)));
-        gate.last_cursor_logical = Some(pos2(40., 40.));
         gate.after_paint(&ctx);
         gate.pointer_down = true;
         assert_eq!(
@@ -706,6 +705,38 @@ mod tests {
             gate.on_cursor_moved(&ctx, pos2(45., 45.)),
             PointerGateDecision::Repaint
         );
+    }
+
+    #[test]
+    fn settling_frame_keeps_redundant_moves_parked_until_layout_changes() {
+        let ctx = Context::default();
+        let mut gate = HoverGate::default();
+        let origin = pos2(50., 50.);
+        let parked = pos2(180., 180.);
+        for frame in 0..5 {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 480.))),
+                    events: if frame == 0 {
+                        vec![Event::PointerMoved(origin)]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                |ctx| {
+                    begin_hover_frame(ctx);
+                    CentralPanel::default().show(ctx, |ui| {
+                        if frame == 4 {
+                            watch_hover_rect(ui, Rect::from_center_size(parked, vec2(60., 40.)));
+                        }
+                    });
+                },
+            );
+            let forward = gate.finish_frame(&ctx, Some(parked));
+            assert_eq!(gate.last_painted_pos, Some(origin));
+            assert_eq!(forward, frame == 4);
+        }
     }
 
     #[test]
@@ -743,7 +774,6 @@ mod tests {
         let mut gate = HoverGate::default();
         let start = pos2(200., 303.);
         paint(start);
-        gate.last_cursor_logical = Some(start);
         gate.after_paint(&ctx);
 
         // Tiny radial move along the exact same gaze ray skips redundant repaints.

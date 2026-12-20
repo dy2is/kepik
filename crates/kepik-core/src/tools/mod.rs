@@ -8,6 +8,7 @@ mod machine;
 pub mod mcp;
 pub mod mcp_http;
 pub mod model;
+pub mod plan;
 pub mod policy;
 pub mod process;
 pub mod receipt;
@@ -32,6 +33,7 @@ pub use mcp_http::{
     McpToolInfo,
 };
 pub use model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
+pub use plan::{PlanSnapshot, PlanStep, PlanStepStatus, PlanUpdate, WorkingNote};
 pub use policy::{ApprovalRule, MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};
 pub use process::{
     Postcondition, ProcessHandleSnapshot, ProcessLogs, ProcessOutcome, ProcessRun,

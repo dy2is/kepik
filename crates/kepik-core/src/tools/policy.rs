@@ -355,7 +355,7 @@ impl PolicyEngine {
             },
             "fetch" | "search" | "scrape" => PolicyDecision::Allow,
             "mcp_search" | "mcp_call" | "load_skill" => PolicyDecision::Allow,
-            "ask" => PolicyDecision::Allow,
+            "ask" | "update_plan" => PolicyDecision::Allow,
             _ => reject(format!("tool '{}' is not registered", call.tool)),
         }
     }
@@ -400,6 +400,19 @@ mod tests {
             parent_call_id: None,
             extra: BTreeMap::new().into_iter().collect(),
         }
+    }
+
+    #[test]
+    fn plan_updates_need_no_workspace_grant() {
+        let context = PolicyContext {
+            readonly: true,
+            workspace_read: false,
+            ..PolicyContext::default()
+        };
+        assert_eq!(
+            PolicyEngine.evaluate(&call("update_plan", json!({"steps": []})), context),
+            PolicyDecision::Allow
+        );
     }
 
     #[test]

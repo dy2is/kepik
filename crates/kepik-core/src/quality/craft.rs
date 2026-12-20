@@ -5,7 +5,10 @@
 //! against real Kepik production modules so genuine AI slop is surfaced without
 //! false positives on idiomatic production code.
 
+mod rules;
+
 use crate::quality::change_set::canonicalize_relative_path;
+use rules::{detect_lint_suppression, detect_placeholder_copy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,6 +24,10 @@ pub const RULE_VACUOUS_WRAPPER: &str = "craft.vacuous_wrapper";
 pub const RULE_AI_SLOP_NARRATION: &str = "craft.ai_slop_narration";
 /// Rule identifier for raw debug traces or placeholder copy in user-facing text.
 pub const RULE_UX_JARGON_WALL: &str = "craft.ux_jargon_wall";
+/// Rule identifier for blanket unmotivated lint suppressions in production code.
+pub const RULE_LINT_SUPPRESSION: &str = "craft.lint_suppression";
+/// Rule identifier for unreplaced template or AI filler copy in production or doc files.
+pub const RULE_PLACEHOLDER_COPY: &str = "craft.placeholder_copy";
 
 /// Calibrated thresholds for deterministic craft checks.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -114,6 +121,78 @@ impl CraftReport {
             breakdown.join(", ")
         )
     }
+
+    /// Summarize only advisory findings. Detectors provide static messages or
+    /// counts, never excerpts. Scrub before applying any output limit.
+    pub fn model_feedback(&self) -> Option<String> {
+        let advisories = self
+            .findings
+            .iter()
+            .filter(|f| f.severity == CraftSeverity::Advisory);
+        let mut remaining = advisories.clone().count();
+        if remaining == 0 {
+            return None;
+        }
+        let mut out =
+            String::from("Craft advisories: resolve relevant findings cleanly before finishing.");
+        for finding in advisories.take(6) {
+            let path = advisory_path(&finding.path).unwrap_or_else(|| "[file]".into());
+            let line = finding.line.map(|n| format!(":{n}")).unwrap_or_default();
+            let entry = crate::storage::redaction::redact_text_serving(&format!(
+                "\n- {path}{line} [{}]: {} — {}",
+                finding.rule_id, finding.summary, finding.suggestion
+            ));
+            // Reserve room for the omission count. Never split a finding.
+            if out.chars().count() + entry.chars().count() > 1140 {
+                break;
+            }
+            out.push_str(&entry);
+            remaining -= 1;
+        }
+        if remaining > 0 {
+            out.push_str(&format!("\n... and {remaining} more advisory finding(s)."));
+        }
+        Some(out)
+    }
+}
+
+/// Keep uncontrolled markup, escape sequences and secret-bearing paths out of hints.
+pub(crate) fn advisory_path(path: &str) -> Option<String> {
+    if path.len() > 160
+        || !path
+            .chars()
+            .all(|c| c.is_alphanumeric() || "./\\_- ".contains(c))
+        || crate::storage::redaction::contains_secret_pattern(path)
+    {
+        return None;
+    }
+    canonicalize_relative_path(path)
+}
+
+/// Analyze only bounded, published text. Never reopen the workspace file.
+pub(crate) fn publication_feedback(path: &str, content: &str) -> Option<String> {
+    if content.len() > 128 * 1024
+        || content.contains('\0')
+        || content.lines().take(4097).count() > 4096
+    {
+        return None;
+    }
+    let path = advisory_path(path)?;
+    if is_test_only_path(&path) || classify_file_kind(&path) == FileKind::OtherText {
+        return None;
+    }
+    let mut report = CraftReport {
+        findings: Vec::new(),
+        files_scanned: 1,
+        advisory_only: true,
+    };
+    evaluate_file_content(
+        &path,
+        content,
+        &CraftConfig::default(),
+        &mut report.findings,
+    );
+    report.model_feedback()
 }
 
 /// Evaluate deterministic advisory craft checks for a set of workspace-relative
@@ -235,7 +314,8 @@ fn is_test_only_path(canon: &str) -> bool {
     }
     let file_name = canon.rsplit('/').next().unwrap_or(canon);
     let lower = file_name.to_ascii_lowercase();
-    lower.ends_with("_test.rs")
+    lower == "tests.rs"
+        || lower.ends_with("_test.rs")
         || lower.ends_with("_test.py")
         || lower.ends_with("_test.go")
         || lower.ends_with(".test.ts")
@@ -270,8 +350,10 @@ fn evaluate_file_content(
     };
 
     detect_placeholder_stubs(path, kind, &lines, &in_rust_test, config, findings);
-    detect_ai_slop_narration(path, kind, &lines, findings);
+    detect_ai_slop_narration(path, kind, &lines, &in_rust_test, findings);
     detect_ux_jargon_wall(path, kind, &lines, &in_rust_test, findings);
+    detect_lint_suppression(path, kind, &lines, &in_rust_test, findings);
+    detect_placeholder_copy(path, kind, &lines, &in_rust_test, findings);
 
     if is_code_file(kind) {
         detect_vacuous_wrappers(path, kind, &lines, &in_rust_test, findings);
@@ -399,6 +481,7 @@ fn detect_ai_slop_narration(
     path: &str,
     kind: FileKind,
     lines: &[&str],
+    in_rust_test: &[bool],
     findings: &mut Vec<CraftFinding>,
 ) {
     const SLOP_PHRASES: &[&str] = &[
@@ -416,6 +499,9 @@ fn detect_ai_slop_narration(
 
     let mut in_fence = false;
     for (idx, line) in lines.iter().enumerate() {
+        if in_rust_test[idx] {
+            continue;
+        }
         let trimmed = line.trim();
         if kind == FileKind::MarkdownOrUi && trimmed.starts_with("```") {
             in_fence = !in_fence;
@@ -881,7 +967,7 @@ fn compute_rust_cfg_test_mask(lines: &[&str]) -> Vec<bool> {
             mask[idx] = true;
         }
 
-        if test_block_base_depth.is_some() {
+        if pending_cfg_test || test_block_base_depth.is_some() {
             mask[idx] = true;
         }
 
@@ -1073,57 +1159,4 @@ fn contains_standalone_uppercase_word(haystack: &str, word: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_config_values_are_calibrated() {
-        let cfg = CraftConfig::default();
-        assert_eq!(cfg.max_file_lines, 1200);
-        assert_eq!(cfg.max_function_lines, 150);
-        assert_eq!(cfg.max_todo_stubs, 0);
-        assert_eq!(cfg.min_duplicate_block_lines, 12);
-    }
-
-    #[test]
-    fn craft_severity_serializes_as_snake_case() {
-        assert_eq!(CraftSeverity::Info.as_str(), "info");
-        assert_eq!(CraftSeverity::Advisory.as_str(), "advisory");
-        assert_eq!(
-            serde_json::to_string(&CraftSeverity::Advisory).unwrap(),
-            "\"advisory\""
-        );
-    }
-
-    #[test]
-    fn compact_summary_formats_clean_and_dirty_reports() {
-        let clean = CraftReport {
-            findings: Vec::new(),
-            files_scanned: 3,
-            advisory_only: true,
-        };
-        assert!(clean.is_clean());
-        assert_eq!(
-            clean.compact_summary(),
-            "craft: 0 findings across 3 file(s) (advisory-only)"
-        );
-
-        let dirty = CraftReport {
-            findings: vec![CraftFinding {
-                rule_id: RULE_PLACEHOLDER_STUB.to_owned(),
-                severity: CraftSeverity::Advisory,
-                path: "src/lib.rs".to_owned(),
-                line: Some(10),
-                summary: "stub".to_owned(),
-                suggestion: "fix".to_owned(),
-            }],
-            files_scanned: 1,
-            advisory_only: true,
-        };
-        assert!(!dirty.is_clean());
-        assert_eq!(
-            dirty.compact_summary(),
-            "craft: 1 finding(s) across 1 file(s) (advisory-only) [craft.placeholder_stub=1]"
-        );
-    }
-}
+mod tests;

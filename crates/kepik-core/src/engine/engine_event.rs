@@ -163,6 +163,8 @@ pub enum EngineEvent {
         arguments: Value,
     },
     ToolResult(ToolResult),
+    /// A complete, already journaled session checklist and its public notes.
+    PlanUpdated(Value),
     SteeringInjected {
         event_n: Option<u64>,
         qid: String,

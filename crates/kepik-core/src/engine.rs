@@ -75,6 +75,7 @@ pub mod review;
 /// no tools, explicit output budget, cancellation scoped to the call.
 pub(crate) mod review_provider;
 pub mod scripted_provider;
+mod session_tools;
 /// B4(b2): the child turn runner. It lives beside `subagents/` rather than
 /// inside it because the integration tests compile `subagents/mod.rs` through
 /// a `#[path]` seam; a child of `engine` keeps the private access the runner
@@ -1284,6 +1285,7 @@ pub struct Engine {
     /// environment for this decision. With it ON the engine advertises and
     /// executes `spawn` (B4(b2)).
     subagents: bool,
+    session_skills: Option<crate::SkillCatalog>,
     /// B4(b2): how many levels of delegation this engine already is. A child
     /// engine is `parent + 1`; `resolve_spawn` refuses at depth 2. The product
     /// boundary constructs roots at 0 and never reads this from the
@@ -1562,6 +1564,7 @@ impl Engine {
             context_window: None,
             effects_scope: EffectsScope::None,
             subagents: false,
+            session_skills: None,
             subagent_depth: 0,
             peer: None,
             turn_step_cap: None,
@@ -1712,6 +1715,7 @@ impl Engine {
             context_window: None,
             effects_scope: effective_scope,
             subagents: false,
+            session_skills: None,
             subagent_depth: 0,
             peer: None,
             turn_step_cap: None,
@@ -1844,6 +1848,7 @@ impl Engine {
             context_window: None,
             effects_scope: EffectsScope::None,
             subagents: false,
+            session_skills: None,
             subagent_depth: 0,
             peer: None,
             turn_step_cap: None,
@@ -1900,6 +1905,7 @@ impl Engine {
             context_window: None,
             effects_scope: EffectsScope::None,
             subagents: false,
+            session_skills: None,
             subagent_depth: 0,
             peer: None,
             turn_step_cap: None,
@@ -1941,6 +1947,7 @@ impl Engine {
             context_window: None,
             effects_scope: EffectsScope::None,
             subagents: false,
+            session_skills: None,
             subagent_depth: 0,
             peer: None,
             turn_step_cap: None,
@@ -2133,6 +2140,13 @@ impl Engine {
                     tools.push(desc.provider_schema());
                 }
             }
+        }
+        if let Some(catalog) = &self.session_skills {
+            tools.retain(|t| t.name != "load_skill" && t.name != "update_plan");
+            if let Some(desc) = catalog.tool_descriptor() {
+                tools.push(desc.provider_schema());
+            }
+            tools.push(crate::tools::registry::plan_descriptor().provider_schema());
         }
         if let Some(peer) = &self.peer {
             tools.extend(peer.schema());
@@ -2870,6 +2884,10 @@ impl Engine {
         // once per turn (the env policy is stable for the turn). Unknown models
         // and a disabled policy keep the default request shape.
         let request_options = self.reasoning_request_options();
+        let mut plan = self
+            .session_skills
+            .as_ref()
+            .map(|_| self.journal.plan_snapshot());
         // The catalog is stable for this turn. Charge it once per assembled
         // request, including dynamically advertised tools.
         let schemas: Vec<_> = request_options
@@ -3192,6 +3210,11 @@ impl Engine {
                         // current request. A later project grant reuses the dialogue.
                         let request_messages = || {
                             let mut messages = self.messages.clone();
+                            if let Some(context) = plan.as_ref().and_then(session_tools::plan_context) {
+                                messages.push(ChatMessage {
+                                    role: "user".into(), content: context, ..Default::default()
+                                });
+                            }
                             if let Some(hint) = &progress_hint {
                                 messages.push(ChatMessage {
                                     role: "user".into(),
@@ -3212,11 +3235,15 @@ impl Engine {
                                     )
                                     .await?
                             }
-                            None if self.workspace_files.is_none() => {
+                            None if self.workspace_files.is_none() || self.session_skills.is_some() => {
                                 // Request-only scope guidance. Keep the durable dialogue
                                 // reusable when the user later grants project access.
                                 let projection = crate::provider::ProjectedRequest {
-                                    system: FOLDERLESS_INSTRUCTIONS.into(),
+                                    system: if self.workspace_files.is_some() {
+                                        PROJECT_INSTRUCTIONS.to_owned()
+                                    } else {
+                                        session_tools::chat_instructions(self.session_skills.is_some())
+                                    },
                                     messages: request_messages(),
                                     ..Default::default()
                                 };
@@ -4007,8 +4034,9 @@ impl Engine {
                     // the host keeps only its named refusal for the call.
                     let engine_spawn = call.name == "spawn" && self.subagents;
                     let peer_send = self.peer.is_some() && call.name == subagent_messages::SEND;
-                    if !self.tool_host.owns_receipts()
-                        && self.tool_host.may_execute()
+                    let session_call = self.serves_session_tool(call);
+                    if (session_call
+                        || (!self.tool_host.owns_receipts() && self.tool_host.may_execute()))
                         && !engine_spawn
                         && !peer_send
                     {
@@ -4022,7 +4050,14 @@ impl Engine {
                             }),
                         )?;
                     }
-                    let mut result = if engine_spawn {
+                    let mut result = if session_call {
+                        self.execute_session_tool(
+                            call,
+                            turn_id,
+                            plan.as_mut().expect("session tools enabled"),
+                            &mut emit,
+                        )?
+                    } else if engine_spawn {
                         if settled_spawns.is_empty() {
                             settled_spawns = self
                                 .execute_spawn_batch(
@@ -4048,7 +4083,10 @@ impl Engine {
                     // next loop iteration's pre-dispatch check.
                     let cancelled_after_execution =
                         cancellation.is_cancelled() || cancellation.message_stop_requested();
-                    if !self.tool_host.owns_receipts() && !engine_spawn && !peer_send {
+                    if (session_call || !self.tool_host.owns_receipts())
+                        && !engine_spawn
+                        && !peer_send
+                    {
                         // R2 (F.3): non-owning hosts do not run the serving
                         // boundary, so apply the same policy here BEFORE the
                         // journal emit and the model push. The seam's storage
@@ -4111,6 +4149,9 @@ impl Engine {
                     }
                     if let Some(command) = call.arguments["cmd"].as_str() {
                         no_progress.record_command(command, &result);
+                    }
+                    if let Some(path) = call.arguments["path"].as_str() {
+                        no_progress.record_publication(path, &result);
                     }
                     no_progress.after_result(&key, &result);
                     emit(EngineEvent::ToolResult(result));

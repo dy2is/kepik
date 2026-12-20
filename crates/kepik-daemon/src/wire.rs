@@ -126,6 +126,7 @@ pub(crate) fn event_to_wire(
         // has no render arm yet (unknown kinds are dropped), so rendering
         // rides M10 as a recorded deferral. `stream_spool_kind` stays
         // thinking/text/tool/result, so note frames never enter the spool.
+        EngineEvent::PlanUpdated(snapshot) => ("todo", snapshot),
         EngineEvent::Note { text } => ("note", json!({"text": text})),
         EngineEvent::ToolCall {
             call_id,

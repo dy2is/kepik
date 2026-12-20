@@ -8,14 +8,14 @@ use crate::state::{
     ContextObservation, ContextRequest, DeepThinkCandidateView, DeepThinkCritiqueView,
     DeepThinkDepth, DeepThinkNullspaceEntry, DeepThinkPhase, DeepThinkProbeVerdict,
     DeepThinkProbeView, DeepThinkProvenanceRef, DeepThinkScratchRef, ReviewSnapshot,
-    SwarmAgentView, SwarmLeaseView, SwarmReportView, SwarmSteerView, TaskItem, DIFF_TEXT_MAX,
-    DT_ID_MAX, DT_MAX_CANDIDATES, DT_MAX_CRITIQUES, DT_MAX_NULLSPACE, DT_MAX_PROBES,
+    SwarmAgentView, SwarmLeaseView, SwarmReportView, SwarmSteerView, TaskItem, WorkingNote,
+    DIFF_TEXT_MAX, DT_ID_MAX, DT_MAX_CANDIDATES, DT_MAX_CRITIQUES, DT_MAX_NULLSPACE, DT_MAX_PROBES,
     DT_MAX_PROVENANCE, DT_MAX_SCRATCH_REFS, DT_PATH_MAX, DT_POINTER_MAX, DT_TAG_MAX, DT_TEXT_MAX,
     LATEST_ERROR_MAX, RECEIPT_ID_MAX, REVIEW_ERROR_MAX, REVIEW_NEXT_STEP_MAX, REVIEW_REASON_MAX,
     REVIEW_VERDICT_MAX, STOP_REASON_MAX, SWARM_ANSWER_MAX, SWARM_HANDLE_MAX, SWARM_MAX_AGENTS,
     SWARM_MAX_LEASES, SWARM_MAX_OPEN_QUESTIONS, SWARM_MAX_STEERS_PER_AGENT, SWARM_MODEL_MAX,
     SWARM_PATH_MAX, SWARM_STATUS_MAX, SWARM_TEXT_MAX, TODO_ID_MAX, TODO_MAX_ITEMS, TODO_STATUS_MAX,
-    TODO_TEXT_MAX,
+    TODO_TEXT_MAX, WORKING_NOTES_MAX, WORKING_NOTE_TEXT_MAX,
 };
 use crate::tool_card::{timed_card_lines, CardContext};
 use crate::tool_grouping::{classify_status, Outcome, ToolTiming};
@@ -848,11 +848,49 @@ fn sanitize_task_field(value: &str, limit: usize) -> String {
     sanitize_task_text(value, limit)
 }
 
+struct TodoSnapshot {
+    tasks: Vec<TaskItem>,
+    notes: Option<Vec<WorkingNote>>,
+}
+
+fn parse_working_notes(value: &Value) -> io::Result<Vec<WorkingNote>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid working notes");
+    let items = value
+        .as_array()
+        .filter(|v| v.len() <= WORKING_NOTES_MAX)
+        .ok_or_else(invalid)?;
+    items
+        .iter()
+        .map(|item| {
+            let text = item["text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(invalid)?;
+            let label = match item.get("kind") {
+                None => "Note",
+                Some(Value::String(kind)) => match kind.as_str() {
+                    "decision" => "Decision",
+                    "finding" => "Finding",
+                    "hypothesis" => "Hypothesis",
+                    "constraint" => "Constraint",
+                    "pitfall" => "Pitfall",
+                    _ => "Note",
+                },
+                Some(_) => return Err(invalid()),
+            };
+            Ok(WorkingNote {
+                label,
+                text: sanitize_task_text(text, WORKING_NOTE_TEXT_MAX),
+            })
+        })
+        .collect()
+}
+
 /// Parse one complete daemon TODO snapshot before mutating the view. Python
 /// history and native live events both use `{items:[...]}`; attach/state uses
 /// the resulting `todo:[...]` array. Optional fields are accepted only when
 /// they are strings, so malformed rows cannot be partly projected.
-fn parse_todo_event(payload: &Value) -> io::Result<Vec<TaskItem>> {
+fn parse_todo_event(payload: &Value) -> io::Result<TodoSnapshot> {
     let object = payload.as_object().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "todo payload must be an object")
     })?;
@@ -865,7 +903,10 @@ fn parse_todo_event(payload: &Value) -> io::Result<Vec<TaskItem>> {
     let items = items
         .as_array()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "todo items must be an array"))?;
-    parse_todo_items(items)
+    Ok(TodoSnapshot {
+        tasks: parse_todo_items(items)?,
+        notes: object.get("notes").map(parse_working_notes).transpose()?,
+    })
 }
 
 fn parse_todo_items(items: &[Value]) -> io::Result<Vec<TaskItem>> {
@@ -917,6 +958,9 @@ fn parse_todo_items(items: &[Value]) -> io::Result<Vec<TaskItem>> {
         let verification = optional_string("verified")?
             .or(optional_string("verification")?)
             .map(|value| sanitize_task_field(&value, TODO_TEXT_MAX));
+        if parsed.len() == TODO_MAX_ITEMS {
+            continue;
+        }
         parsed.push(TaskItem {
             id,
             text: sanitize_task_text(text, TODO_TEXT_MAX),
@@ -925,7 +969,6 @@ fn parse_todo_items(items: &[Value]) -> io::Result<Vec<TaskItem>> {
             verification,
         });
     }
-    parsed.truncate(TODO_MAX_ITEMS);
     Ok(parsed)
 }
 
@@ -2943,6 +2986,11 @@ impl ProjectionReducer {
         let metadata = parse_attach_metadata(result)?;
         let usage = parse_attach_usage(result)?;
         let todo = parse_attach_todo(result)?;
+        let working_notes = result
+            .get("working_notes")
+            .or_else(|| result.get("session")?.get("working_notes"))
+            .map(parse_working_notes)
+            .transpose()?;
         let review = parse_optional_review(result)?;
         // `attach_revision` is the count of rows in the durable prefix from
         // which replay and context were built. Validate it before mutating the
@@ -3026,9 +3074,6 @@ impl ProjectionReducer {
         if let Some(usage) = usage {
             usage.apply(view);
         }
-        if let Some(todo) = todo {
-            view.replace_tasks(todo);
-        }
         // The new connection's live transport counter starts a fresh epoch.
         // Journal positions replayed below are a different sequence domain, so
         // the live turn-boundary fence must start empty after an (re)attach.
@@ -3039,6 +3084,14 @@ impl ProjectionReducer {
         self.composer_attach_prefix = None;
         view.composer = None;
         self.reduce_replay(&events, view, theme);
+        // The complete plan at attach time supersedes older replay rows.
+        // Absent sections preserve replay for older daemons.
+        if let Some(todo) = todo {
+            view.replace_tasks(todo);
+        }
+        if let Some(notes) = working_notes {
+            view.working_notes = notes;
+        }
         // The current attach model wins over older journal meta in its replay.
         if let Some(model) = metadata.model {
             self.model = Some(model.clone());
@@ -3474,11 +3527,10 @@ impl ProjectionReducer {
         theme: &Theme,
         now: Instant,
     ) {
-        // Context lifecycle facts are scoped to the attached session. A stale
-        // or mirrored frame must not change the context freshness boundary.
+        // Context lifecycle facts and the plan belong to the attached session.
         if matches!(
             event.event.as_str(),
-            "provider_request" | "provider_done" | "turn_start" | "meta"
+            "provider_request" | "provider_done" | "turn_start" | "meta" | "todo"
         ) && (self
             .session_id
             .as_deref()
@@ -3490,11 +3542,16 @@ impl ProjectionReducer {
         {
             return;
         }
-        // Frame origin identifies a mirrored child's queue, not this session's
-        // commitments. Do not inspect item origin_session: it is provenance.
+        // A mirrored child's queue or plan cannot replace parent commitments.
+        // Item-level origin_session is provenance, separate from frame origin.
         if matches!(
             event.event.as_str(),
-            "queue_added" | "queue_updated" | "queue_injected" | "queue_cancelled" | "queue_state"
+            "queue_added"
+                | "queue_updated"
+                | "queue_injected"
+                | "queue_cancelled"
+                | "queue_state"
+                | "todo"
         ) && (event.origin_session.is_some()
             || event
                 .payload
@@ -4486,7 +4543,10 @@ impl ProjectionReducer {
                 // Parsing happened before identity bookkeeping; this replace is
                 // therefore atomic and identical snapshots are idempotent.
                 if let Some(snapshot) = todo_snapshot {
-                    view.replace_tasks(snapshot);
+                    view.replace_tasks(snapshot.tasks);
+                    if let Some(notes) = snapshot.notes {
+                        view.working_notes = notes;
+                    }
                 }
             }
             "compact" => {
@@ -9060,6 +9120,110 @@ mod tests {
             .iter()
             .all(|diagnostic| !diagnostic.contains("unknown")));
         assert!(view.entries.is_empty());
+    }
+
+    #[test]
+    fn todo_complete_plan_and_notes_are_bounded_and_atomic() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let mut items = vec![json!({"text":"Task","status":"done"}); 31];
+        let text = "é".repeat(240);
+        items.push(json!({"text": text, "status":"active","done_when":text}));
+        let mut notes = vec![json!({"text":"One finding"}); 23];
+        notes.push(json!({"text":format!("\u{1b}{}", "é".repeat(320)), "kind":"decision"}));
+        reducer.reduce(
+            &event(1, "todo", json!({"items":items, "notes":notes})),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.tasks.len(), 32);
+        assert_eq!(view.tasks[31].status, "active");
+        assert_eq!(view.tasks[31].text, text);
+        assert_eq!(view.tasks[31].done_when.as_deref(), Some(text.as_str()));
+        assert_eq!(view.working_notes.len(), 24);
+        assert_eq!(view.working_notes[23].label, "Decision");
+        assert_eq!(view.working_notes[23].text.chars().count(), 320);
+        assert!(!view.working_notes[23].text.contains('\u{1b}'));
+        reducer.reduce(
+            &event(2, "todo", json!({"items":[], "notes":[{"text":123}]})),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.tasks.len(), 32);
+        assert_eq!(view.working_notes.len(), 24);
+        reducer.reduce(&event(3, "todo", json!({"items":[]})), &mut view, &theme);
+        assert!(view.tasks.is_empty());
+        assert_eq!(view.working_notes.len(), 24);
+        reducer.reduce(
+            &event(4, "todo", json!({"items":[], "notes":[]})),
+            &mut view,
+            &theme,
+        );
+        assert!(view.working_notes.is_empty());
+        assert!(view.entries.is_empty());
+    }
+
+    #[test]
+    fn todo_from_another_session_cannot_clear_parent_tasks_or_notes() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        view.session_id = Some("session".into());
+        let mut reducer = ProjectionReducer::default();
+        reducer.reduce(
+            &event(
+                1,
+                "todo",
+                json!({
+                    "items":[{"text":"parent","status":"active"}],"notes":[{"text":"parent note"}]
+                }),
+            ),
+            &mut view,
+            &theme,
+        );
+        let clear = json!({"items":[], "notes":[]});
+        let mut mirrored = event(2, "todo", clear.clone());
+        mirrored.origin_session = Some("child".into());
+        reducer.reduce(&mirrored, &mut view, &theme);
+        reducer.reduce(
+            &WireEvent::new("other", 3, "todo", clear),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.tasks[0].text, "parent");
+        assert_eq!(view.working_notes[0].text, "parent note");
+    }
+
+    #[test]
+    fn todo_attach_replaces_replayed_plan_and_notes_together() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        reducer
+            .apply_attach_result(
+                &json!({
+                    "replay":[{"session":"session","event":"todo","journal_n":1,
+                        "items":[{"text":"old","status":"pending"}],"notes":[{"text":"old"}]}],
+                    "todo":[{"text":"new","status":"active"}],
+                    "working_notes":[{"id":1,"text":"latest"}]
+                }),
+                &mut view,
+                &theme,
+            )
+            .unwrap();
+        assert!(reducer
+            .apply_attach_result(
+                &json!({"todo":[], "working_notes":[{"text":false}]}),
+                &mut view,
+                &theme,
+            )
+            .is_err());
+        assert_eq!(view.tasks[0].text, "new");
+        assert_eq!(view.working_notes[0].text, "latest");
+        reducer
+            .apply_attach_result(&json!({"todo":[], "working_notes":[]}), &mut view, &theme)
+            .unwrap();
+        assert!(view.tasks.is_empty() && view.working_notes.is_empty());
     }
 
     #[test]

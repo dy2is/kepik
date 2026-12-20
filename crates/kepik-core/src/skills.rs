@@ -5,8 +5,10 @@
 //! - Optional workspace skills: `<workspace>/.kepik/skills/<slug>/SKILL.md`
 //!   (overrides global entries on matching slug or name).
 //!
-//! When no skills exist, [`SkillCatalog::tool_descriptor`] returns `None`,
-//! keeping zero schema/token overhead on sessions without skills.
+//! [`SkillCatalog::discover`] scans only filesystem roots so sessions without
+//! user/workspace skills retain zero-overhead behavior unless built-in skills
+//! are explicitly requested via [`SkillCatalog::builtins`] or
+//! [`SkillCatalog::discover_with_builtins`] (`Workspace > Global > Builtin`).
 
 use crate::tools::registry::{tool_result_schema, ToolDescriptor, ToolEffect};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,7 @@ pub const MAX_SKILL_NAME_CHARS: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSource {
+    Builtin,
     Global,
     Workspace,
 }
@@ -35,10 +38,22 @@ pub enum SkillSource {
 impl SkillSource {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Builtin => "builtin",
             Self::Global => "global",
             Self::Workspace => "workspace",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SkillBacking {
+    File {
+        path: PathBuf,
+        canonical_root: PathBuf,
+    },
+    Embedded {
+        raw: &'static str,
+    },
 }
 
 /// Metadata for a discovered skill prior to loading its markdown body.
@@ -49,7 +64,7 @@ pub struct SkillEntry {
     pub description: String,
     pub source: SkillSource,
     pub path: PathBuf,
-    canonical_root: PathBuf,
+    backing: SkillBacking,
 }
 
 /// Fully loaded skill payload returned by [`SkillCatalog::load`].
@@ -67,45 +82,80 @@ pub struct SkillCatalog {
     entries: Vec<SkillEntry>,
 }
 
+const BUILTIN_SKILLS: &[(&str, &str)] = &[
+    (
+        "software-engineering",
+        include_str!("skills/builtin/software-engineering.md"),
+    ),
+    (
+        "systems-debugging",
+        include_str!("skills/builtin/systems-debugging.md"),
+    ),
+    (
+        "math-science",
+        include_str!("skills/builtin/math-science.md"),
+    ),
+    (
+        "writing-editing",
+        include_str!("skills/builtin/writing-editing.md"),
+    ),
+    (
+        "product-vibe-coding",
+        include_str!("skills/builtin/product-vibe-coding.md"),
+    ),
+    (
+        "research-synthesis",
+        include_str!("skills/builtin/research-synthesis.md"),
+    ),
+];
+
 impl SkillCatalog {
-    /// Discover skills from `<kepik_home>/skills/<slug>/SKILL.md` and
-    /// optional `<workspace>/.kepik/skills/<slug>/SKILL.md`.
+    /// Built-in specialist skills embedded directly into `kepik-core`.
+    pub fn builtins() -> Self {
+        static BUILTINS: std::sync::OnceLock<SkillCatalog> = std::sync::OnceLock::new();
+        BUILTINS
+            .get_or_init(|| merge_skill_tiers(vec![builtin_entries()]))
+            .clone()
+    }
+
+    pub(crate) fn supplemented(&self) -> Self {
+        merge_skill_tiers(vec![self.entries.clone(), Self::builtins().entries])
+    }
+
+    /// Discover filesystem skills from `<kepik_home>/skills/<slug>/SKILL.md`
+    /// and optional `<workspace>/.kepik/skills/<slug>/SKILL.md`.
     ///
+    /// Strictly filesystem-only: does not include built-in skills.
     /// Workspace skills override global skills on matching slug or name.
     /// Escaping symlinks, oversized files (> 64 KiB), and invalid UTF-8 files
     /// are rejected safely.
     pub fn discover(kepik_home: &Path, workspace: Option<&Path>) -> Self {
-        let mut global = scan_skills_root(&kepik_home.join("skills"), None, SkillSource::Global);
-        let mut workspace_entries = workspace
-            .map(|ws| {
-                scan_skills_root(
-                    &ws.join(".kepik").join("skills"),
-                    Some(ws),
-                    SkillSource::Workspace,
-                )
-            })
-            .unwrap_or_default();
+        let (workspace_entries, global) = scan_filesystem_tiers(kepik_home, workspace);
+        merge_skill_tiers(vec![workspace_entries, global])
+    }
 
-        // Workspace overrides global on matching slug or name (case-insensitive).
-        global.retain(|g| {
-            !workspace_entries.iter().any(|w| {
-                w.slug.eq_ignore_ascii_case(&g.slug) || w.name.eq_ignore_ascii_case(&g.name)
-            })
-        });
+    /// Discover skills merging `Workspace > Global > Builtin` precedence
+    /// (case-insensitive override by `slug` or `name`), bounded by `MAX_SKILLS`.
+    pub fn discover_with_builtins(kepik_home: &Path, workspace: Option<&Path>) -> Self {
+        let (workspace_entries, global) = scan_filesystem_tiers(kepik_home, workspace);
+        merge_skill_tiers(vec![workspace_entries, global, builtin_entries()])
+    }
 
-        sort_entries(&mut workspace_entries);
-        sort_entries(&mut global);
-
-        let mut entries =
-            Vec::with_capacity((workspace_entries.len() + global.len()).min(MAX_SKILLS));
-        for entry in workspace_entries.into_iter().take(MAX_SKILLS) {
-            entries.push(entry);
+    /// Format a loaded skill payload consistently across tool hosts.
+    pub fn format_loaded(loaded: &LoadedSkill) -> String {
+        let mut text = format!(
+            "# Skill: {}\nSource: {}\n",
+            loaded.name,
+            loaded.source.as_str()
+        );
+        if !loaded.description.is_empty() {
+            text.push_str(&format!("Description: {}\n", loaded.description));
         }
-        let remaining = MAX_SKILLS.saturating_sub(entries.len());
-        entries.extend(global.into_iter().take(remaining));
-        sort_entries(&mut entries);
-
-        Self { entries }
+        if !loaded.instructions.is_empty() {
+            text.push('\n');
+            text.push_str(&loaded.instructions);
+        }
+        text
     }
 
     pub fn is_empty(&self) -> bool {
@@ -190,9 +240,17 @@ impl SkillCatalog {
             })
             .ok_or_else(|| self.missing_skill_error(query))?;
 
-        let raw = read_contained_skill(&entry.path, &entry.canonical_root)
-            .map_err(|reason| format!("failed to load skill '{}': {reason}", entry.name))?;
-        let parsed = parse_skill_document(&raw, &entry.slug);
+        let parsed = match &entry.backing {
+            SkillBacking::File {
+                path,
+                canonical_root,
+            } => {
+                let raw = read_contained_skill(path, canonical_root)
+                    .map_err(|reason| format!("failed to load skill '{}': {reason}", entry.name))?;
+                parse_skill_document(&raw, &entry.slug)
+            }
+            SkillBacking::Embedded { raw } => parse_skill_document(raw, &entry.slug),
+        };
         Ok(LoadedSkill {
             name: parsed.name,
             description: parsed.description,
@@ -218,6 +276,57 @@ impl SkillCatalog {
             )
         }
     }
+}
+
+fn scan_filesystem_tiers(
+    kepik_home: &Path,
+    workspace: Option<&Path>,
+) -> (Vec<SkillEntry>, Vec<SkillEntry>) {
+    let global = scan_skills_root(&kepik_home.join("skills"), None, SkillSource::Global);
+    let workspace_entries = workspace
+        .map(|ws| {
+            scan_skills_root(
+                &ws.join(".kepik").join("skills"),
+                Some(ws),
+                SkillSource::Workspace,
+            )
+        })
+        .unwrap_or_default();
+    (workspace_entries, global)
+}
+
+fn builtin_entries() -> Vec<SkillEntry> {
+    BUILTIN_SKILLS
+        .iter()
+        .map(|&(slug, raw)| {
+            let parsed = parse_skill_document(raw, slug);
+            SkillEntry {
+                name: parsed.name,
+                slug: slug.to_owned(),
+                description: parsed.description,
+                source: SkillSource::Builtin,
+                path: PathBuf::new(),
+                backing: SkillBacking::Embedded { raw },
+            }
+        })
+        .collect()
+}
+
+fn merge_skill_tiers(tiers: Vec<Vec<SkillEntry>>) -> SkillCatalog {
+    let mut accepted: Vec<SkillEntry> = Vec::new();
+    for mut tier in tiers {
+        tier.retain(|candidate| {
+            !accepted.iter().any(|higher| {
+                higher.slug.eq_ignore_ascii_case(&candidate.slug)
+                    || higher.name.eq_ignore_ascii_case(&candidate.name)
+            })
+        });
+        sort_entries(&mut tier);
+        let remaining = MAX_SKILLS.saturating_sub(accepted.len());
+        accepted.extend(tier.into_iter().take(remaining));
+    }
+    sort_entries(&mut accepted);
+    SkillCatalog { entries: accepted }
 }
 
 fn sort_entries(entries: &mut [SkillEntry]) {
@@ -285,8 +394,11 @@ fn scan_skills_root(
             slug,
             description: parsed.description,
             source,
-            path: skill_path,
-            canonical_root: canonical_root.clone(),
+            path: skill_path.clone(),
+            backing: SkillBacking::File {
+                path: skill_path,
+                canonical_root: canonical_root.clone(),
+            },
         });
     }
     discovered
@@ -877,5 +989,149 @@ mod tests {
         assert!(rw_res.executed);
         assert_eq!(rw_res.meta["source"], "global");
         assert!(rw_res.text.contains("Prefer active voice."));
+    }
+
+    #[test]
+    fn builtins_load_all_six_embedded_playbooks() {
+        assert_eq!(SkillSource::Builtin.as_str(), "builtin");
+        assert_eq!(
+            serde_json::to_string(&SkillSource::Builtin).unwrap(),
+            "\"builtin\""
+        );
+
+        let catalog = SkillCatalog::builtins();
+        assert_eq!(catalog.len(), 6);
+
+        let expected = [
+            "math-science",
+            "product-vibe-coding",
+            "research-synthesis",
+            "software-engineering",
+            "systems-debugging",
+            "writing-editing",
+        ];
+        let actual_names: Vec<&str> = catalog.entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(actual_names, expected);
+
+        for entry in catalog.entries() {
+            assert_eq!(entry.source, SkillSource::Builtin);
+            assert!(entry.path.as_os_str().is_empty());
+            assert!(
+                entry.description.chars().count() < 95,
+                "builtin '{}' description too long: {}",
+                entry.name,
+                entry.description.chars().count()
+            );
+
+            let loaded = catalog.load(&entry.slug).unwrap();
+            assert_eq!(loaded.source, SkillSource::Builtin);
+            assert_eq!(loaded.name, entry.name);
+            assert!(!loaded.instructions.contains("---"));
+            assert!(!loaded.instructions.trim().is_empty());
+
+            let formatted = SkillCatalog::format_loaded(&loaded);
+            assert!(formatted.starts_with(&format!("# Skill: {}\nSource: builtin\n", loaded.name)));
+            assert!(formatted.contains(&format!("Description: {}\n", loaded.description)));
+            assert!(formatted.ends_with(&loaded.instructions));
+        }
+    }
+
+    #[test]
+    fn builtins_tool_description_stays_compact() {
+        let catalog = SkillCatalog::builtins();
+        let desc = catalog.tool_description();
+        assert!(
+            desc.chars().count() < 900,
+            "builtin tool_description too large ({} chars): {desc}",
+            desc.chars().count()
+        );
+        for entry in catalog.entries() {
+            assert!(desc.contains(&format!("\n- {}: {}", entry.name, entry.description)));
+        }
+        assert!(!desc.contains("# Software Engineering Playbook"));
+        assert!(!desc.contains("## 1."));
+    }
+
+    #[test]
+    fn discover_with_builtins_enforces_workspace_over_global_over_builtin() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+
+        // Empty filesystem dirs: discover() stays empty while discover_with_builtins() has all 6.
+        let fs_only = SkillCatalog::discover(home.path(), Some(workspace.path()));
+        assert!(fs_only.is_empty());
+        let with_builtins =
+            SkillCatalog::discover_with_builtins(home.path(), Some(workspace.path()));
+        assert_eq!(with_builtins.len(), 6);
+
+        // Global overrides builtin on slug ("math-science") and by case-insensitive name ("Research-Synthesis").
+        write_skill(
+            &home.path().join("skills"),
+            "math-science",
+            "---\nname: math-science\ndescription: Global math override\n---\nGlobal math body.",
+        );
+        write_skill(
+            &home.path().join("skills"),
+            "custom-research-dir",
+            "---\nname: Research-Synthesis\ndescription: Global research override\n---\nGlobal research body.",
+        );
+        // Workspace overrides both global ("math-science") and builtin ("software-engineering").
+        write_skill(
+            &workspace.path().join(".kepik").join("skills"),
+            "math-science",
+            "---\nname: math-science\ndescription: Workspace math override\n---\nWorkspace math body.",
+        );
+        write_skill(
+            &workspace.path().join(".kepik").join("skills"),
+            "custom-swe-dir",
+            "---\nname: SOFTWARE-ENGINEERING\ndescription: Workspace SWE override\n---\nWorkspace SWE body.",
+        );
+
+        let merged = SkillCatalog::discover_with_builtins(home.path(), Some(workspace.path()));
+        assert_eq!(merged.len(), 6);
+
+        let math = merged.load("math-science").unwrap();
+        assert_eq!(math.source, SkillSource::Workspace);
+        assert_eq!(math.instructions, "Workspace math body.");
+
+        let swe = merged.load("software-engineering").unwrap();
+        assert_eq!(swe.source, SkillSource::Workspace);
+        assert_eq!(swe.instructions, "Workspace SWE body.");
+
+        let research = merged.load("research-synthesis").unwrap();
+        assert_eq!(research.source, SkillSource::Global);
+        assert_eq!(research.instructions, "Global research body.");
+
+        let dbg = merged.load("systems-debugging").unwrap();
+        assert_eq!(dbg.source, SkillSource::Builtin);
+
+        // Precedence preserves MAX_SKILLS bound: workspace/global fill before builtins.
+        let bulk_home = tempdir().unwrap();
+        let bulk_root = bulk_home.path().join("skills");
+        for i in 0..62 {
+            write_skill(
+                &bulk_root,
+                &format!("user-{i:03}"),
+                &format!("---\nname: user-{i:03}\ndescription: User {i}\n---\nBody {i}"),
+            );
+        }
+        let capped = SkillCatalog::discover_with_builtins(bulk_home.path(), None);
+        assert_eq!(capped.len(), MAX_SKILLS);
+        assert_eq!(
+            capped
+                .entries()
+                .iter()
+                .filter(|e| e.source == SkillSource::Global)
+                .count(),
+            62
+        );
+        assert_eq!(
+            capped
+                .entries()
+                .iter()
+                .filter(|e| e.source == SkillSource::Builtin)
+                .count(),
+            2
+        );
     }
 }

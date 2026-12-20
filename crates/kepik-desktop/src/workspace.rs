@@ -7,6 +7,8 @@ use design::{
 };
 use std::sync::Arc;
 
+mod plan_card;
+
 /// Paths and project names are often distinguished by their suffix.
 pub(super) fn middle_elide(painter: &Painter, value: &str, face: FontId, width: f32) -> String {
     shorten_middle(value, |s| {
@@ -474,6 +476,26 @@ impl Desktop {
                 t.motion,
             );
             let fade_under = 1. - expand_k;
+            let base_edit_y = if self.conversation.is_empty() {
+                dock.x
+            } else {
+                dock.x - note_reserve
+            };
+            let expanded_y = top + 6. + queue_reserve;
+            let edit_y = lerp(base_edit_y..=expanded_y, expand_k);
+            // Dock against the actual queue edge. Only the transcript viewport
+            // changes, never the width or row identities in its layout cache.
+            let plan_slot = Rect::from_min_max(
+                pos2(cx - cw / 2., top),
+                pos2(cx + cw / 2., edit_y - queue_reserve),
+            );
+            let plan_reserve = plan_card::show(
+                ui,
+                t,
+                Id::new(("plan-card", &self.session)),
+                self.conversation.plan().filter(|_| !self.editor.expanded),
+                plan_slot,
+            );
             if !expand_settled && intro > 0. && fade_under > 0.01 {
                 let y = if welcome { dock.x } else { start };
                 let banner =
@@ -487,13 +509,17 @@ impl Desktop {
                         .rect_filled(banner.expand(2.), 0, t.surface.gamma_multiply(cover));
                 }
             }
-            let base_edit_y = if self.conversation.is_empty() {
-                dock.x
+            let base_edit_h = if self.conversation.is_empty() {
+                dock.y
             } else {
-                let y = dock.x;
+                let edge = if plan_reserve > 0. {
+                    plan_slot.bottom() - plan_reserve
+                } else {
+                    dock.x - reserve
+                };
                 let history = Rect::from_min_max(
                     pos2(rect.left(), top),
-                    pos2(rect.right(), (y - reserve - 8.).max(top + 1.)),
+                    pos2(rect.right(), (edge - 8.).max(top + 1.)),
                 );
                 if !expand_settled && fade_under > 0.01 {
                     area(ui, "transcript", history, |ui| {
@@ -544,15 +570,8 @@ impl Desktop {
                         }
                     });
                 }
-                y - note_reserve
-            };
-            let base_edit_h = if self.conversation.is_empty() {
-                dock.y
-            } else {
                 dock.y + note_reserve
             };
-            let expanded_y = top + 6. + queue_reserve;
-            let edit_y = lerp(base_edit_y..=expanded_y, expand_k);
             let edit_h = lerp(base_edit_h..=expanded_h, expand_k);
             let edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
             if queue_h > 0. {

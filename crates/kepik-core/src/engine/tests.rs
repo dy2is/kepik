@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 mod continuations;
+mod session_tools;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 

@@ -68,6 +68,7 @@ pub struct LaunchPrefs {
     pub exec_root_machine: bool,
     pub subagents_enabled: Option<bool>,
     pub context_spine_enabled: Option<bool>,
+    pub review_enabled: Option<bool>,
 }
 
 impl LaunchPrefs {
@@ -88,6 +89,7 @@ impl LaunchPrefs {
             exec_root_machine: prefs.machine_commands(),
             subagents_enabled: prefs.subagents_enabled,
             context_spine_enabled: prefs.context_spine_enabled,
+            review_enabled: prefs.review_enabled,
         }
     }
 }
@@ -376,6 +378,9 @@ fn configure_with_scope(
             .env("KEPIK_CONTEXT_SPINE", "off");
     }
     if project.is_none() || prefs.access == AccessLevel::ReadOnly {
+        command
+            .env("KEPIK_REVIEW", "0")
+            .env_remove("KEPIK_REVIEW_MIN_DIFF_LINES");
         for key in [
             "KEPIK_DEEPTHINK",
             "KEPIK_DEEPTHINK_EFFORT",
@@ -385,6 +390,17 @@ fn configure_with_scope(
             "KEPIK_DEEPTHINK_EVIDENCE_FILES",
         ] {
             command.env_remove(key);
+        }
+    } else if let Some(review) = prefs.review_enabled {
+        if review {
+            command
+                .env("KEPIK_REVIEW", "1")
+                .env("KEPIK_REVIEW_MIN_DIFF_LINES", "25")
+                .env("KEPIK_FRESH_REVIEW", "0");
+        } else {
+            command
+                .env("KEPIK_REVIEW", "0")
+                .env_remove("KEPIK_REVIEW_MIN_DIFF_LINES");
         }
     }
     #[cfg(windows)]
@@ -589,32 +605,48 @@ async fn probe(socket: &mut Socket, method: &str, params: Value) -> Result<Value
     Ok(reply["result"].take())
 }
 
+fn restricted_tools_match(report: &Value, folderless: bool) -> bool {
+    let (Some(names), Some(tools)) = (
+        report["enabled_tools"].as_array(),
+        report["tools"].as_array(),
+    ) else {
+        return false;
+    };
+    let files: &[&str] = if folderless {
+        &[]
+    } else {
+        &["read", "list_dir", "glob", "grep"]
+    };
+    let session: &[&str] = if report["session_tools"] == true {
+        &["load_skill", "update_plan"]
+    } else {
+        &[]
+    };
+    // Both lists must contain each expected name exactly once. A session
+    // capability never grants workspace, command or network authority.
+    let count = files.len() + session.len();
+    names.len() == count
+        && tools.len() == count
+        && files.iter().chain(session).all(|&name| {
+            names.iter().any(|n| n == name)
+                && tools.iter().any(|tool| {
+                    tool["name"] == name
+                        && (!session.contains(&name)
+                            || (tool["effect"] == "read_only"
+                                && tool["available"] == true
+                                && tool["approval_required"] == false))
+                })
+        })
+}
+
 fn scope_matches(report: &Value, folderless: bool, access: AccessLevel) -> bool {
     if report["folderless"] != folderless {
         return false;
     }
     if folderless || access == AccessLevel::ReadOnly {
-        let expected_tools = if folderless {
-            report["tools_posture"] == "off"
-                && report["enabled_tools"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty)
-                && report["tools"].as_array().is_some_and(Vec::is_empty)
-        } else {
-            let allowed = ["read", "list_dir", "glob", "grep"];
-            report["tools_posture"] == "read"
-                && report["enabled_tools"].as_array().is_some_and(|names| {
-                    names.len() == allowed.len()
-                        && allowed.iter().all(|name| names.iter().any(|n| n == name))
-                })
-                && report["tools"].as_array().is_some_and(|tools| {
-                    tools.len() == allowed.len()
-                        && allowed
-                            .iter()
-                            .all(|name| tools.iter().any(|tool| tool["name"] == *name))
-                })
-        };
-        expected_tools
+        let posture = if folderless { "off" } else { "read" };
+        report["tools_posture"] == posture
+            && restricted_tools_match(report, folderless)
             && report["effects_posture"] == "off"
             && report.get("effects_workspace") == Some(&Value::Null)
             && report["effectful_tools_enabled"] == false

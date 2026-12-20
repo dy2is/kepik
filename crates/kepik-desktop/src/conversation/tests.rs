@@ -127,6 +127,75 @@ fn send(c: &mut Conversation, kind: &str, mut fields: Value) {
 }
 
 #[test]
+fn plan_frames_replace_each_list_without_adding_rows_or_crossing_sessions() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t"}));
+    send(&mut c, "turn_end", json!({"turn_id":"t", "reason":"done"}));
+    let rows = c.rows.len();
+    send(
+        &mut c,
+        "todo",
+        json!({
+            "items":[{"text":"Read","status":"done"},
+                     {"id":"s2","text":"Edit","status":"in_progress","done_when":"Build succeeds"},
+                     {"text":"Test","status":"blocked"}, {"text":"Report"}],
+            "notes":[{"text":"First"}]
+        }),
+    );
+    let plan = c.plan().unwrap();
+    assert_eq!(plan.completed_count(), 1);
+    assert_eq!(plan.active_step().unwrap().id, "s2");
+    assert_eq!(plan.steps[1].done_when.as_deref(), Some("Build succeeds"));
+    assert_eq!(plan.steps[2].status, PlanStepStatus::Blocked);
+    assert_eq!(plan.steps[3].status, PlanStepStatus::Pending);
+    assert_eq!(plan.notes[0].text, "First");
+    send(
+        &mut c,
+        "note",
+        json!({"items":[{"id":2,"text":"Next","kind":"decision"}]}),
+    );
+    send(&mut c, "note", json!({"text":"Plain note"}));
+    send(&mut c, "todo", json!({"items":[],"notes":[{"text":123}]}));
+    c.frame(&json!({"event":"todo","session":"other","items":[],"notes":[]}));
+    send(
+        &mut c,
+        "todo",
+        json!({"turn_id":"old","items":[],"notes":[]}),
+    );
+    assert_eq!(c.plan().unwrap().steps.len(), 4);
+    assert_eq!(c.plan().unwrap().notes[0].text, "Next");
+    send(&mut c, "todo", json!({"items":[]}));
+    assert!(!c.is_empty());
+    assert_eq!(c.plan().unwrap().notes[0].kind.as_deref(), Some("decision"));
+    send(&mut c, "note", json!({"items":[]}));
+    assert!(c.plan().is_none());
+    assert_eq!(c.rows.len(), rows);
+}
+
+#[test]
+fn plan_attach_prefers_final_arrays_over_replay_including_explicit_clear() {
+    let mut c = attached();
+    let mut result = json!({"session":{"session_id":"project"}, "replay":[
+        {"session":"project","event":"todo","items":[{"text":"Read","status":"active"}]},
+        {"session":"project","event":"note","items":[{"text":"Before"}]},
+        {"session":"project","event":"note","text":"Keep this transcript note"}
+    ]});
+    c.attach(&result);
+    assert_eq!(c.plan().unwrap().active_step().unwrap().text, "Read");
+    assert_eq!(c.plan().unwrap().notes[0].text, "Before");
+    assert!(matches!(&c.rows[..], [Row::Note(text)] if text == "Keep this transcript note"));
+    result["todo"] = json!([{"text":"Read","status":"done"}]);
+    result["working_notes"] = json!([{"id":1,"text":"After"}]);
+    c.attach(&result);
+    assert_eq!(c.plan().unwrap().completed_count(), 1);
+    assert_eq!(c.plan().unwrap().notes[0].text, "After");
+    result["todo"] = json!([]);
+    result["working_notes"] = json!([]);
+    c.attach(&result);
+    assert!(c.plan().is_none());
+}
+
+#[test]
 fn tool_only_quota_exit_matches_replay_without_counting_duplicate_frames() {
     let mut live = attached();
     let mut replay = Vec::new();

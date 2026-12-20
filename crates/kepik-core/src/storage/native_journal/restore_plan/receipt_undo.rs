@@ -191,7 +191,9 @@ impl NativeJournal {
                 continue;
             }
             if !matches!(tool, "edit" | "write") {
-                if !matches!(tool, "read" | "map" | "search" | "todo" | "note") {
+                if !matches!(tool, "read" | "map" | "search" | "todo" | "note")
+                    && !crate::storage::session_tool_row(&event.payload)
+                {
                     plan.refusals
                         .push(format!("unsupported effect receipt: {tool}"));
                 }

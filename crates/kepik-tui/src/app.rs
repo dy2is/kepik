@@ -3140,6 +3140,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     let data = crate::inspector::InspectorData {
                         queue: &reducer.queue,
                         tasks: &view_state.tasks,
+                        working_notes: &view_state.working_notes,
                         review: view_state.review.as_ref(),
                     };
                     let command = view_state

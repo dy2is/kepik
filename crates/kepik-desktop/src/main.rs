@@ -6,7 +6,7 @@ mod bridge;
 mod chrome;
 mod preferences;
 use preferences::{prefs_path, tr, Preferences};
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod cadence;
 mod conversation;
 pub mod design;
@@ -43,9 +43,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     use cadence::run as run_native;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     use eframe::run_native;
     let project = initial_project(std::env::args_os().nth(1));
     let icon = IconData {

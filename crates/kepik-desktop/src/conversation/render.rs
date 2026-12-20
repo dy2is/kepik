@@ -1419,6 +1419,10 @@ fn activity(
         "list" | "list_dir" => tr("List files"),
         "glob" => tr("Find files"),
         "search" | "grep" => tr("Search"),
+        "update_plan" if item.status == Status::Succeeded => tr("Updated plan"),
+        "update_plan" => tr("Update plan"),
+        "load_skill" if item.status == Status::Succeeded => tr("Loaded skill"),
+        "load_skill" => tr("Load skill"),
         other => other,
     };
     let summary;

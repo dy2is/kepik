@@ -14,7 +14,7 @@ use crate::notices::bounded_context_string;
 use crate::picker::{island_frame, island_styles, layout_tier, IslandRung, LayoutTier};
 use crate::state::{
     DeepThinkProbeVerdict, DeepThinkView, ReviewSnapshot, SwarmAgentView, SwarmLeaseView,
-    SwarmReportView, SwarmView, TaskItem,
+    SwarmReportView, SwarmView, TaskItem, WorkingNote, TODO_TEXT_MAX,
 };
 use crate::surface::{structural_glyph, CellStyle, Rect, Surface};
 use crate::theme::Theme;
@@ -154,6 +154,7 @@ impl Inspector {
 pub(crate) struct InspectorData<'a> {
     pub(crate) queue: &'a [Value],
     pub(crate) tasks: &'a [TaskItem],
+    pub(crate) working_notes: &'a [WorkingNote],
     pub(crate) review: Option<&'a ReviewSnapshot>,
 }
 
@@ -1095,6 +1096,7 @@ pub fn render_swarm_inspector_text(
     let data = InspectorData {
         queue: &view.queue_items,
         tasks: &view.tasks,
+        working_notes: &view.working_notes,
         review: view.review.as_ref(),
     };
     let mut buffer = vec![vec![crate::surface::CellState::default(); cols]; rows];
@@ -1489,6 +1491,7 @@ pub fn render_reasoning_inspector_text(
     let data = InspectorData {
         queue: &view.queue_items,
         tasks: &view.tasks,
+        working_notes: &view.working_notes,
         review: view.review.as_ref(),
     };
     let mut buffer = vec![vec![crate::surface::CellState::default(); cols]; rows];
@@ -1617,7 +1620,7 @@ fn content_rows(
             out
         }
         InspectorTab::Tasks => {
-            if data.tasks.is_empty() {
+            if data.tasks.is_empty() && data.working_notes.is_empty() {
                 return message("The daemon has not reported tasks.", width);
             }
             let mut out = Vec::new();
@@ -1653,7 +1656,7 @@ fn content_rows(
                     ("verified", task.verification.as_deref()),
                 ] {
                     if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
-                        let text = format!("{label}: {}", sanitize(value, 200));
+                        let text = format!("{label}: {}", sanitize(value, TODO_TEXT_MAX));
                         for line in wrap_words(&text, text_width) {
                             out.push(Row {
                                 pieces: vec![
@@ -1664,6 +1667,23 @@ fn content_rows(
                             });
                         }
                     }
+                }
+            }
+            if !data.working_notes.is_empty() {
+                out.push(Row {
+                    pieces: vec![piece("Working notes", Tone::Primary, true)],
+                    item: None,
+                });
+                let column = label_column("Constraint".width(), width);
+                for note in data.working_notes {
+                    out.extend(field_rows(
+                        note.label,
+                        &note.text,
+                        Tone::Plain,
+                        width,
+                        glyph,
+                        column,
+                    ));
                 }
             }
             out
@@ -2438,6 +2458,9 @@ fn paint_fallback(
     surface.fill(Rect::new(0, row, surface.width(), 1), style);
     let summary = match inspector.tab {
         InspectorTab::Queue => crate::notices::queue_notice(data.queue),
+        InspectorTab::Tasks if data.tasks.is_empty() && !data.working_notes.is_empty() => {
+            format!("Working notes ({})", data.working_notes.len())
+        }
         InspectorTab::Tasks => crate::notices::task_notice(data.tasks),
         InspectorTab::Review => crate::notices::review_notice(data.review),
         InspectorTab::Swarm => {
@@ -2536,6 +2559,7 @@ mod tests {
         let data = InspectorData {
             queue,
             tasks: &tasks,
+            working_notes: &[],
             review: Some(&review),
         };
         let mut buffer = vec![vec![CellState::default(); cols]; rows];
@@ -2639,6 +2663,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &tasks,
+            working_notes: &[],
             review: None,
         };
         let mut inspector = Inspector::new(InspectorTab::Queue);
@@ -2667,6 +2692,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &[],
+            working_notes: &[],
             review: None,
         };
         let mut inspector = Inspector::new(InspectorTab::Queue);
@@ -2700,6 +2726,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &[],
+            working_notes: &[],
             review: None,
         };
         let mut inspector = Inspector::new(InspectorTab::Queue);
@@ -2734,6 +2761,7 @@ mod tests {
         let data = InspectorData {
             queue: &[],
             tasks: &tasks,
+            working_notes: &[],
             review: None,
         };
         let mut inspector = Inspector::new(InspectorTab::Tasks);
@@ -2797,6 +2825,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &[],
+            working_notes: &[],
             review: None,
         };
         let (cols, rows) = (100, 30);
@@ -2851,6 +2880,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &[],
+            working_notes: &[],
             review: None,
         };
         for _ in 0..11 {
@@ -2915,6 +2945,44 @@ mod tests {
     }
 
     #[test]
+    fn tasks_inspector_shows_working_notes_without_inflating_the_counter() {
+        let inspector = Inspector::new(InspectorTab::Tasks);
+        let notes = [WorkingNote {
+            label: "Decision",
+            text: "Keep API compatibility".into(),
+        }];
+        let tasks = tasks();
+        for items in [&tasks[..], &[]] {
+            let data = InspectorData {
+                queue: &[],
+                tasks: items,
+                working_notes: &notes,
+                review: None,
+            };
+            if !items.is_empty() {
+                let count = tab_count(InspectorTab::Tasks, &inspector, data).unwrap();
+                assert!(count.ends_with(&format!("of {}", items.len())));
+            }
+            let mut buffer = vec![vec![CellState::default(); 100]; 24];
+            {
+                let mut surface = Surface::new(&mut buffer, 100, GlyphTier::Ascii);
+                paint_inspector(
+                    &mut surface,
+                    &inspector,
+                    data,
+                    &theme(),
+                    &crate::color_anim::RowMotion::default(),
+                );
+            }
+            let text = painted_lines(&buffer, 100, 24).join("\n");
+            assert!(text.contains("Working notes"), "{text}");
+            assert!(text.contains("Decision"), "{text}");
+            assert!(text.contains("Keep API compatibility"), "{text}");
+            assert!(!text.contains("has not reported tasks"), "{text}");
+        }
+    }
+
+    #[test]
     fn narrow_tasks_status_column_is_clipped_not_overflowing() {
         let tasks = vec![TaskItem {
             id: None,
@@ -2926,6 +2994,7 @@ mod tests {
         let data = InspectorData {
             queue: &[],
             tasks: &tasks,
+            working_notes: &[],
             review: None,
         };
         let mut buffer = vec![vec![CellState::default(); 40]; 20];
@@ -3232,6 +3301,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &tasks,
+            working_notes: &[],
             review: Some(&review),
         };
         let mut buffer = vec![vec![CellState::default(); cols]; rows];
@@ -3282,6 +3352,7 @@ mod tests {
         let data = InspectorData {
             queue: &[],
             tasks: &[],
+            working_notes: &[],
             review: None,
         };
         let (cols, rows) = (40, 14);
@@ -3330,6 +3401,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &[],
+            working_notes: &[],
             review: Some(&review),
         };
         let mut inspector = Inspector::new(InspectorTab::Queue);
@@ -3373,6 +3445,7 @@ mod tests {
             let data = InspectorData {
                 queue: &[],
                 tasks: &[],
+                working_notes: &[],
                 review: None,
             };
             paint_inspector(
@@ -3422,6 +3495,7 @@ mod tests {
         let data = InspectorData {
             queue: &queue,
             tasks: &tasks,
+            working_notes: &[],
             review: Some(&review),
         };
         let cols = 120;
@@ -3479,6 +3553,7 @@ mod tests {
         let data = InspectorData {
             queue: &[],
             tasks: &[],
+            working_notes: &[],
             review: None,
         };
         let mut inspector = Inspector::new(InspectorTab::Queue);

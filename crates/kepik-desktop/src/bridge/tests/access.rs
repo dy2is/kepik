@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn review_launch_inherits_only_in_writable_projects() {
+    let project = Some(Path::new("project"));
+    for (folder, access, choice, enabled, threshold) in [
+        (project, AccessLevel::Project, None, "1", Some("77")),
+        (project, AccessLevel::Project, Some(true), "1", Some("25")),
+        (project, AccessLevel::Machine, Some(false), "0", None),
+        (project, AccessLevel::ReadOnly, Some(true), "0", None),
+        (project, AccessLevel::ReadOnly, None, "0", None),
+        (None, AccessLevel::Project, Some(true), "0", None),
+        (None, AccessLevel::Project, None, "0", None),
+    ] {
+        let mut command = Command::new("unused");
+        command
+            .env("KEPIK_REVIEW", if choice == Some(true) { "0" } else { "1" })
+            .env("KEPIK_REVIEW_MIN_DIFF_LINES", "77");
+        configure_with_scope(
+            &mut command,
+            folder,
+            "test",
+            None,
+            None,
+            LaunchPrefs {
+                access,
+                review_enabled: choice,
+                ..Default::default()
+            },
+        );
+        let value = |key: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .find_map(|(k, v)| (k == key).then_some(v))
+        };
+        assert_eq!(value("KEPIK_REVIEW"), Some(Some(OsStr::new(enabled))));
+        if choice == Some(true) && enabled == "1" {
+            assert_eq!(value("KEPIK_FRESH_REVIEW"), Some(Some(OsStr::new("0"))));
+        }
+        assert_eq!(
+            value("KEPIK_REVIEW_MIN_DIFF_LINES"),
+            Some(threshold.map(OsStr::new))
+        );
+    }
+}
+
+#[test]
 fn command_permissions_do_not_survive_a_narrower_file_grant() {
     for access in [
         AccessLevel::ReadOnly,
@@ -69,6 +114,77 @@ fn read_only_handshake_refuses_extra_tools_and_effects() {
 }
 
 #[test]
+fn restricted_handshake_requires_exact_read_only_session_tools() {
+    for folderless in [true, false] {
+        let launch = LaunchScope {
+            access: if folderless {
+                AccessLevel::Project
+            } else {
+                AccessLevel::ReadOnly
+            },
+            ..Default::default()
+        };
+        let mut report = json!({
+            "folderless":folderless, "session_tools":true,
+            "tools_posture":if folderless { "off" } else { "read" }, "effects_posture":"off",
+            "enabled_tools":["load_skill","update_plan"],
+            "tools":[
+                {"name":"update_plan","effect":"read_only","available":true,"approval_required":false},
+                {"name":"load_skill","effect":"read_only","available":true,"approval_required":false}
+            ],
+            "effects_workspace":null,"effectful_tools_enabled":false,
+            "sandbox":{"network":"isolated","command_root":"off"},
+            "deepthink":{"enabled":false},"mcp":{"enabled":false,"http_servers":[]}
+        });
+        if !folderless {
+            for name in ["read", "glob", "grep", "list_dir"] {
+                report["enabled_tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(name));
+                report["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":name}));
+            }
+        }
+        assert!(launch.accepts(&report, folderless));
+        for i in 0..2 {
+            for (field, invalid) in [
+                ("effect", json!("process")),
+                ("available", json!(false)),
+                ("approval_required", json!(true)),
+                ("name", json!("exec")),
+            ] {
+                let mut changed = report.clone();
+                changed["tools"][i][field] = invalid;
+                assert!(!launch.accepts(&changed, folderless), "{i} {field}");
+                changed["tools"][i].as_object_mut().unwrap().remove(field);
+                assert!(!launch.accepts(&changed, folderless), "{i} missing {field}");
+            }
+            let mut changed = report.clone();
+            changed["enabled_tools"][i] = report["enabled_tools"][1 - i].clone();
+            assert!(!launch.accepts(&changed, folderless));
+        }
+        for field in ["enabled_tools", "tools"] {
+            let mut changed = report.clone();
+            changed[field].as_array_mut().unwrap().remove(0);
+            assert!(!launch.accepts(&changed, folderless));
+            let mut changed = report.clone();
+            changed[field]
+                .as_array_mut()
+                .unwrap()
+                .push(report[field][0].clone());
+            assert!(!launch.accepts(&changed, folderless));
+        }
+        report["session_tools"] = json!(false);
+        assert!(!launch.accepts(&report, folderless));
+        report.as_object_mut().unwrap().remove("session_tools");
+        assert!(!launch.accepts(&report, folderless));
+    }
+}
+
+#[test]
 fn handshake_requires_the_effective_command_and_network_scope() {
     let launch = LaunchScope {
         access: AccessLevel::Machine,
@@ -119,6 +235,7 @@ fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() 
             exec_root_machine: wide,
             subagents_enabled: Some(false),
             context_spine_enabled: Some(true),
+            review_enabled: None,
         };
         app.bridge.relaunch_with(
             Some(root.clone()),
@@ -168,7 +285,14 @@ fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() 
         if access == AccessLevel::ReadOnly {
             assert_eq!(
                 report["enabled_tools"],
-                json!(["read", "glob", "grep", "list_dir"])
+                json!([
+                    "read",
+                    "glob",
+                    "grep",
+                    "list_dir",
+                    "update_plan",
+                    "load_skill"
+                ])
             );
             assert_eq!(sandbox["command_root"], "off");
             assert_eq!(sandbox["network"], "isolated");
@@ -239,7 +363,17 @@ fn owned_read_only_daemon_reports_exactly_the_advertised_tools() {
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect::<Vec<_>>();
         names.sort_unstable();
-        assert_eq!(names, ["glob", "grep", "list_dir", "read"]);
+        assert_eq!(
+            names,
+            [
+                "glob",
+                "grep",
+                "list_dir",
+                "load_skill",
+                "read",
+                "update_plan"
+            ]
+        );
         let mut reported: Vec<String> =
             serde_json::from_value(report["enabled_tools"].clone()).unwrap();
         reported.sort();

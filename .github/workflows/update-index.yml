@@ -1,0 +1,36 @@
+name: Public Windows update index
+on:
+  # GITHUB_TOKEN publications do not emit a second release workflow.
+  workflow_run:
+    workflows: [Windows preview, Windows release]
+    types: [completed]
+  release:
+    types: [published, edited, unpublished, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: kepik-public-update-index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    if: >-
+      github.repository == 'dy2is/kepik' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Use only the default branch. Never download or execute producer artifacts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s release -p test_update_index.py
+      - name: Refresh the isolated public metadata branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B release/update_index.py

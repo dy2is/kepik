@@ -1286,6 +1286,7 @@ impl TerminalRenderer {
                 let data = crate::inspector::InspectorData {
                     queue: &view_state.queue_items,
                     tasks: &view_state.tasks,
+                    working_notes: &view_state.working_notes,
                     review: view_state.review.as_ref(),
                 };
                 if let Some((x, y)) = crate::inspector::paint_inspector(

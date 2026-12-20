@@ -1283,6 +1283,7 @@ pub(crate) fn hover_row_at(
             let data = crate::inspector::InspectorData {
                 queue: &view.queue_items,
                 tasks: &view.tasks,
+                working_notes: &view.working_notes,
                 review: view.review.as_ref(),
             };
             if let Some(row_items) =

@@ -648,6 +648,7 @@ impl super::Engine {
             self.model.clone(),
             child_spine,
         )
+        .with_session_tools(self.session_skills.is_some())
         .with_subagents(self.subagents)
         .with_context_window(self.context_window)
         .with_subagent_depth(self.subagent_depth.saturating_add(1))

@@ -14,3 +14,17 @@ pub use journal::{
     RestoreReport, TurnLease, UndoReport,
 };
 pub use native_journal::{NativeEvent, NativeJournal, NativeSessionSnapshot, NativeTurnLease};
+
+/// These tools can change journal state but never publish a workspace effect.
+/// A provider-supplied argument or read-only flag cannot qualify another tool.
+fn session_tool_row(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let tool = fields.get("tool");
+    let name = fields.get("name");
+    if tool.is_some() && name.is_some() && tool != name {
+        return false;
+    }
+    matches!(
+        tool.or(name).and_then(serde_json::Value::as_str),
+        Some("load_skill" | "update_plan")
+    )
+}

@@ -618,6 +618,44 @@ fn exec_descriptor(
     )
 }
 
+/// Engine-owned session state. Only enabled sessions append this tool to their catalog.
+pub fn plan_descriptor() -> ToolDescriptor {
+    use super::plan::{
+        MAX_NOTE_TEXT_CHARS, MAX_PLAN_STEPS, MAX_STEP_ID_CHARS, MAX_STEP_TEXT_CHARS,
+        MAX_WORKING_NOTES,
+    };
+
+    let step = object_schema(
+        &["text", "status"],
+        json!({
+            "id": bounded_string(1, MAX_STEP_ID_CHARS, "Stable step ID. Defaults to s1, s2, etc."),
+            "text": bounded_string(1, MAX_STEP_TEXT_CHARS, "One concrete task."),
+            "status": {"type": "string", "enum": ["pending", "active", "in_progress", "done", "blocked"]},
+            "done_when": bounded_string(1, MAX_STEP_TEXT_CHARS, "Observable completion criterion.")
+        }),
+    );
+    let note = object_schema(
+        &["text"],
+        json!({
+            "text": bounded_string(1, MAX_NOTE_TEXT_CHARS, "A concise, user-visible project note."),
+            "kind": {"type": "string", "description": "decision, finding, hypothesis, constraint, or pitfall"}
+        }),
+    );
+    descriptor(
+        "update_plan",
+        "Update the session's visible checklist and durable notes after inspecting the project on multi-step work. Supply steps, notes, or both. Each supplied list replaces its previous contents. Omit a list to keep it or send [] to clear it. Never include secrets or private reasoning.",
+        object_schema(&[], json!({
+            "steps": {"type": "array", "maxItems": MAX_PLAN_STEPS, "items": step},
+            "notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": note}
+        })),
+        tool_result_schema(),
+        ToolEffect::ReadOnly,
+        true,
+        false,
+        None,
+    )
+}
+
 pub fn builtin_descriptor(name: &str) -> Option<ToolDescriptor> {
     builtin_descriptors(EffectsScope::None)
         .into_iter()
@@ -806,6 +844,30 @@ fn descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_descriptor_is_opt_in_and_closes_nested_objects() {
+        let plan = plan_descriptor();
+        assert!(plan.available && !plan.approval_required);
+        assert_eq!(plan.name, "update_plan");
+        assert_eq!(plan.effect, ToolEffect::ReadOnly);
+        assert!(builtin_descriptors(EffectsScope::WriteEditExec)
+            .iter()
+            .all(|tool| tool.name != plan.name));
+        plan.validate_arguments(&json!({
+            "steps": [{"text": "Test", "status": "in_progress"}],
+            "notes": [{"text": "Tests run offline."}]
+        }))
+        .unwrap();
+        for invalid in [
+            json!({"steps": [{"text": "Test"}]}),
+            json!({"steps": [{"text":"Test","status":"done","verified":true}]}),
+            json!({"notes": [{"text": "Test", "reasoning": "private"}]}),
+            json!({"notes": [], "other": true}),
+        ] {
+            assert!(plan.validate_arguments(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn default_scope_is_deterministic_and_quarantines_every_effect() {
