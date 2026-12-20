@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
-use super::pager::{is_py_space, py_strip, py_word_end, py_word_start, PY_I_CLASS, PY_SPACE_CLASS};
+use super::pager::{is_py_space, py_word_end, py_word_start, PY_I_CLASS, PY_SPACE_CLASS};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LedgerEntry {
@@ -57,18 +57,17 @@ pub fn extract_ledger(events: &[serde_json::Value], cap_text: usize) -> Vec<Ledg
                 // the marker/number scan on the stripped text
                 // (`recall.py:158-174`), so `  decided to use x  ` yields the
                 // stripped decision.
-                let stripped = py_strip(sentence);
+                let stripped = sentence.trim_matches(is_py_space);
                 // Oracle length gate is in CHARACTERS (Python len), not bytes.
                 let len = stripped.chars().count();
                 if len > 8 && len <= 400 {
-                    let numbered = number_re().is_match(&stripped);
-                    if decision_marker(sentence)
-                        || (matches!(kind, "user" | "objective") && numbered)
-                    {
+                    let numbered =
+                        matches!(kind, "user" | "objective") && number_re().is_match(stripped);
+                    if decision_marker(sentence) || numbered {
                         if promoted {
-                            entry.decisions.push(stripped.chars().take(400).collect());
+                            entry.decisions.push(stripped.to_owned());
                         } else {
-                            entry.claims.push(stripped.chars().take(400).collect());
+                            entry.claims.push(stripped.to_owned());
                         }
                     }
                 }
@@ -77,30 +76,35 @@ pub fn extract_ledger(events: &[serde_json::Value], cap_text: usize) -> Vec<Ledg
                 // so `todo it   ` (raw 11, stripped 7) stays a thread and a
                 // 400-char line followed by a newline is not lost to the
                 // boundary byte. Only the APPENDED value is stripped.
-                let raw_len = sentence.chars().count();
-                if open_marker(sentence) && raw_len > 8 && raw_len <= 400 && !non_thread(sentence) {
-                    entry
-                        .open_threads
-                        .push(py_strip(sentence).chars().take(400).collect());
+                let raw_len = if stripped.len() == sentence.len() {
+                    len
+                } else {
+                    sentence.chars().count()
+                };
+                if raw_len > 8 && raw_len <= 400 && open_marker(sentence) && !non_thread(sentence) {
+                    entry.open_threads.push(stripped.to_owned());
                 }
             }
             // Artifacts: verbatim `recall._ARTIFACT_RE.finditer(text)` — the
             // regex owns the whole path shape (and its boundary), so no
             // word-splitting/trim heuristic can disagree with Python.
-            for capture in artifact_re().captures_iter(text) {
-                let path = match (capture.get(1), capture.get(2)) {
-                    (Some(group), _) => Some(group.as_str()),
-                    // The RELATIVE alternative's trailing Python `\b` is
-                    // enforced here (the regex crate has no look-around); a
-                    // fully rejected greedy match is final because its span
-                    // contains no boundary character a later match could start
-                    // from.
-                    (None, Some(group)) => python_relative_path(text, group.as_str()),
-                    (None, None) => None,
-                };
-                if let Some(path) = path.filter(|path| !path.is_empty()) {
-                    if !entry.artifacts.iter().any(|seen| seen == path) {
-                        entry.artifacts.push(path.to_owned());
+            // Every artifact alternative requires a literal extension separator.
+            if text.contains('.') {
+                for capture in artifact_re().captures_iter(text) {
+                    let path = match (capture.get(1), capture.get(2)) {
+                        (Some(group), _) => Some(group.as_str()),
+                        // The RELATIVE alternative's trailing Python `\b` is
+                        // enforced here (the regex crate has no look-around); a
+                        // fully rejected greedy match is final because its span
+                        // contains no boundary character a later match could start
+                        // from.
+                        (None, Some(group)) => python_relative_path(text, group.as_str()),
+                        (None, None) => None,
+                    };
+                    if let Some(path) = path.filter(|path| !path.is_empty()) {
+                        if !entry.artifacts.iter().any(|seen| seen == path) {
+                            entry.artifacts.push(path.to_owned());
+                        }
                     }
                 }
             }

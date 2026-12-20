@@ -20,11 +20,7 @@ impl Daemon {
             Some(_) => (None, false),
             None => match self.config.first_party_route() {
                 Some(route) => (Some(route.protocol()), true),
-                None => {
-                    static DEFAULT: std::sync::LazyLock<ProviderClient> =
-                        std::sync::LazyLock::new(|| ProviderClient::new("", ""));
-                    (DEFAULT.resolved_protocol(model).ok(), false)
-                }
+                None => (ProviderClient::default_protocol(model).ok(), false),
             },
         };
         let protocol = protocol.filter(|_| {

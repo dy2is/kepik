@@ -11,3 +11,6 @@
 *.sh text eol=lf
 *.ps1 text eol=crlf
 *.cmd text eol=crlf
+
+# These golden strings are compared byte for byte, including newlines.
+fixtures/context-memory/**/*.txt text eol=lf

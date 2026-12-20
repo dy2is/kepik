@@ -881,6 +881,46 @@ async fn provider_presented_exec_descriptor_reflects_full_network_mode() {
     );
 }
 
+#[test]
+fn scoped_provider_is_selected_once_and_only_after_journal_admission() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    Journal::new(home.path(), "chat")
+        .unwrap()
+        .emit(
+            "meta",
+            json!({"model":"fixture","folderless":true,"cwd":null}),
+        )
+        .unwrap();
+
+    let builds = std::cell::Cell::new(0);
+    let build = |sid: &str| {
+        Engine::new_with_provider_and_scoped_host(
+            home.path(),
+            sid,
+            workspace.path(),
+            || {
+                builds.set(builds.get() + 1);
+                ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::Gemini)
+            },
+            "fixture",
+            Box::new(RejectingToolHost),
+            EffectsScope::None,
+            SteeringQueue::default(),
+            false,
+        )
+    };
+    assert!(build("chat").is_err());
+    assert_eq!(builds.get(), 0);
+    let engine = build("project").unwrap();
+    assert_eq!(builds.get(), 1);
+    assert_eq!(
+        engine.client.resolved_protocol("fixture").unwrap(),
+        ProviderProtocol::Gemini
+    );
+    assert_eq!(engine.effects_scope, EffectsScope::None);
+}
+
 #[tokio::test]
 async fn folderless_chat_replays_only_dialogue_without_a_workspace_or_tool_schema() {
     let provider = ScriptedProvider::start(vec![answer("Paris."), answer("France.")]).await;

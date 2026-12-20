@@ -94,7 +94,9 @@ fn native_storage_child() {
     let path = std::path::PathBuf::from(std::env::var_os(PATH).unwrap());
     let mut journal = NativeJournal::open(&path).unwrap();
     let lease = (operation == "lease").then(|| journal.try_acquire_turn_lease().unwrap());
-    println!("NATIVE_READY");
+    // In serial mode libtest leaves the test name on the current line.
+    // The parent only releases this process after a standalone marker.
+    println!("\nNATIVE_READY");
     std::io::stdout().flush().unwrap();
     let mut command = String::new();
     std::io::stdin().read_line(&mut command).unwrap();

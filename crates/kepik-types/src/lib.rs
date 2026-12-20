@@ -169,6 +169,18 @@ pub struct RpcResponse {
 }
 
 impl RpcResponse {
+    /// Decode an already parsed envelope without walking the result a second
+    /// time. Attach can contain the entire history. Null and absent results
+    /// have the same meaning as in the derived Option deserializer.
+    pub fn from_value(mut value: Value) -> serde_json::Result<Self> {
+        let result = value
+            .as_object_mut()
+            .and_then(|object| object.shift_remove("result"));
+        let mut response: Self = serde_json::from_value(value)?;
+        response.result = result.filter(|value| !value.is_null());
+        Ok(response)
+    }
+
     pub fn ok(request: &RpcRequest, result: Value) -> Self {
         Self {
             req_id: non_null(request.req_id.as_ref())
@@ -254,7 +266,7 @@ impl<'de> Deserialize<'de> for ServerFrame {
         {
             if matches!(frame_type.as_str(), "event" | "error") {
                 if let Some(event) = object.shift_remove("event") {
-                    let event = serde_json::from_value(event).map_err(D::Error::custom)?;
+                    let event = WireEvent::try_from(event).map_err(D::Error::custom)?;
                     return Ok(if frame_type == "error" {
                         Self::Error { event }
                     } else {
@@ -287,17 +299,17 @@ impl<'de> Deserialize<'de> for ServerFrame {
                 }),
             );
             return Ok(Self::Response {
-                response: serde_json::from_value(Value::Object(object))
+                response: RpcResponse::from_value(Value::Object(object))
                     .map_err(D::Error::custom)?,
             });
         }
         if object.get("event").and_then(Value::as_str).is_some() {
             return Ok(Self::Event {
-                event: serde_json::from_value(Value::Object(object)).map_err(D::Error::custom)?,
+                event: WireEvent::try_from(Value::Object(object)).map_err(D::Error::custom)?,
             });
         }
         Ok(Self::Response {
-            response: serde_json::from_value(Value::Object(object)).map_err(D::Error::custom)?,
+            response: RpcResponse::from_value(Value::Object(object)).map_err(D::Error::custom)?,
         })
     }
 }
@@ -322,16 +334,41 @@ impl Serialize for WireEvent {
     where
         S: Serializer,
     {
-        let mut object = self.extra.clone();
+        self.flat_object(self.extra.clone(), |object| {
+            if let Value::Object(payload) = &self.payload {
+                for (key, value) in payload {
+                    object.insert(key.clone(), value.clone());
+                }
+            } else {
+                object.insert("payload".into(), self.payload.clone());
+            }
+        })
+        .serialize(serializer)
+    }
+}
+
+impl WireEvent {
+    /// Move potentially large replay bodies directly into the attachment
+    /// response. Use exactly the same order and precedence as live events.
+    pub fn into_value(mut self) -> Value {
+        let payload = self.payload.take();
+        let extra = std::mem::take(&mut self.extra);
+        self.flat_object(extra, |object| match payload {
+            Value::Object(fields) => object.extend(fields),
+            other => {
+                object.insert("payload".into(), other);
+            }
+        })
+    }
+
+    fn flat_object(
+        &self,
+        mut object: Map<String, Value>,
+        add_payload: impl FnOnce(&mut Map<String, Value>),
+    ) -> Value {
         object.insert("session".into(), Value::String(self.session_id.clone()));
         object.insert("event".into(), Value::String(self.event.clone()));
-        if let Value::Object(payload) = &self.payload {
-            for (key, value) in payload {
-                object.insert(key.clone(), value.clone());
-            }
-        } else {
-            object.insert("payload".into(), self.payload.clone());
-        }
+        add_payload(&mut object);
         if let Some(id) = &self.server_event_id {
             object.insert("event_id".into(), Value::String(id.clone()));
         }
@@ -353,7 +390,7 @@ impl Serialize for WireEvent {
         if let Some(handle) = &self.handle {
             object.insert("handle".into(), Value::String(handle.clone()));
         }
-        Value::Object(object).serialize(serializer)
+        Value::Object(object)
     }
 }
 
@@ -362,8 +399,16 @@ impl<'de> Deserialize<'de> for WireEvent {
     where
         D: Deserializer<'de>,
     {
-        let Value::Object(mut object) = Value::deserialize(deserializer)? else {
-            return Err(D::Error::custom("wire event must be a JSON object"));
+        Self::try_from(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+impl TryFrom<Value> for WireEvent {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        let Value::Object(mut object) = value else {
+            return Err("wire event must be a JSON object");
         };
         let session_id = object
             .shift_remove("session")
@@ -373,7 +418,7 @@ impl<'de> Deserialize<'de> for WireEvent {
         let event = object
             .shift_remove("event")
             .and_then(|value| value.as_str().map(str::to_owned))
-            .ok_or_else(|| D::Error::custom("wire event has no event"))?;
+            .ok_or("wire event has no event")?;
         let server_event_id = object
             .shift_remove("event_id")
             .or_else(|| object.shift_remove("server_event_id"))
@@ -402,12 +447,10 @@ impl<'de> Deserialize<'de> for WireEvent {
         let handle = object
             .shift_remove("handle")
             .and_then(|value| value.as_str().map(str::to_owned));
-        let extra = if has_explicit_payload {
-            object.clone()
-        } else {
-            Map::new()
+        let (payload, extra) = match explicit_payload {
+            Some(payload) => (payload, object),
+            None => (Value::Object(object), Map::new()),
         };
-        let payload = explicit_payload.unwrap_or_else(|| Value::Object(object));
         Ok(Self {
             session_id,
             server_event_id,
@@ -1125,6 +1168,67 @@ mod tests {
         assert_eq!(encoded["session"], "s1");
         assert_eq!(encoded["text"], "hello");
         assert!(encoded.get("params").is_none());
+    }
+
+    #[test]
+    fn parsed_reply_keeps_owned_history_and_derived_envelope_rules() {
+        let reply = serde_json::json!({
+            "req_id": 41, "id": "legacy", "unknown": [2],
+            "result": {"replay": [{"text": "a".repeat(8192)}]}
+        });
+        let ptr = reply["result"]["replay"].as_array().unwrap().as_ptr();
+        let expected = serde_json::from_value::<RpcResponse>(reply.clone()).unwrap();
+        let actual = RpcResponse::from_value(reply).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.result.unwrap()["replay"]
+                .as_array()
+                .unwrap()
+                .as_ptr(),
+            ptr
+        );
+        for source in [
+            serde_json::json!({}),
+            serde_json::json!({"result": null}),
+            serde_json::json!({"result": false, "extra": 7}),
+            serde_json::json!({"error":{"code":"denied","message":"no"}}),
+            serde_json::json!({"result": [1], "error":{"code":"busy","message":"wait"}}),
+            serde_json::json!({"result": {"ok": true}, "error": 2}),
+            serde_json::json!(["bad"]),
+        ] {
+            let derived = serde_json::from_value::<RpcResponse>(source.clone());
+            assert_eq!(
+                RpcResponse::from_value(source).map_err(|e| e.to_string()),
+                derived.map_err(|e| e.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn consuming_wire_values_preserves_nested_and_flat_payload_ownership() {
+        for explicit in [false, true] {
+            let mut source = serde_json::json!({
+                "event":"text", "session_id":"fixture", "turn_id":"t", "other":[1],
+            });
+            if explicit {
+                source["payload"] = serde_json::json!({"parts":["fragment"]});
+            }
+            let ptr = source["other"].as_array().unwrap().as_ptr();
+            let wire = WireEvent::try_from(source).unwrap();
+            let fields = if explicit {
+                &wire.extra
+            } else {
+                wire.payload.as_object().unwrap()
+            };
+            assert_eq!(fields["other"].as_array().unwrap().as_ptr(), ptr);
+            assert_eq!(wire.turn_id.as_deref(), Some("t"));
+            assert_eq!(wire.payload.get("turn_id").is_none(), explicit);
+            if explicit {
+                assert_eq!(wire.payload["parts"][0], "fragment");
+            }
+        }
+        assert!(WireEvent::try_from(serde_json::json!(null)).is_err());
+        assert!(WireEvent::try_from(serde_json::json!({"event":5})).is_err());
     }
 
     #[test]

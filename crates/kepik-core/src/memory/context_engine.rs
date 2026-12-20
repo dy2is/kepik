@@ -761,6 +761,17 @@ impl Projection {
         &mut self.tail
     }
 
+    pub(super) fn prefix_messages(&self) -> &[ContextMessage] {
+        self.prefix.messages()
+    }
+
+    pub(super) fn rendered_tail(&self) -> impl Iterator<Item = ContextMessage> + '_ {
+        self.tail
+            .render()
+            .into_iter()
+            .chain(self.active_instruction.iter().cloned())
+    }
+
     pub fn static_prefix_len(&self) -> usize {
         self.prefix.messages().len()
     }
@@ -779,10 +790,7 @@ impl Projection {
         if let Some(evidence) = &self.evidence {
             view.push(evidence.clone());
         }
-        view.extend(self.tail.render());
-        if let Some(active) = &self.active_instruction {
-            view.push(active.clone());
-        }
+        view.extend(self.rendered_tail());
         view
     }
 }
@@ -826,25 +834,27 @@ impl PrefixStabilityTracker {
     }
 
     pub fn observe(&mut self, view: &[ContextMessage]) -> PrefixStability {
-        let current: Vec<String> = view
-            .iter()
-            .map(|message| prefix_message_hash(&message.text))
-            .collect();
+        self.observe_texts(view.iter().map(|message| message.text.as_str()))
+    }
+
+    pub(super) fn observe_texts<'a>(
+        &mut self,
+        texts: impl Iterator<Item = &'a str>,
+    ) -> PrefixStability {
+        let mut current = Vec::with_capacity(texts.size_hint().0);
         let mut stable = 0;
-        while stable < current.len()
-            && stable < self.prev_hashes.len()
-            && current[stable] == self.prev_hashes[stable]
-        {
-            stable += 1;
+        let mut total_chars = 0;
+        let mut prefix_chars = 0;
+        for text in texts {
+            let hash = prefix_message_hash(text);
+            let chars = text.chars().count();
+            if stable == current.len() && self.prev_hashes.get(stable) == Some(&hash) {
+                stable += 1;
+                prefix_chars += chars;
+            }
+            total_chars += chars;
+            current.push(hash);
         }
-        let prefix_chars: usize = view[..stable]
-            .iter()
-            .map(|message| message.text.chars().count())
-            .sum();
-        let total_chars: usize = view
-            .iter()
-            .map(|message| message.text.chars().count())
-            .sum();
         let prefix_ratio = if total_chars == 0 {
             0.0
         } else {
@@ -853,7 +863,7 @@ impl PrefixStabilityTracker {
         self.prev_hashes = current;
         PrefixStability {
             messages: stable,
-            total_messages: view.len(),
+            total_messages: self.prev_hashes.len(),
             prefix_chars,
             prefix_ratio,
         }
@@ -1373,6 +1383,19 @@ mod tier0_tests {
             ),
             (1, 2, 1, 0.125)
         );
+    }
+
+    #[test]
+    fn prefix_count_stops_at_the_first_difference_even_if_the_tail_matches() {
+        let mut tracker = PrefixStabilityTracker::new();
+        tracker.observe_texts(["🦔é", "old", "tail"].into_iter());
+        let changed = tracker.observe_texts(["🦔é", "x", "tail"].into_iter());
+        assert_eq!((changed.messages, changed.prefix_chars), (1, 2));
+        assert_eq!(changed.total_messages, 3);
+        assert_eq!(changed.prefix_ratio, 0.286);
+        let shorter = tracker.observe_texts(["🦔é", "x"].into_iter());
+        assert_eq!((shorter.messages, shorter.prefix_chars), (2, 3));
+        assert_eq!(shorter.prefix_ratio, 1.0);
     }
 
     #[test]

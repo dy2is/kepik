@@ -3342,7 +3342,7 @@ fn durable_tail_hides_spool_records_from_replay_and_preserves_live_identity() {
     assert_eq!(tail[0].server_event_id.as_deref(), Some("e_s1_9"));
     assert_eq!(tail[0].identity_key(), "event:e_s1_9");
     for replayed in [false, true] {
-        let replay = journal_replay("s1", &events, None, &Default::default(), replayed);
+        let replay = journal_replay("s1", events.clone(), None, &Default::default(), replayed);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].event, "turn_start");
         assert_eq!(replay[0].journal_n, Some(1));

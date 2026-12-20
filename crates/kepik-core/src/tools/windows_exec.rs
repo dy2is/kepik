@@ -173,7 +173,7 @@ pub(super) fn trusted_status() -> SandboxStatus {
 
 enum PlanKind {
     IsolatedMxc {
-        request: ContainerRequest,
+        request: Box<ContainerRequest>,
         profile: Arc<tempfile::TempDir>,
     },
     TrustedHost {
@@ -854,7 +854,10 @@ pub(super) fn plan(
     Ok(Plan {
         machine: machine.cloned(),
         root: pinned,
-        kind: PlanKind::IsolatedMxc { request, profile },
+        kind: PlanKind::IsolatedMxc {
+            request: Box::new(request),
+            profile,
+        },
     })
 }
 
@@ -1027,7 +1030,7 @@ type Shared = Arc<Mutex<MxcProcess>>;
 enum ChildInner {
     Mxc(Shared),
     Trusted {
-        child: tokio::process::Child,
+        child: Box<tokio::process::Child>,
         job: Arc<JobObject>,
     },
 }
@@ -1089,7 +1092,7 @@ fn spawn_trusted_host(
     Ok((
         Child {
             inner: ChildInner::Trusted {
-                child,
+                child: Box::new(child),
                 job: job.clone(),
             },
             stdout,
@@ -1106,7 +1109,7 @@ pub(super) fn command_for_plan(plan: &Plan) -> io::Result<(Child, ProcessTreeGua
     let root = plan.root.try_clone()?;
     match &plan.kind {
         PlanKind::IsolatedMxc { request, profile } => {
-            let mut process = v1::spawn(request.clone(), Default::default())
+            let mut process = v1::spawn(request.as_ref().clone(), Default::default())
                 .map_err(|e| format_mxc_launch_error(&e.code, &format!("{e:?}")))?;
             drop(process.take_stdin());
             let stdout = process.take_stdout().map(pipe);

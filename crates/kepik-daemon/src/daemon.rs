@@ -2014,7 +2014,6 @@ impl Daemon {
         // the SAME journal prefix (`events`, refreshed above), so a client can
         // never receive a context fact that its replay prefix contradicts.
         let unverified = unverified_mutation_result_sequences(events);
-        let replay = journal_replay(session_id, events, since_event_n, &unverified, false);
         let context = current_context_projection(events);
         self.remember_conversation(
             SessionSummary {
@@ -2064,6 +2063,17 @@ impl Daemon {
             .rev()
             .find(|event| event.kind() == Some("meta") && event.get("model").is_some())
             .and_then(|event| event.n());
+        let plan = kepik_core::tools::plan::project_plan_snapshot(events);
+        let attach_revision = events.len() as u64;
+        // All projections above share this read-only prefix. Its payloads can
+        // now move directly into the response without another transcript copy.
+        let replay = journal_replay(
+            session_id,
+            journal.into_events(),
+            since_event_n,
+            &unverified,
+            false,
+        );
         let snapshot = SessionSnapshot {
             session: SessionSummary {
                 running: running_now,
@@ -2075,14 +2085,14 @@ impl Daemon {
             pending_gates,
             attached_clients,
             live_tail,
-            attach_revision: events.len() as u64,
+            attach_revision,
             recovery: serde_json::to_value(recovery).ok(),
             context,
         };
+        let model = snapshot.session.model.clone();
         let mut result = attach_result(
-            &snapshot,
-            self.composer_metadata(&snapshot.session.model, model_revision)
-                .as_ref(),
+            snapshot,
+            self.composer_metadata(&model, model_revision).as_ref(),
         );
         let reasoning = self.reasoning_state(session_id, &meta);
         if let Some(composer) = result.get_mut("composer").and_then(Value::as_object_mut) {
@@ -2102,7 +2112,6 @@ impl Daemon {
         {
             result["custom_provider_id"] = json!(provider);
         }
-        let plan = kepik_core::tools::plan::project_plan_snapshot(events);
         if self.config.session_tools || !plan.is_empty() {
             result["todo"] = json!(plan.items);
             result["working_notes"] = json!(plan.notes);
@@ -2617,7 +2626,13 @@ impl Daemon {
         journal.refresh()?;
         let prefix = journal.events();
         let unverified = unverified_mutation_result_sequences(prefix);
-        let events = journal_replay(&session_id, prefix, since_event_n, &unverified, true);
+        let events = journal_replay(
+            &session_id,
+            journal.into_events(),
+            since_event_n,
+            &unverified,
+            true,
+        );
         let cursor = events
             .iter()
             .filter_map(|event| event.journal_n)
@@ -4851,22 +4866,26 @@ impl Daemon {
         if selected.is_some() && deepthink_controller_active {
             return Err(invalid("Direct providers require the standard chat loop."));
         }
+        #[cfg(test)]
+        let fixture = self
+            .native_responses_fixture
+            .as_deref()
+            .filter(|_| selected.is_none());
+        // Construct the transport for this turn only. Preparing the default
+        // client as well would load a second trust store for every direct turn.
+        let make_client = || {
+            selected.unwrap_or_else(|| ProviderClient::new(&endpoint.base_url, &endpoint.api_key))
+        };
         let engine = if self.config.folderless {
-            Engine::folderless_chat(
-                &self.config.kepik_home,
-                session_id,
-                ProviderClient::new(&endpoint.base_url, &endpoint.api_key),
-                &model,
-            )
+            Engine::folderless_chat(&self.config.kepik_home, session_id, make_client(), &model)
         } else if deepthink_controller_active || text_only {
             // The controller path never enters the workspace tool loop, so the
             // engine keeps the default rejecting host and EffectsScope::None.
-            Engine::new_with_workspace_spine(
+            Engine::new_with_workspace_and_provider_spine(
                 &self.config.kepik_home,
                 session_id,
                 turn_workspace()?,
-                &endpoint.base_url,
-                &endpoint.api_key,
+                make_client(),
                 &model,
                 self.config.context_spine,
             )
@@ -4885,12 +4904,11 @@ impl Daemon {
             if effective_posture == EffectsPosture::Staged {
                 staged_broker = Some(scoped_host.approvals());
             }
-            Engine::new_with_scoped_tool_host_and_steering_spine(
+            Engine::new_with_provider_and_scoped_host(
                 &self.config.kepik_home,
                 session_id,
                 root.path(),
-                &endpoint.base_url,
-                &endpoint.api_key,
+                make_client,
                 &model,
                 Box::new(scoped_host),
                 effective_scope,
@@ -4904,32 +4922,31 @@ impl Daemon {
             )?));
             let tool_host =
                 self.build_read_only_slice_host(tool_journal, workspace()?, session_id)?;
-            Engine::new_with_tool_host_spine(
+            Engine::new_with_provider_and_scoped_host(
                 &self.config.kepik_home,
                 session_id,
                 workspace()?,
-                &endpoint.base_url,
-                &endpoint.api_key,
+                make_client,
                 &model,
-                tool_host,
+                Box::new(tool_host),
+                EffectsScope::None,
                 kepik_core::steering::SteeringQueue::default(),
                 self.config.context_spine,
             )
         } else {
             let workspace = workspace()?;
             let plain_chat = || {
-                Engine::new_with_workspace_spine(
+                Engine::new_with_workspace_and_provider_spine(
                     &self.config.kepik_home,
                     session_id,
                     workspace,
-                    &endpoint.base_url,
-                    &endpoint.api_key,
+                    make_client(),
                     &model,
                     self.config.context_spine,
                 )
             };
             #[cfg(test)]
-            let plain_chat = || match self.native_responses_fixture.as_deref() {
+            let plain_chat = || match fixture {
                 Some(fixture) => {
                     let client = ProviderClient::with_direct_protocol(
                         &endpoint.base_url,
@@ -4958,11 +4975,7 @@ impl Daemon {
             }
         })?
         .with_session_effort(meta.get("reasoning_effort").and_then(Value::as_str))
-        .with_step_cap(self.settings.steps());
-        let engine = match selected {
-            Some(client) => engine.with_session_provider(client),
-            None => engine,
-        }
+        .with_step_cap(self.settings.steps())
         // Wire the model's context window from the active settings provider
         // catalog (custom provider / preset), then the default `/v1/models`
         // catalog, then the conservative well-known fallback so `provider_request`

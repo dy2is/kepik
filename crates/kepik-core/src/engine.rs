@@ -278,11 +278,7 @@ pub fn session_effort(
 /// Discrete effort the main chat request would plan for `model` under the
 /// process policy. This does not validate request readiness or send anything.
 pub fn planned_main_request_effort(model: &str) -> Option<&'static str> {
-    // The production engine uses ProviderClient::new (no explicit protocol
-    // override). Reuse its protocol lookup without loading an endpoint or key.
-    static ROUTE_LOOKUP: std::sync::LazyLock<ProviderClient> =
-        std::sync::LazyLock::new(|| ProviderClient::new("", ""));
-    match request_reasoning_from_env(model, ROUTE_LOOKUP.resolved_protocol(model).ok())? {
+    match request_reasoning_from_env(model, ProviderClient::default_protocol(model).ok())? {
         ReasoningConfig::Effort(level) => Some(level.wire_name()),
         ReasoningConfig::BudgetTokens(_) => None,
     }
@@ -1672,6 +1668,32 @@ impl Engine {
         steering: SteeringQueue,
         use_spine: bool,
     ) -> Result<Self, EngineError> {
+        Self::new_with_provider_and_scoped_host(
+            kepik_home,
+            session_id,
+            workspace,
+            || ProviderClient::new(base_url, api_key),
+            model,
+            tool_host,
+            effects_scope,
+            steering,
+            use_spine,
+        )
+    }
+
+    /// Build the selected provider exactly once after validating the journal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_provider_and_scoped_host(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        workspace: impl AsRef<Path>,
+        make_client: impl FnOnce() -> ProviderClient,
+        model: &str,
+        tool_host: Box<dyn ToolHost>,
+        effects_scope: EffectsScope,
+        steering: SteeringQueue,
+        use_spine: bool,
+    ) -> Result<Self, EngineError> {
         let effective_scope =
             intersect_effects_scope(effects_scope, tool_host.advertises_effects());
         let journal = Journal::new(&kepik_home, session_id)?;
@@ -1680,7 +1702,7 @@ impl Engine {
                 io::Error::other("A chat without a project cannot use a workspace host.").into(),
             );
         }
-        let client = ProviderClient::new(base_url, api_key);
+        let client = make_client();
         let fs = match tool_host.project_workspace() {
             Some(files) => files.clone(),
             None => FsTool::new(&workspace)?,

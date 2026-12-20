@@ -812,13 +812,13 @@ pub(crate) fn public_summary(session_id: &str, event: &JournalEvent) -> Option<W
 /// `unverified` was computed against the entire prefix before applying `since`.
 pub(crate) fn journal_replay(
     session_id: &str,
-    events: &[JournalEvent],
+    events: impl IntoIterator<Item = JournalEvent>,
     since: Option<u64>,
     unverified: &BTreeSet<u64>,
     replayed: bool,
 ) -> Vec<WireEvent> {
     events
-        .iter()
+        .into_iter()
         .filter_map(|event| {
             let n = event.n()?;
             if since.is_some_and(|since| n <= since) {
@@ -826,7 +826,7 @@ pub(crate) fn journal_replay(
             }
             let kind = event.kind()?;
             if kind == "stream_thinking" {
-                let mut frame = public_summary(session_id, event)?;
+                let mut frame = public_summary(session_id, &event)?;
                 if replayed {
                     frame.payload["replayed"] = Value::Bool(true);
                 }
@@ -841,12 +841,9 @@ pub(crate) fn journal_replay(
             {
                 return None;
             }
-            let mut payload: Map<_, _> = event
-                .fields
-                .iter()
-                .filter(|(key, _)| !matches!(key.as_str(), "n" | "ts" | "kind"))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
+            let kind = kind.to_owned();
+            let mut payload = event.fields;
+            payload.retain(|key, _| !matches!(key.as_str(), "n" | "ts" | "kind"));
             if kind == "assistant" {
                 payload.remove("thinking");
                 payload.remove("thinking_signature");
@@ -927,29 +924,35 @@ pub(crate) fn with_composer(mut payload: Value, composer: Option<&ComposerMetada
 }
 
 pub(crate) fn attach_result(
-    snapshot: &SessionSnapshot,
+    snapshot: SessionSnapshot,
     composer: Option<&ComposerMetadata<'_>>,
 ) -> Value {
-    with_composer(
-        json!({
-            "attached": true,
-            "running": snapshot.session.running,
-            "recovery_required": snapshot.recovery_required,
-            "recovery": snapshot.recovery,
-            "model": snapshot.session.model,
-            "view_only": snapshot.session.view_only,
-            "owner": snapshot.session.owner,
-            "session": snapshot.session,
-            "replay": snapshot.replay,
-            "live_tail": snapshot.live_tail,
-            "queue": snapshot.queue,
-            "pending_gates": snapshot.pending_gates,
-            "attached_clients": snapshot.attached_clients,
-            "attach_revision": snapshot.attach_revision,
-            "context": snapshot.context,
-        }),
-        composer,
-    )
+    // Keep the wire order, but move the large arrays into the response.
+    // json! would serialize their contents into a second owned tree.
+    let mut result = json!({
+        "attached": true,
+        "running": snapshot.session.running,
+        "recovery_required": snapshot.recovery_required,
+        "recovery": snapshot.recovery,
+        "model": snapshot.session.model,
+        "view_only": snapshot.session.view_only,
+        "owner": snapshot.session.owner,
+        "session": snapshot.session,
+        "replay": null,
+        "live_tail": null,
+        "queue": null,
+        "pending_gates": null,
+        "attached_clients": snapshot.attached_clients,
+        "attach_revision": snapshot.attach_revision,
+        "context": snapshot.context,
+    });
+    let events =
+        |rows: Vec<WireEvent>| Value::Array(rows.into_iter().map(WireEvent::into_value).collect());
+    result["replay"] = events(snapshot.replay);
+    result["live_tail"] = events(snapshot.live_tail);
+    result["queue"] = Value::Array(snapshot.queue);
+    result["pending_gates"] = Value::Array(snapshot.pending_gates);
+    with_composer(result, composer)
 }
 
 /// Canonical wire event name emitted when a sub-agent territory lease is
@@ -1766,6 +1769,50 @@ pub(crate) fn wire_to_deepthink_event(wire: &WireEvent) -> io::Result<Option<Dee
 mod tests {
     use super::*;
 
+    #[test]
+    fn attach_moves_replay_bodies_without_changing_flat_wire_order() {
+        let mut snapshot: SessionSnapshot = serde_json::from_value(json!({
+            "session": {"session_id":"fixture", "cwd":"/sample", "title":"Test", "model":"offline",
+                        "view_only":false, "running":false, "last_event_n":2},
+            "replay":[], "queue":[1], "pending_gates":[2], "attach_revision":2,
+        }))
+        .unwrap();
+        let event = JournalEvent {
+            fields: json!({
+                "n":1, "ts":4, "kind":"assistant", "turn_id":"turn",
+                "text":"a".repeat(8192), "journal_n":99, "meta":{"mixed":[1,true]}
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        };
+        let address = event.fields["text"].as_str().unwrap().as_ptr();
+        let mut row = journal_replay("fixture", [event], None, &BTreeSet::new(), false)
+            .pop()
+            .unwrap();
+        assert_eq!(row.payload["text"].as_str().unwrap().as_ptr(), address);
+        assert!(row.payload.get("ts").is_none());
+        assert!(row.payload.get("kind").is_none());
+        assert!(row.payload.get("n").is_none());
+        row.extra.insert("extra".into(), json!("field"));
+        snapshot.replay.push(row);
+        snapshot
+            .live_tail
+            .push(WireEvent::live("fixture", 2, "text", json!("tail")));
+        let replay = serde_json::to_string(&snapshot.replay).unwrap();
+        let tail = serde_json::to_string(&snapshot.live_tail).unwrap();
+        let result = attach_result(snapshot, None);
+        assert_eq!(
+            result["replay"][0]["text"].as_str().unwrap().as_ptr(),
+            address
+        );
+        assert_eq!(result["replay"].to_string(), replay);
+        assert_eq!(result["live_tail"].to_string(), tail);
+        assert_eq!(result["replay"][0]["journal_n"], 1);
+        assert_eq!(result["queue"], json!([1]));
+        assert_eq!(result["pending_gates"], json!([2]));
+    }
+
     /// H1 (engine observation layer): `event_to_wire` grows the `TurnPhase`
     /// match exhaustively, and every variant either maps or drops explicitly.
     /// The wire vocabulary stays frozen at the three legacy names the shipped
@@ -1853,7 +1900,7 @@ mod tests {
             for replayed in [false, true] {
                 // Assert on serialized frames. Nested spool fields can
                 // otherwise overwrite the event name during serialization.
-                let frames = json!(journal_replay("s", &rows, None, &checked, replayed));
+                let frames = json!(journal_replay("s", rows.clone(), None, &checked, replayed));
                 let frames = frames.as_array().unwrap();
                 assert_eq!(frames.len(), if closed { 4 } else { 3 });
                 assert_eq!(frames[1]["event"], "action");
@@ -1861,7 +1908,7 @@ mod tests {
                 assert_eq!(frames[2]["event"], "tool_result");
                 assert_eq!(frames[2]["status"], "failed");
                 assert_eq!(frames[2]["text"], "file missing");
-                let suffix = journal_replay("s", &rows, Some(2), &checked, replayed);
+                let suffix = journal_replay("s", rows.clone(), Some(2), &checked, replayed);
                 assert_eq!(json!(suffix), json!(&frames[2..]));
             }
         }
@@ -1886,7 +1933,7 @@ mod tests {
                 json!({"n":3,"kind":"assistant","text":"answer","thinking":"hidden","thinking_signature":"hidden"}),
             ),
         ];
-        let replay = journal_replay("s", &rows, None, &Default::default(), false);
+        let replay = journal_replay("s", rows.clone(), None, &Default::default(), false);
         let live = durable_live_tail("s", &rows, &Default::default());
         assert_eq!(live.len(), 1);
         assert_eq!(live[0], replay[1]);
@@ -2015,7 +2062,7 @@ mod tests {
             .unwrap()
             .clone(),
         };
-        let replay = journal_replay("s", &[row], None, &BTreeSet::new(), true);
+        let replay = journal_replay("s", [row], None, &BTreeSet::new(), true);
         assert_eq!(live.server_event_id, replay[0].server_event_id);
         assert!(
             live.journal_n.is_none(),

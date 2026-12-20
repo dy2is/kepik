@@ -21,6 +21,7 @@ pub use discovery::{CatalogSource, DiscoveredModels};
 mod native_catalog;
 mod plan;
 mod retry_after;
+mod sse;
 mod stateless;
 mod validation;
 pub use retry_after::RetryAfter;
@@ -1003,7 +1004,7 @@ impl ProviderClient {
             return Err(format!(
                 "API error status {}: {}",
                 status,
-                summarize_error_body(&response.text().await.unwrap_or_default())
+                diagnostic_body(response).await
             )
             .into());
         }
@@ -1047,11 +1048,10 @@ impl ProviderClient {
         let response = request.send().await.map_err(ProviderError::transport)?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             return Err(ProviderError::Http {
                 retry_after: None,
                 status: status.as_u16(),
-                body: summarize_error_body(&body),
+                body: diagnostic_body(response).await,
             });
         }
         if response
@@ -1110,7 +1110,7 @@ impl ProviderClient {
     }
 
     /// Resolve the unpinned route before the daemon selects a tool host.
-    fn default_protocol(model: &str) -> Result<ProviderProtocol, ProviderError> {
+    pub fn default_protocol(model: &str) -> Result<ProviderProtocol, ProviderError> {
         let from_env = std::env::var("KEPIK_PROTOCOL").ok().map(|value| {
             match value.trim().to_ascii_lowercase().as_str() {
                 "anthropic" => Ok(ProviderProtocol::Anthropic),
@@ -2213,8 +2213,7 @@ impl ProviderClient {
 
 #[derive(Default)]
 struct SseDecoder {
-    buffer: Vec<u8>,
-    data_lines: Vec<String>,
+    frames: sse::Frames,
     assembler: OpenAiAssembler,
     finish_reason: Option<FinishReason>,
     saw_error: bool,
@@ -2252,8 +2251,7 @@ enum AnthropicTerminal {
 
 #[derive(Default)]
 struct AnthropicSseDecoder {
-    buffer: Vec<u8>,
-    data_lines: Vec<String>,
+    frames: sse::Frames,
     tools: BTreeMap<usize, ToolAccumulator>,
     pending_tools: Vec<ToolCall>,
     finish_reason: Option<FinishReason>,
@@ -2268,39 +2266,15 @@ impl AnthropicSseDecoder {
         std::mem::take(&mut self.activity)
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
         if self.terminal.is_some() {
             return Ok(Vec::new());
         }
-        self.buffer.extend_from_slice(bytes);
         let mut output = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.buffer.drain(..=position).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                self.flush(&mut output)?;
-                if self.terminal.is_some() {
-                    // Frames after the first terminal are outside this message,
-                    // even when they share the same transport chunk.
-                    self.buffer.clear();
-                    break;
-                }
-            } else if line.starts_with(b"data:") {
-                self.activity = true;
-                self.data_lines.push(
-                    String::from_utf8(line[5..].to_vec())
-                        .map_err(|error| error.to_string())?
-                        .trim_start()
-                        .to_owned(),
-                );
-            } else if !line.starts_with(b":") {
-                // `event:` and other framing lines still count as activity
-                // (Python resets the deadline on any non-comment line).
-                // `:` comment keepalives never extend the deadline.
-                self.activity = true;
+        while let Some(data) = self.frames.next(&mut bytes, &mut self.activity)? {
+            self.consume_data(&data, &mut output)?;
+            if self.terminal.is_some() {
+                break;
             }
         }
         Ok(output)
@@ -2310,19 +2284,10 @@ impl AnthropicSseDecoder {
         if self.terminal.is_some() {
             return Ok(Vec::new());
         }
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            if line.starts_with(b"data:") {
-                self.data_lines.push(
-                    String::from_utf8(line[5..].to_vec())
-                        .map_err(|error| error.to_string())?
-                        .trim_start()
-                        .to_owned(),
-                );
-            }
-        }
         let mut output = Vec::new();
-        self.flush(&mut output)?;
+        if let Some(data) = self.frames.finish()? {
+            self.consume_data(&data, &mut output)?;
+        }
         Ok(output)
     }
 
@@ -2350,14 +2315,10 @@ impl AnthropicSseDecoder {
         }
     }
 
-    fn flush(&mut self, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
-        if self.data_lines.is_empty() {
-            return Ok(());
-        }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
+    fn consume_data(&mut self, data: &str, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
         // P6/D3: `data: ping` and other non-JSON frames are non-terminal —
         // Python `except json.JSONDecodeError: continue`.
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
             return Ok(());
         };
         match value["type"].as_str().unwrap_or_default() {
@@ -2529,24 +2490,14 @@ impl AnthropicSseDecoder {
 }
 
 impl SseDecoder {
-    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
         if self.complete {
             return Ok(Vec::new());
         }
-        self.buffer.extend_from_slice(bytes);
         let mut output = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.buffer.drain(..=position).collect::<Vec<_>>();
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.consume_line(&line, &mut output)?;
+        while let Some(data) = self.frames.next(&mut bytes, &mut self.activity)? {
+            self.consume_data(&data, &mut output)?;
             if self.complete {
-                // The rest of this chunk is outside the completed response.
-                self.buffer.clear();
                 break;
             }
         }
@@ -2558,41 +2509,13 @@ impl SseDecoder {
             return Ok(Vec::new());
         }
         let mut output = Vec::new();
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.consume_line(&line, &mut output)?;
+        if let Some(data) = self.frames.finish()? {
+            self.consume_data(&data, &mut output)?;
         }
-        self.flush_data(&mut output)?;
         Ok(output)
     }
 
-    fn consume_line(&mut self, line: &[u8], output: &mut Vec<ProviderEvent>) -> Result<(), String> {
-        if line.is_empty() {
-            self.flush_data(output)?;
-            return Ok(());
-        }
-        // SSE comment lines (`: keepalive`) are keepalives, not content. Python
-        // `_lines_with_stall` forwards them but never lets them extend the
-        // content deadline (P0: a wedged upstream that politely pings forever
-        // must still stall). `event:`/`id:`/`data:` framing lines DO count.
-        if line.starts_with(b":") {
-            return Ok(());
-        }
-        // Any other non-comment line is activity, even `event:` framing lines
-        // this decoder otherwise ignores.
-        self.activity = true;
-        if line.starts_with(b"data:") {
-            let data = String::from_utf8(line[5..].to_vec()).map_err(|error| error.to_string())?;
-            self.data_lines.push(data.trim_start().to_owned());
-        }
-        Ok(())
-    }
-
-    fn flush_data(&mut self, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
-        if self.data_lines.is_empty() {
-            return Ok(());
-        }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
+    fn consume_data(&mut self, data: &str, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
         if data == "[DONE]" {
             if self.saw_error {
                 return Ok(());
@@ -2636,7 +2559,7 @@ impl SseDecoder {
         }
         // P6: non-JSON `data:` lines are framing noise, never terminal
         // (Python `except json.JSONDecodeError: continue`).
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
             self.had_candidate = true;
             return Ok(());
         };
@@ -2841,8 +2764,7 @@ fn finish_tools_events(tools: &mut BTreeMap<usize, ToolAccumulator>) -> Vec<Prov
 
 #[derive(Default)]
 struct GeminiSseDecoder {
-    buffer: Vec<u8>,
-    data_lines: Vec<String>,
+    frames: sse::Frames,
     /// Function calls seen so far. Gemini may spread `functionCall` parts over
     /// several chunks, and a truncated stream must never hand an executable
     /// call to the engine: calls stay private until the chunk that carries the
@@ -2866,8 +2788,7 @@ impl GeminiSseDecoder {
 #[derive(Default)]
 struct ResponsesSseDecoder {
     replay: Option<ResponseHistory>,
-    buffer: Vec<u8>,
-    data_lines: Vec<String>,
+    frames: sse::Frames,
     complete: bool,
     failure: Option<ResponsesFailure>,
     output_visible: bool,
@@ -2895,31 +2816,12 @@ impl ResponsesSseDecoder {
         std::mem::take(&mut self.activity)
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
-        self.buffer.extend_from_slice(bytes);
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
         let mut output = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.buffer.drain(..=position).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                self.flush(&mut output)?;
-                if self.complete || self.failure.is_some() {
-                    break;
-                }
-            } else if line.starts_with(b"data:") {
-                self.activity = true;
-                self.data_lines.push(
-                    String::from_utf8(line[5..].to_vec())
-                        .map_err(|error| error.to_string())?
-                        .trim_start()
-                        .to_owned(),
-                );
-            } else if !line.starts_with(b":") {
-                // `:` comment keepalives never extend the content deadline.
-                self.activity = true;
+        while let Some(data) = self.frames.next(&mut bytes, &mut self.activity)? {
+            self.consume_data(&data, &mut output)?;
+            if self.complete || self.failure.is_some() {
+                break;
             }
         }
         Ok(output)
@@ -2929,19 +2831,10 @@ impl ResponsesSseDecoder {
         if self.complete || self.failure.is_some() {
             return Ok(Vec::new());
         }
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            if line.starts_with(b"data:") {
-                self.data_lines.push(
-                    String::from_utf8(line[5..].to_vec())
-                        .map_err(|error| error.to_string())?
-                        .trim_start()
-                        .to_owned(),
-                );
-            }
-        }
         let mut output = Vec::new();
-        self.flush(&mut output)?;
+        if let Some(data) = self.frames.finish()? {
+            self.consume_data(&data, &mut output)?;
+        }
         Ok(output)
     }
 
@@ -2995,16 +2888,12 @@ impl ResponsesSseDecoder {
         Some(text)
     }
 
-    fn flush(&mut self, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
-        if self.data_lines.is_empty() {
-            return Ok(());
-        }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
+    fn consume_data(&mut self, data: &str, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
         if self.complete || self.failure.is_some() {
             return Ok(());
         }
         // P6: non-JSON `data:` lines are framing noise, never terminal.
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
             self.account_output = true;
             return Ok(());
         };
@@ -3240,60 +3129,28 @@ impl ResponsesSseDecoder {
 }
 
 impl GeminiSseDecoder {
-    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
-        self.buffer.extend_from_slice(bytes);
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
         let mut output = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line = self.buffer.drain(..=position).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                self.flush(&mut output)?;
-            } else if line.starts_with(b"data:") {
-                self.activity = true;
-                self.data_lines.push(
-                    String::from_utf8(line[5..].to_vec())
-                        .map_err(|error| error.to_string())?
-                        .trim_start()
-                        .to_owned(),
-                );
-            } else if !line.starts_with(b":") {
-                // `:` comment keepalives never extend the content deadline.
-                self.activity = true;
-            }
+        while let Some(data) = self.frames.next(&mut bytes, &mut self.activity)? {
+            self.consume_data(&data, &mut output)?;
         }
         Ok(output)
     }
 
     fn finish(&mut self) -> Result<Vec<ProviderEvent>, String> {
-        if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            if line.starts_with(b"data:") {
-                self.data_lines.push(
-                    String::from_utf8(line[5..].to_vec())
-                        .map_err(|error| error.to_string())?
-                        .trim_start()
-                        .to_owned(),
-                );
-            }
-        }
         let mut output = Vec::new();
-        self.flush(&mut output)?;
+        if let Some(data) = self.frames.finish()? {
+            self.consume_data(&data, &mut output)?;
+        }
         Ok(output)
     }
 
-    fn flush(&mut self, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
-        if self.data_lines.is_empty() {
-            return Ok(());
-        }
-        let data = std::mem::take(&mut self.data_lines).join("\n");
+    fn consume_data(&mut self, data: &str, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
         if self.complete || self.failed {
             return Ok(());
         }
         // P6: non-JSON `data:` lines are framing noise, never terminal.
-        let Ok(value) = serde_json::from_str::<Value>(&data) else {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
             return Ok(());
         };
         // API taxonomy: a native Gemini error body is a provider error, never a
@@ -3538,6 +3395,21 @@ async fn http_status_error_with_timeout(
     }
 }
 
+// Catalog, fallback chat and HTML errors are diagnostics only. A partial
+// response must never be treated as evidence for an account switch.
+async fn diagnostic_body(response: reqwest::Response) -> String {
+    match read_http_error_body(response, HTTP_ERROR_BODY_TIMEOUT).await {
+        Ok(body) => {
+            let mut summary = summarize_error_body(&String::from_utf8_lossy(&body));
+            if body.len() == MAX_HTTP_ERROR_BODY_BYTES && !summary.ends_with("[truncated]") {
+                summary.push_str(" [read limit reached]");
+            }
+            summary
+        }
+        Err(summary) => summary,
+    }
+}
+
 async fn read_http_error_body(
     response: reqwest::Response,
     body_timeout: Duration,
@@ -3644,11 +3516,10 @@ fn is_html_response(response: &reqwest::Response) -> bool {
 /// status is authoritative, the page gist is bounded and redacted, and no SSE
 /// parser ever sees the markup. Python reports the same as `stage=api`.
 async fn html_api_error(response: reqwest::Response) -> ProviderError {
-    let body = response.text().await.unwrap_or_default();
     ProviderError::Http {
         retry_after: None,
-        status: 200,
-        body: summarize_error_body(&body),
+        status: response.status().as_u16(),
+        body: diagnostic_body(response).await,
     }
 }
 
@@ -7679,6 +7550,56 @@ data: {"type":"message_stop"}
         server.await.unwrap();
         assert!(matches!(error, ProviderError::Http { status: 503, .. }));
         assert!(!error.to_string().contains("sk-super-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn diagnostic_reads_stop_at_the_limit_without_waiting_for_eof() {
+        for (status, code) in [
+            ("503 Unavailable", 503),
+            ("200 OK", 200),
+            ("429 Limited", 429),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let (done, wait) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                let mut body = b"<title>Gateway</title>".to_vec();
+                body.resize(MAX_HTTP_ERROR_BODY_BYTES, b' ');
+                socket.write_all(&body).await.unwrap();
+                let _ = wait.await;
+            });
+            let error = timeout(Duration::from_secs(3), async {
+                if code == 200 {
+                    let response = reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap()
+                        .get(base)
+                        .send()
+                        .await
+                        .unwrap();
+                    html_api_error(response).await
+                } else {
+                    ProviderClient::new(base, "")
+                        .list_models()
+                        .await
+                        .unwrap_err()
+                }
+            })
+            .await
+            .expect("diagnostic reader waited for EOF");
+            done.send(()).unwrap();
+            server.await.unwrap();
+            assert!(matches!(error, ProviderError::Http { status, ref body, .. }
+                if status == code && body.contains("Gateway") && body.ends_with("[read limit reached]")));
+        }
     }
 
     #[tokio::test]

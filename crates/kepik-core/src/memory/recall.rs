@@ -419,28 +419,29 @@ impl Default for RecallOptions {
 }
 
 pub fn tokenize(text: &str) -> Vec<String> {
-    let chars = text.chars().collect::<Vec<_>>();
+    // Token starts and continuations are ASCII, so both offsets are UTF-8 boundaries.
+    let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
-    while index < chars.len() {
-        if !chars[index].is_ascii_alphanumeric() && chars[index] != '_' {
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_alphanumeric() && bytes[index] != b'_' {
             index += 1;
             continue;
         }
         let start = index;
         index += 1;
-        while index < chars.len()
-            && (chars[index].is_ascii_alphanumeric()
-                || matches!(chars[index], '_' | '-' | '.' | '/'))
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric()
+                || matches!(bytes[index], b'_' | b'-' | b'.' | b'/'))
         {
             index += 1;
         }
-        if index < chars.len() && chars[index] == ':' {
+        if index < bytes.len() && bytes[index] == b':' {
             let colon = index;
             let mut end = index + 1;
-            while end < chars.len()
-                && (chars[end].is_ascii_alphanumeric()
-                    || matches!(chars[end], '_' | '-' | '.' | '/'))
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'-' | b'.' | b'/'))
             {
                 end += 1;
             }
@@ -448,10 +449,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
                 index = end;
             }
         }
-        let token = chars[start..index]
-            .iter()
-            .collect::<String>()
-            .to_ascii_lowercase();
+        let token = text[start..index].to_ascii_lowercase();
         if STOP.contains(&token.as_str()) {
             continue;
         }
@@ -463,7 +461,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
         {
             tokens.push(fragment.to_owned());
         }
-        if token.chars().all(|x| x.is_ascii_alphabetic()) && token.len() > 3 {
+        if token.bytes().all(|x| x.is_ascii_alphabetic()) && token.len() > 3 {
             let stem = stem(&token);
             if stem != token {
                 tokens.push(stem);
@@ -500,24 +498,28 @@ pub fn filter_against_context_with_threshold(
     token_budget: usize,
     threshold: f64,
 ) -> Vec<RecallDoc> {
-    if max_items == 0 || max_per_source == 0 || token_budget == 0 {
+    if candidates.is_empty() || max_items == 0 || max_per_source == 0 || token_budget == 0 {
         return Vec::new();
     }
-    let context_lines = python_lines(context);
-    let context_keys = context_lines
-        .iter()
-        .map(|line| simple_key(line))
-        .collect::<HashSet<_>>();
-    let context_token_lines = context_lines
-        .iter()
-        .map(|line| tokenize(line))
-        .filter(|tokens| !tokens.is_empty())
-        .collect::<Vec<_>>();
-    let context_blob = context_token_lines
-        .iter()
-        .map(|tokens| tokens.join(" "))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut context_keys = HashSet::new();
+    let mut df = HashMap::<String, usize>::new();
+    let mut context_docs = 0;
+    let mut context_blob = String::new();
+    for line in python_lines(context) {
+        let tokens = tokenize(line);
+        let normalized = tokens.join(" ");
+        context_keys.insert(normalized_key(&normalized));
+        if !tokens.is_empty() {
+            if !context_blob.is_empty() {
+                context_blob.push(' ');
+            }
+            context_blob.push_str(&normalized);
+            context_docs += 1;
+            for token in tokens.into_iter().collect::<HashSet<_>>() {
+                *df.entry(token).or_default() += 1;
+            }
+        }
+    }
     // BTreeSet gives deterministic accumulation order for floating-point IDF
     // sums. Python's set iteration order varies; comparison uses an explicit
     // numeric tolerance only for score values, never for chosen IDs.
@@ -529,23 +531,19 @@ pub fn filter_against_context_with_threshold(
             } else {
                 doc.tokens.clone()
             };
-            tokens
+            let cost = tokens.len() + 8;
+            let unique = tokens
                 .into_iter()
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<std::collections::BTreeSet<_>>();
+            (unique, cost)
         })
         .collect::<Vec<_>>();
-    let mut df = HashMap::<String, usize>::new();
-    for tokens in &context_token_lines {
-        for token in tokens.iter().collect::<HashSet<_>>() {
-            *df.entry(token.clone()).or_default() += 1;
-        }
-    }
-    for tokens in &token_sets {
+    for (tokens, _) in &token_sets {
         for token in tokens {
             *df.entry(token.clone()).or_default() += 1;
         }
     }
-    let n_docs = (context_token_lines.len() + token_sets.len()).max(1) as f64;
+    let n_docs = (context_docs + token_sets.len()).max(1) as f64;
     let idf = df
         .into_iter()
         .map(|(token, frequency)| (token, (1.0 + n_docs / frequency as f64).ln()))
@@ -554,13 +552,9 @@ pub fn filter_against_context_with_threshold(
     let mut seen = HashSet::new();
     let mut sources = HashMap::<String, usize>::new();
     let mut budget = token_budget;
-    for ((doc, _), token_set) in candidates.iter().zip(token_sets) {
-        let tokens = if doc.tokens.is_empty() {
-            tokenize(&doc.text)
-        } else {
-            doc.tokens.clone()
-        };
-        let key = simple_key(&doc.text);
+    for ((doc, _), (token_set, cost)) in candidates.iter().zip(token_sets) {
+        // The key uses the original body even if the caller supplied custom tokens.
+        let key = normalized_key(&tokenize(&doc.text).join(" "));
         if key.is_empty()
             || seen.contains(&key)
             || sources.get(&doc.source).copied().unwrap_or(0) >= max_per_source
@@ -605,7 +599,6 @@ pub fn filter_against_context_with_threshold(
                 continue;
             }
         }
-        let cost = tokens.len() + 8;
         if cost > budget {
             continue;
         }
@@ -861,9 +854,9 @@ fn recipe_trigger(text: &str) -> &str {
     ""
 }
 
-fn simple_key(text: &str) -> String {
+fn normalized_key(text: &str) -> String {
     use sha1::{Digest, Sha1};
-    format!("{:x}", Sha1::digest(tokenize(text).join(" ").as_bytes()))
+    format!("{:x}", Sha1::digest(text.as_bytes()))
 }
 
 /// Python str.splitlines() boundaries, including CRLF as a single boundary.
@@ -1126,6 +1119,27 @@ mod tests {
         assert!(tokens.contains(&"kern/memory.py".into()));
         assert!(tokens.contains(&"note:abc123".into()) && tokens.contains(&"abc123".into()));
         assert!(tokens.contains(&"fox".into()) && tokens.contains(&"bill".into()));
+    }
+
+    #[test]
+    fn token_boundaries_and_precomputed_cost_survive_context_normalization() {
+        assert_eq!(
+            tokenize("🎨Src/FILE.RS🦔Note:ABC-7βé▶ foxes or 東京"),
+            ["src/file.rs", "note:abc-7", "abc-7", "foxes", "fox"]
+        );
+        let docs = [(
+            RecallDoc {
+                text: "Alpha and BETA".into(),
+                tokens: vec!["zeta".into(), "zeta".into(), "kappa".into()],
+                ..Default::default()
+            },
+            1.0,
+        )];
+        // Raw tokens set the price, even when two identical tokens share
+        // a single frequency entry. The echo key comes from the body.
+        assert!(filter_against_context(&docs, "other", 1, 1, 10).is_empty());
+        assert_eq!(filter_against_context(&docs, "other", 1, 1, 11).len(), 1);
+        assert!(filter_against_context(&docs, "the\r\nAlpha β beta", 1, 1, 11).is_empty());
     }
 
     #[test]

@@ -691,9 +691,25 @@ pub fn estimate_pressure_view(
     image_tokens: u64,
     chars_per_token: Option<f64>,
 ) -> std::io::Result<u64> {
+    estimate_pager_messages(
+        view.iter().map(|slot| &slot.message),
+        system,
+        tools,
+        image_tokens,
+        chars_per_token,
+    )
+}
+
+fn estimate_pager_messages<'a>(
+    messages: impl Iterator<Item = &'a PagerMessage>,
+    system: &str,
+    tools: &[Value],
+    image_tokens: u64,
+    chars_per_token: Option<f64>,
+) -> std::io::Result<u64> {
     let messages = Value::Array(
-        view.iter()
-            .map(|message| serde_json::to_value(&message.message))
+        messages
+            .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?,
     );
@@ -4992,6 +5008,10 @@ impl ContextAssembler {
         let mut strict_notes: Vec<String> = Vec::new();
         if let Some(reader) = memory.reader() {
             match reader.pinned_notes() {
+                Ok(rows) if rows.is_empty() => {
+                    #[cfg(test)]
+                    self.last_pin_texts.clear();
+                }
                 Ok(rows) => {
                     pin_texts = rows.iter().map(pin_echo_text).collect();
                     #[cfg(test)]
@@ -5060,12 +5080,6 @@ impl ContextAssembler {
                 }
             }
         }
-        // Keep the rich materialized messages for the F4d pressure pass; F6a1
-        // now ALSO maps tool_calls/tool_call_id/media/thinking/thinking_
-        // signature into the Projection history push below (the T27
-        // pin/mission seats splice rich-None PagerMessages, so their
-        // serialized bytes stay identical).
-        let history_rich = history.clone();
         // ---- S10/X5: seat pins (first) + dialogue + the mission message ----
         // The seated vector IS the insertion surface: pins first (Python seats
         // them after the anchor), then the dialogue; `mission_insert_pos` runs
@@ -5074,18 +5088,18 @@ impl ContextAssembler {
         // the push order below is byte-identical to the pre-S10 structure
         // (T27). The pin's seat is tracked through the splice so
         // `pins_seated_at` always reports its ACTUAL projection index.
-        let mut seated: Vec<PagerMessage> = Vec::new();
+        let mut seated = history;
         let mut pin_in_seated: Option<usize> = None;
         if let Some(message) = &pin_message {
-            seated.push(PagerMessage {
-                role: message.role.clone(),
-                text: message.text.clone(),
-                ..PagerMessage::default()
-            });
+            seated.insert(
+                0,
+                PagerMessage {
+                    role: message.role.clone(),
+                    text: message.text.clone(),
+                    ..PagerMessage::default()
+                },
+            );
             pin_in_seated = Some(0);
-        }
-        for message in &history {
-            seated.push(message.clone());
         }
         // Python insertion (`context.py:1709-1751`): before the LAST exact
         // user match of the fresh latest user text; the empty-history guard
@@ -5244,28 +5258,14 @@ impl ContextAssembler {
         // telemetry/fold artifact below is a PROPOSAL — nothing is journaled.
         let mut pressure_view: Vec<PressureMessage> = Vec::new();
         pressure_view.push(PressureMessage::anchor(anchor_text.clone()));
-        // S10/X5: pins + dialogue (+ the mission message when seated) in
-        // SEATED ORDER. The mission rides `PressureOrigin::History` — it is a
-        // dialog message (Python's shrink rung may truncate its body like any
-        // history body; micro-compact only clears tool results, so it is never
-        // cleared; NO new `PressureOrigin` variant — X5). With no mission
-        // block this loop pushes pin + history_rich in the pre-S10 order
-        // (T27 byte-identity), consuming the RICH materialized messages for
-        // the real history messages.
-        let mut rich_index = 0_usize;
-        for (index, message) in seated.iter().enumerate() {
-            let wrap = PagerMessage {
-                role: message.role.clone(),
-                text: message.text.clone(),
-                ..PagerMessage::default()
-            };
-            if Some(index) == mission_at {
-                pressure_view.push(PressureMessage::history(wrap));
-            } else if Some(index) == pin_in_seated {
-                pressure_view.push(PressureMessage::wrap(wrap, PressureOrigin::Pins));
+        // The seated history already carries the pager fields, including user-row
+        // provenance. Only the optional pin has its own pressure origin. The
+        // mission remains dialogue and can still be shortened under pressure.
+        for (index, message) in seated.into_iter().enumerate() {
+            if Some(index) == pin_in_seated {
+                pressure_view.push(PressureMessage::wrap(message, PressureOrigin::Pins));
             } else {
-                pressure_view.push(PressureMessage::history(history_rich[rich_index].clone()));
-                rich_index += 1;
+                pressure_view.push(PressureMessage::history(message));
             }
         }
         // S1: the evidence block rides the pressure view directly after the
@@ -5274,20 +5274,9 @@ impl ContextAssembler {
         if !evidence_render.text.is_empty() {
             pressure_view.push(PressureMessage::evidence(evidence_render.text.clone()));
         }
-        let rendered = projection.messages();
-        let tail_start = projection.static_prefix_len() + projection.history_len();
-        let tail_messages = &rendered[tail_start.min(rendered.len())..];
-        // `projection.messages()` places the evidence seat EXACTLY at
-        // `tail_start`; it was already pushed above with origin Evidence. Skip
-        // it here or it is pushed twice AND mislabeled Recall (its text is
-        // neither `<work-state>` nor `known:`), which would clobber the recall
-        // seat on rebuild.
-        let tail_messages = if projection.evidence().is_some() && !tail_messages.is_empty() {
-            &tail_messages[1..]
-        } else {
-            tail_messages
-        };
-        for message in tail_messages {
+        // Evidence was seated above. Render only the volatile tail, avoiding
+        // a full copy of the preceding history just to find the last few seats.
+        for message in projection.rendered_tail() {
             let origin = if message.text.starts_with("<active-instruction>") {
                 PressureOrigin::ActiveInstruction
             } else if is_work_state_message(&message.text) {
@@ -5299,8 +5288,8 @@ impl ContextAssembler {
             };
             pressure_view.push(PressureMessage::wrap(
                 PagerMessage {
-                    role: message.role.clone(),
-                    text: message.text.clone(),
+                    role: message.role,
+                    text: message.text,
                     ..Default::default()
                 },
                 origin,
@@ -5425,7 +5414,7 @@ impl ContextAssembler {
                 // (the fixed socle is incompressible by definition).
                 // Small bodies at/below the clear floor count too: the
                 // pager can never evict them, so they floor the target.
-                let protected_slots: Vec<PressureMessage> =
+                let protected_slots =
                     pressure_view
                         .iter()
                         .filter(|slot| {
@@ -5450,10 +5439,9 @@ impl ContextAssembler {
                                     .is_some_and(|id| age_n(id).is_some_and(|n| *n >= protect_n))
                                 || slot.message.tool_call_id.is_none()
                         })
-                        .cloned()
-                        .collect();
-                let protected_tokens = estimate_pressure_view(
-                    &protected_slots,
+                        .map(|slot| &slot.message);
+                let protected_tokens = estimate_pager_messages(
+                    protected_slots,
                     settings.system,
                     settings.tools,
                     image_tokens,
@@ -5497,17 +5485,8 @@ impl ContextAssembler {
                     let mut selection: std::collections::HashSet<String> = previous.clone();
                     selection.extend(outcome.cleared_call_ids.iter().cloned());
                     let measure = |trial: &[PagerMessage]| {
-                        let slots: Vec<PressureMessage> = pressure_view
-                            .iter()
-                            .cloned()
-                            .zip(trial.iter().cloned())
-                            .map(|(mut slot, message)| {
-                                slot.message = message;
-                                slot
-                            })
-                            .collect();
-                        estimate_pressure_view(
-                            &slots,
+                        estimate_pager_messages(
+                            trial.iter(),
                             settings.system,
                             settings.tools,
                             image_tokens,
@@ -5564,19 +5543,14 @@ impl ContextAssembler {
                             // blocks (keystone/evidence/recall) re-render
                             // every request regardless of eviction, so
                             // their invalidation is not this change's cost.
-                            let suffix_slots: Vec<PressureMessage> = pressure_view
+                            let suffix = pressure_view
                                 .iter()
-                                .cloned()
-                                .zip(trial.iter().cloned())
+                                .zip(trial.iter())
                                 .skip(first)
                                 .filter(|(slot, _)| slot.origin == PressureOrigin::History)
-                                .map(|(mut slot, message)| {
-                                    slot.message = message;
-                                    slot
-                                })
-                                .collect();
-                            estimate_pressure_view(
-                                &suffix_slots,
+                                .map(|(_, message)| message);
+                            estimate_pager_messages(
+                                suffix,
                                 "",
                                 &[],
                                 image_tokens,
@@ -6161,22 +6135,13 @@ impl ContextAssembler {
         // The two hoisted static seats are prepended so the observed bytes match
         // `Projection::messages()` exactly when no rung fired; the body comes
         // from the final pressure view (which carries the anchor-drop result).
-        let mut observed: Vec<ContextMessage> = Vec::new();
-        let prefix_seats = projection.messages();
-        observed.push(prefix_seats[0].clone());
-        observed.push(prefix_seats[1].clone());
-        for message in &final_view {
-            observed.push(ContextMessage {
-                role: message.message.role.clone(),
-                text: message.message.text.clone(),
-                tool_calls: message.message.tool_calls.clone(),
-                tool_call_id: message.message.tool_call_id.clone(),
-                media: message.message.media.clone(),
-                thinking: message.message.thinking.clone(),
-                thinking_signature: message.message.thinking_signature.clone(),
-            });
-        }
-        let h130 = self.tracker.observe(&observed);
+        let prefix_seats = &projection.prefix_messages()[..2];
+        let h130 = self.tracker.observe_texts(
+            prefix_seats
+                .iter()
+                .map(|message| message.text.as_str())
+                .chain(final_view.iter().map(|slot| slot.message.text.as_str())),
+        );
         #[cfg(test)]
         {
             // M3: once-per-projection is a hard guarantee; the counter makes a
