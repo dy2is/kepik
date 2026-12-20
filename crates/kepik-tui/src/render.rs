@@ -1406,7 +1406,16 @@ impl TerminalRenderer {
         }
 
         let cursor_visible = cursor_visible && caret_in_frame && !tiny;
-        let cells_changed = resized || self.front_buffer != self.back_buffer;
+        // Check a row once. A cursor-only frame has no cell runs to encode,
+        // and a small edit should not walk every unchanged grapheme again.
+        let mut changed_rows = self
+            .front_buffer
+            .iter()
+            .zip(&self.back_buffer)
+            .enumerate()
+            .filter(|(_, (front, back))| resized || front != back)
+            .peekable();
+        let cells_changed = resized || changed_rows.peek().is_some();
         let cursor_position_changed =
             cells_changed || self.last_cursor_position != Some(cursor_position);
         let cursor_visibility_changed = self.last_cursor_visible != Some(cursor_visible);
@@ -1446,9 +1455,7 @@ impl TerminalRenderer {
         // Attribute::Reset, and a resize re-resets here), so false is correct.
         let mut emitted_underline = false;
         let mut emitted_strike = false;
-        for (y, (front_row, back_row)) in
-            self.front_buffer.iter().zip(&self.back_buffer).enumerate()
-        {
+        for (y, (front_row, back_row)) in changed_rows {
             let mut x = 0;
             while x < back_row.len() {
                 let end = cluster_end(back_row, x);
@@ -1540,7 +1547,8 @@ impl TerminalRenderer {
         stdout.write_all(&self.frame_buf)?;
         stdout.flush()?;
         self.last_frame_bytes = self.frame_buf.len() as u64;
-        self.front_buffer.clone_from(&self.back_buffer);
+        // Only a successfully flushed frame becomes the diff baseline.
+        std::mem::swap(&mut self.front_buffer, &mut self.back_buffer);
         self.invalidated = false;
         self.last_cursor_position = Some(cursor_position);
         self.last_cursor_visible = Some(cursor_visible);
@@ -1747,11 +1755,11 @@ mod tests {
     }
 
     fn transcript_bg(renderer: &TerminalRenderer, view: &ViewState) -> crossterm::style::Color {
-        renderer.back_buffer[view.field_top()][1].style.bg
+        renderer.front_buffer[view.field_top()][1].style.bg
     }
 
     fn assert_complete_clusters(renderer: &TerminalRenderer) {
-        for (y, row) in renderer.back_buffer.iter().enumerate() {
+        for (y, row) in renderer.front_buffer.iter().enumerate() {
             let mut x = 0;
             while x < row.len() {
                 let super::CellContent::Grapheme(text) = &row[x].content else {
@@ -2298,7 +2306,7 @@ mod tests {
 
     fn assert_grapheme(renderer: &TerminalRenderer, x: usize, y: usize, expected: &str) {
         assert_eq!(
-            renderer.back_buffer[y][x].content,
+            renderer.front_buffer[y][x].content,
             super::CellContent::Grapheme(expected.into()),
             "cell {x},{y}"
         );
@@ -2522,7 +2530,7 @@ mod tests {
         }
 
         fn assert_matches(&self, renderer: &TerminalRenderer) {
-            for (y, (actual, expected)) in self.cells.iter().zip(&renderer.back_buffer).enumerate()
+            for (y, (actual, expected)) in self.cells.iter().zip(&renderer.front_buffer).enumerate()
             {
                 for (x, (actual, expected)) in actual.iter().zip(expected).enumerate() {
                     assert_eq!(actual, expected, "physical cell {x},{y}");
@@ -2691,7 +2699,7 @@ mod tests {
                 // next cell through the right edge, the fill must be continuous.
                 if notice.is_some() {
                     let cells =
-                        &renderer.back_buffer[notice_y][composer.panel.x..composer.panel.right()];
+                        &renderer.front_buffer[notice_y][composer.panel.x..composer.panel.right()];
                     assert_eq!(cells[0].style.bg, crossterm::style::Color::Reset);
                     assert_grapheme(renderer, composer.panel.x, notice_y, "▐");
                     assert_ne!(cells[1].style.bg, crossterm::style::Color::Reset);
@@ -2702,14 +2710,14 @@ mod tests {
                 // Zero overflow outside composer_rect.x..composer_rect.right().
                 for x in 0..composer.panel.x {
                     assert_eq!(
-                        renderer.back_buffer[notice_y][x].style.bg,
+                        renderer.front_buffer[notice_y][x].style.bg,
                         crossterm::style::Color::Reset,
                         "left overflow at col {x} ({cols} cols)"
                     );
                 }
                 for x in composer.panel.right()..usize::from(cols) {
                     assert_eq!(
-                        renderer.back_buffer[notice_y][x].style.bg,
+                        renderer.front_buffer[notice_y][x].style.bg,
                         crossterm::style::Color::Reset,
                         "right overflow at col {x} ({cols} cols)"
                     );
@@ -2793,17 +2801,17 @@ mod tests {
         // The hard error band is an R3 error_container surface with
         // on_error_container ink (spec §6.7), constrained to composer bounds.
         assert_eq!(
-            renderer.back_buffer[notice_y][composer.panel.x].style.fg,
+            renderer.front_buffer[notice_y][composer.panel.x].style.fg,
             theme.on_error_container
         );
         assert_eq!(
-            renderer.back_buffer[notice_y][composer.panel.x + 1]
+            renderer.front_buffer[notice_y][composer.panel.x + 1]
                 .style
                 .bg,
             theme.error_container
         );
         assert_eq!(
-            renderer.back_buffer[notice_y][0].style.bg,
+            renderer.front_buffer[notice_y][0].style.bg,
             crossterm::style::Color::Reset
         );
         assert!(screen.row_text(view.dock_y() + 1).contains("unsent draft"));
@@ -2932,7 +2940,7 @@ mod tests {
         renderer: &TerminalRenderer,
         needle: &str,
     ) -> (Vec<super::CellState>, usize, usize) {
-        for row in &renderer.back_buffer {
+        for row in &renderer.front_buffer {
             let text: String = row
                 .iter()
                 .filter_map(|cell| match &cell.content {
@@ -3001,7 +3009,7 @@ mod tests {
             if expected {
                 assert_grapheme(&renderer, 18, 0, "界");
                 assert_eq!(
-                    renderer.back_buffer[0][19].content,
+                    renderer.front_buffer[0][19].content,
                     super::CellContent::Continuation
                 );
                 assert!(
@@ -3050,7 +3058,7 @@ mod tests {
             .any(|(position, text)| *position == (4, 0) && text == "界"));
         assert_grapheme(&renderer, 4, 0, "界");
         assert_eq!(
-            renderer.back_buffer[0][5].content,
+            renderer.front_buffer[0][5].content,
             super::CellContent::Continuation
         );
         assert!(render_frame(&mut renderer, &shifted, &draft, "daemon").is_empty());
@@ -3066,12 +3074,12 @@ mod tests {
         assert_grapheme(&renderer, 3, 0, "e\u{301}");
         assert_grapheme(&renderer, 4, 0, "👩\u{200d}💻");
         assert_eq!(
-            renderer.back_buffer[0][5].content,
+            renderer.front_buffer[0][5].content,
             super::CellContent::Continuation
         );
         assert_grapheme(&renderer, 6, 0, "x");
-        assert!(!renderer.back_buffer[0][3].style.bold);
-        assert!(renderer.back_buffer[0][4].style.bold);
+        assert!(!renderer.front_buffer[0][3].style.bold);
+        assert!(renderer.front_buffer[0][4].style.bold);
         let runs = printed_runs(&output, 20, 24);
         assert!(runs.iter().any(|(_, text)| text.ends_with("e\u{301}")));
         assert!(runs.iter().any(|(_, text)| text == "👩\u{200d}💻"));
@@ -3129,7 +3137,7 @@ mod tests {
                 if draft.cursor() < draft.as_str().len() {
                     let next = draft.as_str()[draft.cursor()..].chars().next().unwrap();
                     if !next.is_control() && next != 'a' {
-                        let cell = &renderer.back_buffer[cursor.1 as usize][cursor.0 as usize];
+                        let cell = &renderer.front_buffer[cursor.1 as usize][cursor.0 as usize];
                         assert!(
                             matches!(&cell.content, super::CellContent::Grapheme(text) if text.starts_with(next)),
                             "caret not on painted grapheme for {:?} at {}: {cell:?}",
@@ -3181,14 +3189,14 @@ mod tests {
         view.model = Some("gemini-4-neon".into());
         let mut renderer = TerminalRenderer::new(80, 24);
         render_frame(&mut renderer, &view, &draft, "daemon");
-        let before = renderer.back_buffer.clone();
+        let before = renderer.front_buffer.clone();
         let geometry = ComposerGeometry::for_size(80, 24);
         draft.scroll_draft(geometry.text.w, DraftDirection::Up);
         render_frame(&mut renderer, &view, &draft, "daemon");
         assert_grapheme(&renderer, 4, 19, "s");
         assert_grapheme(&renderer, 4, 20, "t");
         assert_eq!(renderer.last_cursor_visible, Some(false));
-        for (y, row) in renderer.back_buffer.iter().enumerate() {
+        for (y, row) in renderer.front_buffer.iter().enumerate() {
             if (geometry.text.y..geometry.text.bottom()).contains(&y) {
                 assert_eq!(row[..geometry.text.x], before[y][..geometry.text.x]);
                 assert_eq!(
@@ -3206,6 +3214,46 @@ mod tests {
         assert_grapheme(&renderer, 4, 19, "s");
         assert_eq!(renderer.last_cursor_position, Some((6, 19)));
         assert_eq!(renderer.last_cursor_visible, Some(true));
+    }
+
+    #[test]
+    fn frame_storage_rotates_only_after_successful_output() {
+        struct FailFlush;
+        impl std::io::Write for FailFlush {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let view = ViewState::new(80, 24);
+        let mut renderer = TerminalRenderer::new(80, 24);
+        let draft = ComposerDraft::from("first 界");
+        let storage = |r: &TerminalRenderer| (r.front_buffer.as_ptr(), r.back_buffer.as_ptr());
+        let (a, b) = storage(&renderer);
+        assert!(!render_frame(&mut renderer, &view, &draft, "daemon").is_empty());
+        assert_eq!(storage(&renderer), (b, a));
+        assert!(render_frame(&mut renderer, &view, &draft, "daemon").is_empty());
+        assert_eq!(storage(&renderer), (b, a));
+        let shown = renderer.front_buffer.clone();
+        let result = renderer.render_with_writer(
+            &mut FailFlush,
+            super::Frame {
+                view_state: &view,
+                theme: &Theme::load(),
+                capability: &test_capability(),
+                input_buffer: &ComposerDraft::from("changed"),
+                connection_label: "daemon",
+                notice: None,
+                cols: 80,
+                rows: 24,
+                cursor_visible: true,
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(renderer.front_buffer, shown);
+        assert_eq!(storage(&renderer), (b, a));
     }
 
     #[test]
@@ -3256,6 +3304,11 @@ mod tests {
             .any(|((_, y), text)| *y == 0 && text.contains("kern")));
         assert_eq!(renderer.last_cursor_position, Some((5, 19)));
         assert!(render_frame(&mut renderer, &view, &draft, "daemon").is_empty());
+        // Even a row identical to the stored baseline must be sent when
+        // that baseline is invalid. No unchanged-row shortcut is sound here.
+        renderer.invalidated = true;
+        let forced = render_frame(&mut renderer, &view, &draft, "daemon");
+        assert_eq!(printed_runs(&forced, 20, 24), runs);
         view.terminal_width = 21;
         let output = render_frame(&mut renderer, &view, &draft, "daemon");
         printed_runs(&output, 21, 24);
@@ -3277,7 +3330,7 @@ mod tests {
         let mut renderer = TerminalRenderer::new(200, 24);
         let output = render_frame(&mut renderer, &view, &draft, &payload);
         printed_runs(&output, 200, 24);
-        for row in &renderer.back_buffer {
+        for row in &renderer.front_buffer {
             for cell in row {
                 if let super::CellContent::Grapheme(text) = &cell.content {
                     assert!(text.chars().all(|ch| !ch.is_control()));
@@ -3297,25 +3350,25 @@ mod tests {
         let mut renderer = TerminalRenderer::new(20, 24);
         let output = render_frame(&mut renderer, &view, &draft, "daemon");
         printed_runs(&output, 20, 24);
-        assert_eq!(renderer.back_buffer[0][0].style.bg, Color::Reset);
-        for cell in &renderer.back_buffer[0][1..] {
+        assert_eq!(renderer.front_buffer[0][0].style.bg, Color::Reset);
+        for cell in &renderer.front_buffer[0][1..] {
             assert_eq!(cell.style.bg, theme.surface_container_low);
         }
         // Marty UX wave D4 + user polish: the slim status lane owns the LAST
         // row, below the dock, and paints text only on the terminal background.
-        for cell in &renderer.back_buffer[23] {
+        for cell in &renderer.front_buffer[23] {
             assert_eq!(cell.style.bg, Color::Reset);
         }
         for row in 18..22 {
             assert_grapheme(&renderer, 1, row, "▐");
-            assert_eq!(renderer.back_buffer[row][1].style.fg, theme.primary);
-            assert_eq!(renderer.back_buffer[row][1].style.bg, Color::Reset);
-            for cell in &renderer.back_buffer[row][2..19] {
+            assert_eq!(renderer.front_buffer[row][1].style.fg, theme.primary);
+            assert_eq!(renderer.front_buffer[row][1].style.bg, Color::Reset);
+            for cell in &renderer.front_buffer[row][2..19] {
                 assert_eq!(cell.style.bg, theme.surface_container_high);
             }
         }
         assert_eq!(
-            renderer.back_buffer[19][4].content,
+            renderer.front_buffer[19][4].content,
             super::CellContent::Continuation
         );
     }
@@ -3394,7 +3447,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            renderer.back_buffer[0][5].content,
+            renderer.front_buffer[0][5].content,
             super::CellContent::Grapheme("x".into())
         );
     }
@@ -3485,16 +3538,16 @@ mod tests {
         // to exact composer bounds with matching left rail and zero overflow.
         assert_grapheme(&renderer, composer.panel.x, notice_y, "▐");
         assert!(
-            renderer.back_buffer[notice_y][composer.panel.x + 1..composer.panel.right()]
+            renderer.front_buffer[notice_y][composer.panel.x + 1..composer.panel.right()]
                 .iter()
                 .all(|cell| cell.style.bg == theme.info_soft)
         );
         assert_eq!(
-            renderer.back_buffer[notice_y][0].style.bg,
+            renderer.front_buffer[notice_y][0].style.bg,
             crossterm::style::Color::Reset
         );
         assert_eq!(
-            renderer.back_buffer[notice_y][19].style.bg,
+            renderer.front_buffer[notice_y][19].style.bg,
             crossterm::style::Color::Reset
         );
         let mut unchanged = Vec::new();
@@ -3508,7 +3561,7 @@ mod tests {
             .unwrap();
         assert!(!cleared.is_empty());
         printed_runs(&cleared, 20, 8);
-        assert!(renderer.back_buffer[notice_y].iter().all(
+        assert!(renderer.front_buffer[notice_y].iter().all(
             |cell| matches!(&cell.content, super::CellContent::Grapheme(text) if text == " ")
         ));
         assert_eq!(draft.as_str(), "draft");
@@ -3578,7 +3631,7 @@ mod tests {
         // Spec §6.13: the quit chord is documented on the recovery screen.
         // The key and the words are separate runs, so read the painted cells.
         let quit_row: String = (0..19)
-            .filter_map(|x| match &renderer.back_buffer[2][x].content {
+            .filter_map(|x| match &renderer.front_buffer[2][x].content {
                 super::CellContent::Grapheme(text) => Some(text.as_str()),
                 _ => None,
             })
@@ -3674,9 +3727,9 @@ mod tests {
             let mut renderer = TerminalRenderer::new(cols, rows);
             let output = render_frame(&mut renderer, &view, &draft, "unsafe\x1b");
             let runs = printed_runs(&output, cols as usize, rows as usize);
-            assert_eq!(renderer.back_buffer.len(), rows as usize);
+            assert_eq!(renderer.front_buffer.len(), rows as usize);
             assert!(renderer
-                .back_buffer
+                .front_buffer
                 .iter()
                 .all(|row| row.len() == cols as usize));
             assert_eq!(renderer.last_cursor_visible, Some(false));
@@ -4004,15 +4057,15 @@ mod tests {
         assert_grapheme(&renderer, 3, top + user_text_row, "u");
         for y in [top, top + user_text_row] {
             assert_eq!(
-                renderer.back_buffer[y][0].style.bg,
+                renderer.front_buffer[y][0].style.bg,
                 crossterm::style::Color::Reset,
                 "no fill is painted to the left of the rail"
             );
             assert_eq!(
-                renderer.back_buffer[y][1].style.bg, theme.primary_container,
+                renderer.front_buffer[y][1].style.bg, theme.primary_container,
                 "the user lane starts its fill immediately after the rail"
             );
-            for cell in &renderer.back_buffer[y] {
+            for cell in &renderer.front_buffer[y] {
                 if let super::CellContent::Grapheme(text) = &cell.content {
                     assert_ne!(text.as_str(), ">", "no arrow anywhere on the user lane");
                 }
@@ -4117,7 +4170,7 @@ mod tests {
                         "▐"
                     };
                     for index in 0..view.wrapped_lines.len() {
-                        let row = &renderer.back_buffer[top + index];
+                        let row = &renderer.front_buffer[top + index];
                         assert_transcript_rail_first(row, rail);
                         let marker = view.line_markers[index].unwrap_or(' ');
                         assert_grapheme(&renderer, 1, top + index, &marker.to_string());
@@ -4137,10 +4190,10 @@ mod tests {
                     assert_grapheme(&renderer, 3, top + header, "r");
                     assert_grapheme(&renderer, 8, top + header, "界");
                     assert_eq!(
-                        renderer.back_buffer[top + header][9].content,
+                        renderer.front_buffer[top + header][9].content,
                         super::CellContent::Continuation
                     );
-                    let screen: String = renderer.back_buffer[top..top + view.wrapped_lines.len()]
+                    let screen: String = renderer.front_buffer[top..top + view.wrapped_lines.len()]
                         .iter()
                         .flat_map(|row| row.iter())
                         .filter_map(|cell| match &cell.content {
@@ -4222,7 +4275,7 @@ mod tests {
         assert_grapheme(&renderer, chip_x, chip_row, "m");
         assert_grapheme(&renderer, chip_x + 1, chip_row, "y");
         assert_eq!(
-            renderer.back_buffer[chip_row][chip_x].style.fg,
+            renderer.front_buffer[chip_row][chip_x].style.fg,
             theme.model_ink
         );
         let wide = ComposerDraft::from("a".repeat(90));
@@ -4246,7 +4299,7 @@ mod tests {
         let mut footer = |view: &ViewState| -> String {
             render_frame(&mut renderer, view, &draft, "daemon");
             let y = view.dock_y() + crate::state::DOCK_PANEL_ROWS - 1;
-            renderer.back_buffer[y]
+            renderer.front_buffer[y]
                 .iter()
                 .filter_map(|cell| match &cell.content {
                     super::CellContent::Grapheme(text) => Some(text.as_str()),
@@ -4309,23 +4362,23 @@ mod tests {
         for row in view.dock_y()..view.status_row() - 1 {
             assert_grapheme(&renderer, dock_x, row, "▐");
             assert_eq!(
-                renderer.back_buffer[row][dock_x].style.fg, theme.primary,
+                renderer.front_buffer[row][dock_x].style.fg, theme.primary,
                 "accent ink must span dock row {row}"
             );
             assert_eq!(
-                renderer.back_buffer[row][dock_x].style.bg,
+                renderer.front_buffer[row][dock_x].style.bg,
                 crossterm::style::Color::Reset,
                 "the left half of the rail cell must not take the panel fill"
             );
             assert_eq!(
-                renderer.back_buffer[row][dock_x + 1].style.bg,
+                renderer.front_buffer[row][dock_x + 1].style.bg,
                 theme.surface_container_high,
                 "the fill must meet the right half-block on dock row {row}"
             );
         }
         // No prompt arrow anywhere on the dock rows.
         for row in view.dock_y()..view.status_row() {
-            for cell in &renderer.back_buffer[row] {
+            for cell in &renderer.front_buffer[row] {
                 if let super::CellContent::Grapheme(text) = &cell.content {
                     assert_ne!(text.as_str(), "›", "prompt arrow kept on row {row}");
                 }
@@ -4335,8 +4388,11 @@ mod tests {
         assert_grapheme(&renderer, dock_x + 2, view.dock_y() + 1, "h");
         let edge_y = view.status_row() - 1;
         assert_grapheme(&renderer, dock_x, edge_y, "▝");
-        assert_eq!(renderer.back_buffer[edge_y][dock_x].style.fg, theme.primary);
-        let edge = &renderer.back_buffer[edge_y];
+        assert_eq!(
+            renderer.front_buffer[edge_y][dock_x].style.fg,
+            theme.primary
+        );
+        let edge = &renderer.front_buffer[edge_y];
         let right = 80 - dock_x;
         for (x, cell) in edge.iter().enumerate().take(right).skip(dock_x + 1) {
             assert_grapheme(&renderer, x, edge_y, "▀");
@@ -4350,7 +4406,7 @@ mod tests {
             .chain(&edge[right..])
             .all(|cell| cell == &super::CellState::default()));
         // The help hint no longer rides the dock's top edge.
-        let top: String = renderer.back_buffer[view.dock_y()]
+        let top: String = renderer.front_buffer[view.dock_y()]
             .iter()
             .filter_map(|cell| match &cell.content {
                 super::CellContent::Grapheme(text) => Some(text.as_str()),
@@ -4408,7 +4464,7 @@ mod tests {
                     assert_grapheme(&renderer, 3, status_y - 1, "▀");
                     assert_grapheme(&renderer, 4, status_y - 1, "▀");
                 } else if roomy {
-                    assert!(renderer.back_buffer[status_y - 1]
+                    assert!(renderer.front_buffer[status_y - 1]
                         .iter()
                         .all(|cell| cell == &super::CellState::default()));
                 }
@@ -5275,7 +5331,7 @@ mod tests {
         let mut renderer = TerminalRenderer::new(80, 24);
         render_frame(&mut renderer, &view, &draft, "daemon");
         assert_eq!(
-            renderer.back_buffer[0][1].style.bg,
+            renderer.front_buffer[0][1].style.bg,
             theme.surface_container_low
         );
 
@@ -5288,7 +5344,7 @@ mod tests {
             35,
         );
         assert_eq!(
-            scrimmed.back_buffer[0][1].style.bg, expected,
+            scrimmed.front_buffer[0][1].style.bg, expected,
             "owned fill was not scrimmed while a modal is open"
         );
         // The blend is deterministic: the same state renders to the same bytes.
@@ -5344,7 +5400,7 @@ mod tests {
 
         // User polish: the bottom fact bar is text only on the terminal
         // background (`Color::Reset`), with no well fill.
-        for cell in &renderer.back_buffer[23] {
+        for cell in &renderer.front_buffer[23] {
             assert_eq!(cell.style.bg, crossterm::style::Color::Reset);
         }
         assert!(!output.contains(&0x08));
@@ -5727,7 +5783,7 @@ mod tests {
         );
         let word_x = lane.find("link down").expect("word present");
         assert_eq!(
-            renderer.back_buffer[23][word_x].style.fg, theme.error,
+            renderer.front_buffer[23][word_x].style.fg, theme.error,
             "the offline word must wear the error voice"
         );
     }
@@ -6008,7 +6064,7 @@ mod tb_responsive_tests {
 
             let right = dock_x + dock_width;
             for row in view.dock_y()..view.status_row() - 1 {
-                let cells = &renderer.back_buffer[row];
+                let cells = &renderer.front_buffer[row];
                 assert_eq!(cells.len(), cols as usize);
                 assert!(matches!(
                     &cells[dock_x].content,
@@ -6026,23 +6082,23 @@ mod tb_responsive_tests {
                     .chain(&cells[right..])
                     .all(|cell| cell.style.bg == crossterm::style::Color::Reset));
             }
-            assert!(renderer.back_buffer[view.status_row() - 1]
+            assert!(renderer.front_buffer[view.status_row() - 1]
                 .iter()
                 .all(|cell| cell == &super::CellState::default()));
             let draft_x = dock_x + 2;
             assert_eq!(
-                renderer.back_buffer[19][draft_x].content,
+                renderer.front_buffer[19][draft_x].content,
                 super::CellContent::Grapheme("界".into())
             );
             assert_eq!(
-                renderer.back_buffer[19][draft_x + 1].content,
+                renderer.front_buffer[19][draft_x + 1].content,
                 super::CellContent::Continuation
             );
             assert_eq!(
-                renderer.back_buffer[21][draft_x].content,
+                renderer.front_buffer[21][draft_x].content,
                 super::CellContent::Grapheme("t".into())
             );
-            assert_eq!(renderer.back_buffer[21][draft_x].style.fg, theme.model_ink);
+            assert_eq!(renderer.front_buffer[21][draft_x].style.fg, theme.model_ink);
             assert_eq!(
                 renderer.last_cursor_position,
                 Some((draft_x as u16 + 3, 19))

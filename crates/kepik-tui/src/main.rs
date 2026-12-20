@@ -1,6 +1,8 @@
 use kepik_tui::app;
 
-#[tokio::main]
+// The UI runs on the calling thread, input has its own reader, and a
+// single background task drives both halves of the daemon connection.
+#[tokio::main(worker_threads = 1)]
 async fn main() {
     // Exit through Display, not Debug: a Rust `Result` main prints
     // `Custom { kind: Other, ... }` struct dumps on failure; the operator

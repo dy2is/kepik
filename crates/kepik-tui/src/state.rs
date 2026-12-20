@@ -1085,6 +1085,9 @@ pub struct ViewState {
     /// Presentation only: the header paints its shortened form when present
     /// and stays silent when the daemon did not report one.
     pub session_id: Option<String>,
+    /// Ledger and speech indexes of the last assistant row edited. Both
+    /// lists are append-only until a transcript clear or direct ledger edit.
+    last_assistant_edit: Option<(usize, usize)>,
     /// Nesting depth for batched layout updates (replay or burst stream drain).
     /// While > 0, `reflow_from` records the earliest dirty entry index and
     /// defers wrapping/markdown work until `end_layout_batch`.
@@ -1174,6 +1177,7 @@ impl ViewState {
             tool_groups_expanded: false,
             glyph_tier: crate::capability::GlyphTier::UnicodeSafe,
             session_id: None,
+            last_assistant_edit: None,
             layout_batch_depth: 0,
             deferred_reflow_from: None,
             deferred_content_changed: false,
@@ -1295,17 +1299,26 @@ impl ViewState {
 
     /// Reconcile authoritative assistant text without changing its ledger identity.
     pub fn replace_speech_by_id(&mut self, id: &str, text: String, theme: &Theme) -> bool {
-        let Some(index) = self.entries.iter().position(|entry| {
+        let matches = |entry: &LedgerEntry| {
             entry.id == id && matches!(entry.kind, EntryKind::Speech { is_user: false })
+        };
+        // A stream edits the same row for every delta, even when later tool
+        // activity has already been appended. Keep the first-match rule.
+        let cached = self
+            .last_assistant_edit
+            .filter(|&(i, _)| self.entries.get(i).is_some_and(matches));
+        let Some((index, speech_index)) = cached.or_else(|| {
+            let index = self.entries.iter().position(matches)?;
+            let speech_index = self.entries[..index]
+                .iter()
+                .filter(|entry| matches!(entry.kind, EntryKind::Speech { .. }))
+                .count();
+            Some((index, speech_index))
         }) else {
             return false;
         };
-        self.entries[index].raw_text = text.clone();
-        let speech_index = self.entries[..=index]
-            .iter()
-            .filter(|entry| matches!(entry.kind, EntryKind::Speech { .. }))
-            .count()
-            .saturating_sub(1);
+        self.last_assistant_edit = Some((index, speech_index));
+        self.entries[index].raw_text.clone_from(&text);
         if let Some(turn) = self.turns.get_mut(speech_index) {
             turn.text = text;
         }
@@ -1632,6 +1645,7 @@ impl ViewState {
     /// Forget only locally rendered transcript data. The daemon remains the
     /// authority for history and every non-transcript projection stays intact.
     pub fn clear_visible_transcript(&mut self) {
+        self.last_assistant_edit = None;
         self.turns.clear();
         self.entries.clear();
         self.wrapped_lines.clear();
@@ -1979,6 +1993,7 @@ impl ViewState {
 
     /// Rebuild display rows after callers directly change public ledger data.
     pub fn recompute_layout(&mut self, theme: &Theme) {
+        self.last_assistant_edit = None;
         self.reindex_tool_cards();
         if !self.thinking_card_overrides.is_empty() {
             let thinking_ids: HashSet<_> = self
@@ -2242,19 +2257,27 @@ impl ViewState {
         let max_width = self
             .terminal_width
             .saturating_sub((LEDGER_GUTTER * 2) as u16) as usize;
-        let mut lines = Vec::new();
-        let mut markers = Vec::new();
-        let mut rails = Vec::new();
-        let mut rail_inks = Vec::new();
-        let mut click_targets: Vec<Option<ActivityClickTarget>> = Vec::new();
-        let mut starts = Vec::new();
+        // Rebuild only the invalid suffix in the existing allocations. The
+        // old rows must be released before a large resize builds new ones.
+        let mut lines = std::mem::take(&mut self.wrapped_lines);
+        let mut markers = std::mem::take(&mut self.line_markers);
+        let mut rails = std::mem::take(&mut self.line_rails);
+        let mut rail_inks = std::mem::take(&mut self.line_rail_inks);
+        let mut click_targets = std::mem::take(&mut self.line_click_targets);
+        let mut starts = std::mem::take(&mut self.entry_line_starts);
+        lines.truncate(line_start);
+        markers.truncate(line_start);
+        rails.truncate(line_start);
+        rail_inks.truncate(line_start);
+        click_targets.truncate(line_start);
+        starts.truncate(first);
         let mut index = first;
         while index < self.entries.len() {
             let entry = &self.entries[index];
             let before = lines.len();
             // Keep one start slot per ledger entry; grouped members resolve to
             // their stable IDs even though only one summary row is painted.
-            starts.push(line_start + before);
+            starts.push(before);
             let thinking = entry.is_thinking();
             if thinking && !entry.has_thinking_summary() {
                 index += 1;
@@ -2307,7 +2330,7 @@ impl ViewState {
                     let bg = theme.secondary_container;
                     if !group_expanded {
                         for _ in index + 1..end {
-                            starts.push(line_start + before);
+                            starts.push(before);
                         }
                         // A group summary is navigation, not an outcome claim
                         // (spec §6.3): neutral on secondary_container with the
@@ -2364,7 +2387,7 @@ impl ViewState {
                         for (offset_in_group, member) in members.iter().enumerate() {
                             let member_before = lines.len();
                             if offset_in_group > 0 {
-                                starts.push(line_start + member_before);
+                                starts.push(member_before);
                             }
                             let member_marker = match member.kind {
                                 EntryKind::Activity { marker } => marker,
@@ -2554,23 +2577,17 @@ impl ViewState {
             index += 1;
         }
 
-        self.wrapped_lines.truncate(line_start);
-        self.line_markers.truncate(line_start);
-        self.line_rails.truncate(line_start);
-        self.line_rail_inks.truncate(line_start);
-        self.line_click_targets.truncate(line_start);
-        self.entry_line_starts.truncate(first);
-        self.wrapped_lines.extend(lines);
-        self.line_markers.extend(markers);
-        self.line_rails.extend(rails);
-        self.line_rail_inks.extend(rail_inks);
-        self.line_click_targets.extend(click_targets);
-        self.entry_line_starts.extend(starts);
+        self.wrapped_lines = lines;
+        self.line_markers = markers;
+        self.line_rails = rails;
+        self.line_rail_inks = rail_inks;
+        self.line_click_targets = click_targets;
+        self.entry_line_starts = starts;
         self.layout_width = self.terminal_width;
         if self.layout_theme.as_ref() != Some(theme) {
             self.layout_theme = Some(theme.clone());
         }
-        self.finish_layout(old_anchor);
+        self.finish_layout(old_anchor, line_start);
         if content_changed && !layout_invalidated && !was_sticky {
             self.pending_new_content = self
                 .pending_new_content
@@ -2581,10 +2598,8 @@ impl ViewState {
     fn anchor_at(&self, line: usize) -> Option<ScrollAnchor> {
         let entry_index = self
             .entry_line_starts
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, start)| (*start <= line).then_some(index))?;
+            .partition_point(|&start| start <= line)
+            .checked_sub(1)?;
         let start = self.entry_line_starts[entry_index];
         Some(ScrollAnchor {
             entry_id: self.entries.get(entry_index)?.id.clone(),
@@ -2615,7 +2630,7 @@ impl ViewState {
         )
     }
 
-    fn finish_layout(&mut self, anchor: Option<ScrollAnchor>) {
+    fn finish_layout(&mut self, anchor: Option<ScrollAnchor>, line_start: usize) {
         self.total_lines = self.wrapped_lines.len();
         self.max_scroll_offset = self.total_lines.saturating_sub(self.viewport_height);
         if self.sticky_scroll {
@@ -2628,7 +2643,7 @@ impl ViewState {
             self.scroll_offset = self.scroll_offset.min(self.max_scroll_offset);
             self.scroll_anchor = self.anchor_at(self.scroll_offset);
         }
-        self.recompute_find_hits();
+        self.recompute_find_hits(line_start);
     }
 
     /// Set the transcript find query. Matching is case-insensitive and uses
@@ -2640,7 +2655,7 @@ impl ViewState {
         }
         self.find_query = Some(query.to_owned());
         self.find_current = None;
-        self.recompute_find_hits();
+        self.recompute_find_hits(0);
     }
 
     /// Select the next matching wrapped line, wrapping at the end.
@@ -2689,26 +2704,33 @@ impl ViewState {
             .and_then(|current| self.find_hits.get(current).copied())
     }
 
-    fn recompute_find_hits(&mut self) {
+    fn recompute_find_hits(&mut self, line_start: usize) {
         let Some(query) = self.find_query.as_deref() else {
             self.find_hits.clear();
             self.find_current = None;
             return;
         };
         let query = query.to_lowercase();
-        self.find_hits = self
-            .wrapped_lines
-            .iter()
-            .enumerate()
-            .filter_map(|(line, render_line)| {
-                let visible = render_line
-                    .spans
-                    .iter()
-                    .map(|span| span.text.as_str())
-                    .collect::<String>();
-                visible.to_lowercase().contains(&query).then_some(line)
-            })
-            .collect();
+        // The layout kept the prefix intact. Hits there still refer to the
+        // same rendered text, including when a tool group reflows its tail.
+        self.find_hits
+            .truncate(self.find_hits.partition_point(|&line| line < line_start));
+        self.find_hits.extend(
+            self.wrapped_lines[line_start..]
+                .iter()
+                .enumerate()
+                .filter_map(|(line, render_line)| {
+                    let visible = render_line
+                        .spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>();
+                    visible
+                        .to_lowercase()
+                        .contains(&query)
+                        .then_some(line_start + line)
+                }),
+        );
         // Layout changes can move or remove lines, so never retain a stale
         // selection. The next navigation command starts at the first hit.
         self.find_current = None;
@@ -3703,6 +3725,95 @@ mod tests {
         assert_eq!(view.find_query(), Some("nEeDlE"));
         assert_eq!(view.find_hit_count(), 3);
         assert_eq!(view.find_current_line(), None);
+    }
+
+    #[test]
+    fn incremental_find_matches_fresh_search_after_replacement_and_reflow() {
+        let (mut view, theme) = state();
+        view.push_turn("Needle in the first answer".into(), false, &theme);
+        view.push_turn("needle".into(), false, &theme);
+        view.set_find_query("NEEDLE");
+        assert_eq!(view.find_hit_count(), 2);
+        view.find_next();
+        view.replace_last_assistant("gone".into(), &theme);
+        assert_eq!(view.find_current_line(), None);
+        assert_eq!(view.find_hit_count(), 1);
+        view.replace_last_assistant("needle repeated\nneedle".into(), &theme);
+        for width in [view.terminal_width, 18, 83] {
+            view.resize(width, 10, &theme);
+            let incremental = view.find_hits.clone();
+            view.set_find_query("first");
+            assert_eq!(view.find_hit_count(), 1);
+            view.set_find_query("needle");
+            assert_eq!(view.find_hits, incremental);
+        }
+    }
+
+    #[test]
+    fn suffix_reflow_keeps_absolute_row_positions_and_parallel_metadata() {
+        let (mut view, theme) = state();
+        view.push_turn("A long question. ".repeat(30), true, &theme);
+        view.push_activity("step", '>', "result".into(), "succeeded", &theme);
+        view.push_turn("answer".into(), false, &theme);
+        for width in [120, 26, 160, 70] {
+            view.resize(width, 10, &theme);
+            for answer in ["abc\n\n**bold** and 界", "short", ""] {
+                view.replace_last_assistant(answer.into(), &theme);
+                let starts = view.entry_line_starts.clone();
+                let lines = view.wrapped_lines.clone();
+                let rails = view.line_rails.clone();
+                let inks = view.line_rail_inks.clone();
+                let markers = view.line_markers.clone();
+                let targets = view.line_click_targets.clone();
+                assert_eq!(starts.len(), 3);
+                assert!(starts[2] > starts[1]);
+                assert_eq!(targets.len(), lines.len());
+                view.recompute_layout(&theme);
+                assert_eq!(starts, view.entry_line_starts);
+                assert!(lines == view.wrapped_lines);
+                assert_eq!(rails, view.line_rails);
+                assert_eq!(inks, view.line_rail_inks);
+                assert_eq!(markers, view.line_markers);
+                assert_eq!(targets, view.line_click_targets);
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_edits_keep_the_same_speech_across_tool_rows_and_ledger_changes() {
+        let (mut view, theme) = state();
+        view.push_turn_with_id("a", "user".into(), true, &theme);
+        view.push_activity("tool", '>', "activity".into(), "ok", &theme);
+        view.push_turn_with_id("a", "first".into(), false, &theme);
+        assert!(view.replace_speech_by_id("a", "first+".into(), &theme));
+        view.push_turn_with_id("a", "duplicate".into(), false, &theme);
+        view.push_turn_with_id("b", "later".into(), false, &theme);
+        assert!(view.replace_speech_by_id("a", "first++".into(), &theme));
+        assert_eq!(view.last_assistant_edit, Some((2, 1)));
+        assert_eq!(view.turns[1].text, "first++");
+        assert_eq!(view.turns[2].text, "duplicate");
+        assert!(!view.replace_speech_by_id("missing", "no".into(), &theme));
+        assert!(view.replace_speech_by_id("b", "last".into(), &theme));
+        assert_eq!(view.turns[3].text, "last");
+        view.entries.remove(1);
+        view.recompute_layout(&theme);
+        assert_eq!(view.last_assistant_edit, None);
+        assert!(view.replace_speech_by_id("a", "edited".into(), &theme));
+        assert_eq!(view.entries[1].raw_text, "edited");
+        assert_eq!(view.turns[1].text, "edited");
+        view.clear_visible_transcript();
+        assert_eq!(view.last_assistant_edit, None);
+        assert!(!view.replace_speech_by_id("a", "old".into(), &theme));
+    }
+
+    #[test]
+    fn anchor_chooses_last_entry_sharing_a_start_line() {
+        let (mut view, theme) = state();
+        for n in 0..4 {
+            view.push_turn(format!("row {n}"), false, &theme);
+        }
+        view.entry_line_starts = vec![0, 3, 3, 7];
+        assert_eq!(view.anchor_at(3).unwrap().entry_index, 2);
     }
 
     #[test]

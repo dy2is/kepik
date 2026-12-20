@@ -1,6 +1,7 @@
 use crate::state::{RenderLine, StyledSpan};
 use crate::theme::Theme;
 use crossterm::style::Color;
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -63,6 +64,13 @@ pub struct MarkdownStream {
 /// make width accounting terminal-dependent.  This is intentionally done at
 /// the presentation boundary; daemon/journal payloads remain untouched.
 pub fn sanitize_text(text: &str) -> String {
+    normalized_text(text).into_owned()
+}
+
+fn normalized_text(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(|ch| ch != '\n' && ch.is_control()) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -71,7 +79,7 @@ pub fn sanitize_text(text: &str) -> String {
         }
         append_sanitized_char(&mut out, ch);
     }
-    out
+    Cow::Owned(out)
 }
 
 fn append_sanitized_char(out: &mut String, ch: char) {
@@ -84,10 +92,21 @@ fn append_sanitized_char(out: &mut String, ch: char) {
 }
 
 pub fn parse_inline(text: &str) -> Vec<TextSpan> {
-    parse_inline_segment(&sanitize_text(text))
+    parse_inline_segment(&normalized_text(text))
 }
 
+/// All callers pass segments of already normalized text.
 fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
+    if !text.is_empty()
+        && !text
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'`' | b'[' | b'*' | b'_' | b'~'))
+    {
+        return vec![TextSpan {
+            text: text.to_owned(),
+            ..empty_span()
+        }];
+    }
     let mut spans = Vec::new();
     let mut plain = String::new();
     let mut index = 0;
@@ -146,21 +165,24 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
             if let Some(close_label) = remainder[label_start + 1..].find(']') {
                 let close_label = label_start + 1 + close_label;
                 let after = &remainder[close_label + 1..];
-                if let Some(destination) = after.strip_prefix('(').and_then(find_link_close) {
+                if let Some((destination, tail)) = after
+                    .strip_prefix('(')
+                    .and_then(|text| text.split_once(')'))
+                {
                     let label = &remainder[label_start + 1..close_label];
                     flush_plain(&mut spans, &mut plain);
                     let destination = sanitize_link_destination(destination);
-                    let destination_len = destination_source_len(&destination, after);
                     push_span(
                         &mut spans,
-                        sanitize_text(label),
+                        label.to_owned(),
                         false,
                         false,
                         false,
                         false,
                         Some(destination),
                     );
-                    index += close_label + 1 + 1 + destination_len;
+                    // Advance in the source, independently of label or URL sanitization.
+                    index = text.len() - tail.len();
                     continue;
                 }
             }
@@ -301,11 +323,6 @@ fn underscore_can_open(text: &str, index: usize) -> bool {
     !(before.is_some_and(|c| c.is_alphanumeric()) && after.is_some_and(|c| c.is_alphanumeric()))
 }
 
-fn find_link_close(text: &str) -> Option<&str> {
-    let close = text.find(')')?;
-    Some(&text[..close])
-}
-
 fn sanitize_link_destination(destination: &str) -> String {
     destination
         .chars()
@@ -313,18 +330,12 @@ fn sanitize_link_destination(destination: &str) -> String {
         .collect()
 }
 
-// The caller has already found the first ')' and needs the byte length up to
-// it.  Keeping this helper separate makes the indexing above explicit.
-fn destination_source_len(destination: &str, after_open: &str) -> usize {
-    after_open.find(')').unwrap_or(destination.len()) + 1
-}
-
 /// Parse bounded, terminal-safe Markdown.  This intentionally keeps the
 /// source model small, but handles the blocks used in streamed assistant
 /// responses: paragraphs/newlines, ATX headings, fenced and indented code,
 /// quotes, ordered/unordered/nested lists, rules, links, and GFM tables.
 pub fn parse_markdown(text: &str) -> Vec<MarkdownBlock> {
-    let normalized = sanitize_text(text);
+    let normalized = normalized_text(text);
     parse_normalized_markdown(&normalized)
 }
 
@@ -404,7 +415,7 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
         }
 
         if let Some((level, content)) = heading_line(line) {
-            blocks.push(MarkdownBlock::Heading(level, parse_inline(content)));
+            blocks.push(MarkdownBlock::Heading(level, parse_inline_segment(content)));
             i += 1;
             continue;
         }
@@ -413,7 +424,10 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
         // horizontal rule by itself.
         if i + 1 < lines.len() {
             if let Some(level) = setext_level(lines[i + 1]) {
-                blocks.push(MarkdownBlock::Heading(level, parse_inline(line.trim())));
+                blocks.push(MarkdownBlock::Heading(
+                    level,
+                    parse_inline_segment(line.trim()),
+                ));
                 i += 2;
                 continue;
             }
@@ -426,7 +440,7 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
         }
 
         if let Some((depth, ordered, number, content)) = list_marker(line) {
-            let spans = parse_inline(content);
+            let spans = parse_inline_segment(content);
             if depth == 0 && !ordered {
                 blocks.push(MarkdownBlock::ListItem(spans));
             } else if depth == 0 {
@@ -444,7 +458,7 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
         }
 
         if let Some(content) = quote_line(line) {
-            blocks.push(MarkdownBlock::Quote(parse_inline(content)));
+            blocks.push(MarkdownBlock::Quote(parse_inline_segment(content)));
             i += 1;
             continue;
         }
@@ -459,10 +473,17 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
                     if row.is_empty() {
                         break;
                     }
-                    rows.push(row.into_iter().map(|cell| parse_inline(&cell)).collect());
+                    rows.push(
+                        row.into_iter()
+                            .map(|cell| parse_inline_segment(&cell))
+                            .collect(),
+                    );
                     i += 1;
                 }
-                let headers = header.into_iter().map(|cell| parse_inline(&cell)).collect();
+                let headers = header
+                    .into_iter()
+                    .map(|cell| parse_inline_segment(&cell))
+                    .collect();
                 blocks.push(MarkdownBlock::Table { headers, rows });
                 continue;
             }
@@ -493,7 +514,7 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
             i += 1;
         }
         let content = lines[start..i].join("\n");
-        blocks.push(MarkdownBlock::Paragraph(parse_inline(&content)));
+        blocks.push(MarkdownBlock::Paragraph(parse_inline_segment(&content)));
     }
 
     blocks
@@ -503,7 +524,7 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
 /// fence.  This gives the reducer a cheap, deterministic streaming boundary:
 /// committed blocks are never reparsed just because another token arrived.
 pub fn parse_markdown_stream(text: &str, final_chunk: bool) -> MarkdownStream {
-    let normalized = sanitize_text(text);
+    let normalized = normalized_text(text);
     if final_chunk || normalized.is_empty() {
         return MarkdownStream {
             committed: parse_normalized_markdown(&normalized),
@@ -538,7 +559,7 @@ pub fn parse_markdown_stream(text: &str, final_chunk: bool) -> MarkdownStream {
     } else {
         MarkdownStream {
             committed: Vec::new(),
-            open_source: normalized,
+            open_source: normalized.into_owned(),
         }
     }
 }
@@ -727,7 +748,7 @@ pub fn spans_to_styled(
     default_bg: Option<Color>,
     theme: &Theme,
 ) -> Vec<StyledSpan> {
-    let mut styled = Vec::new();
+    let mut styled = Vec::with_capacity(spans.len());
     for span in spans {
         // M3 Expressive rank 4: a link is the accent role WITH a real
         // underline — never the primary action ink, and never color-only.
@@ -1373,37 +1394,47 @@ fn render_table_row(
 /// grapheme can cross a style boundary (for example, `**e**\u{301}`), so
 /// segmentation must happen after joining the text, not once per span.
 struct DisplayText<'a> {
-    text: String,
+    text: Cow<'a, str>,
     spans: Vec<(std::ops::Range<usize>, &'a TextSpan)>,
 }
 
 impl<'a> DisplayText<'a> {
     fn new(spans: &'a [TextSpan]) -> Self {
-        let mut text = String::new();
-        let mut ranges: Vec<(std::ops::Range<usize>, &TextSpan)> = Vec::new();
-        let mut chars = spans
-            .iter()
-            .enumerate()
-            .flat_map(|(index, span)| span.text.chars().map(move |ch| (index, ch)))
-            .peekable();
-        while let Some((index, ch)) = chars.next() {
-            // CRLF is one structural break even across a style boundary.
-            if ch == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
-                chars.next();
+        if let [span] = spans {
+            let text = normalized_text(&span.text);
+            let ranges = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0..text.len(), span)]
+            };
+            return Self {
+                text,
+                spans: ranges,
+            };
+        }
+
+        let mut text = String::with_capacity(spans.iter().map(|s| s.text.len()).sum());
+        let mut ranges = Vec::with_capacity(spans.len());
+        let mut previous_cr = false;
+        for span in spans {
+            let mut source = span.text.as_str();
+            if source.is_empty() {
+                continue;
+            }
+            // A CR at the end of the last nonempty span already emitted the break.
+            if previous_cr {
+                source = source.strip_prefix('\n').unwrap_or(source);
+            }
+            previous_cr = source.ends_with('\r');
+            if source.is_empty() {
+                continue;
             }
             let start = text.len();
-            append_sanitized_char(&mut text, ch);
-            let style = &spans[index];
-            if let Some((range, previous)) = ranges.last_mut() {
-                if std::ptr::eq(*previous, style) {
-                    range.end = text.len();
-                    continue;
-                }
-            }
-            ranges.push((start..text.len(), style));
+            text.push_str(&normalized_text(source));
+            ranges.push((start..text.len(), span));
         }
         Self {
-            text,
+            text: Cow::Owned(text),
             spans: ranges,
         }
     }
@@ -1504,32 +1535,50 @@ pub fn wrap_spans(spans: &[TextSpan], max_width: usize) -> Vec<Vec<TextSpan>> {
         return display.text.split('\n').map(|_| Vec::new()).collect();
     }
 
-    let mut result_lines = Vec::new();
-    let mut current_line = Vec::new();
-    let mut current_width = 0;
-
-    for (offset, grapheme) in display.text.grapheme_indices(true) {
-        if grapheme == "\n" {
-            result_lines.push(std::mem::take(&mut current_line));
-            current_width = 0;
-            continue;
-        }
-        let width = grapheme.width();
-        let replace = width == 0 || width > max_width;
-        let cells = if replace { 1 } else { width };
-        if current_width > 0 && cells > max_width.saturating_sub(current_width) {
-            result_lines.push(std::mem::take(&mut current_line));
-            current_width = 0;
-        }
-        if replace {
-            append_styled_text(&mut current_line, "\u{fffd}", display.style_at(offset));
+    // Copy complete runs of styled text once per row. Only a replacement
+    // character can split a run within a visual line.
+    let mut result = Vec::new();
+    let mut base = 0;
+    for line in display.text.split('\n') {
+        let end = base + line.len();
+        let mut start = base;
+        let mut row = Vec::new();
+        if line.is_ascii() {
+            // Sanitization has removed control characters. Each remaining
+            // ASCII byte on this physical line occupies exactly one cell.
+            while end - start > max_width {
+                display.append_range(&mut row, start..start + max_width);
+                result.push(std::mem::take(&mut row));
+                start += max_width;
+            }
         } else {
-            display.append_range(&mut current_line, offset..offset + grapheme.len());
+            let mut used = 0;
+            for (relative, cluster) in line.grapheme_indices(true) {
+                let offset = base + relative;
+                let width = cluster.width();
+                let replace = width == 0 || width > max_width;
+                let cells = if replace { 1 } else { width };
+                let wrap = cells > max_width - used;
+                if wrap || replace {
+                    display.append_range(&mut row, start..offset);
+                    start = offset;
+                }
+                if wrap {
+                    result.push(std::mem::take(&mut row));
+                    used = 0;
+                }
+                if replace {
+                    append_styled_text(&mut row, "\u{fffd}", display.style_at(offset));
+                    start += cluster.len();
+                }
+                used += cells;
+            }
         }
-        current_width += cells;
+        display.append_range(&mut row, start..end);
+        result.push(row);
+        base = end + 1;
     }
-    result_lines.push(current_line);
-    result_lines
+    result
 }
 
 fn append_styled_text(line: &mut Vec<TextSpan>, text: &str, style: &TextSpan) {
@@ -1617,6 +1666,19 @@ mod tests {
         assert_eq!(spans[0].text, "literal *asterisk");
         assert!(!spans[0].bold);
         assert!(!spans[0].italic);
+    }
+
+    #[test]
+    fn inline_links_leave_the_next_character_and_adjacent_styles_intact() {
+        for tail in ["!", "é", "🎨", "世界", "\nnext", ""] {
+            let spans = parse_inline(&format!("![alt](a b){tail}"));
+            assert_eq!(spans[0].link.as_deref(), Some("ab"));
+            assert_eq!(line_text(&spans), format!("alt{tail}"));
+        }
+        let spans = parse_inline("[one](1)[two](2)**end**");
+        assert_eq!(line_text(&spans), "onetwoend");
+        assert_eq!(spans[1].link.as_deref(), Some("2"));
+        assert!(spans[2].bold);
     }
 
     #[test]
@@ -1725,6 +1787,23 @@ mod tests {
         assert_eq!(rows[0][0][0].text, "α");
         assert!(matches!(blocks[1], MarkdownBlock::BlankLine));
         assert!(matches!(blocks[2], MarkdownBlock::Paragraph(_)));
+    }
+
+    #[test]
+    fn wrapping_borrows_clean_text_and_preserves_exact_width_rows() {
+        let clean = [plain_span("abcd\nété!")];
+        let display = super::DisplayText::new(&clean);
+        assert!(matches!(display.text, std::borrow::Cow::Borrowed(_)));
+        let raw = [plain_span("A\r\nB\u{1b}C")];
+        assert_eq!(super::DisplayText::new(&raw).text, "A\nB\u{fffd}C");
+        assert_eq!(wrap_text("abcd\nété!", 4), ["abcd", "été!"]);
+
+        let rows = wrap_spans(&parse_inline("ab**cd**ef"), 3);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(line_text(&rows[0]), "abc");
+        assert_eq!(line_text(&rows[1]), "def");
+        assert!(!rows[0][0].bold && rows[0][1].bold);
+        assert!(rows[1][0].bold && !rows[1][1].bold);
     }
 
     #[test]
@@ -1863,6 +1942,33 @@ mod tests {
         assert_eq!(wrap_text("\n", 1), ["", ""]);
         assert_eq!(wrap_text("", 0), [""]);
         assert_eq!(wrap_text("", 1), [""]);
+    }
+
+    #[test]
+    fn normalization_borrows_unicode_and_keeps_split_line_breaks() {
+        let clean = "Écran 🦔\n次";
+        assert!(matches!(
+            super::normalized_text(clean),
+            std::borrow::Cow::Borrowed(s) if s == clean
+        ));
+        // A tab or CR in the same span could mask a missed C1 control.
+        assert_eq!(super::normalized_text("a\u{9b}b"), "a\u{fffd}b");
+        let spans = [
+            plain_span("x\r"),
+            plain_span(""),
+            TextSpan {
+                bold: true,
+                ..plain_span("\né\r")
+            },
+            plain_span("\n"),
+            plain_span("\n[\u{9b}\t]"),
+        ];
+        let display = super::DisplayText::new(&spans);
+        assert_eq!(display.text, "x\né\n\n[\u{fffd}    ]");
+        assert!(display.style_at(2).bold);
+        assert!(!display.style_at(5).bold);
+        let link = parse_inline("[a\u{1b}b](url)");
+        assert_eq!(line_text(&link), "a\u{fffd}b");
     }
 
     #[test]

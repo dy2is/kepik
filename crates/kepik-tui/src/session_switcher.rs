@@ -376,7 +376,7 @@ pub(crate) async fn attach_session(
             error.message
         )));
     }
-    let result = attached.result.as_ref().ok_or_else(|| {
+    let result = attached.result.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "daemon attach returned no snapshot",
@@ -384,12 +384,17 @@ pub(crate) async fn attach_session(
     })?;
     let mut view_state = ViewState::new(cols, rows);
     let mut reducer = ProjectionReducer::default();
-    let view_only = crate::app::parse_attach_view_only(result)
+    let view_only = crate::app::parse_attach_view_only(&result)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let python_protocol = result.get("replay").is_none() && result.get("live_tail").is_none();
+    let connection_name = result["connection_name"]
+        .as_str()
+        .unwrap_or("Default")
+        .to_owned();
+    let turn_steps = result["turn_steps"].as_u64().unwrap_or(120) as u32;
     let last_journal_n = if !python_protocol {
         reducer
-            .apply_attach_result(result, &mut view_state, theme)?
+            .apply_owned_attach_result(result, &mut view_state, theme)?
             .unwrap_or_default()
     } else {
         // The production Python daemon returns current actor state on attach,
@@ -399,14 +404,11 @@ pub(crate) async fn attach_session(
             .unwrap_or_default();
         // Restore only current actor fields. Do not reinterpret history as an
         // attach snapshot or fabricate missing gate/queue state.
-        reducer.apply_attach_result(result, &mut view_state, theme)?;
+        reducer.apply_owned_attach_result(result, &mut view_state, theme)?;
         cursor
     };
-    view_state.connection_name = result["connection_name"]
-        .as_str()
-        .unwrap_or("Default")
-        .to_owned();
-    view_state.turn_steps = result["turn_steps"].as_u64().unwrap_or(120) as u32;
+    view_state.connection_name = connection_name;
+    view_state.turn_steps = turn_steps;
     Ok(Attached {
         reducer,
         view_state,

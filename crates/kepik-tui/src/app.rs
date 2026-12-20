@@ -1316,6 +1316,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
             needs_render = true;
         }
         let frames = client.poll_frames();
+        let ends_in_text = frames
+            .last()
+            .is_some_and(|frame| frame.is_text_delta(&session_id));
         if !frames.is_empty() {
             view_state.begin_layout_batch();
         }
@@ -1761,13 +1764,13 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         client.disconnect();
                         next_reconnect =
                             std::time::Instant::now() + std::time::Duration::from_secs(1);
-                    } else if let Some(result) = attach.result.as_ref() {
-                        view_only = parse_attach_view_only(result)
+                    } else if let Some(result) = attach.result {
+                        view_only = parse_attach_view_only(&result)
                             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                         python_protocol =
                             result.get("replay").is_none() && result.get("live_tail").is_none();
                         if let Some(cursor) =
-                            reducer.apply_attach_result(result, &mut view_state, &theme)?
+                            reducer.apply_owned_attach_result(result, &mut view_state, &theme)?
                         {
                             last_journal_n = last_journal_n.max(cursor);
                         }
@@ -2413,6 +2416,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 needs_render = true;
             }
         }
+        let mut batch_until = None;
         if needs_render {
             // Rank 2 paint budget: a frame that paints over 8ms drops the
             // adaptive clock to the 30fps tier so animation never starves
@@ -2441,6 +2445,11 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 },
             )?;
             paint_over_budget = paint_start.elapsed() > frame_budget.paint();
+            if ends_in_text && terminal_events.is_some() && !motion.deterministic() {
+                batch_until = Some(
+                    paint_start + frame_clock.next_tick(false, true, false, paint_over_budget),
+                );
+            }
             needs_render = false;
 
             // h110: Emit BEL (\x07) when reducer signals a terminal bell event
@@ -2465,9 +2474,11 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         // Once any event arrives, ALL pending events are drained with
         // poll(0) — hover moves coalesced to the latest position — before
         // the next paint, and the loop never blocks while the queue holds
-        // work. Daemon frames are drained at the top of every iteration, so
-        // streamed content is never held behind animation.
-        if event_queue.is_empty() && (motion.deterministic() || !client.has_pending_frames()) {
+        // work. The first delta paints immediately. Consecutive deltas can
+        // share a display interval. Input, gates and completions end it early.
+        if event_queue.is_empty()
+            && (motion.deterministic() || batch_until.is_some() || !client.has_pending_frames())
+        {
             let stream_live = matches!(
                 view_state.generation,
                 crate::GenerationState::Waiting | crate::GenerationState::Generating
@@ -2537,7 +2548,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             ingest_event(ev)?;
                         }
                     }
-                    () = client.wait_for_frame() => {
+                    () = client.wait_for_batch(&session_id, batch_until) => {
                         // Preserve terminal FIFO when both terminal input and a
                         // daemon frame became ready together.
                         while let Ok(ev) = pump.rx.try_recv() {

@@ -2948,6 +2948,29 @@ impl ProjectionReducer {
         view: &mut ViewState,
         theme: &Theme,
     ) -> io::Result<Option<u64>> {
+        let history = ["replay", "live_tail"].map(|field| result.get(field).cloned());
+        self.apply_attach_fields(result, history, view, theme)
+    }
+
+    /// The live client owns the response. Move the two potentially large
+    /// arrays into the same validated projection as the borrowed API.
+    pub(crate) fn apply_owned_attach_result(
+        &mut self,
+        mut result: Value,
+        view: &mut ViewState,
+        theme: &Theme,
+    ) -> io::Result<Option<u64>> {
+        let history = ["replay", "live_tail"].map(|field| result.get_mut(field).map(Value::take));
+        self.apply_attach_fields(&result, history, view, theme)
+    }
+
+    fn apply_attach_fields(
+        &mut self,
+        result: &Value,
+        history: [Option<Value>; 2],
+        view: &mut ViewState,
+        theme: &Theme,
+    ) -> io::Result<Option<u64>> {
         if !result.is_object() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -3036,10 +3059,20 @@ impl ProjectionReducer {
             }
         };
         let mut events = Vec::new();
-        for field in ["replay", "live_tail"] {
-            for value in parse_array(field)?.unwrap_or_default() {
+        for (field, array) in ["replay", "live_tail"].into_iter().zip(history) {
+            let Some(array) = array else {
+                continue;
+            };
+            let Value::Array(values) = array else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("attach {field} must be an array"),
+                ));
+            };
+            events.reserve(values.len());
+            for value in values {
                 events.push(
-                    serde_json::from_value::<WireEvent>(value)
+                    WireEvent::try_from(value)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
                 );
             }
@@ -3083,7 +3116,8 @@ impl ProjectionReducer {
         self.composer_aware = false;
         self.composer_attach_prefix = None;
         view.composer = None;
-        self.reduce_replay(&events, view, theme);
+        // Release source bodies as they are reduced, before layout builds the rows.
+        self.reduce_replay_items(events, view, theme);
         // The complete plan at attach time supersedes older replay rows.
         // Absent sections preserve replay for older daemons.
         if let Some(todo) = todo {
@@ -3439,11 +3473,20 @@ impl ProjectionReducer {
     }
 
     pub fn reduce_replay(&mut self, events: &[WireEvent], view: &mut ViewState, theme: &Theme) {
+        self.reduce_replay_items(events, view, theme);
+    }
+
+    fn reduce_replay_items<E: std::borrow::Borrow<WireEvent>>(
+        &mut self,
+        events: impl IntoIterator<Item = E>,
+        view: &mut ViewState,
+        theme: &Theme,
+    ) {
         let was_in_replay = self.in_replay_mode;
         self.in_replay_mode = true;
         view.begin_layout_batch();
         for event in events {
-            self.reduce(event, view, theme);
+            self.reduce(event.borrow(), view, theme);
         }
         view.end_layout_batch(theme);
         self.in_replay_mode = was_in_replay;
@@ -4851,8 +4894,8 @@ impl ProjectionReducer {
         if self.assistant_entry_id.is_none() {
             self.assistant_entry_id = Some(self.response_entry_id(event));
         }
-        let id = self.assistant_entry_id.clone().unwrap_or_default();
         if !self.assistant_open {
+            let id = self.assistant_entry_id.clone().unwrap_or_default();
             view.push_turn_with_id(id, String::new(), false, theme);
             self.assistant_open = true;
         }
@@ -6039,6 +6082,46 @@ mod tests {
         assert_eq!(reducer.assistant_text, "a\n\nb");
         assert_eq!(view.turns.len(), 1);
         assert_eq!(view.turns[0].text, "a\n\nb");
+    }
+
+    #[test]
+    fn owned_attach_validates_the_live_tail_before_any_replay_or_snapshot_change() {
+        let mut reducer = ProjectionReducer::default();
+        let mut view = ViewState::new(90, 30);
+        let theme = Theme::load();
+        let snapshot = json!({
+            "replay":[{"event":"user","text":"first","session":"s","journal_n":1}],
+            "live_tail":[{"event":"assistant","text":"last","session":"s","journal_n":2}],
+            "pending_gates": [], "queue": [], "view_only": true
+        });
+        for (field, invalid) in [
+            ("replay", Value::Null),
+            ("live_tail", json!([{"text":"missing type"}])),
+            ("pending_gates", json!(false)),
+            ("queue", json!({})),
+        ] {
+            let mut bad = snapshot.clone();
+            bad[field] = invalid;
+            let error = reducer
+                .apply_owned_attach_result(bad, &mut view, &theme)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(view.turns.is_empty() && view.view_only.is_none());
+        }
+        assert_eq!(
+            reducer
+                .apply_owned_attach_result(snapshot, &mut view, &theme)
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(view.view_only, Some(true));
+        assert_eq!(
+            view.turns
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "last"]
+        );
     }
 
     #[test]

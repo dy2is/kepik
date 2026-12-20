@@ -166,6 +166,31 @@ pub enum ClientFrame {
     TransportNotice(String),
 }
 
+impl ClientFrame {
+    /// Return the matching reply by value. Keep other frames, including
+    /// unrelated responses, intact for the caller's deferred queue.
+    fn into_reply(self, id: &OpaqueId) -> Result<RpcResponse, Self> {
+        if let Self::Server(frame) = self {
+            match *frame {
+                ServerFrame::Response { response }
+                    if response.req_id.as_ref() == Some(id) || response.id.as_ref() == Some(id) =>
+                {
+                    Ok(response)
+                }
+                _ => Err(Self::Server(frame)),
+            }
+        } else {
+            Err(self)
+        }
+    }
+
+    pub(crate) fn is_text_delta(&self, session: &str) -> bool {
+        matches!(self, Self::Server(frame) if matches!(frame.as_ref(),
+            ServerFrame::Event { event } if event.session_id == session
+                && matches!(event.event.as_str(), "text" | "assistant_delta")))
+    }
+}
+
 impl DaemonClient {
     pub async fn connect(endpoint: &str) -> io::Result<Self> {
         let url = normalize_endpoint(endpoint)?;
@@ -406,36 +431,26 @@ impl DaemonClient {
 
     async fn request_inner(&mut self, method: &str, params: Value) -> io::Result<RpcResponse> {
         let id = self.send_request(method, params)?;
-        let request = RpcRequest::new(id, method, Value::Null);
 
-        let mut deferred_len = self.deferred.len();
-        while deferred_len > 0 {
-            deferred_len -= 1;
+        for earlier in 0..self.deferred.len() {
             let frame = self
                 .deferred
                 .pop_front()
                 .expect("deferred length was positive");
-            if let ClientFrame::Server(frame) = &frame {
-                if let ServerFrame::Response { response } = frame.as_ref() {
-                    if response.req_id.as_ref() == request.req_id.as_ref()
-                        || response.id.as_ref() == request.req_id.as_ref()
-                    {
-                        return Ok(response.clone());
-                    }
+            match frame.into_reply(&id) {
+                Ok(response) => {
+                    // Put unrelated frames already scanned back ahead of later ones.
+                    self.deferred.rotate_right(earlier);
+                    return Ok(response);
                 }
+                Err(frame) => self.deferred.push_back(frame),
             }
-            self.deferred.push_back(frame);
         }
         while let Some(frame) = self.incoming.recv().await {
-            if let ClientFrame::Server(frame) = &frame {
-                if let ServerFrame::Response { response } = frame.as_ref() {
-                    if response.req_id.as_ref() == request.req_id.as_ref()
-                        || response.id.as_ref() == request.req_id.as_ref()
-                    {
-                        return Ok(response.clone());
-                    }
-                }
-            }
+            let frame = match frame.into_reply(&id) {
+                Ok(response) => return Ok(response),
+                Err(frame) => frame,
+            };
             if self.deferred.len() >= INBOX_CAPACITY {
                 self.disconnect();
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted,
@@ -496,6 +511,40 @@ impl DaemonClient {
             return;
         }
         notified.await;
+    }
+
+    /// Only consecutive text deltas may share the previous paint's remaining
+    /// time. No timer is armed before the first arrival. Store each frame
+    /// before awaiting another so input can cancel this wait without loss.
+    pub(crate) async fn wait_for_batch(
+        &mut self,
+        session: &str,
+        until: Option<std::time::Instant>,
+    ) {
+        let Some(deadline) = until.filter(|d| {
+            self.deferred.is_empty() && self.is_connected() && *d > std::time::Instant::now()
+        }) else {
+            return self.wait_for_frame().await;
+        };
+        let Some(mut frame) = self.incoming.recv().await else {
+            return;
+        };
+        loop {
+            let text = frame.is_text_delta(session);
+            self.deferred.push_back(frame);
+            if !text
+                || self.deferred.len() >= POLL_FRAME_BUDGET
+                || std::time::Instant::now() >= deadline
+            {
+                return;
+            }
+            let Ok(Some(next)) =
+                tokio::time::timeout_at(deadline.into(), self.incoming.recv()).await
+            else {
+                return;
+            };
+            frame = next;
+        }
     }
 
     pub fn poll_frames(&mut self) -> Vec<ClientFrame> {
@@ -1480,6 +1529,134 @@ mod tests {
             panic!("expected a server event");
         };
         event.payload["index"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn text_batches_keep_input_cancellation_lossless_and_release_on_non_text() {
+        use futures_util::FutureExt;
+        let (incoming, incoming_rx) = mpsc::channel(INBOX_CAPACITY);
+        let (outgoing, _outgoing_rx) = mpsc::channel(OUTBOX_CAPACITY);
+        let mut client = DaemonClient {
+            endpoint: DEFAULT_DAEMON_ENDPOINT.to_owned(),
+            outgoing,
+            incoming: incoming_rx,
+            inbox_notify: Arc::new(Notify::new()),
+            deferred: VecDeque::new(),
+            next_id: 1,
+            connected: true,
+            transport: tokio::spawn(std::future::pending::<()>()),
+        };
+        let later = Some(std::time::Instant::now() + Duration::from_secs(30));
+        incoming.try_send(buffered_event(1)).unwrap();
+        assert!(client
+            .wait_for_batch("session", None)
+            .now_or_never()
+            .is_some());
+        assert_eq!(buffered_event_index(&client.poll_frames()[0]), 1);
+
+        // A terminal key or resize cancels the future in select!.
+        incoming.try_send(buffered_event(2)).unwrap();
+        incoming.try_send(buffered_event(3)).unwrap();
+        assert!(client
+            .wait_for_batch("session", later)
+            .now_or_never()
+            .is_none());
+        assert_eq!(client.deferred.len(), 2);
+        incoming.try_send(buffered_event(4)).unwrap();
+        let indices =
+            |frames: Vec<ClientFrame>| frames.iter().map(buffered_event_index).collect::<Vec<_>>();
+        assert_eq!(indices(client.poll_frames()), [2, 3, 4]);
+
+        for (session, kind) in [
+            ("session", "approve_request"),
+            ("session", "turn_end"),
+            ("other", "text"),
+        ] {
+            incoming.try_send(buffered_event(5)).unwrap();
+            let event = WireEvent::live(session, 6, kind, json!({"index":6}));
+            incoming
+                .try_send(ClientFrame::Server(Box::new(ServerFrame::Event { event })))
+                .unwrap();
+            assert!(client
+                .wait_for_batch("session", later)
+                .now_or_never()
+                .is_some());
+            assert_eq!(indices(client.poll_frames()), [5, 6]);
+        }
+        incoming.try_send(buffered_event(7)).unwrap();
+        let expired = Some(std::time::Instant::now() - Duration::from_secs(1));
+        assert!(client
+            .wait_for_batch("session", expired)
+            .now_or_never()
+            .is_some());
+        assert_eq!(indices(client.poll_frames()), [7]);
+        for i in 0..POLL_FRAME_BUDGET {
+            incoming.try_send(buffered_event(i as u64)).unwrap();
+        }
+        timeout(
+            Duration::from_secs(2),
+            client.wait_for_batch("session", later),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.deferred.len(), POLL_FRAME_BUDGET);
+        assert_eq!(
+            indices(client.poll_frames()),
+            (0..POLL_FRAME_BUDGET as u64).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn matched_replies_move_history_and_keep_unrelated_frames_in_order() {
+        for deferred in [false, true] {
+            let (incoming, incoming_rx) = mpsc::channel(INBOX_CAPACITY);
+            let (outgoing, _outgoing_rx) = mpsc::channel(OUTBOX_CAPACITY);
+            let mut client = DaemonClient {
+                endpoint: DEFAULT_DAEMON_ENDPOINT.to_owned(),
+                outgoing,
+                incoming: incoming_rx,
+                inbox_notify: Arc::new(Notify::new()),
+                deferred: VecDeque::new(),
+                next_id: 1,
+                connected: true,
+                transport: tokio::spawn(std::future::pending::<()>()),
+            };
+            let mut reply = RpcResponse::ok(
+                &RpcRequest::new(1, "attach", Value::Null),
+                json!({"replay":[{"text":"x".repeat(8192)}]}),
+            );
+            if deferred {
+                reply.req_id = None;
+            }
+            let data = reply.result.as_ref().unwrap()["replay"][0]["text"]
+                .as_str()
+                .unwrap()
+                .as_ptr();
+            let frame = ClientFrame::Server(Box::new(ServerFrame::Response { response: reply }));
+            for item in [buffered_event(1), frame, buffered_event(2)] {
+                if deferred {
+                    client.deferred.push_back(item)
+                } else {
+                    incoming.try_send(item).unwrap()
+                }
+            }
+            let received = client.request_inner("attach", Value::Null).await.unwrap();
+            assert_eq!(
+                received.result.unwrap()["replay"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .as_ptr(),
+                data
+            );
+            assert_eq!(
+                client
+                    .poll_frames()
+                    .iter()
+                    .map(buffered_event_index)
+                    .collect::<Vec<_>>(),
+                [1, 2]
+            );
+        }
     }
 
     #[tokio::test]
