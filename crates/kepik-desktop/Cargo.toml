@@ -37,4 +37,5 @@ tempfile.workspace = true
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows = { version = "0.62.2", features = ["UI_ViewManagement", "Win32_System_WinRT", "Win32_Storage_Packaging_Appx", "Win32_Graphics_Gdi"] }

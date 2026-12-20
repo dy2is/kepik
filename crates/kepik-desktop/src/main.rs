@@ -30,6 +30,8 @@ mod scope;
 mod spaces;
 mod system_theme;
 mod updates;
+#[cfg(windows)]
+mod window_corners;
 mod workspace;
 
 use bridge::{Bridge, Notice};
@@ -67,7 +69,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             #[cfg(windows)]
-            apply_windows_rounded_corners(cc);
+            window_corners::apply(cc);
             Ok(Box::new(AppShell(Some(Desktop::open(
                 &cc.egui_ctx,
                 project,
@@ -158,57 +160,6 @@ impl eframe::App for AppShell {
             drop(app);
             updates.finish();
         }
-    }
-}
-
-#[cfg(windows)]
-fn apply_windows_rounded_corners(_cc: &eframe::CreationContext<'_>) {
-    type Hwnd = *mut core::ffi::c_void;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWCP_ROUND: u32 = 2;
-
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: Hwnd,
-            dw_attribute: u32,
-            pv_attribute: *const core::ffi::c_void,
-            cb_attribute: u32,
-        ) -> i32;
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetActiveWindow() -> Hwnd;
-        fn EnumThreadWindows(
-            dw_thread_id: u32,
-            lpfn: unsafe extern "system" fn(Hwnd, isize) -> i32,
-            l_param: isize,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentThreadId() -> u32;
-    }
-
-    unsafe extern "system" fn round_window(hwnd: Hwnd, _: isize) -> i32 {
-        let preference = DWMWCP_ROUND;
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&preference as *const u32).cast(),
-                core::mem::size_of::<u32>() as u32,
-            );
-        }
-        1
-    }
-
-    unsafe {
-        let active = GetActiveWindow();
-        if !active.is_null() {
-            round_window(active, 0);
-        }
-        EnumThreadWindows(GetCurrentThreadId(), round_window, 0);
     }
 }
 

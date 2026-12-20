@@ -144,24 +144,8 @@ mod platform {
     const ENV_SUBKEY: &str = "Environment";
     const UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kepik";
 
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut c_void,
-            dw_attribute: u32,
-            pv_attribute: *const c_void,
-            cb_attribute: u32,
-        ) -> i32;
-    }
-
     #[link(name = "user32")]
     extern "system" {
-        fn GetActiveWindow() -> *mut c_void;
-        fn EnumThreadWindows(
-            dw_thread_id: u32,
-            lpfn: unsafe extern "system" fn(*mut c_void, isize) -> i32,
-            l_param: isize,
-        ) -> i32;
         fn SendMessageTimeoutW(
             hwnd: isize,
             msg: u32,
@@ -171,11 +155,6 @@ mod platform {
             u_timeout: u32,
             lpdw_result: *mut usize,
         ) -> isize;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentThreadId() -> u32;
     }
 
     #[link(name = "advapi32")]
@@ -397,34 +376,6 @@ mod platform {
                 5000,
                 &mut result,
             );
-        }
-    }
-
-    pub fn apply_windows_rounded_corners() {
-        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-        const DWMWCP_ROUND: u32 = 2;
-
-        unsafe extern "system" fn round_window(hwnd: *mut c_void, _: isize) -> i32 {
-            let preference = DWMWCP_ROUND;
-            // SAFETY: Best-effort Windows 11 corner preference; older OS builds ignore it safely.
-            unsafe {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&preference as *const u32).cast(),
-                    core::mem::size_of::<u32>() as u32,
-                );
-            }
-            1
-        }
-
-        // SAFETY: Enumerates top-level windows owned by the UI thread during startup.
-        unsafe {
-            let active = GetActiveWindow();
-            if !active.is_null() {
-                round_window(active, 0);
-            }
-            let _ = EnumThreadWindows(GetCurrentThreadId(), round_window, 0);
         }
     }
 
@@ -724,8 +675,6 @@ mod platform {
 #[cfg(windows)]
 pub use platform::*;
 
-#[cfg(not(windows))]
-pub fn apply_windows_rounded_corners() {}
 #[cfg(not(windows))]
 pub fn motion() -> bool {
     true

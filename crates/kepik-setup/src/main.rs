@@ -11,6 +11,9 @@ mod online;
 mod system_theme;
 mod text;
 mod ui;
+#[cfg(windows)]
+#[path = "../../kepik-desktop/src/window_corners.rs"]
+mod window_corners;
 include!("files.rs");
 include!(concat!(env!("OUT_DIR"), "/package.rs"));
 
@@ -809,7 +812,8 @@ fn main() -> eframe::Result {
         "Kepik Setup",
         options,
         Box::new(|cc| {
-            native::apply_windows_rounded_corners();
+            #[cfg(windows)]
+            window_corners::apply(cc);
             Ok(Box::new(Setup::new(&cc.egui_ctx)))
         }),
     )
