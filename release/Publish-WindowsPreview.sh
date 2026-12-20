@@ -5,8 +5,9 @@ trap 'echo "::error::Preview publication stopped at line $LINENO"' ERR
 repo=dy2is/kepik
 api="repos/$repo"
 [[ $GITHUB_RUN_NUMBER =~ ^[1-9][0-9]*$ ]]
+[[ $PREVIEW_BUILD_OFFSET =~ ^[1-9][0-9]*$ ]]
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
-tag="preview-$version.$((GITHUB_RUN_NUMBER + 4))"
+tag="preview-$version.$((GITHUB_RUN_NUMBER + PREVIEW_BUILD_OFFSET))"
 [[ $GITHUB_REPOSITORY == "$repo" && $GITHUB_REF == refs/heads/main ]]
 [[ $tag =~ ^preview-[0-9]+\.[0-9]+\.[0-9]+\.[1-9][0-9]*$ ]]
 cd preview
