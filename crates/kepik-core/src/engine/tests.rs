@@ -38,7 +38,7 @@ impl Response {
         }
     }
 
-    fn http_error(status: u16, body: impl Into<String>) -> Self {
+    pub(super) fn http_error(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
             body: body.into(),
@@ -1833,6 +1833,65 @@ async fn setup_524_after_settled_tool_calls_retries_and_recovers() {
     assert!(output.contains(&EngineEvent::AssistantCommitted {
         text: "recovered\n\n".into()
     }));
+}
+
+#[tokio::test]
+async fn setup_524_after_progress_restarts_delay_without_repeating_note_or_tool() {
+    let provider = ScriptedProvider::start(vec![
+        Response::http_error(524, "gateway timeout"),
+        Response::sse(tool_stream(
+            vec![tool("call-1", "read", json!({"path": "a.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        Response::http_error(524, "gateway timeout"),
+        answer("recovered\n\n"),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    let waits: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::ProviderRetry { attempt, delay_ms } => Some((*attempt, *delay_ms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(waits, [(1, 1000), (1, 1000)]);
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[2], requests[3]);
+    assert_ne!(requests[0], requests[2]);
+    let events = harness.events();
+    let retries: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("retry"))
+        .collect();
+    assert_eq!(retries.len(), 2);
+    for (n, row) in retries.iter().enumerate() {
+        assert_eq!(row.get("retry"), Some(&json!(n + 1)));
+        assert_eq!(row.get("delay_ms"), Some(&json!(1_000)));
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind() == Some("note")
+                && e.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("HTTP 524")))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind() == Some("tool_result"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

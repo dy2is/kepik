@@ -89,6 +89,21 @@ fn turn_status(
     // legacy deterministic frame. The Ascii tier never animates (spinner_glyph
     // returns a static '*'), so words carry the state there.
     let live_glyph = || crate::surface::spinner_glyph(glyph, spinner_phase);
+    if matches!(
+        class,
+        crate::wait::WaitClass::Streaming | crate::wait::WaitClass::Thinking
+    ) {
+        if let Some((attempt, delay_ms)) = view.provider_retry {
+            return (
+                format!(
+                    "  {} HTTP 524 retry #{attempt} ({}s wait)",
+                    live_glyph(),
+                    delay_ms.div_ceil(1000)
+                ),
+                tinted(theme.warning),
+            );
+        }
+    }
     match class {
         crate::wait::WaitClass::Gate => ("  approval needed".to_owned(), tinted(theme.warning)),
         crate::wait::WaitClass::GateAck => (
@@ -304,7 +319,8 @@ pub(crate) fn slim_status_runs(
     // never a failure claim and never a progress percentage. The lane paints
     // the short label; the Info tab keeps the exact duration.
     let stall_cue = "no updates";
-    let stalled = wait.stalled.is_some()
+    let stalled = view.provider_retry.is_none()
+        && wait.stalled.is_some()
         && crate::wait::wait_class(
             view.generation,
             view.gate_modal.as_ref(),
@@ -1430,6 +1446,27 @@ mod tests {
         runs.iter()
             .find(|run| run.text.contains(word))
             .unwrap_or_else(|| panic!("TURN word {word:?} missing: {}", text_of(runs)))
+    }
+
+    #[test]
+    fn retry_label_yields_to_offline_and_tool_status() {
+        let mut view = view();
+        view.set_generation(crate::state::GenerationState::Waiting);
+        view.provider_retry = Some((7, 16_000));
+        let label = |connected, tools| {
+            turn_status(
+                &view,
+                &theme(),
+                GlyphTier::Ascii,
+                0,
+                connected,
+                &facts(tools, false, None, None),
+            )
+            .0
+        };
+        assert!(label(true, 0).contains("HTTP 524 retry #7 (16s wait)"));
+        assert!(label(false, 0).contains("link down"));
+        assert!(label(true, 1).contains("running tool"));
     }
 
     fn facts(

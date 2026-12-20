@@ -123,6 +123,11 @@ pub enum EngineEvent {
         context_boundary_n: u64,
     },
     Phase(PhaseObservation),
+    /// Live HTTP 524 backoff for the current request, never transcript content.
+    ProviderRetry {
+        attempt: u32,
+        delay_ms: u64,
+    },
     UserAccepted {
         text: String,
         /// Durable journal row accepted for this prompt. The daemon exposes

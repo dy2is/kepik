@@ -626,6 +626,8 @@ pub(crate) fn french(label: &str) -> &str {
         "tool calls" => "appels d’outil",
         "model request" => "requête au modèle",
         "model requests" => "requêtes au modèle",
+        "Retry number" => "Relance n°",
+        "Wait time" => "Délai de",
         "No text reply was recorded." => "Aucune réponse textuelle enregistrée.",
         "Working…" => "En cours…",
         "Add instructions without stopping…" => "Précisez la demande sans arrêter la réponse…",

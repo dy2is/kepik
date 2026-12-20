@@ -3391,6 +3391,7 @@ impl ProjectionReducer {
             );
         }
         self.context_request = None;
+        view.provider_retry = None;
         view.context_observation = None;
     }
 
@@ -3573,7 +3574,12 @@ impl ProjectionReducer {
         // Context lifecycle facts and the plan belong to the attached session.
         if matches!(
             event.event.as_str(),
-            "provider_request" | "provider_done" | "turn_start" | "meta" | "todo"
+            "provider_request"
+                | "provider_done"
+                | "provider_retry"
+                | "turn_start"
+                | "meta"
+                | "todo"
         ) && (self
             .session_id
             .as_deref()
@@ -3854,6 +3860,7 @@ impl ProjectionReducer {
                 event.event.as_str(),
                 "turn_start"
                     | "turn_end"
+                    | "provider_retry"
                     | "error"
                     | "assistant"
                     | "assistant_committed"
@@ -4497,6 +4504,32 @@ impl ProjectionReducer {
                 self.diagnostics
                     .push(format!("approval response: {}", event.identity_key()));
             }
+            "provider_retry" => {
+                let turn = event
+                    .turn_id
+                    .as_deref()
+                    .or_else(|| event.payload["turn_id"].as_str());
+                if !self.in_replay_mode
+                    && !self.turn_terminal
+                    && turn.is_some()
+                    && turn == self.current_turn_id.as_deref()
+                    && matches!(
+                        view.generation,
+                        GenerationState::Waiting | GenerationState::Generating
+                    )
+                    && event.payload["status"].as_u64() == Some(524)
+                {
+                    if let (Some(attempt), Some(delay)) = (
+                        event.payload["attempt"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|n| *n > 0),
+                        event.payload["delay_ms"].as_u64(),
+                    ) {
+                        view.provider_retry = Some((attempt, delay));
+                    }
+                }
+            }
             "provider_request" => {
                 let Some(request) = context_request_frame else {
                     return;
@@ -4520,6 +4553,7 @@ impl ProjectionReducer {
                         .is_none_or(|current| request.context_n > current.context_n)
                 {
                     self.context_watermark = Some(request.context_n);
+                    view.provider_retry = None;
                     view.context_observation = None;
                     self.context_request = Some(request);
                 }
@@ -4543,6 +4577,7 @@ impl ProjectionReducer {
                 {
                     return;
                 }
+                view.provider_retry = None;
                 view.context_observation = observation;
             }
             "usage" => {
@@ -5665,6 +5700,51 @@ mod tests {
             "provider artifact bytes must never render: {:?}",
             view.entries
         );
+    }
+
+    #[test]
+    fn provider_retry_is_transient_and_scoped_to_the_active_turn() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let retry = |n, turn: &str| {
+            WireEvent::live(
+                "session",
+                n,
+                "provider_retry",
+                json!({"turn_id":turn,"status":524,"attempt":3,"delay_ms":4000}),
+            )
+        };
+        reducer.reduce(
+            &event(1, "turn_start", json!({"turn_id":"t"})),
+            &mut view,
+            &theme,
+        );
+        reducer.reduce(&retry(2, "old"), &mut view, &theme);
+        assert_eq!(view.provider_retry, None);
+        reducer.reduce(&retry(3, "t"), &mut view, &theme);
+        assert_eq!(view.provider_retry, Some((3, 4000)));
+        assert!(view.entries.is_empty());
+        reducer.reduce(
+            &event(
+                4,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"r","context_n":4}),
+            ),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.provider_retry, None);
+        reducer.reduce(&retry(5, "t"), &mut view, &theme);
+        assert!(view.provider_retry.is_some());
+        reducer.reduce(
+            &event(6, "turn_end", json!({"turn_id":"t","reason":"interrupted"})),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.provider_retry, None);
+        reducer.reduce(&retry(7, "t"), &mut view, &theme);
+        assert_eq!(view.provider_retry, None);
     }
 
     /// The engine's per-request lifecycle rows (`provider_request`,

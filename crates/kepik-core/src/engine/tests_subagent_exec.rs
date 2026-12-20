@@ -1347,6 +1347,65 @@ async fn cancellation_settles_each_started_sibling_and_skips_later_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_deadline_during_524_returns_receipt_evidence_without_replaying_work() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![spawn_call(
+                "delegate",
+                json!({"objective": "inspect the fixture", "mode": "ro", "timeout_ms": 800}),
+            )],
+            "tool_calls",
+        )),
+        Response::sse(tool_stream(
+            vec![read_call("child-read", "fixture.txt")],
+            "tool_calls",
+        )),
+        Response::http_error(524, "private provider detail"),
+        Response::sse(text_stream("parent final")),
+    ])
+    .await;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("fixture.txt"), "private child output").unwrap();
+    let mut engine = engine_for(&provider, &home, &workspace, true, 0);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.chat_events("delegate", |_| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    let rows = Journal::open_existing(home.path(), "parent")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let finish = finish_row(&rows);
+    assert_eq!(finish.get("report_ok"), Some(&json!(false)));
+    let result = spawn_result(&rows);
+    assert_eq!(result.get("status"), Some(&json!("aborted")));
+    assert_eq!(result.get("error_kind"), Some(&json!("timeout")));
+    let text = result.get("text").unwrap().as_str().unwrap();
+    assert!(text.contains("budget timeout:"));
+    assert!(text.contains("objective unverified"));
+    assert!(text.contains("Tool results: 1 (1 succeeded). Provider errors: 1."));
+    let sid = finish.get("child_session_id").unwrap().as_str().unwrap();
+    let child = Journal::open_existing(home.path(), sid).unwrap();
+    let receipt = child
+        .events()
+        .iter()
+        .find(|r| r.kind() == Some("tool_result"))
+        .unwrap();
+    let evidence = format!("#{} read succeeded", receipt.n().unwrap());
+    assert!(text.contains(&evidence));
+    let parent = requests[3]["messages"].to_string();
+    assert!(parent.contains(&evidence));
+    assert!(!parent.contains("private child output"));
+    assert!(!parent.contains("private provider detail"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wall_clock_cap_stops_the_child_and_names_the_kill() {
     let provider = ScriptedProvider::start(vec![
         Response::sse(tool_stream(

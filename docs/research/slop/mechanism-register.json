@@ -185,6 +185,43 @@
       "removal_condition": "Remove if the first-party provider stops supporting explicit boundaries or implicit caching reliably preserves the same stable prefix at equal or lower cost."
     },
     {
+      "id": "engine.recovery_progress",
+      "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-tui",
+      "contract": "Keep native and legacy failures in summaries ahead of transport noise. Count unchanged open plan steps only at logical request boundaries. Return bounded receipt references on child interruption without raw tool output. Reset HTTP 524 backoff on a new logical request, preserving turn accounting. Show the wait only on the active turn.",
+      "paths": [
+        "crates/kepik-core/src/memory/context_assembly.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/engine_event.rs",
+        "crates/kepik-core/src/engine/no_progress.rs",
+        "crates/kepik-core/src/engine/resilience.rs",
+        "crates/kepik-core/src/engine/subagent_exec.rs",
+        "crates/kepik-core/src/engine/tests.rs",
+        "crates/kepik-core/src/engine/tests_subagent_exec.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-desktop/src/conversation.rs",
+        "crates/kepik-desktop/src/conversation/tests.rs",
+        "crates/kepik-desktop/src/preferences/locale.rs",
+        "crates/kepik-tui/src/chrome.rs",
+        "crates/kepik-tui/src/reducer.rs",
+        "crates/kepik-tui/src/state.rs"
+      ],
+      "tests": [
+        "memory::context_assembly::tests::episode_prioritizes_native_and_legacy_failures_without_losing_instructions",
+        "memory::context_assembly::tests::episode_excludes_transport_and_progress_without_dropping_evidence",
+        "engine::no_progress::tests::plan_age_tracks_real_changes_and_resets_on_steering",
+        "engine::subagent_exec::tests::partial_evidence_is_bounded_and_scoped_to_the_current_child_turn",
+        "engine::tests_subagent_exec::child_deadline_during_524_returns_receipt_evidence_without_replaying_work",
+        "engine::tests::setup_524_after_progress_restarts_delay_without_repeating_note_or_tool",
+        "wire::tests::provider_retry_is_live_and_scoped_to_the_turn",
+        "conversation::tests::retry_status_replaces_itself_and_clears_without_transcript_rows",
+        "chrome::tests::retry_label_yields_to_offline_and_tool_status",
+        "reducer::tests::provider_retry_is_transient_and_scoped_to_the_active_turn"
+      ],
+      "negative_control": "Ignore failed receipts, sample retries, reset the age on identical plans, remove the child receipt bound, retain backoff across requests or accept a stale retry frame.",
+      "cost": "S",
+      "removal_condition": "Retire each projection once the shared provider and journal protocol supplies equivalent failure, progress, child receipt and transient retry information."
+    },
+    {
       "id": "engine.provider_backpressure",
       "owner": "kepik-core",
       "contract": "Honor valid Retry-After directives and gateway backoff. Only a typed HTTP 524 before stream output and with all prior calls settled can outlive the normal retry count and accept a longer wait. Both stop modes and explicit turn budgets still apply. Allow only a single fresh retry on a bare 429.",

@@ -1868,6 +1868,25 @@ fn digest_n(event: &Value) -> String {
     }
 }
 
+// Native receipts use tool + failed. Older and synthetic receipts may use
+// name + error. Keep the digest and its structured error counts in sync.
+fn result_tool_name(event: &Value) -> Option<&Value> {
+    event
+        .get("tool")
+        .filter(|value| value.as_str().is_some_and(|s| !s.is_empty()))
+        .or_else(|| event.get("name"))
+}
+
+fn tool_result_failed(event: &Value) -> bool {
+    event
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| {
+            status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("error")
+        })
+        || py_truthy_opt(event.get("error"))
+}
+
 /// Port of `_digest_line` (`context.py:126-210`): one information-dense line per
 /// journal event for the deterministic episode fallback. The Rust projection
 /// renders this string as the episode prose; nothing here is model-authored.
@@ -1927,7 +1946,7 @@ fn digest_line(event: &Value) -> String {
                         "ok".to_owned()
                     }
                 });
-            let name = py_str_or(event.get("name"), "");
+            let name = py_str_or(result_tool_name(event), "");
             format!(
                 "{n} tool_result [{status}] {name}: {}",
                 first.chars().take(150).collect::<String>()
@@ -2055,25 +2074,20 @@ fn digest_events(events: &[Value], cap: usize, envelope_chars: usize) -> String 
     let mut rest: Vec<&Value> = Vec::new();
     for event in events {
         match event.get("kind").and_then(Value::as_str).unwrap_or("") {
-            // Economic-selection notes are machine accounting, not
-            // narrative: they join the strided sample, never the head.
-            "note" if event.get("economic_cleared").is_some() => rest.push(event),
+            // Selection accounting remains available to the compactor.
+            "note" if event.get("economic_cleared").is_some() => continue,
             "user" | "objective" | "note" | "constraint_fired" => prio.push(event),
-            "tool_result"
-                if py_truthy(event.get("error").unwrap_or(&Value::Null))
-                    || event.get("status").and_then(Value::as_str) == Some("error") =>
-            {
-                prio.push(event)
-            }
+            "tool_result" if tool_result_failed(event) => prio.push(event),
             "assistant" | "tool_call" | "action" | "tool_result" | "todo" => rest.push(event),
             "task" | "attempt" | "hypothesis" | "decision" => rest.push(event),
             "held" | "wstate" => continue,
             // Transport/bookkeeping rows are never narrative: streaming
             // deltas, provider accounting and turn scaffolding must not
             // occupy digest slots ahead of actual instructions.
-            "stream_text" | "stream_tool" | "stream_result" | "provider_request"
-            | "provider_done" | "turn_start" | "turn_end" | "meta" | "effect_started"
-            | "connection" => continue,
+            "stream_text" | "stream_tool" | "stream_result" | "stream_thinking"
+            | "provider_request" | "provider_done" | "provider_error" | "provider_cancelled"
+            | "retry" | "subagent_progress" | "turn_start" | "turn_end" | "meta"
+            | "effect_started" | "connection" => continue,
             // Quality rows are engine bookkeeping, never model context. The
             // prefix arm precedes the fallback so a new `quality_*` kind can
             // never leak its reasons or receipts into the episode digest.
@@ -2325,14 +2339,14 @@ fn structured_ledger(span: &[Value], history: &[Value], start: u64, end: u64) ->
     let mut tool_errors = serde_json::Map::new();
     for event in span {
         if event.get("kind").and_then(Value::as_str) == Some("tool_result")
-            && py_str_or(event.get("status"), "").to_lowercase() == "error"
+            && tool_result_failed(event)
         {
             // Python indexes a dict with the RAW name (`errs[ev.get('name',
             // '?')]`); `json.dumps` then renders None as "null" and numbers
             // as their decimal spelling (H2). An unhashable (list/dict) name
             // aborts the oracle's whole ledger try-block, leaving the initial
             // empty `tool_errors` — mirror that fail-open shape.
-            let key = match event.get("name") {
+            let key = match result_tool_name(event) {
                 None => "?".to_owned(),
                 Some(Value::Array(_) | Value::Object(_)) => {
                     tool_errors = serde_json::Map::new();
@@ -6623,6 +6637,56 @@ mod tests {
         include_str!("../../../../fixtures/context-memory/slate_legacy_1_v1/keystone.json");
 
     // ---- S2: legacy `_slate` Part 1a (objective/plan/keystone composition) ----
+
+    #[test]
+    fn episode_prioritizes_native_and_legacy_failures_without_losing_instructions() {
+        let events = vec![
+            json!({"n":0,"kind":"user","text":"Inspect only"}),
+            json!({"n":1,"kind":"tool_result","tool":"grep","status":"benign_no_match"}),
+            json!({"n":2,"kind":"tool_result","tool":"read","status":"succeeded","text":"failed"}),
+            json!({"n":3,"kind":"tool_result","tool":"exec","status":"not_executed","error_kind":"constraint"}),
+            json!({"n":4,"kind":"tool_result","tool":"read","status":"failed","error_kind":"input","text":"Missing file"}),
+            json!({"n":5,"kind":"tool_result","name":"exec","status":"error","text":"No runtime"}),
+            json!({"n":6,"kind":"user","text":"Keep the backup"}),
+        ];
+        let digest = digest_events(&events, 4, 128);
+        for expected in [
+            "Inspect only",
+            "tool_result [failed] read: Missing file",
+            "tool_result [error] exec: No runtime",
+            "Keep the backup",
+        ] {
+            assert!(digest.contains(expected), "{digest}");
+        }
+        let ledger = structured_ledger(&events, &events, 0, events.len() as u64);
+        assert_eq!(ledger["tool_errors"], json!({"read":1,"exec":1}));
+    }
+
+    #[test]
+    fn episode_excludes_transport_and_progress_without_dropping_evidence() {
+        let mut events = vec![json!({"n":0,"kind":"user","text":"Inspect only"})];
+        for kind in [
+            "retry",
+            "provider_error",
+            "provider_cancelled",
+            "subagent_progress",
+            "stream_thinking",
+        ] {
+            events.push(json!({"n":events.len(),"kind":kind,"text":"telemetry"}));
+        }
+        events.push(json!({"n":6,"kind":"note","economic_cleared":["c1"],"text":"telemetry"}));
+        events.push(json!({"n":7,"kind":"note","text":"Keep this note"}));
+        events.push(json!({"n":8,"kind":"tool_result","tool":"read","status":"succeeded","text":"Found manifest"}));
+        events.push(json!({"n":9,"kind":"assistant","text":"Reviewed manifest"}));
+        let digest = digest_events(&events, 4, 128);
+        assert!(digest.contains("Keep this note"), "{digest}");
+        assert!(
+            digest.contains("[succeeded] read: Found manifest"),
+            "{digest}"
+        );
+        assert!(digest.contains("Reviewed manifest"), "{digest}");
+        assert!(!digest.contains("telemetry"), "{digest}");
+    }
 
     #[test]
     fn quality_rows_never_enter_the_episode_digest() {

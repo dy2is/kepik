@@ -224,6 +224,7 @@ pub struct Conversation {
     turn: Option<String>,
     turn_start: usize,
     can_group_retry: bool,
+    provider_retry: Option<(u32, u64)>,
     running: bool,
     ended: bool,
     view_only: bool,
@@ -811,6 +812,13 @@ impl Conversation {
             // The next objective is active, but its turn_start has not arrived.
             return None;
         }
+        if let Some((attempt, seconds)) = self.provider_retry.filter(|_| self.running) {
+            return Some(format!(
+                "HTTP 524 · {} {attempt} · {} {seconds} s",
+                tr("Retry number"),
+                tr("Wait time")
+            ));
+        }
         let calls = self
             .activities
             .keys()
@@ -1023,6 +1031,19 @@ impl Conversation {
             }
         }
         let text = field(event, "text");
+        if matches!(
+            kind,
+            "turn_start"
+                | "turn_end"
+                | "turn_suspend"
+                | "error"
+                | "provider_done"
+                | "assistant_delta"
+                | "text"
+                | "tool"
+        ) {
+            self.provider_retry = None;
+        }
         match kind {
             "queue_state" | "queue_added" | "queue_updated" | "queue_cancelled"
             | "queue_injected" => self.queue.update(event),
@@ -1180,11 +1201,25 @@ impl Conversation {
                 self.record_message(event, self.rows.len());
                 self.rows.push(row);
             }
+            "provider_retry"
+                if self.running && !self.ended && turn.is_some() && event["status"] == 524 =>
+            {
+                if let (Some(attempt), Some(ms)) = (
+                    event["attempt"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| *n > 0),
+                    event["delay_ms"].as_u64(),
+                ) {
+                    self.provider_retry = Some((attempt, ms.div_ceil(1000)));
+                }
+            }
             "provider_request" => {
                 // Older requests may have no ID. Dispatch still separates attempts.
                 self.can_group_retry = false;
                 let id = field(event, "request_id");
                 if id.is_empty() || self.requests.insert(id.into()) {
+                    self.provider_retry = None;
                     self.streaming = None;
                 }
             }

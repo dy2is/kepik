@@ -127,6 +127,10 @@ pub(crate) fn event_to_wire(
         // rides M10 as a recorded deferral. `stream_spool_kind` stays
         // thinking/text/tool/result, so note frames never enter the spool.
         EngineEvent::PlanUpdated(snapshot) => ("todo", snapshot),
+        EngineEvent::ProviderRetry { attempt, delay_ms } => (
+            "provider_retry",
+            json!({"status": 524, "attempt": attempt, "delay_ms": delay_ms}),
+        ),
         EngineEvent::Note { text } => ("note", json!({"text": text})),
         EngineEvent::ToolCall {
             call_id,
@@ -2073,6 +2077,28 @@ mod tests {
         for key in ["stage", "classification"] {
             assert_eq!(live.payload[key], replay[0].payload[key]);
         }
+    }
+
+    #[test]
+    fn provider_retry_is_live_and_scoped_to_the_turn() {
+        let sequence = Mutex::new(BTreeMap::new());
+        let wire = event_to_wire(
+            "s",
+            EngineEvent::ProviderRetry {
+                attempt: 9,
+                delay_ms: 16000,
+            },
+            &sequence,
+            Some("turn-7"),
+        )
+        .unwrap();
+        assert_eq!(wire.event, "provider_retry");
+        assert_eq!(
+            wire.payload,
+            json!({"status":524,"attempt":9,"delay_ms":16000,"turn_id":"turn-7"})
+        );
+        assert!(wire.journal_n.is_none());
+        assert_eq!(stream_spool_kind("provider_retry"), None);
     }
 
     #[test]

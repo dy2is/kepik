@@ -1001,6 +1001,8 @@ pub struct ViewState {
     pub terminal_width: u16,
     pub terminal_height: u16,
     pub generation: GenerationState,
+    /// Ephemeral HTTP 524 backoff, scoped to the current provider attempt.
+    pub(crate) provider_retry: Option<(u32, u64)>,
     pub spinner_phase: usize,
     pub queue_depth: usize,
     /// Latest complete daemon TODO snapshot. It is replaced atomically; the
@@ -1148,6 +1150,7 @@ impl ViewState {
             terminal_width,
             terminal_height,
             generation: GenerationState::Idle,
+            provider_retry: None,
             spinner_phase: 0,
             queue_depth: 0,
             tasks: Vec::new(),
@@ -1813,6 +1816,7 @@ impl ViewState {
     }
 
     pub fn set_generation(&mut self, generation: GenerationState) {
+        self.provider_retry = None;
         self.generation = generation;
     }
 

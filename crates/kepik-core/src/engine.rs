@@ -2964,7 +2964,13 @@ impl Engine {
                 no_progress.reset_advice();
                 next_hint = None;
             }
-            let progress_hint: Option<String> = next_hint.take();
+            let plan_age = plan
+                .as_ref()
+                .map_or(0, |p| no_progress.plan_age(p, iteration));
+            let progress_hint = next_hint.take().or_else(|| {
+                (plan_age >= 5 && plan_age.is_multiple_of(5) && (plan_age / 5).is_power_of_two())
+                    .then(|| format!("Plan unchanged for {plan_age} steps. Use existing results to distinguish verified work, open questions and blockers. Update the plan only if its state changed. Choose the next missing check or explain what prevents it."))
+            });
             self.receive_peer_messages(turn_id)?;
             // H1 observations (derived, never authoritative): the seam is
             // evaluated (Boundary) and the pre-request decision for this
@@ -3023,7 +3029,7 @@ impl Engine {
                     requests_max: u64::from(budget.max_requests.unwrap_or(0)),
                     no_effect: 0,
                     no_effect_max: None,
-                    steps_since_todo: 0,
+                    steps_since_todo: u64::from(plan_age),
                     plan_stale_max: 0,
                     observed_input_tokens: observed.input_tokens,
                     observed_cache_read_tokens: observed.cache_read_tokens,
@@ -3119,6 +3125,7 @@ impl Engine {
             // A transport retry is still the same logical request. Never
             // hand partial output from a previous attempt to a new account.
             let mut may_have_output = false;
+            retry_budget.begin_request();
             let (request_id, protocol) = 'request: loop {
                 if cancellation.is_now() {
                     return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
@@ -3361,12 +3368,16 @@ impl Engine {
                                         .saturating_sub(started.elapsed()),
                                 );
                             }
-                            if step == 0 {
+                            if !retry_budget.has_setup_timeouts() {
                                 self.emit_note(
                                     "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time.",
                                     &mut emit,
                                 )?;
                             }
+                            emit(EngineEvent::ProviderRetry {
+                                attempt: retry_budget.next_setup_timeout(),
+                                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                            });
                         }
                         match self
                             .retry_after_provider_error(

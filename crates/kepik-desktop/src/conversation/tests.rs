@@ -9,6 +9,38 @@ fn attached() -> Conversation {
 }
 
 #[test]
+fn retry_status_replaces_itself_and_clears_without_transcript_rows() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"root"}));
+    let retry =
+        |turn, attempt| json!({"turn_id":turn,"status":524,"attempt":attempt,"delay_ms":16000});
+    send(&mut c, "provider_retry", retry("old", 3));
+    assert!(c.tool_progress().is_none());
+    for attempt in [1, 12] {
+        send(&mut c, "provider_retry", retry("root", attempt));
+        assert_eq!(
+            c.tool_progress().unwrap(),
+            format!(
+                "HTTP 524 · {} {attempt} · {} 16 s",
+                tr("Retry number"),
+                tr("Wait time")
+            )
+        );
+    }
+    assert!(c.rows.is_empty());
+    send(&mut c, "provider_request", json!({"request_id":"r"}));
+    assert!(c.tool_progress().is_none());
+    send(&mut c, "provider_retry", retry("root", 13));
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"root","reason":"interrupted"}),
+    );
+    send(&mut c, "provider_retry", retry("root", 14));
+    assert!(c.provider_retry.is_none());
+}
+
+#[test]
 fn two_spawns_are_two_links_even_with_reversed_results_and_replayed_receipts() {
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"root"}));

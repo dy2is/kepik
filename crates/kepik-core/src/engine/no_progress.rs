@@ -7,6 +7,7 @@
 
 use super::CommandFailure;
 use crate::memory::evidence::{exit_status_is_authoritative, is_direct_test_command, is_test_cmd};
+use crate::tools::plan::{PlanSnapshot, PlanStep, PlanStepStatus};
 use crate::tools::{ToolResult, ToolStatus};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ pub(crate) struct NoProgress {
     mutations: BTreeMap<String, MutationHistory>,
     batch: u32,
     silent_batches: u32,
+    plan_items: Vec<PlanStep>,
+    plan_since: u32,
     command_batches: u32,
     command_seen: bool,
     batch_failed: bool,
@@ -270,6 +273,7 @@ impl NoProgress {
     /// A new instruction can legitimately ask for a recheck. Keep the
     /// separate, turn-wide protections against repeated effects intact.
     pub(crate) fn reset_advice(&mut self) {
+        self.plan_items.clear();
         self.silent_batches = 0;
         self.batch_failed = false;
         self.recovery = None;
@@ -277,6 +281,25 @@ impl NoProgress {
         self.command_history.clear();
         self.mutations.clear();
         self.reset_command_advice();
+    }
+
+    /// Count logical steps, not HTTP attempts. Reposting the same checklist
+    /// doesn't establish progress, and a long inspection isn't a failure.
+    pub(crate) fn plan_age(&mut self, plan: &PlanSnapshot, step: u32) -> u32 {
+        if self.plan_items != plan.items {
+            self.plan_items.clone_from(&plan.items);
+            self.plan_since = step;
+        }
+        if plan.items.iter().any(|item| {
+            matches!(
+                item.status,
+                PlanStepStatus::Active | PlanStepStatus::Pending
+            )
+        }) {
+            step.saturating_sub(self.plan_since)
+        } else {
+            0
+        }
     }
 
     fn reset_command_advice(&mut self) {
@@ -768,6 +791,29 @@ mod tests {
             }
         }
         assert_eq!(checkpoints, [3, 6, 12, 24]);
+    }
+
+    #[test]
+    fn plan_age_tracks_real_changes_and_resets_on_steering() {
+        let mut state = NoProgress::new();
+        let mut plan = PlanSnapshot::default();
+        assert_eq!(state.plan_age(&plan, 7), 0);
+        plan.items.push(PlanStep {
+            id: "a".into(),
+            text: "Check".into(),
+            status: PlanStepStatus::Pending,
+            done_when: None,
+        });
+        assert_eq!(state.plan_age(&plan, 8), 0);
+        assert_eq!(state.plan_age(&plan.clone(), 13), 5);
+        plan.items[0].status = PlanStepStatus::Active;
+        assert_eq!(state.plan_age(&plan, 14), 0);
+        assert_eq!(state.plan_age(&plan, 20), 6);
+        state.reset_advice();
+        assert_eq!(state.plan_age(&plan, 21), 0);
+        plan.items[0].status = PlanStepStatus::Done;
+        assert_eq!(state.plan_age(&plan, 22), 0);
+        assert_eq!(state.plan_age(&plan, 40), 0);
     }
 
     #[test]

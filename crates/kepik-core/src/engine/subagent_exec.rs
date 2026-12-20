@@ -1038,10 +1038,20 @@ impl Child {
         let (tool_status, text) = match (error, report) {
             (None, report) => (ToolStatus::Succeeded, report.unwrap_or_default()),
             (Some(reason), _) if status == "failed" => (ToolStatus::Failed, reason),
-            (Some(reason), Some(partial)) => {
-                (ToolStatus::Aborted, format!("{reason}\n\n{partial}"))
+            (Some(mut reason), partial) => {
+                if let Some(turn) = child_turn_id.as_deref() {
+                    if let Some(summary) = partial_evidence(&child.journal.evidence_events(), turn)
+                    {
+                        reason.push('\n');
+                        reason.push_str(&summary);
+                    }
+                }
+                if let Some(text) = partial {
+                    reason.push_str("\n\n");
+                    reason.push_str(&text);
+                }
+                (ToolStatus::Aborted, reason)
             }
-            (Some(reason), None) => (ToolStatus::Aborted, reason),
         };
         let mut result = ToolResult::new(&envelope, tool_status, true, text);
         result.error_kind = error_kind;
@@ -1236,6 +1246,63 @@ fn child_budget_stop(kepik_home: &Path, child_sid: &str, steps_cap: i64) -> Stri
     }
 }
 
+/// The parent can locate receipts via the spawn's child_session_id and row
+/// numbers. Never forward tool output, arguments or provider-supplied IDs.
+fn partial_evidence(rows: &[crate::journal::JournalEvent], turn: &str) -> Option<String> {
+    let start = rows.iter().rposition(|r| r.kind() == Some("turn_start"))?;
+    if rows[start].get("turn_id")?.as_str()? != turn {
+        return None;
+    }
+    let mut results = 0;
+    let mut succeeded = 0;
+    let mut errors = 0;
+    let mut recent = Vec::new();
+    for row in rows[start..].iter().rev() {
+        match row.kind() {
+            Some("provider_error") => errors += 1,
+            Some("tool_result") => {
+                results += 1;
+                let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "succeeded" {
+                    succeeded += 1;
+                }
+                if recent.len() < 4 {
+                    let Some(n) = row.n() else { continue };
+                    let tool = row
+                        .get("tool")
+                        .or_else(|| row.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let label = match tool {
+                        "read" | "list_dir" | "glob" | "grep" | "exec" | "write" | "edit"
+                        | "load_skill" => tool,
+                        _ => "tool",
+                    };
+                    let outcome = match status {
+                        "succeeded" | "failed" | "not_executed" | "uncertain" | "aborted"
+                        | "denied" | "rejected" | "running" => status,
+                        _ => "other",
+                    };
+                    recent.push(format!("#{n} {label} {outcome}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if results == 0 && errors == 0 {
+        return None;
+    }
+    let mut summary = format!(
+        "Partial child turn, objective unverified. Tool results: {results} ({succeeded} succeeded). Provider errors: {errors}."
+    );
+    if !recent.is_empty() {
+        summary.push_str(" Latest child journal rows first: ");
+        summary.push_str(&recent.join(", "));
+        summary.push_str(". Verify effects before repeating actions.");
+    }
+    Some(summary)
+}
+
 fn cap_child_report(text: String) -> String {
     if text.chars().count() <= CHILD_REPORT_INLINE_CAP {
         return text;
@@ -1257,6 +1324,47 @@ mod tests {
     use crate::Engine;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[test]
+    fn partial_evidence_is_bounded_and_scoped_to_the_current_child_turn() {
+        let home = tempdir().unwrap();
+        let mut journal = Journal::new(home.path(), "child").unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id":"old"}))
+            .unwrap();
+        journal
+            .emit("tool_result", json!({"status":"succeeded","tool":"write"}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"turn_id":"old","reason":"done"}))
+            .unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id":"current"}))
+            .unwrap();
+        assert!(partial_evidence(journal.events(), "current").is_none());
+        assert!(partial_evidence(journal.events(), "old").is_none());
+        for _ in 0..5 {
+            journal
+                .emit(
+                    "tool_result",
+                    json!({"tool":"read","status":"failed","text":"private"}),
+                )
+                .unwrap();
+        }
+        journal
+            .emit(
+                "tool_result",
+                json!({
+                    "name":"private", "status":"private", "call_id":"private", "text":"private",
+                }),
+            )
+            .unwrap();
+        let summary = partial_evidence(journal.events(), "current").unwrap();
+        assert!(summary.contains("Tool results: 6 (0 succeeded)"));
+        assert_eq!(summary.matches('#').count(), 4);
+        assert!(summary.contains("#9 tool other, #8 read failed"));
+        assert!(!summary.contains("private"));
+    }
 
     #[test]
     fn prepare_spawn_propagates_settings_home_session_effort_and_caps() {

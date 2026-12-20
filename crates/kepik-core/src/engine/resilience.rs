@@ -235,6 +235,8 @@ pub struct RetryBudget {
     setup_server_extra_used: u8,
     /// Safe HTTP 524 retries are counted independently of the finite budgets.
     setup_timeouts: u32,
+    /// Backoff belongs to the current logical request, unlike turn accounting.
+    setup_timeout_step: u32,
 }
 
 impl RetryBudget {
@@ -247,6 +249,7 @@ impl RetryBudget {
             retries_used: 0,
             setup_server_extra_used: 0,
             setup_timeouts: 0,
+            setup_timeout_step: 0,
         }
     }
 
@@ -290,6 +293,7 @@ impl RetryBudget {
         }
         if stage == RetryStage::SetupTimeout && class == RetryClass::Server {
             self.setup_timeouts = self.setup_timeouts.saturating_add(1);
+            self.setup_timeout_step = self.setup_timeout_step.saturating_add(1);
             return true;
         }
         self.claim().is_some()
@@ -303,9 +307,21 @@ impl RetryBudget {
             .saturating_add(u32::from(self.retries_used) + u32::from(self.setup_server_extra_used))
     }
 
+    pub(crate) fn begin_request(&mut self) {
+        self.setup_timeout_step = 0;
+    }
+
+    pub(crate) fn has_setup_timeouts(self) -> bool {
+        self.setup_timeouts != 0
+    }
+
+    pub(crate) fn next_setup_timeout(self) -> u32 {
+        self.setup_timeout_step.saturating_add(1)
+    }
+
     pub(crate) fn delay_step(self, stage: RetryStage) -> u8 {
         if stage == RetryStage::SetupTimeout {
-            u8::try_from(self.setup_timeouts).unwrap_or(u8::MAX)
+            u8::try_from(self.setup_timeout_step).unwrap_or(u8::MAX)
         } else {
             self.retries_used
         }
@@ -426,6 +442,7 @@ mod tests {
         assert_eq!(stage, RetryStage::SetupTimeout);
         assert!(!budget.claim_for(stage, class, true));
         for n in 0..512 {
+            assert_eq!(budget.next_setup_timeout(), n + 1);
             let delay = timeout.retry_delay(class, budget.delay_step(stage));
             assert_eq!(delay, Duration::from_secs(1 << n.min(4)));
             assert!(budget.claim_for(stage, class, false));
@@ -447,6 +464,35 @@ mod tests {
         }
         assert!(budget.claim_for(stage, class, false));
         assert_eq!(budget.total_retries(), 518);
+    }
+
+    #[test]
+    fn new_request_resets_only_the_524_backoff() {
+        let mut budget = RetryBudget::for_turn();
+        let timeout = RetryStage::SetupTimeout;
+        let server = RetryClass::Server;
+        for _ in 0..5 {
+            assert!(budget.claim_for(RetryStage::Setup, server, false));
+            assert!(budget.claim_for(timeout, server, false));
+        }
+        assert_eq!(budget.delay_step(timeout), 5);
+        budget.begin_request();
+        assert_eq!(budget.next_setup_timeout(), 1);
+        assert_eq!(budget.delay_step(timeout), 0);
+        assert!(budget.has_setup_timeouts());
+        assert_eq!(budget.total_retries(), 10);
+        assert_eq!(budget.delay_step(RetryStage::Setup), 3);
+        assert!(!budget.claim_for(RetryStage::Setup, server, false));
+        assert!(!budget.claim_for(timeout, server, true));
+        let error = ProviderError::Http {
+            status: 524,
+            retry_after: Some(RetryAfter::Wait(Duration::from_secs(30))),
+            body: String::new(),
+        };
+        assert_eq!(
+            error.retry_delay(server, budget.delay_step(timeout)),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
