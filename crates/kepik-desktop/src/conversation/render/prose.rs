@@ -1,7 +1,7 @@
 //! Render selectable Markdown with safe clickable HTTP(S) links and highlighted code.
 use super::{copy, elide, label, rail, shape, tr, ty, Ink, Theme};
 use egui::{
-    cache::{ComputerMut, FrameCache},
+    cache::{CacheStorage, CacheTrait, ComputerMut, FrameCache, FramePublisher},
     pos2,
     text::LayoutJob,
     vec2, Align, Color32, CursorIcon, FontId, Frame, Galley, Layout, Margin, OpenUrl, Pos2, Rect,
@@ -121,19 +121,143 @@ fn find_text_shape(shape: &Shape) -> Option<(Arc<Galley>, Pos2)> {
     }
 }
 
+// egui caches individual paragraphs, but reassembles every line when the
+// live tint changes. Group complete lines behind the moving tail so the
+// font cache can reuse their combined layout. Keep a single selectable label.
+fn live_layout(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
+    ui.fonts(|fonts| {
+        layout_groups(job, 32, fonts.pixels_per_point(), |part| {
+            fonts.layout_job(part)
+        })
+    })
+}
+
+// Match epaint's whole-pixel wrap width and paragraph boundaries. Each
+// paragraph is measured independently for cold history. Cached groups
+// already do this internally, so never end one on an empty paragraph.
+fn layout_groups(
+    mut job: LayoutJob,
+    lines: usize,
+    scale: f32,
+    mut layout: impl FnMut(LayoutJob) -> Arc<Galley>,
+) -> Arc<Galley> {
+    job.wrap.max_width = job.wrap.max_width.round();
+    if !job.break_on_newline || job.wrap.max_rows != usize::MAX || !job.text.contains('\n') {
+        return layout(job);
+    }
+    let mut breaks = job
+        .text
+        .match_indices('\n')
+        .skip(lines - 1)
+        .step_by(lines)
+        .map(|(i, _)| i)
+        .filter(|&i| i + 1 < job.text.len() && (lines == 1 || !job.text[..i].ends_with('\n')))
+        .peekable();
+    if lines > 1 && breaks.peek().is_none() {
+        return layout(job);
+    }
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for end in breaks.chain(std::iter::once(job.text.len())) {
+        let left = job.sections.partition_point(|s| s.byte_range.end <= start);
+        let right = job.sections.partition_point(|s| s.byte_range.start <= end);
+        let sections = job.sections[left..right]
+            .iter()
+            .map(|s| {
+                let mut section = s.clone();
+                if s.byte_range.start < start {
+                    section.leading_space = 0.;
+                }
+                section.byte_range =
+                    s.byte_range.start.saturating_sub(start)..s.byte_range.end.min(end) - start;
+                section
+            })
+            .collect();
+        let part = LayoutJob {
+            text: job.text[start..end].to_owned(),
+            sections,
+            wrap: job.wrap.clone(),
+            break_on_newline: job.break_on_newline,
+            halign: job.halign,
+            justify: job.justify,
+            first_row_min_height: if start == 0 {
+                job.first_row_min_height
+            } else {
+                0.
+            },
+            round_output_to_gui: job.round_output_to_gui,
+        };
+        parts.push(layout(part));
+        start = end + 1;
+    }
+    Arc::new(Galley::concat(Arc::new(job), &parts, scale))
+}
+
+// Only the reuse decision is hashed here. A collision can cause extra
+// caching, never substitution of text, syntax or geometry.
+fn repeated(caches: &mut CacheStorage, key: egui::Id) -> bool {
+    let recent = caches.cache::<FramePublisher<egui::Id, ()>>();
+    let seen = recent.get(&key).is_some();
+    recent.set(key, ());
+    seen
+}
+
+// Cold history and width changes measure the entire transcript once. Keep
+// the heights, but avoid retaining every glyph and mesh until the next pass.
+// The first row can be above the clip even for a partly visible answer.
+fn history_layout(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
+    if ui.clip_rect().y_range().contains(ui.cursor().top()) {
+        return ui.fonts(|fonts| fonts.layout_job(job));
+    }
+
+    let fonts = ui.fonts(Clone::clone);
+    ui.memory_mut(|m| {
+        let mut reused = |part: &LayoutJob| {
+            let key = egui::Id::new((&part.text, part.wrap.max_width.round().to_bits()));
+            repeated(&mut m.caches, key)
+        };
+        if reused(&job) {
+            return fonts.layout_job(job);
+        }
+
+        // Different answers can still share many unchanged lines of code.
+        // Do not count a one-paragraph job twice in the same measurement.
+        let length = job.text.len();
+        layout_groups(job, 1, fonts.pixels_per_point(), |part| {
+            if part.text.len() != length && reused(&part) {
+                fonts.layout_job(part)
+            } else {
+                Arc::new(egui::epaint::text::layout(
+                    &mut fonts.lock().fonts,
+                    Arc::new(part),
+                ))
+            }
+        })
+    })
+}
+
 fn text_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, links: &[LinkSpan], ink: Option<&Ink>) {
     if let Some(ink) = ink {
         ink.tint(&mut job, ui.input(|i| i.time), t.primary);
     }
+    let show = |ui: &mut Ui| {
+        if ink.is_some_and(Ink::active) && job.text.len() >= 2048 {
+            crate::emoji::label_with(ui, job, live_layout)
+        } else if ink.is_none() {
+            crate::emoji::label_with(ui, job, history_layout)
+        } else {
+            label(ui, job)
+        }
+    };
     if links.is_empty() {
-        label(ui, job);
+        show(ui);
         return;
     }
     let layer = ui.layer_id();
     let before = ui
         .ctx()
         .graphics(|g| g.get(layer).map_or(0, |l| l.all_entries().count()));
-    let response = label(ui, job);
+    let response = show(ui);
     crate::design::motion::watch_continuous_hover_rect(ui, response.rect);
     if !(response.hovered() || response.clicked()) {
         return;
@@ -197,25 +321,27 @@ fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {
             };
             ui.add_space(gap);
         }
-        let rect = Frame::new()
-            .inner_margin(Margin {
-                left: inset as i8,
-                ..Default::default()
-            })
-            .show(ui, |ui| {
-                ui.push_id(i, |ui| match &block.body {
-                    Body::Text { job, links, .. } => {
-                        text_label(ui, t, job.clone(), links, ink);
-                    }
+        // A single child UI gives each block a stable ID and its inset.
+        let margin = Margin {
+            left: inset as i8,
+            ..Default::default()
+        };
+        let bounds = ui.available_rect_before_wrap() - margin;
+        let rect = ui
+            .scope_builder(
+                egui::UiBuilder::new().id_salt(i).max_rect(bounds),
+                |ui| match &block.body {
+                    Body::Text { job, links, .. } => text_label(ui, t, job.clone(), links, ink),
                     Body::Code { language, source } => code(ui, t, language, source, ink),
                     Body::Rule => {
                         ui.separator();
                     }
                     Body::Table(table) => table.show(ui, t),
-                });
-            })
+                },
+            )
             .response
-            .rect;
+            .rect
+            + margin;
         // The working indicator can be clipped while the last visible
         // text is still settling. Own the wake until Ink clears the tint.
         if ink.is_some_and(Ink::active)
@@ -375,21 +501,38 @@ struct CodeCacheKey {
     font_size_bits: u32,
 }
 
-#[derive(Clone)]
 struct CachedHighlight {
     last_used: u64,
     lang: String,
     job: Arc<LayoutJob>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct HighlightCache {
     tick: u64,
+    previous: u64,
     entries: HashMap<CodeCacheKey, CachedHighlight>,
     #[cfg(test)]
     hits: usize,
     #[cfg(test)]
     misses: usize,
+}
+
+impl CacheTrait for HighlightCache {
+    fn update(&mut self) {
+        // Keep unchanged blocks, not one full layout job per streamed prefix.
+        self.entries
+            .retain(|_, entry| entry.last_used > self.previous);
+        self.previous = self.tick;
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
 }
 
 impl HighlightCache {
@@ -450,17 +593,17 @@ impl HighlightCache {
 
 fn cached_highlight(ui: &Ui, code: &str, lang: &str, t: Theme) -> Arc<LayoutJob> {
     let key = HighlightCache::key(code, lang, t);
-    let cache_id = egui::Id::new("kepik.prose.highlight_cache");
-    if let Some(job) = ui.data_mut(|d| {
-        d.get_temp_mut_or_default::<HighlightCache>(cache_id)
-            .get(&key, code, lang)
-    }) {
+    if let Some(job) = ui.memory_mut(|m| m.caches.cache::<HighlightCache>().get(&key, code, lang)) {
         return job;
     }
     let job = Arc::new(highlight_code(code, lang, t));
-    ui.data_mut(|d| {
-        d.get_temp_mut_or_default::<HighlightCache>(cache_id)
-            .insert(key, lang, Arc::clone(&job));
+    let visible = ui.clip_rect().y_range().contains(ui.cursor().top());
+    ui.memory_mut(|m| {
+        if visible || repeated(&mut m.caches, egui::Id::new(key)) {
+            m.caches
+                .cache::<HighlightCache>()
+                .insert(key, lang, Arc::clone(&job));
+        }
     });
     job
 }
@@ -867,21 +1010,23 @@ fn code(ui: &mut Ui, t: Theme, language: &str, source: &str, ink: Option<&Ink>) 
         .show(ui, |ui| {
             ui.set_width(body_width);
             let trimmed = source.strip_suffix('\n').unwrap_or(source);
-            let cached_job = cached_highlight(ui, trimmed, language, t);
-            let job = if let Some(ink) = ink {
-                let mut tinted = (*cached_job).clone();
-                ink.tint(&mut tinted, ui.input(|i| i.time), t.primary);
-                tinted
-            } else {
-                (*cached_job).clone()
-            };
+            let mut job = Arc::unwrap_or_clone(cached_highlight(ui, trimmed, language, t));
+            if let Some(ink) = ink {
+                ink.tint(&mut job, ui.input(|i| i.time), t.primary);
+            }
             ScrollArea::horizontal()
                 .id_salt("code")
                 .min_scrolled_width(1.)
                 .max_width(body_width)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let galley = ui.fonts(|f| f.layout_job(job));
+                    let galley = if ink.is_some_and(Ink::active) && job.text.len() >= 2048 {
+                        live_layout(ui, job)
+                    } else if ink.is_none() {
+                        history_layout(ui, job)
+                    } else {
+                        ui.fonts(|f| f.layout_job(job))
+                    };
                     let wide = galley.size().x > body_width;
                     ui.add(egui::Label::new(galley).selectable(true));
                     if wide {
@@ -894,6 +1039,240 @@ fn code(ui: &mut Ui, t: Theme, language: &str, source: &str, ink: Option<&Ink>) 
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn measuring_history_does_not_cache_every_answer_and_code_block() {
+        let ctx = egui::Context::default();
+        crate::design::fonts(&ctx);
+        let theme = Theme::new(Color32::BLUE, false, false);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_space(ui.clip_rect().height() + 50.);
+                let mut baseline = 0;
+                for n in 0..=16 {
+                    let body =
+                        format!("Answer {n}  \nsecond line {n}\n\n~~~rust\nlet value = {n};\n~~~");
+                    answer(ui, theme, &body);
+                    if n == 0 {
+                        baseline = ui.fonts(|f| f.num_galleys_in_cache());
+                    }
+                }
+                // Allow shared UI labels but no extra galley per answer.
+                assert!(ui.fonts(|f| f.num_galleys_in_cache()) < baseline + 16);
+            });
+        });
+    }
+
+    #[test]
+    fn clipped_history_only_retains_reused_layouts_at_the_same_width() {
+        let ctx = egui::Context::default();
+        crate::design::fonts(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut job = LayoutJob::default();
+                job.append(
+                    "A long line repeated in history.\nSecond line",
+                    0.,
+                    TextFormat::default(),
+                );
+                job.wrap.max_width = 180.;
+                let visible = history_layout(ui, job.clone());
+                assert!(Arc::ptr_eq(
+                    &visible,
+                    &ui.fonts(|f| f.layout_job(job.clone()))
+                ));
+
+                let y = ui.cursor().top();
+                for (offset, width) in [(100., 110.51), (-100., 180.25)] {
+                    ui.set_clip_rect(Rect::from_min_size(pos2(0., y + offset), vec2(200., 40.)));
+                    job.wrap.max_width = width;
+                    let size = || ui.fonts(|f| f.num_galleys_in_cache());
+                    let before = size();
+                    let first = history_layout(ui, job.clone());
+                    assert_eq!(size(), before);
+                    job.wrap.max_width = width.round();
+                    let repeated = history_layout(ui, job.clone());
+                    let native = ui.fonts(|f| f.layout_job(job.clone()));
+                    assert!(Arc::ptr_eq(&repeated, &native));
+                    assert_eq!(first, native);
+                    assert!(!Arc::ptr_eq(&first, &native));
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn history_measurements_match_native_bounds_at_fractional_scales() {
+        for scale in [0.8, 1.1, 1.25, 1.5, 1.75] {
+            let ctx = egui::Context::default();
+            crate::design::fonts(&ctx);
+            ctx.set_pixels_per_point(scale);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(ui.clip_rect().height() + 50.);
+                    for n in 1..16 {
+                        let mut job = LayoutJob::default();
+                        job.append(
+                            &"first line\n\nA wrapped sentence 🎨\n".repeat(n),
+                            0.,
+                            TextFormat::default(),
+                        );
+                        for width in [48.4, 110.51, 190.25, f32::INFINITY] {
+                            job.wrap.max_width = width;
+                            let first = history_layout(ui, job.clone());
+                            let native = ui.fonts(|f| f.layout_job(job.clone()));
+                            assert_eq!(first, native, "scale {scale} width {width}, {n} repeats");
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn appending_stream_text_reuses_the_first_layout_group() {
+        let ctx = egui::Context::default();
+        crate::design::fonts(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut job = LayoutJob::default();
+                job.append(
+                    &"first line of a long reply\n".repeat(90),
+                    0.,
+                    TextFormat::default(),
+                );
+                let first = live_layout(ui, job.clone());
+                job.append("next", 0., TextFormat::default());
+                let next = live_layout(ui, job.clone());
+                assert!(Arc::ptr_eq(&first.rows[0].row, &next.rows[0].row));
+                let expected = ui.fonts(|f| f.layout_job(job));
+                assert_eq!(next.rows.len(), expected.rows.len());
+                for (a, b) in next.rows.iter().zip(&expected.rows) {
+                    assert_eq!(a, b);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn live_layout_matches_full_label_across_breaks_styles_and_scales() {
+        let ctx = egui::Context::default();
+        crate::design::fonts(&ctx);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            ctx.set_pixels_per_point(scale);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for lines in [32, 33, 64, 65, 128, 141] {
+                        let mut job = LayoutJob::default();
+                        for n in 0..lines {
+                            let text = if n % 17 == 0 {
+                                "\n"
+                            } else {
+                                "Écrans 界 e\u{301} / wrapped long line\n"
+                            };
+                            job.append(
+                                text,
+                                0.,
+                                TextFormat {
+                                    italics: n % 3 == 0,
+                                    color: Color32::from_rgb(0, n, 0),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        for width in [111.25, f32::INFINITY] {
+                            job.wrap.max_width = width;
+                            let expected = ui.fonts(|f| f.layout_job(job.clone()));
+                            let got = live_layout(ui, job.clone());
+                            assert_eq!(got.job, expected.job);
+                            assert_eq!(got.rect, expected.rect);
+                            assert_eq!(got.mesh_bounds, expected.mesh_bounds);
+                            assert_eq!(got.rows.len(), expected.rows.len());
+                            for (a, b) in got.rows.iter().zip(&expected.rows) {
+                                assert_eq!(a, b);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn highlighting_only_keeps_the_live_prefix_and_other_used_blocks() {
+        let ctx = egui::Context::default();
+        let theme = Theme::new(Color32::BLUE, false, false);
+        let len = || ctx.memory_mut(|m| m.caches.cache::<HighlightCache>().entries.len());
+        let mut stable = None;
+        for i in 0..5 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let pinned = cached_highlight(ui, "let keep = 1;", "rust", theme);
+                    if let Some(previous) = stable.replace(pinned.clone()) {
+                        assert!(Arc::ptr_eq(&pinned, &previous));
+                    }
+                    let body = "return 42;\n".repeat(i + 1);
+                    let growing = cached_highlight(ui, &body, "rust", theme);
+                    assert_eq!(growing.text, body);
+                });
+            });
+            assert_eq!(len(), 2);
+        }
+        let _ = ctx.run(Default::default(), |_| {});
+        assert_eq!(len(), 0);
+    }
+
+    #[test]
+    fn clipped_code_is_cached_only_on_reuse_and_never_just_by_hash() {
+        let ctx = egui::Context::default();
+        let theme = Theme::new(Color32::BLUE, false, false);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_space(ui.clip_rect().height() + 50.);
+                let code = "let answer = 42;";
+                let read = || cached_highlight(ui, code, "rust", theme);
+                let first = read();
+                assert_eq!(Arc::strong_count(&first), 1);
+                let again = read();
+                assert!(Arc::ptr_eq(&again, &read()));
+                assert_eq!(again, first);
+                let key = HighlightCache::key(code, "rust", theme);
+                ctx.memory_mut(|m| {
+                    let cache = m.caches.cache::<HighlightCache>();
+                    assert!(cache.get(&key, "other text", "rust").is_none());
+                    assert!(cache.get(&key, code, "python").is_none());
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn clipped_replies_reuse_shared_lines_without_storing_whole_replies() {
+        let ctx = egui::Context::default();
+        crate::design::fonts(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_space(ui.clip_rect().height() + 50.);
+                let size = || ui.fonts(|f| f.num_galleys_in_cache());
+                let initial = size();
+                for n in 0..5 {
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        &format!("Header {n}\nlet total = 42;"),
+                        0.,
+                        TextFormat::default(),
+                    );
+                    let measured = history_layout(ui, job.clone());
+                    assert_eq!(measured.job.text, job.text);
+                    assert_eq!(size(), initial + usize::from(n > 0));
+                }
+                let mut single = LayoutJob::default();
+                single.append("A single new line", 0., TextFormat::default());
+                history_layout(ui, single);
+                assert_eq!(size(), initial + 1);
+            });
+        });
+    }
 
     #[test]
     fn code_highlight_cache_hits_across_frames_and_invalidates_on_theme_change() {
@@ -926,10 +1305,8 @@ mod cache_tests {
             });
         }
 
-        let (hits, misses) = ctx.data(|d| {
-            let c = d
-                .get_temp::<HighlightCache>(egui::Id::new("kepik.prose.highlight_cache"))
-                .expect("highlight cache populated");
+        let (hits, misses) = ctx.memory_mut(|m| {
+            let c = m.caches.cache::<HighlightCache>();
             (c.hits, c.misses)
         });
         assert_eq!(misses, 2, "only initial light and dark frames should lex");

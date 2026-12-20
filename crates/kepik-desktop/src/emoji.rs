@@ -92,8 +92,36 @@ struct Stamp {
 }
 
 fn layout(ui: &Ui, job: LayoutJob) -> (Arc<Galley>, Vec<Stamp>) {
-    let plain = |job| (ui.fonts(|f| f.layout_job(job)), Vec::new());
-    if !job.text.contains(candidate) {
+    layout_with(ui, job, native_layout)
+}
+
+fn native_layout(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
+    ui.fonts(|fonts| fonts.layout_job(job))
+}
+
+// A hard line break is a grapheme boundary after LF, including CRLF.
+// Skip ordinary lines without segmenting every character in a long answer.
+fn candidates(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut offset = 0;
+    text.split_inclusive('\n')
+        .filter_map(move |line| {
+            let at = offset;
+            offset += line.len();
+            (!line.is_ascii() && line.contains(candidate)).then_some((at, line))
+        })
+        .flat_map(|(at, line)| {
+            line.grapheme_indices(true)
+                .map(move |(i, cluster)| (at + i, cluster))
+        })
+}
+
+fn layout_with(
+    ui: &Ui,
+    job: LayoutJob,
+    layout: fn(&Ui, LayoutJob) -> Arc<Galley>,
+) -> (Arc<Galley>, Vec<Stamp>) {
+    let plain = |job| (layout(ui, job), Vec::new());
+    if job.text.is_ascii() || !job.text.contains(candidate) {
         return plain(job);
     }
     let mut display = LayoutJob {
@@ -112,7 +140,7 @@ fn layout(ui: &Ui, job: LayoutJob) -> (Arc<Galley>, Vec<Stamp>) {
         let format = &section.format;
         let mut start = 0;
         let mut leading = section.leading_space;
-        for (byte, cluster) in text.grapheme_indices(true) {
+        for (byte, cluster) in candidates(text) {
             let Some(texture) = texture(ui, cluster, format.font_id.size) else {
                 continue;
             };
@@ -140,7 +168,7 @@ fn layout(ui: &Ui, job: LayoutJob) -> (Arc<Galley>, Vec<Stamp>) {
     if slots.is_empty() {
         return plain(job);
     }
-    let mut galley = ui.fonts(|fonts| fonts.layout_job(display));
+    let mut galley = layout(ui, display);
     let out = Arc::make_mut(&mut galley);
     let mut stamps = Vec::with_capacity(slots.len());
     let mut slots = slots.into_iter().peekable();
@@ -190,10 +218,18 @@ fn draw(painter: &egui::Painter, origin: egui::Pos2, stamps: Vec<Stamp>) {
     }
 }
 
-pub fn label(ui: &mut Ui, mut job: LayoutJob) -> egui::Response {
+pub fn label(ui: &mut Ui, job: LayoutJob) -> egui::Response {
+    label_with(ui, job, native_layout)
+}
+
+pub(crate) fn label_with(
+    ui: &mut Ui,
+    mut job: LayoutJob,
+    layout: fn(&Ui, LayoutJob) -> Arc<Galley>,
+) -> egui::Response {
     job.wrap.max_width = ui.available_width();
     let align = job.halign;
-    let (galley, stamps) = layout(ui, job);
+    let (galley, stamps) = layout_with(ui, job, layout);
     let size = galley.size();
     let response = ui.add(egui::Label::new(galley).selectable(true));
     let rect = ui.layout().align_size_within_rect(size, response.rect);
@@ -249,6 +285,21 @@ mod tests {
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| check(ui));
         });
+    }
+
+    #[test]
+    fn candidate_lines_keep_byte_offsets_and_complete_clusters() {
+        let text = "plain\r\nété\nx 1\u{fe0f}\u{20e3}\n👩🏿‍💻\n\nwords\n❤️ final";
+        let expected = text
+            .grapheme_indices(true)
+            .filter(|(_, s)| s.contains(candidate))
+            .collect::<Vec<_>>();
+        let actual = candidates(text)
+            .filter(|(_, s)| s.contains(candidate))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 3);
+        assert_eq!(candidates("normal\ncafé\n界\n").count(), 0);
     }
 
     #[test]

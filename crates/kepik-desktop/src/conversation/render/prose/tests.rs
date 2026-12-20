@@ -20,6 +20,63 @@ fn links(block: &Block) -> &[LinkSpan] {
 }
 
 #[test]
+fn hard_breaks_share_style_without_losing_link_or_inline_boundaries() {
+    let answer = parse_answer("A  \nV  \nété  \n🦔");
+    let job = text(&answer[0]);
+    assert_eq!(job.text, "A\nV\nété\n🦔");
+    assert_eq!(job.sections.len(), 1);
+    assert_eq!(job.sections[0].byte_range, 0..job.text.len());
+
+    let answer = parse_answer("**Bold**  \n[one  \ntwo](https://example.org)  \nend");
+    let job = text(&answer[0]);
+    assert_eq!(job.text, "Bold\none\ntwo\nend");
+    assert_eq!(links(&answer[0])[0].chars, 5..12);
+    assert!(job.sections.iter().any(|s| s.byte_range == (5..12)));
+    assert_ne!(job.sections[0].format, job.sections[1].format);
+}
+
+#[test]
+fn streamed_emoji_rows_keep_the_same_selection_and_visible_mesh() {
+    let ctx = egui::Context::default();
+    crate::design::fonts(&ctx);
+    let source = "café and e\u{301}  🦔 👩🏿‍💻\nA short row\n".repeat(42);
+    let render = |streaming| {
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(238.);
+                let mut job = LayoutJob::default();
+                job.append(&source, 0., TextFormat::default());
+                if streaming {
+                    crate::emoji::label_with(ui, job, live_layout);
+                } else {
+                    label(ui, job);
+                }
+            });
+        });
+        let (galley, _) = output
+            .shapes
+            .iter()
+            .find_map(|s| find_text_shape(&s.shape))
+            .unwrap();
+        assert_eq!(galley.text(), source);
+        let meshes = ctx
+            .tessellate(output.shapes, output.pixels_per_point)
+            .into_iter()
+            .filter_map(|s| match s.primitive {
+                egui::epaint::Primitive::Mesh(m) => Some((s.clip_rect, m)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (galley, meshes)
+    };
+    let _ = render(false);
+    let (a, meshes) = render(false);
+    let (b, grouped) = render(true);
+    assert_eq!(a.rows, b.rows);
+    assert!(!meshes.is_empty() && meshes == grouped);
+}
+
+#[test]
 fn headings_body_and_inline_code_share_typography_and_surface_roles() {
     let theme = Theme::new(Color32::BLUE, true, false);
     let blocks = parse(
@@ -223,6 +280,39 @@ fn copy_preserves_long_lines_and_http_links_open_on_click() {
         interact_markdown("[local](file:///etc/passwd)", egui::pos2(20., 20.));
     assert_eq!(file_cursor, CursorIcon::Text);
     assert!(unsafe_file.is_empty());
+}
+
+#[test]
+fn nested_quote_insets_follow_the_available_width_and_end_with_the_quote() {
+    let ctx = egui::Context::default();
+    crate::design::fonts(&ctx);
+    let theme = Theme::new(Color32::BLUE, false, false);
+    for (width, inset) in [(320., 32.), (180., 12.), (160., 0.), (320., 32.)] {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 260.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    assert_eq!(ui.available_width(), width);
+                    markdown(ui, theme, "Before\n\n> > Inside\n\nAfter");
+                });
+        });
+        let position = |text: &str| {
+            out.shapes
+                .iter()
+                .filter_map(|s| find_text_shape(&s.shape))
+                .find(|(galley, _)| galley.text() == text)
+                .unwrap()
+                .1
+        };
+        let (before, inside, after) = (position("Before"), position("Inside"), position("After"));
+        assert_eq!(inside.x - before.x, inset);
+        assert_eq!(after.x, before.x);
+        assert!(before.y < inside.y && inside.y < after.y);
+    }
 }
 
 #[test]

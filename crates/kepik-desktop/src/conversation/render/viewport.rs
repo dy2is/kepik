@@ -119,6 +119,8 @@ pub(in crate::conversation) struct LayoutCache {
     #[cfg(test)]
     pub(super) rendered_rows: usize,
     #[cfg(test)]
+    pub(super) last_rendered: Option<usize>,
+    #[cfg(test)]
     pub(super) skipped_ranges: usize,
     #[cfg(test)]
     pub(super) built_entries: usize,
@@ -244,6 +246,10 @@ impl LayoutPass<'_> {
     }
 
     pub fn row(&mut self, rows: &[Row], index: usize, options: DisplayOptions) -> &CachedRow {
+        #[cfg(test)]
+        {
+            self.cache.last_rendered = Some(index);
+        }
         if self.slot == self.cache.entries.len() {
             self.cache
                 .entries

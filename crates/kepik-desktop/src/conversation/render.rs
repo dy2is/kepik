@@ -87,11 +87,10 @@ impl Conversation {
                             ui.add_space(if width < 500. { 3. } else { 16. });
                             let mut layout = self.layout_cache.begin(ui, viewport);
                             let mut next_pinned = BTreeSet::new();
-                            self.pinned_rows.extend(
-                                [self.streaming, reveal, self.reveal_row]
-                                    .into_iter()
-                                    .flatten(),
-                            );
+                            // Text deltas already pin their row until measured. Between
+                            // deltas an offscreen answer can reuse that measurement.
+                            self.pinned_rows
+                                .extend([reveal, self.reveal_row].into_iter().flatten());
                             let mut action_targets = Vec::new();
                             let mut state = RowState::default();
                             let mut i = 0;
@@ -2033,6 +2032,13 @@ mod virtualization_tests {
         let anchor = line(&found, "Exact answer 37").expect("search target in view");
         assert!((120.0..300.0).contains(&anchor.y));
         let before = conv.layout_cache.height();
+        let live = conv.streaming.unwrap();
+        for _ in 0..5 {
+            let idle = transcript(&ctx, &mut conv, 580.);
+            assert_eq!(line(&idle, "Exact answer 37"), Some(anchor));
+            assert_eq!(conv.layout_cache.height(), before);
+            assert_ne!(conv.layout_cache.last_rendered, Some(live));
+        }
         conv.layout_cache.rendered_rows = 0;
         conv.layout_cache.skipped_ranges = 0;
         conv.layout_cache.built_entries = 0;
@@ -2041,6 +2047,7 @@ mod virtualization_tests {
         }
         conv.frame(&json!({"session":"search","event":"provider_request","request_id":"next"}));
         let after = transcript(&ctx, &mut conv, 580.);
+        assert_eq!(conv.layout_cache.last_rendered, Some(live));
         assert_eq!(line(&after, "Exact answer 37"), Some(anchor));
         assert!(
             conv.layout_cache.height() > before + 50.,

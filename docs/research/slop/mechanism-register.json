@@ -533,27 +533,214 @@
     {
       "id": "desktop.rendering",
       "owner": "kepik-desktop",
-      "contract": "Render rich text locally while keeping original copy and cursor positions and leaving external resources inert.",
+      "contract": "Measure clipped history without retaining one-off meshes or syntax layouts. Keep short-lived reuse markers per text and width, including shared paragraphs. Age highlights after every pass and retain at most 128 used blocks. Reuse hard-broken layout groups and skip non-emoji lines during glyph lookup. Preserve original text, kerning boundaries, cursor positions and inert external resources.",
       "paths": [
+        "crates/kepik-desktop/src/conversation/render.rs",
+        "crates/kepik-desktop/src/conversation/render/viewport.rs",
         "crates/kepik-desktop/src/conversation/render/prose.rs",
+        "crates/kepik-desktop/src/conversation/render/prose/parse.rs",
         "crates/kepik-desktop/src/conversation/render/prose/tests.rs",
         "crates/kepik-desktop/src/emoji.rs",
         "crates/kepik-desktop/src/emoji/raster.rs"
       ],
       "tests": [
+        "conversation::render::virtualization_tests::cached_history_keeps_search_anchor_while_the_stream_grows",
+        "conversation::render::prose::cache_tests::measuring_history_does_not_cache_every_answer_and_code_block",
+        "conversation::render::prose::cache_tests::clipped_history_only_retains_reused_layouts_at_the_same_width",
+        "conversation::render::prose::cache_tests::history_measurements_match_native_bounds_at_fractional_scales",
+        "conversation::render::prose::cache_tests::clipped_replies_reuse_shared_lines_without_storing_whole_replies",
+        "conversation::render::prose::cache_tests::highlighting_only_keeps_the_live_prefix_and_other_used_blocks",
+        "conversation::render::prose::cache_tests::clipped_code_is_cached_only_on_reuse_and_never_just_by_hash",
+        "conversation::render::prose::cache_tests::appending_stream_text_reuses_the_first_layout_group",
+        "conversation::render::prose::cache_tests::live_layout_matches_full_label_across_breaks_styles_and_scales",
+        "conversation::render::prose::tests::nested_quote_insets_follow_the_available_width_and_end_with_the_quote",
+        "conversation::render::prose::tests::hard_breaks_share_style_without_losing_link_or_inline_boundaries",
+        "conversation::render::prose::tests::streamed_emoji_rows_keep_the_same_selection_and_visible_mesh",
+        "emoji::tests::candidate_lines_keep_byte_offsets_and_complete_clusters",
         "conversation::render::prose::tests::wide_table_scrolls_locally_without_hover_reflow",
         "emoji::tests::preserves_wrapping_selection_and_draft"
       ],
-      "negative_control": "conversation::render::prose::tests::copy_preserves_long_lines_and_clicking_link_has_no_side_effects",
+      "negative_control": "Caching every clipped label or forgetting shared lines changes the measured cache count. Skipping paragraph bounds reconstruction changes fractional heights. Retaining past highlights or trusting a hash alone fails the streaming and clipped-code checks. copy_preserves_long_lines_and_http_links_open_on_click guards code and link behavior.",
       "cost": "M",
-      "removal_condition": "Remove when native text rendering supports system color glyphs and an equivalent inert Markdown renderer."
+      "removal_condition": "Drop one-off measurements when epaint bounds the history font cache. Remove highlight aging when the highlighter retains only live blocks by design. Drop layout grouping when native layout reuses complete paragraphs during streaming. Remove the renderer when equivalent inert Markdown and system color glyphs are available natively."
+    },
+    {
+      "id": "provider.turn-transport",
+      "owner": "kepik-core",
+      "contract": "Resolve unpinned reasoning metadata without HTTP setup and construct only the chosen transport for a session turn. Keep the existing endpoint and account policy.",
+      "paths": [
+        "crates/kepik-core/src/provider.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-daemon/src/daemon/reasoning.rs"
+      ],
+      "tests": [
+        "engine::tests::scoped_provider_is_selected_once_and_only_after_journal_admission",
+        "engine::planned_reasoning_is_exact_and_route_qualified"
+      ],
+      "negative_control": "engine::tests::scoped_provider_is_selected_once_and_only_after_journal_admission",
+      "cost": "S",
+      "removal_condition": "Remove the provider factory if the engine accepts preselected clients on all tool paths while still rejecting invalid journals before default client setup."
+    },
+    {
+      "id": "clients.owned-replay",
+      "owner": "kepik-types + kepik-tui + kepik-desktop",
+      "contract": "Consume parsed results without duplicating history and release replay bodies before row layout. Keep RPC envelope checks, frame order, the borrowed reducer API, and whole-snapshot validation.",
+      "paths": [
+        "crates/kepik-types/src/lib.rs",
+        "crates/kepik-desktop/src/bridge.rs",
+        "crates/kepik-tui/src/daemon_client.rs",
+        "crates/kepik-tui/src/reducer.rs",
+        "crates/kepik-tui/src/app.rs",
+        "crates/kepik-tui/src/session_switcher.rs"
+      ],
+      "tests": [
+        "tests::parsed_reply_keeps_owned_history_and_derived_envelope_rules",
+        "tests::consuming_wire_values_preserves_nested_and_flat_payload_ownership",
+        "daemon_client::tests::matched_replies_move_history_and_keep_unrelated_frames_in_order"
+      ],
+      "negative_control": "reducer::tests::owned_attach_validates_the_live_tail_before_any_replay_or_snapshot_change",
+      "cost": "S",
+      "removal_condition": "Remove when both clients receive and validate typed snapshots with a single owner and no intermediate JSON object tree."
+    },
+    {
+      "id": "tui.stream-batches",
+      "owner": "kepik-tui",
+      "contract": "Paint the first delta immediately, then let consecutive text for the same session share the remaining display interval. Input may cancel the wait at any time. A non-text frame ends it. Preserve FIFO, the inbox bound and deterministic mode.",
+      "paths": [
+        "crates/kepik-tui/src/app.rs",
+        "crates/kepik-tui/src/daemon_client.rs"
+      ],
+      "tests": [
+        "daemon_client::tests::text_batches_keep_input_cancellation_lossless_and_release_on_non_text",
+        "daemon_client::tests::poll_frames_keeps_deferred_frames_before_incoming_frames"
+      ],
+      "negative_control": "daemon_client::tests::text_batches_keep_input_cancellation_lossless_and_release_on_non_text",
+      "cost": "S",
+      "removal_condition": "Remove if the daemon or renderer coalesces live text without delaying input, gates, first content or the final event."
+    },
+    {
+      "id": "tui.inline-link-tail",
+      "owner": "kepik-tui",
+      "contract": "Continue scanning at the exact source suffix following an inline link or image. Sanitizing a destination must not consume the next character or split a UTF-8 scalar.",
+      "paths": [
+        "crates/kepik-tui/src/markdown.rs"
+      ],
+      "tests": [
+        "markdown::tests::inline_links_keep_label_and_safe_metadata"
+      ],
+      "negative_control": "markdown::tests::inline_links_leave_the_next_character_and_adjacent_styles_intact",
+      "cost": "S",
+      "removal_condition": "Remove when the inline parser produces source ranges including the closing delimiter directly."
+    },
+    {
+      "id": "tui.markdown-row-runs",
+      "owner": "kepik-tui",
+      "contract": "Normalize once at parser entry and borrow terminal-safe input. Build style ranges per span, preserving CRLF across style boundaries and sizing row storage to the actual span count. ASCII uses byte widths only after sanitization. Unicode segmentation covers complete graphemes across styles.",
+      "paths": [
+        "crates/kepik-tui/src/markdown.rs"
+      ],
+      "tests": [
+        "markdown::tests::wrapping_measures_complete_unicode_graphemes",
+        "markdown::tests::normalization_borrows_unicode_and_keeps_split_line_breaks",
+        "markdown::tests::wrapping_preserves_explicit_newlines_including_empty_final_lines"
+      ],
+      "negative_control": "markdown::tests::wrapping_borrows_clean_text_and_preserves_exact_width_rows",
+      "cost": "S",
+      "removal_condition": "Remove when the rendering surface accepts borrowed source ranges directly or measurements show that a single grapheme path has comparable cost."
+    },
+    {
+      "id": "provider.sse",
+      "owner": "kepik-core",
+      "contract": "Scan incoming provider bytes once and deliver complete SSE data fields in order without extending progress deadlines for partial lines.",
+      "paths": [
+        "crates/kepik-core/src/provider.rs",
+        "crates/kepik-core/src/provider/sse.rs"
+      ],
+      "tests": [
+        "provider::sse::tests::line_splits_preserve_utf8_crlf_empty_fields_and_final_data"
+      ],
+      "negative_control": "provider::sse::tests::partial_lines_do_not_count_as_activity_and_later_input_stays_unread",
+      "cost": "S",
+      "removal_condition": "Remove when the transport delivers complete data fields with equivalent keepalive, EOF and terminal-event semantics."
+    },
+    {
+      "id": "provider.diagnostics",
+      "owner": "kepik-core",
+      "contract": "Read only a bounded prefix of HTTP errors and HTML diagnostics. Keep status and redaction without classifying partial diagnostics as account evidence.",
+      "paths": [
+        "crates/kepik-core/src/provider.rs"
+      ],
+      "tests": [
+        "provider::tests::list_models_maps_non_success_status_to_http_error_without_secret"
+      ],
+      "negative_control": "provider::tests::diagnostic_reads_stop_at_the_limit_without_waiting_for_eof",
+      "cost": "S",
+      "removal_condition": "Remove when all adapters receive bounded and redacted diagnostic bodies from a shared transport."
+    },
+    {
+      "id": "tools.windows_command_storage",
+      "owner": "kepik-core",
+      "contract": "Keep large Windows container requests and trusted child handles out of the inline storage paid by both command variants.",
+      "paths": [
+        "crates/kepik-core/src/tools/windows_exec.rs"
+      ],
+      "tests": [
+        "tools::windows_exec::network_policy_matches_the_configured_mode",
+        "tools::windows_exec::plan_trusted_enforces_exec_source_utf16_limit"
+      ],
+      "negative_control": "Windows Clippy with -D warnings reports large_enum_variant on both enums when their indirect members are inlined.",
+      "cost": "S",
+      "removal_condition": "Inline each field if dependency or platform changes remove the size disparity between the variants."
+    },
+    {
+      "id": "daemon.attach",
+      "owner": "kepik-daemon",
+      "contract": "Transfer owned replay payloads into the attachment response once, preserving flat wire fields and event order.",
+      "paths": [
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-types/src/lib.rs"
+      ],
+      "tests": [
+        "wire::tests::attach_moves_replay_bodies_without_changing_flat_wire_order"
+      ],
+      "negative_control": "wire::tests::attach_moves_replay_bodies_without_changing_flat_wire_order",
+      "cost": "S",
+      "removal_condition": "Remove the consuming conversion when the wire serializer streams attachment events directly from storage."
+    },
+    {
+      "id": "tui.rendering",
+      "owner": "kepik-tui",
+      "contract": "Keep one async worker for daemon traffic alongside the UI and input threads. Encode only changed rows and rotate frames after successful output. Reuse row storage, unchanged find results and the last edited speech position while preserving first-match identity.",
+      "paths": [
+        "crates/kepik-tui/src/main.rs",
+        "crates/kepik-tui/src/render.rs",
+        "crates/kepik-tui/src/reducer.rs",
+        "crates/kepik-tui/src/state.rs"
+      ],
+      "tests": [
+        "tui_pty_live_chat_streams_a_real_turn_and_the_committed_answer_renders_once",
+        "tui_pty_slow_reconnect_keeps_unsent_unicode_draft_editable_without_replay",
+        "render::tests::cursor_only_change_emits_no_text_cells",
+        "render::tests::resize_invalidates_even_default_cells_and_direct_same_size_resize",
+        "state::tests::incremental_find_matches_fresh_search_after_replacement_and_reflow",
+        "state::tests::suffix_reflow_keeps_absolute_row_positions_and_parallel_metadata",
+        "state::tests::streamed_edits_keep_the_same_speech_across_tool_rows_and_ledger_changes",
+        "state::tests::anchor_chooses_last_entry_sharing_a_start_line"
+      ],
+      "negative_control": "render::tests::frame_storage_rotates_only_after_successful_output",
+      "cost": "S",
+      "removal_condition": "Revisit the worker count if the client gains concurrent transports. Drop row comparison and rotation when the terminal backend owns the diff. Remove the speech position and suffix reuse when the transcript indexes speech and search results."
     },
     {
       "id": "desktop.motion",
       "owner": "kepik-desktop",
-      "contract": "Deliver the last visible pointer state and finish motion in its own viewport. Retain only paint for a dismissed panel, release its controls immediately and respect reduced motion.",
+      "contract": "Deliver the last visible pointer state, honor future egui timers at their intended deadline without deferring immediate input, and finish motion in its own viewport. Retain only paint for a dismissed panel, release its controls immediately and respect reduced motion.",
       "paths": [
         "crates/kepik-desktop/src/cadence.rs",
+        "crates/kepik-desktop/src/conversation/render/motion.rs",
         "crates/kepik-desktop/src/illustration.rs",
         "crates/kepik-desktop/src/design/motion.rs",
         "crates/kepik-desktop/src/main.rs",
@@ -563,6 +750,9 @@
         "crates/kepik-desktop/src/panels/popover_tests/motion.rs"
       ],
       "tests": [
+        "cadence::tests::first_wheel_wakes_parked_cursor_and_preserves_delivery_order",
+        "cadence::tests::timed_repaints_reach_the_blink_boundary_without_delaying_input",
+        "conversation::render::motion::clipped_wave_sleeps_and_partial_crests_keep_animating",
         "cadence::tests::welcome_hover_paints_and_settles_without_polling_the_pointer",
         "panels::popover_tests::motion::picker_body_travels_with_the_top_and_leaves_no_controls_or_paint",
         "frame_tests::visible_stream_tint_settles_without_the_working_indicator",
@@ -863,6 +1053,27 @@
       "negative_control": "memory::context_assembly::tests::economic_target_clears_old_bodies_and_keeps_recent_work (disabled arm: no eviction) and engine::tests_f6a3::economic_target_bounds_serialized_request_bodies_on_the_wire (disabled arm serialized bodies strictly larger, same request count)",
       "cost": "M",
       "removal_condition": "Remove only if provider-side caching or server-side continuation makes full-history resend cost-free on every route, measured by the journaled normalized usage on live sessions."
+    },
+    {
+      "id": "context.assembly_cost",
+      "owner": "kepik-core",
+      "contract": "Carry rich history through pressure in order, omit work for empty recall candidates and tokenize each context line once. Preserve token costs, origin labels, artifact boundaries, and the first changed prefix position.",
+      "paths": [
+        "crates/kepik-core/src/memory/context_assembly.rs",
+        "crates/kepik-core/src/memory/context_engine.rs",
+        "crates/kepik-core/src/memory/ledger.rs",
+        "crates/kepik-core/src/memory/recall.rs"
+      ],
+      "tests": [
+        "memory::context_assembly::tests::mission_excluded_from_pin_dedup_but_in_known_corpus",
+        "memory::context_assembly::tests::economic_target_bounds_cumulative_growth_across_a_growing_history",
+        "memory::context_engine::tier0_tests::prefix_count_stops_at_the_first_difference_even_if_the_tail_matches",
+        "memory::ledger::tests::ledger_artifacts_match_python_oracle_fixture",
+        "memory::recall::tests::token_boundaries_and_precomputed_cost_survive_context_normalization"
+      ],
+      "negative_control": "token_boundaries_and_precomputed_cost_survive_context_normalization rejects pricing duplicate tokens once and keying a document by supplied tokens instead of its body.",
+      "cost": "S",
+      "removal_condition": "Remove if a single upstream context projection handles pressure, recall and prefix accounting without copying or retokenizing the history."
     },
     {
       "id": "context.active_instruction",

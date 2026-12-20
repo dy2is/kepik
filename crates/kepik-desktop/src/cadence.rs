@@ -40,6 +40,20 @@ impl Cadence {
     }
 }
 
+// egui 0.32 subtracts one predicted frame from each timer. Our event loop
+// paints on wake, so the early frame can draw the old caret and request yet
+// another redraw. Restore the original deadline only for future timers.
+fn timer_deadline(ctx: &Context, when: Instant, now: Instant) -> Instant {
+    if when <= now {
+        return when;
+    }
+    let predicted = ctx.input(|input| input.predicted_dt);
+    Duration::try_from_secs_f32(predicted)
+        .ok()
+        .and_then(|frame| when.checked_add(frame))
+        .unwrap_or(when)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct MascotState {
     quills: bool,
@@ -235,6 +249,24 @@ impl HoverGate {
         deferred.map_or(PointerGateDecision::Defer, |p| self.on_cursor_moved(ctx, p))
     }
 }
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn queue_pointer(
+    pending: &mut Vec<(winit::window::WindowId, winit::event::WindowEvent)>,
+    deferred: &mut Option<(winit::window::WindowId, winit::event::WindowEvent)>,
+    id: winit::window::WindowId,
+    event: winit::event::WindowEvent,
+    pointer_down: bool,
+) -> bool {
+    // A parked cursor has no wake of its own. Count it as part of the
+    // first wheel event, so the pair is delivered without another input.
+    let first = pending.is_empty();
+    if matches!(event, winit::event::WindowEvent::MouseWheel { .. }) {
+        pending.extend(deferred.take());
+    }
+    push_coalesced_pointer(pending, id, event, pointer_down);
+    first
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn push_coalesced_pointer(
     pending: &mut Vec<(winit::window::WindowId, winit::event::WindowEvent)>,
@@ -447,9 +479,6 @@ pub(super) fn run(
             }
             if matches!(event, WindowEvent::MouseWheel { .. }) {
                 self.gaze.deadline = None;
-                if let Some(cursor) = self.deferred_cursor.take() {
-                    self.pending.push(cursor);
-                }
             }
             let pointer = matches!(
                 event,
@@ -463,15 +492,15 @@ pub(super) fn run(
             // before any click or other input.
             if pointer && self.pending.len() < 256 && self.surface.get().is_some() {
                 if let Some(when) = self.cadence.next.filter(|t| *t > Instant::now()) {
-                    if self.pending.is_empty() {
-                        self.wake_at(el, when);
-                    }
-                    push_coalesced_pointer(
+                    if queue_pointer(
                         &mut self.pending,
+                        &mut self.deferred_cursor,
                         id,
                         event,
                         self.hover_gate.pointer_down,
-                    );
+                    ) {
+                        self.wake_at(el, when);
+                    }
                     return;
                 }
             }
@@ -551,6 +580,9 @@ pub(super) fn run(
 
         fn user_event(&mut self, el: &ActiveEventLoop, mut event: UserEvent) {
             if let UserEvent::RequestRepaint { when, .. } = &mut event {
+                if let Some(surface) = self.surface.get() {
+                    *when = timer_deadline(&surface.ctx, *when, Instant::now());
+                }
                 if let Some(next) = self.cadence.next {
                     *when = (*when).max(next);
                 }
@@ -651,6 +683,74 @@ mod tests {
         begin_hover_frame, watch_continuous_hover_rect, watch_hover_rect, watch_mascot,
     };
     use egui::{pos2, vec2, CentralPanel, Event, RawInput, Rect, Sense};
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn first_wheel_wakes_parked_cursor_and_preserves_delivery_order() {
+        use winit::event::{DeviceId, MouseScrollDelta, TouchPhase, WindowEvent};
+        let id = winit::window::WindowId::dummy();
+        let device_id = DeviceId::dummy();
+        let mut deferred = Some((
+            id,
+            WindowEvent::CursorMoved {
+                device_id,
+                position: (30.0, 40.0).into(),
+            },
+        ));
+        let mut pending = Vec::new();
+        let wheel = || WindowEvent::MouseWheel {
+            device_id,
+            delta: MouseScrollDelta::LineDelta(0., 1.),
+            phase: TouchPhase::Moved,
+        };
+        assert!(queue_pointer(
+            &mut pending,
+            &mut deferred,
+            id,
+            wheel(),
+            false
+        ));
+        assert!(!queue_pointer(
+            &mut pending,
+            &mut deferred,
+            id,
+            wheel(),
+            false
+        ));
+        assert!(deferred.is_none());
+        assert!(matches!(
+            pending.as_slice(),
+            [
+                (_, WindowEvent::CursorMoved { .. }),
+                (
+                    _,
+                    WindowEvent::MouseWheel {
+                        delta: MouseScrollDelta::LineDelta(0., 2.),
+                        ..
+                    }
+                ),
+            ]
+        ));
+    }
+
+    #[test]
+    fn timed_repaints_reach_the_blink_boundary_without_delaying_input() {
+        let ctx = Context::default();
+        let now = Instant::now();
+        let blink = Duration::from_millis(500);
+        for hz in [30., 60., 120., 144., 240.] {
+            let input = RawInput {
+                predicted_dt: 1. / hz,
+                ..Default::default()
+            };
+            let _ = ctx.run(input.clone(), |_| {});
+            let output = ctx.run(input, |ctx| ctx.request_repaint_after(blink));
+            let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert_eq!(timer_deadline(&ctx, now + delay, now), now + blink);
+            assert_eq!(timer_deadline(&ctx, now, now), now);
+            assert_eq!(timer_deadline(&ctx, now, now + delay), now);
+        }
+    }
 
     #[test]
     fn fast_pointer_bursts_schedule_one_frame_per_refresh_without_starvation() {

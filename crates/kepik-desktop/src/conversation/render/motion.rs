@@ -108,6 +108,15 @@ pub(super) fn working(ui: &mut Ui, t: Theme, progress: Option<&str>) {
 }
 
 pub(super) fn wave(ui: &Ui, t: Theme, x: f32, y: f32, width: f32) {
+    // A tall status row can remain visible after its indicator has scrolled
+    // away. Include every crest, the stroke and the antialias fringe.
+    let scale = (width / 42.).sqrt();
+    let amplitude = 6. * scale;
+    let bounds = egui::Rect::from_min_max(pos2(x, y - amplitude), pos2(x + width, y + amplitude))
+        .expand(3. + 2. / ui.ctx().pixels_per_point());
+    if !ui.is_rect_visible(bounds) {
+        return;
+    }
     let phase = if t.motion {
         crate::design::motion::request_repaint_if_visible(
             ui.ctx(),
@@ -122,14 +131,37 @@ pub(super) fn wave(ui: &Ui, t: Theme, x: f32, y: f32, width: f32) {
             let u = i as f32 / 48.;
             let envelope = (u * std::f32::consts::PI).sin();
             let wave = (u * std::f32::consts::TAU * 3. - phase).sin();
-            pos2(
-                x + u * width,
-                y + wave * (2. + 4. * envelope) * (width / 42.).sqrt(),
-            )
+            pos2(x + u * width, y + wave * (2. + 4. * envelope) * scale)
         })
         .collect();
     ui.painter().line(
         points,
         Stroke::new(if width >= 40. { 2.6_f32 } else { 2. }, t.primary),
     );
+}
+
+#[test]
+fn clipped_wave_sleeps_and_partial_crests_keep_animating() {
+    use egui::{CentralPanel, Context, RawInput, Rect, Shape, ViewportId};
+    let ctx = Context::default();
+    let theme = Theme::new(Color32::BLUE, false, true);
+    let render = |top: f32, motion: bool| {
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_clip_rect(Rect::from_min_max(pos2(0., top), pos2(200., 200.)));
+                wave(ui, Theme { motion, ..theme }, 20., 60., 42.);
+            });
+        });
+        (
+            out.shapes.iter().any(|s| matches!(s.shape, Shape::Path(_))),
+            out.viewport_output[&ViewportId::ROOT].repaint_delay,
+        )
+    };
+    for _ in 0..3 {
+        render(80., true);
+    }
+    assert_eq!(render(80., true), (false, Duration::MAX));
+    let (painted, delay) = render(61., true);
+    assert!(painted && delay < Duration::MAX);
+    assert_eq!(render(61., false), (true, Duration::MAX));
 }

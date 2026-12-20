@@ -731,7 +731,7 @@ fn decode(text: &str, pending: &mut Pending) -> Result<Option<Notice>, String> {
         return Err(INVALID.into());
     }
     let (method, deadline) = pending.remove(&id).ok_or(INVALID)?;
-    let response: kepik_types::RpcResponse = serde_json::from_value(value).map_err(|_| INVALID)?;
+    let response = kepik_types::RpcResponse::from_value(value).map_err(|_| INVALID)?;
     let result = match (response.result, response.error) {
         (Some(result), None) => Ok(result),
         (None, Some(err)) => Err(err.message),

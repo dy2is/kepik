@@ -106,6 +106,18 @@ impl Reader {
             },
             ..Default::default()
         };
+        // A hard break already separates the rows. Avoid creating two
+        // new layout sections per line when the style stays the same.
+        // Keep inline boundaries: merging them can change pair kerning.
+        if text == "\n" || self.job.text.ends_with('\n') {
+            if let Some(last) = self.job.sections.last_mut() {
+                if last.format == format {
+                    self.job.text.push_str(text);
+                    last.byte_range.end = self.job.text.len();
+                    return;
+                }
+            }
+        }
         self.job.append(text, 0., format);
     }
 
