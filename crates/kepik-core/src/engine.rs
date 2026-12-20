@@ -19,7 +19,7 @@ use crate::provider::{
     ProviderStream, ReasoningConfig, ReasoningEffort, RequestContextUsage, RequestOptions,
     ToolCall,
 };
-use crate::resilience::{RetryBillingRisk, RetryBudget, RetryClass};
+use crate::resilience::{RetryBillingRisk, RetryBudget, RetryClass, RetryStage};
 use crate::steering::{SeamClaimRequest, SharedSteeringPort, SteeringDelivery, SteeringQueue};
 use crate::tools::registry::{EffectsScope, ToolGates};
 use crate::tools::{FsTool, RejectingToolHost, RuntimeToolHost, ToolHost};
@@ -806,8 +806,7 @@ enum ReviewFlow {
     Cancel,
 }
 
-/// Outcome of the shared provider retry decision (setup, mid-stream, and
-/// provider-event failures all use one bounded budget).
+/// Outcome of the shared provider retry decision.
 enum RetryDisposition {
     /// The retry was claimed, journaled, and its backoff slept; re-issue.
     Retry,
@@ -3161,7 +3160,7 @@ impl Engine {
                     "request_id": request_id,
                     "turn_id": turn_id,
                     "iteration": iteration,
-                    "retry": retry_budget.retries_used(),
+                    "retry": retry_budget.total_retries(),
                     "request_number": requests,
                     "model": self.model,
                 });
@@ -3318,13 +3317,15 @@ impl Engine {
                             continue 'request;
                         }
                         may_have_output |= error.may_have_output_on_retry();
-                        let Some(class) =
-                            error.setup_retry_class(accepted_calls, retry_budget.retries_used())
-                        else {
+                        let Some((class, stage)) = error.setup_retry_class(
+                            accepted_calls,
+                            retry_budget.total_retries(),
+                            may_have_output,
+                        ) else {
                             return self.fail_turn(
                                 EngineError::ProviderSetup {
                                     provider_code: error.responses_code().map(str::to_owned),
-                                    attempt: retry_budget.retries_used() as u32,
+                                    attempt: retry_budget.total_retries(),
                                     request_id: request_id.clone(),
                                     source: error.to_string(),
                                     classification: classify_provider_error(&error),
@@ -3335,13 +3336,45 @@ impl Engine {
                                 &mut emit,
                             );
                         };
+                        let step = retry_budget.delay_step(stage);
+                        let mut delay = error.retry_delay(class, step);
+                        if stage == RetryStage::SetupTimeout && accepted_calls == settled_calls {
+                            if cancellation.message_stop_requested() {
+                                return self
+                                    .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                            }
+                            if let Some(axis) = budget.check(iteration, requests, started) {
+                                return self.stop_for_budget(
+                                    turn_id,
+                                    axis,
+                                    Value::Null,
+                                    requests,
+                                    receipts,
+                                    &mut emit,
+                                );
+                            }
+                            // Wake for an explicit turn deadline even on a long Retry-After.
+                            // The top of the request loop checks the budget before sending.
+                            if let Some(limit) = budget.max_seconds {
+                                delay = delay.min(
+                                    std::time::Duration::from_secs(limit)
+                                        .saturating_sub(started.elapsed()),
+                                );
+                            }
+                            if step == 0 {
+                                self.emit_note(
+                                    "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time.",
+                                    &mut emit,
+                                )?;
+                            }
+                        }
                         match self
                             .retry_after_provider_error(
-                                "setup",
+                                stage,
                                 &error.to_string(),
                                 class,
                                 error.setup_retry_billing_risk(),
-                                error.retry_delay(class, retry_budget.retries_used()),
+                                delay,
                                 &mut retry_budget,
                                 // Setup stage: this attempt produced no
                                 // stream and no calls, so replaying it
@@ -3350,7 +3383,6 @@ impl Engine {
                                 // unlike the stream stage, where the
                                 // blanket non-Responses barrier stays.
                                 accepted_calls != settled_calls,
-                                true,
                                 cancellation,
                                 turn_id,
                             )
@@ -3369,13 +3401,13 @@ impl Engine {
                                 return self.fail_turn(
                                     EngineError::ProviderSetup {
                                         provider_code: error.responses_code().map(str::to_owned),
-                                        attempt: retry_budget.retries_used() as u32,
+                                        attempt: retry_budget.total_retries(),
                                         request_id: request_id.clone(),
                                         source: error.to_string(),
                                         classification: classify_provider_error(&error),
                                         message: format!(
                                             "provider stream could not start after {} retries: {error}",
-                                            retry_budget.retries_used()
+                                            retry_budget.total_retries()
                                         ),
                                     },
                                     turn_id,
@@ -3448,14 +3480,13 @@ impl Engine {
                             };
                             match self
                                 .retry_after_provider_error(
-                                    "stream",
+                                    RetryStage::Stream,
                                     &error.to_string(),
                                     class,
                                     error.stream_retry_billing_risk(),
                                     error.retry_delay(class, retry_budget.retries_used()),
                                     &mut retry_budget,
                                     error.effect_risk(accepted_calls, settled_calls),
-                                    false,
                                     cancellation,
                                     turn_id,
                                 )
@@ -3478,7 +3509,7 @@ impl Engine {
                                                 .map(str::to_owned),
                                             message: format!(
                                                 "provider stream failed after {} retries: {error}",
-                                                retry_budget.retries_used()
+                                                retry_budget.total_retries()
                                             ),
                                             classification: classify_provider_error(&error),
                                         },
@@ -3566,14 +3597,13 @@ impl Engine {
                         // class and retries it through the bounded path.
                         match self
                             .retry_after_provider_error(
-                                "provider",
+                                RetryStage::Provider,
                                 message,
                                 RetryClass::Server,
                                 RetryBillingRisk::Unknown,
                                 RetryClass::Server.delay(retry_budget.retries_used()),
                                 &mut retry_budget,
                                 accepted_calls != 0,
-                                false,
                                 cancellation,
                                 turn_id,
                             )
@@ -4848,7 +4878,7 @@ impl Engine {
         }
     }
 
-    /// One bounded retry decision shared by every provider failure stage
+    /// One retry decision shared by every provider failure stage
     /// (setup, mid-stream transport/stall, provider-reported error). The
     /// budget is per turn. Only the inner provider loop can restart, with
     /// the same prepared input, call identities and committed receipts.
@@ -4859,29 +4889,19 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn retry_after_provider_error(
         &mut self,
-        stage: &str,
+        stage: RetryStage,
         reason: &str,
         class: RetryClass,
         billing_risk: RetryBillingRisk,
         delay: std::time::Duration,
         retry_budget: &mut RetryBudget,
         effect_intent: bool,
-        allow_setup_server_extra: bool,
         cancellation: &TurnCancellation,
         turn_id: &str,
     ) -> Result<RetryDisposition, EngineError> {
-        let retry_number = if retry_budget.can_retry(effect_intent) {
-            retry_budget.claim().expect("retry budget checked")
-        } else if allow_setup_server_extra && class == RetryClass::Server && !effect_intent {
-            // Setup-stage gateway 5xx (e.g. HTTP 524) may recover past
-            // the shared turn budget; the stream stage never gets extras.
-            match retry_budget.claim_setup_server_extra() {
-                Some(number) => number,
-                None => return Ok(RetryDisposition::Terminal),
-            }
-        } else {
+        if !retry_budget.claim_for(stage, class, effect_intent) {
             return Ok(RetryDisposition::Terminal);
-        };
+        }
         #[cfg(test)]
         {
             // Keep the D1 test mirror of the live budget in sync with every
@@ -4893,16 +4913,24 @@ impl Engine {
             serde_json::json!({
                 "turn_id": turn_id,
                 "class": class.as_str(),
-                "retry": retry_number + 1,
+                "retry": retry_budget.total_retries(),
                 "delay_ms": delay.as_millis(),
                 "billed": billing_risk.counts_as_billed(),
                 "billing_risk": billing_risk.as_str(),
-                "stage": stage,
+                "stage": stage.as_str(),
                 "reason": reason,
             }),
         )?;
+        let stop = async {
+            if stage == RetryStage::SetupTimeout {
+                cancellation.message_cancelled().await;
+            } else {
+                cancellation.now_cancelled().await;
+            }
+        };
         tokio::select! {
-            _ = cancellation.now_cancelled() => Ok(RetryDisposition::Cancelled),
+            biased;
+            _ = stop => Ok(RetryDisposition::Cancelled),
             _ = tokio::time::sleep(delay) => Ok(RetryDisposition::Retry),
         }
     }

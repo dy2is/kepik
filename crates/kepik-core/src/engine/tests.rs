@@ -1772,6 +1772,34 @@ async fn retry_attempts_consume_request_budget_before_any_extra_provider_call() 
 }
 
 #[tokio::test]
+async fn setup_524_does_not_override_explicit_turn_limits() {
+    for (requests, seconds, expected) in [(Some(1), None, "requests"), (None, Some(1), "wall_time")]
+    {
+        let mut failure = Response::http_error(524, "gateway timeout");
+        failure.extra_headers = "Retry-After: 60\r\n";
+        let provider = ScriptedProvider::start(vec![failure]).await;
+        let mut harness = Harness::new(&provider);
+        harness.engine.test_budget = Some(TurnBudget {
+            max_steps: None,
+            max_requests: requests,
+            max_seconds: seconds,
+        });
+        harness.run().await.0.unwrap();
+        assert_eq!(provider.finish().await.len(), 1);
+        let events = harness.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind() == Some("provider_request"))
+                .count(),
+            1
+        );
+        let limit = events.iter().find(|e| e.kind() == Some("budget")).unwrap();
+        assert_eq!(limit.get("axis"), Some(&json!(expected)));
+    }
+}
+
+#[tokio::test]
 async fn setup_524_after_settled_tool_calls_retries_and_recovers() {
     // Regression (live HTTP 524 from a gateway after tool calls):
     // a setup-stage failure produced no stream and no new calls, so
@@ -1798,6 +1826,10 @@ async fn setup_524_after_settled_tool_calls_retries_and_recovers() {
         .expect("setup retry row");
     assert_eq!(retry.get("stage"), Some(&json!("setup")));
     assert_eq!(retry.get("class"), Some(&json!("server")));
+    assert!(events.iter().any(|e| e.kind() == Some("note")
+        && e.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("HTTP 524"))));
     assert!(output.contains(&EngineEvent::AssistantCommitted {
         text: "recovered\n\n".into()
     }));
@@ -1805,8 +1837,7 @@ async fn setup_524_after_settled_tool_calls_retries_and_recovers() {
 
 #[tokio::test]
 async fn setup_server_extra_retries_recover_past_shared_budget() {
-    // Shared turn budget is 3; setup-stage HTTP 500s get two extra
-    // attempts (gateway recovery window) before succeeding.
+    // Exhaust both finite budgets before a typed 524 on the same follow-up.
     let mut responses = vec![Response::sse(tool_stream(
         vec![tool("call-1", "read", json!({"path": "a.txt"}))],
         "tool_calls",
@@ -1815,19 +1846,39 @@ async fn setup_server_extra_retries_recover_past_shared_budget() {
     for _ in 0..5 {
         responses.push(Response::http_error(500, "gateway busy"));
     }
+    responses.push(Response::http_error(524, "gateway timeout"));
     responses.push(answer("finally\n\n"));
     let provider = ScriptedProvider::start(responses).await;
     let mut harness = Harness::new(&provider);
     std::fs::write(harness.workspace.path().join("a.txt"), "hello\n").unwrap();
     let (result, output) = harness.run().await;
     result.unwrap();
-    assert_eq!(provider.finish().await.len(), 7);
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 8);
+    assert!(requests[1..].iter().all(|body| body == &requests[1]));
     let events = harness.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind() == Some("tool_result"))
+            .count(),
+        1
+    );
     let retries: Vec<_> = events
         .iter()
         .filter(|event| event.kind() == Some("retry"))
         .collect();
-    assert_eq!(retries.len(), 5, "{retries:?}");
+    assert_eq!(retries.len(), 6, "{retries:?}");
+    for (n, row) in retries.iter().enumerate() {
+        assert_eq!(row.get("retry"), Some(&json!(n + 1)));
+        assert_eq!(row.get("billing_risk"), Some(&json!("unknown")));
+    }
+    let counts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("provider_request"))
+        .map(|e| e.get("retry").unwrap().as_u64().unwrap())
+        .collect();
+    assert_eq!(counts, [0, 0, 1, 2, 3, 4, 5, 6]);
     assert!(retries
         .iter()
         .all(|row| row.get("stage") == Some(&json!("setup"))));
@@ -1841,6 +1892,8 @@ async fn setup_retry_respects_provider_delays_and_rejects_ambiguous_headers() {
     for (status, headers) in [
         (429, "Retry-After: 80\r\n"),
         (503, "Retry-After: 16\r\n"),
+        (524, "Retry-After: private_marker\r\n"),
+        (524, "Retry-After: 2\r\nRetry-After: 3\r\n"),
         (429, "Retry-After: private_marker\r\n"),
         (429, "Retry-After: 2\r\nRetry-After: 3\r\n"),
     ] {
@@ -1927,7 +1980,20 @@ async fn bare_rate_limit_retries_once_on_fresh_requests_and_never_after_tools() 
 
 #[tokio::test]
 async fn cancellation_during_retry_backoff_starts_no_second_request() {
-    let provider = ScriptedProvider::start(vec![Response::http_error(429, "busy")]).await;
+    check_retry_stop(Response::http_error(429, "busy"), false).await;
+}
+
+#[tokio::test]
+async fn setup_524_wait_honors_both_stop_modes() {
+    for stop_after_message in [false, true] {
+        let mut failure = Response::http_error(524, "gateway timeout");
+        failure.extra_headers = "Retry-After: 60\r\n";
+        check_retry_stop(failure, stop_after_message).await;
+    }
+}
+
+async fn check_retry_stop(failure: Response, stop_after_message: bool) {
+    let provider = ScriptedProvider::start(vec![failure]).await;
     let mut harness = Harness::new(&provider);
     let cancellation = TurnCancellation::default();
     let home = harness.home.path().to_path_buf();
@@ -1939,8 +2005,13 @@ async fn cancellation_during_retry_backoff_starts_no_second_request() {
                     .unwrap()
                     .read_all()
                     .unwrap();
-                if events.iter().any(|event| event.kind() == Some("retry")) {
-                    cancelled.request_now();
+                if let Some(row) = events.iter().find(|event| event.kind() == Some("retry")) {
+                    if stop_after_message {
+                        assert_eq!(row.get("delay_ms"), Some(&json!(60_000)));
+                        cancelled.request_message();
+                    } else {
+                        cancelled.request_now();
+                    }
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1952,7 +2023,9 @@ async fn cancellation_during_retry_backoff_starts_no_second_request() {
     let run = harness
         .engine
         .chat_events_cancellable("retry", &cancellation, |_| {});
-    let (result, ()) = tokio::join!(run, stop);
+    let (result, ()) = timeout(DEADLINE, async { tokio::join!(run, stop) })
+        .await
+        .unwrap();
     result.unwrap();
     assert_eq!(provider.finish().await.len(), 1);
     let events = harness.events();

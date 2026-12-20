@@ -1231,7 +1231,7 @@ impl Conversation {
             "subagent_spawn" | "subagent_finish" | "subagent_terminal" => {
                 self.activity(event, true)
             }
-            "note" if !text.is_empty() => self.rows.push(Row::Note(text.into())),
+            "note" if !text.is_empty() => self.rows.push(Row::Note(tr(text).into())),
             _ => {}
         }
     }

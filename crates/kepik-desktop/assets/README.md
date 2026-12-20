@@ -31,6 +31,21 @@ U+FEFF,U+FFFD
 
 The renderer keeps text fallbacks after the selected family. A range in the filter is not a guarantee of upstream glyphs, shaping or complete script coverage. Check the actual string on every target OS. Typeface selection and system-font availability live in [preferences/typography.rs](../src/preferences/typography.rs).
 
+### Chinese text
+
+[Noto Sans SC](https://github.com/google/fonts/tree/a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc)
+by Adobe supplies Han and East Asian punctuation in text and code. The static
+Regular subset is shared by Desktop and Setup under [SIL OFL 1.1](NotoSansSC-OFL.txt).
+It follows the existing fonts in the fallback order and supplies no Latin or
+Material icon glyphs. The upstream `NotoSansSC[wght].ttf` has SHA-256
+`A3041811A78C361B1DE50F953C805E0244951C21C5BD412F7232EF0D899AF0DA`.
+Rebuild offline with FontTools 4.69.1.
+
+```sh
+pyftsubset 'NotoSansSC[wght].ttf' --unicodes=U+2E80-31FF,U+3400-4DBF,U+4E00-9FFF,U+F900-FAFF,U+FE10-FE1F,U+FE30-FE6F,U+FF01-FFEE,U+20000-3FFFF --no-hinting --layout-features='' --no-recalc-timestamp --name-IDs=0,1,2,3,4,5,6,13,14,16,17 --output-file=HanSubset.ttf
+fonttools varLib.instancer HanSubset.ttf wght=400 --update-name-table --no-recalc-timestamp -o NotoSansSC-Han.ttf
+```
+
 ### Static rounded symbols
 
 All three subsets use `GRAD=0`.

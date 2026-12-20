@@ -129,9 +129,16 @@ pub fn font_definitions() -> FontDefinitions {
         SYMBOLS.into(),
         FontData::from_static(include_bytes!("../../assets/DejaVuSans-Symbols.ttf")).into(),
     );
+    // Share one static face across text families. Keep Latin and symbols first.
+    const HAN: &str = "Noto Sans SC";
+    defs.font_data.insert(
+        HAN.into(),
+        FontData::from_static(include_bytes!("../../assets/NotoSansSC-Han.ttf")).into(),
+    );
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         let fonts = defs.families.entry(family).or_default();
         fonts.insert(1.min(fonts.len()), SYMBOLS.into());
+        fonts.push(HAN.into());
     }
     let fallback = defs.families[&FontFamily::Proportional].clone();
     for (name, bytes, family) in [
@@ -184,6 +191,35 @@ pub fn font_definitions() -> FontDefinitions {
         defs.families.insert(family, vec![name.to_owned()]);
     }
     defs
+}
+
+#[test]
+fn chinese_text_uses_distinct_glyphs_in_labels_prose_and_code() {
+    use type_scale::*;
+    let ctx = Context::default();
+    fonts(&ctx);
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        ctx.fonts(|fonts| {
+            for face in [
+                body_large(),
+                label_large(),
+                emphasized(label_large()),
+                emphasized(display_small()),
+                code_medium(),
+            ] {
+                assert!(
+                    fonts.has_glyphs(&face, "DeepSeek V4.1 Flash 免费 · 中文模型，測試。"),
+                    "{face:?}"
+                );
+                let pair = fonts.layout_no_wrap("中文".into(), face.clone(), Color32::WHITE);
+                let glyphs = &pair.rows[0].glyphs;
+                assert_ne!(glyphs[0].uv_rect.min, glyphs[1].uv_rect.min);
+                let latin = fonts.layout_no_wrap("Ag".into(), face, Color32::WHITE);
+                assert_eq!(pair.size().y, latin.size().y);
+            }
+            assert!(!fonts.has_glyph(&symbol(20.), '中'));
+        });
+    });
 }
 
 #[test]

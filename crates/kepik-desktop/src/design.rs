@@ -27,6 +27,10 @@ pub fn notices(ui: &mut Ui, theme: Theme, heading: &str, desktop: bool) {
             "DejaVu Sans Symbols · Bitstream Vera license",
             include_str!("../assets/DejaVuSans-LICENSE.txt"),
         ),
+        (
+            "Noto Sans SC · SIL OFL 1.1",
+            include_str!("../assets/NotoSansSC-OFL.txt"),
+        ),
         ("DM Sans · SIL OFL 1.1", include_str!("../assets/OFL.txt")),
         ("Lobe Icons · MIT", include_str!("../assets/marks/LICENSE")),
     ];
@@ -39,7 +43,7 @@ pub fn notices(ui: &mut Ui, theme: Theme, heading: &str, desktop: bool) {
         CollapsingHeader::new(label)
             .id_salt("asset-credits")
             .show(ui, |ui| {
-                for &(name, body) in &licenses[..if desktop { licenses.len() } else { 3 }] {
+                for &(name, body) in &licenses[..if desktop { licenses.len() } else { 4 }] {
                     ui.collapsing(name, |ui| {
                         if name.starts_with("Material Symbols") {
                             ui.label("Google LLC · Subset and static optical instances for Kepik.");

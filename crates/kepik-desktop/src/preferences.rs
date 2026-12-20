@@ -22,7 +22,7 @@ pub(crate) fn typeface_key(ctx: &Context) -> Option<u8> {
         .map(|face| face as u8)
 }
 
-pub(super) fn tr(label: &'static str) -> &'static str {
+pub(super) fn tr(label: &str) -> &str {
     locale::translate(label)
 }
 

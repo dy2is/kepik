@@ -17,6 +17,7 @@ pub struct TurnCancellation {
 struct Inner {
     stop_mode: AtomicU8,
     now: Notify,
+    message: Notify,
 }
 
 impl TurnCancellation {
@@ -29,15 +30,21 @@ impl TurnCancellation {
             return false;
         }
         self.inner.now.notify_waiters();
+        self.inner.message.notify_waiters();
         true
     }
 
     pub fn request_message(&self) -> bool {
         // A message stop is observed at a message boundary, not by now waiters.
-        self.inner
+        let changed = self
+            .inner
             .stop_mode
             .compare_exchange(RUNNING, STOP_MESSAGE, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        if changed {
+            self.inner.message.notify_waiters();
+        }
+        changed
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -59,10 +66,17 @@ impl TurnCancellation {
 
     /// Resolves only on an immediate stop, including one requested before polling.
     pub async fn now_cancelled(&self) {
-        // Start listening before checking sticky state. `notified()` observes
-        // `notify_waiters()` calls from creation, even before it is polled.
+        // Subscribe before checking sticky state to avoid missing a stop.
         let notified = self.inner.now.notified();
         if !self.is_now() {
+            notified.await;
+        }
+    }
+
+    /// An indefinite setup retry has no message in flight to finish.
+    pub(crate) async fn message_cancelled(&self) {
+        let notified = self.inner.message.notified();
+        if !self.message_stop_requested() {
             notified.await;
         }
     }

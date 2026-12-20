@@ -551,6 +551,7 @@ fn font_changes_keep_accents_icons_and_bold_text() {
                         );
                     }
                     assert!(fonts.has_glyphs(&font, "Réglages français"));
+                    assert!(fonts.has_glyphs(&font, "中文模型 · 免费 · 測試"));
                     assert!(fonts.has_glyphs(&design::symbol(16.), ic::CHECK));
                     for c in 'a'..='z' {
                         assert!(

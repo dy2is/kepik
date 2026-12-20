@@ -611,6 +611,7 @@ pub(crate) fn french(label: &str) -> &str {
         "Turn ended without a reason" => "Réponse interrompue sans motif",
         "Turn ended" => "Réponse terminée",
         "Turn limit reached" => "Limite d’étapes atteinte",
+        "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time." => "Le fournisseur a mis trop de temps à répondre (HTTP 524). Kepik réessaie automatiquement. Cliquez sur « Arrêter » pour annuler.",
         "Untitled conversation" => "Conversation sans titre",
         "Unverified" => "Non vérifié",
         "Kepik could not verify the reported result. Check it before relying on it." => "Kepik n’a pas pu confirmer le résultat annoncé. Vérifiez-le avant de vous y fier.",
