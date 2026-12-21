@@ -225,6 +225,7 @@ pub struct Conversation {
     turn_start: usize,
     can_group_retry: bool,
     provider_retry: Option<(u32, u64)>,
+    waiting_since: Option<std::time::Instant>,
     running: bool,
     ended: bool,
     view_only: bool,
@@ -318,6 +319,7 @@ struct Activity {
     command: Option<CommandReport>,
     output: String,
     console: Option<std::ops::Range<usize>>,
+    truncated: bool,
     receipt: Option<String>,
     open: bool,
 }
@@ -804,6 +806,12 @@ impl Conversation {
         self.running
     }
 
+    fn model_wait(&self) -> Option<String> {
+        let seconds = self.waiting_since?.elapsed().as_secs();
+        (self.running && !self.ended && seconds >= 5)
+            .then(|| format!("{} · {seconds} s", tr("Waiting for model")))
+    }
+
     /// Count calls, including refused or skipped ones. The same call may
     /// arrive as a live tool, a journal action, a receipt and a spawn handle.
     /// Only call IDs count, and a request is an attempt, including retries.
@@ -954,6 +962,7 @@ impl Conversation {
     }
 
     fn finish_pending(&mut self) {
+        self.waiting_since = None;
         self.streaming = None;
         let changed: Vec<usize> = self
             .activities
@@ -1038,11 +1047,17 @@ impl Conversation {
                 | "turn_suspend"
                 | "error"
                 | "provider_done"
+                | "provider_error"
+                | "provider_cancelled"
+                | "thinking"
+                | "assistant"
+                | "assistant_committed"
                 | "assistant_delta"
                 | "text"
                 | "tool"
         ) {
             self.provider_retry = None;
+            self.waiting_since = None;
         }
         match kind {
             "queue_state" | "queue_added" | "queue_updated" | "queue_cancelled"
@@ -1212,6 +1227,7 @@ impl Conversation {
                     event["delay_ms"].as_u64(),
                 ) {
                     self.provider_retry = Some((attempt, ms.div_ceil(1000)));
+                    self.waiting_since = None;
                 }
             }
             "provider_request" => {
@@ -1220,6 +1236,8 @@ impl Conversation {
                 let id = field(event, "request_id");
                 if id.is_empty() || self.requests.insert(id.into()) {
                     self.provider_retry = None;
+                    self.waiting_since = (self.running && !self.ended && event["replayed"] != true)
+                        .then(std::time::Instant::now);
                     self.streaming = None;
                 }
             }
@@ -1397,6 +1415,7 @@ impl Conversation {
                 command: None,
                 output: String::new(),
                 console: None,
+                truncated: false,
                 receipt: None,
                 open: self.options.expand_tools,
             }));
@@ -1450,6 +1469,10 @@ impl Conversation {
         }
         item.status = status;
         if !agent {
+            item.truncated |= event["output_truncated"] == true
+                || ["truncated", "output_truncated", "excerpt_truncated"]
+                    .iter()
+                    .any(|key| event["meta"][*key] == true);
             item.command = CommandReport::from_event(event, &item.label);
             if let Some(report) = item.command {
                 self.command_failures = None;

@@ -429,7 +429,18 @@ impl Conversation {
                                     if let Some(reason) = self.blocked_reason() {
                                         notice(ui, t.error, icon::WARNING, reason);
                                     } else if self.running {
-                                        let progress = self.tool_progress();
+                                        let mut progress = self.tool_progress();
+                                        if self.waiting_since.is_some() {
+                                            ui.ctx().request_repaint_after(
+                                                std::time::Duration::from_secs(1),
+                                            );
+                                            if let Some(wait) = self.model_wait() {
+                                                progress = Some(match progress {
+                                                    Some(counts) => format!("{wait} · {counts}"),
+                                                    None => wait,
+                                                });
+                                            }
+                                        }
                                         if matches!(
                                             self.rows.last(),
                                             Some(Row::Activity(Activity {
@@ -1556,6 +1567,9 @@ fn activity(
                             tone,
                         );
                     }
+                }
+                if item.truncated {
+                    plain(ui, tr("Partial output"), ty::label_large(), 20., t.muted);
                 }
                 let receipt = |ui: &mut Ui| {
                     if let Some(id) = &item.receipt {

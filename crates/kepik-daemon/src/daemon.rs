@@ -1998,11 +1998,7 @@ impl Daemon {
         let queue = actor_snapshot
             .map(|snapshot| snapshot.queue)
             .unwrap_or_else(|| self.queue_snapshot(session_id, events));
-        let last_event_n = events
-            .iter()
-            .filter_map(|event| event.n())
-            .max()
-            .unwrap_or_default();
+        let last_event_n = live_sequence_floor(events);
         self.event_seq
             .lock()
             .expect("event sequence lock poisoned")
@@ -2488,15 +2484,13 @@ impl Daemon {
         let remaining = journal
             .read_all()
             .map_err(|err| (reason, err.to_string()))?;
-        let last_event_n = remaining
-            .iter()
-            .filter_map(|event| event.n())
-            .max()
-            .unwrap_or_default();
+        let last_event_n = live_sequence_floor(&remaining);
         self.event_seq
             .lock()
             .expect("event sequence lock poisoned")
-            .insert(session_id.to_owned(), last_event_n);
+            .entry(session_id.to_owned())
+            .and_modify(|next| *next = (*next).max(last_event_n))
+            .or_insert(last_event_n);
         self.rebuild_pending_gates(session_id, &remaining);
         let meta = journal.meta();
         let summary = summary_from_journal(session_id, &journal, &meta);
@@ -6186,6 +6180,27 @@ fn message_boundary(
         Some("after") => Ok(start + offset + 2),
         _ => Err(invalid()),
     }
+}
+
+// Coalescing can persist several live frames as a single journal entry.
+// Seed live IDs above both sequences without changing the replay cursor.
+fn live_sequence_floor(events: &[kepik_core::journal::JournalEvent]) -> u64 {
+    events.iter().fold(0, |floor, event| {
+        let n = floor.max(event.n().unwrap_or_default());
+        if matches!(
+            event.kind(),
+            Some("stream_text" | "stream_thinking" | "stream_tool" | "stream_result")
+        ) {
+            n.max(
+                event
+                    .get("event_n")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            )
+        } else {
+            n
+        }
+    })
 }
 
 fn turn_start_indices(events: &[kepik_core::journal::JournalEvent]) -> Vec<usize> {

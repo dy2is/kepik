@@ -1347,6 +1347,70 @@ async fn cancellation_settles_each_started_sibling_and_skips_later_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_provider_failure_keeps_receipts_without_claiming_success() {
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let reads = (0..21)
+        .map(|i| {
+            let path = format!("fixture-{i}.txt");
+            std::fs::write(workspace.path().join(&path), "private child output").unwrap();
+            read_call(&format!("private-call-{i}"), &path)
+        })
+        .collect();
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![spawn_call(
+                "delegate",
+                json!({"objective": "inspect the fixture", "mode": "ro"}),
+            )],
+            "tool_calls",
+        )),
+        Response::sse(tool_stream(reads, "tool_calls")),
+        Response::http_error(402, "insufficient quota"),
+        Response::sse(text_stream("parent final")),
+    ])
+    .await;
+    let mut engine = engine_for(&provider, &home, &workspace, true, 0);
+    let mut live_error = None;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.chat_events("delegate", |event| {
+            if let EngineEvent::SubagentFinish { status, error, .. } = event {
+                assert_eq!(status, "failed");
+                live_error = error;
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    let rows = Journal::open_existing(home.path(), "parent")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let finish = finish_row(&rows);
+    assert_eq!(finish.get("status"), Some(&json!("failed")));
+    assert!(finish.get("result").is_none());
+    let result = spawn_result(&rows);
+    assert_eq!(result.get("status"), Some(&json!("failed")));
+    let text = result.get("text").unwrap().as_str().unwrap();
+    assert_eq!(live_error.as_deref(), Some(text));
+    assert_eq!(finish.get("error"), Some(&json!(text)));
+    assert!(text.contains("402"));
+    assert!(text.contains("objective unverified"));
+    assert!(text.contains("Tool results: 21 (21 succeeded). Provider errors: 1."));
+    assert_eq!(text.matches(" read succeeded").count(), 4);
+    let parent = requests[3]["messages"].to_string();
+    assert!(parent.contains("Tool results: 21 (21 succeeded)"));
+    for private in ["private child output", "private-call-", "fixture-20.txt"] {
+        assert!(!text.contains(private));
+        assert!(!parent.contains(private));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_deadline_during_524_returns_receipt_evidence_without_replaying_work() {
     let provider = ScriptedProvider::start(vec![
         Response::sse(tool_stream(

@@ -2848,6 +2848,49 @@ async fn responses_retries_only_the_replan_after_confirmed_skips() {
 }
 
 #[tokio::test]
+async fn resumed_plan_reminder_reaches_request_without_leaking_to_new_prompt() {
+    let provider =
+        ScriptedProvider::start(vec![answer("First reply."), answer("Second reply.")]).await;
+    let mut h = Harness::new(&provider);
+    h.engine.session_skills = Some(crate::SkillCatalog::default());
+    let journal = &mut h.engine.journal;
+    journal
+        .emit("turn_start", json!({"turn_id":"old"}))
+        .unwrap();
+    journal
+        .emit("user", json!({"turn_id":"old","text":"Inspect."}))
+        .unwrap();
+    journal
+        .emit(
+            "todo",
+            json!({"turn_id":"old","items":[{"id":"s1","text":"Review","status":"active"}]}),
+        )
+        .unwrap();
+    for i in 0..5 {
+        journal
+            .emit(
+                "provider_done",
+                json!({"turn_id":"old","request_id":format!("r{i}")}),
+            )
+            .unwrap();
+    }
+    journal
+        .emit("turn_end", json!({"turn_id":"old","reason":"interrupted"}))
+        .unwrap();
+    h.engine
+        .continue_events_cancellable("old", &TurnCancellation::default(), |_| {})
+        .await
+        .unwrap();
+    h.engine.chat("Different objective.").await.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    let resumed = requests[0].to_string();
+    assert!(resumed.contains("Continue the existing objective"));
+    assert!(resumed.contains("Plan unchanged for 5 steps"));
+    assert!(!requests[1].to_string().contains("Plan unchanged"));
+}
+
+#[tokio::test]
 async fn unverified_commit_preserves_progress_and_only_rewrites_final_reply() {
     let provider = ScriptedProvider::start(vec![
         Response::sse(text_tool_stream(

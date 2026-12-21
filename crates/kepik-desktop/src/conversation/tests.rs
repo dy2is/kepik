@@ -9,6 +9,56 @@ fn attached() -> Conversation {
 }
 
 #[test]
+fn live_model_wait_only_spans_silent_requests() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"root"}));
+    send(
+        &mut c,
+        "provider_request",
+        json!({"request_id":"past","replayed":true}),
+    );
+    assert!(c.waiting_since.is_none());
+    for kind in [
+        "text",
+        "tool",
+        "provider_done",
+        "provider_error",
+        "turn_end",
+    ] {
+        send(&mut c, "provider_request", json!({"request_id":kind}));
+        assert!(c.model_wait().is_none());
+        *c.waiting_since.as_mut().unwrap() -= std::time::Duration::from_secs(12);
+        assert!(c.model_wait().unwrap().starts_with(tr("Waiting for model")));
+        send(
+            &mut c,
+            kind,
+            json!({"text":"test","call_id":"c","tool":"read","reason":"done"}),
+        );
+        assert!(c.waiting_since.is_none());
+    }
+}
+
+#[test]
+fn partial_output_marks_live_and_replayed_receipts_without_changing_text() {
+    for (kind, key) in [
+        ("tool_result", "truncated"),
+        ("result", "excerpt_truncated"),
+        ("result", "output_truncated"),
+    ] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({}));
+        send(
+            &mut c,
+            kind,
+            json!({"call_id":"c","tool":"grep","status":"succeeded","executed":true,"text":"snippet","meta":{(key):true}}),
+        );
+        assert!(
+            matches!(&c.rows[0],Row::Activity(a) if a.truncated && a.output=="snippet" && a.status==Status::Succeeded)
+        );
+    }
+}
+
+#[test]
 fn retry_status_replaces_itself_and_clears_without_transcript_rows() {
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"root"}));

@@ -36,6 +36,7 @@ pub(crate) struct NoProgress {
     silent_batches: u32,
     plan_items: Vec<PlanStep>,
     plan_since: u32,
+    prior_plan_steps: u32,
     command_batches: u32,
     command_seen: bool,
     batch_failed: bool,
@@ -274,6 +275,7 @@ impl NoProgress {
     /// separate, turn-wide protections against repeated effects intact.
     pub(crate) fn reset_advice(&mut self) {
         self.plan_items.clear();
+        self.prior_plan_steps = 0;
         self.silent_batches = 0;
         self.batch_failed = false;
         self.recovery = None;
@@ -283,12 +285,58 @@ impl NoProgress {
         self.reset_command_advice();
     }
 
+    /// Replay only the linked objective. Only completed provider replies count,
+    /// so interrupted attempts and transport retries cannot age the plan.
+    pub(crate) fn resume_plan<'a>(
+        &mut self,
+        plan: &PlanSnapshot,
+        history: &'a [crate::journal::JournalEvent],
+        mut previous: &'a str,
+    ) {
+        if plan.items.is_empty() {
+            return;
+        }
+        let mut steps = 0u32;
+        let mut latest = None;
+        let mut since_update = None;
+        for row in history.iter().rev() {
+            match row.kind() {
+                Some("user") => break,
+                Some("turn_start") => {
+                    if row.get("turn_id").and_then(serde_json::Value::as_str) != Some(previous) {
+                        return;
+                    }
+                    let Some(parent) = row
+                        .get("continued_from_turn")
+                        .and_then(serde_json::Value::as_str)
+                    else {
+                        break;
+                    };
+                    previous = parent;
+                }
+                Some("provider_done") => steps = steps.saturating_add(1),
+                Some("todo") => {
+                    let items = row.get("items");
+                    if latest.is_some() && items != latest {
+                        break;
+                    }
+                    latest = items;
+                    since_update = Some(steps);
+                }
+                _ => {}
+            }
+        }
+        self.plan_items.clone_from(&plan.items);
+        self.prior_plan_steps = since_update.unwrap_or(steps);
+    }
+
     /// Count logical steps, not HTTP attempts. Reposting the same checklist
     /// doesn't establish progress, and a long inspection isn't a failure.
     pub(crate) fn plan_age(&mut self, plan: &PlanSnapshot, step: u32) -> u32 {
         if self.plan_items != plan.items {
             self.plan_items.clone_from(&plan.items);
             self.plan_since = step;
+            self.prior_plan_steps = 0;
         }
         if plan.items.iter().any(|item| {
             matches!(
@@ -297,6 +345,7 @@ impl NoProgress {
             )
         }) {
             step.saturating_sub(self.plan_since)
+                .saturating_add(self.prior_plan_steps)
         } else {
             0
         }
@@ -791,6 +840,58 @@ mod tests {
             }
         }
         assert_eq!(checkpoints, [3, 6, 12, 24]);
+    }
+
+    #[test]
+    fn plan_age_survives_six_short_resumes_but_not_new_instructions() {
+        let row = |v: serde_json::Value| crate::journal::JournalEvent {
+            fields: v.as_object().unwrap().clone(),
+        };
+        let mut plan = PlanSnapshot {
+            items: vec![PlanStep {
+                id: "s1".into(),
+                text: "Check".into(),
+                status: PlanStepStatus::Active,
+                done_when: None,
+            }],
+            ..Default::default()
+        };
+        let mut rows = vec![
+            row(json!({"kind":"turn_start","turn_id":"t0"})),
+            row(json!({"kind":"user"})),
+            row(json!({"kind":"provider_done"})),
+            row(json!({"kind":"todo","items":plan.items})),
+        ];
+        for index in 1..=6 {
+            let previous = format!("t{}", index - 1);
+            rows.push(row(json!({"kind":"retry"})));
+            rows.push(row(json!({"kind":"provider_done"})));
+            if index == 3 {
+                rows.push(row(json!({"kind":"todo","items":plan.items,"notes":[]})));
+            }
+            rows.push(row(json!({"kind":"turn_end","turn_id":previous})));
+            let mut state = NoProgress::new();
+            state.resume_plan(&plan, &rows, &previous);
+            assert_eq!(state.plan_age(&plan, 0), index);
+            assert_eq!(state.plan_age(&plan, 1), index + 1);
+            state.reset_advice();
+            assert_eq!(state.plan_age(&plan, 2), 0);
+            rows.push(row(json!({"kind":"turn_start","turn_id":format!("t{index}"),"continued_from_turn":previous})));
+        }
+        let mut unrelated = NoProgress::new();
+        unrelated.resume_plan(&plan, &rows, "unrelated");
+        assert_eq!(unrelated.plan_age(&plan, 0), 0);
+
+        plan.items[0].status = PlanStepStatus::Pending;
+        rows.push(row(json!({"kind":"todo","items":plan.items})));
+        rows.push(row(json!({"kind":"provider_done"})));
+        let mut updated = NoProgress::new();
+        updated.resume_plan(&plan, &rows, "t6");
+        assert_eq!(updated.plan_age(&plan, 0), 1);
+        rows.push(row(json!({"kind":"user","steer":true})));
+        let mut steered = NoProgress::new();
+        steered.resume_plan(&plan, &rows, "t6");
+        assert_eq!(steered.plan_age(&plan, 0), 0);
     }
 
     #[test]

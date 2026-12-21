@@ -2077,6 +2077,9 @@ fn digest_events(events: &[Value], cap: usize, envelope_chars: usize) -> String 
             // Selection accounting remains available to the compactor.
             "note" if event.get("economic_cleared").is_some() => continue,
             "user" | "objective" | "note" | "constraint_fired" => prio.push(event),
+            // A missing postcondition may make replay unsafe. Keep its receipt
+            // ahead of routine samples without counting it as a known failure.
+            "tool_result" if event["status"] == "uncertain" => prio.push(event),
             "tool_result" if tool_result_failed(event) => prio.push(event),
             "assistant" | "tool_call" | "action" | "tool_result" | "todo" => rest.push(event),
             "task" | "attempt" | "hypothesis" | "decision" => rest.push(event),
@@ -2259,17 +2262,16 @@ fn digest_events(events: &[Value], cap: usize, envelope_chars: usize) -> String 
 /// renderer the `goal`/`digest_line` paths already use ([`py_str_value`]),
 /// AT THIS deterministic-episode boundary only — the recall-memo extraction
 /// over the raw window (`compute_recall`) is untouched (F4d pass 3 / A5).
-fn ledger_text_stringified(span: &[Value]) -> Vec<Value> {
-    span.iter()
-        .map(|event| match event.get("text") {
-            None | Some(Value::String(_)) => event.clone(),
-            Some(text) => {
-                let mut normalized = event.clone();
-                normalized["text"] = Value::String(py_str_value(text));
-                normalized
-            }
-        })
-        .collect()
+fn ledger_text_stringified(span: &[Value]) -> std::borrow::Cow<'_, [Value]> {
+    // Native text already has the required shape. Avoid duplicating an entire
+    // episode (including large tool bodies) just to normalize legacy rows.
+    let mut normalized = std::borrow::Cow::Borrowed(span);
+    for (index, event) in span.iter().enumerate() {
+        if let Some(text) = event.get("text").filter(|v| !v.is_string()) {
+            normalized.to_mut()[index]["text"] = Value::String(py_str_value(text));
+        }
+    }
+    normalized
 }
 
 /// `_structured_ledger` (`context.py:1927-1958`): the deterministic typed ledger
@@ -2331,9 +2333,11 @@ fn structured_ledger(span: &[Value], history: &[Value], start: u64, end: u64) ->
         for value in values {
             if !out.contains(&value) {
                 out.push(value);
+                if out.len() == 40 {
+                    break;
+                }
             }
         }
-        out.truncate(40);
         out
     }
     let mut tool_errors = serde_json::Map::new();
@@ -6637,6 +6641,38 @@ mod tests {
         include_str!("../../../../fixtures/context-memory/slate_legacy_1_v1/keystone.json");
 
     // ---- S2: legacy `_slate` Part 1a (objective/plan/keystone composition) ----
+
+    #[test]
+    fn resumed_episode_keeps_correction_and_uncertain_receipt_under_pressure() {
+        let mut events = vec![json!({"n":0,"kind":"user","text":"Prepare the draft."})];
+        for n in 1..=512 {
+            events.push(json!({"n":n,"kind":"tool_result","tool":"read","status":"succeeded","text":"routine observation"}));
+        }
+        events.extend([
+            json!({"n":513,"kind":"user","text":"Keep the original file."}),
+            json!({"n":514,"kind":"tool_result","tool":"edit","status":"uncertain","text":"Postcondition unknown"}),
+            json!({"n":515,"kind":"tool_result","tool":"read","status":"failed","text":"File unavailable"}),
+            json!({"n":516,"kind":"turn_start","turn_id":"resume"}),
+            json!({"n":517,"kind":"user","text":"Continue"}),
+        ]);
+        assert!(matches!(
+            ledger_text_stringified(&events),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let span = FoldSpan {
+            start: 0,
+            end: events.len() as u64,
+            event_count: events.len(),
+        };
+        let episode = deterministic_episode(&events, &span, &MemoryScratch::new(), 5).unwrap();
+        let payload: Value = serde_json::from_str(&episode.text).unwrap();
+        assert_eq!(payload["ledger"]["goal"], "Keep the original file.");
+        assert_eq!(payload["ledger"]["tool_errors"], json!({"read":1}));
+        let digest = payload["summaries"][0].as_str().unwrap();
+        assert!(digest.contains("Keep the original file."));
+        assert!(digest.contains("[uncertain] edit: Postcondition unknown"));
+        assert!(digest.contains("[failed] read: File unavailable"));
+    }
 
     #[test]
     fn episode_prioritizes_native_and_legacy_failures_without_losing_instructions() {

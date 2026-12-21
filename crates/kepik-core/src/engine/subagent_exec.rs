@@ -969,7 +969,7 @@ impl Child {
         }
 
         // The child's own terminal wins a race against a late cancellation.
-        let (status, error_kind, error) =
+        let (status, error_kind, mut error) =
             match (&outcome, terminal_reason.as_deref()) {
                 (Ok(()), Some("done")) => ("completed", None, None),
                 (Ok(()), Some("budget")) => (
@@ -1002,6 +1002,14 @@ impl Child {
                     Some(format!("subagent turn failed: {error}")),
                 ),
             };
+        // Keep the failure authoritative, but share the same bounded receipt
+        // references with the parent, live observers and journal replay.
+        if let (Some(reason), Some(turn)) = (&mut error, child_turn_id.as_deref()) {
+            if let Some(summary) = partial_evidence(&child.journal.evidence_events(), turn) {
+                reason.push('\n');
+                reason.push_str(&summary);
+            }
+        }
         let report = final_text
             .filter(|text| !text.trim().is_empty() && status != "failed")
             .map(cap_child_report);
@@ -1039,13 +1047,6 @@ impl Child {
             (None, report) => (ToolStatus::Succeeded, report.unwrap_or_default()),
             (Some(reason), _) if status == "failed" => (ToolStatus::Failed, reason),
             (Some(mut reason), partial) => {
-                if let Some(turn) = child_turn_id.as_deref() {
-                    if let Some(summary) = partial_evidence(&child.journal.evidence_events(), turn)
-                    {
-                        reason.push('\n');
-                        reason.push_str(&summary);
-                    }
-                }
                 if let Some(text) = partial {
                     reason.push_str("\n\n");
                     reason.push_str(&text);

@@ -3428,6 +3428,8 @@ async fn attach_open_recovered_turn_is_not_claimed_as_running_but_exposes_tail()
     );
     assert_eq!(attached["live_tail"][0]["event"], "text");
     assert_eq!(attached["live_tail"][0]["text"], "partial");
+    // The durable tail has live ID 7, higher than the journal cursor.
+    assert!(restarted.next_event_n(&session_id) > 7);
 }
 
 #[tokio::test]

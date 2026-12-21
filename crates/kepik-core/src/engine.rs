@@ -2860,9 +2860,7 @@ impl Engine {
         let mut settled_calls = 0_usize;
         // A-03: command counts and the single replan allowance span this turn.
         let mut no_progress = no_progress::NoProgress::new();
-        let mut next_hint = self.journal.evidence_events().get(turn_start_n as usize)
-            .and_then(|row| row.get("continued_from_turn"))
-            .map(|_|"Continue the existing objective from the last confirmed results. Reuse earlier evidence and completed work. Do not repeat actions or start replacement agents for resumed assignments. Check uncertain outcomes before acting.".to_owned());
+        let mut next_hint = None;
         let mut receipts: u64 = 0;
         // P4 — the capability view observed at the previous iteration
         // boundary (`None` before the first), driving announcement notes.
@@ -2909,6 +2907,19 @@ impl Engine {
             .session_skills
             .as_ref()
             .map(|_| self.journal.plan_snapshot());
+        let mut resume_hint = {
+            let rows = self.journal.evidence_events();
+            let start = turn_start_n as usize;
+            rows.get(start)
+                .and_then(|row| row.get("continued_from_turn"))
+                .and_then(Value::as_str)
+                .map(|previous| {
+                    if let Some(plan) = &plan {
+                        no_progress.resume_plan(plan, &rows[..start], previous);
+                    }
+                    "Continue the existing objective from the last confirmed results. Reuse earlier evidence and completed work. Do not repeat actions or start replacement agents for resumed assignments. Check uncertain outcomes before acting."
+                })
+        };
         // The catalog is stable for this turn. Charge it once per assembled
         // request, including dynamically advertised tools.
         let schemas: Vec<_> = request_options
@@ -2963,14 +2974,21 @@ impl Engine {
             if steering == SeamOutcome::Injected {
                 no_progress.reset_advice();
                 next_hint = None;
+                resume_hint = None;
             }
             let plan_age = plan
                 .as_ref()
                 .map_or(0, |p| no_progress.plan_age(p, iteration));
-            let progress_hint = next_hint.take().or_else(|| {
+            let mut progress_hint = next_hint.take().or_else(|| {
                 (plan_age >= 5 && plan_age.is_multiple_of(5) && (plan_age / 5).is_power_of_two())
                     .then(|| format!("Plan unchanged for {plan_age} steps. Use existing results to distinguish verified work, open questions and blockers. Update the plan only if its state changed. Choose the next missing check or explain what prevents it."))
             });
+            if let Some(resume) = resume_hint.take() {
+                progress_hint = Some(match progress_hint {
+                    Some(hint) => format!("{resume} {hint}"),
+                    None => resume.to_owned(),
+                });
+            }
             self.receive_peer_messages(turn_id)?;
             // H1 observations (derived, never authoritative): the seam is
             // evaluated (Boundary) and the pre-request decision for this
