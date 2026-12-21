@@ -25,8 +25,8 @@ pub(super) struct Settings {
     home: PathBuf,
     accounts: Arc<Accounts>,
     pub control: Option<String>,
-    // None inherits the launch configuration. Only an explicit Auto request
-    // may select zero, the wire value for a progress-based turn.
+    // None inherits the launch configuration. Without a configured limit
+    // the daemon uses Auto (wire value zero) for parent turns.
     steps: Mutex<Option<u32>>,
     catalog: Mutex<CatalogCache>,
     preview: Mutex<Option<custom::Preview>>,
@@ -266,7 +266,7 @@ impl Settings {
         self.steps.lock().unwrap().unwrap_or_else(|| {
             kepik_core::budget::TurnBudget::from_env()
                 .max_steps
-                .unwrap_or(120)
+                .unwrap_or_default()
         })
     }
     pub fn label(&self, meta: &Map<String, Value>) -> String {
@@ -1252,7 +1252,11 @@ mod tests {
             .await
             .is_err());
         let configured = kepik_core::budget::TurnBudget::from_env().max_steps;
-        assert_eq!(d.settings.steps(), configured.unwrap_or(120));
+        assert_eq!(d.settings.steps(), configured.unwrap_or_default());
+        assert_eq!(
+            d.settings.account_info()["steps"],
+            configured.unwrap_or_default()
+        );
         let auto = d
             .settings_request(&json!({"op":"steps","control":"test-ui","mode":"adaptive"}))
             .await;

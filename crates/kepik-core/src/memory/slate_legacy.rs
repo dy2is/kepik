@@ -550,7 +550,15 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
     if let Some(tb) = &runtime.turn_budget {
         let mut parts: Vec<String> = Vec::new();
         // h15 honesty wording when there is no hard cap this turn.
-        if tb.steps != 0 {
+        if native && tb.steps == 0 {
+            parts.push(format!("Auto (no total step cap), {} steps used", tb.step));
+        } else if native {
+            parts.push(format!(
+                "{} steps remaining ({} used)",
+                tb.steps.saturating_sub(tb.step),
+                tb.step
+            ));
+        } else if tb.steps != 0 {
             parts.push(format!("{}/{} steps", tb.step, tb.steps));
         } else {
             parts.push(format!("{} steps so far (no hard cap this turn)", tb.step));
@@ -559,7 +567,15 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
             parts.push(format!("{}s left", tb.seconds_left));
         }
         if tb.requests_max != 0 {
-            parts.push(format!("{}/{} requests", tb.requests, tb.requests_max));
+            if native {
+                parts.push(format!(
+                    "{} requests remaining ({} used)",
+                    tb.requests_max.saturating_sub(tb.requests),
+                    tb.requests
+                ));
+            } else {
+                parts.push(format!("{}/{} requests", tb.requests, tb.requests_max));
+            }
         } else {
             parts.push(format!("{} requests used (no cap)", tb.requests));
         }
@@ -587,8 +603,9 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
             let out_disp = tb
                 .observed_output_tokens
                 .map_or_else(|| "?".to_owned(), |v| v.to_string());
+            let scope = if native { "session usage: " } else { "" };
             parts.push(format!(
-                "observed {in_disp} in tokens{cached} / {out_disp} out over {} requests{partial}",
+                "{scope}observed {in_disp} in tokens{cached} / {out_disp} out over {} requests{partial}",
                 tb.observed_requests
             ));
         }
@@ -635,11 +652,18 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
                 ""
             }
         };
-        lines.push(format!(
-            "budget: {}{} (verified effect = a write/edit or a passing test; todo/note do not count)",
-            parts.join(", "),
-            pressure_alert
-        ));
+        if native {
+            lines.push(format!(
+                "Current turn budget: {}{pressure_alert}. Earlier budget reports do not apply to this turn.",
+                parts.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "budget: {}{} (verified effect = a write/edit or a passing test; todo/note do not count)",
+                parts.join(", "),
+                pressure_alert
+            ));
+        }
         if let Some(hint) = &tb.progress_hint {
             lines.push(hint.clone());
         }

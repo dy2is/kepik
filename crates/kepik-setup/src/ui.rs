@@ -278,6 +278,7 @@ fn heading(ui: &mut Ui, v: &View) {
             tr(fr, "Keep this window open until setup finishes.",
                 "Gardez cette fenêtre ouverte jusqu’à la fin de l’installation."),
         ),
+        Closing => unreachable!("setup exits before rendering"),
         Finished => (
             tr(fr, "Kepik is ready", "Kepik est prêt"),
             if v.info.is_empty() {
@@ -909,7 +910,7 @@ fn body(ui: &mut Ui, v: &mut View, height: f32) -> Option<Action> {
             tr(fr, "Try again", "Réessayer"),
             Action::Retry,
         ),
-        Incomplete | Checking | Working(_) | Downloading(_) | UninstallConfirm
+        Closing | Incomplete | Checking | Working(_) | Downloading(_) | UninstallConfirm
         | Uninstalling(_) | Uninstalled => unreachable!(),
     };
     let label = if matches!(v.stage, Install | Update | Repair) {

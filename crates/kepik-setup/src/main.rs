@@ -36,6 +36,7 @@ pub enum Stage {
     Current,
     Working(f32),
     Downloading(f32),
+    Closing,
     Finished,
     Incomplete,
     Error,
@@ -652,7 +653,7 @@ impl Setup {
         });
     }
 
-    fn poll(&mut self, ctx: &Context) {
+    fn poll(&mut self) {
         while let Some(rx) = &self.rx {
             let event = match rx.try_recv() {
                 Ok(e) => e,
@@ -703,7 +704,7 @@ impl Setup {
                     if cleanup.is_some() {
                         self.exit_cleanup = cleanup;
                     }
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.view.stage = Stage::Closing;
                 }
             }
             self.rx = None;
@@ -718,7 +719,15 @@ impl eframe::App for Setup {
             self.view.theme = design::Theme::new(accent, dark, motion);
             self.view.theme.apply(ctx);
         }
-        self.poll(ctx);
+        self.poll();
+        // eframe delivers Close on a later frame. Leave the busy state
+        // before requesting it so setup never cancels its own handoff.
+        if self.view.stage == Stage::Closing {
+            if !ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
+        }
         let busy = matches!(
             self.view.stage,
             Stage::Working(_) | Stage::Downloading(_) | Stage::Uninstalling(_)

@@ -165,11 +165,12 @@
     {
       "id": "engine.adaptive_steps",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-tui",
-      "contract": "Keep the fixed default. Only the paired settings action selects adaptive steps. Count novel, complete inspections, confirmed publications and independent command checks. Pause after 120 steps without fresh evidence. Preserve explicit limits, cancellation and all effect guards. Manual continuation starts a fresh turn. Report the recorded limit axis in live and replay views.",
+      "contract": "Default daemon parent turns to Auto when no step limit is configured. Name remaining steps and requests separately from historical usage. Count novel, complete inspections, confirmed publications and independent command checks. Pause after 120 steps without fresh evidence. Preserve explicit limits, cancellation and all effect guards. Manual continuation starts a fresh turn. Report the recorded limit axis in live and replay views.",
       "paths": [
         "crates/kepik-core/src/engine.rs",
         "crates/kepik-core/src/engine/no_progress.rs",
         "crates/kepik-core/src/engine/tests/continuity.rs",
+        "crates/kepik-core/src/memory/slate_legacy.rs",
         "crates/kepik-daemon/src/daemon/settings.rs",
         "crates/kepik-daemon/src/wire.rs",
         "crates/kepik-desktop/src/preferences.rs",
@@ -177,6 +178,7 @@
       ],
       "tests": [
         "engine::tests::continuity::adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle",
+        "engine::tests::continuity::fresh_and_resumed_turns_name_remaining_steps_in_provider_requests",
         "engine::tests::continuity::adaptive_mode_preserves_explicit_limits",
         "engine::tests::continuity::explicit_continue_after_step_budget_reuses_the_receipt_without_dispatch",
         "daemon::settings::tests::adaptive_steps_require_explicit_unambiguous_consent"

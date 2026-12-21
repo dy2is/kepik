@@ -319,6 +319,54 @@ fn busy_controls() {
 }
 
 #[test]
+fn successful_handoff_closes_setup_without_vetoing_its_own_close() {
+    use crate::{Event as WorkerEvent, Setup};
+    use eframe::App;
+
+    for stage in [Stage::Working(0.), Stage::Downloading(0.), Stage::Checking] {
+        let Screen { ctx, view } = Screen::new(stage);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut setup = Setup {
+            view,
+            appearance: Default::default(),
+            rx: Some(rx),
+            mode: None,
+            problem: None,
+            releases: Default::default(),
+            exit_cleanup: None,
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut tick = |close_requested: bool| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(860., 600.))),
+                ..Default::default()
+            };
+            if close_requested {
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(ViewportEvent::Close);
+            }
+            let output = ctx.run(input, |ctx| setup.update(ctx, &mut frame));
+            output.viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+
+        // A full progress bar alone cannot prove that the worker finished.
+        if stage != Stage::Checking {
+            tx.send(WorkerEvent::Progress(1.)).unwrap();
+            assert!(tick(true).contains(&ViewportCommand::CancelClose));
+        }
+        tx.send(WorkerEvent::Opened(None)).unwrap();
+        assert!(tick(false).contains(&ViewportCommand::Close));
+        // eframe delivers our Close command as an input on a later frame.
+        assert!(!tick(true).contains(&ViewportCommand::CancelClose));
+        assert!(setup.rx.is_none());
+    }
+}
+
+#[test]
 fn launch_only_on_request_and_retry_after_error() {
     let mut screen = Screen::new(Stage::Current);
     assert!(matches!(screen.click(510., 531.), Some(Action::Apply)));

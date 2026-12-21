@@ -76,6 +76,55 @@ async fn resume_reuses_matching_receipts_and_forgets_changed_observations() {
 }
 
 #[tokio::test]
+async fn fresh_and_resumed_turns_name_remaining_steps_in_provider_requests() {
+    let provider = ScriptedProvider::start(vec![
+        read_file(0, 0),
+        Response::http_error(400, "synthetic stop"),
+        answer("Budget exhausted (0/120 steps)."),
+        answer("Reviewed."),
+    ])
+    .await;
+    let mut h = Harness::new(&provider);
+    enable_test_spine(&mut h);
+    h.engine.test_budget = Some(TurnBudget {
+        max_steps: Some(120),
+        max_requests: Some(8),
+        max_seconds: None,
+    });
+    std::fs::write(h.workspace.path().join("item-0.txt"), "Evidence").unwrap();
+    assert!(h.engine.chat("Inspect this file").await.is_err());
+    let rows = h.events();
+    let prior = rows
+        .last()
+        .unwrap()
+        .get("turn_id")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    h.engine
+        .continue_events_cancellable(prior, &TurnCancellation::default(), |_| {})
+        .await
+        .unwrap();
+    h.engine.chat("Continue").await.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    // Keep what the model said, but make the engine's live counters unambiguous.
+    assert!(requests[3]["messages"]
+        .to_string()
+        .contains("Budget exhausted (0/120 steps)."));
+    for (request, used) in requests.iter().zip([0, 1, 0, 0]) {
+        let messages = request["messages"].to_string();
+        let (_, budget) = messages.rsplit_once("Current turn budget: ").unwrap();
+        let budget = budget.split("</work-state>").next().unwrap();
+        assert!(budget.contains(&format!("{} steps remaining ({used} used)", 120 - used)));
+        assert!(budget.contains(&format!("{} requests remaining ({used} used)", 8 - used)));
+        assert!(budget.contains("Earlier budget reports do not apply to this turn."));
+        assert!(!budget.contains("/120 steps"));
+        assert!(!budget.contains("pressure: critical"));
+    }
+}
+
+#[tokio::test]
 async fn adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle() {
     // The first pass of A,B earns two observations. Repeating A,B cannot
     // extend the window even if the provider assigns new call IDs.
@@ -117,7 +166,8 @@ async fn adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle() {
             count
         );
         let last = requests.last().unwrap()["messages"].to_string();
-        assert!(last.contains("no hard cap this turn"));
+        assert!(last.contains("Auto (no total step cap)"));
+        assert!(!last.contains("/120 steps"));
         assert!(!last.contains("pressure: critical"));
     }
 }
