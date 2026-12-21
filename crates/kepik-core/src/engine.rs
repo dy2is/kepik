@@ -4421,10 +4421,15 @@ impl Engine {
             );
             if !honesty_decision.is_not_applicable() {
                 if honesty_decision.stop_reason().is_some() {
+                    // The live commit spans the whole turn. Only the last provider
+                    // reply is being qualified, not the prose before tool calls.
+                    debug_assert!(text.observed.ends_with(&final_text));
+                    text.observed
+                        .truncate(text.observed.len() - final_text.len());
                     final_text = honesty_decision
                         .effective_narrative(&final_text)
                         .into_owned();
-                    text.observed.clone_from(&final_text);
+                    text.observed.push_str(&final_text);
                 }
                 if stop_reason == "done" {
                     if let Some(reason) = honesty_decision.stop_reason() {

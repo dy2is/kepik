@@ -621,8 +621,7 @@ fn exec_descriptor(
 /// Engine-owned session state. Only enabled sessions append this tool to their catalog.
 pub fn plan_descriptor() -> ToolDescriptor {
     use super::plan::{
-        MAX_NOTE_TEXT_CHARS, MAX_PLAN_STEPS, MAX_STEP_ID_CHARS, MAX_STEP_TEXT_CHARS,
-        MAX_WORKING_NOTES,
+        MAX_NOTE_TEXT_CHARS, MAX_STEP_ID_CHARS, MAX_STEP_TEXT_CHARS, MAX_WORKING_NOTES,
     };
 
     let step = object_schema(
@@ -645,7 +644,7 @@ pub fn plan_descriptor() -> ToolDescriptor {
         "update_plan",
         "Update the session's visible checklist and durable notes after inspecting the project on multi-step work. Supply steps, notes, or both. Each supplied list replaces its previous contents. Omit a list to keep it or send [] to clear it. Never include secrets or private reasoning.",
         object_schema(&[], json!({
-            "steps": {"type": "array", "maxItems": MAX_PLAN_STEPS, "items": step},
+            "steps": {"type": "array", "items": step},
             "notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": note}
         })),
         tool_result_schema(),
@@ -850,6 +849,10 @@ mod tests {
         let plan = plan_descriptor();
         assert!(plan.available && !plan.approval_required);
         assert_eq!(plan.name, "update_plan");
+        plan.validate_arguments(&json!({
+            "steps": vec![json!({"text": "Test", "status":"pending"}); 64]
+        }))
+        .unwrap();
         assert_eq!(plan.effect, ToolEffect::ReadOnly);
         assert!(builtin_descriptors(EffectsScope::WriteEditExec)
             .iter()

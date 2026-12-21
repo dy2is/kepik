@@ -5,7 +5,6 @@ use crate::storage::redaction::redact_text_full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const MAX_PLAN_STEPS: usize = 32;
 pub const MAX_WORKING_NOTES: usize = 24;
 pub const MAX_STEP_TEXT_CHARS: usize = 240;
 pub const MAX_NOTE_TEXT_CHARS: usize = 320;
@@ -102,16 +101,14 @@ fn public_text(value: &Value, field: &str, limit: usize) -> Result<String, Strin
 
 fn steps_from(value: &Value) -> Result<Vec<PlanStep>, String> {
     let items = value.as_array().ok_or("steps must be an array")?;
-    if items.len() > MAX_PLAN_STEPS {
-        return Err(format!("steps exceeds {MAX_PLAN_STEPS} items"));
-    }
+    let mut ids = std::collections::HashSet::with_capacity(items.len());
     let mut steps = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let id = match item.get("id") {
             Some(id) => public_text(id, "step id", MAX_STEP_ID_CHARS)?,
             None => format!("s{}", index + 1),
         };
-        if steps.iter().any(|step: &PlanStep| step.id == id) {
+        if !ids.insert(id.clone()) {
             return Err("step IDs must be unique".into());
         }
         // Legacy journal rows can omit status. New calls require it in the schema.
@@ -381,16 +378,26 @@ mod tests {
     }
 
     #[test]
-    fn bounds_both_lists_and_counts_unicode_characters() {
+    fn long_plan_survives_validation_and_preserves_unique_ids() {
+        let mut steps = vec![json!({"text":"Check", "status":"pending"}); 512];
+        let update = parse_plan_update(&json!({"steps": steps})).unwrap();
+        let parsed = update.steps.unwrap();
+        assert_eq!(parsed.len(), 512);
+        assert_eq!(parsed[511].id, "s512");
+        steps[511]["id"] = json!("s1");
+        assert!(parse_plan_update(&json!({"steps": steps})).is_err());
+    }
+
+    #[test]
+    fn bounds_notes_and_counts_unicode_characters() {
         let step = json!({"text":"é".repeat(MAX_STEP_TEXT_CHARS), "status":"done"});
         let note = json!({"text":"日".repeat(MAX_NOTE_TEXT_CHARS)});
         assert!(parse_plan_update(&json!({
-            "steps":vec![step.clone(); MAX_PLAN_STEPS],
+            "steps":[step],
             "notes":vec![note.clone(); MAX_WORKING_NOTES]
         }))
         .is_ok());
         for invalid in [
-            json!({"steps":vec![step; MAX_PLAN_STEPS + 1]}),
             json!({"notes":vec![note; MAX_WORKING_NOTES + 1]}),
             json!({"steps":[{"text":"é".repeat(MAX_STEP_TEXT_CHARS+1), "status":"done"}]}),
             json!({"notes":[{"text":"日".repeat(MAX_NOTE_TEXT_CHARS+1)}]}),

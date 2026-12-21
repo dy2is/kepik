@@ -2848,6 +2848,53 @@ async fn responses_retries_only_the_replan_after_confirmed_skips() {
 }
 
 #[tokio::test]
+async fn unverified_commit_preserves_progress_and_only_rewrites_final_reply() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(text_tool_stream(
+            "Inspecting. ",
+            vec![tool("r", "read", json!({"path":"a.txt"}))],
+        )),
+        Response::sse(text_tool_stream(
+            "Editing. ",
+            vec![tool(
+                "w",
+                "write",
+                json!({"path":"proof.txt","content":"one write"}),
+            )],
+        )),
+        answer("Done! All tests pass."),
+    ])
+    .await;
+    let mut h = Harness::new(&provider);
+    std::fs::write(h.workspace.path().join("a.txt"), "hello").unwrap();
+    h.engine.tool_host = Box::new(RuntimeToolHost::for_project(
+        Arc::new(Mutex::new(
+            Journal::new(h.home.path(), "engine-test").unwrap(),
+        )),
+        FsTool::new(h.workspace.path()).unwrap(),
+        "engine-test",
+    ));
+    h.engine.effects_scope = EffectsScope::WriteEdit;
+    let (result, output) = h.run().await;
+    result.unwrap();
+    assert_eq!(provider.finish().await.len(), 3);
+    let events = h.events();
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("assistant"))
+        .map(|e| e.get("text").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(messages.len(), 3);
+    assert!(messages[2].starts_with("[Unverified]"));
+    assert!(messages[2].contains("missing_check_receipt"));
+    assert!(messages[2].ends_with("Done! All tests pass."));
+    assert_eq!(&messages[..2], &["Inspecting. ", "Editing. "]);
+    assert!(output.contains(&EngineEvent::AssistantCommitted {
+        text: messages.concat()
+    }));
+}
+
+#[tokio::test]
 async fn responses_retries_only_the_follow_up_after_a_settled_write() {
     let args = json!({"path":"proof.txt","content":"one write"}).to_string();
     let item = json!({"type":"function_call","id":"fc_test","call_id":"wire_write",
