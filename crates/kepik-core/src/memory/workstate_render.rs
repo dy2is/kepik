@@ -508,7 +508,8 @@ impl TaskProjection {
             .map(|a| a.id.clone())
             .collect();
 
-        // 1 — next (current open tasks, id order)
+        // 1 — next. The native view prioritizes active work within the
+        // current line. The legacy view retains the oracle's ID order.
         let opens_all = tasks_open(self);
         let opens: Vec<&TaskProjectionRecord> = opens_all
             .iter()
@@ -520,33 +521,59 @@ impl TaskProjection {
             .copied()
             .filter(|t| !cur_tasks.contains(&t.id))
             .collect();
+        let native = inputs.command_receipts.is_some();
+        let active = opens
+            .iter()
+            .copied()
+            .find(|t| native && t.status == "active");
+        let remaining = opens
+            .iter()
+            .copied()
+            .filter(|t| active.is_none_or(|a| t.id != a.id));
         let mut lines = Vec::new();
-        for t in opens.iter().take(3) {
+        for t in active.into_iter().chain(remaining).take(3) {
             let dw = if t.done_when.is_empty() {
                 String::new()
             } else {
                 format!(" · done-when: {}", t.done_when)
             };
-            lines.push(format!(
+            let mut line = format!(
                 "- {} [{}] {}{} (ev:{})",
                 t.id,
                 t.status,
                 one_line(&t.text, 110),
                 dw,
                 t.updated_ev
-            ));
+            );
+            if native && t.status == "active" && line.chars().count() > 140 {
+                // A long ID should not crowd out the step or its evidence.
+                line = format!(
+                    "- [active] {}{} (ev:{})",
+                    one_line(&t.text, 58),
+                    truncate_chars(&dw, 42),
+                    t.updated_ev
+                );
+            }
+            lines.push(line);
         }
-        out.extend(section(
+        let mut census = format!("{} open tasks (current line)", opens.len());
+        if !native {
+            census.push_str(" — todo() to list them");
+        }
+        let mut next = section(
             "next",
             &lines,
             (budget as f64 * 0.12) as usize,
             3,
             140,
-            &format!(
-                "{} open tasks (current line) — todo() to list them",
-                opens.len()
-            ),
-        ));
+            &census,
+        );
+        // A tight budget can collapse both next and tasks into counts.
+        // Keep the first active step inside the one-line floor in that case.
+        if next.len() == 1 && active.is_some() {
+            next.push(format!(" {}", lines[0]));
+        }
+        out.extend(next);
 
         // 2 — tasks (current line; stale announced apart) + h67 done recency
         let mut lines = Vec::new();

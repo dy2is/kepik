@@ -21,7 +21,6 @@
 //! reports success.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -854,7 +853,7 @@ impl Child {
                     }
                     EngineEvent::TurnStarted { turn_id, .. } => child_turn_id = Some(turn_id),
                     EngineEvent::AssistantCommitted { text } => final_text = Some(text),
-                    EngineEvent::TurnEnded { reason } => terminal_reason = Some(reason),
+                    EngineEvent::TurnEnded { reason, .. } => terminal_reason = Some(reason),
                     EngineEvent::ToolCall { name, .. } => {
                         step_n = step_n.saturating_add(1);
                         active_tool = Some(name);
@@ -969,13 +968,18 @@ impl Child {
         }
 
         // The child's own terminal wins a race against a late cancellation.
+        let rows = child.journal.evidence_events();
         let (status, error_kind, mut error) =
             match (&outcome, terminal_reason.as_deref()) {
                 (Ok(()), Some("done")) => ("completed", None, None),
                 (Ok(()), Some("budget")) => (
                     "aborted",
                     Some(ToolErrorKind::Constraint),
-                    Some(child_budget_stop(&kepik_home, &child_sid, steps_cap)),
+                    Some(child_budget_stop(
+                        &rows,
+                        child_turn_id.as_deref(),
+                        steps_cap,
+                    )),
                 ),
                 (Ok(()), _) if deadline_fired => (
                     "aborted",
@@ -1005,7 +1009,7 @@ impl Child {
         // Keep the failure authoritative, but share the same bounded receipt
         // references with the parent, live observers and journal replay.
         if let (Some(reason), Some(turn)) = (&mut error, child_turn_id.as_deref()) {
-            if let Some(summary) = partial_evidence(&child.journal.evidence_events(), turn) {
+            if let Some(summary) = partial_evidence(&rows, turn) {
                 reason.push('\n');
                 reason.push_str(&summary);
             }
@@ -1163,7 +1167,7 @@ fn child_prompt(
 ) -> String {
     let mut prompt = format!(
         "<subagent-contract>\nObjective: {objective}\nDeliverable: {deliverable}\n\
-         Budget: max_steps {steps_cap} (tool-call turns)"
+         Budget: max_steps {steps_cap} (model iterations, each may use several tools)"
     );
     if let Some(timeout) = timeout_s {
         prompt.push_str(&format!(", wall-clock {timeout:.0}s once running"));
@@ -1207,44 +1211,45 @@ fn child_prompt(
     prompt
 }
 
-/// B4(b3): name the axis that stopped a child on its own budget, from the
-/// child journal's last `budget` row. The row is engine-written, so this is
-/// evidence, never a guess; a missing row falls back to the steps wording
-/// because the only budget this runner installs is the resolved step cap.
-fn child_budget_stop(kepik_home: &Path, child_sid: &str, steps_cap: i64) -> String {
-    let budget_row = Journal::open_existing(kepik_home, child_sid)
-        .ok()
-        .and_then(|mut journal| {
-            journal.refresh().ok()?;
-            journal.read_all().ok()
-        })
-        .and_then(|rows| {
-            rows.into_iter()
-                .rev()
-                .find(|row| row.kind() == Some("budget"))
-        });
-    let (axis, used, max) = budget_row
-        .map(|row| {
-            (
-                row.get("axis").and_then(Value::as_str).map(str::to_owned),
-                row.get("tokens_used").and_then(Value::as_u64),
-                row.get("max_tokens").and_then(Value::as_u64),
-            )
-        })
-        .unwrap_or((None, None, None));
-    match axis.as_deref() {
-        Some("tokens") => format!(
-            "{}. This limit counts input and output across all requests, including tool definitions. A lower cap cannot help. For a shorter report, specify its length in deliverable. The child stopped. Check its journal before retrying.",
-            super::subagents::watchdog::budget_tokens_error(
-                used.unwrap_or_default(),
-                max.unwrap_or_default()
-            )
-        ),
-        _ => format!(
-            "subagent turn hit its steps budget ({steps_cap} tool-call turns) before \
-             completing its report; its partial work is in the child journal"
-        ),
-    }
+/// An inherited request or time limit can stop a child well before its step cap.
+/// Only the current turn's budget row can identify the exhausted limit.
+fn child_budget_stop(
+    rows: &[crate::journal::JournalEvent],
+    turn: Option<&str>,
+    steps_cap: i64,
+) -> String {
+    let budget = turn.and_then(|id| {
+        rows.iter()
+            .rev()
+            .take_while(|row| row.kind() != Some("turn_start"))
+            .find(|row| row.kind() == Some("budget"))
+            .filter(|row| row.get("turn_id").and_then(Value::as_str) == Some(id))
+    });
+    let limit = match budget.and_then(|row| row.get("axis")?.as_str()) {
+        Some("tokens") => {
+            let counts = budget.and_then(|row| {
+                Some((
+                    row.get("tokens_used")?.as_u64()?,
+                    row.get("max_tokens")?.as_u64()?,
+                ))
+            });
+            if let Some((used, max)) = counts {
+                return format!(
+                    "{}. This limit counts input and output across all requests, including tool definitions. A lower cap cannot help. For a shorter report, specify its length in deliverable. The child stopped. Check its journal before retrying.",
+                    super::subagents::watchdog::budget_tokens_error(used, max)
+                );
+            }
+            "token budget".to_owned()
+        }
+        Some("steps") => format!("steps budget ({steps_cap} model iterations)"),
+        Some("requests") => "request budget".to_owned(),
+        Some("wall_time") => "wall-clock time limit".to_owned(),
+        _ => "turn budget".to_owned(),
+    };
+    format!(
+        "subagent turn hit its {limit} before completing its report. \
+         Its partial work is in the child journal."
+    )
 }
 
 /// The parent can locate receipts via the spawn's child_session_id and row
@@ -1325,6 +1330,42 @@ mod tests {
     use crate::Engine;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[test]
+    fn child_budget_names_only_the_recorded_limit_for_this_turn() {
+        let home = tempdir().unwrap();
+        let mut journal = Journal::new(home.path(), "child").unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id":"old"}))
+            .unwrap();
+        journal
+            .emit("budget", json!({"turn_id":"old","axis":"steps"}))
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"turn_id":"old","reason":"budget"}))
+            .unwrap();
+        journal
+            .emit("turn_start", json!({"turn_id":"current"}))
+            .unwrap();
+        let reason = |journal: &Journal, turn| child_budget_stop(journal.events(), turn, 50);
+        assert!(reason(&journal, Some("old")).contains("turn budget"));
+        assert!(reason(&journal, Some("current")).contains("turn budget"));
+        for (axis, expected) in [
+            ("requests", "request budget"),
+            ("wall_time", "wall-clock time limit"),
+            ("tokens", "token budget"),
+            ("steps", "steps budget (50 model iterations)"),
+            ("unknown", "turn budget"),
+        ] {
+            journal
+                .emit("budget", json!({"turn_id":"current","axis":axis}))
+                .unwrap();
+            let message = reason(&journal, Some("current"));
+            assert!(message.contains(expected), "{message}");
+            assert!(reason(&journal, Some("other")).contains("turn budget"));
+            assert!(reason(&journal, None).contains("turn budget"));
+        }
+    }
 
     #[test]
     fn partial_evidence_is_bounded_and_scoped_to_the_current_child_turn() {

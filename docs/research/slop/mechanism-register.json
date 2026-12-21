@@ -147,9 +147,48 @@
       "removal_condition": "Remove client-side switching if providers natively implement explicit per-connection account failover with equivalent billing scope, visibility and replay isolation."
     },
     {
+      "id": "engine.transient_episode_parts",
+      "owner": "kepik-core",
+      "contract": "Store transient pressure sources as reusable, byte-verified JSONL parts and a short ordered index of scratch handles. Never change existing sources or the persisted episode format. Across nested prefixes each row is written at most once per power-of-two level.",
+      "paths": [
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/memory/pager.rs",
+        "crates/kepik-core/src/memory/context_assembly.rs"
+      ],
+      "tests": [
+        "engine::context_pipeline::scratch_writer_tests::episode_prefixes_reuse_verified_parts_and_keep_older_sources_readable"
+      ],
+      "negative_control": "Writing one full prefix per request exceeds the byte bound. Corrupting a shared part or replacing it with a symlink must prevent the next fold.",
+      "cost": "S",
+      "removal_condition": "Remove when verified journal ranges are directly pageable without duplicating raw spans."
+    },
+    {
+      "id": "engine.adaptive_steps",
+      "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-tui",
+      "contract": "Keep the fixed default. Only the paired settings action selects adaptive steps. Count novel, complete inspections, confirmed publications and independent command checks. Pause after 120 steps without fresh evidence. Preserve explicit limits, cancellation and all effect guards. Manual continuation starts a fresh turn. Report the recorded limit axis in live and replay views.",
+      "paths": [
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/no_progress.rs",
+        "crates/kepik-core/src/engine/tests/continuity.rs",
+        "crates/kepik-daemon/src/daemon/settings.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-desktop/src/preferences.rs",
+        "crates/kepik-tui/src/settings.rs"
+      ],
+      "tests": [
+        "engine::tests::continuity::adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle",
+        "engine::tests::continuity::adaptive_mode_preserves_explicit_limits",
+        "engine::tests::continuity::explicit_continue_after_step_budget_reuses_the_receipt_without_dispatch",
+        "daemon::settings::tests::adaptive_steps_require_explicit_unambiguous_consent"
+      ],
+      "negative_control": "engine::no_progress::tests::adaptive_window_rejects_long_cycles_and_cosmetic_changes exercises a cycle longer than the inactivity window, parameter-only changes and masked observations.",
+      "cost": "M",
+      "removal_condition": "Replace when a measured alternative stops unproductive cycles with fewer false stops and no extra model calls."
+    },
+    {
       "id": "engine.tool_feedback",
       "owner": "kepik-core",
-      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. Independently request a visible update after four silent tool batches and each doubling. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row. Track actual command runs by digest across edits for advice only. A change in the timeout or output does not imply a new command.",
+      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. Independently request a visible update after four silent tool batches and each doubling. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row. Track actual command runs by digest across edits for advice only. A change in the timeout or output does not imply a new command. Rebuild advisory observations from at most 128 linked receipts and 2048 journal events at resume. Cite historical receipts using engine-owned categories. Keep the active task visible under plan compression.",
       "paths": [
         "crates/kepik-core/src/engine/no_progress.rs",
         "crates/kepik-core/src/engine.rs",
@@ -157,6 +196,9 @@
         "crates/kepik-core/src/memory/slate_legacy.rs"
       ],
       "tests": [
+        "engine::tests::continuity::resume_reuses_matching_receipts_and_forgets_changed_observations",
+        "engine::tests::continuity::open_turn_recovers_receipts_without_exposing_raw_data_in_the_hint",
+        "memory::context_assembly::tests::native_plan_keeps_late_active_step_when_next_and_tasks_collapse",
         "engine::no_progress::tests::repeated_inspection_advice_is_sparse_and_counts_parallel_siblings_once",
         "engine::no_progress::tests::silent_feedback_is_sparse_and_independent_of_inspection_advice",
         "engine::tests::unchanged_inspections_advise_both_routes_without_blocking_or_rewriting_history",

@@ -544,7 +544,7 @@ async fn engine_emits_durable_events_without_using_write_capable_host() {
                 assert_eq!(latest.to_value(), event.payload);
                 observed.push(event.payload);
             }
-            EngineEvent::TurnEnded { reason } => terminals.push(reason),
+            EngineEvent::TurnEnded { reason, .. } => terminals.push(reason),
             _ => {}
         })
         .await

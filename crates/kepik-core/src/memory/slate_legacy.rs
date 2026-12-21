@@ -542,6 +542,10 @@ pub fn runtime_view_from_object(
 /// degradation banner SECOND. Pure over the injected view; the view is the
 /// ENGINE's published state (this module never derives a budget, C9).
 pub fn slate_runtime_lines(runtime: &SlateRuntimeView) -> Vec<String> {
+    runtime_lines(runtime, false)
+}
+
+pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(tb) = &runtime.turn_budget {
         let mut parts: Vec<String> = Vec::new();
@@ -597,8 +601,9 @@ pub fn slate_runtime_lines(runtime: &SlateRuntimeView) -> Vec<String> {
             } else {
                 ""
             };
+            let tool = if native { "" } else { "todo() " };
             parts.push(format!(
-                "plan: {} steps since the last todo() update{}",
+                "plan: {} steps since the last {tool}update{}",
                 tb.steps_since_todo, warn
             ));
         }

@@ -249,7 +249,16 @@ impl Settings {
                 Row::new(
                     "Steps per turn",
                     "One step can call many tools. Applies until daemon exit.",
-                    &self.steps.to_string(),
+                    &if self.steps == 0 {
+                        "Auto".to_owned()
+                    } else {
+                        self.steps.to_string()
+                    },
+                ),
+                Row::switch(
+                    "Auto steps",
+                    "May cost more. Stops after 120 steps without new evidence.",
+                    self.steps == 0,
                 ),
                 Row::new(
                     "Current route",
@@ -556,9 +565,16 @@ impl Settings {
             return Action::Save(p);
         }
         if self.tab == 1 {
-            if i == 1 {
+            if i == 2 {
                 self.change_tab(2);
                 return Action::None;
+            }
+            if i == 1 {
+                return Action::Request(if self.steps == 0 {
+                    json!({"op":"steps","steps":120})
+                } else {
+                    json!({"op":"steps","mode":"adaptive"})
+                });
             }
             if i != 0 {
                 return Action::None;
@@ -855,6 +871,29 @@ mod tests {
             screen(&s, w, h, GlyphTier::Ascii);
         }
     }
+    #[test]
+    fn auto_steps_require_a_separate_toggle_and_daemon_reply() {
+        let mut s = Settings::new(Prefs::default(), "Default".into(), 500, false);
+        key(&mut s, KeyCode::Tab);
+        let Action::Request(next) = key(&mut s, KeyCode::Right) else {
+            panic!("expected numeric step selection")
+        };
+        assert_eq!(next, json!({"op":"steps","steps":20}));
+        key(&mut s, KeyCode::Down);
+        let Action::Request(auto) = key(&mut s, KeyCode::Enter) else {
+            panic!("expected explicit Auto request")
+        };
+        assert_eq!(auto, json!({"op":"steps","mode":"adaptive"}));
+        assert_eq!(s.steps, 500);
+        s.update(&json!({"steps":0}));
+        assert_eq!(s.rows()[0].value, "Auto");
+        assert_eq!(s.rows()[1].toggle, Some(true));
+        let Action::Request(fixed) = key(&mut s, KeyCode::Enter) else {
+            panic!("expected fixed step selection")
+        };
+        assert_eq!(fixed, json!({"op":"steps","steps":120}));
+    }
+
     #[test]
     fn subscription_entry_labels_keys_and_retired_access_only_offers_removal() {
         let mut s = Settings::new(Prefs::default(), "Default".into(), 120, true);

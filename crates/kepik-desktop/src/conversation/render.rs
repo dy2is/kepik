@@ -1769,7 +1769,7 @@ fn burst_summary(rows: &[Row], count: usize) -> String {
         parts.push(format!("{web} {}", tr("web")));
     }
     push_unit(&mut parts, tools, tr("tool"), tr("tools"));
-    format!("{count} {} · {}", tr("steps"), parts.join(", "))
+    format!("{count} {} · {}", tr("tool calls"), parts.join(", "))
 }
 
 fn tool_burst(
@@ -2117,7 +2117,7 @@ mod virtualization_tests {
             json!({"event":"result","call_id":"b","tool":"read","status":"succeeded","executed":true}),
         );
         let done = transcript(&ctx, &mut conv, 660.);
-        let label = format!("2 {} · 2 {}", tr("steps"), tr("reads"));
+        let label = format!("2 {} · 2 {}", tr("tool calls"), tr("reads"));
         assert!(line(&done, &label).is_some());
         assert_eq!(conv.layout_cache.entries.len(), 1);
         let group = conv.layout_cache.entries[0].burst.as_deref().unwrap();

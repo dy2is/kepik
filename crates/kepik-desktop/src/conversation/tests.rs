@@ -9,6 +9,41 @@ fn attached() -> Conversation {
 }
 
 #[test]
+fn turn_budget_labels_match_live_and_replay_without_guessing_the_axis() {
+    for (axis, expected) in [
+        (Some("steps"), "Step limit reached"),
+        (Some("requests"), "Model request limit reached"),
+        (Some("wall_time"), "Turn time limit reached"),
+        (Some("tokens"), "Token limit reached"),
+        (
+            Some("progress"),
+            "Paused after repeated steps without new evidence",
+        ),
+        (Some("unknown"), "Turn limit reached"),
+        (None, "Turn limit reached"),
+    ] {
+        let mut live = attached();
+        let start = json!({"session":"project","event":"turn_start","turn_id":"t"});
+        let mut end =
+            json!({"session":"project","event":"turn_end","turn_id":"t","reason":"budget"});
+        if let Some(axis) = axis {
+            end["axis"] = json!(axis);
+        }
+        live.frame(&start);
+        live.frame(&end);
+        let mut replay = attached();
+        replay.attach(&json!({"session":{"session_id":"project"},"replay":[start,end]}));
+        for c in [&live, &replay] {
+            assert!(c.resumable);
+            assert!(c
+                .rows
+                .iter()
+                .any(|r| matches!(r, Row::Note(s) if s == tr(expected))));
+        }
+    }
+}
+
+#[test]
 fn live_model_wait_only_spans_silent_requests() {
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"root"}));

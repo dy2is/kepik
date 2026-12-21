@@ -866,48 +866,60 @@ impl Desktop {
             // Keep edits local until Apply. Only a daemon reply changes the effective limit.
             let id = ui.id().with(("steps", &self.project, current));
             let max_steps = MAX_STEPS.max(current);
-            let mut steps = ui
-                .data(|d| d.get_temp::<u32>(id))
-                .unwrap_or(current)
-                .clamp(MIN_STEPS, max_steps);
+            let saved = (if current == 0 { 120 } else { current }, current == 0);
+            let (mut steps, mut adaptive) = ui.data(|d| d.get_temp(id)).unwrap_or(saved);
             ui.add_enabled_ui(self.online && self.accounts.request.is_none(), |ui| {
+                toggle(ui, t, &mut adaptive, tr("Auto steps"));
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(steps > MIN_STEPS, |ui| {
+                    ui.add_enabled_ui(!adaptive && steps > MIN_STEPS, |ui| {
                         if icon(ui, t, ic::MINUS, tr("Decrease steps")).clicked() {
                             steps = steps.saturating_sub(STEP_DELTA).max(MIN_STEPS);
                             ui.ctx().request_repaint();
                         }
                     });
-                    if control(ui, t, "", &steps.to_string(), Kind::Tonal, vec2(74., 48.))
+                    let value = if adaptive {
+                        tr("Auto").to_owned()
+                    } else {
+                        steps.to_string()
+                    };
+                    if control(ui, t, "", &value, Kind::Tonal, vec2(74., 48.))
                         .on_hover_text(tr("Reset to current limit"))
                         .clicked()
                     {
-                        steps = current;
+                        (steps, adaptive) = saved;
                         ui.ctx().request_repaint();
                     }
-                    ui.add_enabled_ui(steps < max_steps, |ui| {
+                    ui.add_enabled_ui(!adaptive && steps < max_steps, |ui| {
                         if icon(ui, t, ic::PLUS, tr("Increase steps")).clicked() {
                             steps = steps.saturating_add(STEP_DELTA).min(max_steps);
                             ui.ctx().request_repaint();
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(steps != current, |ui| {
+                        ui.add_enabled_ui((if adaptive { 0 } else { steps }) != current, |ui| {
                             if control(ui, t, ic::CHECK, tr("Apply"), Kind::Tonal, vec2(116., 48.))
                                 .clicked()
                             {
-                                self.settings(json!({"op":"steps","steps":steps}));
-                                steps = current;
+                                self.settings(if adaptive {
+                                    json!({"op":"steps","mode":"adaptive"})
+                                } else {
+                                    json!({"op":"steps","steps":steps})
+                                });
+                                (steps, adaptive) = saved;
                             }
                         });
                     });
                 });
             });
-            ui.data_mut(|d| d.insert_temp(id, steps));
+            ui.data_mut(|d| d.insert_temp(id, (steps, adaptive)));
             subtitle(
                 ui,
                 t,
-                tr("A step may call several tools. Applies to new turns until the project closes."),
+                if adaptive {
+                    tr("No total step cap. Auto stops after 120 steps without new evidence and may use more credits.")
+                } else {
+                    tr("A step may call several tools. Applies to new turns until the project closes.")
+                },
             );
         } else {
             subtitle(ui, t, tr("Waiting for Kepik…"));

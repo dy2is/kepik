@@ -2039,9 +2039,9 @@ impl Engine {
         self
     }
 
-    /// B4(b3): install the child turn's step cap (the resolved spawn
-    /// contract's `steps_cap`). It replaces only the steps axis of the turn
-    /// budget. Request and wall-clock limits remain in force.
+    /// A positive value installs a fixed cap (always used for children).
+    /// Zero opts the parent into progress-based turns, subject to all
+    /// explicit environment limits.
     pub fn with_step_cap(mut self, steps: u32) -> Self {
         self.turn_step_cap = Some(steps);
         self
@@ -2361,6 +2361,7 @@ impl Engine {
                 )?;
                 emit(EngineEvent::TurnEnded {
                     reason: "resume_expired".into(),
+                    axis: None,
                 });
                 self.observe_phase(emit, TurnPhase::Failed, 0)?;
                 Ok(ResumeOutcome::Expired {
@@ -2613,6 +2614,7 @@ impl Engine {
         )?;
         emit(EngineEvent::TurnEnded {
             reason: outcome.reason.into(),
+            axis: None,
         });
         self.observe_phase(
             emit,
@@ -2770,7 +2772,7 @@ impl Engine {
                 e.get("turn_id").and_then(Value::as_str) == Some(expected)
                     && matches!(
                         e.get("reason").and_then(Value::as_str),
-                        Some("interrupted" | "cancelled" | "error")
+                        Some("interrupted" | "cancelled" | "error" | "budget")
                     )
             })
             || !rows.iter().any(|r| r.kind() == Some("user"))
@@ -2876,10 +2878,14 @@ impl Engine {
         let mut budget = self.test_budget.unwrap_or_else(TurnBudget::from_env);
         // B4(b3): a child's spawn contract owns its steps axis. The request
         // and wall-clock axes keep their configured (env or injected) values.
-        if let Some(steps) = self.turn_step_cap {
+        let adaptive = self.turn_step_cap == Some(0) && budget.max_steps.is_none();
+        if let Some(steps) = self.turn_step_cap.filter(|steps| *steps > 0) {
             budget.max_steps = Some(steps);
         }
-        let max_steps = *budget.max_steps.get_or_insert(DEFAULT_TURN_STEPS);
+        if !adaptive {
+            budget.max_steps.get_or_insert(DEFAULT_TURN_STEPS);
+        }
+        let mut progress = adaptive.then(no_progress::ProgressWindow::default);
         let started = Instant::now();
         let mut requests = 0_u32;
         // B4(b3): the child turn's token accounting. `tokens_used` sums each
@@ -2910,14 +2916,26 @@ impl Engine {
         let mut resume_hint = {
             let rows = self.journal.evidence_events();
             let start = turn_start_n as usize;
-            rows.get(start)
-                .and_then(|row| row.get("continued_from_turn"))
-                .and_then(Value::as_str)
-                .map(|previous| {
+            // Crash recovery re-enters the original open turn. A manual
+            // continuation instead opens a new turn linked to its predecessor.
+            let recovered = rows
+                .get(start.saturating_add(1)..)
+                .is_some_and(|tail| tail.iter().any(|row| row.kind() == Some("tool_result")));
+            let resume = if recovered {
+                Some((&rows[..], turn_id))
+            } else {
+                rows.get(start)
+                    .and_then(|row| row.get("continued_from_turn"))
+                    .and_then(Value::as_str)
+                    .map(|id| (&rows[..start], id))
+            };
+            resume.map(|(history,previous)| {
                     if let Some(plan) = &plan {
-                        no_progress.resume_plan(plan, &rows[..start], previous);
+                        no_progress.resume_plan(plan, history, previous);
                     }
-                    "Continue the existing objective from the last confirmed results. Reuse earlier evidence and completed work. Do not repeat actions or start replacement agents for resumed assignments. Check uncertain outcomes before acting."
+                    let mut hint = String::from("Continue the existing objective from the last confirmed results. Reuse earlier evidence and completed work. Do not repeat actions or start replacement agents for resumed assignments. Check uncertain outcomes before acting.");
+                    no_progress.resume_observations(history, previous, &mut hint);
+                    hint
                 })
         };
         // The catalog is stable for this turn. Charge it once per assembled
@@ -2929,7 +2947,7 @@ impl Engine {
             .collect();
         // The last boundary records exhaustion before billing another request.
         // Every batch already requested can finish and journal its receipts.
-        for iteration in 0..=max_steps {
+        for iteration in 0..=budget.max_steps.unwrap_or(u32::MAX) {
             if cancellation.is_cancelled() {
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
@@ -2943,7 +2961,20 @@ impl Engine {
                 return self.stop_for_budget(
                     turn_id,
                     axis,
-                    serde_json::json!({"steps": iteration, "max_steps": max_steps}),
+                    serde_json::json!({"steps": iteration, "max_steps": budget.max_steps}),
+                    requests,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            if progress
+                .as_ref()
+                .is_some_and(|window| window.stalled(iteration))
+            {
+                return self.stop_for_budget(
+                    turn_id,
+                    "progress",
+                    serde_json::json!({"steps": iteration, "steps_without_progress": DEFAULT_TURN_STEPS}),
                     requests,
                     receipts,
                     &mut emit,
@@ -2986,7 +3017,7 @@ impl Engine {
             if let Some(resume) = resume_hint.take() {
                 progress_hint = Some(match progress_hint {
                     Some(hint) => format!("{resume} {hint}"),
-                    None => resume.to_owned(),
+                    None => resume,
                 });
             }
             self.receive_peer_messages(turn_id)?;
@@ -3037,7 +3068,7 @@ impl Engine {
                 let observed = observed_usage_totals(snapshot.raw_events());
                 spine.set_turn_budget_view(Some(crate::memory::slate_legacy::TurnBudgetView {
                     step: u64::from(iteration),
-                    steps: u64::from(max_steps),
+                    steps: u64::from(budget.max_steps.unwrap_or_default()),
                     seconds: budget.max_seconds.unwrap_or(0),
                     seconds_left: budget
                         .max_seconds
@@ -4234,6 +4265,9 @@ impl Engine {
                     if let Some(path) = call.arguments["path"].as_str() {
                         no_progress.record_publication(path, &result);
                     }
+                    if let Some(window) = &mut progress {
+                        window.observe(iteration, &key, &call.arguments, &result);
+                    }
                     no_progress.after_result(&key, &result);
                     emit(EngineEvent::ToolResult(result));
                     // Already-started siblings have real terminal receipts.
@@ -4503,6 +4537,7 @@ impl Engine {
         )?;
         emit(EngineEvent::TurnEnded {
             reason: stop_reason.into(),
+            axis: None,
         });
         // M8a: the completion review can end the turn with `blocked` /
         // `unverified` through this same terminal. The live observation must
@@ -5060,7 +5095,7 @@ impl Engine {
     fn stop_for_budget(
         &mut self,
         turn_id: &str,
-        axis: &str,
+        axis: &'static str,
         extra: Value,
         requests: u32,
         receipts: u64,
@@ -5084,6 +5119,7 @@ impl Engine {
         )?;
         emit(EngineEvent::TurnEnded {
             reason: "budget".into(),
+            axis: Some(axis),
         });
         self.observe_phase(emit, TurnPhase::Failed, receipts)?;
         Ok(())
@@ -5173,6 +5209,7 @@ impl Engine {
         self.journal.emit("turn_end", terminal)?;
         emit(EngineEvent::TurnEnded {
             reason: "interrupted".into(),
+            axis: None,
         });
         self.observe_phase(emit, TurnPhase::Failed, receipts)?;
         Ok(())
@@ -5263,6 +5300,7 @@ impl Engine {
         });
         emit(EngineEvent::TurnEnded {
             reason: "error".into(),
+            axis: None,
         });
         self.observe_phase(emit, TurnPhase::Failed, receipts)?;
         Err(error)

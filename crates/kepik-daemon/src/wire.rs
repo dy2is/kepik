@@ -316,14 +316,18 @@ pub(crate) fn event_to_wire(
             }
             ("error", payload)
         }
-        EngineEvent::TurnEnded { reason } => {
+        EngineEvent::TurnEnded { reason, axis } => {
             let status = match reason.as_str() {
                 "done" => "done",
                 "interrupted" => "cancelled",
                 "budget" => "budget",
                 _ => "error",
             };
-            ("turn_end", json!({"reason": reason, "status": status}))
+            let mut payload = json!({"reason": reason, "status": status});
+            if let Some(axis) = axis {
+                payload["axis"] = json!(axis);
+            }
+            ("turn_end", payload)
         }
         EngineEvent::ThinkingSummaryDelta { request_id, text } => (
             "thinking",
@@ -2039,6 +2043,46 @@ mod tests {
         ];
         let projection = current_context_projection(&valid).unwrap();
         assert_eq!(projection["context_usage"]["input_tokens"], 100);
+    }
+
+    #[test]
+    fn turn_budget_axis_matches_replay_and_is_absent_for_normal_completion() {
+        let sequence = Mutex::new(BTreeMap::new());
+        for axis in ["steps", "requests", "wall_time", "tokens", "progress"] {
+            let live = event_to_wire(
+                "s",
+                EngineEvent::TurnEnded {
+                    reason: "budget".into(),
+                    axis: Some(axis),
+                },
+                &sequence,
+                Some("turn"),
+            )
+            .unwrap();
+            let row = JournalEvent {
+                fields:
+                    json!({"n":5,"kind":"turn_end","turn_id":"turn","reason":"budget","axis":axis})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+            };
+            let replay = journal_replay("s", [row], None, &BTreeSet::new(), true);
+            assert_eq!(live.event, "turn_end");
+            assert_eq!(live.payload["status"], "budget");
+            assert_eq!(live.payload["axis"], axis);
+            assert_eq!(live.payload["axis"], replay[0].payload["axis"]);
+        }
+        let done = event_to_wire(
+            "s",
+            EngineEvent::TurnEnded {
+                reason: "done".into(),
+                axis: None,
+            },
+            &sequence,
+            Some("turn"),
+        )
+        .unwrap();
+        assert!(done.payload.get("axis").is_none());
     }
 
     #[test]

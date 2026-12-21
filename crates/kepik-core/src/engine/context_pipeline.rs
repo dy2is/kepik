@@ -1426,7 +1426,15 @@ impl ContextPipeline {
                 }
             }
         }
-        let scratch = JournalScratch(journal);
+        // A persisted episode, even a rejected one, owns the original
+        // content address for recovery. Never replace that source with an index.
+        let scratch = JournalScratch {
+            journal,
+            persisted: !gaps.is_empty()
+                || events
+                    .iter()
+                    .any(crate::storage::persisted_episode::is_episode),
+        };
         let scratch: &dyn ScratchWriter = &scratch;
         #[cfg(test)]
         let rehearsal_scratch = journal
@@ -1596,11 +1604,46 @@ impl ContextPipeline {
 /// tool host resolves against the journal scratch directory (the content
 /// address in the filename is the integrity proof at read time), so an
 /// evicted body stays retrievable instead of being silently squashed.
-struct JournalScratch<'a>(Option<&'a super::journal_port::SessionJournal>);
+#[derive(Default)]
+struct JournalScratch<'a> {
+    journal: Option<&'a super::journal_port::SessionJournal>,
+    persisted: bool,
+}
 
 impl ScratchWriter for JournalScratch<'_> {
+    // Each projection folds a longer prefix. Split it into descending
+    // power-of-two runs, e.g. 13 = 8 + 4 + 1. Appending rows then reuses
+    // verified, immutable parts without rewriting the prefix on every call.
+    // The model can read the index and each JSONL part with ordinary read.
+    fn episode_source(&self, tag: &str, mut rows: &[&serde_json::Value]) -> Option<String> {
+        // Short spans are cheaper to serve directly in a single read.
+        if self.persisted || rows.len() <= 16 {
+            let raw = crate::storage::persisted_episode::encode_span(rows).ok()?;
+            return self.offload(tag, &raw);
+        }
+        let mut sources = Vec::new();
+        while !rows.is_empty() {
+            let count = 1usize << rows.len().ilog2();
+            let (part, rest) = rows.split_at(count);
+            let mut raw = Vec::new();
+            for row in part {
+                serde_json::to_writer(&mut raw, row).ok()?;
+                raw.push(b'\n');
+            }
+            // offload compares the bytes on disk even for a reused part.
+            let handle = self.offload("episode-part", std::str::from_utf8(&raw).ok()?)?;
+            sources.push(handle);
+            rows = rest;
+        }
+        match sources.len() {
+            0 => None,
+            1 => sources.pop(),
+            _ => self.offload(tag, &sources.join("\n")),
+        }
+    }
+
     fn offload(&self, tag: &str, content: &str) -> Option<String> {
-        let journal = self.0?;
+        let journal = self.journal?;
         // Never overwrite an existing spill file whose bytes differ: episode
         // binding treats the file as tamper-evident source, and silently
         // "repairing" it would erase that evidence. A missing file is
@@ -1611,7 +1654,10 @@ impl ScratchWriter for JournalScratch<'_> {
             let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
             let expected_name = format!("{tag}-{}.txt", &digest[..24]);
             let expected_path = journal.scratch_dir().join(&expected_name);
-            if expected_path.symlink_metadata().is_ok() {
+            if let Ok(metadata) = expected_path.symlink_metadata() {
+                if !metadata.is_file() || metadata.len() != content.len() as u64 {
+                    return None;
+                }
                 let existing = std::fs::read(&expected_path).ok()?;
                 if existing != content.as_bytes() {
                     return None;
@@ -1633,7 +1679,7 @@ impl ScratchWriter for JournalScratch<'_> {
         Some(format!("kepik-scratch://{name}"))
     }
     fn stored_bytes(&self, token: &str) -> Option<u64> {
-        let journal = self.0?;
+        let journal = self.journal?;
         let name = token.strip_prefix("kepik-scratch://").unwrap_or(token);
         if name.contains('/') || name.contains('\\') || name.contains("..") {
             return None;
@@ -2203,10 +2249,90 @@ mod scratch_writer_tests {
     }
 
     #[test]
+    fn episode_prefixes_reuse_verified_parts_and_keep_older_sources_readable() {
+        let home = tempfile::tempdir().unwrap();
+        let journal = SessionJournal::Flat(Journal::new(home.path(), "s-parts").unwrap());
+        let writer = JournalScratch {
+            journal: Some(&journal),
+            persisted: false,
+        };
+        let path = |token: &str| {
+            journal
+                .scratch_dir()
+                .join(token.strip_prefix("kepik-scratch://").unwrap())
+        };
+        let read = |token: &str| std::fs::read_to_string(path(token)).unwrap();
+        let events: Vec<_> = (0..128)
+            .map(|n| serde_json::json!({"n":n, "text":"résumé".repeat(64)}))
+            .collect();
+        let rows: Vec<_> = events.iter().collect();
+        let mut sources = Vec::new();
+        for end in 1..=rows.len() {
+            sources.push(
+                writer
+                    .episode_source(&format!("episode-0-{end}"), &rows[..end])
+                    .unwrap(),
+            );
+        }
+        let stored: u64 = std::fs::read_dir(journal.scratch_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        let full = serde_json::to_vec(&events).unwrap().len() as u64;
+        assert!(
+            stored < 9 * full,
+            "wrote {stored} bytes for a {full}-byte history"
+        );
+        for (i, source) in sources.iter().enumerate() {
+            let text = read(source);
+            if text.starts_with('[') {
+                assert_eq!(text, serde_json::to_string(&events[..=i]).unwrap());
+                continue;
+            }
+            let restored = if text.starts_with("kepik-scratch://") {
+                text.lines().map(read).collect::<String>()
+            } else {
+                text
+            };
+            let decoded: Vec<serde_json::Value> = restored
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(decoded, events[..=i]);
+        }
+        let persisted = JournalScratch {
+            journal: Some(&journal),
+            persisted: true,
+        };
+        let canonical = persisted
+            .episode_source("episode-0-65", &rows[..65])
+            .unwrap();
+        assert_eq!(
+            read(&canonical),
+            serde_json::to_string(&events[..65]).unwrap()
+        );
+        let shared = path(&sources[63]);
+        let original = std::fs::read(&shared).unwrap();
+        std::fs::write(&shared, vec![b'x'; original.len()]).unwrap();
+        assert_eq!(writer.episode_source("episode-0-65", &rows[..65]), None);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&shared).unwrap();
+            let foreign = home.path().join("outside");
+            std::fs::write(&foreign, original).unwrap();
+            std::os::unix::fs::symlink(foreign, shared).unwrap();
+            assert_eq!(writer.episode_source("episode-0-65", &rows[..65]), None);
+        }
+    }
+
+    #[test]
     fn journal_scratch_offload_roundtrips_and_verifies_bytes() {
         let home = tempfile::tempdir().unwrap();
         let journal = SessionJournal::Flat(Journal::new(home.path(), "s1").unwrap());
-        let writer = JournalScratch(Some(&journal));
+        let writer = JournalScratch {
+            journal: Some(&journal),
+            persisted: false,
+        };
         let body = "retained body line one\nline two\n";
         let token = writer.offload("t7", body).expect("offload succeeds");
         assert!(token.starts_with("kepik-scratch://t7-"), "{token}");
@@ -2228,7 +2354,7 @@ mod scratch_writer_tests {
         // Traversal tokens never resolve.
         assert_eq!(writer.stored_bytes("kepik-scratch://../events.jsonl"), None);
         // No journal handle: fail-open, nothing offloaded.
-        assert_eq!(JournalScratch(None).offload("t7", body), None);
+        assert_eq!(JournalScratch::default().offload("t7", body), None);
     }
 
     #[test]

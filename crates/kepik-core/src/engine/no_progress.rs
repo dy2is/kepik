@@ -10,7 +10,7 @@ use crate::memory::evidence::{exit_status_is_authoritative, is_direct_test_comma
 use crate::tools::plan::{PlanSnapshot, PlanStep, PlanStepStatus};
 use crate::tools::{ToolResult, ToolStatus};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How many times one effect fingerprint may be requested before the turn is
 /// called looping. `2` accepts the first exact repeat (a provider can re-emit
@@ -22,6 +22,114 @@ pub(crate) const REPEAT_TOLERANCE: u32 = 2;
 /// `read`/`search` style inspection is excluded: an agent legitimately re-reads
 /// a file it edited. A command can legitimately be repeated after an edit.
 const EFFECTFUL: &[&str] = &["write", "edit", "exec", "py", "proc"];
+
+/// Only enabled for an explicitly adaptive parent. Track independent evidence,
+/// not model prose, changing tool IDs, elapsed time or transport attempts.
+#[derive(Default)]
+pub(super) struct ProgressWindow {
+    last_progress: u32,
+    seen: BTreeSet<[u8; 32]>,
+}
+
+impl ProgressWindow {
+    pub(super) fn stalled(&self, step: u32) -> bool {
+        step.saturating_sub(self.last_progress) >= super::DEFAULT_TURN_STEPS
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        step: u32,
+        fingerprint: &str,
+        arguments: &serde_json::Value,
+        result: &ToolResult,
+    ) {
+        // Count only completed observations. Re-reading a changing log with
+        // the same arguments or varying a command timeout is not fresh work.
+        let path = arguments["path"].as_str().unwrap_or_default();
+        let evidence = |body: &str| {
+            Sha256::new()
+                .chain_update(path.as_bytes())
+                .chain_update([0])
+                .chain_update(body.as_bytes())
+                .finalize()
+                .into()
+        };
+        let digest = if inspection_tool(result).is_some()
+            && result.status != ToolStatus::BenignNoMatch
+            && !result.text.trim().is_empty()
+        {
+            // Both the observation and its intent must be new. A new page
+            // size serving identical bytes is not a discovery. Never age
+            // out the fingerprints of a long cycle within the same turn.
+            if !self
+                .seen
+                .insert(Sha256::digest(fingerprint.as_bytes()).into())
+            {
+                return;
+            }
+            evidence(&result.text)
+        } else if NoProgress::published(result) {
+            let Some(hash) = result.meta["content_sha256"]
+                .as_str()
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            else {
+                return;
+            };
+            evidence(hash)
+        } else if result.name == "exec"
+            && result.executed
+            && result.meta["idempotent_replay"] != true
+            && matches!(result.status, ToolStatus::Succeeded | ToolStatus::Failed)
+            && result.meta["timed_out"] != true
+            && result.meta["cancelled"] != true
+        {
+            let Some(cmd) = arguments["cmd"].as_str() else {
+                return;
+            };
+            let verified = kepik_types::command::FileChecks::from_meta(&result.meta)
+                == kepik_types::command::FileChecks::Confirmed;
+            let test = result.meta["exit_code"].as_i64().is_some()
+                && is_test_cmd(cmd)
+                && is_direct_test_command(cmd)
+                && exit_status_is_authoritative(cmd);
+            if !verified && !test {
+                return;
+            }
+            Sha256::digest(cmd.as_bytes()).into()
+        } else {
+            return;
+        };
+        if self.seen.insert(digest) {
+            self.last_progress = step.saturating_add(1);
+        }
+    }
+}
+
+fn inspection_tool(result: &ToolResult) -> Option<&'static str> {
+    let tool = match result.name.as_str() {
+        "read" => "read",
+        "list_dir" => "list_dir",
+        "glob" => "glob",
+        "grep" => "grep",
+        _ => return None,
+    };
+    let observed = (result.executed
+        && matches!(
+            result.status,
+            ToolStatus::Succeeded | ToolStatus::BenignNoMatch
+        ))
+        || (tool == "read" && result.status == ToolStatus::Slate);
+    (observed
+        && result.error_kind.is_none()
+        && result.meta["truncated"] != true
+        && result.meta["output_truncated"] != true
+        && result.meta["cancelled"] != true
+        && result.meta["timed_out"] != true
+        && result.meta["idempotent_replay"] != true
+        && result.meta["redacted_view"] != true
+        && result.meta["redacted"].is_null())
+    .then_some(tool)
+}
 
 /// Tracks effect fingerprints across the iterations of one turn.
 #[derive(Default)]
@@ -45,6 +153,7 @@ pub(crate) struct NoProgress {
 }
 
 struct Inspection {
+    prior_receipt: Option<u64>,
     tool: &'static str,
     digest: [u8; 32],
     frequency: Frequency,
@@ -159,44 +268,22 @@ impl NoProgress {
     }
 
     fn record_inspection(&mut self, fingerprint: &str, result: &ToolResult) {
-        let tool = match result.name.as_str() {
-            "read" => "read",
-            "list_dir" => "list_dir",
-            "glob" => "glob",
-            "grep" => "grep",
-            _ => return,
-        };
-        // A prewarmed read is a genuine observation with executed=false.
-        // Failed, partial and masked responses cannot attest to equality.
-        let observed = (result.executed
-            && matches!(
-                result.status,
-                ToolStatus::Succeeded | ToolStatus::BenignNoMatch
-            ))
-            || (tool == "read" && result.status == ToolStatus::Slate);
-        if !observed
-            || result.error_kind.is_some()
-            || result.meta["truncated"] == true
-            || result.meta["output_truncated"] == true
-            || result.meta["cancelled"] == true
-            || result.meta["timed_out"] == true
-            || result.meta["idempotent_replay"] == true
-            || result.meta["redacted_view"] == true
-            || !result.meta["redacted"].is_null()
-        {
+        let Some(tool) = inspection_tool(result) else {
             self.inspections.remove(fingerprint);
             return;
-        }
+        };
         let digest: [u8; 32] = Sha256::digest(result.text.as_bytes()).into();
         let item = self
             .inspections
             .entry(fingerprint.to_owned())
             .or_insert_with(|| Inspection {
+                prior_receipt: None,
                 tool,
                 digest,
                 frequency: Frequency::default(),
             });
         if item.digest != digest {
+            item.prior_receipt = None;
             item.digest = digest;
             item.frequency = Frequency::default();
         }
@@ -285,6 +372,126 @@ impl NoProgress {
         self.reset_command_advice();
     }
 
+    /// Rebuild advisory history only. Never import effect permissions, an
+    /// outstanding action or the previous turn's hard dispatch counters.
+    pub(crate) fn resume_observations<'a>(
+        &mut self,
+        history: &'a [crate::journal::JournalEvent],
+        mut previous: &'a str,
+        hint: &mut String,
+    ) {
+        // Bound both the backwards scan and the number of bodies hashed.
+        // An intervening user instruction or broken link ends the chain.
+        let mut start = history.len();
+        let mut receipts = 0;
+        for (index, row) in history.iter().enumerate().rev().take(2048) {
+            match row.kind() {
+                Some("user") => break,
+                Some("turn_start") => {
+                    if row.get("turn_id").and_then(serde_json::Value::as_str) != Some(previous) {
+                        return;
+                    }
+                    let Some(parent) = row
+                        .get("continued_from_turn")
+                        .and_then(serde_json::Value::as_str)
+                    else {
+                        break;
+                    };
+                    previous = parent;
+                }
+                Some("tool_result") => {
+                    receipts += 1;
+                    if receipts > 128 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            start = index;
+        }
+
+        let mut recent = std::collections::VecDeque::with_capacity(4);
+        for row in &history[start..] {
+            if row.kind() == Some("provider_done") {
+                self.batch += 1;
+            }
+            if row.kind() != Some("tool_result") {
+                continue;
+            }
+            let Some(n) = row.n() else { continue };
+            let Some(index) = row
+                .get("action_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| id.strip_prefix("ev:"))
+                .and_then(|id| id.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let Some(action) = history.get(index) else {
+                continue;
+            };
+            if index < start
+                || index as u64 >= n
+                || action.n() != Some(index as u64)
+                || action.kind() != Some("action")
+                || action.get("call_id") != row.get("call_id")
+                || action.get("tool") != row.get("tool")
+            {
+                continue;
+            }
+            let Some(key) = action.get("args_hash").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Ok(result) = serde_json::from_value::<ToolResult>(row.to_value()) else {
+                continue;
+            };
+            // Only trusted vocabulary and journal sequence numbers may
+            // appear in this short reminder. Bodies stay in the journal.
+            let category = match result.name.as_str() {
+                "read" | "list_dir" | "glob" | "grep" => {
+                    self.record_inspection(key, &result);
+                    if let Some(item) = self.inspections.get_mut(key) {
+                        item.prior_receipt = Some(n);
+                    } else {
+                        continue;
+                    }
+                    "inspection"
+                }
+                "exec" if result.executed && result.meta["idempotent_replay"] != true => {
+                    if let Some(cmd) = action.get("arguments").and_then(|a| a["cmd"].as_str()) {
+                        self.record_command(cmd, &result);
+                    }
+                    if kepik_types::command::FileChecks::from_meta(&result.meta)
+                        == kepik_types::command::FileChecks::Confirmed
+                    {
+                        self.reset_command_advice();
+                    }
+                    match result.status {
+                        ToolStatus::Succeeded => "command completed",
+                        ToolStatus::Failed => "command failed",
+                        _ => "check command outcome",
+                    }
+                }
+                _ if Self::published(&result) => {
+                    self.reset_command_advice();
+                    "file change"
+                }
+                _ => continue,
+            };
+            if recent.len() == 4 {
+                recent.pop_front();
+            }
+            recent.push_back((n, category));
+        }
+        if !recent.is_empty() {
+            self.batch += 1;
+            hint.push_str(" Recent receipts (historical only):");
+            for (n, category) in recent {
+                hint.push_str(&format!(" ev:{n} {category}."));
+            }
+        }
+    }
+
     /// Replay only the linked objective. Only completed provider replies count,
     /// so interrupted attempts and transport retries cannot age the plan.
     pub(crate) fn resume_plan<'a>(
@@ -365,10 +572,21 @@ impl NoProgress {
         } else {
             self.silent_batches.saturating_add(1)
         };
+        // Retire cold advice, never the independent effect guard.
+        if self.batch.is_multiple_of(128) {
+            let recent = self.batch.saturating_sub(128);
+            self.inspections
+                .retain(|_, item| item.frequency.last_batch >= recent);
+            self.command_history
+                .retain(|_, item| item.last_batch >= recent);
+        }
         let repeated = self
             .inspections
-            .values()
-            .filter(|item| item.frequency.due(self.batch))
+            .values_mut()
+            .filter(|item| {
+                item.frequency.due(self.batch)
+                    || (item.frequency.last_batch == self.batch && item.prior_receipt.is_some())
+            })
             .max_by_key(|item| item.frequency.count);
         let runs = self
             .command_history
@@ -392,6 +610,11 @@ impl NoProgress {
                 "{} identical {} outputs for the same arguments in separate batches. Reuse visible evidence if still relevant. Choose a different check or report the concrete blocker.",
                 item.frequency.count, item.tool
             );
+            if let Some(n) = item.prior_receipt.take() {
+                hint.push_str(&format!(
+                    " This matches the observation before resuming (ev:{n})."
+                ));
+            }
         } else if let Some(count) = runs {
             hint = format!("The same command ran in {count} batches. Compare the observations. Repeat only if a relevant input changed or a fresh check is needed.");
         }
@@ -505,6 +728,74 @@ mod tests {
             "status":"succeeded", "executed":true, "text":body, "meta":{}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn adaptive_window_rejects_long_cycles_and_cosmetic_changes() {
+        let mut window = ProgressWindow::default();
+        for step in 0..241 {
+            let index = step % 121;
+            window.observe(
+                step,
+                &format!("call-{index}"),
+                &json!({"path":"log"}),
+                &observation("read", &format!("record {index}")),
+            );
+        }
+        assert!(
+            window.stalled(241),
+            "cycling over 121 inputs must not earn new steps"
+        );
+        let mut window = ProgressWindow::default();
+        for step in 0..121 {
+            let args = json!({"path":"one","limit":step+1});
+            window.observe(
+                step,
+                &format!("limit-{step}"),
+                &args,
+                &observation("read", "one line"),
+            );
+            window.observe(
+                step,
+                "changing-log",
+                &args,
+                &observation("read", &format!("tick-{step}")),
+            );
+        }
+        assert!(window.stalled(121));
+        let mut masked = observation("read", "hidden");
+        masked.meta = json!({"redacted":true});
+        window.observe(121, "masked", &json!({}), &masked);
+        assert!(window.stalled(122));
+        let mut change = observation("write", "published");
+        change.meta = json!({"content_sha256":"a".repeat(64)});
+        window.observe(122, "write1", &json!({"path":"a"}), &change);
+        window.observe(200, "write2", &json!({"path":"b"}), &change);
+        assert!(!window.stalled(250));
+    }
+
+    #[test]
+    fn resume_skips_unlinked_receipts_and_unrelated_work() {
+        let mut state = NoProgress::new();
+        let row = |v: serde_json::Value| crate::journal::JournalEvent {
+            fields: v.as_object().unwrap().clone(),
+        };
+        let history = vec![
+            row(json!({"n":0,"kind":"turn_start","turn_id":"parent"})),
+            row(json!({"n":1,"kind":"action","call_id":"c","tool":"read","args_hash":"key"})),
+            row(
+                json!({"n":2,"kind":"tool_result","protocol":"kepik.receipt.v1","call_id":"c","tool":"read","action_id":"ev:1","text":"old","executed":true,"status":"succeeded"}),
+            ),
+            row(json!({"n":3,"kind":"user","steer":true})),
+            row(
+                json!({"n":4,"kind":"tool_result","protocol":"kepik.receipt.v1","call_id":"c","tool":"read","action_id":"ev:1","text":"old","executed":true,"status":"succeeded"}),
+            ),
+        ];
+        let mut hint = String::new();
+        state.resume_observations(&history, "parent", &mut hint);
+        state.resume_observations(&history[..3], "other", &mut hint);
+        assert!(hint.is_empty());
+        assert!(state.inspections.is_empty());
     }
 
     #[test]

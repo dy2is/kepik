@@ -667,7 +667,7 @@ fn steps_per_turn_stepper_increments_and_decrements_within_bounds() {
     let ctx = Context::default();
     ctx.enable_accesskit();
     design::fonts(&ctx);
-    let (bridge, _peer) = bridge::fixture::pair();
+    let (bridge, mut peer) = bridge::fixture::pair();
     let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
     app.online = true;
     app.theme.motion = false;
@@ -734,6 +734,24 @@ fn steps_per_turn_stepper_increments_and_decrements_within_bounds() {
     run(&mut app, Some(plus_high));
     let out = run(&mut app, None);
     assert!(has_text(&out, &MAX_STEPS.to_string()));
+
+    // Auto is opt-in. Cycling a numeric limit cannot remove the cap.
+    let auto = find(&out, tr("Auto steps")).expect("Auto steps toggle");
+    run(&mut app, Some(auto));
+    let out = run(&mut app, None);
+    assert!(has_text(&out, tr("Auto")));
+    assert_eq!(app.accounts.info["steps"], MAX_STEPS);
+    assert!(peer.next().is_none());
+    run(&mut app, Some(find(&out, tr("Apply")).unwrap()));
+    let (id, method, params) = peer.next().expect("expected step settings");
+    assert_eq!(method, "settings");
+    assert_eq!(params, json!({"op":"steps","mode":"adaptive"}));
+    app.handle_settings(id, Ok(json!({"steps":0})));
+    let out = run(&mut app, None);
+    assert!(has_text(&out, tr("Auto")));
+    run(&mut app, Some(find(&out, tr("Auto steps")).unwrap()));
+    let out = run(&mut app, None);
+    assert!(has_text(&out, "120"));
 }
 
 #[test]

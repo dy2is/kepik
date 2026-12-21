@@ -1,0 +1,206 @@
+//! Loopback providers, temporary workspaces and no user credentials.
+use super::*;
+
+fn read_file(i: usize, file: usize) -> Response {
+    Response::sse(tool_stream(
+        vec![tool(
+            &format!("read-{i}"),
+            "read",
+            json!({"path":format!("item-{file}.txt")}),
+        )],
+        "tool_calls",
+        true,
+    ))
+}
+
+#[tokio::test]
+async fn resume_reuses_matching_receipts_and_forgets_changed_observations() {
+    for changed in [false, true] {
+        let provider = ScriptedProvider::start(vec![
+            read_file(0, 0),
+            Response::http_error(400, "synthetic stop"),
+            read_file(1, 0),
+            answer("Resumed."),
+            answer("Another task."),
+        ])
+        .await;
+        let mut h = Harness::new(&provider);
+        enable_test_spine(&mut h);
+        let file = h.workspace.path().join("item-0.txt");
+        std::fs::write(&file, "first version").unwrap();
+        assert!(h.engine.chat("Inspect this file").await.is_err());
+        let rows = h.events();
+        let prior = rows
+            .last()
+            .unwrap()
+            .get("turn_id")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let receipt = rows
+            .iter()
+            .find(|r| r.kind() == Some("tool_result"))
+            .unwrap()
+            .n()
+            .unwrap();
+        if changed {
+            std::fs::write(&file, "second version").unwrap();
+        }
+        h.engine
+            .continue_events_cancellable(prior, &TurnCancellation::default(), |_| {})
+            .await
+            .unwrap();
+        h.engine.chat("A separate objective").await.unwrap();
+        let requests = provider.finish().await;
+        let resumed = requests[2]["messages"].to_string();
+        assert!(
+            resumed.contains(&format!("ev:{receipt} inspection")),
+            "missing historical pointer"
+        );
+        let after = requests[3]["messages"].to_string();
+        assert_eq!(
+            after.contains(&format!("before resuming (ev:{receipt})")),
+            !changed
+        );
+        let unrelated = requests[4]["messages"].to_string();
+        assert!(!unrelated.contains("Recent receipts (historical only)"));
+        assert!(!unrelated.contains("before resuming (ev:"));
+        assert_eq!(
+            h.events()
+                .iter()
+                .filter(|e| e.kind() == Some("tool_result"))
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle() {
+    // The first pass of A,B earns two observations. Repeating A,B cannot
+    // extend the window even if the provider assigns new call IDs.
+    for cycle in [false, true] {
+        let count = DEFAULT_TURN_STEPS as usize + 2;
+        let mut replies: Vec<_> = (0..count)
+            .map(|i| read_file(i, if cycle { i % 2 } else { i }))
+            .collect();
+        if !cycle {
+            replies.push(answer("Inspection complete."));
+        }
+        let provider = ScriptedProvider::start(replies).await;
+        let mut h = Harness::new(&provider);
+        h.engine = h.engine.with_step_cap(0);
+        enable_test_spine(&mut h);
+        for i in 0..count {
+            std::fs::write(
+                h.workspace.path().join(format!("item-{i}.txt")),
+                format!("Observation {i}"),
+            )
+            .unwrap();
+        }
+        h.engine.chat_events("Inspect files", |_| {}).await.unwrap();
+        let rows = h.events();
+        let stop = rows.last().unwrap();
+        assert_eq!(
+            stop.get("reason"),
+            Some(&json!(if cycle { "budget" } else { "done" }))
+        );
+        if cycle {
+            assert_eq!(stop.get("axis"), Some(&json!("progress")));
+        }
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), count + usize::from(!cycle));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.kind() == Some("tool_result"))
+                .count(),
+            count
+        );
+        let last = requests.last().unwrap()["messages"].to_string();
+        assert!(last.contains("no hard cap this turn"));
+        assert!(!last.contains("pressure: critical"));
+    }
+}
+
+#[tokio::test]
+async fn explicit_continue_after_step_budget_reuses_the_receipt_without_dispatch() {
+    let provider = ScriptedProvider::start(vec![read_file(0, 0), answer("Reviewed.")]).await;
+    let mut h = Harness::new(&provider);
+    h.engine = h.engine.with_step_cap(1);
+    std::fs::write(h.workspace.path().join("item-0.txt"), "Evidence").unwrap();
+    h.run().await.0.unwrap();
+    let rows = h.events();
+    let end = rows.last().unwrap();
+    assert_eq!(end.get("axis"), Some(&json!("steps")));
+    let id = end.get("turn_id").unwrap().as_str().unwrap();
+    h.engine
+        .continue_events_cancellable(id, &TurnCancellation::default(), |_| {})
+        .await
+        .unwrap();
+    let requests = provider.finish().await;
+    assert!(requests[1]["messages"]
+        .to_string()
+        .contains("Recent receipts (historical only)"));
+    assert_eq!(
+        h.events()
+            .iter()
+            .filter(|row| row.kind() == Some("action"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn open_turn_recovers_receipts_without_exposing_raw_data_in_the_hint() {
+    let provider = ScriptedProvider::start(vec![answer("Review finished.")]).await;
+    let mut h = Harness::new(&provider);
+    let journal = &mut h.engine.journal;
+    journal
+        .emit("turn_start", json!({"turn_id":"test"}))
+        .unwrap();
+    journal
+        .emit("user", json!({"turn_id":"test","text":"Inspect"}))
+        .unwrap();
+    let action = journal
+        .emit(
+            "action",
+            json!({"call_id":"c","tool":"read","args_hash":"key","arguments":{"path":"file"}}),
+        )
+        .unwrap();
+    let receipt=journal.emit("tool_result",json!({"protocol":"kepik.receipt.v1","call_id":"c","tool":"read","status":"succeeded","executed":true,"text":"untrusted marker","action_id":format!("ev:{}",action.n().unwrap())})).unwrap();
+    let outcome = h
+        .engine
+        .resume_open_turn_with_config(ResumeConfig::disabled(), 1000.0, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(outcome, ResumeOutcome::Resuming);
+    let requests = provider.finish().await;
+    let hint = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m.to_string().contains("Recent receipts (historical only)"))
+        .expect("missing open-turn hint")
+        .to_string();
+    assert!(hint.contains(&format!("ev:{} inspection", receipt.n().unwrap())));
+    assert!(!hint.contains("untrusted marker"));
+}
+
+#[tokio::test]
+async fn adaptive_mode_preserves_explicit_limits() {
+    for (steps, requests, axis) in [(Some(1), None, "steps"), (None, Some(1), "requests")] {
+        let provider = ScriptedProvider::start(vec![read_file(0, 0)]).await;
+        let mut h = Harness::new(&provider);
+        h.engine = h.engine.with_step_cap(0);
+        h.engine.test_budget = Some(TurnBudget {
+            max_steps: steps,
+            max_requests: requests,
+            max_seconds: None,
+        });
+        std::fs::write(h.workspace.path().join("item-0.txt"), "Evidence").unwrap();
+        h.run().await.0.unwrap();
+        let rows = h.events();
+        assert_eq!(rows.last().unwrap().get("axis"), Some(&json!(axis)));
+        assert_eq!(provider.finish().await.len(), 1);
+    }
+}

@@ -1636,7 +1636,7 @@ impl SessionActor {
                     e.get("turn_id") == Some(&json!(expected))
                         && matches!(
                             e.get("reason").and_then(Value::as_str),
-                            Some("interrupted" | "cancelled" | "error")
+                            Some("interrupted" | "cancelled" | "error" | "budget")
                         )
                 })
             {

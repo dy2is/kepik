@@ -501,7 +501,10 @@ pub fn builtin_descriptors_for_access(
                         "items": bounded_string(1, 4096, "One constraint line."),
                         "maxItems": 64
                     },
-                    "steps_cap": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "steps_cap": {
+                        "type": "integer", "minimum": 1, "maximum": 1000,
+                        "description": "Model iterations, default 50. Values below 5 become 5 and values above 120 become 120. One iteration may use several tools."
+                    },
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000}
                 }),
             ),

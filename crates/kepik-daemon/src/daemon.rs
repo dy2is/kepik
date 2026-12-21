@@ -273,7 +273,7 @@ impl LiveDeepThink {
                 self.phase = "synthesize";
                 Ok(())
             }
-            EngineEvent::TurnEnded { reason } => self.emit(daemon, session, turn, "dt_budget", json!({
+            EngineEvent::TurnEnded { reason, .. } => self.emit(daemon, session, turn, "dt_budget", json!({
                 "phase": self.phase, "seconds_elapsed": self.started.elapsed().as_secs(),
                 "scratch_excerpts_saved": self.digests.len(), "scratch_excerpts_remaining": self.remaining,
                 "reason": reason,

@@ -1158,13 +1158,17 @@ impl Conversation {
                 } else {
                     let reason = field(event, "reason");
                     self.resumable =
-                        matches!(reason, "interrupted" | "cancelled" | "error") && !self.view_only;
+                        matches!(reason, "interrupted" | "cancelled" | "error" | "budget")
+                            && !self.view_only;
                     match reason {
                         "done" => self.supersede_errors(self.turn_start),
                         "interrupted" | "cancelled" => {
                             self.rows.push(Row::Note(tr("Stopped").into()))
                         }
-                        "budget" => self.rows.push(Row::Note(tr("Turn limit reached").into())),
+                        "budget" => {
+                            let label = kepik_types::turn_limit_label(event["axis"].as_str());
+                            self.rows.push(Row::Note(tr(label).into()))
+                        }
                         "unverified" => self.rows.push(Row::Note(tr("Kepik could not verify the reported result. Check it before relying on it.").into())),
                         _ if matches!(self.rows[self.turn_start..].last(), Some(Row::Error { .. })) => {}
                         "" => self

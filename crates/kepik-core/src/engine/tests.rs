@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 mod continuations;
+mod continuity;
 mod session_tools;
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -1784,7 +1785,12 @@ async fn setup_524_does_not_override_explicit_turn_limits() {
             max_requests: requests,
             max_seconds: seconds,
         });
-        harness.run().await.0.unwrap();
+        let (result, output) = harness.run().await;
+        result.unwrap();
+        assert!(output.contains(&EngineEvent::TurnEnded {
+            reason: "budget".into(),
+            axis: Some(expected),
+        }));
         assert_eq!(provider.finish().await.len(), 1);
         let events = harness.events();
         assert_eq!(
@@ -3227,7 +3233,7 @@ async fn cancellation_preserves_partial_text_and_emits_one_interrupted_terminal(
     assert_eq!(
             output
                 .iter()
-                .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+                .filter(|event| matches!(event, EngineEvent::TurnEnded { reason, .. } if reason == "interrupted"))
                 .count(),
             1
         );
@@ -3403,7 +3409,7 @@ async fn stop_after_first_dispatch(stop_turn: fn(&TurnCancellation) -> bool) {
     assert_eq!(
         output
             .iter()
-            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason, .. } if reason == "interrupted"))
             .count(),
         1
     );
@@ -3484,12 +3490,14 @@ async fn message_stop_requested_after_everything_committed_changes_nothing() {
     assert_eq!(
         output
             .iter()
-            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "done"))
+            .filter(
+                |event| matches!(event, EngineEvent::TurnEnded { reason, .. } if reason == "done")
+            )
             .count(),
         1
     );
     assert!(!output.iter().any(
-        |event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted")
+        |event| matches!(event, EngineEvent::TurnEnded { reason, .. } if reason == "interrupted")
     ));
     let events = harness.events();
     assert_journal(
@@ -3716,7 +3724,7 @@ async fn message_stop_after_durable_batch_before_first_dispatch_settles_both_cal
     let terminals: Vec<_> = output
         .iter()
         .filter_map(|event| match event {
-            EngineEvent::TurnEnded { reason } => Some(reason.as_str()),
+            EngineEvent::TurnEnded { reason, .. } => Some(reason.as_str()),
             _ => None,
         })
         .collect();
@@ -4133,7 +4141,7 @@ fn assert_seam_c_cancelled(harness: &Harness, output: &[EngineEvent]) {
     assert_eq!(
         output
             .iter()
-            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason, .. } if reason == "interrupted"))
             .count(),
         1
     );
@@ -4260,7 +4268,7 @@ async fn message_stop_finishes_text_but_skips_pending_tool_lot() {
     assert_eq!(
         output
             .iter()
-            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason, .. } if reason == "interrupted"))
             .count(),
         1
     );
@@ -4290,7 +4298,7 @@ async fn cancellation_before_provider_start_closes_interrupted_without_provider_
     assert_eq!(
         output
             .iter()
-            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason } if reason == "interrupted"))
+            .filter(|event| matches!(event, EngineEvent::TurnEnded { reason, .. } if reason == "interrupted"))
             .count(),
         1
     );

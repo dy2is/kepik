@@ -30,6 +30,19 @@ pub const QUALITY_KIND_PREFIX: &str = "quality_";
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 pub const CHATGPT_USAGE_LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
 
+/// Display text for a turn ending with reason `budget`. Older daemons omit
+/// the axis. Unknown values must never be shown as an exhausted step count.
+pub fn turn_limit_label(axis: Option<&str>) -> &'static str {
+    match axis {
+        Some("steps") => "Step limit reached",
+        Some("requests") => "Model request limit reached",
+        Some("wall_time") => "Turn time limit reached",
+        Some("tokens") => "Token limit reached",
+        Some("progress") => "Paused after repeated steps without new evidence",
+        _ => "Turn limit reached",
+    }
+}
+
 /// Account or spending limits reported by a provider. Match only a structured
 /// code, never free-form error text or a temporary rate limit.
 pub fn is_provider_usage_limit(code: &str) -> bool {

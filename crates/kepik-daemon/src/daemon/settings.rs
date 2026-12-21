@@ -13,7 +13,6 @@ use crate::sign_in::{self, Account};
 use kepik_core::provider::ProviderProtocol;
 use kepik_core::tools::runtime::ReferenceFolder;
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU32;
 use std::time::Instant;
 
 const MAX_CACHED_CATALOGS: usize = 32;
@@ -26,7 +25,9 @@ pub(super) struct Settings {
     home: PathBuf,
     accounts: Arc<Accounts>,
     pub control: Option<String>,
-    steps: AtomicU32,
+    // None inherits the launch configuration. Only an explicit Auto request
+    // may select zero, the wire value for a progress-based turn.
+    steps: Mutex<Option<u32>>,
     catalog: Mutex<CatalogCache>,
     preview: Mutex<Option<custom::Preview>>,
     pub(super) reference: Mutex<Option<Arc<ReferenceFolder>>>,
@@ -80,6 +81,25 @@ fn direct(
         })
     })
 }
+fn selected_steps(request: &Value, configured: Option<u32>) -> io::Result<u32> {
+    match (request.get("mode"), request.get("steps")) {
+        (Some(mode), None) if mode == "adaptive" => {
+            if configured.is_some() {
+                return Err(invalid(
+                    "Auto steps are unavailable while KEPIK_MAX_STEPS is set.",
+                ));
+            }
+            Ok(0)
+        }
+        (None, Some(value)) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("Choose a positive step limit.")),
+        _ => Err(invalid("Choose Auto or a positive step limit.")),
+    }
+}
+
 impl Settings {
     pub fn new(home: &Path, control: Option<String>) -> Self {
         let accounts = if control.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -243,14 +263,11 @@ impl Settings {
     }
 
     pub fn steps(&self) -> u32 {
-        let selected = self.steps.load(Ordering::Relaxed);
-        if selected > 0 {
-            selected
-        } else {
+        self.steps.lock().unwrap().unwrap_or_else(|| {
             kepik_core::budget::TurnBudget::from_env()
                 .max_steps
                 .unwrap_or(120)
-        }
+        })
     }
     pub fn label(&self, meta: &Map<String, Value>) -> String {
         self.route_name(
@@ -722,12 +739,9 @@ impl Daemon {
                 Ok(self.settings.account_info())
             }
             Some("steps") => {
-                let steps = p["steps"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| invalid("Choose a positive step limit."))?;
-                self.settings.steps.store(steps, Ordering::Relaxed);
+                let steps =
+                    selected_steps(p, kepik_core::budget::TurnBudget::from_env().max_steps)?;
+                *self.settings.steps.lock().unwrap() = Some(steps);
                 let mut info = self.settings.account_info();
                 info["notice"] = json!("Saved for new turns until the daemon stops.");
                 Ok(info)
@@ -1202,6 +1216,28 @@ mod tests {
         assert!(old.upgrade().is_none());
     }
 
+    #[test]
+    fn adaptive_steps_require_explicit_unambiguous_consent() {
+        let auto = json!({"mode":"adaptive"});
+        assert_eq!(selected_steps(&auto, None).unwrap(), 0);
+        assert!(selected_steps(&auto, Some(120))
+            .unwrap_err()
+            .to_string()
+            .contains("KEPIK_MAX_STEPS"));
+        for invalid in [
+            json!({"steps":0}),
+            json!({"mode":"adaptive","steps":10}),
+            json!({"mode":"other"}),
+            json!({}),
+        ] {
+            assert!(selected_steps(&invalid, None).is_err());
+        }
+        assert_eq!(
+            selected_steps(&json!({"steps":u32::MAX}), None).unwrap(),
+            u32::MAX
+        );
+    }
+
     #[tokio::test]
     async fn settings_requires_paired_client() {
         let root = tempfile::tempdir().unwrap();
@@ -1215,6 +1251,17 @@ mod tests {
             .settings_request(&json!({"op":"steps","control":"test-ui","steps":0}))
             .await
             .is_err());
+        let configured = kepik_core::budget::TurnBudget::from_env().max_steps;
+        assert_eq!(d.settings.steps(), configured.unwrap_or(120));
+        let auto = d
+            .settings_request(&json!({"op":"steps","control":"test-ui","mode":"adaptive"}))
+            .await;
+        if configured.is_none() {
+            assert_eq!(auto.unwrap()["steps"], 0);
+            assert_eq!(d.settings.steps(), 0);
+        } else {
+            assert!(auto.is_err());
+        }
         let reply = d
             .settings_request(&json!({"op":"steps","control":"test-ui","steps":300}))
             .await

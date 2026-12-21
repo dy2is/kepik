@@ -330,6 +330,10 @@ pub(crate) fn french(label: &str) -> &str {
         "Could not open the release page in your browser." => "Impossible d’ouvrir la page de version dans votre navigateur.",
         "A decision is pending. Resolve it in the terminal or stop this turn." => "Une décision est en attente. Répondez dans le terminal ou arrêtez la réponse en cours.",
         "A step may call several tools. Applies to new turns until the project closes." => "Une étape peut mobiliser plusieurs outils. La limite s’applique aux prochaines réponses jusqu’à la fermeture du projet.",
+        "Auto steps" => "Mode Auto pour les étapes",
+        "No total step cap. Auto stops after 120 steps without new evidence and may use more credits." => "Aucun plafond total. Le mode Auto s’arrête après 120 étapes sans nouvel élément vérifiable et peut consommer plus de crédits.",
+        "Auto steps are unavailable while KEPIK_MAX_STEPS is set." => "Le mode Auto est indisponible tant que KEPIK_MAX_STEPS fixe une limite.",
+        "Saved for new turns until the daemon stops." => "Réglage appliqué aux prochaines réponses jusqu’à l’arrêt du service.",
         "API key" => "Clé API",
         "Accounts & models" => "Comptes et modèles",
         "Account" => "Compte",
@@ -610,7 +614,12 @@ pub(crate) fn french(label: &str) -> &str {
         "Tool" => "Outil",
         "Turn ended without a reason" => "Réponse interrompue sans motif",
         "Turn ended" => "Réponse terminée",
-        "Turn limit reached" => "Limite d’étapes atteinte",
+        "Step limit reached" => "Limite d’étapes atteinte",
+        "Model request limit reached" => "Limite de requêtes au modèle atteinte",
+        "Turn time limit reached" => "Durée maximale du tour atteinte",
+        "Token limit reached" => "Limite de jetons atteinte",
+        "Paused after repeated steps without new evidence" => "Pause après plusieurs étapes sans nouvel élément vérifiable",
+        "Turn limit reached" => "Limite du tour atteinte",
         "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time." => "Le fournisseur a mis trop de temps à répondre (HTTP 524). Kepik réessaie automatiquement. Cliquez sur « Arrêter » pour annuler.",
         "Untitled conversation" => "Conversation sans titre",
         "Unverified" => "Non vérifié",
@@ -820,6 +829,7 @@ mod tests {
         assert!(Language::French.is_french("en-GB"));
         assert_eq!(french("Settings"), "Paramètres");
         assert_eq!(french("Kepik"), "Kepik");
+        assert_eq!(french("Turn limit reached"), "Limite du tour atteinte");
         // Every operator-override string must have a French arm: the
         // fallback would otherwise leak English safety text.
         for label in [
@@ -874,11 +884,20 @@ mod tests {
             "A connection request is still in progress. Try again in a moment.",
             "tool call",
             "tool calls",
+            "Step limit reached",
+            "Model request limit reached",
+            "Turn time limit reached",
+            "Token limit reached",
+            "Paused after repeated steps without new evidence",
             "model request",
             "model requests",
             "No text reply was recorded.",
             "Increase steps",
             "Decrease steps",
+            "Auto steps",
+            "No total step cap. Auto stops after 120 steps without new evidence and may use more credits.",
+            "Auto steps are unavailable while KEPIK_MAX_STEPS is set.",
+            "Saved for new turns until the daemon stops.",
             "Reset to current limit",
             "Sending…",
             "No matching conversations",

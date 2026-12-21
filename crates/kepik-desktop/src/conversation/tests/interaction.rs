@@ -1077,13 +1077,13 @@ fn completed_tool_burst_collapses_into_summary_pill_and_expands_per_group() {
 
     let burst_one = format!(
         "6 {} · 4 {}, 2 {}",
-        crate::tr("steps"),
+        crate::tr("tool calls"),
         crate::tr("reads"),
         crate::tr("commands")
     );
     let burst_two = format!(
         "2 {} · 1 {}, 1 {}",
-        crate::tr("steps"),
+        crate::tr("tool calls"),
         crate::tr("search"),
         crate::tr("edit")
     );
@@ -1349,7 +1349,7 @@ fn user_tool_burst_assistant_vertical_spacing_is_balanced() {
             _ => None,
         })
         .expect("user bubble");
-    let burst_label = format!("2 {} · 2 {}", crate::tr("steps"), crate::tr("reads"));
+    let burst_label = format!("2 {} · 2 {}", crate::tr("tool calls"), crate::tr("reads"));
     let burst_center = center(&out, &burst_label).expect("burst pill text");
     let burst_pill = out
         .shapes

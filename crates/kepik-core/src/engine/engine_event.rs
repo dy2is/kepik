@@ -259,6 +259,8 @@ pub enum EngineEvent {
     },
     TurnEnded {
         reason: String,
+        /// Same limit as the durable turn_end row. Absent for other terminals.
+        axis: Option<&'static str>,
     },
 }
 

@@ -76,6 +76,14 @@ pub trait ScratchWriter {
     fn offload(&self, tag: &str, content: &str) -> Option<String>;
     /// On-disk byte length of a spill path, or `None` when the file is missing.
     fn stored_bytes(&self, path: &str) -> Option<u64>;
+
+    /// A persisted episode must bind one exact JSON array. A transient
+    /// projection may instead return an index of verified, reusable parts.
+    fn episode_source(&self, tag: &str, rows: &[&Value]) -> Option<String> {
+        let raw = crate::storage::persisted_episode::encode_span(rows).ok()?;
+        let source = self.offload(tag, &raw)?;
+        (self.stored_bytes(&source)? >= raw.len() as u64).then_some(source)
+    }
 }
 
 /// Pre-rendered F3 blocks injected into the projection (see module docs).

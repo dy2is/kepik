@@ -2434,13 +2434,8 @@ pub fn deterministic_episode(
     if span_events.is_empty() {
         return None;
     }
-    let raw = crate::storage::persisted_episode::encode_span(&span_events).ok()?;
     let tag = format!("episode-{}-{}", span.start, span.end);
-    let source = scratch.offload(&tag, &raw)?;
-    let stored = scratch.stored_bytes(&source)?;
-    if stored < raw.len() as u64 {
-        return None; // verified-spill precondition (I2): keep the view intact
-    }
+    let source = scratch.episode_source(&tag, &span_events)?;
     let owned: Vec<Value> = span_events.into_iter().cloned().collect();
     let history: Vec<Value> = events
         .iter()
@@ -3905,7 +3900,7 @@ fn render_capped_keystone(
     let mut trimmed_plan_lines = 0_usize;
     // The fixed lines are computed ONCE and are budget-independent: only the
     // typed body shrinks in the H3b loop.
-    let runtime_lines = slate_legacy::slate_runtime_lines(slate);
+    let runtime_lines = slate_legacy::runtime_lines(slate, inputs.command_receipts.is_some());
     let deepthink_lines = slate_legacy::slate_deepthink_lines(events, slate, now);
     // S4: the subagent registry is journal-derived plus the INJECTED runtime
     // overlay; `since` comes from the SAME projection and the SAME injected
@@ -6816,6 +6811,49 @@ mod tests {
             &fixed,
         );
         slate_legacy::keystone_block(&segments)
+    }
+
+    #[test]
+    fn native_plan_keeps_late_active_step_when_next_and_tasks_collapse() {
+        let mut items: Vec<_> = (0..12)
+            .map(|i| json!({"id":format!("a{i}"),"text":"p".repeat(110),"status":"pending"}))
+            .collect();
+        items.push(json!({
+            "id":"z".repeat(128), "status":"active", "text":"Verify the build",
+            "done_when":"Tests pass"
+        }));
+        let mut events = vec![
+            json!({"n":0,"kind":"user","text":"Follow the plan."}),
+            json!({"n":1,"kind":"todo","items":items,"notes":[]}),
+            json!({"n":2,"kind":"turn_start","turn_id":"t1","continued_from_turn":"t0"}),
+        ];
+        let slate = slate_legacy::SlateRuntimeView {
+            turn_budget: Some(slate_legacy::TurnBudgetView {
+                steps_since_todo: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let command_receipts = Default::default();
+        let render = |events: &[Value], budget| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let inputs = RenderInputs {
+                command_receipts: Some(&command_receipts),
+                ..Default::default()
+            };
+            render_capped_keystone(&task, budget, "", &inputs, events, &slate, KEYSTONE_NOW).block
+        };
+        for budget in [240, 4800] {
+            let block = render(&events, budget);
+            assert!(block.contains("[active] Verify the build · done-when: Tests pass (ev:1)"));
+            assert!(block.contains("10 steps since the last update"));
+            assert!(!block.contains("todo()"));
+            assert!(block.chars().count() <= TAIL_TOTAL_CHARS);
+        }
+        events.push(json!({"n":3,"kind":"todo","items":[],"notes":[]}));
+        let cleared = render(&events, 240);
+        assert!(!cleared.contains("Verify the build"));
+        assert!(!cleared.contains("todo()"));
     }
 
     // Report test 20. A task-then-todo journal keeps the typed body EMPTY (the

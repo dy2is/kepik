@@ -1567,6 +1567,12 @@ async fn first_spawn_short_report_survives_large_initial_tool_context() {
     for key in ["deliverable", "steps_cap", "timeout_ms"] {
         assert!(properties.get(key).is_some());
     }
+    let steps = &properties["steps_cap"];
+    assert_eq!(steps["minimum"], 1);
+    assert_eq!(steps["maximum"], 1000);
+    let description = steps["description"].as_str().unwrap();
+    assert!(description.contains("below 5 become 5"));
+    assert!(description.contains("above 120 become 120"));
     assert!(requests[1]["messages"].to_string().contains("One line."));
     assert!(requests[2]["messages"]
         .to_string()
@@ -1715,7 +1721,7 @@ async fn steps_cap_above_eight_stops_the_child_at_its_declared_limit() {
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(
-        error.contains("steps budget (10 tool-call turns)"),
+        error.contains("steps budget (10 model iterations)"),
         "finish error: {error:?}"
     );
     let child_sid = rows

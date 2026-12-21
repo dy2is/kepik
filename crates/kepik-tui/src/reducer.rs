@@ -4091,9 +4091,6 @@ impl ProjectionReducer {
                 if let Some(usage) = turn_end_usage {
                     usage.apply(view);
                 }
-                if let Some(stop_reason) = turn_end_stop_reason {
-                    view.stop_reason = Some(stop_reason);
-                }
                 // `turn_end.reply` is the daemon's authoritative final answer.
                 // It reconciles the open response in place rather than being
                 // appended as another speech row; an explicitly empty reply is
@@ -4120,6 +4117,19 @@ impl ProjectionReducer {
                 }
                 self.assistant_open = false;
                 self.turn_terminal = true;
+                if let Some(stop_reason) = turn_end_stop_reason {
+                    if first_end && stop_reason == "budget" {
+                        let label = kepik_types::turn_limit_label(event.payload["axis"].as_str());
+                        view.push_activity(
+                            format!("turn-limit:{identity}"),
+                            '·',
+                            label.to_owned(),
+                            "note",
+                            theme,
+                        );
+                    }
+                    view.stop_reason = Some(stop_reason);
+                }
                 // §6.2: rows still running at turn_end would spin forever —
                 // sweep every still-Running call of this turn to the explicit
                 // `interrupted before receipt` state instead. Resolved calls
@@ -4589,7 +4599,7 @@ impl ProjectionReducer {
             // alongside a terminal error or receipt. Opaque artifacts and
             // adapter metadata also stay out of the transcript.
             "artifact" | "finish_metadata" | "provider_error" | "provider_cancelled" | "retry"
-            | "effect_started" => {}
+            | "effect_started" | "budget" => {}
             // P4: an engine-emitted announcement (a capability transition, a
             // telemetry persistence failure). It is not transcript content and
             // carries no receipt, so it is a quiet activity line — never a
@@ -6472,6 +6482,38 @@ mod tests {
             .diagnostics
             .iter()
             .any(|line| line.contains("late thinking")));
+    }
+
+    #[test]
+    fn turn_budget_adds_one_explanation_live_and_on_replay() {
+        let theme = Theme::load();
+        for (axis, label) in [
+            ("wall_time", "Turn time limit reached"),
+            ("unknown", "Turn limit reached"),
+        ] {
+            let start = event(1, "turn_start", json!({"turn_id":"t"}));
+            let facts = event(2, "budget", json!({"axis":axis}));
+            let end = event(3, "turn_end", json!({"reason":"budget","axis":axis}));
+            for replay in [false, true] {
+                let mut view = ViewState::new(80, 24);
+                let mut reducer = ProjectionReducer::default();
+                if replay {
+                    reducer.reduce_replay(
+                        &[start.clone(), facts.clone(), end.clone()],
+                        &mut view,
+                        &theme,
+                    );
+                } else {
+                    reducer.reduce(&start, &mut view, &theme);
+                    reducer.reduce(&end, &mut view, &theme);
+                    reducer.reduce(&end, &mut view, &theme);
+                }
+                assert_eq!(view.stop_reason.as_deref(), Some("budget"));
+                assert_eq!(view.entries.len(), 1);
+                assert_eq!(view.entries[0].raw_text, label);
+                assert!(!reducer.should_emit_bell_on_turn_end);
+            }
+        }
     }
 
     /// P4: an engine announcement is a quiet transcript line. Before this arm
