@@ -19,6 +19,9 @@ concurrency:
 jobs:
   checks:
     uses: ./.github/workflows/tests.yml
+    with:
+      # Avoid the ARM runner queue for Windows previews. Still build both Mac targets.
+      macos_intel: true
 
   changes:
     if: github.repository == 'dy2is/kepik' && !github.event.deleted
