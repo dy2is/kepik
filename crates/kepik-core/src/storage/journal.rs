@@ -482,6 +482,13 @@ impl Journal {
         Ok(())
     }
 
+    /// Keep cooperating writers out of the receipt snapshot. Only the lock
+    /// file may be created here, never a missing session or a repaired tail.
+    pub(crate) fn refresh_for_receipt(&mut self) -> io::Result<()> {
+        let lock = open_lock_in_existing_dir(&self.lock_path)?;
+        with_writer_lock(lock, || self.refresh())
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -2055,6 +2062,10 @@ fn open_lock(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    open_lock_in_existing_dir(path)
+}
+
+fn open_lock_in_existing_dir(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -2736,6 +2747,66 @@ mod tests {
         let mut refreshed = reopened;
         refreshed.refresh().unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes_before_read);
+    }
+
+    #[test]
+    fn receipt_refresh_does_not_recreate_a_removed_session() {
+        let root = tempdir().unwrap();
+        let mut journal = Journal::new(root.path(), "session").unwrap();
+        fs::rename(journal.session_dir(), root.path().join("moved")).unwrap();
+        assert_eq!(
+            journal.refresh_for_receipt().unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(!journal.session_dir().exists());
+    }
+
+    #[test]
+    fn recover_call_excludes_writers_during_receipt_refresh() {
+        use crate::tools::receipt::DurableCallState;
+        use crate::tools::{ReceiptLedger, ToolCallEnvelope, ToolResult, ToolStatus};
+        use std::sync::{Arc, Mutex};
+
+        let root = tempdir().unwrap();
+        let journal = Journal::new(root.path(), "session").unwrap();
+        let lock_path = journal.lock_path.clone();
+        let reader = ReceiptLedger::new(Arc::new(Mutex::new(journal)));
+        let foreign = Journal::open_existing(root.path(), "session").unwrap();
+        let writer = ReceiptLedger::new(Arc::new(Mutex::new(foreign)));
+        let call = ToolCallEnvelope {
+            protocol: "kepik.tool.v1".into(),
+            call_id: "call-read".into(),
+            session_id: "session".into(),
+            tool: "read".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+            turn_start_event: None,
+            deadline_ms: None,
+            parent_call_id: None,
+            extra: Default::default(),
+        };
+        let result = ToolResult::new(&call, ToolStatus::Denied, false, "denied".into());
+        writer.non_effect_receipt(&call, &result, "denied").unwrap();
+
+        RACE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some((
+                "snapshot_verify",
+                Box::new(|path| {
+                    let contender = open_lock(&path.with_file_name(".journal.lock")).unwrap();
+                    assert_eq!(
+                        FileExt::try_lock_exclusive(&contender)
+                            .unwrap_err()
+                            .raw_os_error(),
+                        fs2::lock_contended_error().raw_os_error()
+                    );
+                }),
+            ));
+        });
+        assert!(matches!(
+            reader.recover_call(&call).unwrap(),
+            DurableCallState::Completed(result) if result.status == ToolStatus::Denied
+        ));
+        RACE_HOOK.with(|slot| assert!(slot.borrow().is_none()));
+        FileExt::try_lock_exclusive(&open_lock(&lock_path).unwrap()).unwrap();
     }
 
     #[test]

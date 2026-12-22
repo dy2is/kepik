@@ -541,18 +541,21 @@
     {
       "id": "core.exec_recovery",
       "owner": "kepik-core",
-      "contract": "Distinguish a linked foreground process exit from its unverified file effects. Keep interrupted operations blocked until explicit review of the current journal snapshot. A lost supervisor invalidates exit evidence.",
+      "contract": "Distinguish a linked foreground process exit from its unverified file effects. Keep interrupted operations blocked until explicit review of the current journal snapshot. A lost supervisor invalidates exit evidence. Refresh the receipt snapshot under the journal writer lock without repairing a tail or recreating a removed session.",
       "paths": [
         "crates/kepik-core/src/engine/recovery.rs",
         "crates/kepik-core/src/tools/receipt.rs",
+        "crates/kepik-core/src/storage/journal.rs",
         "crates/kepik-daemon/src/actor.rs",
         "crates/kepik-desktop/src/review.rs"
       ],
       "tests": [
+        "storage::journal::tests::recover_call_excludes_writers_during_receipt_refresh",
+        "storage::journal::tests::receipt_refresh_does_not_recreate_a_removed_session",
         "engine::recovery::tests::exited_exec_keeps_its_verdict_without_locking_closed_turns",
         "review::tests::review_is_explicit_snapshot_bound_and_never_resends_text"
       ],
-      "negative_control": "explicit_recover_rpc_closes_open_turn_without_replaying_provider_or_effects A receipt carrying supervision_failed must retain operator review.",
+      "negative_control": "explicit_recover_rpc_closes_open_turn_without_replaying_provider_or_effects A receipt carrying supervision_failed must retain operator review. Removing the writer lock lets the competing writer acquire the lock in recover_call_excludes_writers_during_receipt_refresh.",
       "cost": "S",
       "removal_condition": "Remove when all supported receipt formats separately encode process completion and postcondition evidence, with equivalent review controls."
     },
@@ -1186,7 +1189,7 @@
     {
       "id": "context.active_instruction",
       "owner": "kepik-core",
-      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is re-derived from the raw journal on every assembly and seated as the final message at IR role user (never promoted to system/developer), sized by the residual physical budget after the incompressible socle. It is present when the rendered anchor cannot represent the resolved mission or when earlier user context fits. Quote whole earlier messages from the same objective in order using at most 2048 spare bytes after the current request. Exclude bare relaunches. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated).",
+      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is derived from the journal on every assembly. Preserve the original user role. Once answered, do not append it again if the actual user rows still carry the whole mission in order. Exclude visible user rows from ledger recall. Reserve space during degradation and restore the instruction if a fold removes it. Quote whole earlier messages from the same objective in order using at most 2048 spare bytes after the current request. Exclude bare relaunches. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated).",
       "paths": [
         "crates/kepik-core/src/memory/context_assembly.rs",
         "crates/kepik-core/src/memory/context_engine.rs",
@@ -1196,12 +1199,13 @@
       ],
       "tests": [
         "memory::context_assembly::tests::followup_context_keeps_prior_corrections_without_turning_them_into_new_orders",
+        "memory::context_assembly::tests::answered_user_message_is_not_replayed_as_new_input_or_system_recall",
         "memory::context_assembly::tests::active_instruction_supersedes_anchor_and_survives_folds",
         "memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role",
         "memory::context_assembly::tests::digest_keeps_latest_instruction_behind_transport_flood",
         "provider::stateless::tests::trailing_user_instruction_keeps_user_role_on_responses"
       ],
-      "negative_control": "memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role (removing the seat, its origin protection, or the work-state origin protection fails the final-message, role, or integrity assertions)",
+      "negative_control": "memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role (removing the seat, its origin protection, or the work-state origin protection fails the final-message, role, or integrity assertions). Disabling history matching or visible-ledger filtering fails answered_user_message_is_not_replayed_as_new_input_or_system_recall.",
       "cost": "M",
       "removal_condition": "Remove only if captured provider bodies across folds prove the latest user instruction survives in every route without the dedicated seat."
     },

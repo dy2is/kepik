@@ -1431,6 +1431,27 @@ pub fn resolved_active_user_texts(events: &[Value], from_n: Option<i64>) -> Vec<
     mission
 }
 
+/// Match the entire instruction chain in order. A quote, tool result or
+/// summary cannot stand in for an original user instruction.
+fn mission_in_history<'a>(
+    history: impl DoubleEndedIterator<Item = &'a PagerMessage>,
+    mission: &[String],
+    has_objective: bool,
+) -> bool {
+    let mut users = history
+        .rev()
+        .filter(|message| message.user_row && message.role == "user")
+        .map(|message| pager::py_strip(&message.text))
+        .filter(|text| {
+            !text.is_empty()
+                && !crate::memory::mission_packet::is_continuation_prompt(text, has_objective)
+        });
+    mission
+        .iter()
+        .rev()
+        .all(|text| users.next().as_ref() == Some(text))
+}
+
 fn truncate_head_tail_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
@@ -1459,7 +1480,12 @@ fn truncate_head_tail_bytes(text: &str, max_bytes: usize) -> String {
 /// Keep separate turns in chronological order. Only quote user rows from
 /// this objective, never assistant output, tool payloads or derived summaries.
 /// History is optional and cannot displace a byte of the current request.
-fn preceding_user_context(events: &[Value], current: &[String], budget: usize) -> String {
+fn preceding_user_context(
+    events: &[Value],
+    current: &[String],
+    budget: usize,
+    before_n: Option<u64>,
+) -> String {
     const LABEL: &str = "Earlier user messages for context only, oldest first. Use relevant constraints. Later instructions take precedence in conflicts.\n";
     let mut remaining = budget.saturating_sub(LABEL.len());
     let mut lines = Vec::new();
@@ -1477,25 +1503,28 @@ fn preceding_user_context(events: &[Value], current: &[String], budget: usize) -
             Some("user") if before_turn => {}
             _ => continue,
         }
+        if before_n.is_some_and(|cutoff| row["n"].as_u64().unwrap_or(u64::MAX) >= cutoff) {
+            continue;
+        }
         let Some(text) = row.get("text").and_then(Value::as_str).map(str::trim) else {
             continue;
         };
         if text.is_empty() || current.iter().any(|s| s == text) {
             continue;
         }
-        // Quote whole messages. Truncating a constraint can reverse its meaning.
-        if text.len() >= remaining {
-            break;
-        }
         // A linked turn has no new user row. Keep the same substantive
         // context as the original request, without quoting a bare relaunch.
         if crate::memory::mission_packet::is_continuation_prompt(text, true) {
             continue;
         }
+        // Quote whole messages. Truncating a constraint can reverse its meaning.
+        if text.len() >= remaining {
+            break;
+        }
         let line = format!("{}\n", Value::String(text.to_owned()))
             .replace('<', "\\u003c")
             .replace('>', "\\u003e");
-        if lines.last() == Some(&line) {
+        if lines.contains(&line) {
             continue;
         }
         if line.len() > remaining {
@@ -1532,6 +1561,15 @@ pub fn active_instruction_block(
     anchor_text: &str,
 ) -> Option<String> {
     let texts = resolved_active_user_texts(events, None);
+    render_active_instruction(events, &texts, max_bytes, anchor_text)
+}
+
+fn render_active_instruction(
+    events: &[Value],
+    texts: &[String],
+    max_bytes: usize,
+    anchor_text: &str,
+) -> Option<String> {
     if texts.is_empty() {
         return None;
     }
@@ -1551,7 +1589,7 @@ pub fn active_instruction_block(
     }
     let body = truncate_head_tail_bytes(&joined, body_budget);
     let spare = body_budget.saturating_sub(body.len()).min(2048);
-    let prior = preceding_user_context(events, &texts, spare);
+    let prior = preceding_user_context(events, texts, spare, None);
     // Redundancy is DECIDED HEADER equality, never substring inclusion:
     // a new instruction that happens to be a substring of the old
     // objective (« modifier le toit » inside « …sans modifier le
@@ -5212,7 +5250,30 @@ impl ContextAssembler {
         // the push order below is byte-identical to the pre-S10 structure
         // (T27). The pin's seat is tracked through the splice so
         // `pins_seated_at` always reports its ACTUAL projection index.
+        // Once the model has answered, replaying the instruction after every
+        // tool result makes an old user message look new. The post-fold check
+        // below restores it if the genuine dialogue no longer carries it.
+        let mission_texts = resolved_active_user_texts(events, None);
+        let objective_raw = pager::anchor_objective(events);
+        let answered = history
+            .iter()
+            .rev()
+            .take_while(|message| !message.user_row)
+            .any(|message| matches!(message.role.as_str(), "assistant" | "tool"));
+        let replay_in_history = answered
+            && !mission_texts.is_empty()
+            && mission_in_history(history.iter(), &mission_texts, !objective_raw.is_empty());
         let mut seated = history;
+        // A follow-up can depend on an earlier turn that has since been
+        // folded. Keep its bounded quotes before the surviving dialogue.
+        if replay_in_history && cutoff > 0 {
+            let budget = ((available as f64 * chars_per_token / 4.0) as usize).min(2048);
+            let prior = preceding_user_context(events, &mission_texts, budget, Some(cutoff));
+            if !prior.is_empty() {
+                let at = seated.iter().position(|row| row.user_row).unwrap_or(0);
+                seated.insert(at, PagerMessage::user(prior));
+            }
+        }
         let mut pin_in_seated: Option<usize> = None;
         if let Some(message) = &pin_message {
             seated.insert(
@@ -5276,7 +5337,15 @@ impl ContextAssembler {
         // ---- Step 5b: Recall slot (per-turn memoized BM25, O1, 1-hop) ----
         // The keystone is computed above and passed in: Python's O1 corpus is
         // the MATERIALIZED view, which includes the work-state/slate (D01).
-        let recall = self.recall_slot(events, memory, &projection, &keystone, available, settings);
+        let recall = self.recall_slot(
+            events,
+            &seated,
+            memory,
+            &projection,
+            &keystone,
+            available,
+            settings,
+        );
         // Seat the keystone BEFORE the recall so the total-cap shed is FINAL
         // when the surviving recall lines are read back (M7). The RENDER order
         // stays fixed (Known → Recall → Keystone LAST) regardless of set()
@@ -5289,8 +5358,6 @@ impl ContextAssembler {
         if !recall.block.is_empty() {
             projection.tail_mut().set(TailSlot::Recall, &recall.block);
         }
-        // Objective continuity: seat the active-turn instruction LAST
-        // (final message) whenever it supersedes the anchored objective.
         // User authority stays user: the mapper seats it as
         // ActiveInstruction with IR role `user`, never system/developer.
         // The byte budget is RESIDUAL: the physical allowance minus the
@@ -5321,7 +5388,12 @@ impl ContextAssembler {
         let by_residual = (residual_tokens as f64) * chars_per_token / 2.0;
         let active_budget_bytes = by_allowance.min(by_residual) as usize;
         let active_budget_bytes = active_budget_bytes.clamp(0, 48_000);
-        if let Some(block) = active_instruction_block(events, active_budget_bytes, &anchor_text) {
+        let active = if replay_in_history {
+            None
+        } else {
+            render_active_instruction(events, &mission_texts, active_budget_bytes, &anchor_text)
+        };
+        if let Some(block) = active {
             projection.set_active_instruction(ContextMessage {
                 role: "user".into(),
                 text: block,
@@ -5940,7 +6012,18 @@ impl ContextAssembler {
         let mut pressure_changed =
             refresh_index || repetitions_compacted || pressure_stats.micro_compact.cleared > 0;
         if size > available {
-            let objective = pager::anchor_objective(events);
+            // Degradation can evict the original dialogue. Reserve room for
+            // its replacement before reducing the rest of the context.
+            if replay_in_history {
+                if let Some(block) = render_active_instruction(
+                    events,
+                    &mission_texts,
+                    active_budget_bytes,
+                    &anchor_text,
+                ) {
+                    final_view.push(PressureMessage::active_instruction(block));
+                }
+            }
             // M11(a): `pin_texts` is the raw-row echo built in Step 2 above.
             let reproject = |augmented: &[Value]| {
                 pager::materialize(
@@ -5962,7 +6045,7 @@ impl ContextAssembler {
                 available,
                 chars_per_token,
                 image_token_estimate: image_tokens,
-                objective: &objective,
+                objective: &objective_raw,
                 pin_texts: &pin_texts,
                 constraints: settings.constraints,
                 fold_failures: settings.pressure.fold_failures,
@@ -6011,27 +6094,32 @@ impl ContextAssembler {
         // of genuine user-role history rows. Runs regardless of
         // pressure_changed: a fold can lose the mission while the
         // ladder itself never fires.
-        let mission_texts = resolved_active_user_texts(events, None);
-        let objective_raw = pager::anchor_objective(events);
-        // Normalized with the SAME continuation semantics as the
-        // resolver: bare continuations are not mission texts on either
-        // side of the comparison.
-        let history_users: Vec<String> = final_view
-            .iter()
-            .filter(|slot| {
-                slot.origin == PressureOrigin::History
-                    && slot.message.role == "user"
-                    && slot.message.user_row
-            })
-            .map(|slot| pager::py_strip(&slot.message.text))
-            .filter(|text| {
-                !text.is_empty()
-                    && !crate::memory::mission_packet::is_continuation_prompt(
-                        text,
-                        !objective_raw.is_empty(),
-                    )
-            })
-            .collect();
+        let history_carries_mission = mission_in_history(
+            final_view
+                .iter()
+                .filter(|slot| slot.origin == PressureOrigin::History)
+                .map(|slot| &slot.message),
+            &mission_texts,
+            !objective_raw.is_empty(),
+        );
+        if replay_in_history
+            && history_carries_mission
+            && pressure_changed
+            && final_view
+                .iter()
+                .any(|slot| slot.origin == PressureOrigin::ActiveInstruction)
+        {
+            final_view.retain(|slot| slot.origin != PressureOrigin::ActiveInstruction);
+            size = estimate_pressure_view(
+                &final_view,
+                settings.system,
+                settings.tools,
+                image_tokens,
+                Some(chars_per_token),
+            )?;
+            pressure_stats.final_tokens = size;
+            pressure_stats.fits = size <= available;
+        }
         let represented = mission_texts.is_empty()
             || final_view
                 .iter()
@@ -6043,8 +6131,7 @@ impl ContextAssembler {
                     slot.origin == PressureOrigin::Anchor
                         && slot.message.text.contains(mission_texts[0].as_str())
                 }))
-            || (history_users.len() >= mission_texts.len()
-                && history_users[history_users.len() - mission_texts.len()..] == mission_texts[..]);
+            || history_carries_mission;
         if pressure_changed || !represented {
             if !represented {
                 // Budget on the REDUCED view (anchor excluded, banner
@@ -6087,7 +6174,8 @@ impl ContextAssembler {
                 let mut budget = half_budget;
                 let mut tried_full = false;
                 for _attempt in 0..10 {
-                    let Some(block) = active_instruction_block(events, budget, "") else {
+                    let Some(block) = render_active_instruction(events, &mission_texts, budget, "")
+                    else {
                         if !tried_full && budget < full_budget {
                             budget = full_budget;
                             tried_full = true;
@@ -6511,6 +6599,7 @@ impl ContextAssembler {
     fn recall_slot(
         &mut self,
         events: &[Value],
+        history: &[PagerMessage],
         memory: &MemoryStore,
         projection: &Projection,
         keystone: &str,
@@ -6555,7 +6644,7 @@ impl ContextAssembler {
         }
         stats.computed = true;
         let result = self.compute_recall(
-            events, memory, projection, keystone, &query, budget, settings,
+            events, history, memory, projection, keystone, &query, budget, settings,
         );
         match result {
             Ok(outcome) => {
@@ -6629,6 +6718,7 @@ impl ContextAssembler {
     fn compute_recall(
         &mut self,
         events: &[Value],
+        history: &[PagerMessage],
         memory: &MemoryStore,
         projection: &Projection,
         keystone: &str,
@@ -6641,7 +6731,24 @@ impl ContextAssembler {
         // the count + boundary-`n` guard (extract_ledger is per-event), so the
         // composed entries equal a full extraction in every reachable state.
         let ledger_fetch = self.ledger_entries(settings.sid, events);
-        let ledger = ledger_fetch.entries;
+        // The query is deliberately excluded from O1 below. Keep that
+        // exclusion from promoting an already visible user message into
+        // system recall. Match the full text, never a capped ledger prefix.
+        let visible: std::collections::HashSet<_> = history
+            .iter()
+            .filter(|row| row.user_row && row.role == "user")
+            .map(|row| row.text.as_str())
+            .collect();
+        let visible_ids: std::collections::HashSet<_> = events
+            .iter()
+            .filter(|row| {
+                row.get("kind").and_then(Value::as_str) == Some("user")
+                    && visible.contains(pager::text_of(row))
+            })
+            .filter_map(|row| row.get("n").and_then(Value::as_u64))
+            .collect();
+        let mut ledger = ledger_fetch.entries;
+        ledger.retain(|entry| entry.kind != "user" || !visible_ids.contains(&entry.n));
         // D02: Python `_atom_entries` swallows a memory-store read error and
         // returns []; the ledger recall STILL runs and can render. Never abort
         // the injector here.
@@ -8861,16 +8968,16 @@ mod tests {
         let block = recall_slot_text(&projection)
             .expect("Python recalls the atom: tools/system are not part of the O1 context corpus");
         assert!(block.contains("infra/docker-compose.yml"), "{block}");
-        // Two direct hits: the note atom AND the ledger artifact extracted from
-        // the user text (`_ARTIFACT_RE`). Both are prefix-echoed only under the
-        // old corpus, so the old behavior rendered NOTHING here.
+        // The note remains a direct hit. The artifact from the visible
+        // question must not echo the question back as a system memory.
         assert!(
             block.contains(
                 "- [user] [semantic] infra/docker-compose.yml config docker compose path"
             ),
             "{block}"
         );
-        assert_eq!(stats.recall.item_count, 2, "{block}");
+        assert!(!block.contains("[event:"), "{block}");
+        assert_eq!(stats.recall.item_count, 1, "{block}");
     }
 
     #[test]
@@ -10897,12 +11004,13 @@ mod tests {
         // query must read non-resident pages and hit the corruption.
         let corrupt = vec![0xAB_u8; 16 * 1024 * 1024];
         std::fs::write(memory.namespace().database.clone(), corrupt).unwrap();
-        // A user-origin decision marker (the last user text is a SUBSTRING of
-        // the recall query, so its dialogue message is O1-filtered; the ledger
-        // doc survives and is the ONLY recall source).
+        // The decision predates the fold. Its ledger entry is the only
+        // remaining source for the answer to the new question.
         let events = vec![
             json!({"n": 1, "kind": "objective", "text": "keep the fold stable"}),
             json!({"n": 2, "kind": "user", "text": "decided to use port 8080 for the staging deploy"}),
+            json!({"n": 3, "kind": "episode", "start": 2, "end": 3, "text": "earlier work"}),
+            json!({"n": 4, "kind": "user", "text": "Which staging deploy port did we decide to use?"}),
         ];
         let mut assembler = ContextAssembler::new();
         let (projection, stats) = assemble_custom(
@@ -14067,11 +14175,9 @@ mod tests {
             s2.h130.total_messages as u64,
             reports[1]["total_messages"].as_u64().unwrap() + seat_messages as u64 + active2
         );
-        // L1: the ratio is DILUTED by the hoisted seats — the denominator is
-        // the whole view (including the two seats and, when seated, the
-        // trailing active-instruction block), so Rust reports 0.693
-        // where the pre-active-seat Rust view reported 0.779 and the
-        // oracle 0.777. Documented in the F4d h130 bullet.
+        // The two hoisted seats count in the denominator. The answered
+        // instruction is already in history, so it has no second seat.
+        assert_eq!(active2, 0);
         let rust_total_chars: usize = p2
             .messages()
             .iter()
@@ -14088,8 +14194,8 @@ mod tests {
             "ratio = stable chars / ALL view chars"
         );
         assert_eq!(
-            s2.h130.prefix_ratio, 0.693,
-            "the documented Rust-side ratio (+{seat_messages} seats/+{seat_chars} chars, +active seat chars in the denominator)"
+            s2.h130.prefix_ratio, 0.779,
+            "stable ratio with +{seat_messages} seats/+{seat_chars} chars"
         );
         assert_ne!(
             s2.h130.prefix_ratio,
@@ -18239,6 +18345,21 @@ mod tests {
         events.insert(9, json!({"kind":"objective","text":"Design a cover"}));
         let block = active_instruction_block(&events, 4096, "").unwrap();
         assert!(!block.contains("OAK"));
+        let mut linked = vec![
+            json!({"kind":"turn_start"}),
+            json!({"kind":"user","text":"ABC"}),
+            json!({"kind":"turn_start"}),
+            json!({"kind":"user","text":"Prepare the report."}),
+            json!({"kind":"turn_start"}),
+            json!({"kind":"user","text":"Continue!!!!"}),
+        ];
+        let full = active_instruction_block(&linked, 4096, "").unwrap();
+        assert!(full.contains("\"ABC\""));
+        linked.push(json!({"kind":"turn_start","continued_from_turn":"old"}));
+        assert_eq!(
+            active_instruction_block(&linked, full.len(), ""),
+            Some(full)
+        );
     }
 
     #[test]
@@ -18309,6 +18430,68 @@ mod tests {
             );
             assert!(stats.pressure.final_tokens < stats.pressure.before_tokens);
         }
+    }
+
+    #[test]
+    fn answered_user_message_is_not_replayed_as_new_input_or_system_recall() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let request = "Please remember catalog label MARIGOLD-74 for the project.";
+        let mut events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","turn_id":"t1","text":"Prepare the museum catalog."}),
+            json!({"n":2,"kind":"turn_end","turn_id":"t1","reason":"done"}),
+            json!({"n":3,"kind":"turn_start","turn_id":"t2"}),
+            json!({"n":4,"kind":"user","turn_id":"t2","text":request}),
+        ];
+        let mut assembler = ContextAssembler::new();
+        let (first, _) = assemble_with(&mut assembler, &events, &memory, None, "t2");
+        assert!(first.active_instruction().is_some());
+        events
+            .push(json!({"n":5,"kind":"assistant","turn_id":"t2","text":"I recorded the label."}));
+        for turn in ["t2", "t3", "t4"] {
+            if turn != "t2" {
+                let n = events.len();
+                events.push(json!({"n":n,"kind":"turn_start","turn_id":turn,"continue_turn":true}));
+            }
+            let (projection, _) = assemble_with(&mut assembler, &events, &memory, None, turn);
+            assert!(
+                projection.active_instruction().is_none(),
+                "{turn}: stale user tail"
+            );
+            let messages = projection.messages();
+            let copies: Vec<_> = messages
+                .iter()
+                .filter(|row| row.text.contains("MARIGOLD-74"))
+                .collect();
+            assert_eq!(copies.len(), 1, "{turn}: {copies:?}");
+            assert_eq!(copies[0].role, "user");
+            assert_eq!(copies[0].text, request);
+            events.push(
+                json!({"n":events.len(),"kind":"turn_end","turn_id":turn,"reason":"cancelled"}),
+            );
+        }
+        let n = events.len();
+        events.push(json!({"n":n,"kind":"episode","start":0,"end":3,"text":"Initial planning."}));
+        let (partial, _) = assemble_with(&mut assembler, &events, &memory, None, "t4");
+        let view = partial.messages();
+        let quote = view
+            .iter()
+            .position(|row| row.text.contains("\"Prepare the museum catalog.\""))
+            .unwrap();
+        let latest = view.iter().position(|row| row.text == request).unwrap();
+        assert!(quote < latest && partial.active_instruction().is_none());
+        let n = events.len();
+        events.push(
+            json!({"n":n,"kind":"episode","start":3,"end":n,"text":"The catalog is underway."}),
+        );
+        events.push(json!({"n":n+1,"kind":"turn_start","turn_id":"t5","continue_turn":true}));
+        let (folded, _) = assemble_with(&mut assembler, &events, &memory, None, "t5");
+        assert!(folded.active_instruction().unwrap().text.contains(request));
     }
 
     #[test]

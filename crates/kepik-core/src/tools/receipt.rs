@@ -437,7 +437,7 @@ impl ReceiptLedger {
     pub fn recover_call(&self, call: &ToolCallEnvelope) -> io::Result<DurableCallState> {
         let events = {
             let mut journal = self.journal.lock().expect("journal lock poisoned");
-            journal.refresh()?;
+            journal.refresh_for_receipt()?;
             journal.read_all()?
         };
         let fingerprint = call.fingerprint();
