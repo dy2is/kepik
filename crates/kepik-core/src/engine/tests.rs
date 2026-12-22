@@ -2855,45 +2855,65 @@ async fn responses_retries_only_the_replan_after_confirmed_skips() {
 
 #[tokio::test]
 async fn resumed_plan_reminder_reaches_request_without_leaking_to_new_prompt() {
-    let provider =
-        ScriptedProvider::start(vec![answer("First reply."), answer("Second reply.")]).await;
-    let mut h = Harness::new(&provider);
-    h.engine.session_skills = Some(crate::SkillCatalog::default());
-    let journal = &mut h.engine.journal;
-    journal
-        .emit("turn_start", json!({"turn_id":"old"}))
-        .unwrap();
-    journal
-        .emit("user", json!({"turn_id":"old","text":"Inspect."}))
-        .unwrap();
-    journal
-        .emit(
-            "todo",
-            json!({"turn_id":"old","items":[{"id":"s1","text":"Review","status":"active"}]}),
-        )
-        .unwrap();
-    for i in 0..5 {
+    // A linked turn at the threshold must start without a reminder.
+    // Carrying four steps must still trigger one after a new observation.
+    for age in [4, 5] {
+        let provider = ScriptedProvider::start(vec![
+            Response::sse(tool_stream(
+                vec![tool("fresh", "read", json!({"path":"entry.txt"}))],
+                "tool_calls",
+                true,
+            )),
+            answer("First reply."),
+            answer("Second reply."),
+        ])
+        .await;
+        let mut h = Harness::new(&provider);
+        std::fs::write(h.workspace.path().join("entry.txt"), "New entry").unwrap();
+        h.engine.session_skills = Some(crate::SkillCatalog::default());
+        let journal = &mut h.engine.journal;
+        journal
+            .emit("turn_start", json!({"turn_id":"old"}))
+            .unwrap();
+        journal
+            .emit("user", json!({"turn_id":"old","text":"Inspect."}))
+            .unwrap();
         journal
             .emit(
-                "provider_done",
-                json!({"turn_id":"old","request_id":format!("r{i}")}),
+                "todo",
+                json!({"turn_id":"old","items":[{"id":"s1","text":"Review","status":"active"}]}),
             )
             .unwrap();
+        for i in 0..age {
+            journal
+                .emit(
+                    "provider_done",
+                    json!({"turn_id":"old","request_id":format!("r{i}")}),
+                )
+                .unwrap();
+        }
+        journal
+            .emit("turn_end", json!({"turn_id":"old","reason":"interrupted"}))
+            .unwrap();
+        h.engine
+            .continue_events_cancellable("old", &TurnCancellation::default(), |_| {})
+            .await
+            .unwrap();
+        h.engine.chat("Different objective.").await.unwrap();
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 3);
+        let resumed = requests[0].to_string();
+        assert!(!resumed.contains("Continue the existing objective"));
+        assert!(!resumed.contains("Plan unchanged"));
+        assert!(resumed.contains("Inspect."));
+        assert_eq!(
+            requests[1]
+                .to_string()
+                .contains("Plan unchanged for 5 steps"),
+            age == 4
+        );
+        assert!(!requests[2].to_string().contains("Plan unchanged"));
     }
-    journal
-        .emit("turn_end", json!({"turn_id":"old","reason":"interrupted"}))
-        .unwrap();
-    h.engine
-        .continue_events_cancellable("old", &TurnCancellation::default(), |_| {})
-        .await
-        .unwrap();
-    h.engine.chat("Different objective.").await.unwrap();
-    let requests = provider.finish().await;
-    assert_eq!(requests.len(), 2);
-    let resumed = requests[0].to_string();
-    assert!(resumed.contains("Continue the existing objective"));
-    assert!(resumed.contains("Plan unchanged for 5 steps"));
-    assert!(!requests[1].to_string().contains("Plan unchanged"));
 }
 
 #[tokio::test]

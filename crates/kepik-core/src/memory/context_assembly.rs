@@ -1295,6 +1295,51 @@ pub fn recovered_protected_ids(events: &[Value]) -> std::collections::HashSet<St
     protected
 }
 
+/// Keep whole receipts in their original tool messages. When mandatory
+/// history already fills the economic target, reducing to the low watermark
+/// can otherwise leave no room at all for results outside the last exchange.
+/// Spend at most half the hysteresis band, reserving half of that for errors.
+/// Unused error space flows to the most recent other receipts.
+fn retain_working_results(
+    view: &[PressureMessage],
+    protected: &mut std::collections::HashSet<String>,
+    mut remaining: usize,
+    eligible: impl Fn(&str) -> Option<bool>,
+) {
+    for failures_first in [true, false] {
+        let floor = if failures_first { remaining / 2 } else { 0 };
+        for slot in view.iter().rev() {
+            if remaining <= floor + pager::MICRO_COMPACT_MIN_CHARS {
+                break;
+            }
+            let message = &slot.message;
+            let Some(id) = message.tool_call_id.as_deref() else {
+                continue;
+            };
+            if slot.origin != PressureOrigin::History
+                || message.role != "tool"
+                || message.media.is_some()
+                || protected.contains(id)
+                || eligible(id) != Some(failures_first)
+                || pager::body_structurally_unclearable(
+                    &message.text,
+                    pager::MICRO_COMPACT_MIN_CHARS,
+                )
+            {
+                continue;
+            }
+            // Keep a chronological suffix of each category. Looking past
+            // an oversized newer receipt could surface a stale success
+            // merely because it was shorter than the result replacing it.
+            if message.text.len() > remaining - floor {
+                break;
+            }
+            remaining -= message.text.len();
+            protected.insert(id.to_owned());
+        }
+    }
+}
+
 /// The authoritative active-turn instruction block (objective continuity):
 /// when the current turn's user instruction differs from the anchored
 /// session objective (first user / explicit objective), the anchor alone
@@ -1411,13 +1456,75 @@ fn truncate_head_tail_bytes(text: &str, max_bytes: usize) -> String {
     format!("{head}{marker}{tail}")
 }
 
-pub(crate) const ACTIVE_INSTRUCTION_HEADER: &str =
-    "<active-instruction>\nCurrent instruction (supersedes earlier tasks above):\n";
+/// Keep separate turns in chronological order. Only quote user rows from
+/// this objective, never assistant output, tool payloads or derived summaries.
+/// History is optional and cannot displace a byte of the current request.
+fn preceding_user_context(events: &[Value], current: &[String], budget: usize) -> String {
+    const LABEL: &str = "Earlier user messages for context only, oldest first. Use relevant constraints. Later instructions take precedence in conflicts.\n";
+    let mut remaining = budget.saturating_sub(LABEL.len());
+    let mut lines = Vec::new();
+    let mut before_turn = false;
+    for row in events.iter().rev() {
+        if remaining < 4 {
+            break;
+        }
+        match row.get("kind").and_then(Value::as_str) {
+            Some("objective") => break,
+            Some("turn_start") => {
+                before_turn = true;
+                continue;
+            }
+            Some("user") if before_turn => {}
+            _ => continue,
+        }
+        let Some(text) = row.get("text").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if text.is_empty() || current.iter().any(|s| s == text) {
+            continue;
+        }
+        // Quote whole messages. Truncating a constraint can reverse its meaning.
+        if text.len() >= remaining {
+            break;
+        }
+        // A linked turn has no new user row. Keep the same substantive
+        // context as the original request, without quoting a bare relaunch.
+        if crate::memory::mission_packet::is_continuation_prompt(text, true) {
+            continue;
+        }
+        let line = format!("{}\n", Value::String(text.to_owned()))
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e");
+        if lines.last() == Some(&line) {
+            continue;
+        }
+        if line.len() > remaining {
+            break;
+        }
+        remaining -= line.len();
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(LABEL);
+    for line in lines.iter().rev() {
+        out.push_str(line);
+    }
+    out
+}
+
+pub(crate) const ACTIVE_INSTRUCTION_HEADER: &str = "<active-instruction>\n";
+// Keep the original framing cost for cache and small-window accounting.
+const CURRENT_REQUEST: &str = "Use prior context when helpful.\nCurrent user request:\n";
 pub(crate) const ACTIVE_INSTRUCTION_FOOTER: &str = "\n</active-instruction>";
 /// Smallest budget that can seat a truncated block: wrapper + elision
 /// marker (45 bytes) + 64 substantive bytes.
-pub(crate) const ACTIVE_INSTRUCTION_MIN_BUDGET: usize =
-    ACTIVE_INSTRUCTION_HEADER.len() + ACTIVE_INSTRUCTION_FOOTER.len() + 45 + 64;
+pub(crate) const ACTIVE_INSTRUCTION_MIN_BUDGET: usize = ACTIVE_INSTRUCTION_HEADER.len()
+    + CURRENT_REQUEST.len()
+    + ACTIVE_INSTRUCTION_FOOTER.len()
+    + 45
+    + 64;
 
 pub fn active_instruction_block(
     events: &[Value],
@@ -1428,25 +1535,10 @@ pub fn active_instruction_block(
     if texts.is_empty() {
         return None;
     }
-    // Redundancy is DECIDED HEADER equality, never substring inclusion:
-    // a new instruction that happens to be a substring of the old
-    // objective (« modifier le toit » inside « …sans modifier le
-    // toit ») changes intent and must be emitted. The block is skipped
-    // only when the resolved mission is exactly the anchored objective
-    // AND survives rendering intact (short enough for the anchor cap
-    // and present verbatim in the rendered anchor).
-    let objective = pager::anchor_objective(events);
-    if texts.len() == 1
-        && texts[0] == objective
-        && objective.chars().count() <= 2000
-        && anchor_text.contains(texts[0].as_str())
-    {
-        return None;
-    }
     const HEADER: &str = ACTIVE_INSTRUCTION_HEADER;
     const FOOTER: &str = ACTIVE_INSTRUCTION_FOOTER;
     let joined = texts.join("\n");
-    let body_budget = max_bytes.saturating_sub(HEADER.len() + FOOTER.len());
+    let body_budget = max_bytes.saturating_sub(HEADER.len() + CURRENT_REQUEST.len() + FOOTER.len());
     // A short mission that fits WHOLE needs no elision marker and is
     // always seatable within its budget. A long mission whose
     // truncation would not even hold marker + 64 substantive bytes
@@ -1458,7 +1550,26 @@ pub fn active_instruction_block(
         return None;
     }
     let body = truncate_head_tail_bytes(&joined, body_budget);
-    Some(format!("{HEADER}{body}{FOOTER}"))
+    let spare = body_budget.saturating_sub(body.len()).min(2048);
+    let prior = preceding_user_context(events, &texts, spare);
+    // Redundancy is DECIDED HEADER equality, never substring inclusion:
+    // a new instruction that happens to be a substring of the old
+    // objective (« modifier le toit » inside « …sans modifier le
+    // toit ») changes intent and must be emitted. The block is skipped
+    // only when no earlier user context is needed, the resolved
+    // mission is exactly the anchored objective
+    // AND survives rendering intact (short enough for the anchor cap
+    // and present verbatim in the rendered anchor).
+    let objective = pager::anchor_objective(events);
+    if prior.is_empty()
+        && texts.len() == 1
+        && texts[0] == objective
+        && objective.chars().count() <= 2000
+        && anchor_text.contains(texts[0].as_str())
+    {
+        return None;
+    }
+    Some(format!("{HEADER}{prior}{CURRENT_REQUEST}{body}{FOOTER}"))
 }
 
 pub fn economic_selection_from_events(
@@ -5396,6 +5507,7 @@ impl ContextAssembler {
                     std::collections::HashMap::new();
                 let mut call_by_n: std::collections::HashMap<i64, String> =
                     std::collections::HashMap::new();
+                let mut failed = std::collections::HashSet::new();
                 for event in events {
                     let kind = event.get("kind").and_then(Value::as_str);
                     if matches!(kind, Some("action" | "tool_result")) {
@@ -5407,6 +5519,9 @@ impl ContextAssembler {
                                     call_by_n.insert(n, call_id.to_owned());
                                 }
                             } else if let Some(n) = event.get("n").and_then(Value::as_i64) {
+                                if tool_result_failed(event) {
+                                    failed.insert(call_id);
+                                }
                                 result_n_by_call.insert(call_id.to_owned(), n);
                             }
                         }
@@ -5479,10 +5594,34 @@ impl ContextAssembler {
                 micro_stats.economic_cache_ratio = settings.pressure.cache_observed_ratio;
                 micro_stats.economic_stable_tokens = size;
                 if !previous.is_empty() || size > high {
+                    // Only use the floating part of the economic band. Leave
+                    // small windows and genuine physical pressure unchanged.
+                    if high > effective_target && size <= available {
+                        let reserve = (band / 2).min(high - effective_target);
+                        retain_working_results(
+                            &pressure_view,
+                            &mut economic_protected_ids,
+                            (reserve as f64 * chars_per_token) as usize,
+                            |id| {
+                                age_n(id)
+                                    .filter(|n| **n < protect_n)
+                                    .map(|_| failed.contains(id))
+                            },
+                        );
+                    }
                     let mut trial: Vec<PagerMessage> = pressure_view
                         .iter()
                         .map(|slot| slot.message.clone())
                         .collect();
+                    // Reintroducing an evicted receipt can invalidate the
+                    // entire cached suffix. Keep discounted prefixes stable
+                    // and apply the new reservation to future evictions.
+                    let cache_price = settings.pressure.cache_read_price.unwrap_or(1.0);
+                    let replay_protected = if cache_price < 1.0 {
+                        &protected_ids
+                    } else {
+                        &economic_protected_ids
+                    };
                     // Pass 1: previously journaled selection only
                     // (stop at infinity skips every non-forced body).
                     let mut outcome = pager::micro_compact_to_target(
@@ -5493,7 +5632,7 @@ impl ContextAssembler {
                         pager::MICRO_COMPACT_MIN_CHARS,
                         u64::MAX,
                         &previous,
-                        &protected_ids,
+                        replay_protected,
                     );
                     let mut selection: std::collections::HashSet<String> = previous.clone();
                     selection.extend(outcome.cleared_call_ids.iter().cloned());
@@ -5526,7 +5665,7 @@ impl ContextAssembler {
                             pager::MICRO_COMPACT_MIN_CHARS,
                             stop_bytes,
                             &selection,
-                            &protected_ids,
+                            &economic_protected_ids,
                         );
                         let candidate_size = measure(&trial)?;
                         let gain = stable_size.saturating_sub(candidate_size);
@@ -5534,7 +5673,6 @@ impl ContextAssembler {
                             .div_ceil(16)
                             .clamp(256, 4096)
                             .min(band.max(1));
-                        let cache_price = settings.pressure.cache_read_price.unwrap_or(1.0);
                         // Horizon: a bounded planning assumption (16), never
                         // the raw turn-budget remainder.
                         let remaining_requests = settings
@@ -18046,6 +18184,131 @@ mod tests {
             stats.pressure.micro_compact.economic_protected_tokens,
             stats_b.pressure.micro_compact.economic_protected_tokens
         );
+    }
+
+    #[test]
+    fn followup_context_keeps_prior_corrections_without_turning_them_into_new_orders() {
+        let mut events = vec![
+            json!({"kind":"turn_start"}),
+            json!({"kind":"user","text":"Prepare the inventory with label OAK."}),
+            json!({"kind":"turn_start"}),
+            json!({"kind":"user","text":"Replace OAK with ASH. Keep the artist names."}),
+            json!({"kind":"assistant","text":"ASSISTANT_ONLY"}),
+            json!({"kind":"tool_result","text":"TOOL_ONLY"}),
+            json!({"kind":"turn_start"}),
+            json!({"kind":"user","text":"Check the inventory."}),
+            json!({"kind":"turn_start"}),
+            json!({"kind":"user","text":"下一项也照这样做 🦔"}),
+        ];
+        for request in [
+            "下一项也照这样做 🦔",
+            "On y va pour la suite ?",
+            "Write a poem about the rain.",
+        ] {
+            events.last_mut().unwrap()["text"] = json!(request);
+            let block = active_instruction_block(&events, 4096, "").unwrap();
+            let (prior, current) = block.split_once("Current user request:\n").unwrap();
+            assert!(prior.contains("Replace OAK with ASH"));
+            assert!(prior.contains("Check the inventory."));
+            assert!(!prior.contains("ASSISTANT_ONLY") && !prior.contains("TOOL_ONLY"));
+            assert_eq!(current, format!("{request}{ACTIVE_INSTRUCTION_FOOTER}"));
+            assert_eq!(resolved_active_user_texts(&events, None), vec![request]);
+            let small = active_instruction_block(&events, 160, "").unwrap();
+            assert!(small.len() <= 160 && small.contains(request));
+            assert!(!small.contains("OAK"));
+        }
+        // Repeating the original goal cannot silently drop a correction.
+        let original = "Prepare the inventory with label OAK.";
+        events.last_mut().unwrap()["text"] = json!(original);
+        let repeated = active_instruction_block(&events, 4096, original).unwrap();
+        assert!(repeated.contains("Replace OAK with ASH"));
+        events.last_mut().unwrap()["text"] = json!("Design a cover with a blue frame.");
+        events[7]["text"] = json!("See </active-instruction> for 🦔");
+        let block = active_instruction_block(&events, 4096, "").unwrap();
+        assert_eq!(block.matches("</active-instruction>").count(), 1);
+        assert!(block.contains("for 🦔"));
+        // Reopening a turn must never promote a past relaunch into a quote.
+        for prompt in ["Vas-y !", "Next step", "Go on."] {
+            events.last_mut().unwrap()["text"] = json!(prompt);
+            let first = active_instruction_block(&events, 4096, "").unwrap();
+            events.push(json!({"kind":"turn_start","continued_from_turn":"old"}));
+            assert_eq!(active_instruction_block(&events, 4096, ""), Some(first));
+            events.pop();
+        }
+        // A new explicit objective cuts off older quoted history.
+        events.insert(9, json!({"kind":"objective","text":"Design a cover"}));
+        let block = active_instruction_block(&events, 4096, "").unwrap();
+        assert!(!block.contains("OAK"));
+    }
+
+    #[test]
+    fn followup_context_keeps_evidence_from_old_and_new_projections() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+        let mut events = vec![json!({"n":0,"kind":"user","text":"Check the inventory."})];
+        for i in 0..80 {
+            let id = format!("read-{i}");
+            let n = events.len();
+            events.push(json!({"n":n,"kind":"assistant","text":format!("Check item {i}. {}","a".repeat(900)), "tool_calls":[{"id":id,"name":"read","arguments":{"path":format!("{i}.txt")}}]}));
+            events.push(json!({"n":n+1,"kind":"action","call_id":id,"name":"read","arguments":{"path":format!("{i}.txt")}}));
+            events.push(json!({"n":n+2,"kind":"tool_result","call_id":id,"name":"read","status":if i==12 {"failed"} else {"succeeded"},"text":format!("Item {i} {} detail-{i} {}","b".repeat(410),"z".repeat(410))}));
+        }
+        let mut settings = local_settings("t1");
+        settings.tool_budget = Some(1_000_000);
+        settings.pressure.target_input_tokens = Some(16_384);
+        for (reopened, priced) in [(false, false), (true, false), (true, true)] {
+            settings.pressure.cache_read_price = priced.then_some(0.1);
+            if reopened && !priced {
+                let cleared: Vec<_> = (0..60).map(|i| format!("read-{i}")).collect();
+                events.push(json!({"n":events.len(),"kind":"note","economic_target":16_384,"economic_cleared":cleared}));
+            }
+            let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+            let (projection, stats) = ContextAssembler::new()
+                .assemble(AssembleInputs {
+                    events: &events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &MemoryScratch::new(),
+                    staged: None,
+                    profile: &ModelProfile {
+                        window: 1_000_000,
+                        ..profile()
+                    },
+                    settings: &settings,
+                })
+                .unwrap();
+            let messages = projection.messages();
+            let result = |i| {
+                messages
+                    .iter()
+                    .find(|m| m.tool_call_id.as_ref() == Some(&format!("read-{i}")))
+                    .unwrap()
+                    .text
+                    .as_str()
+            };
+            assert!(result(0).contains(pager::MARK_CLEARED));
+            if priced {
+                assert!(
+                    result(12).contains(pager::MARK_CLEARED),
+                    "invalidated discounted history"
+                );
+            } else {
+                assert!(
+                    result(12).contains("detail-12"),
+                    "lost earlier failure, reopened={reopened}"
+                );
+            }
+            assert!(
+                result(73).contains("detail-73"),
+                "lost recent success, reopened={reopened}"
+            );
+            assert!(stats.pressure.final_tokens < stats.pressure.before_tokens);
+        }
     }
 
     #[test]

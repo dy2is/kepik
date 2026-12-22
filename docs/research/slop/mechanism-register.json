@@ -190,7 +190,7 @@
     {
       "id": "engine.tool_feedback",
       "owner": "kepik-core",
-      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. Independently request a visible update after four silent tool batches and each doubling. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row. Track actual command runs by digest across edits for advice only. A change in the timeout or output does not imply a new command. Rebuild advisory observations from at most 128 linked receipts and 2048 journal events at resume. Cite historical receipts using engine-owned categories. Keep the active task visible under plan compression.",
+      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. Independently request a visible update after four silent tool batches and each doubling. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row. Track actual command runs by digest across edits for advice only. A change in the timeout or output does not imply a new command. Rebuild advisory observations from at most 128 linked receipts and 2048 journal events at resume. On Play, restore observations and plan age internally without adding a prompt, receipt list or plan reminder to the first request. Cite historical receipts using engine-owned categories during open-turn recovery. Keep the active task visible under plan compression.",
       "paths": [
         "crates/kepik-core/src/engine/no_progress.rs",
         "crates/kepik-core/src/engine.rs",
@@ -198,6 +198,7 @@
         "crates/kepik-core/src/memory/slate_legacy.rs"
       ],
       "tests": [
+        "engine::tests::continuity::play_retries_quota_errors_without_adding_instructions_or_replaying_tools",
         "engine::tests::continuity::resume_reuses_matching_receipts_and_forgets_changed_observations",
         "engine::tests::continuity::open_turn_recovers_receipts_without_exposing_raw_data_in_the_hint",
         "memory::context_assembly::tests::native_plan_keeps_late_active_step_when_next_and_tasks_collapse",
@@ -207,7 +208,7 @@
         "engine::tests::continuations::long_silent_continuation_retries_once_preserves_all_calls_and_stops_on_quota",
         "engine::no_progress::tests::command_advice_counts_actual_runs_across_edits_without_blocking_them"
       ],
-      "negative_control": "engine::no_progress::tests::masked_failed_changed_and_resteered_reads_do_not_count_as_repeats A skipped call or idempotent replay must not increment the count. Two siblings count as a single batch.",
+      "negative_control": "engine::no_progress::tests::masked_failed_changed_and_resteered_reads_do_not_count_as_repeats Inject a Play-only hint and the quota replay test must reject the changed request. A skipped call or idempotent replay must not increment the count. Two siblings count as a single batch.",
       "cost": "S",
       "removal_condition": "Remove when provider-native tool feedback covers silent batches and repeated observations without restricting legitimate rechecks."
     },
@@ -1126,7 +1127,7 @@
     {
       "id": "context.economic_target",
       "owner": "kepik-core",
-      "contract": "An operator-configured nominal working-input target (KEPIK_CONTEXT_TARGET_INPUT_TOKENS, default 65536 active, 0 disables) progressively reduces serialized history for every model and provider, independently of the physical model window. The effective trigger adapts upward with the incompressible protected working set (system/tools socle, recent work, enriched results, just-recovered scratch bodies), so useful context is never hard-blocked below the physical window. Extensions require a minimum marginal gain and positive cache economics (effective read price blended from the observed reuse rate over the last 16 comparable requests); the journaled selection reapplies with hysteresis between the adaptive high/low band. No LLM summarization of tool outputs; conversation-level compaction remains the physical-pressure path near the real window. The physical degradation ladder and retention derivation stay keyed to the real window; economic protections yield only on genuine overflow, counted in telemetry. Cumulative observed usage is journal-derived (per-dimension presence, partial-coverage flags incl. cancelled engaged reviews) and rendered in the volatile budget line without blocking; every economic decision is journaled in provider_done. Cache estimates segment by the current route identity (model, protocol, opaque endpoint fingerprint journaled on provider_done; legacy rows without route identity are unattributable); a journal without a fold span reports no_eligible_results with nominal thresholds and the observed stable size.",
+      "contract": "An operator-configured nominal working-input target (KEPIK_CONTEXT_TARGET_INPUT_TOKENS, default 65536 active, 0 disables) progressively reduces serialized history for every model and provider, independently of the physical model window. The effective trigger adapts upward with the incompressible protected working set (system/tools socle, recent work, enriched results, just-recovered scratch bodies), so useful context is never hard-blocked below the physical window. Extensions require a minimum marginal gain and positive cache economics (effective read price blended from the observed reuse rate over the last 16 comparable requests); the journaled selection reapplies with hysteresis between the adaptive high/low band. When the physical window fits and the target floats, protect recent whole results within half the adjustment band, reserving part for failures. Respect already discounted evictions. Record pre-adapter counts and text sizes without payloads. No LLM summarization of tool outputs; conversation-level compaction remains the physical-pressure path near the real window. The physical degradation ladder and retention derivation stay keyed to the real window; economic protections yield only on genuine overflow, counted in telemetry. Cumulative observed usage is journal-derived (per-dimension presence, partial-coverage flags incl. cancelled engaged reviews) and rendered in the volatile budget line without blocking; every economic decision is journaled in provider_done. Cache estimates segment by the current route identity (model, protocol, opaque endpoint fingerprint journaled on provider_done; legacy rows without route identity are unattributable); a journal without a fold span reports no_eligible_results with nominal thresholds and the observed stable size.",
       "paths": [
         "crates/kepik-core/src/engine/context_pipeline.rs",
         "crates/kepik-core/src/memory/context_assembly.rs",
@@ -1153,6 +1154,8 @@
         "engine::tests_m8a::cancelled_engaged_review_journals_signal_and_marks_coverage_partial",
         "engine::tests_m8a::cancelled_during_review_backoff_after_unreadable_verdict_journals_signal",
         "memory::context_assembly::tests::economic_decision_without_span_is_no_eligible_results",
+        "memory::context_assembly::tests::followup_context_keeps_evidence_from_old_and_new_projections",
+        "provider::tests::projection_metrics_count_utf8_and_empty_results_without_content",
         "memory::context_assembly::tests::economic_protected_set_matches_pager_clearability"
       ],
       "negative_control": "memory::context_assembly::tests::economic_target_clears_old_bodies_and_keeps_recent_work (disabled arm: no eviction) and engine::tests_f6a3::economic_target_bounds_serialized_request_bodies_on_the_wire (disabled arm serialized bodies strictly larger, same request count)",
@@ -1183,7 +1186,7 @@
     {
       "id": "context.active_instruction",
       "owner": "kepik-core",
-      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is re-derived from the raw journal on every assembly and seated as the final message at IR role user (never promoted to system/developer), sized by the residual physical budget after the incompressible socle. It is present exactly when the resolved mission is not already fully represented in the rendered anchor. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated).",
+      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is re-derived from the raw journal on every assembly and seated as the final message at IR role user (never promoted to system/developer), sized by the residual physical budget after the incompressible socle. It is present when the rendered anchor cannot represent the resolved mission or when earlier user context fits. Quote whole earlier messages from the same objective in order using at most 2048 spare bytes after the current request. Exclude bare relaunches. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated).",
       "paths": [
         "crates/kepik-core/src/memory/context_assembly.rs",
         "crates/kepik-core/src/memory/context_engine.rs",
@@ -1192,6 +1195,7 @@
         "crates/kepik-core/src/provider/stateless.rs"
       ],
       "tests": [
+        "memory::context_assembly::tests::followup_context_keeps_prior_corrections_without_turning_them_into_new_orders",
         "memory::context_assembly::tests::active_instruction_supersedes_anchor_and_survives_folds",
         "memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role",
         "memory::context_assembly::tests::digest_keeps_latest_instruction_behind_transport_flood",

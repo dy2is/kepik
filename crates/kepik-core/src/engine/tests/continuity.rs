@@ -13,6 +13,89 @@ fn read_file(i: usize, file: usize) -> Response {
     ))
 }
 
+fn assert_play_history(request: &Value, evidence: &str) {
+    let messages = request["messages"].as_array().unwrap();
+    let body = request["messages"].to_string();
+    assert!(!body.contains("Continue the existing objective"));
+    assert!(!body.contains("Recent receipts (historical only)"));
+    let mut receipts = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "tool");
+    let (i, result) = receipts.next().unwrap();
+    assert!(result["content"].as_str().unwrap().contains(evidence));
+    assert_eq!(
+        messages[i - 1]["tool_calls"][0]["id"],
+        result["tool_call_id"]
+    );
+    assert!(receipts.next().is_none());
+}
+
+#[tokio::test]
+async fn play_retries_quota_errors_without_adding_instructions_or_replaying_tools() {
+    for spine in [false, true] {
+        let provider = ScriptedProvider::start(vec![
+            read_file(0, 0),
+            Response::http_error(402, "synthetic quota"),
+            Response::http_error(403, "synthetic quota"),
+            answer("Reviewed."),
+        ])
+        .await;
+        let mut h = Harness::new(&provider);
+        if spine {
+            enable_test_spine(&mut h);
+        }
+        std::fs::write(h.workspace.path().join("item-0.txt"), "Catalog item").unwrap();
+        assert!(h.engine.chat("Inspect the catalog.").await.is_err());
+        for denied in [true, false] {
+            let rows = h.events();
+            let id = rows
+                .last()
+                .unwrap()
+                .get("turn_id")
+                .unwrap()
+                .as_str()
+                .unwrap();
+            let outcome = h
+                .engine
+                .continue_events_cancellable(id, &TurnCancellation::default(), |event| {
+                    assert!(!matches!(event, EngineEvent::UserAccepted { .. }));
+                })
+                .await;
+            assert_eq!(outcome.is_err(), denied);
+        }
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 4);
+        let comparable = |request: &Value| {
+            assert_play_history(request, "Catalog item");
+            // Compare the entire request, except for the live counters of
+            // the new turn. Even other lines of work-state must be identical.
+            let mut normalized = request.clone();
+            for message in normalized["messages"].as_array_mut().unwrap() {
+                if let Some(text) = message["content"]
+                    .as_str()
+                    .filter(|s| s.starts_with("<work-state>"))
+                {
+                    message["content"] = json!(text
+                        .lines()
+                        .filter(|line| !line.starts_with("Current turn budget: "))
+                        .collect::<Vec<_>>()
+                        .join("\n"));
+                }
+            }
+            normalized
+        };
+        let original = comparable(&requests[1]);
+        for retry in &requests[2..] {
+            assert_eq!(comparable(retry), original);
+        }
+        let rows = h.events();
+        for kind in ["user", "action", "tool_result"] {
+            assert_eq!(rows.iter().filter(|e| e.kind() == Some(kind)).count(), 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn resume_reuses_matching_receipts_and_forgets_changed_observations() {
     for changed in [false, true] {
@@ -52,11 +135,7 @@ async fn resume_reuses_matching_receipts_and_forgets_changed_observations() {
             .unwrap();
         h.engine.chat("A separate objective").await.unwrap();
         let requests = provider.finish().await;
-        let resumed = requests[2]["messages"].to_string();
-        assert!(
-            resumed.contains(&format!("ev:{receipt} inspection")),
-            "missing historical pointer"
-        );
+        assert_play_history(&requests[2], "first version");
         let after = requests[3]["messages"].to_string();
         assert_eq!(
             after.contains(&format!("before resuming (ev:{receipt})")),
@@ -188,9 +267,7 @@ async fn explicit_continue_after_step_budget_reuses_the_receipt_without_dispatch
         .await
         .unwrap();
     let requests = provider.finish().await;
-    assert!(requests[1]["messages"]
-        .to_string()
-        .contains("Recent receipts (historical only)"));
+    assert_play_history(&requests[1], "Evidence");
     assert_eq!(
         h.events()
             .iter()

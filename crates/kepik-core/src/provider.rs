@@ -215,6 +215,33 @@ pub struct ProjectedRequest {
     pub cache_breakpoints: Vec<usize>,
 }
 
+impl ProjectedRequest {
+    /// Content-free UTF-8 sizes before adapter conversion. Message content
+    /// includes tool results, excluding the hoisted system, arguments and schemas.
+    pub(crate) fn projection_metrics(&self) -> Value {
+        let mut content_bytes = 0usize;
+        let mut tool_calls = 0usize;
+        let mut tool_results = 0usize;
+        let mut tool_result_bytes = 0usize;
+        for message in &self.messages {
+            content_bytes += message.content.len();
+            tool_calls += message.tool_calls.as_ref().map_or(0, Vec::len);
+            if message.role == "tool" {
+                tool_results += 1;
+                tool_result_bytes += message.content.len();
+            }
+        }
+        serde_json::json!({
+            "system_bytes": self.system.len(),
+            "messages": self.messages.len(),
+            "message_content_bytes": content_bytes,
+            "tool_calls": tool_calls,
+            "tool_results": tool_results,
+            "tool_result_bytes": tool_result_bytes,
+        })
+    }
+}
+
 /// Which wire layout a request used. A caller/test LABEL, never a wire field.
 /// `Legacy` is today's byte-exact path
 /// ([`ProviderClient::stream_chat_with_protocol_options`], the OFF/rollback
@@ -4277,6 +4304,46 @@ pub(crate) mod tests {
         ProviderProtocol::Gemini,
     ];
     const STAGED_INPUT_SENTINEL: &str = "sentinel-private-provider-payload";
+
+    #[test]
+    fn projection_metrics_count_utf8_and_empty_results_without_content() {
+        let request = ProjectedRequest {
+            system: "🦔".into(),
+            messages: vec![
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: "é".into(),
+                    tool_calls: Some(vec![ChatToolCall {
+                        id: "private".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({"path": STAGED_INPUT_SENTINEL}),
+                    }]),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    role: "tool".into(),
+                    content: STAGED_INPUT_SENTINEL.into(),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    role: "tool".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            request.projection_metrics(),
+            serde_json::json!({
+                "system_bytes": 4,
+                "messages": 3,
+                "message_content_bytes": 2 + STAGED_INPUT_SENTINEL.len(),
+                "tool_calls": 1,
+                "tool_results": 2,
+                "tool_result_bytes": STAGED_INPUT_SENTINEL.len(),
+            })
+        );
+    }
 
     #[test]
     fn route_fingerprint_distinguishes_path_and_port_not_credentials() {

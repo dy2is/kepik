@@ -2913,30 +2913,37 @@ impl Engine {
             .session_skills
             .as_ref()
             .map(|_| self.journal.plan_snapshot());
-        let mut resume_hint = {
+        let mut recovery_hint = None;
+        let manual_resume = {
             let rows = self.journal.evidence_events();
             let start = turn_start_n as usize;
-            // Crash recovery re-enters the original open turn. A manual
-            // continuation instead opens a new turn linked to its predecessor.
+            // Play starts a linked turn. Even that turn may already have
+            // results if interrupted readers finished before the parent.
+            let linked = rows
+                .get(start)
+                .and_then(|row| row.get("continued_from_turn"))
+                .and_then(Value::as_str);
             let recovered = rows
                 .get(start.saturating_add(1)..)
                 .is_some_and(|tail| tail.iter().any(|row| row.kind() == Some("tool_result")));
             let resume = if recovered {
                 Some((&rows[..], turn_id))
             } else {
-                rows.get(start)
-                    .and_then(|row| row.get("continued_from_turn"))
-                    .and_then(Value::as_str)
-                    .map(|id| (&rows[..start], id))
+                linked.map(|id| (&rows[..start], id))
             };
-            resume.map(|(history,previous)| {
-                    if let Some(plan) = &plan {
-                        no_progress.resume_plan(plan, history, previous);
-                    }
-                    let mut hint = String::from("Continue the existing objective from the last confirmed results. Reuse earlier evidence and completed work. Do not repeat actions or start replacement agents for resumed assignments. Check uncertain outcomes before acting.");
-                    no_progress.resume_observations(history, previous, &mut hint);
-                    hint
-                })
+            if let Some((history, previous)) = resume {
+                if let Some(plan) = &plan {
+                    no_progress.resume_plan(plan, history, previous);
+                }
+                // Restore detection of repeated work on both paths. Only
+                // recovery of an open turn needs a separate receipt summary.
+                let mut hint = String::new();
+                no_progress.resume_observations(history, previous, &mut hint);
+                if linked.is_none() && !hint.is_empty() {
+                    recovery_hint = Some(hint);
+                }
+            }
+            linked.is_some()
         };
         // The catalog is stable for this turn. Charge it once per assembled
         // request, including dynamically advertised tools.
@@ -3005,16 +3012,21 @@ impl Engine {
             if steering == SeamOutcome::Injected {
                 no_progress.reset_advice();
                 next_hint = None;
-                resume_hint = None;
+                recovery_hint = None;
             }
             let plan_age = plan
                 .as_ref()
                 .map_or(0, |p| no_progress.plan_age(p, iteration));
             let mut progress_hint = next_hint.take().or_else(|| {
+                // Play retries the conversation without adding a prompt.
+                // New work can trigger the usual guidance on later requests.
+                if manual_resume && iteration == 0 {
+                    return None;
+                }
                 (plan_age >= 5 && plan_age.is_multiple_of(5) && (plan_age / 5).is_power_of_two())
                     .then(|| format!("Plan unchanged for {plan_age} steps. Use existing results to distinguish verified work, open questions and blockers. Update the plan only if its state changed. Choose the next missing check or explain what prevents it."))
             });
-            if let Some(resume) = resume_hint.take() {
+            if let Some(resume) = recovery_hint.take() {
                 progress_hint = Some(match progress_hint {
                     Some(hint) => format!("{resume} {hint}"),
                     None => resume,
@@ -3220,9 +3232,13 @@ impl Engine {
                     "request_number": requests,
                     "model": self.model,
                 });
+                if let Some(view) = &prepared {
+                    request_fields["projection"] = view.projection.projection_metrics();
+                    request_fields["estimated_input_tokens"] =
+                        view.stats.pressure.final_tokens.into();
+                }
                 // P4 (note-ownership): additive capability stamp, present only
-                // when a store is attached, so store-less rows stay
-                // byte-identical for the dense kind-sequence corpus contract.
+                // when a store is attached.
                 // `recovery.rs` matches this row by kind (never by field set).
                 if let Some(view) = &iteration_view {
                     let stamp = match view {

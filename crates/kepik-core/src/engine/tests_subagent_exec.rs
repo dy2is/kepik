@@ -168,6 +168,11 @@ async fn play_continues_stopped_readers_in_place_without_a_user_message() {
     assert_eq!(seen, ["parent-sub-turn_old-1", "parent-sub-turn_old-2"]);
     let requests = provider.finish().await;
     assert_eq!(requests.len(), 3);
+    for request in &requests {
+        let messages = request["messages"].to_string();
+        assert!(!messages.contains("Continue the existing objective"));
+        assert!(!messages.contains("Recent receipts (historical only)"));
+    }
     for (i, id) in seen.iter().enumerate() {
         let child = Journal::open_existing(home.path(), id).unwrap();
         assert_eq!(
