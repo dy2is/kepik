@@ -1,8 +1,9 @@
 name: Public Windows update index
 on:
-  # GITHUB_TOKEN publications do not emit a second release workflow.
+  workflow_call:
+  # The signed release uses a separate workflow.
   workflow_run:
-    workflows: [Windows preview, Windows release]
+    workflows: [Windows release]
     types: [completed]
   release:
     types: [published, edited, unpublished, deleted]

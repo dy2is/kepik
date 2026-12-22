@@ -2,15 +2,6 @@ name: Windows preview
 on:
   push:
     branches: [main]
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - '.cargo/**'
-      - 'release/**'
-      - '!release/preview.txt'
-      - '.github/workflows/preview.yml'
 
 permissions:
   contents: read
@@ -26,8 +17,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  checks:
+    uses: ./.github/workflows/tests.yml
+
+  changes:
     if: github.repository == 'dy2is/kepik' && !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      product: ${{ steps.diff.outputs.product }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # Compare the entire push, including deletions and both sides of renames.
+          if [[ $BEFORE =~ ^0{40}$ ]]; then
+            BEFORE=$(git hash-object -w -t tree /dev/null)
+          fi
+          if git diff --quiet --no-renames "$BEFORE" "$GITHUB_SHA" -- \
+              crates/ Cargo.toml Cargo.lock rust-toolchain.toml .cargo/ release/ \
+              ':(exclude)release/preview.txt' .github/workflows/preview.yml; then
+            echo "product=false" >> "$GITHUB_OUTPUT"
+          else
+            [[ $? == 1 ]] || exit 1
+            echo "product=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
@@ -106,13 +130,14 @@ jobs:
             Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
             throw
           }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-preview
           path: ${{ runner.temp }}/preview/*
           if-no-files-found: error
           overwrite: true
-          retention-days: 2
+          retention-days: 7
           compression-level: 0
 
   verify:
@@ -129,7 +154,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: windows-preview
+          artifact-ids: ${{ needs.build.outputs.artifact_id || 'missing' }}
           path: preview
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -137,11 +162,10 @@ jobs:
           create-storage-record: false
 
   publish:
-    needs: verify
+    needs: [checks, build, verify]
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
     permissions:
-      actions: read
       attestations: read
       contents: write
     steps:
@@ -150,9 +174,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: windows-preview
+          artifact-ids: ${{ needs.build.outputs.artifact_id || 'missing' }}
           path: preview
       - name: Verify the attested files and publish a prerelease after workspace checks
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash release/Publish-WindowsPreview.sh
+
+  index:
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/update-index.yml

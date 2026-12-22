@@ -416,20 +416,25 @@ async fn detached_approval_waits_and_then_denies_with_an_explicit_timeout_receip
         "a pending approval must not mutate the workspace"
     );
 
-    // The deadline produces exactly one explicit timeout receipt.
+    // The broker response and daemon receipt may arrive in either order.
     let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
+    let events = loop {
         let events = journal_events(state.path(), &session_id);
-        if events.iter().any(|event| {
-            event.kind() == Some("approval_timeout")
-                && event.get("approval_id").and_then(Value::as_str) == Some(gate_id.as_str())
-        }) {
-            break;
+        let recorded = |kind: &str| {
+            events.iter().any(|event| {
+                event.kind() == Some(kind)
+                    && event.get("approval_id").and_then(Value::as_str) == Some(gate_id.as_str())
+            })
+        };
+        if recorded("approval_timeout") && recorded("approve_response") {
+            break events;
         }
-        assert!(Instant::now() < deadline, "timeout receipt never landed");
+        assert!(
+            Instant::now() < deadline,
+            "timeout receipt or response never landed"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let events = journal_events(state.path(), &session_id);
+    };
     let timeout_rows = events
         .iter()
         .filter(|event| event.kind() == Some("approval_timeout"))

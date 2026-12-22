@@ -3629,33 +3629,33 @@ impl Daemon {
         // the core broker emitted for the exact same timeout boundary — the
         // daemon still owns the explicit `approval_timeout` ("denied by
         // timeout") audit receipt.
-        let already_resolved = Journal::open_existing(&self.config.kepik_home, session_id)?
-            .read_all()?
-            .iter()
-            .any(|event| {
-                event.kind() == Some("approve_response")
-                    && event.get("approval_id").and_then(Value::as_str) == Some(gate_id)
-                    && event.get("decision").and_then(Value::as_str) != Some("orphaned")
-            });
-        if already_resolved {
-            return Ok(false);
-        }
-        let durable = Journal::open_existing(&self.config.kepik_home, session_id)
-            .and_then(|mut journal| {
-                journal.emit(
-                    "approval_timeout",
-                    json!({
-                        "approval_id": gate_id,
-                        "gate_id": gate_id,
-                        "call_id": gate.call_id,
-                        "session_id": session_id,
-                        "decision": "timeout",
-                        "reason": reason,
-                        "approval_timeout_s": timeout.as_secs(),
-                    }),
-                )
-            })
-            .is_ok();
+        let durable = match Journal::emit_if(
+            &self.config.kepik_home,
+            session_id,
+            "approval_timeout",
+            json!({
+                "approval_id": gate_id,
+                "gate_id": gate_id,
+                "call_id": gate.call_id,
+                "session_id": session_id,
+                "decision": "timeout",
+                "reason": reason,
+                "approval_timeout_s": timeout.as_secs(),
+            }),
+            |events| {
+                !events.iter().any(|event| {
+                    event.get("approval_id").and_then(Value::as_str) == Some(gate_id)
+                        && (event.kind() == Some("approval_timeout")
+                            || (event.kind() == Some("approve_response")
+                                && event.get("decision").and_then(Value::as_str)
+                                    != Some("orphaned")))
+                })
+            },
+        ) {
+            Ok(false) => return Ok(false),
+            Ok(true) => true,
+            Err(_) => false,
+        };
         let event_n = self.next_event_n(session_id);
         self.publish_live(WireEvent::live(
             session_id,

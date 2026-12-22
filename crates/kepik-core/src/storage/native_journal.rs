@@ -518,8 +518,8 @@ impl NativeJournal {
                 ));
             }
         }
-        let result = (|| {
-            let mut file = open_native_lock(&path)?;
+        let result: io::Result<NativeTurnLease> = (|| {
+            let file = open_native_lock(&path)?;
             #[cfg(all(test, target_os = "linux"))]
             w176_fixture::before_acquire(&file)?;
             file.try_lock_exclusive().map_err(|error| {
@@ -528,19 +528,6 @@ impl NativeJournal {
                     format!("native session turn lease is held: {error}"),
                 )
             })?;
-            // Recheck under the turn lock before recording the claim.
-            if !matches!(purpose, NativeTurnLeasePurpose::RestoreRecovery) {
-                self.require_no_restore_intent()?;
-            }
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            writeln!(
-                file,
-                "{{\"pid\":{},\"acquired_at\":{}}}",
-                std::process::id(),
-                unix_seconds()
-            )?;
-            file.sync_all()?;
             Ok(NativeTurnLease {
                 file,
                 path,
@@ -552,7 +539,23 @@ impl NativeJournal {
                 leases.remove(&registry_key);
             }
         }
-        result
+        // From acquisition onward every exit must explicitly unlock, even if a
+        // child inherited a duplicate descriptor before a failed admission.
+        let mut lease = result?;
+        if !matches!(purpose, NativeTurnLeasePurpose::RestoreRecovery) {
+            self.require_no_restore_intent()?;
+        }
+        let file = &mut lease.file;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        writeln!(
+            file,
+            "{{\"pid\":{},\"acquired_at\":{}}}",
+            std::process::id(),
+            unix_seconds()
+        )?;
+        file.sync_all()?;
+        Ok(lease)
     }
 
     fn append_locked(

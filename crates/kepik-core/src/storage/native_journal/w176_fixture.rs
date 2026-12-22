@@ -30,8 +30,9 @@ impl Claim {
 struct Handoff {
     claim: Claim,
     session: PathBuf,
-    // Array element drop order releases journal, checkpoint, then turn.
+    // Release journal, checkpoint, then turn.
     owner: Option<[File; 3]>,
+    inherited: Option<[File; 2]>,
     publish: bool,
     no_early_writes: bool,
     observed_owned_read: bool,
@@ -93,8 +94,14 @@ pub(super) fn before_acquire(waiter: &File) -> io::Result<()> {
         if handoff.publish {
             atomic_bytes(&intent, MARKER)?;
         }
-        // The ordinary acquisition immediately follows against the same file.
-        drop(owner);
+        // A parallel fork can keep either descriptor alive until exec. Model it
+        // through the final lock probe, even when running this test alone.
+        if matches!(handoff.claim, Claim::Turn) {
+            handoff.inherited = Some([held.try_clone()?, waiter.try_clone()?]);
+        }
+        for file in &owner {
+            FileExt::unlock(file)?;
+        }
         Ok(())
     })
 }
@@ -141,6 +148,7 @@ fn arm(session: &Path, claim: Claim, publish: bool) -> ClearHandoff {
             claim,
             session: session.to_path_buf(),
             owner: Some([journal, checkpoint, turn]),
+            inherited: None,
             publish,
             no_early_writes: true,
             observed_owned_read: false,

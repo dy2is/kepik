@@ -284,15 +284,40 @@ impl Journal {
     }
 
     pub fn open_existing(kepik_home: impl AsRef<Path>, session_id: &str) -> io::Result<Self> {
+        Self::load(Self::existing_dir(kepik_home.as_ref(), session_id)?)
+    }
+
+    fn existing_dir(kepik_home: &Path, session_id: &str) -> io::Result<PathBuf> {
         validate_session_id(session_id)?;
-        let session_dir = kepik_home.as_ref().join("sessions").join(session_id);
+        let session_dir = kepik_home.join("sessions").join(session_id);
         if !session_dir.is_dir() {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 format!("session does not exist: {session_id}"),
             ));
         }
-        Self::load(session_dir)
+        Ok(session_dir)
+    }
+
+    /// Check the current history and append under one writer lock. The predicate
+    /// must not perform I/O on this journal or try to acquire another lock.
+    pub fn emit_if(
+        kepik_home: impl AsRef<Path>,
+        session_id: &str,
+        kind: &str,
+        fields: Value,
+        predicate: impl FnOnce(&[JournalEvent]) -> bool,
+    ) -> io::Result<bool> {
+        let dir = Self::existing_dir(kepik_home.as_ref(), session_id)?;
+        let lock = event_lock(&dir.join(".journal.lock"), kind)?;
+        with_writer_lock(lock, || {
+            let mut journal = Self::load(dir)?;
+            if !predicate(journal.events()) {
+                return Ok(false);
+            }
+            journal.emit_locked(kind, fields, true)?;
+            Ok(true)
+        })
     }
 
     fn load(session_dir: PathBuf) -> io::Result<Self> {
@@ -334,22 +359,8 @@ impl Journal {
         fields: Value,
         durable_sync: bool,
     ) -> io::Result<JournalEvent> {
-        if kind.trim().is_empty() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "event kind is empty",
-            ));
-        }
-
-        let lock = open_lock(&self.lock_path)?;
-        lock.lock_exclusive()?;
-        let result = self.emit_locked(kind, fields, durable_sync);
-        let unlock_result = lock.unlock();
-        match (result, unlock_result) {
-            (Ok(event), Ok(())) => Ok(event),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-        }
+        let lock = event_lock(&self.lock_path, kind)?;
+        with_writer_lock(lock, || self.emit_locked(kind, fields, durable_sync))
     }
 
     fn emit_locked(
@@ -2052,6 +2063,26 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+fn event_lock(path: &Path, kind: &str) -> io::Result<File> {
+    if kind.trim().is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "event kind is empty",
+        ));
+    }
+    open_lock(path)
+}
+
+fn with_writer_lock<T>(lock: File, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    lock.lock_exclusive()?;
+    let result = write();
+    let unlock = lock.unlock();
+    match (result, unlock) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
 fn journal_changed() -> io::Error {
     io::Error::new(
         ErrorKind::WouldBlock,
@@ -2085,10 +2116,16 @@ fn read_journal_snapshot(path: &Path) -> io::Result<Option<(Vec<u8>, FileSignatu
         file.read_to_end(&mut raw)?;
         #[cfg(test)]
         tests::run_race_hook("snapshot_read", path);
-        let after = FileSignature::from_file(&file)?;
+        let mut after = FileSignature::from_file(&file)?;
         if after == signature && raw.len() as u64 == signature.len {
-            ensure_signature(path, signature)?;
-            return Ok(Some((raw, signature)));
+            #[cfg(test)]
+            tests::run_race_hook("snapshot_verify", path);
+            if file_signature(path)? == Some(signature) {
+                return Ok(Some((raw, signature)));
+            }
+            // An append can also land between the handle and path checks.
+            // Only growth of the original open file can justify another read.
+            after = FileSignature::from_file(&file)?;
         }
         if after.len <= signature.len || attempt == 2 {
             break;
@@ -2519,68 +2556,98 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_reloads_a_concurrent_append_without_duplicating_rows() {
+    fn conditional_receipt_holds_the_writer_lock_and_commits_only_once() {
         let root = tempdir().unwrap();
-        let mut original = Journal::new(root.path(), "live-read").unwrap();
-        original.emit("user", serde_json::json!({})).unwrap();
-        RACE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                "snapshot_read",
-                Box::new(|path| {
-                    OpenOptions::new()
-                        .append(true)
-                        .open(path)
-                        .unwrap()
-                        .write_all(b"{\"n\":1,\"kind\":\"assistant\"}\n")
-                        .unwrap();
-                }),
-            ));
-        });
-        let snapshot = Journal::open_existing(root.path(), "live-read").unwrap();
-        let events = snapshot.read_all().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].kind(), Some("user"));
-        assert_eq!(events[1].kind(), Some("assistant"));
+        let journal = Journal::new(root.path(), "conditional").unwrap();
+        for first in [true, false] {
+            let emitted = Journal::emit_if(
+                root.path(),
+                "conditional",
+                "approval_timeout",
+                serde_json::json!({}),
+                |events| {
+                    let contender = open_lock(&journal.lock_path).unwrap();
+                    assert_eq!(
+                        FileExt::try_lock_exclusive(&contender).unwrap_err().kind(),
+                        ErrorKind::WouldBlock
+                    );
+                    events.is_empty()
+                },
+            )
+            .unwrap();
+            assert_eq!(emitted, first);
+        }
+        let current = Journal::open_existing(root.path(), "conditional").unwrap();
+        assert_eq!(current.event_count(), 1);
+    }
+
+    #[test]
+    fn snapshot_reloads_a_concurrent_append_without_duplicating_rows() {
+        for stage in ["snapshot_read", "snapshot_verify"] {
+            let root = tempdir().unwrap();
+            let mut original = Journal::new(root.path(), "live-read").unwrap();
+            original.emit("user", serde_json::json!({})).unwrap();
+            RACE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    stage,
+                    Box::new(|path| {
+                        OpenOptions::new()
+                            .append(true)
+                            .open(path)
+                            .unwrap()
+                            .write_all(b"{\"n\":1,\"kind\":\"assistant\"}\n")
+                            .unwrap();
+                    }),
+                ));
+            });
+            let snapshot = Journal::open_existing(root.path(), "live-read").unwrap();
+            let events = snapshot.read_all().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].kind(), Some("user"));
+            assert_eq!(events[1].kind(), Some("assistant"));
+        }
     }
 
     #[test]
     fn durability_refresh_refuses_replacement_after_read_without_committing_stale_rows() {
-        let root = tempdir().unwrap();
-        let mut journal = Journal::new(root.path(), "read-race").unwrap();
-        journal
-            .emit("user", serde_json::json!({"text":"base"}))
-            .unwrap();
-        let before = journal.read_all().unwrap();
-        OpenOptions::new()
-            .append(true)
-            .open(journal.events_path())
-            .unwrap()
-            .write_all(b"{\"n\":1,\"kind\":\"assistant\"}\n")
-            .unwrap();
-        RACE_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some((
-                "snapshot_read",
-                Box::new(|path| {
-                    fs::rename(path, path.with_file_name("events.1.jsonl")).unwrap();
-                    fs::write(
-                        path,
-                        b"{\"n\":0,\"kind\":\"user\",\"text\":\"replacement\"}\n",
-                    )
-                    .unwrap();
-                }),
-            ));
-        });
-        assert_eq!(journal.refresh().unwrap_err().kind(), ErrorKind::WouldBlock);
-        assert_eq!(journal.read_all().unwrap(), before);
-        journal.refresh().unwrap();
-        let replay = journal.read_all().unwrap();
-        assert_eq!(replay.len(), 1);
-        assert_eq!(
-            replay[0].get("text"),
-            Some(&Value::String("replacement".into()))
-        );
-        journal.refresh().unwrap();
-        assert_eq!(journal.read_all().unwrap(), replay);
+        for stage in ["snapshot_read", "snapshot_verify"] {
+            let root = tempdir().unwrap();
+            let mut journal = Journal::new(root.path(), "read-race").unwrap();
+            journal
+                .emit("user", serde_json::json!({"text":"base"}))
+                .unwrap();
+            let before = journal.read_all().unwrap();
+            OpenOptions::new()
+                .append(true)
+                .open(journal.events_path())
+                .unwrap()
+                .write_all(b"{\"n\":1,\"kind\":\"assistant\"}\n")
+                .unwrap();
+            RACE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    stage,
+                    Box::new(|path| {
+                        fs::rename(path, path.with_file_name("events.1.jsonl")).unwrap();
+                        fs::write(
+                            path,
+                            b"{\"n\":0,\"kind\":\"user\",\"text\":\"replacement\"}\n",
+                        )
+                        .unwrap();
+                    }),
+                ));
+            });
+            assert_eq!(journal.refresh().unwrap_err().kind(), ErrorKind::WouldBlock);
+            assert_eq!(journal.read_all().unwrap(), before);
+            journal.refresh().unwrap();
+            let replay = journal.read_all().unwrap();
+            assert_eq!(replay.len(), 1);
+            assert_eq!(
+                replay[0].get("text"),
+                Some(&Value::String("replacement".into()))
+            );
+            journal.refresh().unwrap();
+            assert_eq!(journal.read_all().unwrap(), replay);
+        }
     }
 
     #[test]

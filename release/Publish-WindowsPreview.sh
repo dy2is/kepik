@@ -17,18 +17,7 @@ for file in "${files[@]}"; do
       --signer-workflow "$repo/.github/workflows/preview.yml" --deny-self-hosted-runners
 done
 tr -d '\r' < SHA256SUMS | sha256sum -c --strict
-# Require independent CI for this exact push, even if the build was faster.
-for i in {1..90}; do
-    status=$(gh api "$api/actions/workflows/tests.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main" \
-      --jq '.workflow_runs[0].conclusion // "pending"')
-    case "$status" in
-      success) break ;;
-      pending) sleep 20 ;;
-      *) echo "::error::Workspace checks ended with $status"; exit 1 ;;
-    esac
-done
-[[ $status == success ]]
-# Documentation pushes have no preview job of their own. Never publish an
+# Workspace checks are a required dependency of the publish job. Never publish an
 # older product tree or a commit that is no longer on main. The compare API
 # truncates files at 300, so fail closed rather than trust a partial list.
 require_current_product() {

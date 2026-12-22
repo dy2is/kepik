@@ -1,5 +1,11 @@
 name: Kepik checks
-on: [push, pull_request]
+on:
+  workflow_call:
+  pull_request:
+  push:
+    # Main runs the same jobs inside preview.yml, including docs-only pushes.
+    branches-ignore: [main]
+    tags: ['**']
 permissions:
   contents: read
 
