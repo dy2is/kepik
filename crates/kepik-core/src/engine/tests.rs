@@ -1842,7 +1842,7 @@ async fn setup_524_after_settled_tool_calls_retries_and_recovers() {
 }
 
 #[tokio::test]
-async fn setup_524_after_progress_restarts_delay_without_repeating_note_or_tool() {
+async fn setup_524_after_progress_keeps_the_backoff_ramp_without_repeating_note_or_tool() {
     let provider = ScriptedProvider::start(vec![
         Response::http_error(524, "gateway timeout"),
         Response::sse(tool_stream(
@@ -1865,7 +1865,10 @@ async fn setup_524_after_progress_restarts_delay_without_repeating_note_or_tool(
             _ => None,
         })
         .collect();
-    assert_eq!(waits, [(1, 1000), (1, 1000)]);
+    // The per-request attempt count restarts after progress, but the objective
+    // ramp must keep climbing: 1s then 2s, never 1s forever. A repeated 1s is
+    // how a long turn hammers a gateway that is already timing out.
+    assert_eq!(waits, [(1, 1000), (2, 2000)]);
     let requests = provider.finish().await;
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0], requests[1]);
@@ -1879,7 +1882,8 @@ async fn setup_524_after_progress_restarts_delay_without_repeating_note_or_tool(
     assert_eq!(retries.len(), 2);
     for (n, row) in retries.iter().enumerate() {
         assert_eq!(row.get("retry"), Some(&json!(n + 1)));
-        assert_eq!(row.get("delay_ms"), Some(&json!(1_000)));
+        let expected = if n == 0 { 1_000 } else { 2_000 };
+        assert_eq!(row.get("delay_ms"), Some(&json!(expected)));
     }
     assert_eq!(
         events

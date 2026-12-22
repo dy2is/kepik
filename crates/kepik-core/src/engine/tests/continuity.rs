@@ -247,7 +247,25 @@ async fn adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle() {
         let last = requests.last().unwrap()["messages"].to_string();
         assert!(last.contains("Auto (no total step cap)"));
         assert!(!last.contains("/120 steps"));
-        assert!(!last.contains("pressure: critical"));
+        // The pressure gauge is measured, so this cycle must be VISIBLE: 122
+        // distinct observations with no mutation is exactly the drift the
+        // gauge exists to surface. An earlier revision asserted the opposite
+        // because `no_effect` was a hardcoded 0 that could never fire.
+        if cycle {
+            assert!(
+                last.contains("steps without a verified effect"),
+                "the repeating cycle must show on the no-effect gauge"
+            );
+            assert!(
+                last.contains("pressure:"),
+                "a repeating cycle must raise the pressure band"
+            );
+        } else {
+            assert!(
+                !last.contains("pressure: critical"),
+                "a productive inspection must not look critical"
+            );
+        }
     }
 }
 

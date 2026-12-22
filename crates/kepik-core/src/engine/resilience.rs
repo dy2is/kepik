@@ -212,6 +212,23 @@ impl ProviderError {
         ))
     }
 
+    /// The same admission test as [`Self::setup_retry_class`], with the
+    /// objective ceiling applied first. A per-turn claim in `claim_for` can
+    /// only refuse work the caller was already allowed to attempt; a storm that
+    /// dies here must also be attributed to the ceiling so the turn reports it.
+    pub(crate) fn setup_retry_class_for_objective(
+        &self,
+        calls: usize,
+        retries: u32,
+        may_have_output: bool,
+        ceiling_reached: bool,
+    ) -> Option<(RetryClass, RetryStage)> {
+        if ceiling_reached {
+            return None;
+        }
+        self.setup_retry_class(calls, retries, may_have_output)
+    }
+
     pub(crate) fn retry_delay(&self, class: RetryClass, retry_number: u8) -> Duration {
         let local = if let Some(502 | 503 | 504 | 524) = self.http_status() {
             Duration::from_secs(1 << retry_number.min(4))
@@ -237,11 +254,24 @@ pub struct RetryBudget {
     setup_timeouts: u32,
     /// Backoff belongs to the current logical request, unlike turn accounting.
     setup_timeout_step: u32,
+    /// Retries already spent on this objective before the turn started.
+    /// Seeded from the journal so a resume cannot reset the storm.
+    prior_retries: u32,
+    /// Set when `claim_for` refused because the objective ceiling was hit.
+    ceiling_hit: bool,
 }
 
 impl RetryBudget {
     pub const DEFAULT_MAX_RETRIES: u8 = 3;
     pub const SETUP_SERVER_EXTRA_MAX: u8 = 2;
+    /// A single request may survive this many safe HTTP 524 stream starts.
+    /// Past this point the turn surfaces the gateway error instead of
+    /// replaying the same payload again.
+    pub const SETUP_TIMEOUT_MAX: u32 = 8;
+    /// Retries allowed for one objective, counted across resumes. The journal
+    /// is the source of truth, so this ceiling is monotonic for the objective
+    /// and cannot be re-armed by `Continue` or by a recovery resume.
+    pub const OBJECTIVE_MAX_RETRIES: u32 = 24;
 
     pub fn new(max_retries: u8) -> Self {
         Self {
@@ -250,11 +280,21 @@ impl RetryBudget {
             setup_server_extra_used: 0,
             setup_timeouts: 0,
             setup_timeout_step: 0,
+            prior_retries: 0,
+            ceiling_hit: false,
         }
     }
 
     pub fn for_turn() -> Self {
         Self::new(Self::DEFAULT_MAX_RETRIES)
+    }
+
+    /// A resumed turn keeps the objective's retry history. `prior` is the
+    /// number of `retry` rows journaled since the last user instruction.
+    pub fn for_turn_with_prior(prior: u32) -> Self {
+        let mut budget = Self::for_turn();
+        budget.prior_retries = prior;
+        budget
     }
 
     pub fn can_retry(self, effect_intent: bool) -> bool {
@@ -291,7 +331,14 @@ impl RetryBudget {
         if effect_intent {
             return false;
         }
+        if self.objective_ceiling_reached() {
+            self.ceiling_hit = true;
+            return false;
+        }
         if stage == RetryStage::SetupTimeout && class == RetryClass::Server {
+            if self.setup_timeouts >= Self::SETUP_TIMEOUT_MAX {
+                return false;
+            }
             self.setup_timeouts = self.setup_timeouts.saturating_add(1);
             self.setup_timeout_step = self.setup_timeout_step.saturating_add(1);
             return true;
@@ -302,13 +349,30 @@ impl RetryBudget {
                 && self.claim_setup_server_extra().is_some())
     }
 
+    /// True once the objective's retry history plus this turn's claims reach
+    /// the ceiling. Monotonic: only a new user instruction starts a new
+    /// objective and therefore a new budget.
+    pub(crate) fn objective_ceiling_reached(self) -> bool {
+        self.prior_retries.saturating_add(self.total_retries()) >= Self::OBJECTIVE_MAX_RETRIES
+    }
+
+    /// True when the last refused claim was caused by the objective ceiling
+    /// rather than by the per-request budgets.
+    pub(crate) fn ceiling_hit(self) -> bool {
+        self.ceiling_hit
+    }
+
     pub(crate) fn total_retries(self) -> u32 {
         self.setup_timeouts
             .saturating_add(u32::from(self.retries_used) + u32::from(self.setup_server_extra_used))
     }
 
     pub(crate) fn begin_request(&mut self) {
-        self.setup_timeout_step = 0;
+        // A new logical request starts a fresh backoff ramp for ITS 524s, but
+        // the ramp never restarts below the delay already paid for this
+        // objective. Without the floor, a long turn that 524s once per request
+        // sits at the 1 s step forever and never backs off.
+        self.setup_timeout_step = self.setup_timeouts;
     }
 
     pub(crate) fn has_setup_timeouts(self) -> bool {
@@ -430,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_safe_setup_524_outlives_the_bounded_budgets() {
+    fn safe_setup_524_is_bounded_per_request_and_per_objective() {
         let http = |status| ProviderError::Http {
             retry_after: None,
             status,
@@ -441,33 +505,71 @@ mod tests {
         let (class, stage) = timeout.setup_retry_class(1, 0, false).unwrap();
         assert_eq!(stage, RetryStage::SetupTimeout);
         assert!(!budget.claim_for(stage, class, true));
-        for n in 0..512 {
+        for n in 0..RetryBudget::SETUP_TIMEOUT_MAX {
             assert_eq!(budget.next_setup_timeout(), n + 1);
             let delay = timeout.retry_delay(class, budget.delay_step(stage));
             assert_eq!(delay, Duration::from_secs(1 << n.min(4)));
             assert!(budget.claim_for(stage, class, false));
             assert_eq!(budget.total_retries(), n + 1);
         }
+        // A single request cannot replay the same 524 forever.
+        assert!(!budget.claim_for(stage, class, false));
+        assert_eq!(budget.total_retries(), RetryBudget::SETUP_TIMEOUT_MAX);
         assert_eq!(budget.remaining(), RetryBudget::DEFAULT_MAX_RETRIES);
         assert!(http(429)
             .setup_retry_class(0, budget.total_retries(), false)
             .is_none());
-        for n in 0..5 {
-            assert!(budget.claim_for(RetryStage::Setup, class, false));
-            assert_eq!(budget.total_retries(), 513 + n);
-        }
-        assert!(!budget.claim_for(RetryStage::Provider, class, false));
-        assert!(!budget.claim_for(RetryStage::Stream, class, false));
-        for (error, output) in [(http(524), true), (http(504), false), (http(500), false)] {
-            let (class, stage) = error.setup_retry_class(0, 517, output).unwrap();
-            assert!(!budget.claim_for(stage, class, false));
-        }
-        assert!(budget.claim_for(stage, class, false));
-        assert_eq!(budget.total_retries(), 518);
     }
 
     #[test]
-    fn new_request_resets_only_the_524_backoff() {
+    fn a_resumed_turn_cannot_reset_the_objective_retry_ceiling() {
+        let mut budget = RetryBudget::for_turn_with_prior(RetryBudget::OBJECTIVE_MAX_RETRIES - 1);
+        assert!(!budget.objective_ceiling_reached());
+        assert!(budget.claim_for(RetryStage::Setup, RetryClass::Server, false));
+        assert!(budget.objective_ceiling_reached());
+        assert!(!budget.claim_for(RetryStage::Setup, RetryClass::Server, false));
+        assert!(budget.ceiling_hit());
+    }
+
+    #[test]
+    fn an_exhausted_objective_refuses_a_rate_limit_storm_at_admission() {
+        // A bare 429 with no Retry-After is refused by `setup_retry_class`
+        // itself once anything was attempted, so `claim_for` never runs. The
+        // objective ceiling must therefore also gate admission, or a resumed
+        // storm keeps dying with an unattributed provider error.
+        let storm = ProviderError::Http {
+            retry_after: None,
+            status: 429,
+            body: "free_tier_exhausted".into(),
+        };
+        assert!(storm.setup_retry_class(0, 0, false).is_some());
+        assert!(storm.setup_retry_class(0, 1, false).is_none());
+        assert!(storm
+            .setup_retry_class_for_objective(0, 0, false, false)
+            .is_some());
+        assert!(storm
+            .setup_retry_class_for_objective(0, 0, false, true)
+            .is_none());
+    }
+
+    #[test]
+    fn an_exhausted_objective_refuses_every_stage() {
+        let budget = RetryBudget::for_turn_with_prior(RetryBudget::OBJECTIVE_MAX_RETRIES);
+        assert!(budget.objective_ceiling_reached());
+        for (stage, class) in [
+            (RetryStage::Setup, RetryClass::Server),
+            (RetryStage::SetupTimeout, RetryClass::Server),
+            (RetryStage::Stream, RetryClass::Server),
+            (RetryStage::Provider, RetryClass::Server),
+        ] {
+            let mut budget = budget;
+            assert!(!budget.claim_for(stage, class, false));
+            assert!(budget.ceiling_hit());
+        }
+    }
+
+    #[test]
+    fn new_request_keeps_the_524_backoff_floor_for_the_objective() {
         let mut budget = RetryBudget::for_turn();
         let timeout = RetryStage::SetupTimeout;
         let server = RetryClass::Server;
@@ -477,8 +579,10 @@ mod tests {
         }
         assert_eq!(budget.delay_step(timeout), 5);
         budget.begin_request();
-        assert_eq!(budget.next_setup_timeout(), 1);
-        assert_eq!(budget.delay_step(timeout), 0);
+        // The per-request count restarts, but the ramp cannot fall back below
+        // what this objective already paid: otherwise every request 524s at 1s.
+        assert_eq!(budget.next_setup_timeout(), 6);
+        assert_eq!(budget.delay_step(timeout), 5);
         assert!(budget.has_setup_timeouts());
         assert_eq!(budget.total_retries(), 10);
         assert_eq!(budget.delay_step(RetryStage::Setup), 3);
