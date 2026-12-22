@@ -817,6 +817,22 @@ pub struct DegradedEventProposal {
     pub rungs: Vec<String>,
 }
 
+impl DegradedEventProposal {
+    fn new(before: u64, after: u64, available: u64, rungs: &[String]) -> Self {
+        Self {
+            kind: "context_degraded",
+            text: format!(
+                "context degraded to fit the window: {before} -> {after} tokens (allowance {available}); rungs: {}",
+                rungs.join(", ")
+            ),
+            before,
+            after,
+            available,
+            rungs: rungs.to_vec(),
+        }
+    }
+}
+
 /// `context_metrics` journal-event PROPOSAL (h130 fields at a degraded
 /// projection; never written in F4).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -3754,18 +3770,12 @@ pub fn degrade(mut view: Vec<PressureMessage>, ctx: &PressureContext<'_>) -> Deg
     let degraded_event = if rungs.is_empty() {
         None
     } else {
-        Some(DegradedEventProposal {
-            kind: "context_degraded",
-            text: format!(
-                "context degraded to fit the window: {before} -> {size} tokens (allowance {}); rungs: {}",
-                ctx.available,
-                rungs.join(", ")
-            ),
+        Some(DegradedEventProposal::new(
             before,
-            after: size,
-            available: ctx.available,
-            rungs: rungs.clone(),
-        })
+            size,
+            ctx.available,
+            &rungs,
+        ))
     };
     let static_floor_error = if size > ctx.available {
         let aborted = if ctx.fold_failures > 0 {
@@ -6062,7 +6072,6 @@ impl ContextAssembler {
             pressure_stats.pins_survive = outcome.pins_survive;
             pressure_stats.work_state_survives = outcome.work_state_survives;
             pressure_stats.static_floor_error = outcome.static_floor_error;
-            pressure_stats.degraded_event = outcome.degraded_event;
             pressure_stats.final_tokens = size;
             pressure_stats.fits = size <= available;
             if let Some(episode) = &outcome.episode {
@@ -6265,15 +6274,6 @@ impl ContextAssembler {
                     .unwrap_or(u64::MAX);
                     pressure_stats.final_tokens = size_with;
                     pressure_stats.fits = size_with <= available;
-                    if let Some(ev) = &mut pressure_stats.degraded_event {
-                        let before = ev.before;
-                        ev.after = size_with;
-                        ev.rungs = pressure_stats.rungs.clone();
-                        ev.text = format!(
-                            "context degraded to fit the window: {before} -> {size_with} tokens (allowance {available}); rungs: {}",
-                            pressure_stats.rungs.join(", ")
-                        );
-                    }
                     seated = true;
                     break;
                 }
@@ -6389,6 +6389,14 @@ impl ContextAssembler {
         }
         let breakpoints = cache_breakpoints(&projection);
         if !pressure_stats.rungs.is_empty() {
+            // Report the actual input and final projection, excluding any
+            // temporary reservation used only while folding.
+            pressure_stats.degraded_event = Some(DegradedEventProposal::new(
+                pressure_stats.before_tokens,
+                pressure_stats.final_tokens,
+                available,
+                &pressure_stats.rungs,
+            ));
             pressure_stats.metrics_event = Some(MetricsEventProposal {
                 kind: "context_metrics",
                 metric: "projection",
