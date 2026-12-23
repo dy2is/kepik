@@ -23,6 +23,8 @@ Base : `403feac` (origin/main) + commits ci-dessous.
 | `1322475` | RPC démon `report` (le TUI est daemon-only) | 6 tests + 2 mutations |
 | `448c478` | **Ctrl-O** dans le TUI : panneau avec l'URL | 1181 tests TUI |
 | `e8449c9` | Ouverture du navigateur par l'ouvreur système, **sans dépendance** | 5 tests + 1 mutation |
+| `24ee4e8` | Commande **`/report`** dans le TUI (plus besoin du raccourci) | 1191 tests + 1 mutation |
+| `c2b8c74` | Desktop : action **uniquement dans le message d'échec** | 409 tests + 1 mutation |
 
 **État final mesuré** : `cargo test -p kepik-core --locked --lib` = **1918 passed, 0 failed, 17 ignored**.
 `cargo test -p kepik-core --locked --test diagnostics_report` = **11 passed**.
@@ -128,6 +130,24 @@ tout Mac était rapporté comme Windows. Corrigé + test de régression.
 - `report` n'est **pas** dans l'allowlist de démarrage.
 - La golden `--help` a été mise à jour : c'est le contrat qui s'étend, l'assertion
   compare toujours la chaîne entière octet par octet.
+
+---
+
+## 3ter. Desktop (`c2b8c74`)
+
+L'action **« Report this problem »** n'existe que dans le message d'échec déjà
+affiché (ligne d'erreur, avis de blocage, ou carte de récupération). Session
+saine → **rien n'est rendu**, donc aucune hauteur consommée.
+
+`reportable()` (`conversation.rs:940`) exige : session attachée, pas un thread de
+sous-agent, et dernier événement = `error` non superseded, ou `turn_end` en échec,
+ou avis de récupération/incertitude. **Ne sont pas reportables** : `done`,
+`interrupted`/`cancelled` (arrêt opérateur), `budget` (limite configurée).
+
+Un seul RPC `report`, corrélé par id ; l'URL n'est ouverte que si elle est
+http(s) sans espace ni caractère de contrôle, via `ctx.open_url` (la fonction
+egui déjà utilisée par les liens du texte). Refus ou URL inutilisable → message
+du démon, **aucune URL**. Aucune dépendance ajoutée.
 
 ---
 
