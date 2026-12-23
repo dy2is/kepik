@@ -142,6 +142,56 @@ where
     }
 }
 
+/// Why a report action is refused before any request is sent.
+///
+/// The Ctrl-O chord and the `/report` slash command share this decision, so
+/// both refuse identically and neither can send while another surface owns the
+/// keys. `None` means the action may proceed.
+pub(crate) fn report_blocked_notice(
+    modal_open: bool,
+    pending_gate: bool,
+    find_active: bool,
+) -> Option<&'static str> {
+    if pending_gate {
+        Some("cannot draft a report while a gate is pending; resolve it first")
+    } else if modal_open || find_active {
+        Some("cannot draft a report while another surface is open; close it first")
+    } else {
+        None
+    }
+}
+
+/// The one report action: Ctrl-O and `/report` both run this, so the pending
+/// correlation guard, the panel and the correlated opener cannot drift apart.
+///
+/// Returns the refusal notice when [`report_blocked_notice`] blocked the
+/// action; a dispatched or already-correlated request returns `None`. A second
+/// trigger while a request is correlated paints the pending panel again and
+/// sends nothing.
+pub(crate) fn dispatch_report_action<F>(
+    panel: &mut Option<ReportPanel>,
+    pending: &mut Option<Value>,
+    session_id: &str,
+    blocked: Option<&'static str>,
+    send: F,
+) -> Option<&'static str>
+where
+    F: FnOnce(&str, Value) -> io::Result<Value>,
+{
+    if let Some(notice) = blocked {
+        return Some(notice);
+    }
+    match dispatch_report_request(pending, session_id, send) {
+        ReportDispatch::Sent | ReportDispatch::AlreadyPending => {
+            *panel = Some(ReportPanel::pending());
+        }
+        ReportDispatch::Failed(error) => {
+            *panel = Some(ReportPanel::failed(error));
+        }
+    }
+    None
+}
+
 /// Correlate one daemon response against the pending report request.
 ///
 /// A settled success is handed to `open` exactly once. The URL is kept either

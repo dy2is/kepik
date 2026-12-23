@@ -270,7 +270,9 @@ mod tests {
 
     #[test]
     fn command_registry_is_bounded_and_filters_prefix_or_substring() {
-        assert_eq!(commands().len(), 32);
+        // The bounded registry grew by one for `/report`, which reuses the
+        // Ctrl-O action. The bound itself is unchanged.
+        assert_eq!(commands().len(), 33);
         assert_eq!(filter_commands("/settings")[0].0, "/settings");
         assert_eq!(
             filter_commands("/hel"),

@@ -419,6 +419,11 @@ pub(crate) fn command_entries() -> &'static [CommandEntry] {
             availability: Availability::Daemon,
         },
         CommandEntry {
+            name: "/report",
+            description: "draft a GitHub issue report for this session (Ctrl-O)",
+            availability: Availability::Daemon,
+        },
+        CommandEntry {
             name: "/tools",
             description: "show active tools and effects posture",
             availability: Availability::Daemon,

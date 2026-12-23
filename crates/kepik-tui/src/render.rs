@@ -5836,7 +5836,7 @@ mod tests {
         view.palette = Some(palette);
         let text = live_screen(&view, &ComposerDraft::from("/m"), 80, 9).join("\n");
         assert!(text.contains("▸ /model"), "{text}");
-        assert!(text.contains("6/35"), "{text}");
+        assert!(text.contains("6/36"), "{text}");
 
         let mut palette = crate::palette::Palette::new();
         palette.sync("/und");
@@ -5902,7 +5902,7 @@ mod tests {
             });
         assert!(strip.contains("> /help"), "{strip}");
         let all = (1..5).map(|y| screen.row_text(y)).collect::<String>();
-        assert!(all.contains("35/35"), "{all}");
+        assert!(all.contains("36/36"), "{all}");
         assert!(strip.is_ascii(), "{strip}");
         assert!(UnicodeWidthStr::width(strip.as_str()) <= 40, "{strip}");
     }
