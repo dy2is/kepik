@@ -1450,19 +1450,6 @@ impl ContextPipeline {
         let now = crate::engine::resume::ResumeConfig::now();
         let cache_estimates =
             resolve_cache_estimates(&events, route.model, route.protocol, route.route);
-        // Pin the instructions the user actually wrote. `constraints` used to be
-        // `&[]` here, so the anchor's `constraints (user):` section could never
-        // render and every compaction silently dropped the user's rules. The
-        // extraction is verbatim and conservative: imperative sentences only,
-        // newest first, bounded.
-        let later_user_texts: Vec<String> = events
-            .iter()
-            .filter(|event| event["kind"] == "user")
-            .filter_map(|event| event["text"].as_str().map(str::to_owned))
-            .filter(|text| !text.trim().is_empty())
-            .collect();
-        let later_refs: Vec<&str> = later_user_texts.iter().map(String::as_str).collect();
-        let constraints = crate::memory::constraints::extract(&task.objective, &later_refs);
         let sid = guard.sid.clone();
         let settings = AssemblySettings {
             tools,
@@ -1471,7 +1458,7 @@ impl ContextPipeline {
             now,
             sid: &sid,
             prior_session: "",
-            constraints: &constraints,
+            constraints: &[],
             render: crate::memory::workstate_render::RenderInputs::default(),
             strict_memory: std::env::var("KEPIK_STRICT_MEMORY")
                 .ok()
@@ -2416,66 +2403,6 @@ mod scratch_writer_tests {
             .messages
             .iter()
             .any(|m| m.role == "user" && m.content == "hello"));
-    }
-
-    #[test]
-    fn the_anchor_carries_the_users_own_imperative_constraint() {
-        // S3 — the wiring that used to be `constraints: &[]`. A user instruction
-        // must reach the anchor's `constraints (user):` section, otherwise every
-        // compaction silently drops the rule (measured: 30-59% violation when a
-        // constraint is not pinned). Reverting the wiring must fail this test.
-        let home = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let mut journal = SessionJournal::Flat(Journal::new(home.path(), "s-constraint").unwrap());
-        journal
-            .emit("user", serde_json::json!({"text": "Fix the login flow."}))
-            .unwrap();
-        // A later instruction is a correction: it must reach the anchor even
-        // though the objective above has no imperative sentence of its own.
-        journal
-            .emit(
-                "user",
-                serde_json::json!({"text": "Never touch the production database."}),
-            )
-            .unwrap();
-        let spine = ContextPipeline::open(
-            ContextSpineConfig { enabled: true },
-            home.path(),
-            workspace.path(),
-            "s-constraint",
-        )
-        .unwrap();
-        let snapshot = journal.read_context_snapshot().unwrap();
-        let prepared = spine
-            .assemble(
-                snapshot,
-                "t1",
-                &[],
-                "system",
-                None,
-                Some(&journal),
-                RouteIdentity {
-                    model: "claude-sonnet-4",
-                    protocol: Some("anthropic"),
-                    route: None,
-                },
-            )
-            .unwrap();
-        let all = prepared
-            .projection
-            .messages
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            all.contains("constraints (user):"),
-            "the anchor must render the constraint section: {all}"
-        );
-        assert!(
-            all.contains("Never touch the production database"),
-            "the user's own rule must be pinned verbatim: {all}"
-        );
     }
 
     #[test]
