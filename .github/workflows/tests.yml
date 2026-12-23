@@ -14,7 +14,9 @@ on:
   push:
     # Main runs the same jobs inside preview.yml, including docs-only pushes.
     # Release tags are tested by release.yml, which calls this workflow.
-    branches-ignore: [main]
+    # Dependabot branches already run on pull_request; running them twice (push
+    # + PR) doubled the matrix for every dependency bump.
+    branches-ignore: [main, 'dependabot/**']
 permissions:
   contents: read
 
