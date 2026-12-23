@@ -3,9 +3,11 @@
 //! The action is local: it sends the daemon's `report` RPC with the attached
 //! session id and presents whatever the daemon returns. The TUI never builds
 //! the report, never reads a journal, and never posts anything anywhere — a
-//! success only exposes the daemon-built prefilled issue URL. This client has
-//! no link-opening facility, so the URL is painted in a dismissible panel and
-//! the operator opens it manually.
+//! success exposes the daemon-built prefilled issue URL and hands it to the
+//! platform opener (`cmd /C start`, `open`, `xdg-open`, or `sensible-browser`
+//! under WSL), the same commands OpenCode's `open` dependency uses. The URL
+//! stays painted in a dismissible panel whether or not the browser opened, so
+//! a failed launch never hides the link.
 //!
 //! Wire contract (frozen):
 //!   method: "report", params: { "session_id": "<id>" }
@@ -51,6 +53,9 @@ pub(crate) struct ReportPanel {
     pub(crate) error: Option<String>,
     /// True from dispatch until the correlated response settles.
     pub(crate) pending: bool,
+    /// Whether the platform opener accepted the URL. The URL is painted either
+    /// way; this only decides what the footer promises.
+    pub(crate) browser_opened: bool,
     /// First content row shown. Presentation-only: a daemon-built prefilled
     /// URL can be several thousand characters, so the panel scrolls instead of
     /// hiding the tail.
@@ -65,6 +70,7 @@ impl ReportPanel {
             markdown: None,
             error: None,
             pending: true,
+            browser_opened: false,
             scroll: 0,
         }
     }
@@ -76,6 +82,7 @@ impl ReportPanel {
             markdown: None,
             error: Some(bounded(message.into(), REPORT_ERROR_MAX)),
             pending: false,
+            browser_opened: false,
             scroll: 0,
         }
     }
@@ -86,6 +93,7 @@ impl ReportPanel {
             markdown: Some(bounded(markdown, REPORT_MARKDOWN_MAX)),
             error: None,
             pending: false,
+            browser_opened: false,
             scroll: 0,
         }
     }
@@ -135,9 +143,14 @@ where
 }
 
 /// Correlate one daemon response against the pending report request.
+///
+/// A settled success is handed to `open` exactly once. The URL is kept either
+/// way: a platform opener that refuses or fails must not hide the link the
+/// operator needs.
 pub(crate) fn acknowledge_report_response(
     pending: &mut Option<Value>,
     response: &RpcResponse,
+    open: &dyn Fn(&str) -> io::Result<()>,
 ) -> ReportAck {
     let Some(request_id) = pending.as_ref() else {
         return ReportAck::Unrelated;
@@ -158,7 +171,14 @@ pub(crate) fn acknowledge_report_response(
         ));
     };
     match panel_from_result(result) {
-        Ok(panel) => ReportAck::Settled(panel),
+        Ok(mut panel) => {
+            panel.browser_opened = panel
+                .issue_url
+                .as_deref()
+                .map(|url| open(url).is_ok())
+                .unwrap_or(false);
+            ReportAck::Settled(panel)
+        }
         Err(reason) => ReportAck::Settled(ReportPanel::failed(reason)),
     }
 }
@@ -190,6 +210,88 @@ fn usable_issue_url(url: &str) -> bool {
         && !url
             .chars()
             .any(|character| character.is_control() || character.is_whitespace())
+}
+
+/// The system command that opens a URL, as `(program, arguments)`.
+///
+/// This is the same set the `open` package (what OpenCode uses) selects:
+/// `start` on Windows, `open` on macOS, `xdg-open` on Linux, and
+/// `sensible-browser` under WSL where `xdg-open` usually does not exist. Pure,
+/// so every platform's choice is testable without launching anything.
+fn opener_spec(url: &str, os: &str, wsl: bool) -> Option<(String, Vec<String>)> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    if url
+        .chars()
+        .any(|character| character.is_control() || character == '"')
+    {
+        return None;
+    }
+    let spec = match os {
+        "windows" => (
+            std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_owned()),
+            vec![
+                "/C".to_owned(),
+                "start".to_owned(),
+                String::new(),
+                url.to_owned(),
+            ],
+        ),
+        "macos" => ("open".to_owned(), vec![url.to_owned()]),
+        _ if wsl => ("sensible-browser".to_owned(), vec![url.to_owned()]),
+        _ => ("xdg-open".to_owned(), vec![url.to_owned()]),
+    };
+    Some(spec)
+}
+
+/// True when this Linux process runs under WSL, where `xdg-open` is usually
+/// absent. `/proc/version` is the same signal the `open` package uses.
+fn wsl_environment() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/version")
+            .map(|version| version.to_ascii_lowercase().contains("microsoft"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Open `url` in the user's browser, with no dependency: this spawns the
+/// platform's own opener and reaps it on a helper thread, so the UI loop never
+/// blocks and no zombie is left behind.
+pub(crate) fn open_issue_url(url: &str) -> io::Result<()> {
+    let (program, _arguments) = opener_spec(url, std::env::consts::OS, wsl_environment())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only http(s) URLs without quotes can be opened",
+            )
+        })?;
+    let mut command = std::process::Command::new(&program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // `cmd /C start "" "<url>"`: the empty title argument is required, and
+        // `raw_arg` stops cmd from re-parsing `&` in the query as a separator.
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command.raw_arg("/C");
+        command.raw_arg("start");
+        command.raw_arg("\"\"");
+        command.raw_arg(format!("\"{url}\""));
+    }
+    #[cfg(not(windows))]
+    {
+        command.args(&_arguments);
+    }
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn bounded(mut text: String, max_chars: usize) -> String {
@@ -363,9 +465,17 @@ fn panel_footer(panel: &ReportPanel, overflow: bool) -> &'static str {
     if panel.pending {
         "Esc hides · waiting for the daemon"
     } else if panel.issue_url.is_some() && overflow {
-        "Esc dismiss · Up/Down PgUp/PgDn scroll · open the URL manually"
+        if panel.browser_opened {
+            "Esc dismiss · Up/Down PgUp/PgDn scroll · browser launch requested"
+        } else {
+            "Esc dismiss · Up/Down PgUp/PgDn scroll · open the URL manually"
+        }
     } else if panel.issue_url.is_some() {
-        "Esc dismiss · open the URL manually; no browser open in this client"
+        if panel.browser_opened {
+            "Esc dismiss · browser launch requested"
+        } else {
+            "Esc dismiss · open the URL manually"
+        }
     } else {
         "Esc dismiss"
     }
@@ -539,7 +649,9 @@ mod tests {
             Some(json!({"markdown": "# Crash\n\nsteps", "issue_url": url})),
             None,
         );
-        let ReportAck::Settled(panel) = acknowledge_report_response(&mut pending, &response) else {
+        let ReportAck::Settled(panel) =
+            acknowledge_report_response(&mut pending, &response, &|_| Ok(()))
+        else {
             panic!("a correlated success must settle");
         };
         assert!(pending.is_none(), "the correlation must settle once");
@@ -594,7 +706,9 @@ mod tests {
                 data: None,
             }),
         );
-        let ReportAck::Settled(panel) = acknowledge_report_response(&mut pending, &response) else {
+        let ReportAck::Settled(panel) =
+            acknowledge_report_response(&mut pending, &response, &|_| Ok(()))
+        else {
             panic!("a correlated failure must settle");
         };
         let error = panel.error.as_deref().expect("the daemon error is kept");
@@ -622,7 +736,8 @@ mod tests {
         ] {
             let mut pending = Some(json!(11));
             let response = response(json!(11), Some(result), None);
-            let ReportAck::Settled(panel) = acknowledge_report_response(&mut pending, &response)
+            let ReportAck::Settled(panel) =
+                acknowledge_report_response(&mut pending, &response, &|_| Ok(()))
             else {
                 panic!("a correlated result must settle");
             };
@@ -640,9 +755,111 @@ mod tests {
             None,
         );
         assert_eq!(
-            acknowledge_report_response(&mut pending, &unrelated),
+            acknowledge_report_response(&mut pending, &unrelated, &|_| Ok(())),
             ReportAck::Unrelated
         );
         assert_eq!(pending, Some(json!(11)));
+    }
+
+    #[test]
+    fn a_success_response_opens_the_url_once_and_marks_the_footer() {
+        let url = "https://github.com/example/kepik/issues/new?body=x";
+        let mut pending = Some(json!(12));
+        let opened = std::cell::RefCell::new(Vec::new());
+        let ack = acknowledge_report_response(
+            &mut pending,
+            &response(
+                json!(12),
+                Some(json!({"markdown": "# body", "issue_url": url})),
+                None,
+            ),
+            &|target| {
+                opened.borrow_mut().push(target.to_owned());
+                Ok(())
+            },
+        );
+        let ReportAck::Settled(panel) = ack else {
+            panic!("a correlated result must settle");
+        };
+        assert_eq!(panel.issue_url.as_deref(), Some(url));
+        assert!(panel.browser_opened, "a successful launch must be recorded");
+        assert_eq!(
+            *opened.borrow(),
+            vec![url.to_owned()],
+            "the URL must be opened exactly once"
+        );
+    }
+
+    #[test]
+    fn a_failed_opener_keeps_the_url_and_promises_nothing() {
+        let url = "https://github.com/example/kepik/issues/new?body=x";
+        let mut pending = Some(json!(13));
+        let ack = acknowledge_report_response(
+            &mut pending,
+            &response(
+                json!(13),
+                Some(json!({"markdown": "", "issue_url": url})),
+                None,
+            ),
+            &|_| Err(io::Error::new(io::ErrorKind::NotFound, "no opener")),
+        );
+        let ReportAck::Settled(panel) = ack else {
+            panic!("a correlated result must settle");
+        };
+        assert_eq!(
+            panel.issue_url.as_deref(),
+            Some(url),
+            "a failed launch must never hide the link"
+        );
+        assert!(!panel.browser_opened);
+    }
+
+    #[test]
+    fn opener_spec_uses_the_platform_command_like_opencode_does() {
+        let windows = opener_spec("https://example.com/x", "windows", false).unwrap();
+        assert!(
+            windows.0.to_ascii_lowercase().ends_with("cmd.exe"),
+            "windows uses the command interpreter: {}",
+            windows.0
+        );
+        assert_eq!(
+            windows.1,
+            vec!["/C", "start", "", "https://example.com/x"],
+            "windows uses `start \"\" <url>`"
+        );
+        assert_eq!(
+            opener_spec("https://example.com/x", "macos", false)
+                .unwrap()
+                .0,
+            "open"
+        );
+        assert_eq!(
+            opener_spec("https://example.com/x", "linux", false)
+                .unwrap()
+                .0,
+            "xdg-open"
+        );
+        assert_eq!(
+            opener_spec("https://example.com/x", "linux", true)
+                .unwrap()
+                .0,
+            "sensible-browser",
+            "WSL has no xdg-open, so the browser is chosen by the desktop"
+        );
+    }
+
+    #[test]
+    fn opener_spec_refuses_anything_but_plain_http_urls() {
+        assert!(opener_spec("file:///etc/passwd", "linux", false).is_none());
+        assert!(opener_spec("javascript:alert(1)", "linux", false).is_none());
+        assert!(opener_spec("https://example.com/\"&calc", "windows", false).is_none());
+    }
+
+    /// The refusal happens before any process is created, so this test can call
+    /// the real opener without launching anything.
+    #[test]
+    fn open_issue_url_refuses_a_non_http_url_before_spawning() {
+        assert!(open_issue_url("file:///etc/passwd").is_err());
+        assert!(open_issue_url("javascript:alert(1)").is_err());
     }
 }

@@ -27,6 +27,13 @@ use std::{
     time::Duration,
 };
 
+/// How a settled report panel reaches the browser. The real binary spawns the
+/// platform opener; unit tests use a no-op so no test ever launches one.
+#[cfg(not(test))]
+const OPEN_REPORT_URL: fn(&str) -> io::Result<()> = crate::report::open_issue_url;
+#[cfg(test)]
+const OPEN_REPORT_URL: fn(&str) -> io::Result<()> = |_| Ok(());
+
 /// M3 Expressive rank 9 (signature moment #2): presentation-only state for the
 /// transient turn-completion toast. It lives ONLY in the app loop — never in
 /// ViewState/the projection reducer, never on the wire. The durable footer
@@ -1503,6 +1510,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         match crate::report::acknowledge_report_response(
                             &mut pending_report_request,
                             &response,
+                            &OPEN_REPORT_URL,
                         ) {
                             crate::report::ReportAck::Unrelated => {}
                             crate::report::ReportAck::Settled(panel) => {
