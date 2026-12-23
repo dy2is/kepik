@@ -58,6 +58,10 @@ pub const MAX_REASON_CHARS: usize = 120;
 /// unknown label can make GitHub answer `404` instead of opening the form.
 const ISSUE_LABELS: &str = "session-report,bug";
 
+/// The issue form the prefilled URL opens. It must exist on the default branch;
+/// form fields are prefilled by their `id`.
+const ISSUE_TEMPLATE: &str = "bug_report.yml";
+
 /// Marker appended when the encoded body hits [`MAX_URL_BODY_CHARS`].
 const TRUNCATION_MARKER: &str = "… [truncated]";
 
@@ -259,12 +263,54 @@ impl Facts {
     }
 
     fn issue_url(&self, markdown: &str) -> String {
-        format!(
-            "{ISSUE_NEW_URL}?title={}&body={}&labels={}",
+        let mut url = format!(
+            "{ISSUE_NEW_URL}?template={}&title={}&labels={}",
+            percent_encode(ISSUE_TEMPLATE),
             percent_encode(&self.title()),
-            encode_body_capped(markdown),
             percent_encode(ISSUE_LABELS)
-        )
+        );
+        // Form fields are prefilled by their `id`; a dropdown takes the exact
+        // option label, so an unknown platform is omitted rather than guessed.
+        if let Some(platform) = self.platform() {
+            url.push_str("&platform=");
+            url.push_str(&percent_encode(platform));
+        }
+        url.push_str("&version=");
+        url.push_str(&percent_encode(&self.version));
+        url.push_str("&model=");
+        url.push_str(&percent_encode(&self.model_family));
+        url.push_str("&issue=");
+        url.push_str(&percent_encode(&self.summary()));
+        url.push_str("&logs=");
+        url.push_str(&encode_body_capped(markdown));
+        url
+    }
+
+    fn platform(&self) -> Option<&'static str> {
+        match self.os {
+            "windows" => Some("Windows"),
+            "linux" => Some("Linux"),
+            "macos" => Some("macOS"),
+            _ => None,
+        }
+    }
+
+    /// One line for the form's required `Issue` field, so the operator does not
+    /// have to restate facts the report already carries.
+    fn summary(&self) -> String {
+        let reason = self.last_turn_end.as_deref().unwrap_or("no turn_end row");
+        let error = self
+            .last_error
+            .as_ref()
+            .map(|error| {
+                format!(
+                    "{} / {}",
+                    error.stage.as_deref().unwrap_or("unknown"),
+                    error.classification.as_deref().unwrap_or("unknown")
+                )
+            })
+            .unwrap_or_else(|| "none".to_owned());
+        format!("The last turn ended with `{reason}`. The last error came from `{error}`.")
     }
 }
 

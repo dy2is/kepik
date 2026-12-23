@@ -148,10 +148,13 @@ fn assert_url_is_one_query(issue_url: &str) {
     );
     // A query separator is the only place a raw `&` may appear. Any other `&`
     // is an injected field: the builder failed to percent-encode user text.
+    const QUERY_KEYS: [&str; 8] = [
+        "template=", "title=", "labels=", "platform=", "version=", "model=", "issue=", "logs=",
+    ];
     for (offset, _) in issue_url.match_indices('&') {
         let rest = &issue_url[offset + 1..];
         assert!(
-            rest.starts_with("body=") || rest.starts_with("title=") || rest.starts_with("labels="),
+            QUERY_KEYS.iter().any(|key| rest.starts_with(key)),
             "raw `&` outside a query separator in: {issue_url}"
         );
     }

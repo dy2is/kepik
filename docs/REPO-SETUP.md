@@ -40,15 +40,15 @@ GitHub only serves these from the **default branch**. Until they are pushed and 
 
 ## Prefilling a form from the app
 
-An issue form field is prefilled by its `id`:
+An issue form field is prefilled by its `id`. The app opens:
 
 ```
-/issues/new?template=bug_report.yml&title=…&version=0.6.0&platform=Windows&model=…&logs=…
+/issues/new?template=bug_report.yml&title=…&labels=session-report%2Cbug&platform=Windows&version=0.6.0&model=…&issue=…&logs=…
 ```
 
-The app still opens a freeform `body=` URL today. Switching it to the form is a
-one-function change in `crates/kepik-core/src/diagnostics/report.rs`, and must land
-**after** the templates are on the default branch, or the link opens a blank page.
+`issue` carries a one-line summary and `logs` the full Markdown report. The
+templates are on `main`, so the link resolves. If a template is renamed, update
+`ISSUE_TEMPLATE` in `crates/kepik-core/src/diagnostics/report.rs`.
 
 ## What is deliberately not automated
 
