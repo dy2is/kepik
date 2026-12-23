@@ -2,6 +2,24 @@ name: Windows preview
 on:
   push:
     branches: [main]
+    # Only product or CI inputs. Documentation, issue templates and repository
+    # metadata cannot change the binaries: four YAML-only commits once ran the
+    # full check matrix four times (21 minutes of CI) for nothing.
+    paths:
+      - 'crates/**'
+      - 'fixtures/**'
+      - 'bench/**'
+      - 'release/**'
+      - '!release/preview.txt'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      # Read by crates/kepik-core/tests/anti_slop_register.rs at runtime, so a
+      # register-only change can fail `cargo test`.
+      - 'docs/research/slop/**'
+      - '.github/workflows/preview.yml'
+      - '.github/workflows/tests.yml'
 
 permissions:
   contents: read
