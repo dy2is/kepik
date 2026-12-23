@@ -19,6 +19,7 @@ Base : `403feac` (origin/main) + commits ci-dessous.
 | `dc24999` | **Redaction** : prose plus mutilée, secrets base64 attrapés, clés `cookie`/`dsn`/`signature`/`webhook` veto | 4 tests neufs + 3 mutations |
 | `67c8a62` | Test : l'acteur répond `indeterminate`, pas `accepted` | 384 tests démon |
 | `783d99d` | **`diagnostics::report`** : rapport d'issue GitHub, allowlist + double garde fail-closed | 11 tests + 3 mutations |
+| `8b25bbf` | **`kepik report --session <id>`** : première surface utilisable | 8 tests + 2 mutations |
 
 **État final mesuré** : `cargo test -p kepik-core --locked --lib` = **1918 passed, 0 failed, 17 ignored**.
 `cargo test -p kepik-core --locked --test diagnostics_report` = **11 passed**.
@@ -103,8 +104,27 @@ avis de sécurité en **tête**. Aucun envoi : l'utilisateur clique.
 **Bug trouvé à la relecture** : `normalize_os` testait `win` avant `darwin`, donc
 tout Mac était rapporté comme Windows. Corrigé + test de régression.
 
-**Suite** : `kepik report --session <id>` dans la CLI (aucune surface aujourd'hui),
-puis bouton TUI/desktop.
+**Suite** : bouton TUI/desktop sur la même fonction, puis P3.
+
+---
+
+## 3bis. Surface CLI (`8b25bbf`)
+
+`kepik report --session <id> [--kepik-home <root>] [--out <path>] [--json]`
+
+- Journal lu via le lecteur gardé de `quality report` (refuse les liens symboliques
+  et les chemins hors de `<state>/sessions`). Rien n'est créé ni ajouté.
+- Modèle = dernier enregistrement qui en porte un, sinon `"unknown"` — **aucun
+  défaut inventé** (mutation : un défaut inventé casse 2 tests).
+- `Ready` : **un seul** fichier écrit (`--out` ou `./kepik-report-<id>.md`), puis
+  le chemin et l'URL imprimés tels quels.
+- `Refused` : aucune URL, aucun fichier, code non-zéro (mutation : traiter le refus
+  comme un succès casse 1 test).
+- `--session` validé comme **un seul composant de chemin** avant la sonde
+  d'existence (`../../etc` impossible).
+- `report` n'est **pas** dans l'allowlist de démarrage.
+- La golden `--help` a été mise à jour : c'est le contrat qui s'étend, l'assertion
+  compare toujours la chaîne entière octet par octet.
 
 ---
 
@@ -112,13 +132,12 @@ puis bouton TUI/desktop.
 
 | # | Chantier | Pourquoi |
 |---|---|---|
-| 1 | **`kepik report --session <id>`** dans la CLI | le module n'a **aucune surface** aujourd'hui |
-| 2 | Bouton TUI/desktop sur la même fonction | après la CLI |
-| 3 | **P3 — provenance** : champ `source` (`human`/`agent`/`default`) sur les lignes `meta` | 17 changements de `permission_mode` sans auteur |
-| 4 | Interface : label dit **120**, code coupe à **32** | mensonge visible |
-| 5 | `KEPIK_SUBAGENT_STALL_S` documentée mais **inerte** | doc mensongère |
-| 6 | Secrets du journal **au repos** | mot de passe Proton en clair à `L13427` ; le rapport nettoie à l'envoi, pas le fichier |
-| 7 | Politique de changement de modèle (31 bascules, dont 429) | cause probable du « il se confond » |
+| 1 | **Bouton TUI/desktop** sur `diagnostics::report` | la CLI existe, l'interface non |
+| 2 | **P3 — provenance** : champ `source` (`human`/`agent`/`default`) sur les lignes `meta` | 17 changements de `permission_mode` sans auteur |
+| 3 | Interface : label dit **120**, code coupe à **32** | mensonge visible |
+| 4 | `KEPIK_SUBAGENT_STALL_S` documentée mais **inerte** | doc mensongère |
+| 5 | Secrets du journal **au repos** | mot de passe Proton en clair à `L13427` ; le rapport nettoie à l'envoi, pas le fichier |
+| 6 | Politique de changement de modèle (31 bascules, dont 429) | cause probable du « il se confond » |
 
 **Retiré de la liste** : « contexte bridé à 32 K ». Faux : le catalogue provider
 fournit la fenêtre et gagne (`daemon.rs:4977-4982`, `discovery.rs:578-604` accepte

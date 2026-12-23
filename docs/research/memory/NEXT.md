@@ -9,20 +9,19 @@ Reprends le travail sur Kepik.
 **Contexte** : worktree `C:\Users\Dysis\Documents\Projects\kepik-loop-guard`, branche `fix/loop-guard`.
 Lis d'abord `docs/research/memory/REPRISE.md` et `docs/research/memory/DECISIONS.md`.
 
-**État** : 1918 tests core verts, 11 tests rapport verts, 384 tests démon verts,
-fmt et clippy propres. Dernier commit livré : `783d99d`.
+**État** : 1918 tests core verts, 11 tests rapport verts, 96 tests CLI verts,
+384 tests démon verts, fmt et clippy propres. Dernier commit livré : `8b25bbf`.
 
-**Livré** : `diagnostics::report` (allowlist + double garde fail-closed, 3 mutations
-tuées) et la correction de redaction (`dc24999`, 3 mutations tuées).
+**Livré** : `diagnostics::report` (`783d99d`), la correction de redaction
+(`dc24999`), et la commande `kepik report --session <id>` (`8b25bbf`).
 
-**Prochaine tâche** : brancher `kepik report --session <id>` dans la CLI
-(`crates/kepik-cli/src/main.rs`). Le module n'a **aucune surface** aujourd'hui :
-il faut lire le journal de la session, remplir `ReportInput` (version depuis
-`kepik-updates::version()`, os/arch, modèle, session_id, events), appeler `build`,
-écrire le Markdown dans un fichier et afficher l'URL pré-remplie. Refus → message
-clair, jamais d'URL.
+**Prochaine tâche** : le bouton dans le TUI/desktop. La fonction à appeler est
+`kepik_core::diagnostics::report::build` — mais le TUI est **daemon-only** : il
+faut exposer la commande côté démon (RPC) ou faire produire le rapport par le
+démon, pas appeler `kepik-core` depuis le TUI. Lire `AGENTS.md` avant.
 
-**Après** : bouton TUI/desktop, puis P3 (provenance des réglages).
+**Après** : P3 (provenance des réglages), puis les mensonges visibles (label 120
+vs 32, `KEPIK_SUBAGENT_STALL_S` inerte).
 
 **Règles** : écrire le test avant d'annoncer un défaut. Pas de push. Pas de
 `git reset --hard` ni `git clean -fd`.
