@@ -9950,7 +9950,7 @@ async fn report_rpc_returns_the_prefilled_issue_url_and_markdown() {
         "the report must name the journal model: {markdown}"
     );
     assert!(
-        markdown.contains("reason `stop`"),
+        markdown.contains("| Last turn end | `stop` |"),
         "the report must carry the last turn_end reason: {markdown}"
     );
     // Serving the report is read-only: not one byte was appended.
@@ -10129,7 +10129,7 @@ async fn report_rpc_reports_unknown_model_when_no_row_names_one() {
         .expect("a journal with rows still reports");
     let markdown = result["markdown"].as_str().unwrap();
     assert!(
-        markdown.contains("\"model_family\": \"unknown\""),
+        markdown.contains("\"model_family\":\"unknown\""),
         "no invented model default: {markdown}"
     );
 }

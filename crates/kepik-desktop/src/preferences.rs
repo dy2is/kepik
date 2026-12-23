@@ -26,9 +26,6 @@ pub(super) fn tr(label: &str) -> &str {
     locale::translate(label)
 }
 
-#[allow(dead_code)]
-pub(super) type UpdateChannel = updates::Channel;
-
 pub(super) fn settings_message(op: &str, message: &str) -> String {
     // A provider or transport error may contain a rejected credential. For this
     // operation only render the daemon's fixed messages, including plan hints.
