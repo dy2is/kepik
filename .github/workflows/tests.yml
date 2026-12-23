@@ -99,7 +99,10 @@ jobs:
       - run: cargo test -p kepik-types --locked
 
   rust-platform-types-macos:
-    name: Rust portable types (${{ inputs.macos_intel == false && 'macos-latest' || 'macos-26-intel' }})
+    # `inputs` is empty for pull_request and push, and `null == false` is TRUE in
+    # GitHub expressions, so a direct comparison silently selected the ARM
+    # queue. toJSON distinguishes an explicit false from an absent input.
+    name: Rust portable types (${{ toJSON(inputs.macos_intel) == 'false' && 'macos-latest' || 'macos-26-intel' }})
     # The inputs context is empty for the push and pull_request triggers, so the
     # value is serialized: only an explicit `macos: false` from a caller that
     # cannot have changed the crate skips this leg.
@@ -107,7 +110,7 @@ jobs:
     # The ARM queue (`macos-latest`) starves for tens of minutes; the x64 image
     # is available in minutes. Apple silicon is still covered by the
     # cross-compile step below, so nothing is lost by running natively on Intel.
-    runs-on: ${{ inputs.macos_intel == false && 'macos-latest' || 'macos-26-intel' }}
+    runs-on: ${{ toJSON(inputs.macos_intel) == 'false' && 'macos-latest' || 'macos-26-intel' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
