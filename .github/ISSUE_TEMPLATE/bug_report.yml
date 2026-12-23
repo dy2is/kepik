@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in Kepik is broken, stuck, or behaves unexpectedly.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If Kepik offered you a prefilled session report — the **Report this problem** action
+        after a failure, `Ctrl-O` / `/report` in the TUI, or `kepik report --session <id>` —
+        open that instead. It already carries the version, platform, model family, terminal
+        reason and error classification we need, with no prompts, tool results or paths.
+
+        Use this form when you have no session report.
+  - type: input
+    id: version
+    attributes:
+      label: Kepik version
+      description: Shown in Settings, or run `kepik version`.
+      placeholder: 0.6.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - WSL
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The model selected when it failed, if you know it.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you did, what Kepik did, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+  - type: textarea
+    id: session
+    attributes:
+      label: Session report
+      description: Paste the Markdown Kepik generated, if you have one. Remove anything private first.
+      render: markdown
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed anything private (prompts, file contents, credentials) from the text above.
+          required: true

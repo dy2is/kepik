@@ -21,7 +21,7 @@
 //! | `event_count` | `events.len()` | number |
 //! | `last_turn_end` | last `turn_end` row | `reason` only, redacted, 120 chars max |
 //! | `last_error` | last `error` row | `stage` + `classification` only (never the message) |
-//! | `last_rows` | last 50 rows | `{"n": <index>, "kind": "<kind>"}` only |
+//! | `last_rows` | last 50 rows | one compact line: `n<first>..n<last>: kind,kind,…` |
 //! | `session_fingerprint` | `session_id` | FNV-1a 32, 8 lowercase hex chars |
 //!
 //! Prompts, tool arguments, tool results, payload values, payload keys, `cwd`,
@@ -67,10 +67,8 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Kept at the top of the body so truncation can never remove it.
 const NOTICE: &str = concat!(
-    "> **Security notice — read before publishing.** This report was generated locally from\n",
-    "> allowlisted journal metadata and nothing was sent anywhere. It contains no prompts, no\n",
-    "> tool arguments, no tool results, no file paths, and no timestamps. Opening the prefilled\n",
-    "> issue link is your decision: Kepik never posts it for you.",
+    "> Generated locally by Kepik — **nothing was sent**. No prompts, tool results,\n",
+    "> file paths or timestamps.",
 );
 
 const REFUSED_PATTERN: &str =
@@ -167,91 +165,92 @@ impl Facts {
         }
     }
 
-    /// Three lines of human summary, then the allowlisted facts as JSON.
+    /// A short notice, a two-column summary, then the machine-readable facts.
+    ///
+    /// The JSON is compact on purpose: GitHub rejects request targets over
+    /// ~8 KB, so the percent-encoded `body` must stay well under that. A
+    /// pretty-printed block would be truncated mid-value in the browser.
     fn render(&self) -> String {
-        let version = self.version.as_str();
-        let os = self.os;
-        let arch = self.arch.as_str();
-        let count = self.event_count;
-
-        let mut out = String::with_capacity(1536);
+        let mut out = String::with_capacity(1024);
         out.push_str(NOTICE);
-        out.push_str("\n\n");
-        let noun = if count == 1 { "event" } else { "events" };
+        out.push_str("\n\n| Field | Value |\n|---|---|\n");
         out.push_str(&format!(
-            "1. Kepik `{version}` on `{os}`/`{arch}` logged {count} journal {noun}.\n"
+            "| Kepik | `{}` · `{}` / `{}` |\n",
+            self.version, self.os, self.arch
         ));
-        out.push_str("2. ");
-        out.push_str(&self.turn_end_sentence());
-        out.push('\n');
-        out.push_str("3. ");
-        out.push_str(&self.error_sentence());
-        out.push_str("\n\n```json\n");
+        out.push_str(&format!("| Model | `{}` |\n", self.model_family));
+        out.push_str(&format!("| Events | {} |\n", self.event_count));
+        out.push_str(&format!(
+            "| Last turn end | {} |\n",
+            self.last_turn_end
+                .as_deref()
+                .map(|reason| format!("`{reason}`"))
+                .unwrap_or_else(|| "none".to_owned())
+        ));
+        out.push_str(&format!(
+            "| Last error | {} |\n",
+            self.last_error
+                .as_ref()
+                .map(|error| format!(
+                    "`{}` / `{}`",
+                    error.stage.as_deref().unwrap_or("unknown"),
+                    error.classification.as_deref().unwrap_or("unknown")
+                ))
+                .unwrap_or_else(|| "none".to_owned())
+        ));
+        out.push_str(&format!("| Session | `{}` |\n", self.session_fingerprint));
+        out.push_str("\n<details><summary>Structured facts</summary>\n\n```json\n");
         out.push_str(&self.json_block());
-        out.push_str("\n```\n");
+        out.push_str("\n```\n\n</details>\n");
         out
     }
 
-    fn turn_end_sentence(&self) -> String {
-        match &self.last_turn_end {
-            Some(reason) => format!("The last turn ended with reason `{reason}`."),
-            None => {
-                "No `turn_end` row was recorded, so the session may be stuck mid-turn.".to_owned()
-            }
-        }
-    }
-
-    fn error_sentence(&self) -> String {
-        match &self.last_error {
-            Some(error) => {
-                let stage = error.stage.as_deref().unwrap_or("unknown");
-                let classification = error.classification.as_deref().unwrap_or("unknown");
-                format!(
-                    "The last error came from stage `{stage}` with classification `{classification}`."
-                )
-            }
-            None => "No `error` row was recorded.".to_owned(),
-        }
-    }
-
     fn json_block(&self) -> String {
-        let last_rows: Vec<Value> = self
-            .last_rows
-            .iter()
-            .map(|row| json!({"n": row.n, "kind": row.kind.as_str()}))
-            .collect();
-        let last_turn_end = match &self.last_turn_end {
-            Some(reason) => json!({ "reason": reason.as_str() }),
-            None => Value::Null,
-        };
-        let last_error = match &self.last_error {
-            Some(error) => json!({
-                "stage": error.stage.as_deref(),
-                "classification": error.classification.as_deref(),
-            }),
-            None => Value::Null,
-        };
         let facts = json!({
             "version": self.version.as_str(),
             "os": self.os,
             "arch": self.arch.as_str(),
             "model_family": self.model_family.as_str(),
             "event_count": self.event_count,
-            "last_turn_end": last_turn_end,
-            "last_error": last_error,
-            "last_rows": last_rows,
+            "last_turn_end": self
+                .last_turn_end
+                .as_deref()
+                .map(|reason| json!({ "reason": reason })),
+            "last_error": self.last_error.as_ref().map(|error| json!({
+                "stage": error.stage.as_deref(),
+                "classification": error.classification.as_deref(),
+            })),
             "session_fingerprint": self.session_fingerprint.as_str(),
+            "journal_rows": self.journal_rows(),
         });
         // Plain strings and numbers always serialize; keep a valid object
         // rather than panicking if that ever changes.
-        serde_json::to_string_pretty(&facts).unwrap_or_else(|_| "{}".to_owned())
+        serde_json::to_string(&facts).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// The tail as one compact line: `n30..n79: meta,turn_start,…`.
+    ///
+    /// Row numbers are implicit but exact (position + first `n`), which keeps
+    /// fifty rows inside a few hundred characters instead of a pretty table.
+    fn journal_rows(&self) -> String {
+        let (Some(first), Some(last)) = (self.last_rows.first(), self.last_rows.last()) else {
+            return String::new();
+        };
+        let span = if first.n == last.n {
+            format!("n{}", first.n)
+        } else {
+            format!("n{}..n{}", first.n, last.n)
+        };
+        let kinds: Vec<&str> = self.last_rows.iter().map(|row| row.kind.as_str()).collect();
+        format!("{span}: {}", kinds.join(","))
     }
 
     /// Title is derived only from values already present in the gated body.
     fn title(&self) -> String {
+        let reason = self.last_turn_end.as_deref().unwrap_or("no turn_end");
         format!(
-            "Kepik session report: {} on {} ({})",
-            self.model_family, self.os, self.version
+            "[report] {reason} · {} · Kepik {}",
+            self.model_family, self.version
         )
     }
 
