@@ -16,6 +16,8 @@ Commands:
                               Deterministic proposal tier for a unified diff
   quality report --session <id> [--kepik-home <root>] [--mode <mode>]
                               Read-only quality journal fold (session-report/1)
+  report --session <id> [--out <path>] [--json]
+                              Local issue-ready session report (no network)
   install local [--from <dir>] [--bin-dir <dir>] [--state-dir <dir>] [--json]
                               Atomically install/update kepik binaries with SHA-256 verification
   install status [--bin-dir <dir>] [--state-dir <dir>] [--json]

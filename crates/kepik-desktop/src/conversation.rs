@@ -96,6 +96,8 @@ pub struct Branch {
 pub enum MessageAction {
     OpenAgent(usize),
     Branch(Branch),
+    /// The operator asked for the daemon-built issue draft of this session.
+    ReportProblem,
     OverrideRefusal {
         turn: String,
     },
@@ -230,6 +232,16 @@ pub struct Conversation {
     ended: bool,
     view_only: bool,
     recovery: bool,
+    /// Set by `frame` from the same terminal reasons it renders as failure
+    /// notices: an unsuperseded error row in the closed turn, or an
+    /// unverified result. A clean end, a deliberate stop and a configured
+    /// limit are not failures, so they never offer a report.
+    failed_end: bool,
+    /// Only the attached conversation can report a session. A sub-agent
+    /// thread projects another session, so it never offers the action.
+    offers_report: bool,
+    /// Presentation of the one report request the failure message offers.
+    report: ReportState,
     pub(crate) project_review: bool,
     pub(crate) recovery_ui: crate::recovery::Recovery,
     resync: bool,
@@ -280,6 +292,21 @@ impl Default for DisplayOptions {
             expand_tools: false,
         }
     }
+}
+
+/// Local presentation of the one report request a failure message offers.
+/// It never holds a URL: only the window opens one, and only on success.
+#[derive(Default)]
+enum ReportState {
+    /// No request was made. The inline action is available.
+    #[default]
+    Idle,
+    /// One request is in flight. The action stays disabled, never duplicated.
+    Pending,
+    /// The daemon's prefilled page was handed to the browser. Nothing was sent.
+    Opened,
+    /// The daemon refused or returned nothing usable. No URL exists.
+    Failed(String),
 }
 
 enum Row {
@@ -855,6 +882,11 @@ impl Conversation {
         self.running = false;
         self.project_review = false;
         self.recovery_ui = Default::default();
+        // A request that was in flight when the socket dropped has no reply.
+        // Leave the action available instead of waiting forever.
+        if self.report_pending() {
+            self.report = ReportState::Idle;
+        }
         self.resync = !self.session.is_empty();
         self.finish_pending();
     }
@@ -900,6 +932,46 @@ impl Conversation {
         }
     }
 
+    /// True while the transcript ends on a failure the operator can report:
+    /// the last durable event is an error, the last turn ended in a failure,
+    /// or the recovery/uncertain notice is showing. A healthy conversation
+    /// never offers it, so the affordance costs no space when nothing is
+    /// wrong, and dismissing the message dismisses the action with it.
+    pub(crate) fn reportable(&self) -> bool {
+        self.offers_report
+            && !self.session.is_empty()
+            && (self.failed_end
+                || matches!(
+                    self.rows.last(),
+                    Some(Row::Error {
+                        superseded: false,
+                        ..
+                    })
+                )
+                || (self.recovery && !self.running)
+                || self.resync)
+    }
+
+    /// True from dispatch until the correlated `report` reply settles. The
+    /// window sends nothing else while this holds.
+    pub(crate) fn report_pending(&self) -> bool {
+        matches!(self.report, ReportState::Pending)
+    }
+
+    pub(crate) fn report_requested(&mut self) {
+        self.report = ReportState::Pending;
+    }
+
+    /// A success only ever exposes the daemon-built page. Nothing was posted.
+    pub(crate) fn report_opened(&mut self) {
+        self.report = ReportState::Opened;
+    }
+
+    /// A failure keeps the daemon message next to the action and no URL.
+    pub(crate) fn report_failed(&mut self, message: String) {
+        self.report = ReportState::Failed(message);
+    }
+
     /// Always request a full attach. Replay and live_tail share journal positions.
     /// Sorting by that common cursor places text BEFORE the tool it introduced.
     pub fn attach(&mut self, result: &Value) {
@@ -907,6 +979,7 @@ impl Conversation {
             session: field(&result["session"], "session_id").into(),
             view_only: result["view_only"] == true || result["session"]["view_only"] == true,
             options: self.options,
+            offers_report: true,
             ..Self::default()
         };
         let mut events: Vec<_> = ["replay", "live_tail"]
@@ -1084,6 +1157,7 @@ impl Conversation {
                     });
                 self.turn = turn.map(str::to_owned);
                 self.resumable = false;
+                self.failed_end = false;
                 self.turn_start = self.rows.len();
                 // Keep anonymous boundaries too, so no search can land in a
                 // neighboring turn. Rows retain their positions across commits.
@@ -1186,6 +1260,20 @@ impl Conversation {
                     if reason == "error" {
                         self.group_failed_continuation();
                     }
+                    // The report affordance reads the classification above:
+                    // the arms that leave an error row, plus an unverified
+                    // result, are failures. A clean end, a deliberate stop and
+                    // a configured limit are not problems to report.
+                    self.failed_end = reason == "unverified"
+                        || self.rows[self.turn_start..].iter().any(|row| {
+                            matches!(
+                                row,
+                                Row::Error {
+                                    superseded: false,
+                                    ..
+                                }
+                            )
+                        });
                     // This is a local status, never an assistant message or a
                     // claim that any file changed. Legacy child-only activity
                     // can close successfully without a model request.

@@ -6,9 +6,12 @@
 
 | Document | Purpose |
 |---|---|
-| [`ROADMAP.md`](ROADMAP.md) | Active 3-block plan from current baseline to daily-usable anti-slop harness. |
-| [`STATUS.md`](STATUS.md) | Verified current snapshot: working capabilities, test counts, and open gaps. |
+| [`ROADMAP.md`](ROADMAP.md) | Dated 3-block plan (baseline 2026-12-11, last slice entry 2026-12-12). A snapshot of intent, not current state: verify progress against the source. |
+| [`STATUS.md`](STATUS.md) | Dated snapshot (last entry 2026-12-16): working capabilities, test counts and open gaps as of that date. |
 | [`DESKTOP.md`](DESKTOP.md) | Desktop setup, product decisions and design review. |
+| [`SETTINGS.md`](SETTINGS.md) | Settings, permissions, providers and account handling in Desktop and the terminal. |
+| [`PLANS.md`](PLANS.md) | Subscription connections: connecting plan accounts in Desktop and the terminal. (Expected to be renamed later; linked here under its current name.) |
+| [`REPO-SETUP.md`](REPO-SETUP.md) | Repository setup checklist: the labels and GitHub configuration the issue flow expects, and what is still manual. |
 | [Material 3 Expressive field guide](design/material-3/README.md) | Start here for interface decisions, all ten color schemes, component recipes, worked examples and verification. |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Map of `kepik-*` crates, binaries, env vars, and protocol. |
 

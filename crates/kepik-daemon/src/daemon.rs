@@ -6,6 +6,7 @@
 //! the same session registry in the next runtime slice.
 
 use futures_util::{SinkExt, StreamExt};
+use kepik_core::diagnostics::report::{build as build_report, ReportInput, ReportOutcome};
 use kepik_core::engine::deepthink::{
     route_depth, AuditVerdict, Candidate, ColdRoomFalsifier, ColdRoomRequest, DeepThinkCaller,
     DepthRegime, DepthSignals, EvidenceExcerpt, EvidenceQuote,
@@ -1135,6 +1136,10 @@ impl Daemon {
             "history" => match self.history(&request.params) {
                 Ok(value) => RpcResponse::ok(&request, value),
                 Err(error) => RpcResponse::failure(&request, "history", error.to_string()),
+            },
+            "report" => match self.report(&request.params) {
+                Ok(value) => RpcResponse::ok(&request, value),
+                Err(error) => RpcResponse::failure(&request, "report", error.to_string()),
             },
             "context" => match self.context(&request.params) {
                 Ok(value) => RpcResponse::ok(&request, value),
@@ -2279,6 +2284,46 @@ impl Daemon {
             "turns": turns,
             "total_turns": total_turns,
         }))
+    }
+
+    /// Serve the pure issue-ready report for one session.
+    ///
+    /// Read-only end to end: the journal is opened through the same guarded
+    /// reader `history` uses (it never creates a session, never appends, and
+    /// never repairs a torn tail), the builder in
+    /// `kepik_core::diagnostics::report` decides what may leave the process,
+    /// and this method writes no file, opens no browser, and contacts nothing.
+    /// Saving the Markdown is the client's decision.
+    ///
+    /// A fail-closed refusal is an RPC failure with no `markdown` and no
+    /// `issue_url`, so a client can never mistake "nothing was emitted" for an
+    /// empty-but-publishable report.
+    fn report(&self, params: &Value) -> io::Result<Value> {
+        let session_id = session_id_from(params, "report")?;
+        let mut journal = self.open_client_journal(session_id)?;
+        journal.refresh()?;
+        let events = journal.events();
+        let model = last_recorded_model(events);
+        // The `version` RPC reports this same manifest value; the report must
+        // never claim a build the daemon is not running.
+        let version = self.version().running_version;
+        match build_report(ReportInput {
+            version: &version,
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            model: &model,
+            session_id,
+            events,
+        }) {
+            ReportOutcome::Ready {
+                markdown,
+                issue_url,
+            } => Ok(json!({"markdown": markdown, "issue_url": issue_url})),
+            // The reason is already a fixed fail-closed constant; it still
+            // passes through the shared redactor so no future reason text can
+            // carry a credential out of the daemon.
+            ReportOutcome::Refused { reason } => Err(invalid(report_refusal_message(&reason))),
+        }
     }
 
     async fn shutdown_idle_session_actor(
@@ -5182,13 +5227,31 @@ impl Daemon {
                         }
                     };
                     if let Some(expected) = continuation.as_deref() {
-                        let _ = engine
+                        // A refused continuation used to be dropped with
+                        // `let _`, after the client had already been told the
+                        // turn was accepted. The user saw "accepted", then
+                        // nothing, and their next message was bounced with
+                        // "turn already running". Surface the refusal as a
+                        // terminal error frame instead.
+                        if let Err(error) = engine
                             .continue_events_cancellable(
                                 expected,
                                 &cancellation_for_task,
                                 &mut on_event,
                             )
-                            .await;
+                            .await
+                        {
+                            on_event(EngineEvent::Error {
+                                message: error.to_string(),
+                                provider_code: None,
+                                // A refused continuation is not a budget stop:
+                                // no work was planned and nothing ran.
+                                stage: kepik_core::engine_error::ErrorStage::Completion,
+                                classification:
+                                    kepik_core::engine_error::ErrorClassification::Engine,
+                                journal_n: None,
+                            });
+                        }
                     } else {
                         let _ = engine
                             .chat_events_cancellable(&prompt, &cancellation_for_task, &mut on_event)
@@ -6262,6 +6325,39 @@ fn preview_text(raw: &str, max_chars: usize) -> String {
     } else {
         taken
     }
+}
+
+/// Failure message for a fail-closed report refusal.
+///
+/// The reason passes through the shared diagnostics redactor before it can
+/// reach a client's error surface, so a refusal can never publish the text it
+/// refused to publish.
+fn report_refusal_message(reason: &str) -> String {
+    format!(
+        "report refused: {}",
+        kepik_core::storage::redaction::redact_for_diagnostics(reason)
+    )
+}
+
+/// The model the last journal row recorded, or `"unknown"`.
+///
+/// A `turn_start` row names the model used for that turn and `meta` names the
+/// session's initial selection, so the last such row is the current truth. No
+/// built-in default is substituted: a report that invented a model would blame
+/// the wrong family.
+fn last_recorded_model(events: &[kepik_core::journal::JournalEvent]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| {
+            event
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+        })
+        .unwrap_or("unknown")
+        .to_owned()
 }
 
 fn turn_summaries(

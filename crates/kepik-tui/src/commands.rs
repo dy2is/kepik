@@ -50,6 +50,10 @@ pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
         ),
         ("/context", "show the daemon context report (read-only)"),
         (
+            "/report",
+            "draft a GitHub issue report for this session (Ctrl-O)",
+        ),
+        (
             "/tools",
             "show active daemon tools and effects posture (daemon-backed)",
         ),
@@ -137,6 +141,17 @@ pub(crate) fn is_thinking_command(input: &str) -> bool {
 /// `/details` is intentionally exact: arguments remain ordinary daemon prompts.
 pub(crate) fn is_details_command(input: &str) -> bool {
     input == "/details"
+}
+
+/// `/report` runs the same action as Ctrl-O: the daemon builds the draft and
+/// this client presents its URL. Like `/help`, the command is consumed when
+/// exact or followed by whitespace, so `/reporter` remains an ordinary daemon
+/// prompt rather than an alias.
+pub(crate) fn is_report_command(input: &str) -> bool {
+    input == "/report"
+        || input
+            .strip_prefix("/report")
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
 }
 
 /// `/swarm` opens the Swarm inspector tab. It is intentionally exact:
@@ -410,6 +425,53 @@ mod tests {
         assert_eq!(bell_command("/bellows on"), None);
         assert_eq!(verbosity_command("/verbosity-now"), None);
         assert_eq!(motion_command("/motionless off"), None);
+    }
+
+    #[test]
+    fn report_command_is_registered_and_keeps_an_exact_token_boundary() {
+        let description = commands()
+            .iter()
+            .find(|(name, _)| *name == "/report")
+            .map(|(_, description)| *description)
+            .expect("/report must be registered");
+        // The registry names the shortcut it replaces, so help cannot drift
+        // from the chord that already exists.
+        assert!(
+            description.contains("GitHub issue")
+                && description.contains(crate::report::REPORT_KEY_LABEL),
+            "the description must name the action and its chord: {description}"
+        );
+
+        assert!(is_report_command("/report"));
+        // `/report` followed by whitespace is the command; the arguments are
+        // ignored because the action takes none.
+        assert!(is_report_command("/report "));
+        assert!(is_report_command("/report now"));
+
+        // Longer tokens remain ordinary daemon prompts, never aliases.
+        for prompt in [
+            "/reporter",
+            "/reports",
+            "/reporting",
+            "/reportx",
+            "/report-now",
+        ] {
+            assert!(
+                !is_report_command(prompt),
+                "{prompt} must stay an ordinary daemon prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn the_palette_lists_the_report_command_from_the_registry() {
+        // The palette is built from `all_commands()`; no special-casing adds
+        // `/report`, and the whole-registry query must contain it.
+        let names = palette_visible_names("");
+        assert!(names.contains(&"/report"), "{names:?}");
+        // A prefix query ranks the command first.
+        let names = palette_visible_names("report");
+        assert_eq!(names.first(), Some(&"/report"), "{names:?}");
     }
 
     #[test]

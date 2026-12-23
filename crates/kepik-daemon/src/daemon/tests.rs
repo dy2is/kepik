@@ -797,6 +797,57 @@ async fn terminal_waits_for_actor_cleanup_before_branching_or_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuation_without_a_user_row_is_reported_as_indeterminate() {
+    // What the actor actually does when the engine gate cannot be satisfied
+    // before the turn starts: it does NOT claim `accepted: true`. It answers
+    // `delivery: "indeterminate"` with an instruction to inspect the session.
+    //
+    // This is why the swallowed `let _` on the continuation branch was a
+    // defence-in-depth fix rather than a live bug: the path that reaches it is
+    // narrow, and the actor already refuses to promise anything it cannot keep.
+    let root = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let daemon = Daemon::new(provider_config(root.path(), &base_url, "isolated-test")).unwrap();
+    let session = "no-user-row";
+    let target = "turn_abcdefabcdefabcdefabcdefabcdef12";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "fixture-model")
+                .unwrap();
+        journal
+            .emit(
+                "turn_start",
+                json!({"turn_id":target,"model":"fixture-model"}),
+            )
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"turn_id":target,"reason":"interrupted"}))
+            .unwrap();
+    }
+    let play = json!({
+        "session_id": session,
+        "turn_id": target,
+        "text": "",
+        "continue_turn": true,
+    });
+    let ack = rpc(&daemon, "chat", play)
+        .await
+        .result
+        .expect("the RPC itself is answered");
+    assert_ne!(
+        ack["accepted"],
+        json!(true),
+        "an unrunnable continuation must never be acknowledged as accepted: {ack:?}"
+    );
+    assert_eq!(
+        ack["delivery"],
+        json!("indeterminate"),
+        "the actor reports an honest indeterminate delivery: {ack:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn play_continues_only_the_stopped_turn_without_a_new_user_message() {
     use tokio::io::AsyncWriteExt;
     let root = tempdir().unwrap();
@@ -9838,4 +9889,247 @@ async fn load_skill_is_advertised_only_when_skills_exist_and_runs_in_scoped_host
     assert!(result.executed);
     assert!(result.text.contains("Check trust boundaries."));
     assert_eq!(result.meta["source"], "workspace");
+}
+
+// ---------------------------------------------------------------------------
+// Report RPC: the daemon serves the pure, already-gated report builder.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn report_rpc_returns_the_prefilled_issue_url_and_markdown() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "report-ready";
+    let mut journal =
+        Journal::create_session(root.path(), session, root.path(), None, "fixture-model").unwrap();
+    journal
+        .emit(
+            "turn_start",
+            json!({"turn_id":"t1","model":"fixture-model"}),
+        )
+        .unwrap();
+    journal
+        .emit(
+            "user",
+            json!({"text":"why is this turn stuck?","turn_id":"t1"}),
+        )
+        .unwrap();
+    journal
+        .emit("turn_end", json!({"reason":"stop","turn_id":"t1"}))
+        .unwrap();
+    let events_path = journal.events_path().to_owned();
+    drop(journal);
+    let before = std::fs::read(&events_path).unwrap();
+
+    let response = rpc(&daemon, "report", json!({"session_id":session})).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let result = response.result.unwrap();
+    let issue_url = result["issue_url"]
+        .as_str()
+        .expect("a ready report carries an issue url");
+    assert!(
+        issue_url.starts_with("https://github.com/dy2is/kepik/issues/new?"),
+        "{issue_url}"
+    );
+    let markdown = result["markdown"]
+        .as_str()
+        .expect("a ready report carries a markdown body");
+    assert!(
+        !markdown.trim().is_empty(),
+        "a ready report must not be an empty body"
+    );
+    // Facts come from the journal and from the daemon's own manifest version.
+    let version = rpc(&daemon, "version", json!({})).await.result.unwrap();
+    let running = version["running_version"].as_str().unwrap();
+    assert!(
+        markdown.contains(running),
+        "the report must name the running version {running}: {markdown}"
+    );
+    assert!(
+        markdown.contains("fixture-model"),
+        "the report must name the journal model: {markdown}"
+    );
+    assert!(
+        markdown.contains("| Last turn end | `stop` |"),
+        "the report must carry the last turn_end reason: {markdown}"
+    );
+    // Serving the report is read-only: not one byte was appended.
+    assert_eq!(
+        std::fs::read(&events_path).unwrap(),
+        before,
+        "the report RPC must never append to the journal"
+    );
+}
+
+#[tokio::test]
+async fn report_rpc_never_echoes_a_prompt_or_tool_arguments() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "report-secrets";
+    let mut journal =
+        Journal::create_session(root.path(), session, root.path(), None, "fixture-model").unwrap();
+    journal
+        .emit(
+            "turn_start",
+            json!({"turn_id":"t1","model":"fixture-model"}),
+        )
+        .unwrap();
+    journal
+        .emit(
+            "user",
+            json!({"text":"my password is hunter2proton","turn_id":"t1"}),
+        )
+        .unwrap();
+    journal
+        .emit(
+            "tool_call",
+            json!({
+                "name":"read",
+                "arguments":{"api_key":"sk-live-ABC123456789"},
+                "turn_id":"t1"
+            }),
+        )
+        .unwrap();
+    journal
+        .emit("turn_end", json!({"reason":"stop","turn_id":"t1"}))
+        .unwrap();
+    drop(journal);
+
+    let response = rpc(&daemon, "report", json!({"session_id":session})).await;
+    // Either outcome is acceptable; what comes back must carry neither literal.
+    let payload = serde_json::to_string(&response).unwrap();
+    assert!(
+        !payload.contains("hunter2proton"),
+        "the prompt leaked into the report response: {payload}"
+    );
+    assert!(
+        !payload.contains("sk-live-ABC123456789"),
+        "tool arguments leaked into the report response: {payload}"
+    );
+    if response.error.is_none() {
+        let result = response.result.expect("a ready report carries a result");
+        assert!(
+            result["markdown"]
+                .as_str()
+                .is_some_and(|body| !body.is_empty()),
+            "{result}"
+        );
+        assert!(
+            result["issue_url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://github.com/dy2is/kepik/issues/new?")),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn report_rpc_refuses_an_unknown_session_and_creates_no_state_root() {
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    let daemon = Daemon::new(offline_config(&state)).unwrap();
+    // `Daemon::new` creates `<state>/sessions`; remove the root so the RPC
+    // alone is observable: a report must never recreate it.
+    std::fs::remove_dir_all(&state).unwrap();
+
+    let response = rpc(&daemon, "report", json!({"session_id":"s_missing"})).await;
+    let error = response
+        .error
+        .expect("an unknown session id must be an error");
+    assert!(
+        response.result.is_none(),
+        "a refused report must not return a result: {:?}",
+        response.result
+    );
+    assert_eq!(error.code, "report");
+    assert!(!error.message.trim().is_empty(), "{error:?}");
+    assert!(!error.message.contains("https://"), "{error:?}");
+    assert!(!error.message.contains("issue_url"), "{error:?}");
+    assert!(
+        !state.exists(),
+        "the report RPC must not create the state root"
+    );
+}
+
+#[test]
+fn report_refusal_message_redacts_the_reason() {
+    let message = report_refusal_message("sk-live-ABC123456789");
+    assert!(message.starts_with("report refused: "), "{message}");
+    assert!(
+        !message.contains("sk-live-ABC123456789"),
+        "a refusal message must never carry the text it refused: {message}"
+    );
+}
+
+#[tokio::test]
+async fn report_rpc_turns_a_fail_closed_refusal_into_an_error_without_a_url() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "report-refused";
+    let mut journal =
+        Journal::create_session(root.path(), session, root.path(), None, "fixture-model").unwrap();
+    journal
+        .emit(
+            "turn_start",
+            json!({"turn_id":"t1","model":"fixture-model"}),
+        )
+        .unwrap();
+    journal
+        .emit("user", json!({"text":"report this","turn_id":"t1"}))
+        .unwrap();
+    // The free-text `reason` is the one field the builder scrubs. A
+    // high-entropy token survives `redact_for_diagnostics` but trips the
+    // builder's own fail-closed gate, so the builder REFUSES this report.
+    journal
+        .emit(
+            "turn_end",
+            json!({"reason":"Zq4Rt7Yp2Lm9Kd5Xc8Vb3Nw6Hs1Jf0GaTeU","turn_id":"t1"}),
+        )
+        .unwrap();
+    drop(journal);
+
+    let response = rpc(&daemon, "report", json!({"session_id":session})).await;
+    let error = response
+        .error
+        .expect("a fail-closed refusal is an RPC failure, not an empty report");
+    assert!(
+        response.result.is_none(),
+        "a refusal must carry no result: {:?}",
+        response.result
+    );
+    assert_eq!(error.code, "report");
+    assert!(
+        error.message.contains("report refused"),
+        "the refusal reason must reach the caller: {error:?}"
+    );
+    assert!(!error.message.contains("https://"), "{error:?}");
+    assert!(!error.message.contains("issue_url"), "{error:?}");
+    assert!(
+        !error
+            .message
+            .contains("Zq4Rt7Yp2Lm9Kd5Xc8Vb3Nw6Hs1Jf0GaTeU"),
+        "the refused reason text must not leak: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn report_rpc_reports_unknown_model_when_no_row_names_one() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let session = "report-no-model";
+    let mut journal = Journal::new(root.path(), session).unwrap();
+    journal
+        .emit("user", json!({"text":"a session with no turn_start"}))
+        .unwrap();
+    drop(journal);
+
+    let result = rpc(&daemon, "report", json!({"session_id":session}))
+        .await
+        .result
+        .expect("a journal with rows still reports");
+    let markdown = result["markdown"].as_str().unwrap();
+    assert!(
+        markdown.contains("\"model_family\":\"unknown\""),
+        "no invented model default: {markdown}"
+    );
 }

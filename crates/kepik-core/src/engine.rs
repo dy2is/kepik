@@ -89,9 +89,29 @@ pub(crate) mod subagents;
 pub(crate) mod verified_effect;
 use std::time::Instant;
 
-/// Default ceiling for a parent turn, including the final response.
-/// Explicit step budgets replace this default, including child spawn caps.
+/// The retired implicit ceiling for a parent turn.
+///
+/// No longer applied: a cap now exists only when someone asked for one (an
+/// explicit `KEPIK_MAX_STEPS`, a stored setting, or a child spawn contract).
+/// `steps` fired zero times across 165 sessions, and every "Budget exhausted
+/// (N/120 steps)" message observed was model-authored prose. Kept as the
+/// documented value so a reader can find what was removed.
+#[allow(dead_code)]
 const DEFAULT_TURN_STEPS: u32 = 120;
+
+/// Pressure thresholds handed to the context spine so its bands can fire.
+/// Advisory only: the engine never ends a turn on either axis.
+const NO_EFFECT_WARN_AT: u64 = 40;
+const PLAN_STALE_WARN_AT: u64 = 40;
+
+/// Completed results a turn may accumulate without a single new piece of
+/// evidence before it stops with `axis: "progress"`.
+///
+/// The observed failure produced up to 66 consecutive batches with no new
+/// evidence (18 health probes in 11 minutes at its worst), so a quarter of the
+/// step budget catches drift while leaving a legitimate long investigation —
+/// which keeps finding new bytes — untouched.
+const IDLE_STALL_STEPS: u32 = 32;
 
 /// Engine advertisement is a pure selection over the canonical builtin
 /// descriptors, filtered by an explicit [`EffectsScope`]. A schema reaches the
@@ -2221,9 +2241,10 @@ impl Engine {
     /// H3 RED test 4: the retry budget the current turn is actually using
     /// (D1). `remaining()` counts attempts still available — NOT billed
     /// attempts (the brief's `remaining_billed()` name was a misnomer; a used
-    /// retry may have been unbilled). A resumed turn's budget is a fresh
-    /// [`RetryBudget::for_turn`], never seeded from
-    /// [`crate::recovery::RecoverySummary::retry_count`].
+    /// retry may have been unbilled). The per-request budgets are rebuilt for
+    /// every turn, while the objective ceiling is seeded from the journal's
+    /// `retry` rows since the last user instruction, so a resume cannot re-arm
+    /// a retry storm.
     #[cfg(test)]
     pub(crate) fn retry_budget(&self) -> RetryBudget {
         self.turn_retry_budget
@@ -2867,25 +2888,52 @@ impl Engine {
         // P4 — the capability view observed at the previous iteration
         // boundary (`None` before the first), driving announcement notes.
         let mut last_view: Option<View> = None;
-        let mut retry_budget = RetryBudget::for_turn();
+        // A resumed turn must not re-arm a retry storm. Count the `retry` rows
+        // the journal already holds for this objective (since the last user
+        // row) and seed the monotonic ceiling with them. A fresh instruction
+        // starts a new objective and therefore a fresh budget.
+        let prior_retries = {
+            let rows = self.journal.evidence_events();
+            let end = (turn_start_n as usize).min(rows.len());
+            let mut total = 0_u32;
+            for row in rows[..end].iter().rev() {
+                match row.kind() {
+                    Some("user") => break,
+                    Some("retry") => total = total.saturating_add(1),
+                    _ => {}
+                }
+            }
+            total
+        };
+        let mut retry_budget = RetryBudget::for_turn_with_prior(prior_retries);
         #[cfg(test)]
         {
-            // D1 RED-test-4 mirror: the live turn's fresh budget, readable
-            // through [`Engine::retry_budget`]. Never seeded from the journal:
-            // a resumed turn reaches this line and rebuilds `for_turn()`.
+            // D1 RED-test-4 mirror: the live turn's budget, readable through
+            // [`Engine::retry_budget`]. The per-request budgets are fresh, but
+            // the objective ceiling carries the journal's prior retries.
             self.turn_retry_budget = Some(retry_budget);
         }
         let mut budget = self.test_budget.unwrap_or_else(TurnBudget::from_env);
         // B4(b3): a child's spawn contract owns its steps axis. The request
         // and wall-clock axes keep their configured (env or injected) values.
-        let adaptive = self.turn_step_cap == Some(0) && budget.max_steps.is_none();
         if let Some(steps) = self.turn_step_cap.filter(|steps| *steps > 0) {
             budget.max_steps = Some(steps);
         }
-        if !adaptive {
-            budget.max_steps.get_or_insert(DEFAULT_TURN_STEPS);
-        }
-        let mut progress = adaptive.then(no_progress::ProgressWindow::default);
+        // No implicit total-step ceiling. A cap exists only when someone asked
+        // for one: an explicit `KEPIK_MAX_STEPS`, a stored step setting, or a
+        // sub-agent spawn contract. Everything else is bounded by the idle
+        // detector, which stops a turn that stops learning instead of a turn
+        // that merely took many steps.
+        //
+        // Evidence: across 165 sessions the `steps` axis fired ZERO times, and
+        // the four "Budget exhausted (N/120 steps)" messages were model-authored
+        // prose (`kind:"assistant"`), not journal stops.
+        // Progress is measured on EVERY turn, not only on an adaptive child.
+        // Before this, `ProgressWindow` was `None` on every parent turn, so the
+        // only "no new evidence" detector in the codebase never ran in the
+        // product — which is how a 13-hour session spent 50.6M input tokens on
+        // 95 turns without anything noticing it was making no progress.
+        let mut progress = Some(no_progress::ProgressWindow::default());
         let started = Instant::now();
         let mut requests = 0_u32;
         // B4(b3): the child turn's token accounting. `tokens_used` sums each
@@ -2978,10 +3026,18 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|window| window.stalled(iteration))
             {
+                // Report the window that actually fired. This used to emit
+                // `DEFAULT_TURN_STEPS` (120) while the gate stops at
+                // `IDLE_STALL_STEPS` (32), so every journaled stop carried a
+                // false number and a later reader could not distinguish a real
+                // cap from model narration.
                 return self.stop_for_budget(
                     turn_id,
                     "progress",
-                    serde_json::json!({"steps": iteration, "steps_without_progress": DEFAULT_TURN_STEPS}),
+                    serde_json::json!({
+                        "steps": iteration,
+                        "steps_without_progress": IDLE_STALL_STEPS,
+                    }),
                     requests,
                     receipts,
                     &mut emit,
@@ -3017,6 +3073,12 @@ impl Engine {
             let plan_age = plan
                 .as_ref()
                 .map_or(0, |p| no_progress.plan_age(p, iteration));
+            // Measured, never estimated: completed results since the last
+            // independent piece of evidence. This is the line that tells the
+            // model it is spinning; it is advisory and never stops a turn.
+            let no_effect = progress
+                .as_ref()
+                .map_or(0, |window| window.no_effect(iteration));
             let mut progress_hint = next_hint.take().or_else(|| {
                 // Play retries the conversation without adding a prompt.
                 // New work can trigger the usual guidance on later requests.
@@ -3088,10 +3150,10 @@ impl Engine {
                         .unwrap_or(0),
                     requests: u64::from(requests),
                     requests_max: u64::from(budget.max_requests.unwrap_or(0)),
-                    no_effect: 0,
-                    no_effect_max: None,
+                    no_effect: u64::from(no_effect),
+                    no_effect_max: Some(NO_EFFECT_WARN_AT),
                     steps_since_todo: u64::from(plan_age),
-                    plan_stale_max: 0,
+                    plan_stale_max: PLAN_STALE_WARN_AT,
                     observed_input_tokens: observed.input_tokens,
                     observed_cache_read_tokens: observed.cache_read_tokens,
                     observed_output_tokens: observed.output_tokens,
@@ -3389,11 +3451,21 @@ impl Engine {
                             continue 'request;
                         }
                         may_have_output |= error.may_have_output_on_retry();
-                        let Some((class, stage)) = error.setup_retry_class(
+                        let ceiling_reached = retry_budget.objective_ceiling_reached();
+                        let Some((class, stage)) = error.setup_retry_class_for_objective(
                             accepted_calls,
                             retry_budget.total_retries(),
                             may_have_output,
+                            ceiling_reached,
                         ) else {
+                            let message = if ceiling_reached {
+                                format!(
+                                    "retry ceiling reached for this objective ({prior_retries} retries journaled before this turn, {} in total): {error}",
+                                    prior_retries.saturating_add(retry_budget.total_retries())
+                                )
+                            } else {
+                                format!("provider stream could not start: {error}")
+                            };
                             return self.fail_turn(
                                 EngineError::ProviderSetup {
                                     provider_code: error.responses_code().map(str::to_owned),
@@ -3401,7 +3473,7 @@ impl Engine {
                                     request_id: request_id.clone(),
                                     source: error.to_string(),
                                     classification: classify_provider_error(&error),
-                                    message: format!("provider stream could not start: {error}"),
+                                    message,
                                 },
                                 turn_id,
                                 receipts,
@@ -3474,6 +3546,17 @@ impl Engine {
                                     .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                             }
                             RetryDisposition::Terminal => {
+                                let message = if retry_budget.ceiling_hit() {
+                                    format!(
+                                        "retry ceiling reached for this objective ({prior_retries} retries journaled before this turn, {} in total): {error}",
+                                        prior_retries.saturating_add(retry_budget.total_retries())
+                                    )
+                                } else {
+                                    format!(
+                                        "provider stream could not start after {} retries: {error}",
+                                        retry_budget.total_retries()
+                                    )
+                                };
                                 return self.fail_turn(
                                     EngineError::ProviderSetup {
                                         provider_code: error.responses_code().map(str::to_owned),
@@ -3481,10 +3564,7 @@ impl Engine {
                                         request_id: request_id.clone(),
                                         source: error.to_string(),
                                         classification: classify_provider_error(&error),
-                                        message: format!(
-                                            "provider stream could not start after {} retries: {error}",
-                                            retry_budget.total_retries()
-                                        ),
+                                        message,
                                     },
                                     turn_id,
                                     receipts,
@@ -4109,13 +4189,20 @@ impl Engine {
                         &call.name,
                         &call.arguments,
                     );
-                    if let Some(repeat) = no_progress.observe(&call.name, &key) {
+                    if let Some(repeat) = no_progress
+                        .observe(&call.name, &key)
+                        .or_else(|| no_progress.observe_near(&call.name, &key))
+                    {
                         let hint = no_progress.take_replan_hint(&repeat);
+                        let blocked_reason = if repeat.near {
+                            "no progress after near-identical probes"
+                        } else {
+                            "no progress after repeated identical calls"
+                        };
                         settled_calls += self
                             .record_unexecuted_calls(
                                 std::slice::from_ref(call),
-                                hint.as_deref()
-                                    .unwrap_or("no progress after repeated identical calls"),
+                                hint.as_deref().unwrap_or(blocked_reason),
                                 turn_id,
                                 &mut emit,
                                 &mut receipts,
@@ -4135,13 +4222,19 @@ impl Engine {
                             // cancellation and budget checks before replanning.
                             break;
                         }
+                        let message = if repeat.near {
+                            format!(
+                                "no progress: {} repeated a near-identical probe with no state change ({} attempts)",
+                                repeat.tool, repeat.repeats
+                            )
+                        } else {
+                            format!(
+                                "no progress: {} was requested again with identical arguments ({} attempts)",
+                                repeat.tool, repeat.repeats
+                            )
+                        };
                         return self.fail_turn_with_artifacts(
-                            EngineError::ContinuationExhausted {
-                                message: format!(
-                                    "no progress: {} was requested again with identical arguments ({} attempts)",
-                                    repeat.tool, repeat.repeats
-                                ),
-                            },
+                            EngineError::ContinuationExhausted { message },
                             turn_id,
                             &text.salvage,
                             &facts,

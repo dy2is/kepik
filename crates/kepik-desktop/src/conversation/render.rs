@@ -43,11 +43,11 @@ impl Conversation {
         &mut self,
         ui: &mut Ui,
         theme: &Theme,
-        can_branch: bool,
+        available: bool,
     ) -> Option<super::MessageAction> {
         let mut action = None;
-        let can_review = can_branch && self.can_review_reply();
-        let can_branch = can_branch && !self.running && !self.blocked();
+        let can_review = available && self.can_review_reply();
+        let can_branch = available && !self.running && !self.blocked();
         let t = *theme;
         self.failed_commands();
         let reveal = self.reveal_command.take();
@@ -459,6 +459,12 @@ impl Conversation {
                                     }
                                 }
                             }
+                            // The report action belongs to the failure message
+                            // above it and paints nothing at all when the
+                            // session is healthy.
+                            if available && self.reportable() && self.report_slot(ui, t) {
+                                action = Some(super::MessageAction::ReportProblem);
+                            }
                             // Render floating hover action strips last so they paint and hit-test
                             // cleanly above adjacent rows without mutating transcript height.
                             for target in action_targets {
@@ -816,6 +822,64 @@ impl Conversation {
         });
         selected
     }
+
+    /// The one inline action the failure message offers, plus the settled
+    /// outcome of a report already requested. Returns true only when the
+    /// operator clicked it this frame.
+    fn report_slot(&self, ui: &mut Ui, t: Theme) -> bool {
+        match &self.report {
+            super::ReportState::Idle => report_button(ui, t, true),
+            super::ReportState::Pending => {
+                report_button(ui, t, false);
+                false
+            }
+            // The page is already prefilled in the browser. Nothing was sent,
+            // and no second button is left behind.
+            super::ReportState::Opened => {
+                notice(
+                    ui,
+                    t.muted,
+                    icon::INFO,
+                    tr("The issue page is prefilled in your browser. Nothing was sent."),
+                );
+                false
+            }
+            // The daemon's refusal stays next to the action, with no URL.
+            super::ReportState::Failed(message) => {
+                notice(ui, t.error, icon::WARNING, message);
+                report_button(ui, t, true)
+            }
+        }
+    }
+}
+
+/// One short inline action, sized to its label. Disabled while the request is
+/// in flight, so a second click can never send a second report.
+fn report_button(ui: &mut Ui, t: Theme, enabled: bool) -> bool {
+    let label = tr(if enabled {
+        "Report this problem"
+    } else {
+        "Preparing the report…"
+    });
+    let width = (ui
+        .painter()
+        .layout_no_wrap(label.into(), ty::emphasized(ty::label_large()), t.text)
+        .size()
+        .x
+        + 58.)
+        .min(ui.available_width());
+    ui.add_enabled_ui(enabled, |ui| {
+        control(
+            ui,
+            t,
+            icon::ARROW_SQUARE_OUT,
+            label,
+            Kind::Soft,
+            vec2(width, 34.),
+        )
+        .clicked()
+    })
+    .inner
 }
 
 // Anchored floating overlay strip positioned cleanly below the message's edge

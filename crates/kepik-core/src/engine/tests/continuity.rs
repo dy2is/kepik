@@ -1,6 +1,49 @@
 //! Loopback providers, temporary workspaces and no user credentials.
 use super::*;
 
+/// The parent path — no `with_step_cap(0)`, no spine assumption — must stop a
+/// turn that keeps reading the SAME bytes. This is the production path the
+/// 13-hour session used: 95 turns, 50.6M input tokens, and nothing noticed the
+/// work had stopped producing new evidence.
+#[tokio::test]
+async fn a_parent_turn_stops_when_it_stops_learning() {
+    let count = 200;
+    // Every request re-reads the same file with a different call id: the bytes
+    // never change, so no observation is new.
+    let replies: Vec<_> = (0..count).map(|i| read_file(i, 0)).collect();
+    let provider = ScriptedProvider::start(replies).await;
+    let mut h = Harness::new(&provider);
+    std::fs::write(h.workspace.path().join("item-0.txt"), "Constant").unwrap();
+    h.run().await.0.unwrap();
+
+    let rows = h.events();
+    let stop = rows.last().unwrap();
+    assert_eq!(stop.get("reason"), Some(&json!("budget")));
+    assert_eq!(
+        stop.get("axis"),
+        Some(&json!("progress")),
+        "the parent turn must stop on the idle-stall axis, got {stop:?}"
+    );
+    let served = provider.finish().await.len();
+    assert!(
+        served < count,
+        "the turn must stop before exhausting the script, served {served} of {count}"
+    );
+    // The journal must name the window that actually fired. It used to write
+    // `DEFAULT_TURN_STEPS` (120) here while the gate stops at
+    // `IDLE_STALL_STEPS` (32), so a later reader could not tell a real cap
+    // from the model's own narration of one.
+    let budget = rows
+        .iter()
+        .find(|row| row.kind() == Some("budget"))
+        .expect("the stop journals a budget row");
+    assert_eq!(
+        budget.get("steps_without_progress"),
+        Some(&json!(crate::engine::IDLE_STALL_STEPS)),
+        "the budget row must report the real idle window, got {budget:?}"
+    );
+}
+
 fn read_file(i: usize, file: usize) -> Response {
     Response::sse(tool_stream(
         vec![tool(
@@ -207,6 +250,11 @@ async fn fresh_and_resumed_turns_name_remaining_steps_in_provider_requests() {
 async fn adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle() {
     // The first pass of A,B earns two observations. Repeating A,B cannot
     // extend the window even if the provider assigns new call IDs.
+    //
+    // `adaptive` here pins `with_step_cap(0)`, the child/adaptive path. The
+    // parent path is covered separately by
+    // `a_parent_turn_stops_when_it_stops_learning`, because the whole point of
+    // the fix is that the detector runs on BOTH.
     for cycle in [false, true] {
         let count = DEFAULT_TURN_STEPS as usize + 2;
         let mut replies: Vec<_> = (0..count)
@@ -237,17 +285,50 @@ async fn adaptive_turn_continues_new_reads_and_pauses_a_repeating_cycle() {
             assert_eq!(stop.get("axis"), Some(&json!("progress")));
         }
         let requests = provider.finish().await;
-        assert_eq!(requests.len(), count + usize::from(!cycle));
-        assert_eq!(
-            rows.iter()
-                .filter(|r| r.kind() == Some("tool_result"))
-                .count(),
-            count
-        );
+        // A repeating cycle now stops at the idle-stall window instead of
+        // running the full step budget: that is the fix this test guards.
+        if cycle {
+            assert!(
+                requests.len() < count,
+                "the repeating cycle must stop early, got {} of {count}",
+                requests.len()
+            );
+        } else {
+            assert_eq!(requests.len(), count + 1);
+        }
+        let tool_results = rows
+            .iter()
+            .filter(|r| r.kind() == Some("tool_result"))
+            .count();
+        if cycle {
+            // Each request reads one file, so the early stop leaves exactly
+            // one tool result per request served.
+            assert_eq!(tool_results, requests.len());
+        } else {
+            assert_eq!(tool_results, count);
+        }
         let last = requests.last().unwrap()["messages"].to_string();
         assert!(last.contains("Auto (no total step cap)"));
         assert!(!last.contains("/120 steps"));
-        assert!(!last.contains("pressure: critical"));
+        // The pressure gauge is measured, so this cycle must be VISIBLE: 122
+        // distinct observations with no mutation is exactly the drift the
+        // gauge exists to surface. An earlier revision asserted the opposite
+        // because `no_effect` was a hardcoded 0 that could never fire.
+        if cycle {
+            assert!(
+                last.contains("steps without a verified effect"),
+                "the repeating cycle must show on the no-effect gauge"
+            );
+            assert!(
+                last.contains("pressure:"),
+                "a repeating cycle must raise the pressure band"
+            );
+        } else {
+            assert!(
+                !last.contains("pressure: critical"),
+                "a productive inspection must not look critical"
+            );
+        }
     }
 }
 

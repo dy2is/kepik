@@ -538,6 +538,9 @@ impl Desktop {
                                 crate::conversation::MessageAction::Branch(branch) => {
                                     self.branch(branch)
                                 }
+                                crate::conversation::MessageAction::ReportProblem => {
+                                    self.request_report()
+                                }
                                 crate::conversation::MessageAction::OverrideRefusal { turn } => {
                                     self.override_refusal(turn)
                                 }

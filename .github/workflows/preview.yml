@@ -2,6 +2,24 @@ name: Windows preview
 on:
   push:
     branches: [main]
+    # Only product or CI inputs. Documentation, issue templates and repository
+    # metadata cannot change the binaries: four YAML-only commits once ran the
+    # full check matrix four times (21 minutes of CI) for nothing.
+    paths:
+      - 'crates/**'
+      - 'fixtures/**'
+      - 'bench/**'
+      - 'release/**'
+      - '!release/preview.txt'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      # Read by crates/kepik-core/tests/anti_slop_register.rs at runtime, so a
+      # register-only change can fail `cargo test`.
+      - 'docs/research/slop/**'
+      - '.github/workflows/preview.yml'
+      - '.github/workflows/tests.yml'
 
 permissions:
   contents: read
@@ -18,16 +36,24 @@ concurrency:
 
 jobs:
   checks:
+    needs: changes
+    # `changes` is skipped outside the upstream repository, so the matrix still
+    # runs when that job reported nothing.
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/tests.yml
     with:
       # Avoid the ARM runner queue for Windows previews. Still build both Mac targets.
       macos_intel: true
+      # The macOS leg only tests the portable crate, so a push that cannot reach
+      # it does not pay for that runner.
+      macos: ${{ needs.changes.outputs.types != 'false' }}
 
   changes:
     if: github.repository == 'dy2is/kepik' && !github.event.deleted
     runs-on: ubuntu-latest
     outputs:
       product: ${{ steps.diff.outputs.product }}
+      types: ${{ steps.diff.outputs.types }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +75,14 @@ jobs:
             [[ $? == 1 ]] || exit 1
             echo "product=true" >> "$GITHUB_OUTPUT"
           fi
+          # The macOS leg only builds and tests the portable wire/schema crate.
+          if git diff --quiet --no-renames "$BEFORE" "$GITHUB_SHA" -- \
+              crates/kepik-types/ Cargo.toml Cargo.lock rust-toolchain.toml .cargo/; then
+            echo "types=false" >> "$GITHUB_OUTPUT"
+          else
+            [[ $? == 1 ]] || exit 1
+            echo "types=true" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
     needs: changes
@@ -61,6 +95,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup show
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - name: Validate version and build with the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          try {
+            $number = [long]$env:GITHUB_RUN_NUMBER + [long]$env:PREVIEW_BUILD_OFFSET
+            ./release/New-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview" -BuildNumber $number
+          } catch {
+            Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+            throw
+          }
+      # Enabling real-time scanning before the compile made the compiler pay for
+      # it on every object file. It is only needed from here: the scan step below
+      # asserts an active, up-to-date Defender and scans every artifact itself.
       - name: Enable and update Defender on the temporary runner
         shell: powershell
         run: |
@@ -105,23 +159,6 @@ jobs:
             }
           } catch {
             Write-Host "::error::$($_.Exception.Message)"
-            throw
-          }
-      - run: rustup show
-      - name: Restore Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          cache-workspace-crates: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-      - name: Validate version and build with the pinned Rust toolchain
-        shell: pwsh
-        run: |
-          try {
-            $number = [long]$env:GITHUB_RUN_NUMBER + [long]$env:PREVIEW_BUILD_OFFSET
-            ./release/New-WindowsPreview.ps1 -Directory "$env:RUNNER_TEMP/preview" -BuildNumber $number
-          } catch {
-            Write-Host "::error::$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
             throw
           }
       - name: Check archive contents and scan each binary and the ZIP

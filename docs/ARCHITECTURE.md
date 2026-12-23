@@ -1,6 +1,6 @@
 # Kepik Architecture & Codebase Map
 
-Verified against commit `18dd802` (2026-12-11). Always verify line-level details against the source before editing.
+Verified against the workspace on 2026-12-23. Always verify line-level details against the source before editing.
 
 ## Workspace Crates & Binaries
 
@@ -11,7 +11,9 @@ Verified against commit `18dd802` (2026-12-11). Always verify line-level details
 | `crates/kepik-daemon` | `kepik-daemon` | Local WebSocket server (`127.0.0.1:8791`), per-session actor (`actor.rs`), startup config & effects posture enforcement (`config.rs`), wire event mapping (`wire.rs`), provider catalog (`catalog.rs`). |
 | `crates/kepik-tui` | `kepik-tui` | **Daemon-only** Material 3 Expressive terminal client (`app.rs`, `reducer.rs`, `render.rs`, `state.rs`, `theme.rs`, `inspector.rs`, `gate_modal.rs`, `daemon_client.rs`, `recovery_input.rs`). Enforced by `tests/architecture.rs`: zero `kepik-core` dependency, zero direct journal/provider access. |
 | `crates/kepik-desktop` | `kepik-desktop` | [Graphical project client](DESKTOP.md). One child daemon per window on an ephemeral loopback port. The client owns presentation and unsent drafts. The daemon owns project access, transcripts and provider selection. |
-| `crates/kepik-cli` | `kepik` | Product CLI: `launch` (spawns daemon + TUI, defaults to `--project`), `status`, `doctor`, `version`, `quality classify|report`, and staged storage inspection commands. |
+| `crates/kepik-setup` | `kepik-setup` (shipped as `KepikSetup.exe`) | Windows per-user installer. Checks the bundled executables against the lengths and SHA-256 hashes recorded at build time. |
+| `crates/kepik-updates` | *(lib)* | Update channel lookup (Stable / Preview / Nightly) and package verification, from public release metadata only. |
+| `crates/kepik-cli` | `kepik` | Product CLI: `launch` (spawns daemon + TUI, defaults to `--project`), `status`, `doctor`, `print-launch`, `report`, `version`, `quality classify`, `quality report`, `install local`, `install status`, `install rollback`, and staged storage inspection commands. |
 | `crates/kepik-devtools` | `kepik-devtools`, `no-false-success` | Non-product development/evidence tooling: `fixture-scan`, `model-evidence`, `pty-bench`, `chat-check`, and `no-false-success`. Never shipped as a product surface or gate authority. |
 
 ## Runtime Data Flow

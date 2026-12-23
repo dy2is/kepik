@@ -236,6 +236,11 @@ pub(crate) fn key_bindings_for(enhanced: bool) -> Vec<KeyEntry> {
             group: HelpGroup::Session,
         },
         KeyEntry {
+            keys: crate::report::REPORT_KEY_LABEL,
+            action: "draft a GitHub issue for this session and show its URL",
+            group: HelpGroup::Session,
+        },
+        KeyEntry {
             keys: "Esc  (composer)",
             action: "interrupt the active turn",
             group: HelpGroup::Session,
@@ -411,6 +416,11 @@ pub(crate) fn command_entries() -> &'static [CommandEntry] {
         CommandEntry {
             name: "/context",
             description: "show the daemon context report",
+            availability: Availability::Daemon,
+        },
+        CommandEntry {
+            name: "/report",
+            description: "draft a GitHub issue report for this session (Ctrl-O)",
             availability: Availability::Daemon,
         },
         CommandEntry {
@@ -1295,9 +1305,11 @@ mod tests {
     #[test]
     fn panel_shows_shortcuts_and_commands_headers() {
         let rows = build_rows("");
-        // Use a tall panel so both sections are visible
-        let buffer = paint_with(100, 50, &rows, "", 0, GlyphTier::UnicodeSafe);
-        let text = full_text(&buffer, 100, 50);
+        // Use a tall panel so both sections are visible. The registry gained
+        // one binding (Ctrl-O report), so the panel needs one more row than
+        // before; the assertion still requires BOTH section headers on screen.
+        let buffer = paint_with(100, 51, &rows, "", 0, GlyphTier::UnicodeSafe);
+        let text = full_text(&buffer, 100, 51);
         assert!(text.contains("SHORTCUTS"), "missing SHORTCUTS: {text}");
         assert!(text.contains("COMMANDS"), "missing COMMANDS: {text}");
         // The former top-level groups survive as secondary sub-headings.

@@ -8,7 +8,7 @@
 - **Evidence only:** never claim a pass or fix without citing the exact command and observed output. Prove critical guards with mutation checks (removing the guard fails the test).
 - **Safety:** never run `git reset --hard` or `git clean -fd`; never touch `~/.kern`; never commit secrets, tokens, or session journals; never push without explicit approval.
 - **Architecture:** `kepik-tui` is strictly daemon-only (no `kepik-core`, no local engine/journal/provider). Default daemon endpoint is `ws://127.0.0.1:8791`; default state root is `~/.kepik` (`KEPIK_HOME`).
-- **Effects posture:** `kepik launch` defaults to `KEPIK_EFFECTS=project` (approval-free `read`/`write`/`edit` inside the launch directory, sub-agent parity, journaled, no `exec`/network/outside-root). Raw `kepik-daemon` defaults to `off`.
+- **Effects posture:** `kepik launch` defaults to `KEPIK_EFFECTS=project` (approval-free `read`/`write`/`edit` inside the launch directory, journaled, plus sandboxed `exec` when the platform sandbox qualifies; sandboxed commands are network-isolated unless `KEPIK_EXEC_NET=full`). `machine` adds explicit local absolute paths, `staged` keeps per-effect approval in a disposable workspace, and raw `kepik-daemon` defaults to `off`.
 
 ## Interface work
 
@@ -16,9 +16,9 @@ For a new design task or a context handoff, use the [Material 3 Expressive field
 
 ## Workspace Crates
 
-`kepik-types` · `kepik-core` · `kepik-daemon` · `kepik-tui` · `kepik-cli` (`kepik`) · `kepik-devtools` (non-product tooling). See `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`.
+`kepik-types` · `kepik-core` · `kepik-daemon` · `kepik-tui` · `kepik-desktop` · `kepik-setup` · `kepik-updates` · `kepik-cli` (`kepik`) · `kepik-devtools` (non-product tooling). See `docs/ARCHITECTURE.md` and `docs/ROADMAP.md`.
 
-## Verification Commands (WSL, user `marty`)
+## Verification Commands (WSL)
 
 ```bash
 cargo fmt --all -- --check

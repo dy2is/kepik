@@ -11,7 +11,7 @@ mod config;
 mod connection;
 mod daemon;
 mod diagnostics;
-pub mod objective;
+pub(crate) mod objective;
 mod presets;
 pub mod provider_routes;
 mod sign_in;

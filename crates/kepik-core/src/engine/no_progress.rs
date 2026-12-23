@@ -17,6 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// a call as a transport artifact); the third request is the signal.
 pub(crate) const REPEAT_TOLERANCE: u32 = 2;
 
+/// How many near-identical effect requests one turn may issue before the
+/// dispatcher treats the sequence as a no-progress loop. The exact guard stays
+/// at [`REPEAT_TOLERANCE`]; this one is deliberately looser because it ignores
+/// volatile digits and whitespace, which a legitimate re-run may also change.
+pub(crate) const NEAR_TOLERANCE: u32 = 5;
+
 /// Tools whose repetition is a no-progress loop rather than normal inspection.
 ///
 /// `read`/`search` style inspection is excluded: an agent legitimately re-reads
@@ -33,7 +39,19 @@ pub(super) struct ProgressWindow {
 
 impl ProgressWindow {
     pub(super) fn stalled(&self, step: u32) -> bool {
-        step.saturating_sub(self.last_progress) >= super::DEFAULT_TURN_STEPS
+        step.saturating_sub(self.last_progress) >= super::IDLE_STALL_STEPS
+    }
+
+    /// Completed tool results since the last independent piece of evidence.
+    /// A large value means the turn is spending steps without learning
+    /// anything new; it never triggers a stop by itself.
+    pub(super) fn no_effect(&self, step: u32) -> u32 {
+        step.saturating_sub(self.last_progress)
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_progress(&self) -> u32 {
+        self.last_progress
     }
 
     pub(super) fn observe(
@@ -131,10 +149,43 @@ fn inspection_tool(result: &ToolResult) -> Option<&'static str> {
     .then_some(tool)
 }
 
+/// Mask the parts of a canonical argument fingerprint that change on every
+/// probe without changing the investigation: digit runs (timestamps, offsets,
+/// counts, ports) and whitespace runs. Everything else stays byte-exact.
+fn near_key(fingerprint: &str) -> String {
+    let mut out = String::with_capacity(fingerprint.len());
+    let mut last_space = false;
+    let mut last_digit = false;
+    for ch in fingerprint.chars() {
+        if ch.is_ascii_digit() {
+            if !last_digit {
+                out.push('#');
+            }
+            last_digit = true;
+            last_space = false;
+        } else if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+            }
+            last_space = true;
+            last_digit = false;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            last_space = false;
+            last_digit = false;
+        }
+    }
+    out
+}
+
 /// Tracks effect fingerprints across the iterations of one turn.
 #[derive(Default)]
 pub(crate) struct NoProgress {
     seen: BTreeMap<String, u32>,
+    /// Near-duplicate effect fingerprints: volatile digits and whitespace are
+    /// masked so a probe that only changes a timestamp or a log window still
+    /// counts as the same investigation.
+    near: BTreeMap<String, Frequency>,
     commands: BTreeMap<String, CommandAttempts>,
     replanned: bool,
     inspections: BTreeMap<String, Inspection>,
@@ -214,6 +265,9 @@ pub(crate) struct Repeat {
     pub tool: String,
     /// How many times this exact effect was requested, including this one.
     pub repeats: u32,
+    /// True when the fingerprint matched only after masking volatile digits
+    /// and whitespace. The caller words the reason differently.
+    pub near: bool,
 }
 
 impl NoProgress {
@@ -251,6 +305,7 @@ impl NoProgress {
         }
         if Self::published(result) {
             self.commands.clear();
+            self.near.clear();
             self.reset_command_advice();
         }
         // Exit zero alone does not establish a file change. Track batches,
@@ -361,7 +416,9 @@ impl NoProgress {
     /// A new instruction can legitimately ask for a recheck. Keep the
     /// separate, turn-wide protections against repeated effects intact.
     pub(crate) fn reset_advice(&mut self) {
-        self.plan_items.clear();
+        // A steering nudge retires the guidance, never the plan under
+        // observation: clearing `plan_items` here let any "continue" message
+        // silently restart the stale-plan clock.
         self.prior_plan_steps = 0;
         self.silent_batches = 0;
         self.batch_failed = false;
@@ -694,6 +751,26 @@ impl NoProgress {
             fingerprint: fingerprint.to_owned(),
             tool: tool.to_owned(),
             repeats: *count,
+            near: false,
+        })
+    }
+
+    /// Count near-duplicates separately from exact repeats. A probe that only
+    /// changes a timestamp, a counter or whitespace is the same investigation:
+    /// the exact guard never sees it, so this one carries the loop signal.
+    /// Only `exec` is masked; file bodies must stay byte-exact.
+    pub(crate) fn observe_near(&mut self, tool: &str, fingerprint: &str) -> Option<Repeat> {
+        if tool != "exec" {
+            return None;
+        }
+        let key = near_key(fingerprint);
+        let frequency = self.near.entry(key).or_default();
+        frequency.record(self.batch);
+        (frequency.count > NEAR_TOLERANCE).then(|| Repeat {
+            fingerprint: fingerprint.to_owned(),
+            tool: tool.to_owned(),
+            repeats: frequency.count,
+            near: true,
         })
     }
 
@@ -704,6 +781,12 @@ impl NoProgress {
             return None;
         }
         self.replanned = true;
+        if repeat.near {
+            return Some(
+                "Near-identical probes are not new evidence. Reuse the previous result or change strategy."
+                    .into(),
+            );
+        }
         let previous = self
             .commands
             .get(&repeat.fingerprint)?
@@ -728,6 +811,34 @@ mod tests {
             "status":"succeeded", "executed":true, "text":body, "meta":{}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_pressure_gauge_counts_results_since_the_last_new_evidence() {
+        let mut window = ProgressWindow::default();
+        // A fresh observation of new bytes is evidence: the gauge restarts.
+        window.observe(
+            0,
+            "read-a",
+            &json!({"path":"a"}),
+            &observation("read", "first"),
+        );
+        assert_eq!(window.no_effect(0), 0);
+        assert_eq!(window.last_progress(), 1);
+        // Re-reading the same bytes is not evidence, however the step advances.
+        window.observe(
+            1,
+            "read-a",
+            &json!({"path":"a","limit":2}),
+            &observation("read", "first"),
+        );
+        assert_eq!(window.no_effect(5), 4);
+        // A published file change is evidence again.
+        let mut change = observation("write", "published");
+        change.meta = json!({"content_sha256":"b".repeat(64)});
+        window.observe(6, "write-1", &json!({"path":"out"}), &change);
+        assert_eq!(window.no_effect(6), 0);
+        assert_eq!(window.last_progress(), 7);
     }
 
     #[test]
@@ -762,6 +873,9 @@ mod tests {
                 &observation("read", &format!("tick-{step}")),
             );
         }
+        // A published file at step 122 is new evidence, so the window restarts
+        // from there. The stall therefore reappears one full window later, not
+        // at the old 120-step default: assert the boundary, not the old number.
         assert!(window.stalled(121));
         let mut masked = observation("read", "hidden");
         masked.meta = json!({"redacted":true});
@@ -771,7 +885,15 @@ mod tests {
         change.meta = json!({"content_sha256":"a".repeat(64)});
         window.observe(122, "write1", &json!({"path":"a"}), &change);
         window.observe(200, "write2", &json!({"path":"b"}), &change);
-        assert!(!window.stalled(250));
+        // A published file at step 122 is new evidence, so the window restarts
+        // from that observation. Assert the boundary through the accessor
+        // instead of recomputing the anchor by hand.
+        let anchor = window.last_progress();
+        assert!(
+            !window.stalled(anchor + super::super::IDLE_STALL_STEPS - 1),
+            "a fresh publication restarts the window"
+        );
+        assert!(window.stalled(anchor + super::super::IDLE_STALL_STEPS));
     }
 
     #[test]
@@ -1166,7 +1288,9 @@ mod tests {
             assert_eq!(state.plan_age(&plan, 0), index);
             assert_eq!(state.plan_age(&plan, 1), index + 1);
             state.reset_advice();
-            assert_eq!(state.plan_age(&plan, 2), 0);
+            // Steering retires advice, not the plan clock: the age keeps
+            // counting so drift cannot be hidden by a "continue" message.
+            assert_eq!(state.plan_age(&plan, 2), 2);
             rows.push(row(json!({"kind":"turn_start","turn_id":format!("t{index}"),"continued_from_turn":previous})));
         }
         let mut unrelated = NoProgress::new();
@@ -1186,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_age_tracks_real_changes_and_resets_on_steering() {
+    fn plan_age_tracks_real_changes_and_survives_steering() {
         let mut state = NoProgress::new();
         let mut plan = PlanSnapshot::default();
         assert_eq!(state.plan_age(&plan, 7), 0);
@@ -1202,7 +1326,9 @@ mod tests {
         assert_eq!(state.plan_age(&plan, 14), 0);
         assert_eq!(state.plan_age(&plan, 20), 6);
         state.reset_advice();
-        assert_eq!(state.plan_age(&plan, 21), 0);
+        // A steering nudge retires guidance only. It must not restart the
+        // stale-plan clock, or any "continue" message would hide drift.
+        assert_eq!(state.plan_age(&plan, 21), 7);
         plan.items[0].status = PlanStepStatus::Done;
         assert_eq!(state.plan_age(&plan, 22), 0);
         assert_eq!(state.plan_age(&plan, 40), 0);
@@ -1256,6 +1382,72 @@ mod tests {
     fn a_first_effect_never_trips() {
         let mut tracker = NoProgress::new();
         assert_eq!(tracker.observe("edit", "fp-a"), None);
+    }
+
+    #[test]
+    fn a_probe_that_only_changes_numbers_and_spacing_is_a_near_duplicate() {
+        let mut tracker = NoProgress::new();
+        for n in 0..NEAR_TOLERANCE {
+            let probe = format!(r#"{{"cmd":"date -Is; journalctl --since '19:0{n}' | tail -6"}}"#);
+            assert!(
+                tracker.observe_near("exec", &probe).is_none(),
+                "near-duplicate {n} must stay tolerated"
+            );
+            tracker.finish_batch(true);
+        }
+        // Same investigation: only a digit and a whitespace run changed.
+        let blocked = tracker
+            .observe_near(
+                "exec",
+                r#"{"cmd":"date  -Is; journalctl --since '19:09' | tail -6"}"#,
+            )
+            .expect("the sixth near-duplicate is the loop signal");
+        assert!(blocked.near);
+        assert_eq!(blocked.repeats, NEAR_TOLERANCE + 1);
+        assert!(tracker.take_replan_hint(&blocked).is_some());
+    }
+
+    #[test]
+    fn distinct_probes_never_become_a_near_duplicate() {
+        let mut tracker = NoProgress::new();
+        for cmd in [
+            "ls -la", "pwd", "date -Is", "uname -a", "df -h", "free -m", "ps aux",
+        ] {
+            let probe = format!(r#"{{"cmd":"{cmd}"}}"#);
+            assert!(tracker.observe_near("exec", &probe).is_none());
+        }
+    }
+
+    #[test]
+    fn near_duplicates_ignore_file_bodies() {
+        let mut tracker = NoProgress::new();
+        for _ in 0..(NEAR_TOLERANCE + 3) {
+            assert!(tracker.observe_near("edit", "same-file-body").is_none());
+            assert!(tracker.observe_near("write", "same-file-body").is_none());
+        }
+    }
+
+    #[test]
+    fn a_published_edit_resets_the_near_duplicate_count() {
+        let mut tracker = NoProgress::new();
+        for _ in 0..NEAR_TOLERANCE {
+            assert!(tracker
+                .observe_near("exec", r#"{"cmd":"probe 1"}"#)
+                .is_none());
+            tracker.finish_batch(true);
+        }
+        let edit: crate::tools::ToolResult = serde_json::from_value(serde_json::json!({
+            "protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,"call_id":"c",
+            "tool":"edit","status":"succeeded","executed":true,"text":"","meta":{}
+        }))
+        .unwrap();
+        tracker.after_result("patch", &edit);
+        for _ in 0..NEAR_TOLERANCE {
+            assert!(tracker
+                .observe_near("exec", r#"{"cmd":"probe 2"}"#)
+                .is_none());
+            tracker.finish_batch(true);
+        }
     }
 
     #[test]

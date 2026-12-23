@@ -114,7 +114,7 @@ fn redact_patterns(text: &str) -> String {
 fn redact_high_entropy_tokens(text: &str) -> String {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     let token = TOKEN.get_or_init(|| Regex::new(r"[A-Za-z0-9._~+=-]{32,}").unwrap());
-    token
+    let mut out = token
         .replace_all(text, |captures: &regex::Captures<'_>| {
             let value = captures.get(0).expect("token capture").as_str();
             if is_high_entropy_token(value) {
@@ -123,7 +123,25 @@ fn redact_high_entropy_tokens(text: &str) -> String {
                 value.to_owned()
             }
         })
-        .into_owned()
+        .into_owned();
+    // Base64 secrets contain `/`, which is also the path separator. Widening the
+    // general charset to include it rewrote functional file paths (`output_path`
+    // became `[redacted-by-kepik]` in the durable journal). Match the narrow
+    // shape instead: a long run of pure base64, which cannot contain `.` or `-`
+    // and therefore cannot be a path with an extension or a kebab-case segment.
+    static BASE64: OnceLock<Regex> = OnceLock::new();
+    let base64 = BASE64.get_or_init(|| Regex::new(r"[A-Za-z0-9+/=]{40,}").unwrap());
+    out = base64
+        .replace_all(&out, |captures: &regex::Captures<'_>| {
+            let value = captures.get(0).expect("base64 capture").as_str();
+            if is_high_entropy_token(value) {
+                PATTERN_MARKER.to_owned()
+            } else {
+                value.to_owned()
+            }
+        })
+        .into_owned();
+    out
 }
 
 fn is_high_entropy_token(value: &str) -> bool {
@@ -160,7 +178,25 @@ fn is_high_entropy_token(value: &str) -> bool {
 fn has_vendor_prefix(text: &str) -> bool {
     ["sk-", "AKIA", "ghp_", "xoxb-", "Bearer "]
         .iter()
-        .any(|marker| text.contains(marker))
+        .any(|marker| {
+            let mut cursor = 0;
+            while let Some(relative) = text[cursor..].find(marker) {
+                let start = cursor + relative;
+                // Same word boundary as the scrubber: `task-force` is prose, not
+                // a credential. Without this, the fail-closed guard refused
+                // legitimate reports that merely contained an `sk-` substring.
+                let starts_a_word = start == 0
+                    || text[..start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|previous| !previous.is_alphanumeric());
+                if starts_a_word {
+                    return true;
+                }
+                cursor = start + marker.len();
+            }
+            false
+        })
 }
 
 /// True when any shared rule would redact part of `text`. This is the single
@@ -221,6 +257,15 @@ fn sensitive_key(key: &str) -> bool {
         "credential",
         "private_key",
         "private-key",
+        // Cookie jars, connection strings, webhook URLs and signatures carry
+        // credentials without naming one of the words above. A session cookie
+        // was emitted verbatim because `cookie` was not on this list.
+        "cookie",
+        "dsn",
+        "signature",
+        "webhook",
+        "access_key",
+        "access-key",
     ]
     .iter()
     .any(|needle| key.contains(needle))
@@ -248,6 +293,18 @@ pub fn redact_for_diagnostics(text: &str) -> String {
         let mut cursor = 0;
         while let Some(relative) = out[cursor..].find(marker) {
             let start = cursor + relative;
+            // A vendor token starts a word. Without this boundary check, prose
+            // is rewritten: `task-force risk-based disk-usage` became
+            // `ta[REDACTED] ri[REDACTED] di[REDACTED]`.
+            if start > 0
+                && out[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|previous| previous.is_alphanumeric())
+            {
+                cursor = start + marker.len();
+                continue;
+            }
             let token_start = start + marker.len();
             let end = out[token_start..]
                 .find(|character: char| {

@@ -27,6 +27,13 @@ use std::{
     time::Duration,
 };
 
+/// How a settled report panel reaches the browser. The real binary spawns the
+/// platform opener; unit tests use a no-op so no test ever launches one.
+#[cfg(not(test))]
+const OPEN_REPORT_URL: fn(&str) -> io::Result<()> = crate::report::open_issue_url;
+#[cfg(test)]
+const OPEN_REPORT_URL: fn(&str) -> io::Result<()> = |_| Ok(());
+
 /// M3 Expressive rank 9 (signature moment #2): presentation-only state for the
 /// transient turn-completion toast. It lives ONLY in the app loop — never in
 /// ViewState/the projection reducer, never on the wire. The durable footer
@@ -522,6 +529,7 @@ fn route_app_key(
             || pending_gate
             || view.gate_modal.is_some()
             || view.help.is_some()
+            || view.report_panel.is_some()
             || view.model_picker.is_some()
             || view.session_switcher.is_some()
             || view.inspector.is_some())
@@ -568,6 +576,11 @@ fn route_app_key(
     if view.session_switcher.is_some() && !detach {
         return InputAction::Key(key);
     }
+    if view.report_panel.is_some() && !detach {
+        // The report panel is informational: Esc dismisses it and every other
+        // key stays inside the surface instead of editing a hidden draft.
+        return InputAction::Key(key);
+    }
     if view.help.is_some()
         && !detach
         && !(control && key.code == KeyCode::Char('h'))
@@ -598,6 +611,7 @@ fn can_interrupt_turn(generation: crate::GenerationState) -> bool {
 
 fn suppress_paste(view: &crate::ViewState) -> bool {
     view.help.is_some()
+        || view.report_panel.is_some()
         || view.model_picker.is_some()
         || view.session_switcher.is_some()
         || view
@@ -1246,6 +1260,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     let mut pending_models_request: Option<Value> = None;
     let mut pending_model_request: Option<Value> = None;
     let mut pending_context_request: Option<Value> = None;
+    let mut pending_report_request: Option<Value> = None;
     let mut pending_sessions_request: Option<Value> = None;
     let mut pending_switch: Option<crate::session_switcher::SwitchTarget> = None;
     let mut pending_switch_notice: Option<String> = None;
@@ -1492,6 +1507,20 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             }
                             needs_render = true;
                         }
+                        match crate::report::acknowledge_report_response(
+                            &mut pending_report_request,
+                            &response,
+                            &OPEN_REPORT_URL,
+                        ) {
+                            crate::report::ReportAck::Unrelated => {}
+                            crate::report::ReportAck::Settled(panel) => {
+                                // The panel is the whole outcome: a URL on
+                                // success, the daemon message on failure, and
+                                // never both.
+                                view_state.report_panel = Some(panel);
+                                needs_render = true;
+                            }
+                        }
                         if let Some(outcome) = crate::inspector::acknowledge_queue_change(
                             &mut pending_queue_change,
                             view_state.inspector.as_mut(),
@@ -1697,6 +1726,14 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     &mut pending_context_request,
                     &mut pending_recovery_request,
                 );
+            let report_request_interrupted = pending_report_request.take().is_some();
+            if report_request_interrupted {
+                if let Some(panel) = view_state.report_panel.as_mut() {
+                    *panel = crate::report::ReportPanel::failed(
+                        "report request interrupted; retry after reconnect",
+                    );
+                }
+            }
             reducer.set_connected(false);
             pending_models_request = None;
             pending_sessions_request = None;
@@ -1728,6 +1765,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 "queue change delivery uncertain; reconnecting without resending".into()
             } else if recovery_request_uncertain {
                 "recovery delivery uncertain; reconnecting without resending".into()
+            } else if report_request_interrupted {
+                "report request interrupted; reconnecting; retry after attach".into()
             } else if context_request_interrupted {
                 "context request interrupted; reconnecting; retry after attach".into()
             } else {
@@ -1889,6 +1928,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     pending_models_request = None;
                     pending_sessions_request = None;
                     pending_interrupt_request = None;
+                    pending_report_request = None;
                     find_input.finish(&mut input_buffer);
                     daemon_notice = Some(pending_switch_notice.take().unwrap_or_else(|| {
                         format!(
@@ -2905,6 +2945,26 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     }
                     needs_render = true;
                 }
+                (InputAction::Report, _) => {
+                    // One action, no typing: the daemon builds the draft and
+                    // this client only presents its URL. `/report` runs this
+                    // exact dispatch, so the shortcut is never required.
+                    let blocked = crate::report::report_blocked_notice(
+                        view_state.modal_open(),
+                        reducer.pending_gate.is_some(),
+                        find_input.is_active(),
+                    );
+                    if let Some(notice) = crate::report::dispatch_report_action(
+                        &mut view_state.report_panel,
+                        &mut pending_report_request,
+                        &session_id,
+                        blocked,
+                        |method, params| client.send_request(method, params),
+                    ) {
+                        daemon_notice = Some(notice.into());
+                    }
+                    needs_render = true;
+                }
                 (InputAction::HistoryOlder, _) => {
                     // The PythonHistoryProjector intentionally only accepts
                     // chronological pages. Requesting an older page here would
@@ -3006,6 +3066,61 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         _ => {}
                     }
                     needs_render = true;
+                }
+                (InputAction::Key(key), _) if view_state.report_panel.is_some() => {
+                    // The panel is informational and dismissible; it owns no
+                    // daemon decision. Esc closes it, and the URL can be longer
+                    // than the frame, so Up/Down/PgUp/PgDn scroll it.
+                    if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                        view_state.report_panel = None;
+                        needs_render = true;
+                    } else {
+                        let (cols, rows) = (view_state.terminal_width, view_state.terminal_height);
+                        let mut scrolled = false;
+                        if let Some(panel) = view_state.report_panel.as_mut() {
+                            match key.code {
+                                KeyCode::Up if key.modifiers.is_empty() => {
+                                    panel.scroll = panel.scroll.saturating_sub(1);
+                                    scrolled = true;
+                                }
+                                KeyCode::Down if key.modifiers.is_empty() => {
+                                    panel.scroll = panel.scroll.saturating_add(1);
+                                    scrolled = true;
+                                }
+                                KeyCode::PageUp if key.modifiers.is_empty() => {
+                                    let page = crate::report::page_rows(
+                                        panel,
+                                        usize::from(cols),
+                                        usize::from(rows),
+                                        &theme,
+                                    );
+                                    panel.scroll = panel.scroll.saturating_sub(page);
+                                    scrolled = true;
+                                }
+                                KeyCode::PageDown if key.modifiers.is_empty() => {
+                                    let page = crate::report::page_rows(
+                                        panel,
+                                        usize::from(cols),
+                                        usize::from(rows),
+                                        &theme,
+                                    );
+                                    panel.scroll = panel.scroll.saturating_add(page);
+                                    scrolled = true;
+                                }
+                                _ => {}
+                            }
+                            if scrolled {
+                                let max = crate::report::max_scroll(
+                                    panel,
+                                    usize::from(cols),
+                                    usize::from(rows),
+                                    &theme,
+                                );
+                                panel.scroll = panel.scroll.min(max);
+                            }
+                        }
+                        needs_render |= scrolled;
+                    }
                 }
                 (InputAction::Key(key), _) if view_state.session_switcher.is_some() => {
                     let outcome = view_state
@@ -3577,6 +3692,31 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                     .unwrap_or_default();
                                 view_state.open_help(prefilter);
                                 daemon_notice = None;
+                            }
+                            needs_render = true;
+                            continue;
+                        }
+                        if is_report_command(input_buffer.as_str()) {
+                            // The slash command takes the exact Ctrl-O path:
+                            // the same pending correlation guard, the same
+                            // panel, and the same opener on the correlated
+                            // response. The command itself is always consumed;
+                            // a gate or another surface only refuses the action.
+                            input_buffer.clear();
+                            let blocked = crate::report::report_blocked_notice(
+                                view_state.modal_open(),
+                                reducer.pending_gate.is_some(),
+                                find_input.is_active(),
+                            );
+                            match crate::report::dispatch_report_action(
+                                &mut view_state.report_panel,
+                                &mut pending_report_request,
+                                &session_id,
+                                blocked,
+                                |method, params| client.send_request(method, params),
+                            ) {
+                                Some(notice) => daemon_notice = Some(notice.into()),
+                                None => daemon_notice = None,
                             }
                             needs_render = true;
                             continue;
@@ -5144,6 +5284,134 @@ mod tests {
             route_app_key(escape, &view, true, false),
             InputAction::EndFind { clear: true }
         );
+    }
+
+    #[test]
+    fn ctrl_o_reports_from_the_composer_and_the_panel_owns_its_own_keys() {
+        let mut view = crate::ViewState::new(80, 24);
+        let report = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(
+            route_app_key(report, &view, false, false),
+            InputAction::Report
+        );
+        view.report_panel = Some(crate::report::ReportPanel::pending());
+        // The panel is dismissible and informational: Esc and every other key
+        // stay inside it instead of acting on a hidden composer.
+        assert_eq!(
+            route_app_key(escape, &view, false, false),
+            InputAction::Key(escape)
+        );
+        assert_eq!(
+            route_app_key(report, &view, false, false),
+            InputAction::Key(report)
+        );
+    }
+
+    #[test]
+    fn the_report_slash_command_emits_exactly_one_request_for_the_attached_session() {
+        // `/report` is the typed form of Ctrl-O; both call this one action.
+        assert!(is_report_command("/report"));
+        let mut panel = None;
+        let mut pending = None;
+        let mut calls: Vec<(String, Value)> = Vec::new();
+        let notice = crate::report::dispatch_report_action(
+            &mut panel,
+            &mut pending,
+            "session-7",
+            crate::report::report_blocked_notice(false, false, false),
+            |method, params| {
+                calls.push((method.to_owned(), params));
+                Ok(json!(11))
+            },
+        );
+        assert_eq!(notice, None, "an attached session is not refused");
+        assert_eq!(calls.len(), 1, "one command must emit one request");
+        assert_eq!(calls[0].0, crate::report::REPORT_METHOD);
+        assert_eq!(calls[0].1, json!({"session_id": "session-7"}));
+        assert_eq!(pending, Some(json!(11)));
+        assert!(
+            panel.is_some_and(|panel| panel.pending),
+            "the pending panel must be the only surface claimed"
+        );
+    }
+
+    #[test]
+    fn a_second_report_slash_command_while_pending_emits_nothing() {
+        let mut panel = None;
+        let mut pending = None;
+        let mut calls = 0;
+        let send = |method: &str, params: Value| {
+            calls += 1;
+            assert_eq!(method, crate::report::REPORT_METHOD);
+            assert_eq!(params, json!({"session_id": "session-7"}));
+            Ok(json!(11))
+        };
+        assert_eq!(
+            crate::report::dispatch_report_action(
+                &mut panel,
+                &mut pending,
+                "session-7",
+                None,
+                send
+            ),
+            None
+        );
+        let notice = crate::report::dispatch_report_action(
+            &mut panel,
+            &mut pending,
+            "session-7",
+            None,
+            |_, _| {
+                calls += 1;
+                Ok(json!(12))
+            },
+        );
+        assert_eq!(notice, None);
+        assert_eq!(calls, 1, "the pending request must not be duplicated");
+        assert_eq!(pending, Some(json!(11)), "the first correlation is kept");
+        assert!(panel.is_some_and(|panel| panel.pending));
+    }
+
+    #[test]
+    fn a_report_slash_command_blocked_by_a_gate_or_surface_emits_nothing() {
+        for (modal_open, pending_gate, find_active, expected) in [
+            (
+                false,
+                true,
+                false,
+                "cannot draft a report while a gate is pending; resolve it first",
+            ),
+            (
+                true,
+                false,
+                false,
+                "cannot draft a report while another surface is open; close it first",
+            ),
+            (
+                false,
+                false,
+                true,
+                "cannot draft a report while another surface is open; close it first",
+            ),
+        ] {
+            let mut panel = None;
+            let mut pending = None;
+            let mut calls = 0;
+            let notice = crate::report::dispatch_report_action(
+                &mut panel,
+                &mut pending,
+                "session-7",
+                crate::report::report_blocked_notice(modal_open, pending_gate, find_active),
+                |_, _| {
+                    calls += 1;
+                    Ok(json!(11))
+                },
+            );
+            assert_eq!(notice, Some(expected));
+            assert_eq!(calls, 0, "a blocked action must not reach the daemon");
+            assert!(panel.is_none() && pending.is_none());
+        }
     }
 
     #[test]

@@ -59,6 +59,9 @@ pub mod python_history;
 pub(crate) mod recovery_input;
 pub mod reducer;
 pub mod render;
+// One-action GitHub issue draft: sends the daemon's `report` RPC and paints the
+// daemon-built prefilled URL. It never builds the report or posts anything.
+pub(crate) mod report;
 mod scroll;
 pub mod scrollbar;
 pub(crate) mod session_switcher;

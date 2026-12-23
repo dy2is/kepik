@@ -34,8 +34,14 @@ jobs:
           ./release/Get-ReleaseChannel.ps1 -Tag $env:GITHUB_REF_NAME -WorkspaceVersions $metadata.packages.version
           "version=$($metadata.packages[0].version)" >> $env:GITHUB_OUTPUT
 
+  # A tag is published only from tested code: the signing job waits for the full
+  # workspace matrix instead of trusting whatever the branch last ran.
+  checks:
+    if: github.event.created && !github.event.deleted
+    uses: ./.github/workflows/tests.yml
+
   release:
-    needs: check
+    needs: [check, checks]
     environment: windows-release
     runs-on: [self-hosted, Windows, X64, kepik-signing]
     timeout-minutes: 90

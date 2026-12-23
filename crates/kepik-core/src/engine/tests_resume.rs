@@ -361,6 +361,96 @@ async fn resumed_turn_gets_fresh_env_derived_budgets() {
     assert_eq!(rig.engine.retry_budget().retries_used(), 0);
 }
 
+/// A resumed turn carries the objective's retry history into the monotonic
+/// ceiling. The per-request budgets stay fresh, but `Continue` cannot re-arm a
+/// storm the journal already recorded.
+#[tokio::test]
+async fn resumed_turn_keeps_the_objective_retry_ceiling() {
+    use crate::engine::resilience::RetryBudget;
+    let provider = LoopbackProvider::start(vec![answer("continue")]).await;
+    let mut rig = Rig::new(&provider, Box::new(RejectingToolHost));
+    rig.engine
+        .journal
+        .emit("user", json!({"text":"work after retries"}))
+        .unwrap();
+    rig.engine
+        .journal
+        .emit("turn_start", json!({"turn_id":"t1","model":"test-model"}))
+        .unwrap();
+    for n in 0..RetryBudget::OBJECTIVE_MAX_RETRIES {
+        rig.engine
+            .journal
+            .emit(
+                "retry",
+                json!({"turn_id":"t1","class":"server","retry":n,"delay_ms":50,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider HTTP 524"}),
+            )
+            .unwrap();
+    }
+    rig.engine
+        .journal
+        .emit("turn_end", json!({"turn_id":"t1","reason":"error"}))
+        .unwrap();
+    rig.engine
+        .journal
+        .emit(
+            "turn_start",
+            json!({"turn_id":"t2","model":"test-model","continued_from_turn":"t1"}),
+        )
+        .unwrap();
+
+    let outcome = resume(&mut rig.engine, ResumeConfig::disabled(), 10_000.0).await;
+    assert_eq!(outcome, ResumeOutcome::Resuming);
+    assert_eq!(provider.finish().await.len(), 1);
+    assert!(rig.engine.retry_budget().objective_ceiling_reached());
+    assert_eq!(rig.engine.retry_budget().remaining(), 3);
+}
+
+/// A new user instruction starts a new objective, so the ceiling resets.
+#[tokio::test]
+async fn a_new_user_instruction_resets_the_objective_retry_ceiling() {
+    use crate::engine::resilience::RetryBudget;
+    let provider = LoopbackProvider::start(vec![answer("continue")]).await;
+    let mut rig = Rig::new(&provider, Box::new(RejectingToolHost));
+    rig.engine
+        .journal
+        .emit("user", json!({"text":"first objective"}))
+        .unwrap();
+    rig.engine
+        .journal
+        .emit("turn_start", json!({"turn_id":"t1","model":"test-model"}))
+        .unwrap();
+    for n in 0..RetryBudget::OBJECTIVE_MAX_RETRIES {
+        rig.engine
+            .journal
+            .emit(
+                "retry",
+                json!({"turn_id":"t1","class":"server","retry":n,"delay_ms":50,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider HTTP 524"}),
+            )
+            .unwrap();
+    }
+    rig.engine
+        .journal
+        .emit("turn_end", json!({"turn_id":"t1","reason":"error"}))
+        .unwrap();
+    rig.engine
+        .journal
+        .emit("user", json!({"text":"second objective"}))
+        .unwrap();
+    rig.engine
+        .journal
+        .emit(
+            "turn_start",
+            json!({"turn_id":"t2","model":"test-model","continued_from_turn":"t1"}),
+        )
+        .unwrap();
+
+    let outcome = resume(&mut rig.engine, ResumeConfig::disabled(), 10_000.0).await;
+    assert_eq!(outcome, ResumeOutcome::Resuming);
+    assert_eq!(provider.finish().await.len(), 1);
+    assert!(!rig.engine.retry_budget().objective_ceiling_reached());
+    assert_eq!(rig.engine.retry_budget().remaining(), 3);
+}
+
 /// RED 5 — a journal silent past `KEPIK_RESUME_MAX_AGE_S` closes honestly with
 /// `turn_end { reason: "resume_expired", detail: "journal silent for 2.0h …" }`
 /// and makes NO billed provider request on a silent journal.
