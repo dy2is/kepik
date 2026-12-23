@@ -9,7 +9,7 @@ license.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 base64 = "0.22"
-jsonwebtoken = { version = "9.3", default-features = false }
+jsonwebtoken = { version = "10.3", default-features = false }
 webbrowser = { version = "1", default-features = false }
 zeroize = "1"
 tokio.workspace = true
