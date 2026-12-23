@@ -6,11 +6,15 @@ on:
         description: Run native tests on Intel and cross-compile the Apple silicon tests
         type: boolean
         default: false
+      macos:
+        description: Run the portable types leg on macOS
+        type: boolean
+        default: true
   pull_request:
   push:
     # Main runs the same jobs inside preview.yml, including docs-only pushes.
+    # Release tags are tested by release.yml, which calls this workflow.
     branches-ignore: [main]
-    tags: ['**']
 permissions:
   contents: read
 
@@ -21,6 +25,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,6 +67,7 @@ jobs:
   rust-release:
     name: Rust release build (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,15 +83,32 @@ jobs:
 
   # Only the portable wire/schema crate is checked on these platforms.
   # Native storage, sandbox, process control, and terminal support are unqualified.
-  rust-platform-types:
-    name: Rust portable types (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - windows-latest
-          - ${{ inputs.macos_intel && 'macos-26-intel' || 'macos-latest' }}
-    runs-on: ${{ matrix.os }}
+  # The two platforms are separate jobs so a caller can drop the macOS leg
+  # without also dropping Windows; the names match the former matrix entries.
+  rust-platform-types-windows:
+    name: Rust portable types (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show
+      - run: cargo clippy -p kepik-types --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p kepik-types --locked
+
+  rust-platform-types-macos:
+    name: Rust portable types (${{ inputs.macos_intel == false && 'macos-latest' || 'macos-26-intel' }})
+    # The inputs context is empty for the push and pull_request triggers, so the
+    # value is serialized: only an explicit `macos: false` from a caller that
+    # cannot have changed the crate skips this leg.
+    if: ${{ toJSON(inputs.macos) != 'false' }}
+    # The ARM queue (`macos-latest`) starves for tens of minutes; the x64 image
+    # is available in minutes. Apple silicon is still covered by the
+    # cross-compile step below, so nothing is lost by running natively on Intel.
+    runs-on: ${{ inputs.macos_intel == false && 'macos-latest' || 'macos-26-intel' }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +118,6 @@ jobs:
       - run: cargo clippy -p kepik-types --all-targets --all-features --locked -- -D warnings
       - run: cargo test -p kepik-types --locked
       - name: Also build the Apple silicon test binaries
-        if: matrix.os == 'macos-26-intel'
         run: |
           rustup target add aarch64-apple-darwin
           cargo test -p kepik-types --target aarch64-apple-darwin --locked --no-run
