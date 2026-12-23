@@ -151,7 +151,7 @@ fn assert_url_is_one_query(issue_url: &str) {
     for (offset, _) in issue_url.match_indices('&') {
         let rest = &issue_url[offset + 1..];
         assert!(
-            rest.starts_with("body=") || rest.starts_with("title="),
+            rest.starts_with("body=") || rest.starts_with("title=") || rest.starts_with("labels="),
             "raw `&` outside a query separator in: {issue_url}"
         );
     }

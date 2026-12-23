@@ -54,6 +54,10 @@ pub const MAX_JOURNAL_ROWS: usize = 50;
 /// Ceiling for the last `turn_end` reason, in characters.
 pub const MAX_REASON_CHARS: usize = 120;
 
+/// Labels the prefilled issue carries. They must exist on the repository: an
+/// unknown label can make GitHub answer `404` instead of opening the form.
+const ISSUE_LABELS: &str = "session-report,bug";
+
 /// Marker appended when the encoded body hits [`MAX_URL_BODY_CHARS`].
 const TRUNCATION_MARKER: &str = "… [truncated]";
 
@@ -256,9 +260,10 @@ impl Facts {
 
     fn issue_url(&self, markdown: &str) -> String {
         format!(
-            "{ISSUE_NEW_URL}?title={}&body={}",
+            "{ISSUE_NEW_URL}?title={}&body={}&labels={}",
             percent_encode(&self.title()),
-            encode_body_capped(markdown)
+            encode_body_capped(markdown),
+            percent_encode(ISSUE_LABELS)
         )
     }
 }

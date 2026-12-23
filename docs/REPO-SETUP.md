@@ -4,11 +4,9 @@ What the issue flow expects from `github.com/dy2is/kepik`, and what is still man
 Nothing here is required for the app to work; it decides how good the issues look once
 they arrive.
 
-## Labels to create
+## Labels
 
-Settings → Labels → New label. The generated report does not attach labels yet: an
-unknown label in a prefilled URL can make GitHub answer `404`, so the URL stays
-label-free until these exist.
+Created on 2026-12-23:
 
 | Label | Colour | Use |
 |---|---|---|
@@ -19,8 +17,10 @@ label-free until these exist.
 | `ui` | `#1d76db` | TUI, desktop, rendering |
 | `performance` | `#c5def5` | slow turns, context, token cost |
 
-Once `session-report` and `bug` exist, add `&labels=session-report,bug` to the URL
-built in `crates/kepik-core/src/diagnostics/report.rs` (`issue_url`).
+The generated URL carries `labels=session-report,bug`. If either label is renamed
+or deleted, remove it from `ISSUE_LABELS` in
+`crates/kepik-core/src/diagnostics/report.rs`: an unknown label can make GitHub
+answer `404` instead of opening the page.
 
 ## Security
 
