@@ -20,6 +20,9 @@ Base : `403feac` (origin/main) + commits ci-dessous.
 | `67c8a62` | Test : l'acteur répond `indeterminate`, pas `accepted` | 384 tests démon |
 | `783d99d` | **`diagnostics::report`** : rapport d'issue GitHub, allowlist + double garde fail-closed | 11 tests + 3 mutations |
 | `8b25bbf` | **`kepik report --session <id>`** : première surface utilisable | 8 tests + 2 mutations |
+| `1322475` | RPC démon `report` (le TUI est daemon-only) | 6 tests + 2 mutations |
+| `448c478` | **Ctrl-O** dans le TUI : panneau avec l'URL | 1181 tests TUI |
+| `e8449c9` | Ouverture du navigateur par l'ouvreur système, **sans dépendance** | 5 tests + 1 mutation |
 
 **État final mesuré** : `cargo test -p kepik-core --locked --lib` = **1918 passed, 0 failed, 17 ignored**.
 `cargo test -p kepik-core --locked --test diagnostics_report` = **11 passed**.
@@ -132,12 +135,12 @@ tout Mac était rapporté comme Windows. Corrigé + test de régression.
 
 | # | Chantier | Pourquoi |
 |---|---|---|
-| 1 | **Bouton TUI/desktop** sur `diagnostics::report` | la CLI existe, l'interface non |
-| 2 | **P3 — provenance** : champ `source` (`human`/`agent`/`default`) sur les lignes `meta` | 17 changements de `permission_mode` sans auteur |
-| 3 | Interface : label dit **120**, code coupe à **32** | mensonge visible |
-| 4 | `KEPIK_SUBAGENT_STALL_S` documentée mais **inerte** | doc mensongère |
-| 5 | Secrets du journal **au repos** | mot de passe Proton en clair à `L13427` ; le rapport nettoie à l'envoi, pas le fichier |
-| 6 | Politique de changement de modèle (31 bascules, dont 429) | cause probable du « il se confond » |
+| 1 | **P3 — provenance** : champ `source` (`human`/`agent`/`default`) sur les lignes `meta` | 17 changements de `permission_mode` sans auteur |
+| 2 | Interface : label dit **120**, code coupe à **32** | mensonge visible |
+| 3 | `KEPIK_SUBAGENT_STALL_S` documentée mais **inerte** | doc mensongère |
+| 4 | Secrets du journal **au repos** | mot de passe Proton en clair à `L13427` ; le rapport nettoie à l'envoi, pas le fichier |
+| 5 | Politique de changement de modèle (31 bascules, dont 429) | cause probable du « il se confond » |
+| 6 | **Option B (device-flow GitHub)** | chantier séparé : login, vault, scopes, révocation |
 
 **Retiré de la liste** : « contexte bridé à 32 K ». Faux : le catalogue provider
 fournit la fenêtre et gagne (`daemon.rs:4977-4982`, `discovery.rs:578-604` accepte
