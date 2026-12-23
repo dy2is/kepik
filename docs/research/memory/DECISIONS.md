@@ -22,6 +22,9 @@ Une ligne par décision, avec la preuve. Sert à ne pas re-débattre ce qui est 
 | 2026-12-23 | Rapport : **double garde** `contains_secret_pattern` **et** stabilité sous `redact_for_diagnostics` | les deux détecteurs se contredisent : `AKIA1234` n'est vu que par le premier, `[secret]…[/secret]` que par le second | livré `783d99d` |
 | 2026-12-23 | Rapport : `darwin` testé **avant** `win` | `darwin` contient `win` : tout Mac était rapporté comme Windows | livré `783d99d` |
 | 2026-12-23 | Rapport : **jamais d'envoi automatique** | un agent ne doit pas pouvoir persister une action irréversible | livré `783d99d` |
+| 2026-12-23 | Rapport : **option A retenue** — le bouton ouvre la page pré-remplie, aucun compte GitHub dans Kepik | le navigateur fournit la session ; zéro secret stocké, zéro serveur | en cours |
+| 2026-12-23 | **Option C (relais serveur) refusée** | exige un service, un bot token, de l'anti-spam et une politique de confidentialité ; rend l'envoi automatique et irréversible | refusé |
+| 2026-12-23 | **Option B (device-flow) reportée** à un chantier « intégration GitHub » | ce n'est pas un bouton : login, stockage du token dans le vault existant, scopes, révocation, « poster en mon nom ». Un projet, pas une slice | reporté |
 
 ## Refusé, avec la raison
 
