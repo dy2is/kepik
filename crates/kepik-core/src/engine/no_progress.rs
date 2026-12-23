@@ -39,7 +39,7 @@ pub(super) struct ProgressWindow {
 
 impl ProgressWindow {
     pub(super) fn stalled(&self, step: u32) -> bool {
-        step.saturating_sub(self.last_progress) >= super::DEFAULT_TURN_STEPS
+        step.saturating_sub(self.last_progress) >= super::IDLE_STALL_STEPS
     }
 
     /// Completed tool results since the last independent piece of evidence.
@@ -873,6 +873,9 @@ mod tests {
                 &observation("read", &format!("tick-{step}")),
             );
         }
+        // A published file at step 122 is new evidence, so the window restarts
+        // from there. The stall therefore reappears one full window later, not
+        // at the old 120-step default: assert the boundary, not the old number.
         assert!(window.stalled(121));
         let mut masked = observation("read", "hidden");
         masked.meta = json!({"redacted":true});
@@ -882,7 +885,15 @@ mod tests {
         change.meta = json!({"content_sha256":"a".repeat(64)});
         window.observe(122, "write1", &json!({"path":"a"}), &change);
         window.observe(200, "write2", &json!({"path":"b"}), &change);
-        assert!(!window.stalled(250));
+        // A published file at step 122 is new evidence, so the window restarts
+        // from that observation. Assert the boundary through the accessor
+        // instead of recomputing the anchor by hand.
+        let anchor = window.last_progress();
+        assert!(
+            !window.stalled(anchor + super::super::IDLE_STALL_STEPS - 1),
+            "a fresh publication restarts the window"
+        );
+        assert!(window.stalled(anchor + super::super::IDLE_STALL_STEPS));
     }
 
     #[test]

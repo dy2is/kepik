@@ -86,10 +86,14 @@ impl ScriptedProvider {
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
             'responses: for response in responses {
-                let (mut socket, _) = timeout(DEADLINE, listener.accept())
-                    .await
-                    .expect("provider request deadline")
-                    .unwrap();
+                // A turn may legitimately stop before every scripted response
+                // is consumed (for example the idle-stall guard ends a repeating
+                // cycle early). That is the behaviour under test, so an unused
+                // script is not a fixture failure: stop serving and let the test
+                // assert on what was requested.
+                let Ok(Ok((mut socket, _))) = timeout(DEADLINE, listener.accept()).await else {
+                    break 'responses;
+                };
                 requests.push(
                     timeout(
                         DEADLINE,

@@ -98,6 +98,15 @@ const DEFAULT_TURN_STEPS: u32 = 120;
 const NO_EFFECT_WARN_AT: u64 = 40;
 const PLAN_STALE_WARN_AT: u64 = 40;
 
+/// Completed results a turn may accumulate without a single new piece of
+/// evidence before it stops with `axis: "progress"`.
+///
+/// The observed failure produced up to 66 consecutive batches with no new
+/// evidence (18 health probes in 11 minutes at its worst), so a quarter of the
+/// step budget catches drift while leaving a legitimate long investigation —
+/// which keeps finding new bytes — untouched.
+const IDLE_STALL_STEPS: u32 = 32;
+
 /// Engine advertisement is a pure selection over the canonical builtin
 /// descriptors, filtered by an explicit [`EffectsScope`]. A schema reaches the
 /// provider only when the host enforces a boundary (`host_advertises_read` is
@@ -2908,7 +2917,12 @@ impl Engine {
         if !adaptive {
             budget.max_steps.get_or_insert(DEFAULT_TURN_STEPS);
         }
-        let mut progress = adaptive.then(no_progress::ProgressWindow::default);
+        // Progress is measured on EVERY turn, not only on an adaptive child.
+        // Before this, `ProgressWindow` was `None` on every parent turn, so the
+        // only "no new evidence" detector in the codebase never ran in the
+        // product — which is how a 13-hour session spent 50.6M input tokens on
+        // 95 turns without anything noticing it was making no progress.
+        let mut progress = Some(no_progress::ProgressWindow::default());
         let started = Instant::now();
         let mut requests = 0_u32;
         // B4(b3): the child turn's token accounting. `tokens_used` sums each
