@@ -1431,9 +1431,27 @@ fn spawn_daemon(
             Ok(())
         });
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| Refusal::input(&context, format!("cannot start: {error}")))?;
+    // Another test thread can hold the freshly written stub open for writing
+    // when this spawn runs; Linux then reports ETXTBSY ("Text file busy"). It
+    // is a scheduling race between independent tests, not a product failure, so
+    // retry briefly instead of failing a deterministic check.
+    let mut child = {
+        let mut attempt = 0;
+        loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error)
+                    if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 100 =>
+                {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    return Err(Refusal::input(&context, format!("cannot start: {error}")))
+                }
+            }
+        }
+    };
     let stderr = child.stderr.take().expect("stderr was piped");
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     let tail = Arc::clone(&stderr_tail);
