@@ -18,7 +18,7 @@ serde_json.workspace = true
 serde.workspace = true
 uuid.workspace = true
 kepik-types = { path = "../kepik-types" }
-rfd = "0.15"
+rfd = "0.18"
 material-colors = "0.5"
 
 pulldown-cmark = { version = "0.13", default-features = false }
