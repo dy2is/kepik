@@ -203,7 +203,7 @@ fn report(args: &mut impl Iterator<Item = String>) -> io::Result<()> {
 /// Open a session journal without following a symlinked session directory.
 /// The session directory must be a real child of `<kepik_home>/sessions`; the
 /// final `events.jsonl` component keeps its own `O_NOFOLLOW` open.
-fn open_session(home: &Path, session: &str) -> io::Result<Journal> {
+pub(crate) fn open_session(home: &Path, session: &str) -> io::Result<Journal> {
     let sessions = home.join("sessions");
     let canonical_sessions = fs::canonicalize(&sessions)
         .map_err(|error| usage_error(format!("cannot read sessions root: {error}")))?;
@@ -426,7 +426,7 @@ fn fold_usage(events: &[kepik_core::journal::JournalEvent]) -> Value {
     })
 }
 
-fn default_kepik_home() -> io::Result<PathBuf> {
+pub(crate) fn default_kepik_home() -> io::Result<PathBuf> {
     if let Some(raw) = env::var_os("KEPIK_HOME") {
         let root = PathBuf::from(raw);
         if root.as_os_str().is_empty() || !root.is_absolute() {

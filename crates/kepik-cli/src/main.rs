@@ -38,6 +38,7 @@ use kepik_core::storage::redaction::{contains_secret_pattern, redact_for_diagnos
 mod install;
 mod output;
 mod quality;
+mod report;
 
 const DEFAULT_TAIL_LIMIT: usize = 20;
 // Mirrors the daemon's private startup configuration; the CLI does not
@@ -63,6 +64,8 @@ Commands:
                               Deterministic proposal tier for a unified diff
   quality report --session <id> [--kepik-home <root>] [--mode <mode>]
                               Read-only quality journal fold (session-report/1)
+  report --session <id> [--out <path>] [--json]
+                              Local issue-ready session report (no network)
   install local [--from <dir>] [--bin-dir <dir>] [--state-dir <dir>] [--json]
                               Atomically install/update kepik binaries with SHA-256 verification
   install status [--bin-dir <dir>] [--state-dir <dir>] [--json]
@@ -195,6 +198,7 @@ fn run() -> io::Result<()> {
             launch(parse_launch_args(&mut args)?)
         }
         Some("quality") => quality::run(&mut args),
+        Some("report") => report::run(&mut args),
         Some("install") => install::run(&mut args),
         Some("rollback") => install::run_rollback(&mut args),
         None => launch(parse_launch_args(&mut std::iter::empty())?),
@@ -1720,13 +1724,13 @@ fn runtime_status() -> &'static str {
 
 /// Diagnostic argument echo: never re-emit a possible credential from an
 /// unexpected positional. Sanitized to a shape, not the literal.
-fn diagnostic_argument(value: &str) -> String {
+pub(crate) fn diagnostic_argument(value: &str) -> String {
     redact_for_diagnostics(value)
 }
 
 /// Local path echo: a path is not a secret, but a path that the redactor
 /// classifies as secret-bearing must not reach stdout verbatim.
-fn diagnostic_path(path: &Path) -> String {
+pub(crate) fn diagnostic_path(path: &Path) -> String {
     redact_for_diagnostics(&path.to_string_lossy())
 }
 
@@ -1790,7 +1794,7 @@ fn missing(name: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, format!("missing {name}"))
 }
 
-fn json_error(error: serde_json::Error) -> io::Error {
+pub(crate) fn json_error(error: serde_json::Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error)
 }
 
