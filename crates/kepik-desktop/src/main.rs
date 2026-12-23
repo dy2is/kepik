@@ -25,6 +25,7 @@ mod models;
 mod panels;
 mod permissions;
 mod recovery;
+mod report;
 mod review;
 mod scope;
 mod spaces;
@@ -291,6 +292,9 @@ struct Desktop {
     edit_draft: Option<edit_recovery::PendingEdit>,
     edit_warning: Option<(String, String)>,
     stopping: bool,
+    /// The one correlated `report` request. Nothing else is sent while it
+    /// holds, and no URL exists until the daemon answers it.
+    report_pending: Option<u64>,
     close: bool,
 }
 /// An armed operator-note override: the next composer submission is
@@ -351,6 +355,7 @@ impl Desktop {
         self.scope.expected = None;
         self.permissions.pending = None;
         self.global_permissions_pending = None;
+        self.report_pending = None;
         self.online = false;
         self.offline = false;
         self.send_on_attach = false;
@@ -428,6 +433,7 @@ impl Desktop {
             edit_draft: None,
             edit_warning: None,
             stopping: false,
+            report_pending: None,
             close: false,
         }
     }
@@ -698,6 +704,46 @@ impl Desktop {
                 .is_some();
         }
     }
+
+    /// Ask the daemon for the prefilled issue draft of the attached session.
+    ///
+    /// One request at a time. The window never builds a report, never reads a
+    /// journal and never posts an issue: it sends the frozen `report` method
+    /// for the attached id and opens only the link the daemon returns.
+    fn request_report(&mut self) {
+        if self.report_pending.is_some() || self.conversation.report_pending() {
+            return;
+        }
+        let Some(params) = report::params(&self.session) else {
+            self.error = tr("Open a conversation before reporting a problem.").into();
+            return;
+        };
+        self.error.clear();
+        self.report_pending = self.request(report::METHOD, params);
+        if self.report_pending.is_some() {
+            self.conversation.report_requested();
+        }
+    }
+
+    /// Settle the correlated `report` reply.
+    ///
+    /// A success opens the daemon-built page in the system browser and says so
+    /// in the transcript. A failure keeps the daemon's message there and never
+    /// opens, stores or displays a URL.
+    fn report_reply(&mut self, ctx: &Context, id: u64, result: Result<Value, String>) {
+        if self.report_pending != Some(id) {
+            return;
+        }
+        self.report_pending = None;
+        match report::settle(result) {
+            report::Outcome::Open(url) => {
+                ctx.open_url(OpenUrl::new_tab(&url));
+                self.conversation.report_opened();
+            }
+            report::Outcome::Failed(message) => self.conversation.report_failed(message),
+        }
+    }
+
     fn open_accounts(&mut self) {
         self.accounts.models.clear();
         self.accounts.provider.clear();
@@ -1103,6 +1149,11 @@ impl Desktop {
                         self.sync_global_permissions();
                     }
                 }
+                // The report reply needs the context to open the page, so it
+                // settles here instead of in the generic RPC table.
+                Notice::Response { id, method, result } if method == report::METHOD => {
+                    self.report_reply(ctx, id, result)
+                }
                 Notice::Response { id, method, result } => self.response(id, &method, result),
                 Notice::Frame(value) => {
                     if value["event"] == "reasoning"
@@ -1183,6 +1234,7 @@ impl Desktop {
                     self.permissions =
                         permissions::SessionPermissions::with_default(self.prefs.permission_mode);
                     self.global_permissions_pending = None;
+                    self.report_pending = None;
                 }
             }
         }

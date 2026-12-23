@@ -593,6 +593,11 @@ pub(crate) fn french(label: &str) -> &str {
         "Technical details" => "Détails techniques",
         "attempts" => "tentatives",
         "The daemon reported an error." => "Le service a signalé une erreur.",
+        "Report this problem" => "Signaler ce problème",
+        "Preparing the report…" => "Préparation du rapport…",
+        "The issue page is prefilled in your browser. Nothing was sent." => "La page de signalement est préremplie dans votre navigateur. Rien n’a été envoyé.",
+        "The daemon returned no usable issue link." => "Le service n’a renvoyé aucun lien de signalement utilisable.",
+        "Open a conversation before reporting a problem." => "Ouvrez une conversation avant de signaler un problème.",
         "The selected connection only supports text." => "Cette connexion accepte uniquement du texte.",
         "This session is view-only. Start a new conversation to send a message." => "Cette session est en lecture seule. Démarrez une nouvelle conversation pour envoyer un message.",
         "Review the interrupted turn before sending another message." => "Vérifiez la réponse interrompue avant d’envoyer un autre message.",
@@ -918,6 +923,11 @@ mod tests {
             "Model",
             "Wait for the reply to finish to change models",
             "Running",
+            "Report this problem",
+            "Preparing the report…",
+            "The issue page is prefilled in your browser. Nothing was sent.",
+            "The daemon returned no usable issue link.",
+            "Open a conversation before reporting a problem.",
         ] {
             assert_ne!(french(label), label, "missing French arm for {label:?}");
         }

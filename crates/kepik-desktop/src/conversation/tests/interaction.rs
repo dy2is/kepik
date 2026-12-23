@@ -1385,3 +1385,178 @@ fn user_tool_burst_assistant_vertical_spacing_is_balanced() {
         "gaps should be symmetrical: top={top_gap}, bottom={bottom_gap}"
     );
 }
+
+/// Click one point of the painted transcript and report the action it chose.
+fn click_at(
+    ctx: &Context,
+    c: &mut Conversation,
+    point: Pos2,
+    pressed: bool,
+) -> (FullOutput, Option<crate::conversation::MessageAction>) {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 360.))),
+        events: vec![
+            Event::PointerMoved(point),
+            Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ],
+        ..Default::default()
+    };
+    let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+    let mut action = None;
+    let out = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| action = c.show(ui, &theme, true));
+    });
+    (out, action)
+}
+
+#[test]
+fn a_healthy_session_renders_no_report_action_at_all() {
+    let ctx = context();
+    for completed in [false, true] {
+        let mut c = attached();
+        if completed {
+            send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+            send(&mut c, "user", json!({"text":"Check the build"}));
+            send(&mut c, "assistant", json!({"text":"The build is clean."}));
+            send(&mut c, "turn_end", json!({"turn_id":"t1","reason":"done"}));
+        }
+        let out = show(&ctx, &mut c, 0., false, None);
+        assert!(
+            center(&out, crate::tr("Report this problem")).is_none(),
+            "a healthy session must not offer a report"
+        );
+    }
+}
+
+#[test]
+fn an_error_event_offers_one_inline_report_action_that_sends_once() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "user", json!({"text":"Check the build"}));
+    send(
+        &mut c,
+        "error",
+        json!({"turn_id":"t1","terminal":true,"message":"provider stream failed"}),
+    );
+    let out = show(&ctx, &mut c, 0., false, None);
+    let point = center(&out, crate::tr("Report this problem")).expect("report action");
+    click_at(&ctx, &mut c, point, true);
+    let (_, action) = click_at(&ctx, &mut c, point, false);
+    assert_eq!(
+        action,
+        Some(crate::conversation::MessageAction::ReportProblem)
+    );
+
+    // One request is correlated: the action stays visible but cannot repeat it.
+    c.report_requested();
+    let out = show(&ctx, &mut c, 0.1, false, None);
+    assert!(center(&out, crate::tr("Report this problem")).is_none());
+    let pending = center(&out, crate::tr("Preparing the report…")).expect("pending action");
+    click_at(&ctx, &mut c, pending, true);
+    let (_, action) = click_at(&ctx, &mut c, pending, false);
+    assert_eq!(action, None);
+}
+
+#[test]
+fn a_failed_turn_end_offers_the_action_and_a_clean_turn_dismisses_it() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "turn_end", json!({"turn_id":"t1","reason":"error"}));
+    let out = show(&ctx, &mut c, 0., false, None);
+    assert!(
+        center(&out, crate::tr("Report this problem")).is_some(),
+        "a failed turn end must offer a report"
+    );
+    send(&mut c, "turn_start", json!({"turn_id":"t2"}));
+    send(&mut c, "user", json!({"text":"Try again"}));
+    send(&mut c, "assistant", json!({"text":"It works now."}));
+    send(&mut c, "turn_end", json!({"turn_id":"t2","reason":"done"}));
+    let out = show(&ctx, &mut c, 0.1, false, None);
+    assert!(
+        center(&out, crate::tr("Report this problem")).is_none(),
+        "the dismissed failure must take its action with it"
+    );
+}
+
+#[test]
+fn an_unverified_result_offers_the_action_through_its_own_notice() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "user", json!({"text":"Check the build"}));
+    send(&mut c, "assistant", json!({"text":"Done"}));
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"t1","reason":"unverified"}),
+    );
+    assert!(
+        c.rows
+            .iter()
+            .all(|row| !matches!(row, super::Row::Error { .. })),
+        "an unverified result is a note, not an error row"
+    );
+    let out = show(&ctx, &mut c, 0., false, None);
+    assert!(painted(
+        &out,
+        crate::tr("Kepik could not verify the reported result. Check it before relying on it.")
+    )
+    .is_some());
+    assert!(center(&out, crate::tr("Report this problem")).is_some());
+}
+
+#[test]
+fn the_recovery_notice_hosts_the_same_report_action() {
+    let ctx = context();
+    let mut c = Conversation::default();
+    c.attach(&json!({
+        "session":{"session_id":"project"},
+        "running":false,
+        "recovery_required":true
+    }));
+    let out = show(&ctx, &mut c, 0., false, None);
+    assert!(center(
+        &out,
+        crate::tr("This session needs review. Open it in the terminal and run /recover before continuing.")
+    )
+    .is_some());
+    assert!(center(&out, crate::tr("Report this problem")).is_some());
+}
+
+#[test]
+fn a_sub_agent_thread_never_offers_a_session_report() {
+    let ctx = context();
+    let mut child = Conversation::child("Verify release");
+    child.thread_page(
+        "child",
+        &json!({"replay":[{"session":"child","event":"error","terminal":true,"message":"child failed"}]}),
+        true,
+    );
+    assert!(!child.reportable());
+    let out = show(&ctx, &mut child, 0., false, None);
+    assert!(center(&out, crate::tr("Report this problem")).is_none());
+}
+
+#[test]
+fn a_settled_report_failure_keeps_the_daemon_message_and_no_url() {
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(
+        &mut c,
+        "error",
+        json!({"turn_id":"t1","terminal":true,"message":"provider stream failed"}),
+    );
+    c.report_requested();
+    c.report_failed("report refused: no events".into());
+    let out = show(&ctx, &mut c, 0., false, None);
+    assert!(painted(&out, "report refused: no events").is_some());
+    assert!(center(&out, crate::tr("Report this problem")).is_some());
+}

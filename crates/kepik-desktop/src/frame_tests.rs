@@ -391,3 +391,212 @@ fn focus_loss_cancels_stale_clicks_and_preserves_a_new_press() {
         assert_eq!(app.panel, Some(Panel::Help));
     }
 }
+
+/// A window attached to one session whose last durable event is an error, with
+/// motion disabled so a painted click lands on the frame that drew it.
+fn failed_desktop() -> (Context, Desktop, bridge::fixture::Peer) {
+    let (ctx, mut app, peer) = shell(0);
+    app.prefs.channel = updates::Channel::Off;
+    app.prefs.reduce_motion = true;
+    app.theme.motion = false;
+    app.session = "fixture".into();
+    app.model = "fixture".into();
+    app.conversation.attach(&json!({
+        "session":{"session_id":"fixture"},
+        "running":false,
+        "replay":[
+            {"session":"fixture","event":"turn_start","turn_id":"t1"},
+            {"session":"fixture","event":"user","text":"Check the build"},
+            {"session":"fixture","event":"error","turn_id":"t1","terminal":true,
+             "message":"provider stream failed"}
+        ]
+    }));
+    (ctx, app, peer)
+}
+
+fn painted_center(output: &FullOutput, text: &str) -> Option<Pos2> {
+    output.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.job.text == text => Some(t.pos + t.galley.size() * 0.5),
+        _ => None,
+    })
+}
+
+fn press_at(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::default(),
+    }
+}
+
+/// Every `report` request the in-memory peer received since the last drain.
+fn report_requests(peer: &mut bridge::fixture::Peer) -> Vec<(u64, Value)> {
+    let mut found = Vec::new();
+    while let Some((id, method, params)) = peer.next() {
+        if method == report::METHOD {
+            found.push((id, params));
+        }
+    }
+    found
+}
+
+fn click_report(
+    ctx: &Context,
+    app: &mut Desktop,
+    peer: &mut bridge::fixture::Peer,
+) -> Vec<(u64, Value)> {
+    frame(ctx, app, 0, 1230., vec![]);
+    let out = frame(ctx, app, 1, 1230., vec![]);
+    assert!(
+        report_requests(peer).is_empty(),
+        "nothing is requested before the operator asks"
+    );
+    let point = painted_center(&out, tr("Report this problem")).expect("report action");
+    for (n, pressed) in [(2, true), (3, false)] {
+        frame(
+            ctx,
+            app,
+            n,
+            1230.,
+            vec![Event::PointerMoved(point), press_at(point, pressed)],
+        );
+    }
+    report_requests(peer)
+}
+
+#[test]
+fn the_failure_message_sends_exactly_one_report_request_for_the_session() {
+    let (ctx, mut app, mut peer) = failed_desktop();
+    let sent = click_report(&ctx, &mut app, &mut peer);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1, json!({"session_id":"fixture"}));
+    // A second click while the reply is pending must not send a second report.
+    let pending = frame(&ctx, &mut app, 4, 1230., vec![]);
+    assert!(painted_center(&pending, tr("Report this problem")).is_none());
+    let point = painted_center(&pending, tr("Preparing the report…")).expect("pending action");
+    for (n, pressed) in [(5, true), (6, false)] {
+        frame(
+            &ctx,
+            &mut app,
+            n,
+            1230.,
+            vec![Event::PointerMoved(point), press_at(point, pressed)],
+        );
+    }
+    assert!(
+        report_requests(&mut peer).is_empty(),
+        "one report at a time"
+    );
+}
+
+#[test]
+fn no_report_is_sent_without_an_attached_session() {
+    let (_ctx, mut app, mut peer) = shell(0);
+    app.prefs.channel = updates::Channel::Off;
+    app.request_report();
+    assert!(
+        report_requests(&mut peer).is_empty(),
+        "an empty session id must never reach the daemon"
+    );
+    assert_eq!(
+        app.error,
+        tr("Open a conversation before reporting a problem.")
+    );
+}
+
+#[test]
+fn a_correlated_report_is_never_sent_twice_and_ignores_a_stale_reply() {
+    let (ctx, mut app, mut peer) = failed_desktop();
+    app.request_report();
+    app.request_report();
+    let sent = report_requests(&mut peer);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1, json!({"session_id":"fixture"}));
+    // A reply for any other id must not settle this request or open a page.
+    peer.reply(
+        sent[0].0 + 1,
+        report::METHOD,
+        Ok(json!({"markdown":"# x","issue_url":"https://example.test/stale"})),
+    );
+    let out = ctx.run(RawInput::default(), |ctx| app.receive(ctx));
+    assert!(
+        out.platform_output.commands.is_empty(),
+        "{:?}",
+        out.platform_output.commands
+    );
+    assert!(app.conversation.report_pending());
+    peer.reply(
+        sent[0].0,
+        report::METHOD,
+        Ok(json!({"markdown":"# x","issue_url":"https://example.test/issue"})),
+    );
+    let out = ctx.run(RawInput::default(), |ctx| app.receive(ctx));
+    assert!(matches!(
+        out.platform_output.commands.as_slice(),
+        [OutputCommand::OpenUrl(open)] if open.url == "https://example.test/issue"
+    ));
+}
+
+#[test]
+fn a_successful_report_opens_the_daemon_page_and_claims_nothing_was_sent() {
+    let (ctx, mut app, mut peer) = failed_desktop();
+    let sent = click_report(&ctx, &mut app, &mut peer);
+    let url = "https://github.com/dy2is/kepik/issues/new?title=Crash&body=steps";
+    peer.reply(
+        sent[0].0,
+        report::METHOD,
+        Ok(json!({"markdown":"# Crash\n\nsteps","issue_url":url})),
+    );
+    let out = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1230., 810.))),
+            ..Default::default()
+        },
+        |ctx| app.receive(ctx),
+    );
+    assert!(
+        matches!(
+            out.platform_output.commands.as_slice(),
+            [OutputCommand::OpenUrl(open)] if open.url == url && open.new_tab
+        ),
+        "{:?}",
+        out.platform_output.commands
+    );
+    let out = frame(&ctx, &mut app, 7, 1230., vec![]);
+    assert!(painted_center(
+        &out,
+        tr("The issue page is prefilled in your browser. Nothing was sent.")
+    )
+    .is_some());
+    assert!(painted_center(&out, tr("Report this problem")).is_none());
+}
+
+#[test]
+fn a_failed_report_surfaces_the_daemon_message_and_opens_nothing() {
+    let (ctx, mut app, mut peer) = failed_desktop();
+    let sent = click_report(&ctx, &mut app, &mut peer);
+    peer.reply(
+        sent[0].0,
+        report::METHOD,
+        Err("report refused: no events".into()),
+    );
+    let out = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1230., 810.))),
+            ..Default::default()
+        },
+        |ctx| app.receive(ctx),
+    );
+    assert!(
+        !out.platform_output
+            .commands
+            .iter()
+            .any(|command| matches!(command, OutputCommand::OpenUrl(_))),
+        "{:?}",
+        out.platform_output.commands
+    );
+    let out = frame(&ctx, &mut app, 7, 1230., vec![]);
+    assert!(painted_center(&out, "report refused: no events").is_some());
+    assert!(painted_center(&out, tr("Report this problem")).is_some());
+}
