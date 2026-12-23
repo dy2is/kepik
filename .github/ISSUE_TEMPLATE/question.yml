@@ -1,0 +1,16 @@
+name: Ask a question
+description: Ask how something works, or why Kepik behaved a certain way.
+title: "[question] "
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: What you were doing, and what you expected to happen.

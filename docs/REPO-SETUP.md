@@ -29,8 +29,26 @@ template chooser already points there instead of a public issue.
 
 ## What is already in the repository
 
-- `.github/ISSUE_TEMPLATE/bug_report.yml` — the manual form.
-- `.github/ISSUE_TEMPLATE/config.yml` — blank issues allowed, private security link.
+- `.github/ISSUE_TEMPLATE/bug_report.yml` — the bug form: checklist, platform, version,
+  OS, model, issue, session report, privacy confirmation.
+- `.github/ISSUE_TEMPLATE/feature_request.yml` — improvement proposals.
+- `.github/ISSUE_TEMPLATE/question.yml` — usage questions.
+- `.github/ISSUE_TEMPLATE/config.yml` — blank issues disabled, private security link.
+
+GitHub only serves these from the **default branch**. Until they are pushed and merged,
+`/issues/new` shows a blank page and `?template=` URLs do not resolve.
+
+## Prefilling a form from the app
+
+An issue form field is prefilled by its `id`:
+
+```
+/issues/new?template=bug_report.yml&title=…&version=0.6.0&platform=Windows&model=…&logs=…
+```
+
+The app still opens a freeform `body=` URL today. Switching it to the form is a
+one-function change in `crates/kepik-core/src/diagnostics/report.rs`, and must land
+**after** the templates are on the default branch, or the link opens a blank page.
 
 ## What is deliberately not automated
 

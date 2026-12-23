@@ -1,29 +1,32 @@
-name: Bug report
-description: Something in Kepik is broken, stuck, or behaves unexpectedly.
+name: Report a bug
+description: Something in Kepik is broken, stuck or behaves unexpectedly.
 title: "[bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        If Kepik offered you a prefilled session report — the **Report this problem** action
-        after a failure, `Ctrl-O` / `/report` in the TUI, or `kepik report --session <id>` —
-        open that instead. It already carries the version, platform, model family, terminal
-        reason and error classification we need, with no prompts, tool results or paths.
-
-        Use this form when you have no session report.
-  - type: input
-    id: version
+        If Kepik offered you a **Report this problem** action after a failure, use it
+        instead: it opens this form with the version, platform, model and session facts
+        already filled in. Nothing is sent automatically.
+  - type: checkboxes
+    id: checklist
     attributes:
-      label: Kepik version
-      description: Shown in Settings, or run `kepik version`.
-      placeholder: 0.6.0
-    validations:
-      required: true
+      label: Checklist
+      description: Issues that skip these checks or duplicate an existing one may be closed without a response.
+      options:
+        - label: I can reproduce this on the latest release.
+          required: true
+        - label: I searched open and closed issues and found no duplicate.
+          required: true
+        - label: This issue contains only one bug.
+          required: true
+        - label: The title describes the bug.
+          required: true
   - type: dropdown
-    id: os
+    id: platform
     attributes:
-      label: Operating system
+      label: Platform
       options:
         - Windows
         - Linux
@@ -32,35 +35,39 @@ body:
     validations:
       required: true
   - type: input
+    id: version
+    attributes:
+      label: Kepik version
+      description: Settings → About, or `kepik version`.
+      placeholder: 0.6.0
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: Operating system version
+      placeholder: Windows 11 23H2, Ubuntu 24.04, macOS 15.2
+  - type: input
     id: model
     attributes:
       label: Model
       description: The model selected when it failed, if you know it.
   - type: textarea
-    id: happened
+    id: issue
     attributes:
-      label: What happened
+      label: Issue
       description: What you did, what Kepik did, and what you expected instead.
     validations:
       required: true
   - type: textarea
-    id: steps
-    attributes:
-      label: Steps to reproduce
-      placeholder: |
-        1. ...
-        2. ...
-        3. ...
-  - type: textarea
-    id: session
+    id: logs
     attributes:
       label: Session report
-      description: Paste the Markdown Kepik generated, if you have one. Remove anything private first.
-      render: markdown
+      description: Paste the Markdown Kepik generated. It contains no prompts, tool results, file paths or timestamps.
   - type: checkboxes
-    id: safety
+    id: privacy
     attributes:
-      label: Before submitting
+      label: Privacy
       options:
         - label: I removed anything private (prompts, file contents, credentials) from the text above.
           required: true
