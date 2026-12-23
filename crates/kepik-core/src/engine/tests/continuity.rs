@@ -29,6 +29,19 @@ async fn a_parent_turn_stops_when_it_stops_learning() {
         served < count,
         "the turn must stop before exhausting the script, served {served} of {count}"
     );
+    // The journal must name the window that actually fired. It used to write
+    // `DEFAULT_TURN_STEPS` (120) here while the gate stops at
+    // `IDLE_STALL_STEPS` (32), so a later reader could not tell a real cap
+    // from the model's own narration of one.
+    let budget = rows
+        .iter()
+        .find(|row| row.kind() == Some("budget"))
+        .expect("the stop journals a budget row");
+    assert_eq!(
+        budget.get("steps_without_progress"),
+        Some(&json!(crate::engine::IDLE_STALL_STEPS)),
+        "the budget row must report the real idle window, got {budget:?}"
+    );
 }
 
 fn read_file(i: usize, file: usize) -> Response {

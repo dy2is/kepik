@@ -89,8 +89,14 @@ pub(crate) mod subagents;
 pub(crate) mod verified_effect;
 use std::time::Instant;
 
-/// Default ceiling for a parent turn, including the final response.
-/// Explicit step budgets replace this default, including child spawn caps.
+/// The retired implicit ceiling for a parent turn.
+///
+/// No longer applied: a cap now exists only when someone asked for one (an
+/// explicit `KEPIK_MAX_STEPS`, a stored setting, or a child spawn contract).
+/// `steps` fired zero times across 165 sessions, and every "Budget exhausted
+/// (N/120 steps)" message observed was model-authored prose. Kept as the
+/// documented value so a reader can find what was removed.
+#[allow(dead_code)]
 const DEFAULT_TURN_STEPS: u32 = 120;
 
 /// Pressure thresholds handed to the context spine so its bands can fire.
@@ -2910,13 +2916,18 @@ impl Engine {
         let mut budget = self.test_budget.unwrap_or_else(TurnBudget::from_env);
         // B4(b3): a child's spawn contract owns its steps axis. The request
         // and wall-clock axes keep their configured (env or injected) values.
-        let adaptive = self.turn_step_cap == Some(0) && budget.max_steps.is_none();
         if let Some(steps) = self.turn_step_cap.filter(|steps| *steps > 0) {
             budget.max_steps = Some(steps);
         }
-        if !adaptive {
-            budget.max_steps.get_or_insert(DEFAULT_TURN_STEPS);
-        }
+        // No implicit total-step ceiling. A cap exists only when someone asked
+        // for one: an explicit `KEPIK_MAX_STEPS`, a stored step setting, or a
+        // sub-agent spawn contract. Everything else is bounded by the idle
+        // detector, which stops a turn that stops learning instead of a turn
+        // that merely took many steps.
+        //
+        // Evidence: across 165 sessions the `steps` axis fired ZERO times, and
+        // the four "Budget exhausted (N/120 steps)" messages were model-authored
+        // prose (`kind:"assistant"`), not journal stops.
         // Progress is measured on EVERY turn, not only on an adaptive child.
         // Before this, `ProgressWindow` was `None` on every parent turn, so the
         // only "no new evidence" detector in the codebase never ran in the
@@ -3015,10 +3026,18 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|window| window.stalled(iteration))
             {
+                // Report the window that actually fired. This used to emit
+                // `DEFAULT_TURN_STEPS` (120) while the gate stops at
+                // `IDLE_STALL_STEPS` (32), so every journaled stop carried a
+                // false number and a later reader could not distinguish a real
+                // cap from model narration.
                 return self.stop_for_budget(
                     turn_id,
                     "progress",
-                    serde_json::json!({"steps": iteration, "steps_without_progress": DEFAULT_TURN_STEPS}),
+                    serde_json::json!({
+                        "steps": iteration,
+                        "steps_without_progress": IDLE_STALL_STEPS,
+                    }),
                     requests,
                     receipts,
                     &mut emit,
@@ -3054,10 +3073,9 @@ impl Engine {
             let plan_age = plan
                 .as_ref()
                 .map_or(0, |p| no_progress.plan_age(p, iteration));
-            // Pressure is measured, never estimated: blank until the first
-            // completed result, then the count of results that produced no
-            // independent evidence. This only feeds the gauge and the model's
-            // pressure line; it never ends a turn.
+            // Measured, never estimated: completed results since the last
+            // independent piece of evidence. This is the line that tells the
+            // model it is spinning; it is advisory and never stops a turn.
             let no_effect = progress
                 .as_ref()
                 .map_or(0, |window| window.no_effect(iteration));
