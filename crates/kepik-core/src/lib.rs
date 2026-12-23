@@ -1,6 +1,7 @@
 pub mod cancellation;
 pub mod caps;
 pub mod context_budget;
+pub mod diagnostics;
 pub mod engine;
 // F6a3 re-homed the declaration under `engine::` (engine.rs module block);
 // this re-export keeps the F6a2 `crate::context_pipeline` paths compiling.
