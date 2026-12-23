@@ -188,7 +188,7 @@ fn the_work_state_block_has_only_the_reviewed_builders() {
             // A producer WRITES the opening tag; a reader only searches for it.
             if source.contains("format!(\"<work-state") || source.contains("\"<work-state>") {
                 let rel = path
-                    .strip_prefix(&core_src())
+                    .strip_prefix(core_src())
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");

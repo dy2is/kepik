@@ -15,6 +15,7 @@ use std::path::Path;
 
 pub mod blackboard;
 pub mod consolidation;
+pub mod constraints;
 pub mod context_assembly;
 pub mod context_engine;
 pub mod evidence;
