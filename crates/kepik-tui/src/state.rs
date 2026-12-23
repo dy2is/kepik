@@ -941,6 +941,10 @@ pub struct ViewState {
     pub(crate) turn_steps: u32,
     /// Local, bounded command help surface. It never contains daemon data.
     pub help: Option<HelpView>,
+    /// Local GitHub issue draft panel. It carries only the daemon-built URL,
+    /// the daemon's error, and a pending flag; it never contains a report
+    /// assembled by this client.
+    pub(crate) report_panel: Option<crate::report::ReportPanel>,
     /// Local model-catalog snapshot and picker cursor. The daemon owns the
     /// catalog and the applied model; this is disposable view state.
     pub(crate) model_picker: Option<ModelPicker>,
@@ -1114,6 +1118,7 @@ impl ViewState {
             connection_name: "Default".into(),
             turn_steps: 120,
             help: None,
+            report_panel: None,
             model_picker: None,
             gate_modal: None,
             session_switcher: None,
@@ -1201,6 +1206,7 @@ impl ViewState {
     pub fn modal_open(&self) -> bool {
         self.settings.is_some()
             || self.help.is_some()
+            || self.report_panel.is_some()
             || self.gate_modal.is_some()
             || self.session_switcher.is_some()
             || self.inspector.is_some()
@@ -3245,6 +3251,9 @@ mod tests {
         view.palette = Some(crate::palette::Palette::new());
         assert!(view.modal_open());
         view.palette = None;
+        view.report_panel = Some(crate::report::ReportPanel::pending());
+        assert!(view.modal_open());
+        view.report_panel = None;
         view.gate_modal = Some(crate::gate_modal::GateModal::new(
             kepik_types::PendingGate {
                 gate_id: "1".into(),

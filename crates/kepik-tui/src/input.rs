@@ -248,6 +248,7 @@ pub(crate) enum InputAction {
     Tasks,
     Context,
     Review,
+    Report,
     ToggleThinking,
     ToggleActivityDetails,
     Debug,
@@ -314,6 +315,10 @@ pub(crate) fn route_key(key: KeyEvent, finding: bool, pending_gate: bool) -> Inp
                     't' => InputAction::Tasks,
                     'i' => InputAction::Context,
                     'r' => InputAction::Review,
+                    // Ctrl-O: one action turns this session into a prefilled
+                    // GitHub issue draft. Free in every surface; Ctrl-B would
+                    // collide with the default tmux prefix.
+                    'o' => InputAction::Report,
                     'w' => InputAction::ToggleThinking,
                     'e' => InputAction::ToggleActivityDetails,
                     'g' => InputAction::Debug,

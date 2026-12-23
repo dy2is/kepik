@@ -1280,6 +1280,10 @@ impl TerminalRenderer {
                     help.scroll_offset,
                     theme,
                 );
+            } else if let Some(report) = view_state.report_panel.as_ref() {
+                let mut surface =
+                    Surface::new(&mut self.back_buffer, cols as usize, capability.glyph);
+                crate::report::paint_report_panel(&mut surface, report, theme);
             } else if let Some(inspector) = view_state.inspector.as_ref() {
                 let mut surface =
                     Surface::new(&mut self.back_buffer, cols as usize, capability.glyph);
@@ -1312,6 +1316,7 @@ impl TerminalRenderer {
             }
             if view_state.settings.is_none()
                 && view_state.help.is_none()
+                && view_state.report_panel.is_none()
                 && view_state.model_picker.is_none()
                 && view_state.inspector.is_none()
             {
