@@ -5182,13 +5182,31 @@ impl Daemon {
                         }
                     };
                     if let Some(expected) = continuation.as_deref() {
-                        let _ = engine
+                        // A refused continuation used to be dropped with
+                        // `let _`, after the client had already been told the
+                        // turn was accepted. The user saw "accepted", then
+                        // nothing, and their next message was bounced with
+                        // "turn already running". Surface the refusal as a
+                        // terminal error frame instead.
+                        if let Err(error) = engine
                             .continue_events_cancellable(
                                 expected,
                                 &cancellation_for_task,
                                 &mut on_event,
                             )
-                            .await;
+                            .await
+                        {
+                            on_event(EngineEvent::Error {
+                                message: error.to_string(),
+                                provider_code: None,
+                                // A refused continuation is not a budget stop:
+                                // no work was planned and nothing ran.
+                                stage: kepik_core::engine_error::ErrorStage::Completion,
+                                classification:
+                                    kepik_core::engine_error::ErrorClassification::Engine,
+                                journal_n: None,
+                            });
+                        }
                     } else {
                         let _ = engine
                             .chat_events_cancellable(&prompt, &cancellation_for_task, &mut on_event)
