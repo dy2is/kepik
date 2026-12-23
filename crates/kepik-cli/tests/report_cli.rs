@@ -128,12 +128,12 @@ fn a_normal_session_produces_a_markdown_file_and_a_prefilled_issue_url() {
     let report = cwd.join(format!("kepik-report-{SESSION_ID}.md"));
     let markdown = std::fs::read_to_string(&report).unwrap();
     // The body is the real report, not an empty placeholder.
-    assert!(markdown.contains("6 journal events"), "{markdown}");
+    assert!(markdown.contains("| Events | 6 |"), "{markdown}");
     assert!(
-        markdown.contains("The last turn ended with reason `done`."),
+        markdown.contains("| Last turn end | `done` |"),
         "{markdown}"
     );
-    assert!(markdown.contains("Security notice"), "{markdown}");
+    assert!(markdown.contains("nothing was sent"), "{markdown}");
     assert!(markdown.contains(MODEL), "{markdown}");
     // The path is printed, and the journal was only read.
     assert!(stdout.contains(&format!("kepik-report-{SESSION_ID}.md")));
@@ -384,7 +384,7 @@ fn a_journal_without_a_model_reports_unknown_and_no_default() {
     let markdown =
         std::fs::read_to_string(cwd.join(format!("kepik-report-{SESSION_ID}.md"))).unwrap();
     assert!(
-        markdown.contains("\"model_family\": \"unknown\""),
+        markdown.contains("\"model_family\":\"unknown\""),
         "{markdown}"
     );
     // The built-in fallback model is a CLI default, never a report fact.
