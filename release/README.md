@@ -12,7 +12,9 @@ See [installation and verification](preview.md). Windows may warn about an unkno
 
 ## Signed releases
 
-Choose **Stable** for everyday use or **Nightly** to try a preview. The [Latest release](https://github.com/dy2is/kepik/releases/latest) points to Stable. Find Nightly builds marked **Pre-release** in [all releases](https://github.com/dy2is/kepik/releases). Both channels use the same signing and review process.
+Only **Preview** builds exist so far. As of 2026-12-23 the repository has 13 `preview-X.Y.Z.N` prereleases from the [preview workflow](../.github/workflows/preview.yml) and no Stable release, so [Latest release](https://github.com/dy2is/kepik/releases/latest) returns 404 until the first signed Stable release is published. Preview builds are unsigned; they carry GitHub build provenance and SHA-256 checksums instead.
+
+Signed **Stable** and **Nightly** builds come from the protected [Windows release](../.github/workflows/release.yml) workflow, which has not published a release yet. When it does, Stable is marked Latest and Nightly is marked **Pre-release** in [all releases](https://github.com/dy2is/kepik/releases). Stable and Nightly share the same signing and review process; Preview does not.
 
 Download `Kepik-windows-x64.zip`, extract it, and run `KepikSetup.exe` beside the extracted `app/` directory. Setup checks the four bundled executables against the lengths and SHA-256 hashes recorded at build time. Keep them together.
 

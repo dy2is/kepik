@@ -21,7 +21,7 @@
 
 ## What Kepik does
 
-- **Desktop and terminal, one local engine.** Use the native Material 3 Expressive desktop app or jump into the terminal with `kepik`. Both connect to the same local daemon and share your sessions.
+- **Desktop and terminal, one local engine.** Use the native Material 3 Expressive desktop app or jump into the terminal with `kepik`. Both drive the same local engine and the same state root (`~/.kepik`), so sessions persist in one place. Each desktop window starts its own daemon on an ephemeral loopback port; the terminal client connects to the daemon that `kepik launch` starts on `ws://127.0.0.1:8791`.
 - **Bring any model or provider.** Built-in support for OpenAI, Anthropic, Google Gemini, and custom OpenAI-compatible gateways or local proxies, with automatic model discovery and context tracking.
 - **Clear permission modes.** Pick `Ask`, `Auto`, or `Full access` per conversation. Approve individual actions, allow similar commands for the session, or run isolated in a sandbox.
 - **MCP and skills without context bloat.** Connect external MCP servers in `~/.kepik/mcp.json` and add custom skills in `~/.kepik/skills/`. Tools and skills load on demand instead of filling up every prompt.
@@ -49,6 +49,8 @@ Then run `kepik-desktop` (or `kepik` in any terminal).
 - [Settings, permissions and providers](docs/SETTINGS.md)
 - [Architecture and workspace layout](docs/ARCHITECTURE.md)
 - [Releases and verification](release/README.md)
+- [Security policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
 - [Full docs index](docs/README.md)
 
 ## License

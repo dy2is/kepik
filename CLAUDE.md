@@ -10,8 +10,8 @@ Build **the best personal agent harness in Rust**, with first-class provider API
 
 ## Identity & Naming (100% Kepik)
 
-- **Product & CLI binary:** `kepik` (`kepik-daemon`, `kepik-tui`, `kepik-devtools`, `no-false-success`).
-- **Workspace crates:** `kepik-types`, `kepik-core`, `kepik-daemon`, `kepik-tui`, `kepik-cli`, `kepik-devtools`.
+- **Product binaries:** `kepik`, `kepik-daemon`, `kepik-tui`, `kepik-desktop`, and `KepikSetup.exe` (built from `kepik-setup`). `kepik-devtools` and `no-false-success` are non-product tooling.
+- **Workspace crates:** `kepik-types`, `kepik-core`, `kepik-daemon`, `kepik-tui`, `kepik-desktop`, `kepik-setup`, `kepik-updates`, `kepik-cli`, `kepik-devtools`.
 - **Environment variables:** `KEPIK_*` (`KEPIK_HOME`, `KEPIK_EFFECTS`, `KEPIK_MODEL`, `KEPIK_BASE_URL`, `KEPIK_API_KEY`, `KEPIK_DAEMON_BIND`, `KEPIK_DAEMON_ENDPOINT`, `KEPIK_SUBAGENTS`, `KEPIK_CONTEXT_SPINE`, etc.).
 - **Default state & config paths:** `~/.kepik` (state), `~/.config/kepik/tui.json` (TUI prefs), protocol `kepik.ws.v1`.
 - **Legacy refusal guard:** Kepik must never read, write, or cut over into legacy `~/.kern`. Always keep the refusal guard on `~/.kern`.
@@ -29,7 +29,10 @@ Build **the best personal agent harness in Rust**, with first-class provider API
 - `crates/kepik-core` — engine, providers, tools/sandbox/receipts, journal & native storage, memory/context spine, quality policy, subagent execution.
 - `crates/kepik-daemon` — WebSocket server (`127.0.0.1:8791`), per-session actors, config & posture enforcement, provider catalog.
 - `crates/kepik-tui` — **daemon-only terminal client** (no `kepik-core` dependency, no local engine, journal, provider, or effect queue).
-- `crates/kepik-cli` — product CLI (`kepik [launch]`, `status`, `doctor`, `install`, `version`, `quality`).
+- `crates/kepik-desktop` — native graphical client; one child daemon per window on an ephemeral loopback port, discovered over the daemon's stdout pipe.
+- `crates/kepik-setup` — Windows per-user installer, shipped as `KepikSetup.exe`; verifies the bundled executables before installing.
+- `crates/kepik-updates` — update channel lookup and package verification (public release metadata only).
+- `crates/kepik-cli` — product CLI (`kepik [launch]`, `status`, `doctor`, `print-launch`, `report`, `quality classify`, `quality report`, `install local`, `install status`, `install rollback` — bare `rollback` is an alias — and `version`).
 - `crates/kepik-devtools` — non-product development/evidence tooling (`fixture-scan`, `model-evidence`, `pty-bench`, `chat-check`, `no-false-success`). Never a shipped product surface or gate authority.
 
 ## Material 3 Expressive reference
@@ -42,16 +45,25 @@ For interface work or after a context handoff, start with the [local Material 3 
 
 ## Effects & Authorization Rules (Standing User Decision, 2026-12-10)
 
-See [`docs/decisions/001-project-effects.md`](docs/decisions/001-project-effects.md) for the full contract.
+Full contract: [`docs/decisions/006-workspace-access.md`](docs/decisions/006-workspace-access.md). [`docs/decisions/001-project-effects.md`](docs/decisions/001-project-effects.md) records the original 2026-12-10 decision and predates bounded `exec`.
 
-**Authorized:**
-- `read`, `write`, and `edit` inside the directory Kepik is launched in (the opened project), **without per-write manual approval**, via `KEPIK_EFFECTS=project` (the default of `kepik launch`).
-- **Sub-agent parity:** a `mode=rw` child inherits the exact same approval-free workspace grant as its parent, rooted in the same launch directory, with its own durable receipts in its own journal.
-- **Full journaling:** every mutation writes an action row before the effect, an `effect_started` boundary, and one truthful terminal receipt. In-doubt writes fail closed and settle explicitly via `/recover call=applied|not_applied|unknown`.
-- Raw `kepik-daemon` defaults to `KEPIK_EFFECTS=off`; `KEPIK_EFFECTS=staged` keeps per-effect manual approval in a disposable `KEPIK_EFFECTS_WORKSPACE`; `KEPIK_EFFECTS=on` remains refused at startup.
+**Postures (`KEPIK_EFFECTS`, resolved once at daemon startup):**
 
-**NOT authorized (until explicitly approved and implemented with containment):**
-- Internet/network/web tools, MCP mounts, or writing outside the launch directory (absolute paths, `..`, symlinks escaping root, session `cwd` mismatch, or launch directory overlapping `KEPIK_HOME`).
+| Posture | Grant |
+|---|---|
+| `project` (default of `kepik launch`) | `read`/`write`/`edit` in the launch directory without per-write approval, plus sandboxed `exec` (bubblewrap on Linux; on Windows, MXC when it is available). Relative paths and the command cwd stay in the project. |
+| `machine` | `project` plus explicit local absolute paths for the file tools. `KEPIK_EXEC_ROOT=machine` additionally needs `KEPIK_EFFECTS=machine` and Windows MXC, and then runs commands directly on the host, outside the sandbox. |
+| `staged` | `read`/`write`/`edit` with per-effect approval inside a disposable `KEPIK_EFFECTS_WORKSPACE`; no `exec`. |
+| `off` | Raw `kepik-daemon` default: `read` only (`KEPIK_TOOLS=off` restores the rejecting host). |
+| `on` | Refused at startup. |
+
+`KEPIK_EXEC_NET=full` authorises network access for sandboxed commands; the default is `isolated`, and `allow` is refused because no allowlist is enforceable.
+
+**In every mutating posture:** full journaling (an `action` row before the effect, an `effect_started` boundary, one truthful terminal `tool_result`; in-doubt writes fail closed and settle via `/recover call=applied|not_applied|unknown`). With `KEPIK_SUBAGENTS=on`, a `mode=rw` child under `project`/`machine` inherits the parent's exact grant, rooted in the same launch directory, with its own durable receipts; under `staged` a writing child is refused because the per-effect approval channel is not routed to child sessions.
+
+**NOT authorized:**
+- The web `fetch` tool and `proc` handle control are not implemented in the daemon runtime, and MCP stdio mounts are not enabled. Streamable HTTP MCP servers from `~/.kepik/mcp.json` are supported.
+- `..`, symlink escapes, a session `cwd` that differs from the launch directory, a launch directory overlapping `KEPIK_HOME`, or writing outside the granted roots.
 - Silent authority switch / cutover of native storage, touching `~/.kern`, or pushing to a remote without explicit authorization.
 
 ## Anti-Slop & Craft Principles (Binding Design Input)
@@ -78,7 +90,7 @@ The verified research corpus and CI-checked registers live in [`docs/research/sl
 - Build one working vertical slice at a time; avoid dead isolated modules.
 - **Primary-source verification:** verify external APIs, crate behavior, and protocol specs
   against primary or official sources (via web/MCP research when available) rather than guessing from memory.
-- **Required acceptance gate** (run in WSL as `marty`, in order):
+- **Required acceptance gate** (run in WSL, in order):
   1. `cargo fmt --all -- --check`
   2. `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
   3. `cargo test --workspace --locked --no-fail-fast`
