@@ -797,6 +797,57 @@ async fn terminal_waits_for_actor_cleanup_before_branching_or_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuation_without_a_user_row_is_reported_as_indeterminate() {
+    // What the actor actually does when the engine gate cannot be satisfied
+    // before the turn starts: it does NOT claim `accepted: true`. It answers
+    // `delivery: "indeterminate"` with an instruction to inspect the session.
+    //
+    // This is why the swallowed `let _` on the continuation branch was a
+    // defence-in-depth fix rather than a live bug: the path that reaches it is
+    // narrow, and the actor already refuses to promise anything it cannot keep.
+    let root = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let daemon = Daemon::new(provider_config(root.path(), &base_url, "isolated-test")).unwrap();
+    let session = "no-user-row";
+    let target = "turn_abcdefabcdefabcdefabcdefabcdef12";
+    {
+        let mut journal =
+            Journal::create_session(root.path(), session, root.path(), None, "fixture-model")
+                .unwrap();
+        journal
+            .emit(
+                "turn_start",
+                json!({"turn_id":target,"model":"fixture-model"}),
+            )
+            .unwrap();
+        journal
+            .emit("turn_end", json!({"turn_id":target,"reason":"interrupted"}))
+            .unwrap();
+    }
+    let play = json!({
+        "session_id": session,
+        "turn_id": target,
+        "text": "",
+        "continue_turn": true,
+    });
+    let ack = rpc(&daemon, "chat", play)
+        .await
+        .result
+        .expect("the RPC itself is answered");
+    assert_ne!(
+        ack["accepted"],
+        json!(true),
+        "an unrunnable continuation must never be acknowledged as accepted: {ack:?}"
+    );
+    assert_eq!(
+        ack["delivery"],
+        json!("indeterminate"),
+        "the actor reports an honest indeterminate delivery: {ack:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn play_continues_only_the_stopped_turn_without_a_new_user_message() {
     use tokio::io::AsyncWriteExt;
     let root = tempdir().unwrap();
