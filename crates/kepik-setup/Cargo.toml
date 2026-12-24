@@ -12,7 +12,7 @@ kepik-updates = { path = "../kepik-updates" }
 eframe = { version = "0.32.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
 egui = "0.32.3"
 material-colors = "0.5"
-rfd = "0.15"
+rfd = "0.18"
 sys-locale = "0.3"
 semver = "1"
 sha2.workspace = true
