@@ -225,6 +225,7 @@ class SessionGateScreenshotTest {
       onDeny = {},
       onAnswer = { _, _ -> },
       onRefresh = {},
+      onLoadEarlier = {},
       onCopySessionId = {},
     )
 }

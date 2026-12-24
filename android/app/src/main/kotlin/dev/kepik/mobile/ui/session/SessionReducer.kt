@@ -127,6 +127,8 @@ data class SessionTranscript(
   val lastEventN: Long? = null,
   /** Newest durable journal cursor; this is the safe `attach` resume cursor. */
   val lastJournalN: Long? = null,
+  /** Oldest durable journal position currently projected (for paging earlier). */
+  val firstJournalN: Long? = null,
   val seenIdentities: Set<String> = emptySet(),
   val seenEventNs: Set<Long> = emptySet(),
   val seenJournalNs: Set<Long> = emptySet(),
@@ -219,6 +221,9 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
           if (event.journalN == null) state.seenJournalNs else state.seenJournalNs + event.journalN,
         lastEventN = maxOf(state.lastEventN ?: 0L, event.eventN ?: 0L).takeIf { it > 0L },
         lastJournalN = maxOf(state.lastJournalN ?: 0L, event.journalN ?: 0L).takeIf { it > 0L },
+        firstJournalN =
+          event.journalN?.let { n -> minOf(state.firstJournalN ?: n, n) }
+            ?: state.firstJournalN,
       )
 
     next =

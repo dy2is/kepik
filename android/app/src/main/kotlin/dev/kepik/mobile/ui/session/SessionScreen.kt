@@ -143,6 +143,7 @@ data class SessionActions(
   val onDeny: (String) -> Unit,
   val onAnswer: (String, String) -> Unit,
   val onRefresh: () -> Unit,
+  val onLoadEarlier: () -> Unit,
   val onCopySessionId: () -> Unit,
 )
 
@@ -170,6 +171,7 @@ fun SessionScreen(
         onDeny = viewModel::deny,
         onAnswer = viewModel::answer,
         onRefresh = viewModel::refresh,
+        onLoadEarlier = viewModel::loadEarlier,
         onCopySessionId = { clipboard.setText(AnnotatedString(sessionId)) },
       ),
     modifier = modifier,
@@ -502,15 +504,15 @@ private fun SessionTranscriptList(
   LaunchedEffect(items.size, streamingLength) {
     if (items.isEmpty()) return@LaunchedEffect
     if (!initialScrollDone) {
-      listState.scrollToItem(items.lastIndex)
+      listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
       initialScrollDone = true
       return@LaunchedEffect
     }
     if (!autoFollow) return@LaunchedEffect
     if (streamingLength > 0) {
-      listState.scrollToItem(items.lastIndex)
+      listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
     } else {
-      listState.animateScrollToItem(items.lastIndex)
+      listState.animateScrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
     }
   }
 
@@ -554,6 +556,16 @@ private fun SessionTranscriptList(
           ),
       ) {
         item(key = "header-spacer") { Spacer(Modifier.height(HEADER_EXPANDED_EXTRA)) }
+
+        if (state.hasEarlier) {
+          item(key = "load-earlier") {
+            LoadEarlierRow(
+              loading = state.loadingEarlier,
+              onClick = actions.onLoadEarlier,
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+          }
+        }
 
         state.attachError?.let { message ->
           item(key = "attach-error") {
@@ -623,7 +635,9 @@ private fun SessionTranscriptList(
         onClick = {
           autoFollow = true
           scope.launch {
-            if (items.isNotEmpty()) listState.animateScrollToItem(items.lastIndex)
+            if (items.isNotEmpty()) {
+              listState.animateScrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+            }
           }
         },
       )
@@ -976,19 +990,7 @@ private fun EmptyTranscript(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
-      state.loading -> {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-          CircularProgressIndicator()
-          Text(
-            text = "Loading session…",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
-      }
+      state.loading -> TranscriptSkeleton()
       else ->
         Column(
           horizontalAlignment = Alignment.CenterHorizontally,
@@ -1002,6 +1004,51 @@ private fun EmptyTranscript(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
+    }
+  }
+}
+
+@Composable
+private fun TranscriptSkeleton(modifier: Modifier = Modifier) {
+  val bar = MaterialTheme.colorScheme.surfaceContainerHigh
+  Column(
+    modifier = modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+    verticalArrangement = Arrangement.spacedBy(22.dp),
+  ) {
+    repeat(3) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(9.dp),
+        ) {
+          Box(Modifier.size(22.dp).background(bar, CircleShape))
+          Box(Modifier.width(68.dp).height(11.dp).background(bar, RoundedCornerShape(6.dp)))
+        }
+        Box(Modifier.fillMaxWidth(0.94f).height(14.dp).background(bar, RoundedCornerShape(7.dp)))
+        Box(Modifier.fillMaxWidth(0.82f).height(14.dp).background(bar, RoundedCornerShape(7.dp)))
+        Box(Modifier.fillMaxWidth(0.66f).height(14.dp).background(bar, RoundedCornerShape(7.dp)))
+      }
+    }
+  }
+}
+
+@Composable
+private fun LoadEarlierRow(
+  loading: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Row(
+    modifier = modifier,
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.Center,
+  ) {
+    if (loading) {
+      CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+      Spacer(Modifier.width(8.dp))
+    }
+    TextButton(onClick = onClick, enabled = !loading) {
+      Text(if (loading) "Loading earlier messages…" else "Load earlier messages")
     }
   }
 }
@@ -1310,64 +1357,67 @@ private fun SessionComposer(
       modifier =
         Modifier.fillMaxWidth()
           .onSizeChanged { onHeightChange(with(density) { it.height.toDp() }) }
-          .padding(horizontal = 12.dp, vertical = 8.dp),
-      verticalArrangement = Arrangement.spacedBy(6.dp),
+          .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-      if (hint != null || running) {
-        Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          if (running && elapsedMillis != null) {
-            RunningDot(elapsedMillis = elapsedMillis)
-            Text(
-              text = "writing",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          } else if (hint != null) {
-            Text(
-              text = hint,
-              style = MaterialTheme.typography.labelSmall,
-              color =
-                if (!state.connected) MaterialTheme.colorScheme.error
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-          Spacer(Modifier.weight(1f))
-          if (running && state.transcript.queuedCount > 0) {
-            Text(
-              text =
-                if (state.transcript.queuedCount == 1) "1 message waiting"
-                else "${state.transcript.queuedCount} messages waiting",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-        }
-      }
-
-      state.composerError?.let { message ->
-        Text(
-          text = message,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.error,
-          modifier = Modifier.padding(horizontal = 8.dp),
-        )
-      }
-
       Surface(
         shape = KepikShapes.Card,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         tonalElevation = 3.dp,
         shadowElevation = 8.dp,
       ) {
-        Row(
-          modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-          verticalAlignment = Alignment.Bottom,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        Column {
+          if (hint != null || running || state.composerError != null) {
+            Column(
+              modifier = Modifier.padding(start = 16.dp, end = 12.dp, top = 10.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              if (running && elapsedMillis != null) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  RunningDot(elapsedMillis = elapsedMillis)
+                  Text(
+                    text = "writing",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                  Spacer(Modifier.weight(1f))
+                  if (state.transcript.queuedCount > 0) {
+                    Text(
+                      text =
+                        if (state.transcript.queuedCount == 1) "1 message waiting"
+                        else "${state.transcript.queuedCount} messages waiting",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                }
+              } else if (hint != null) {
+                Text(
+                  text = hint,
+                  style = MaterialTheme.typography.labelSmall,
+                  color =
+                    if (!state.connected) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              state.composerError?.let { message ->
+                Text(
+                  text = message,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.error,
+                )
+              }
+            }
+          }
+
+          Row(
+            modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
           OutlinedTextField(
             value = state.draft,
             onValueChange = actions.onDraftChange,
@@ -1425,6 +1475,7 @@ private fun SessionComposer(
       }
     }
   }
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -1804,6 +1855,7 @@ private fun SessionPreviewContent() {
         onDeny = {},
         onAnswer = { _, _ -> },
         onRefresh = {},
+        onLoadEarlier = {},
         onCopySessionId = {},
       ),
   )

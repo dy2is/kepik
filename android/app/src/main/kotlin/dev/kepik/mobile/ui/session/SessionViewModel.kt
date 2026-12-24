@@ -2,6 +2,8 @@ package dev.kepik.mobile.ui.session
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import android.os.SystemClock
+import android.util.Log
 import dev.kepik.mobile.data.ApprovalDecision
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.GateKind
@@ -26,6 +28,9 @@ data class SessionUiState(
   val composerError: String? = null,
   val gateBusy: Set<String> = emptySet(),
   val interrupting: Boolean = false,
+  /** The transcript starts at a durable tail; older events can be paged in. */
+  val hasEarlier: Boolean = false,
+  val loadingEarlier: Boolean = false,
 ) {
   val connected: Boolean
     get() = connection == ConnectionState.Connected
@@ -58,6 +63,9 @@ class SessionViewModel(
   private var attached = false
   private var attaching = false
   private var needsAttach = true
+  private var initialLoadDone = false
+  private var firstContentLogged = false
+  private val openedAt = SystemClock.elapsedRealtime()
   private val buffered = ArrayDeque<WireEvent>()
   private var localNoticeSeq = 0L
 
@@ -93,29 +101,27 @@ class SessionViewModel(
     }
   }
 
-  private fun attach(forceFull: Boolean = false) {
+  private fun attach(sinceOverride: Long? = null, tailOnly: Boolean = false) {
     if (attachJob?.isActive == true) return
-    val since =
-      if (forceFull) {
-        null
-      } else {
-        // The daemon compares `since_event_n` against durable journal positions.
-        // Prefer the journal cursor; fall back to the live counter when no
-        // replay row has been seen yet.
-        _state.value.transcript.lastJournalN ?: _state.value.transcript.lastEventN
-      }
     attachJob =
       viewModelScope.launch {
         attaching = true
         _state.value = _state.value.copy(loading = !attached, attachError = null)
         try {
+          val since =
+            when {
+              sinceOverride != null -> sinceOverride
+              !initialLoadDone -> tailCursor()
+              else ->
+                // The daemon compares `since_event_n` against durable journal
+                // positions. Prefer the journal cursor; fall back to the live
+                // counter when no replay row has been seen yet.
+                _state.value.transcript.lastJournalN ?: _state.value.transcript.lastEventN
+            }
           val snapshot = client.attach(sessionId, since)
-          _state.value =
-            _state.value.copy(
-              transcript = reducer.applySnapshot(_state.value.transcript, snapshot),
-              loading = false,
-              attachError = null,
-            )
+          val fromTail = tailOnly || (!initialLoadDone && since != null && since > 0L)
+          applySnapshot(snapshot, fromTail)
+          initialLoadDone = true
           attached = true
           needsAttach = false
         } catch (cancellation: CancellationException) {
@@ -131,6 +137,36 @@ class SessionViewModel(
           flushBuffered()
         }
       }
+  }
+
+  private suspend fun tailCursor(): Long? {
+    val summary =
+      runCatching { client.sessions().firstOrNull { it.sessionId == sessionId } }.getOrNull()
+        ?: return null
+    return (summary.lastEventN - TAIL_EVENTS).coerceAtLeast(0L).takeIf { it > 0L }
+  }
+
+  private fun applySnapshot(
+    snapshot: dev.kepik.mobile.data.SessionSnapshot,
+    tailOnly: Boolean,
+  ) {
+    val transcript = reducer.applySnapshot(_state.value.transcript, snapshot)
+    val hasEarlier =
+      if (tailOnly) (transcript.firstJournalN ?: 0L) > 0L else _state.value.hasEarlier
+    _state.value =
+      _state.value.copy(
+        transcript = transcript,
+        loading = false,
+        attachError = null,
+        hasEarlier = hasEarlier,
+      )
+    if (!firstContentLogged && transcript.items.isNotEmpty()) {
+      firstContentLogged = true
+      Log.i(
+        TAG,
+        "first-content-ms=${SystemClock.elapsedRealtime() - openedAt} items=${transcript.items.size}",
+      )
+    }
   }
 
   private fun onWireEvent(event: WireEvent) {
@@ -250,8 +286,84 @@ class SessionViewModel(
   }
 
   fun refresh() {
-    _state.value = _state.value.copy(loading = true, attachError = null)
-    attach(forceFull = true)
+    if (attachJob?.isActive == true) return
+    _state.value =
+      _state.value.copy(
+        transcript = SessionTranscript(),
+        loading = true,
+        attachError = null,
+        hasEarlier = false,
+        loadingEarlier = false,
+      )
+    initialLoadDone = false
+    attached = false
+    needsAttach = true
+    attach()
+  }
+
+  /**
+   * Page the durable transcript backwards. The tail is already on screen; this
+   * fetches the previous page and prepends it without blanking the view.
+   */
+  fun loadEarlier() {
+    val current = _state.value
+    if (current.loadingEarlier || !current.hasEarlier || attachJob?.isActive == true) return
+    val first = current.transcript.firstJournalN ?: return
+    _state.value = current.copy(loadingEarlier = true)
+    viewModelScope.launch {
+      try {
+        val since = (first - TAIL_EVENTS).coerceAtLeast(0L)
+        val snapshot = client.attach(sessionId, since)
+        val latest = _state.value.transcript
+        if (since == 0L) {
+          val full = reducer.applySnapshot(SessionTranscript(), snapshot)
+          _state.value =
+            _state.value.copy(
+              transcript = full,
+              loadingEarlier = false,
+              hasEarlier = false,
+              loading = false,
+            )
+          return@launch
+        }
+        val earlier = reducer.applyAll(SessionTranscript(), snapshot.replay + snapshot.liveTail)
+        val allowedGates = latest.pendingGates.map { it.kind to it.gateId }.toSet()
+        val seen = mutableSetOf<String>()
+        val mergedItems =
+          (earlier.items + latest.items).filter { item ->
+            val allowed =
+              item !is TranscriptItem.Gate ||
+                (item.gate.kind to item.gate.gateId) in allowedGates
+            allowed && seen.add(item.stableId())
+          }
+        val merged =
+          latest.copy(
+            items = mergedItems,
+            seenIdentities = earlier.seenIdentities + latest.seenIdentities,
+            seenEventNs = earlier.seenEventNs + latest.seenEventNs,
+            seenJournalNs = earlier.seenJournalNs + latest.seenJournalNs,
+            firstJournalN =
+              listOfNotNull(earlier.firstJournalN, latest.firstJournalN).minOrNull(),
+            lastJournalN = listOfNotNull(earlier.lastJournalN, latest.lastJournalN).maxOrNull(),
+            lastEventN = listOfNotNull(earlier.lastEventN, latest.lastEventN).maxOrNull(),
+            diagnostics = (earlier.diagnostics + latest.diagnostics).takeLast(50),
+          )
+        _state.value =
+          _state.value.copy(
+            transcript = merged,
+            loadingEarlier = false,
+            hasEarlier = (merged.firstJournalN ?: 0L) > 0L,
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(loadingEarlier = false)
+        addLocalNotice(
+          "Earlier messages failed: ${failure.message ?: failure}",
+          error = true,
+        )
+      }
+    }
   }
 
   fun dismissComposerError() {
@@ -274,5 +386,7 @@ class SessionViewModel(
 
   private companion object {
     const val MAX_BUFFERED_EVENTS = 1_024
+    const val TAIL_EVENTS = 200L
+    const val TAG = "KepikSession"
   }
 }
