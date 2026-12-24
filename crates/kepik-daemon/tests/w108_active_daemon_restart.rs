@@ -375,7 +375,9 @@ fn assert_no_tools(events: &[WireEvent]) {
 async fn rpc(socket: &mut Socket, method: &str, params: Value) -> (Value, Vec<WireEvent>) {
     let request = RpcRequest::new(method, method, params);
     socket
-        .send(Message::Text(serde_json::to_string(&request).unwrap()))
+        .send(Message::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
         .await
         .unwrap();
     let mut events = Vec::new();

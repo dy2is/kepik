@@ -478,7 +478,7 @@ impl DaemonClient {
         let encoded = serde_json::to_string(&request)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         self.outgoing
-            .try_send(Message::Text(encoded))
+            .try_send(Message::Text(encoded.into()))
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => {
                     io::Error::new(io::ErrorKind::WouldBlock, "daemon outbox is full")
@@ -797,7 +797,8 @@ mod tests {
             second
                 .send(Message::Text(
                     json!({"req_id":attach.req_id,"result":{"running":true,"queue":[]}})
-                        .to_string(),
+                        .to_string()
+                        .into(),
                 ))
                 .await
                 .unwrap();
@@ -807,7 +808,9 @@ mod tests {
             assert_eq!(ping.req_id, Some(json!(3)));
             second
                 .send(Message::Text(
-                    json!({"req_id":ping.req_id,"result":{"ok":true}}).to_string(),
+                    json!({"req_id":ping.req_id,"result":{"ok":true}})
+                        .to_string()
+                        .into(),
                 ))
                 .await
                 .unwrap();
@@ -905,7 +908,9 @@ mod tests {
             assert_eq!(attach.method, "attach");
             second
                 .send(Message::Text(
-                    json!({"req_id":attach.req_id,"result":{"attached":true}}).to_string(),
+                    json!({"req_id":attach.req_id,"result":{"attached":true}})
+                        .to_string()
+                        .into(),
                 ))
                 .await
                 .unwrap();
@@ -956,7 +961,10 @@ mod tests {
                 .unwrap(),
                 json!({"id":1,"result":{"attached":true}}),
             ] {
-                socket.send(Message::Text(value.to_string())).await.unwrap();
+                socket
+                    .send(Message::Text(value.to_string().into()))
+                    .await
+                    .unwrap();
             }
         }));
         // This actually connects through the no-scheme endpoint path.
@@ -1004,7 +1012,8 @@ mod tests {
                         "id": attach.req_id,
                         "result": attach_result
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -1019,7 +1028,8 @@ mod tests {
                         "req_id": follow_up.req_id,
                         "id": follow_up.req_id
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -1078,7 +1088,8 @@ mod tests {
                         "session": "session",
                         "text": "Python stream arrived first"
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -1089,7 +1100,8 @@ mod tests {
                         "id": attach.req_id,
                         "result": {"attached": "session", "running": false}
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -1164,11 +1176,16 @@ mod tests {
             let attach = receive_request(&mut socket).await;
             assert_eq!(attach.method, "attach");
             for value in server_source {
-                socket.send(Message::Text(value.to_string())).await.unwrap();
+                socket
+                    .send(Message::Text(value.to_string().into()))
+                    .await
+                    .unwrap();
             }
             socket
                 .send(Message::Text(
-                    json!({"req_id":attach.req_id,"result":server_result}).to_string(),
+                    json!({"req_id":attach.req_id,"result":server_result})
+                        .to_string()
+                        .into(),
                 ))
                 .await
                 .unwrap();
@@ -1261,12 +1278,17 @@ mod tests {
             let attach = receive_request(&mut socket).await;
             for value in server_source {
                 for _ in 0..2 {
-                    socket.send(Message::Text(value.to_string())).await.unwrap();
+                    socket
+                        .send(Message::Text(value.to_string().into()))
+                        .await
+                        .unwrap();
                 }
             }
             socket
                 .send(Message::Text(
-                    json!({"req_id":attach.req_id,"result":{"attached":"session"}}).to_string(),
+                    json!({"req_id":attach.req_id,"result":{"attached":"session"}})
+                        .to_string()
+                        .into(),
                 ))
                 .await
                 .unwrap();
@@ -1317,13 +1339,17 @@ mod tests {
                 }
                 socket
                     .send(Message::Text(
-                        json!({"event":"text", "session":"session", "text":"x"}).to_string(),
+                        json!({"event":"text", "session":"session", "text":"x"})
+                            .to_string()
+                            .into(),
                     ))
                     .await
                     .unwrap();
                 socket
                     .send(Message::Text(
-                        json!({"req_id":attach.req_id,"result":{"attached":"session"}}).to_string(),
+                        json!({"req_id":attach.req_id,"result":{"attached":"session"}})
+                            .to_string()
+                            .into(),
                     ))
                     .await
                     .unwrap();
@@ -1341,7 +1367,9 @@ mod tests {
                     assert_eq!(request.req_id, Some(json!(4)));
                     socket
                         .send(Message::Text(
-                            json!({"req_id":request.req_id,"result":{"ok":true}}).to_string(),
+                            json!({"req_id":request.req_id,"result":{"ok":true}})
+                                .to_string()
+                                .into(),
                         ))
                         .await
                         .unwrap();
@@ -1405,7 +1433,8 @@ mod tests {
                         "req_id": request.req_id,
                         "id": request.req_id,
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
@@ -1457,14 +1486,16 @@ mod tests {
                 "pending_gates":[{"gate_id":"current","session_id":"session","gate_kind":"ask",
                     "description":"choose","options":["one"],"multiple":false}],
                 "queue":[{"qid":"q-current"}]
-            }}).to_string())).await.unwrap();
+            }}).to_string().into())).await.unwrap();
             // A barrier RPC proves no chat/decision was silently replayed
             // before or after attach, without an absence-by-sleep assertion.
             let ping = receive_request(&mut second).await;
             assert_eq!(ping.method, "ping");
             second
                 .send(Message::Text(
-                    json!({"req_id":ping.req_id,"result":{"ok":true}}).to_string(),
+                    json!({"req_id":ping.req_id,"result":{"ok":true}})
+                        .to_string()
+                        .into(),
                 ))
                 .await
                 .unwrap();

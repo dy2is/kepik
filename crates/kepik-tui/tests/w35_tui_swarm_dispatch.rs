@@ -152,7 +152,7 @@ async fn steer_agent_sends_one_correlated_daemon_rpc_and_reports_disconnect_trut
             }
         });
         socket
-            .send(Message::Text(response.to_string()))
+            .send(Message::Text(response.to_string().into()))
             .await
             .unwrap();
     });
@@ -341,7 +341,10 @@ async fn a_late_steer_acknowledgement_does_not_settle_the_next_request() {
                 "queued_len": 1
             }
         });
-        socket.send(Message::Text(late.to_string())).await.unwrap();
+        socket
+            .send(Message::Text(late.to_string().into()))
+            .await
+            .unwrap();
         let second_ack = json!({
             "req_id": second["req_id"],
             "result": {
@@ -353,7 +356,7 @@ async fn a_late_steer_acknowledgement_does_not_settle_the_next_request() {
             }
         });
         socket
-            .send(Message::Text(second_ack.to_string()))
+            .send(Message::Text(second_ack.to_string().into()))
             .await
             .unwrap();
         responses_sent_tx.send(()).unwrap();

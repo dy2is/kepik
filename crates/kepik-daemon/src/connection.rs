@@ -242,7 +242,8 @@ mod tests {
     async fn full_outbox_bounds_the_wait_then_reports_a_disconnected_receiver() {
         let (tx, mut rx) = mpsc::channel(CONNECTION_OUTBOX_CAPACITY);
         for index in 0..CONNECTION_OUTBOX_CAPACITY {
-            tx.try_send(Message::Text(index.to_string())).unwrap();
+            tx.try_send(Message::Text(index.to_string().into()))
+                .unwrap();
         }
         let started = tokio::time::Instant::now();
         let error = enqueue_socket_message_with_timeout(
@@ -280,7 +281,9 @@ mod tests {
         // channel can never make a second, independent channel reject a frame.
         let (slow_tx, _slow_rx) = mpsc::channel::<Message>(CONNECTION_OUTBOX_CAPACITY);
         for index in 0..CONNECTION_OUTBOX_CAPACITY {
-            slow_tx.try_send(Message::Text(index.to_string())).unwrap();
+            slow_tx
+                .try_send(Message::Text(index.to_string().into()))
+                .unwrap();
         }
         let (healthy_tx, mut healthy_rx) = mpsc::channel::<Message>(CONNECTION_OUTBOX_CAPACITY);
         enqueue_socket_message_with_timeout(
@@ -300,7 +303,8 @@ mod tests {
     async fn stalled_writer_cannot_extend_the_socket_write_deadline() {
         let (tx, rx) = mpsc::channel(CONNECTION_OUTBOX_CAPACITY);
         for index in 0..CONNECTION_OUTBOX_CAPACITY {
-            tx.try_send(Message::Text(index.to_string())).unwrap();
+            tx.try_send(Message::Text(index.to_string().into()))
+                .unwrap();
         }
         let started = tokio::time::Instant::now();
         let error = enqueue_socket_message_with_timeout(

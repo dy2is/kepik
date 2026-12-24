@@ -149,7 +149,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     socket
-        .send(Message::Text(serde_json::to_string(&req).unwrap()))
+        .send(Message::Text(serde_json::to_string(&req).unwrap().into()))
         .await
         .unwrap();
 }

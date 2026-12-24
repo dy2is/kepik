@@ -548,11 +548,11 @@ async fn handshake(
             "Check the daemon version and choose a folder separate from Kepik's state."
         })?;
     let endpoint = format!("ws://{}:{port}", Ipv4Addr::LOCALHOST);
-    let config = WebSocketConfig {
-        max_message_size: Some(32 * 1024 * 1024),
-        max_frame_size: Some(32 * 1024 * 1024),
-        ..Default::default()
-    };
+    // `WebSocketConfig` is `#[non_exhaustive]` since tungstenite 0.26; the
+    // builder keeps every other field at its upstream default.
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(32 * 1024 * 1024))
+        .max_frame_size(Some(32 * 1024 * 1024));
     let (mut socket, _) = connect_async_with_config(endpoint, Some(config), true)
         .await
         .map_err(|_| "Could not connect to the local daemon.")?;
@@ -587,7 +587,9 @@ async fn handshake(
 async fn probe(socket: &mut Socket, method: &str, params: Value) -> Result<Value, String> {
     socket
         .send(Message::Text(
-            json!({"req_id":method,"method":method,"params":params}).to_string(),
+            json!({"req_id":method,"method":method,"params":params})
+                .to_string()
+                .into(),
         ))
         .await
         .map_err(|_| DISCONNECTED)?;
@@ -685,7 +687,7 @@ fn encode(mut req: Request, cwd: Option<&str>, control: &str, pending: &mut Pend
     };
     let data = json!({"req_id":req.id,"method":method,"params":req.params});
     pending.insert(req.id, (req.method, Some(Instant::now() + wait)));
-    Message::Text(data.to_string())
+    Message::Text(data.to_string().into())
 }
 
 fn library_full(pending: &Pending) -> bool {

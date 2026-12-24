@@ -158,7 +158,9 @@ mod tests {
                 };
                 socket
                     .send(Message::Text(
-                        json!({"req_id": request.req_id, "result": result}).to_string(),
+                        json!({"req_id": request.req_id, "result": result})
+                            .to_string()
+                            .into(),
                     ))
                     .await
                     .unwrap();

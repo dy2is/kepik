@@ -124,7 +124,10 @@ async fn receive(socket: &mut Socket) -> Value {
 }
 
 async fn send(socket: &mut Socket, frame: Value) {
-    socket.send(Message::Text(frame.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

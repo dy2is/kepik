@@ -281,7 +281,9 @@ type FixtureSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 async fn send(socket: &mut FixtureSocket, id: &str, method: &str, params: Value) {
     let request = RpcRequest::new(id, method, params);
     socket
-        .send(Message::Text(serde_json::to_string(&request).unwrap()))
+        .send(Message::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
         .await
         .unwrap();
 }

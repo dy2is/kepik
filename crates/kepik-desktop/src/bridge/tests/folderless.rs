@@ -460,7 +460,8 @@ fn owned_daemon_folderless_recovery_after_a_dropped_turn() {
                 .send(Message::Text(
                     json!({"req_id":1,"method":"chat",
                 "params":{"session_id":sid,"text":"Lost connection"}})
-                    .to_string(),
+                    .to_string()
+                    .into(),
                 ))
                 .await
                 .unwrap();
