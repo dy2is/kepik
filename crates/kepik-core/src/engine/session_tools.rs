@@ -8,12 +8,10 @@ use crate::tools::{
 };
 use serde_json::json;
 
-pub(super) fn chat_instructions(enabled: bool) -> String {
-    let mut system = FOLDERLESS_INSTRUCTIONS.to_owned();
-    if enabled {
-        system.push_str(" Load the matching specialist skill before substantial work. Skip skills for casual chat. For multi-step work maintain a short visible plan. Record decisions and verified findings only, never secrets or private reasoning.");
-    }
-    system
+pub(super) fn chat_instructions() -> String {
+    // Skills and planning guidance live in the composed prompt's `task` and
+    // `planning` modules; appending them here would restate the same rules.
+    FOLDERLESS_INSTRUCTIONS.to_owned()
 }
 
 /// The context spine already folds these rows. Other routes need a short,

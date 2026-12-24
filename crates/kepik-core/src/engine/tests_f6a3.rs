@@ -3,8 +3,8 @@
 //! Test corpus:
 //! 1. O-tests (staged-write drivers, self-contained).
 //! 2. Spine flag, assembly, and engine-seam tests (RED 1..6).
-//! 3. OFF pin: an explicit OFF decision sends exactly the legacy wire (one
-//!    user message and no journal history) and performs no extra IO.
+//! 3. OFF pin: an explicit OFF decision sends the composed prompt plus the
+//!    current user message (no journal history) and performs no extra IO.
 //! 4. Resolved-decision pin: an engine built with an explicit spine decision
 //!    never re-reads `KEPIK_CONTEXT_SPINE`, so a mid-process environment change
 //!    cannot diverge from the operator's config (unset still defaults to ON).
@@ -1536,7 +1536,7 @@ fn unicode_candidate_ascii_qualification_error_is_surfaced_not_folded() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn off_pin_clean_turn_sends_only_the_user_message() {
+async fn off_pin_clean_turn_sends_the_prompt_and_user_message() {
     let provider = ScriptedProvider::start(vec![Response::sse(clean_answer("clean"))]).await;
     let root = TempDir::new().unwrap();
     let home = root.path().join("home");
@@ -1562,10 +1562,10 @@ async fn off_pin_clean_turn_sends_only_the_user_message() {
 
     // The load-bearing pin is the WIRE, not the journal: a successful ON turn
     // writes no `context_spine` row either (rows exist only for assembly
-    // errors), so an empty-row assertion could not fail under ON. The legacy
-    // OFF route sends exactly the current user message; a live ON spine on the
-    // same empty journal sends the system/work-anchor/work-state envelope too,
-    // so swapping `None` for a real spine fails here.
+    // errors), so an empty-row assertion could not fail under ON. The OFF
+    // route sends the composed prompt and the current user message; a live ON
+    // spine on the same empty journal also sends the work-anchor/work-state
+    // envelope, so swapping `None` for a real spine fails here.
     let requests = provider.finish().await;
     assert_eq!(requests.len(), 1);
     let messages = requests[0]["messages"]
@@ -1573,11 +1573,13 @@ async fn off_pin_clean_turn_sends_only_the_user_message() {
         .expect("request body carries a messages array");
     assert_eq!(
         messages.len(),
-        1,
-        "explicit OFF must send only the user message, got: {messages:?}"
+        2,
+        "explicit OFF must send the composed prompt and the user message, got: {messages:?}"
     );
-    assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[0]["content"], "inspect");
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], PROJECT_INSTRUCTIONS);
+    assert_eq!(messages[1]["role"], "user");
+    assert_eq!(messages[1]["content"], "inspect");
 }
 
 /// B2 measurement gate: enabling the spine by default must not add provider

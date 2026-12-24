@@ -404,6 +404,24 @@ impl Harness {
     }
 }
 
+/// Count occurrences of `needle` in the parsed string values of a request.
+/// Serialized JSON escapes newlines, so the raw prompt is not a substring of
+/// `to_string()` once the prompt is multi-line.
+fn json_string_occurrences(value: &Value, needle: &str) -> usize {
+    match value {
+        Value::String(text) => text.matches(needle).count(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| json_string_occurrences(item, needle))
+            .sum(),
+        Value::Object(map) => map
+            .values()
+            .map(|item| json_string_occurrences(item, needle))
+            .sum(),
+        _ => 0,
+    }
+}
+
 fn assert_journal(events: &[JournalEvent], expected: &[&str], reason: &str) {
     assert_eq!(
         events
@@ -982,6 +1000,11 @@ async fn folderless_chat_replays_only_dialogue_without_a_workspace_or_tool_schem
     assert!(requests.iter().all(|body| body.get("tools").is_none()));
     assert!(FOLDERLESS_INSTRUCTIONS.contains("no folder"));
     assert!(FOLDERLESS_INSTRUCTIONS.contains("folder icon"));
+    assert_eq!(
+        FOLDERLESS_INSTRUCTIONS,
+        crate::quality::prompt::FOLDERLESS,
+        "the folderless route uses the composed prompt layer"
+    );
     for request in &requests {
         let body = request.to_string();
         assert!(!body.contains("private-draft"));
@@ -1049,7 +1072,7 @@ async fn folderless_instructions_use_each_providers_system_channel() {
         let requests = provider.finish().await;
         let body = &requests[0];
         assert!(body.get("tools").is_none());
-        assert_eq!(body.to_string().matches(FOLDERLESS_INSTRUCTIONS).count(), 1);
+        assert_eq!(json_string_occurrences(body, FOLDERLESS_INSTRUCTIONS), 1);
         assert!(body.get("instructions").is_none());
         match protocol {
             Anthropic => {
@@ -1096,6 +1119,40 @@ async fn folderless_instructions_use_each_providers_system_channel() {
             ProviderProtocol::OpenAi => unreachable!(),
         }
     }
+}
+
+#[tokio::test]
+async fn project_without_spine_or_session_tools_still_sends_the_composed_prompt() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let provider = ScriptedProvider::start(vec![answer("ok")]).await;
+    let client = ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi);
+    let mut engine = Engine::new_with_workspace_and_provider_spine(
+        home.path(),
+        "no-spine",
+        workspace.path(),
+        client,
+        "fixture",
+        false,
+    )
+    .unwrap();
+    assert!(
+        engine.context_spine.is_none(),
+        "the legacy route is under test"
+    );
+    assert!(engine.session_skills.is_none(), "no session tool route");
+    timeout(DEADLINE, engine.chat_events("hello", |_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["messages"][0]["role"], "system");
+    assert_eq!(requests[0]["messages"][0]["content"], PROJECT_INSTRUCTIONS);
+    assert_eq!(
+        json_string_occurrences(&requests[0], PROJECT_INSTRUCTIONS),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1165,14 +1222,16 @@ async fn folderless_unsolicited_tool_calls_are_refused_and_never_run_after_conti
     assert_eq!(requests.len(), 3);
     for request in &requests[..2] {
         assert_eq!(request["messages"][0]["content"], FOLDERLESS_INSTRUCTIONS);
-        assert_eq!(
-            request.to_string().matches(FOLDERLESS_INSTRUCTIONS).count(),
-            1
-        );
+        assert_eq!(json_string_occurrences(request, FOLDERLESS_INSTRUCTIONS), 1);
     }
-    assert!(!requests[2].to_string().contains(FOLDERLESS_INSTRUCTIONS));
+    assert_eq!(
+        json_string_occurrences(&requests[2], FOLDERLESS_INSTRUCTIONS),
+        0
+    );
     let messages = requests[2]["messages"].as_array().unwrap();
-    assert_eq!(messages[0]["content"], "Can you see it?");
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], PROJECT_INSTRUCTIONS);
+    assert_eq!(messages[1]["content"], "Can you see it?");
     assert_eq!(
         messages[messages.len() - 2]["content"],
         "No project is open."
@@ -2406,19 +2465,22 @@ async fn tool_call_continues_with_tool_result_and_finishes_truthfully() {
     assert_eq!(requests.len(), 2);
     assert_eq!(
         requests[0]["messages"],
-        json!([{"role": "user", "content": "inspect"}])
+        json!([
+            {"role": "system", "content": PROJECT_INSTRUCTIONS},
+            {"role": "user", "content": "inspect"}
+        ])
     );
     assert_eq!(
-        requests[1]["messages"][1],
+        requests[1]["messages"][2],
         json!({
             "role": "assistant", "content": "", "tool_calls": [{
                 "id": "call_4_0", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"}
             }]
         })
     );
-    assert_eq!(requests[1]["messages"][2]["role"], "tool");
-    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_4_0");
-    let tool_text = requests[1]["messages"][2]["content"].as_str().unwrap();
+    assert_eq!(requests[1]["messages"][3]["role"], "tool");
+    assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_4_0");
+    let tool_text = requests[1]["messages"][3]["content"].as_str().unwrap();
     assert!(tool_text.contains("  (1 lines, showing 1-1)\n    1\thello"));
     assert!(output.contains(&EngineEvent::AssistantCommitted {
         text: "done\n\n".into()
@@ -2513,6 +2575,7 @@ async fn seam_a_injects_steering_only_into_the_next_provider_view() {
     assert_eq!(
         requests[0]["messages"],
         json!([
+            {"role": "system", "content": PROJECT_INSTRUCTIONS},
             {"role": "user", "content": "inspect"},
             {"role": "user", "content": "steer now"}
         ])
@@ -2553,6 +2616,7 @@ async fn seam_a_claims_queued_steering_one_at_a_time_in_fifo_order() {
     assert_eq!(
         roles
             .iter()
+            .filter(|message| message["role"] != "system")
             .map(|message| message["content"].as_str().unwrap())
             .collect::<Vec<_>>(),
         vec!["inspect", "steer q_first", "steer q_second"]
@@ -2701,19 +2765,19 @@ async fn multiple_tool_calls_produce_two_receipts_before_next_iteration() {
     harness.run().await.0.unwrap();
     let requests = provider.finish().await;
     assert_eq!(
-        requests[1]["messages"][1]["tool_calls"]
+        requests[1]["messages"][2]["tool_calls"]
             .as_array()
             .unwrap()
             .len(),
         2
     );
-    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_4_0");
-    assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_4_1");
-    assert!(requests[1]["messages"][2]["content"]
+    assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_4_0");
+    assert_eq!(requests[1]["messages"][4]["tool_call_id"], "call_4_1");
+    assert!(requests[1]["messages"][3]["content"]
         .as_str()
         .unwrap()
         .contains("    1\ta"));
-    assert!(requests[1]["messages"][3]["content"]
+    assert!(requests[1]["messages"][4]["content"]
         .as_str()
         .unwrap()
         .contains("    1\tb"));
@@ -2773,8 +2837,8 @@ async fn denied_edit_continues_with_denied_result_without_mutation() {
     result.unwrap();
     let requests = provider.finish().await;
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["messages"][2]["tool_call_id"], "call_4_0");
-    assert_eq!(requests[1]["messages"][2]["content"], "denied by user");
+    assert_eq!(requests[1]["messages"][3]["tool_call_id"], "call_4_0");
+    assert_eq!(requests[1]["messages"][3]["content"], "denied by user");
     assert_eq!(
         std::fs::read_to_string(harness.workspace.path().join("a.txt")).unwrap(),
         "old\n"

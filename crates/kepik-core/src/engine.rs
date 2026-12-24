@@ -37,16 +37,9 @@ use std::sync::Arc;
 pub mod budget;
 
 // Static, provider-neutral instructions. Keep user and tool content in their own roles.
-const PROJECT_INSTRUCTIONS: &str = include_str!("engine/project_instructions.md");
-const FOLDERLESS_INSTRUCTIONS: &str = "You are Kepik — a sharp, warm conversational partner and \
-    rigorous domain specialist across software engineering, science, ML/AI, mathematics, research, \
-    and writing. Match the user's language, tone, and depth naturally without filler or sycophancy. \
-    Separate verified facts from hypotheses or assumptions, never fabricate citations or outputs, \
-    and ask concise clarifying questions only when a major ambiguity genuinely changes the answer. \
-    This conversation has no folder, workspace tools, or local file access; never claim to have \
-    opened or changed files. Only if the request actually needs local project access, explain how \
-    to use the folder icon (Add folder) in the message composer, choose a folder, confirm access, \
-    and send another message here.";
+// One composed, versioned source: `quality::prompt` (`PROMPT_VERSION`).
+const PROJECT_INSTRUCTIONS: &str = crate::quality::prompt::PROJECT;
+const FOLDERLESS_INSTRUCTIONS: &str = crate::quality::prompt::FOLDERLESS;
 
 /// F6a2/F6a3: the provider-boundary role mapper + the context spine
 /// (`KEPIK_CONTEXT_SPINE`). Physically `engine/context_pipeline.rs`; declared
@@ -3133,6 +3126,13 @@ impl Engine {
             // route. An assembly/projection fault fails the turn with ONE
             // `context_spine` error row: no fallback, no retry, and no
             // provider request is ever issued for the failed iteration.
+            // A child turn reuses the composed project prompt with the
+            // subagent question policy: same authority, but no user to ask.
+            let static_instructions = if self.subagent_depth > 0 {
+                crate::quality::prompt::SUBAGENT
+            } else {
+                PROJECT_INSTRUCTIONS
+            };
             let prepared = if let Some(spine) = self.context_spine.clone() {
                 // Publish the live counters the engine owns so the assembled
                 // view carries the budget-pressure line (steps/requests left)
@@ -3175,7 +3175,7 @@ impl Engine {
                     snapshot,
                     turn_id,
                     &schemas,
-                    PROJECT_INSTRUCTIONS,
+                    static_instructions,
                     request_options.max_output_tokens,
                     Some(&self.journal),
                     context_pipeline::RouteIdentity {
@@ -3395,9 +3395,9 @@ impl Engine {
                                 // reusable when the user later grants project access.
                                 let projection = crate::provider::ProjectedRequest {
                                     system: if self.workspace_files.is_some() {
-                                        PROJECT_INSTRUCTIONS.to_owned()
+                                        static_instructions.to_owned()
                                     } else {
-                                        session_tools::chat_instructions(self.session_skills.is_some())
+                                        session_tools::chat_instructions()
                                     },
                                     messages: request_messages(),
                                     ..Default::default()
@@ -3412,11 +3412,20 @@ impl Engine {
                                     .await?
                             }
                             None => {
+                                // Legacy project route with the spine off and
+                                // no session tools. It still carries the
+                                // composed prompt: a session must never run
+                                // with no rules.
+                                let projection = crate::provider::ProjectedRequest {
+                                    system: static_instructions.to_owned(),
+                                    messages: request_messages(),
+                                    ..Default::default()
+                                };
                                 self.client
-                                    .stream_chat_with_protocol_options(
+                                    .stream_chat_projected(
                                         protocol,
                                         self.model.clone(),
-                                        request_messages(),
+                                        &projection,
                                         &request_options,
                                     )
                                     .await?
