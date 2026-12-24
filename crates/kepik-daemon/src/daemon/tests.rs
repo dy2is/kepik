@@ -10334,3 +10334,26 @@ fn context_frame_projection_is_fail_closed_and_keeps_its_shape() {
     assert_eq!(done.payload["context_usage"]["output_tokens"], 3);
     assert!(done.payload.get("context_window").is_none());
 }
+
+#[test]
+fn theme_projection_reads_only_display_fields_and_never_secrets() {
+    let value = super::theme_from_prefs(Some(
+        r#"{"accent":"lagoon","dark":true,"color_style":"tonal","api_key":"secret"}"#,
+    ));
+    assert_eq!(value["accent"], json!("lagoon"));
+    assert_eq!(value["dark"], json!(true));
+    assert_eq!(value["color_style"], json!("tonal"));
+    assert_eq!(value["source"], json!("desktop"));
+    assert!(value.get("api_key").is_none(), "{value}");
+}
+
+#[test]
+fn theme_projection_defaults_on_missing_or_invalid_file() {
+    let missing = super::theme_from_prefs(None);
+    assert_eq!(missing["accent"], json!("system"));
+    assert_eq!(missing["source"], json!("default"));
+
+    let invalid = super::theme_from_prefs(Some("not json"));
+    assert_eq!(invalid["accent"], json!("system"));
+    assert_eq!(invalid["source"], json!("invalid"));
+}

@@ -1076,6 +1076,7 @@ impl Daemon {
                 Err(error) => RpcResponse::failure(&request, "settings", error.to_string()),
             },
             "ping" => RpcResponse::ok(&request, json!({"ok": true})),
+            "theme" => RpcResponse::ok(&request, self.theme()),
             "version" => match serde_json::to_value(self.version()) {
                 Ok(version) => RpcResponse::ok(&request, version),
                 Err(error) => RpcResponse::failure(&request, "version", error.to_string()),
@@ -1287,6 +1288,18 @@ impl Daemon {
             running: true,
             busy_detail: None,
         }
+    }
+
+    /// Read-only desktop theme projection for paired clients.
+    ///
+    /// The desktop owns the accent choice (`crates/kepik-desktop/src/preferences.rs`
+    /// `prefs_path` / `Accent`). This returns only display fields: the accent
+    /// name, the dark flag and the color style. A missing or malformed file is
+    /// not an error; `source` says which case the client got, and the app falls
+    /// back to its own default. No secret is read or returned.
+    fn theme(&self) -> Value {
+        let text = desktop_prefs_path().and_then(|path| std::fs::read_to_string(path).ok());
+        theme_from_prefs(text.as_deref())
     }
 
     fn configured_default_model(&self) -> String {
@@ -7448,6 +7461,55 @@ fn normalize_cwd_for_match(raw: &str) -> String {
             s.pop();
         }
         s
+    }
+}
+
+/// The desktop preferences path, mirroring
+/// `crates/kepik-desktop/src/preferences.rs` `prefs_path`.
+///
+/// This is intentionally a copy of a three-line rule: the desktop crate is not
+/// a daemon dependency, and the alternative (moving the rule into a shared
+/// crate) would widen this slice. If the desktop path changes, change both.
+fn desktop_prefs_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(|path| PathBuf::from(path).join(".config"))
+        })
+        .map(|path| path.join("kepik").join("desktop.json"))
+}
+
+/// Project the desktop preferences onto the display fields a phone needs.
+///
+/// `None` is a missing file; invalid JSON is reported separately so the client
+/// can tell "the desktop never saved a theme" from "the file is broken".
+fn theme_from_prefs(text: Option<&str>) -> Value {
+    let Some(text) = text else {
+        return json!({
+            "accent": "system",
+            "dark": null,
+            "color_style": null,
+            "source": "default",
+        });
+    };
+    match serde_json::from_str::<Value>(text) {
+        Ok(prefs) => json!({
+            "accent": prefs
+                .get("accent")
+                .and_then(Value::as_str)
+                .unwrap_or("system"),
+            "dark": prefs.get("dark").cloned().unwrap_or(Value::Null),
+            "color_style": prefs.get("color_style").cloned().unwrap_or(Value::Null),
+            "source": "desktop",
+        }),
+        Err(_) => json!({
+            "accent": "system",
+            "dark": null,
+            "color_style": null,
+            "source": "invalid",
+        }),
     }
 }
 
