@@ -11,6 +11,7 @@ pub mod model;
 pub mod plan;
 pub mod policy;
 pub mod process;
+pub mod question;
 pub mod receipt;
 pub mod redact;
 pub mod registry;
@@ -38,6 +39,10 @@ pub use policy::{ApprovalRule, MutationApproval, PolicyContext, PolicyDecision, 
 pub use process::{
     Postcondition, ProcessHandleSnapshot, ProcessLogs, ProcessOutcome, ProcessRun,
     ProcessSupervisor,
+};
+pub use question::{
+    QuestionBroker, QuestionError, QuestionOption, QuestionOutcome, QuestionRequest,
+    QuestionResolution, QuestionResolved,
 };
 pub use receipt::ReceiptLedger;
 pub use registry::{

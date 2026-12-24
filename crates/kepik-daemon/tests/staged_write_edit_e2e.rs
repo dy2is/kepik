@@ -369,9 +369,9 @@ async fn staged_write_and_edit_advertise_scoped_tools_require_approval_and_recor
     advertised_names.sort_unstable();
     assert_eq!(
         advertised_names,
-        vec!["edit", "glob", "grep", "list_dir", "read", "write"]
+        vec!["ask", "edit", "glob", "grep", "list_dir", "read", "write"]
     );
-    for forbidden in ["exec", "proc", "fetch", "search", "scrape", "py", "ask"] {
+    for forbidden in ["exec", "proc", "fetch", "search", "scrape", "py"] {
         assert!(
             !advertised_names.iter().any(|name| name == forbidden),
             "forbidden tool {forbidden} was advertised"

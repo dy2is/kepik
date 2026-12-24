@@ -383,6 +383,47 @@ impl Harness {
         }
     }
 
+    /// Harness whose read-only host holds a clarification broker, so the
+    /// engine advertises and executes `ask`. The broker is returned so the
+    /// test can answer while the turn is waiting.
+    pub(super) fn with_question_broker(
+        provider: &ScriptedProvider,
+    ) -> (Self, crate::tools::QuestionBroker) {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Journal::new(home.path(), "engine-test").unwrap();
+        let host_journal = Arc::new(Mutex::new(
+            Journal::new(home.path(), "engine-test").unwrap(),
+        ));
+        let broker = crate::tools::QuestionBroker::new(
+            host_journal.clone(),
+            Some("engine-test".into()),
+            crate::tools::question::always_attended(),
+        );
+        let host = RuntimeToolHost::new(host_journal, workspace.path(), "engine-test")
+            .unwrap()
+            .with_approval_timeout(DEADLINE)
+            .with_read_only_tools()
+            .with_question_broker(broker.clone());
+        let approvals = host.approvals();
+        let engine = Engine::with_parts(
+            journal,
+            FsTool::new(workspace.path()).unwrap(),
+            ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi),
+            Box::new(host),
+            "test-model",
+        );
+        (
+            Self {
+                engine,
+                approvals,
+                workspace,
+                home,
+            },
+            broker,
+        )
+    }
+
     pub(super) async fn run(&mut self) -> (Result<(), String>, Vec<EngineEvent>) {
         let mut output = Vec::new();
         let result = timeout(
@@ -2510,6 +2551,87 @@ async fn tool_call_continues_with_tool_result_and_finishes_truthfully() {
     assert!(receipt.executed);
     assert_eq!(receipt.receipt_id.as_deref(), Some("ev:7"));
     assert_eq!(harness.events()[7].get("action_id").unwrap(), "ev:5");
+}
+
+/// The clarification gate through a real scripted provider: the model calls
+/// `ask`, the test answers through the broker, and the NEXT provider request
+/// carries that answer as the tool result.
+#[tokio::test]
+async fn ask_gate_delivers_the_answer_to_the_next_provider_request() {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool(
+                "ask-1",
+                "ask",
+                json!({
+                    "question": "Which retry bound?",
+                    "why_blocking": "it changes the public API",
+                    "options": [{"label": "keep 3", "consequence": "no caller changes"}],
+                    "default": "keep 3",
+                    "consequence_of_default": "the bound stays undocumented",
+                    "evidence_of_investigation": "searched src/ and docs/; neither defines the retry bound"
+                }),
+            )],
+            "tool_calls",
+            true,
+        )),
+        answer("done\n\n"),
+    ])
+    .await;
+    let (mut harness, broker) = Harness::with_question_broker(&provider);
+    // Subscribe before the turn starts: a broadcast only reaches receivers
+    // that already exist.
+    let mut posed = broker.subscribe();
+    let responder = broker.clone();
+    let answerer = tokio::spawn(async move {
+        let request = posed.recv().await.expect("the engine posed the question");
+        assert!(request.question.contains("retry bound"), "{request:?}");
+        assert!(responder.respond(&request.id, "raise it to 5").unwrap());
+    });
+    let (result, output) = harness.run().await;
+    result.unwrap();
+    answerer.await.unwrap();
+
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2, "one continuation after the answer");
+    let names: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"ask"), "ask must be advertised: {names:?}");
+    let tool_message = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == json!("tool"))
+        .expect("tool continuation message");
+    assert!(
+        tool_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("raise it to 5"),
+        "{tool_message}"
+    );
+
+    let events = harness.events();
+    let kinds: Vec<&str> = events.iter().filter_map(|event| event.kind()).collect();
+    for expected in ["ask_request", "clarification", "ask_response"] {
+        assert!(kinds.contains(&expected), "{expected} missing: {kinds:?}");
+    }
+    let clarification = events
+        .iter()
+        .find(|event| event.kind() == Some("clarification"))
+        .unwrap();
+    assert_eq!(clarification.get("resolution"), Some(&json!("answered")));
+    assert_eq!(
+        clarification.get("question"),
+        Some(&json!("Which retry bound?"))
+    );
+    assert!(output.contains(&EngineEvent::AssistantCommitted {
+        text: "done\n\n".into()
+    }));
 }
 
 #[tokio::test]

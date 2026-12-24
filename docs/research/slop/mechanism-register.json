@@ -1685,6 +1685,37 @@
       "negative_control": "overflow_is_hover_only asserts the trigger is absent at rest, on user rows, and before any click, fires no action on hover/press, and stays painted while its menu is open; override_refusal_validates_turn_id_before_journaling_anything rejects numeric, blank, newline-injected, and nonexistent targets with zero journal rows; override_refusal_requires_latest_closed_turn_pinned_and_absent_guards rejects absent/null turn_id, older-turn targets, and pinned-session switches with zero journal rows; override_actor_rechecks_target_before_spending proves the actor loop refuses a second spend on an already-stamped target even when the daemon scan is bypassed. Mutations performed and recorded: removing override_refusal from SESSION_MUTATING_METHODS fails socket_mutations_require_attachment_to_the_target_session; forcing the trigger opacity to 1 fails overflow_is_hover_only_and_forces_only_when_the_item_is_clicked.",
       "cost": "S",
       "removal_condition": "Remove when provider-side controls let the operator force a re-ask without a client menu, while preserving the explicit-intent, durable-directive, and no-rewrite guarantees."
+    },
+    {
+      "id": "engine.ask_gate",
+      "owner": "kepik-core + kepik-daemon",
+      "contract": "The model may ask one high-value question through a real gate. A non-empty question, why_blocking, default and evidence_of_investigation are required; at most three questions per turn and one outstanding; an unattended run takes the default without opening a gate and journals an assumption; a timeout defaults; a dropped waiter resolves. The engine writes the clarification and assumption rows, never the model. The answer returns as the normal tool result.",
+      "paths": [
+        "crates/kepik-core/src/tools/question.rs",
+        "crates/kepik-core/src/tools/runtime.rs",
+        "crates/kepik-core/src/tools/registry.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-core/src/engine/tests.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs"
+      ],
+      "tests": [
+        "tools::question::tests::empty_required_fields_are_refused_before_a_gate_exists",
+        "tools::question::tests::the_fourth_question_in_one_turn_is_refused",
+        "tools::question::tests::one_outstanding_question_refuses_a_second",
+        "tools::question::tests::respond_resolves_the_waiter_and_journals_the_gate_rows",
+        "tools::question::tests::a_timeout_takes_the_default_and_journals_an_assumption",
+        "tools::question::tests::an_unattended_run_defaults_without_a_gate",
+        "tools::question::tests::dropping_the_waiter_resolves_the_question",
+        "tools::runtime::tests::ask_returns_the_answer_as_a_receipted_tool_result",
+        "tools::runtime::tests::ask_without_a_broker_is_a_named_refusal_not_a_panic",
+        "engine::tests::ask_gate_delivers_the_answer_to_the_next_provider_request",
+        "daemon::tests::ask_gate_round_trips_over_a_real_socket_and_clears",
+        "daemon::tests::unattended_ask_takes_the_default_without_opening_a_gate"
+      ],
+      "negative_control": "Remove the unattended branch: the unattended tests open a gate and the run blocks. Remove the per-turn budget: the fourth-question test accepts the question. Both mutations were run and restored.",
+      "cost": "M",
+      "removal_condition": "Retire only when a measured clarification policy on Kepik's own traffic shows the gate adds attention cost without improving task outcomes, or when a replacement enforces the same fail-closed unattended and budget rules."
     }
   ]
 }

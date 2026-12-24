@@ -227,12 +227,13 @@
       "symptoms": [
         "A-04"
       ],
-      "disposition": "deferred",
+      "disposition": "partial",
       "plan_ids": [
         "KA6",
-        "K0.1"
+        "K0.1",
+        "engine.ask_gate"
       ],
-      "trigger": "Blocked path now; question budget measured before adoption"
+      "evidence": "engine.ask_gate is implemented and tested: daemon::tests::ask_gate_round_trips_over_a_real_socket_and_clears proves the answer reaches the next provider request; daemon::tests::unattended_ask_takes_the_default_without_opening_a_gate proves an unattended run never blocks; tools::question::tests::the_fourth_question_in_one_turn_is_refused and one_outstanding_question_refuses_a_second bound over-asking. Limit: the decision to ask is still prompt-level (no measured clarification-rate improvement on Kepik traffic); the desktop card cannot answer an ask yet; no turn resumes after a daemon restart."
     },
     {
       "symptoms": [

@@ -95,8 +95,10 @@ pub use tools::{
     ApprovalDecision, ApprovalRequest, CapabilitySource, McpConfigFile, McpHttpHub,
     McpServerConfig, McpToolInfo, NetworkMode, PathCapability, PathPurpose, Postcondition,
     ProcessHandleSnapshot, ProcessLogs, ProcessOutcome, ProcessRun, ProcessSupervisor,
-    RuntimeToolHost, SandboxConfig, SandboxPlan, SandboxStatus, SymlinkMode, ToolCallEnvelope,
-    ToolDescriptor, ToolEffect, ToolGates, ToolResult, ToolStatus, WindowsExecutionMode,
+    QuestionBroker, QuestionOption, QuestionOutcome, QuestionRequest, QuestionResolution,
+    QuestionResolved, RuntimeToolHost, SandboxConfig, SandboxPlan, SandboxStatus, SymlinkMode,
+    ToolCallEnvelope, ToolDescriptor, ToolEffect, ToolGates, ToolResult, ToolStatus,
+    WindowsExecutionMode,
 };
 pub use version::{
     version_manifest, MANIFEST_BUILD_TARGET, MANIFEST_GIT_COMMIT, MANIFEST_GIT_COMMIT_SOURCE,
