@@ -209,6 +209,21 @@ impl Desktop {
         );
     }
 
+    /// Answer an ask gate. The daemon uses the answer string as the question's
+    /// result; an empty answer would resolve nothing, so it never leaves here.
+    pub(crate) fn respond_answer(&mut self, gate_id: &str, answer: &str) {
+        if !self.online || gate_id.is_empty() || answer.trim().is_empty() {
+            return;
+        }
+        let _ = self.request(
+            "answer",
+            json!({
+                "gate_id": gate_id,
+                "answer": answer,
+            }),
+        );
+    }
+
     pub(crate) fn switch_full_access_and_approve(&mut self, gate_id: &str) {
         // Immediate 1-click switch to Full access + approve the waiting gate.
         self.set_session_permission_mode(PermissionMode::FullAccess);
@@ -484,6 +499,9 @@ mod tests {
             ),
             ("Switch to Full access", "Passer en Accès complet"),
             ("Deny", "Refuser"),
+            ("Kepik needs your input", "Kepik attend votre réponse"),
+            ("Type your answer", "Saisissez votre réponse"),
+            ("Send", "Envoyer"),
             (
                 "Allow network access in Auto mode",
                 "Autoriser le réseau en mode Auto",
@@ -555,6 +573,39 @@ mod tests {
         let (_, m4, p4) = peer.next().unwrap();
         assert_eq!(m4, "approve");
         assert_eq!(p4, json!({"gate_id": "g-ssh", "decision": "deny"}));
+    }
+
+    #[test]
+    fn answer_gate_sends_the_exact_answer_rpc_and_refuses_empty_or_offline() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Desktop::with_bridge(
+            &ctx,
+            dir.path().to_path_buf(),
+            bridge,
+            Preferences::default(),
+        );
+        app.online = true;
+        app.session = "chat-ask".into();
+
+        app.respond_answer("g-ask", "raise it to 5");
+        let (_, method, params) = peer.next().expect("expected answer RPC");
+        assert_eq!(method, "answer");
+        assert_eq!(
+            params,
+            json!({"gate_id": "g-ask", "answer": "raise it to 5"})
+        );
+
+        // Whitespace-only and empty identifiers never reach the daemon.
+        app.respond_answer("g-ask", "   ");
+        app.respond_answer("", "keep 3");
+        assert!(peer.next().is_none());
+
+        // Offline state is refused exactly like an approval.
+        app.online = false;
+        app.respond_answer("g-ask", "keep 3");
+        assert!(peer.next().is_none());
     }
 
     #[test]

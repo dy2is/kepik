@@ -13,8 +13,8 @@ use crate::design::{
 use crate::{emoji::label, tr};
 use egui::{
     pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
-    Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Ui,
-    UiBuilder, WidgetInfo, WidgetType,
+    Id, Layout, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+    TextFormat, Ui, UiBuilder, WidgetInfo, WidgetType,
 };
 use std::collections::BTreeSet;
 
@@ -610,6 +610,14 @@ impl Conversation {
                 .inner_margin(Margin::symmetric(16, 14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // Ask gates replace the approval actions with the
+                    // question's answers.
+                    if gate.kind == "ask" {
+                        if chosen.is_none() {
+                            chosen = ask_card(ui, t, gate);
+                        }
+                        return;
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.;
                         ui.label(
@@ -1715,6 +1723,182 @@ fn activity(
         ui.add_space(8.);
     }
     col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
+}
+
+/// The ask gate: the daemon's question, one chip per offered answer, or a
+/// free-form field when it offered none. One answer string leaves the card;
+/// several selected labels are joined in option order so none is dropped.
+fn ask_card(ui: &mut Ui, t: Theme, gate: &PendingApproval) -> Option<super::MessageAction> {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        ui.label(
+            RichText::new(icon::QUESTION)
+                .font(crate::design::symbol(20.))
+                .color(t.primary),
+        );
+        ui.label(
+            RichText::new(tr("Kepik needs your input"))
+                .font(ty::emphasized(ty::title_medium()))
+                .color(t.text),
+        );
+    });
+    ui.add_space(6.);
+    ui.add(
+        egui::Label::new(
+            RichText::new(&gate.description)
+                .font(ty::body_medium())
+                .color(t.text),
+        )
+        .wrap(),
+    );
+    ui.add_space(10.);
+
+    let answer = if gate.options.is_empty() {
+        let field_id = ui.id().with(("gate-answer", &gate.gate_id));
+        let mut text = ui
+            .data(|d| d.get_temp::<String>(field_id))
+            .unwrap_or_default();
+        let width = ui.available_width();
+        let response = ui.add(
+            TextEdit::singleline(&mut text)
+                .id(field_id)
+                .hint_text(RichText::new(tr("Type your answer")).color(t.muted))
+                .frame(false)
+                .vertical_align(Align::Center)
+                .margin(Margin::symmetric(16, 0))
+                .font(ty::body_large())
+                .min_size(vec2(width, 48.))
+                .desired_width((width - 32.).max(1.)),
+        );
+        let stroke = if response.has_focus() {
+            Stroke::new(2_f32, t.primary)
+        } else if response.hovered() {
+            Stroke::new(1_f32, t.text)
+        } else {
+            Stroke::new(1_f32, t.control_outline)
+        };
+        ui.painter()
+            .rect_stroke(response.rect, shape::XS, stroke, StrokeKind::Inside);
+        let answer = text.trim().to_owned();
+        ui.data_mut(|d| d.insert_temp(field_id, text));
+        ui.add_space(10.);
+        answer
+    } else {
+        let selection_id = ui.id().with(("gate-selection", &gate.gate_id));
+        let mut selected = ui
+            .data(|d| d.get_temp::<BTreeSet<usize>>(selection_id))
+            .unwrap_or_else(|| BTreeSet::from([0]));
+        selected.retain(|index| *index < gate.options.len());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 8.);
+            let font = ty::label_large();
+            let max_w = ui.available_width().max(1.);
+            for (index, option) in gate.options.iter().enumerate() {
+                let is_selected = selected.contains(&index);
+                let label_w = ui
+                    .painter()
+                    .layout_no_wrap(option.clone(), font.clone(), t.text)
+                    .size()
+                    .x;
+                let width = (label_w + if is_selected { 55. } else { 36. }).min(max_w);
+                if answer_chip(ui, t, option, is_selected, width).clicked() {
+                    if gate.multiple {
+                        if !selected.remove(&index) {
+                            selected.insert(index);
+                        }
+                    } else {
+                        selected = BTreeSet::from([index]);
+                    }
+                }
+            }
+        });
+        let answer = selected
+            .iter()
+            .filter_map(|index| gate.options.get(*index))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.data_mut(|d| d.insert_temp(selection_id, selected));
+        ui.add_space(10.);
+        answer
+    };
+
+    let send_label = tr("Send");
+    let font = ty::emphasized(ty::label_large());
+    let send_w = (ui
+        .painter()
+        .layout_no_wrap(send_label.into(), font, t.text)
+        .size()
+        .x
+        + 44.)
+        .min(ui.available_width().max(1.));
+    let can_send = !answer.trim().is_empty();
+    let send = ui
+        .add_enabled_ui(can_send, |ui| {
+            control(
+                ui,
+                t,
+                icon::SEND,
+                send_label,
+                Kind::Primary,
+                vec2(send_w, 40.),
+            )
+        })
+        .inner;
+    (can_send && send.clicked()).then(|| super::MessageAction::AnswerGate {
+        gate_id: gate.gate_id.clone(),
+        answer,
+    })
+}
+
+/// One selectable answer chip in the ask card. Filled with the accent when
+/// selected, outlined otherwise, matching the other Material 3 chips.
+fn answer_chip(ui: &mut Ui, t: Theme, label: &str, selected: bool, width: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            response.enabled(),
+            selected,
+            label,
+        )
+    });
+    let state = Interaction::sample(&response, t);
+    let p = ui.painter();
+    let visual = Rect::from_center_size(rect.center(), vec2(width, 32.));
+    let radius = CornerRadius::same(shape::SMALL);
+    let ink = if selected { t.on_accent } else { t.text };
+    if selected {
+        p.rect_filled(visual, radius, t.accent);
+    } else {
+        p.rect_stroke(
+            visual,
+            radius,
+            Stroke::new(1_f32, t.control_outline),
+            StrokeKind::Inside,
+        );
+    }
+    state.paint(p, visual, radius, ink, t.primary);
+    let start = if selected { 31. } else { 12. };
+    if selected {
+        p.text(
+            rect.left_center() + vec2(16., 0.),
+            Align2::CENTER_CENTER,
+            icon::CHECK,
+            symbol(18.),
+            ink,
+        );
+    }
+    let font = ty::label_large();
+    let visible = elide(p, label, font.clone(), (width - start - 12.).max(0.));
+    p.text(
+        rect.left_center() + vec2(start, 0.),
+        Align2::LEFT_CENTER,
+        visible,
+        font,
+        ink,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn full_access_control(

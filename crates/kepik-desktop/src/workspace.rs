@@ -566,6 +566,12 @@ impl Desktop {
                                 crate::conversation::MessageAction::DenyGate { gate_id } => {
                                     self.respond_approval(&gate_id, "deny");
                                 }
+                                crate::conversation::MessageAction::AnswerGate {
+                                    gate_id,
+                                    answer,
+                                } => {
+                                    self.respond_answer(&gate_id, &answer);
+                                }
                             }
                         }
                     });
