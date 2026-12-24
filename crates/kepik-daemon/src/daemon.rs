@@ -1076,7 +1076,10 @@ impl Daemon {
                 Err(error) => RpcResponse::failure(&request, "settings", error.to_string()),
             },
             "ping" => RpcResponse::ok(&request, json!({"ok": true})),
-            "version" => RpcResponse::ok(&request, serde_json::to_value(self.version()).unwrap()),
+            "version" => match serde_json::to_value(self.version()) {
+                Ok(version) => RpcResponse::ok(&request, version),
+                Err(error) => RpcResponse::failure(&request, "version", error.to_string()),
+            },
             "sessions" => {
                 let cwd = request.params.get("cwd").and_then(Value::as_str);
                 let sessions = self
@@ -1938,7 +1941,11 @@ impl Daemon {
         #[cfg(test)]
         if let Some(preview) = self.account_preview() {
             let journal = preview.create(&self.config.kepik_home, cwd_path, params)?;
-            let id = journal.session_dir().file_name().unwrap().to_str().unwrap();
+            let id = journal
+                .session_dir()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("new requires a valid session id"))?;
             return Ok(summary_from_journal(id, &journal, &journal.meta()));
         }
         if params
@@ -1952,6 +1959,17 @@ impl Daemon {
             self.configured_default_model(),
         );
         require_real_model(Some(&model))?;
+        // A malformed identity is refused, never silently replaced: a client
+        // that sent a non-string session id must learn its request failed
+        // instead of receiving a session under a generated id.
+        for key in ["session_id", "session", "sid"] {
+            if params
+                .get(key)
+                .is_some_and(|value| !value.is_null() && !value.is_string())
+            {
+                return Err(invalid("new session_id must be a string"));
+            }
+        }
         let session_id = params
             .get("session_id")
             .or_else(|| params.get("session"))
