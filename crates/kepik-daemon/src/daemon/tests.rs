@@ -10360,3 +10360,44 @@ fn theme_projection_defaults_on_missing_or_invalid_file() {
     assert_eq!(invalid["accent"], json!("system"));
     assert_eq!(invalid["source"], json!("invalid"));
 }
+
+#[test]
+fn session_title_derives_from_the_first_user_message_and_meta_title_wins() {
+    let root = tempdir().unwrap();
+    let session = "s_title";
+    let mut journal =
+        Journal::create_session(root.path(), session, root.path(), None, "fixture").unwrap();
+    journal
+        .emit(
+            "user",
+            json!({"text":"Fix the flaky PTY test\nsecond line"}),
+        )
+        .unwrap();
+    journal.refresh().unwrap();
+
+    let summary = super::summary_from_journal(session, &journal, &journal.meta());
+    assert_eq!(summary.title, "Fix the flaky PTY test");
+
+    let mut meta = journal.meta();
+    meta.insert("title".into(), json!("Recorded title"));
+    let summary = super::summary_from_journal(session, &journal, &meta);
+    assert_eq!(summary.title, "Recorded title");
+}
+
+#[test]
+fn session_title_falls_back_to_the_id_and_bounds_the_first_line() {
+    let root = tempdir().unwrap();
+    let session = "s_empty_title";
+    let mut journal =
+        Journal::create_session(root.path(), session, root.path(), None, "fixture").unwrap();
+
+    let summary = super::summary_from_journal(session, &journal, &journal.meta());
+    assert_eq!(summary.title, session);
+
+    journal
+        .emit("user", json!({"text": "x".repeat(200)}))
+        .unwrap();
+    journal.refresh().unwrap();
+    let summary = super::summary_from_journal(session, &journal, &journal.meta());
+    assert_eq!(summary.title.chars().count(), 72);
+}
