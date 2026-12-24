@@ -173,6 +173,13 @@ impl EffectsScope {
         if spawn {
             return true;
         }
+        // `ask` is a read-only clarification gate, not an effect: every
+        // posture admits it. It is engine-owned and only advertised when a
+        // question broker is attached, so this adds no capability to a
+        // gated-off registry.
+        if descriptor.name == "ask" && descriptor.effect == ToolEffect::ReadOnly {
+            return true;
+        }
         match self {
             EffectsScope::None => {
                 (descriptor.name == "read"
@@ -197,8 +204,12 @@ impl EffectsScope {
     /// Name-only form of [`Self::admits`] for hosts that gate dispatch before
     /// a descriptor exists. `spawn` is deliberately not admitted here: it is
     /// gated by the subagent gate and served by the engine, never by the
-    /// workspace tool host.
+    /// workspace tool host. `ask` is admitted in every scope for the same
+    /// reason: it is a read-only interaction the broker owns.
     pub fn admits_name(self, name: &str) -> bool {
+        if name == "ask" {
+            return true;
+        }
         match self {
             EffectsScope::None => matches!(name, "read" | "glob" | "grep" | "list_dir"),
             EffectsScope::WriteEdit => matches!(
@@ -650,6 +661,54 @@ pub fn plan_descriptor() -> ToolDescriptor {
             "steps": {"type": "array", "items": step},
             "notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": note}
         })),
+        tool_result_schema(),
+        ToolEffect::ReadOnly,
+        true,
+        false,
+        None,
+    )
+}
+
+/// Engine-owned clarification gate (research 05, design §3.3).
+///
+/// Advertised only when the installed tool host can actually ask (a
+/// [`super::question::QuestionBroker`] is attached), and pushed AFTER the
+/// effects-scope filter exactly like [`plan_descriptor`]: asking is not an
+/// effect, so no effects posture can remove it. The broker, not this schema,
+/// enforces the question budget and the unattended rule.
+pub fn ask_descriptor() -> ToolDescriptor {
+    let option = object_schema(
+        &["label", "consequence"],
+        json!({
+            "label": bounded_string(1, 160, "Button label the user picks."),
+            "consequence": bounded_string(1, 480, "What changes if this option is chosen.")
+        }),
+    );
+    descriptor(
+        "ask",
+        "Ask the user one question only they can answer, then continue with their answer. Use it only when the answer changes an acceptance criterion, a public API, a schema, user-visible behaviour, or a dependency policy, and the default is not cheaply reversible. Investigate repository and external facts first: never ask what the project already states. Supply a safe default and its consequence; with no client attached, or after 90 seconds, the harness proceeds on that default and journals an assumption. At most 3 questions per turn, one at a time. Never invent an API, path, schema, or acceptance criterion in the default; if no safe default exists, stop and report the missing decision instead.",
+        object_schema(
+            &[
+                "question",
+                "why_blocking",
+                "default",
+                "consequence_of_default",
+                "evidence_of_investigation",
+            ],
+            json!({
+                "question": bounded_string(1, 2000, "The one decision only the user can make."),
+                "why_blocking": bounded_string(1, 1000, "Which artifact property the answer changes, and why the default is not cheaply reversible."),
+                "options": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": option,
+                    "description": "Optional choices, each with its consequence. Omit for a free-text answer."
+                },
+                "default": bounded_string(1, 1000, "The safe default taken when nobody answers. Smallest scope, no new dependency, no invented identifier."),
+                "consequence_of_default": bounded_string(1, 1000, "What the user gives up by letting the default stand."),
+                "evidence_of_investigation": bounded_string(1, 2000, "The searches already tried, e.g. 'searched src/ and docs/; neither defines the retry bound'.")
+            }),
+        ),
         tool_result_schema(),
         ToolEffect::ReadOnly,
         true,

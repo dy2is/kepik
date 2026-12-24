@@ -21,7 +21,8 @@ use kepik_core::tools::WorkspaceAccess;
 use kepik_core::tools::{PolicyContext, ToolErrorKind, ToolHost};
 use kepik_core::{
     recover_events, ApprovalBroker, ApprovalDecision, Engine, EngineEvent, FsTool, Journal,
-    McpHttpHub, RuntimeToolHost, ToolCallEnvelope, ToolResult, ToolStatus, TurnCancellation,
+    McpHttpHub, QuestionBroker, QuestionRequest, QuestionResolution, QuestionResolved,
+    RuntimeToolHost, ToolCallEnvelope, ToolResult, ToolStatus, TurnCancellation,
 };
 use kepik_types::{
     DaemonVersion, EvidenceKind, GateKind, PendingGate, RpcRequest, RpcResponse, ServerFrame,
@@ -157,6 +158,10 @@ pub struct Daemon {
     /// `respond_bound` with freshly revalidated executor context.
     bound_approvals: Arc<Mutex<BTreeMap<String, BoundApprovalBinding>>>,
     approval_brokers: Arc<Mutex<BTreeMap<String, ApprovalBroker>>>,
+    /// One clarification broker per session. It owns the question budget, the
+    /// unattended rule, the 90 s deadline, and the `ask_*`/`clarification`/
+    /// `assumption` rows. Asks never route through the approval broker.
+    question_brokers: Arc<Mutex<BTreeMap<String, QuestionBroker>>>,
     session_allowlist: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
     connections: Arc<ConnectionMembership>,
     model_catalog: Arc<ModelCatalog>,
@@ -715,6 +720,7 @@ impl Daemon {
             pending_gates: Arc::new(Mutex::new(BTreeMap::new())),
             bound_approvals: Arc::new(Mutex::new(BTreeMap::new())),
             approval_brokers: Arc::new(Mutex::new(BTreeMap::new())),
+            question_brokers: Arc::new(Mutex::new(BTreeMap::new())),
             session_allowlist: Arc::new(Mutex::new(BTreeMap::new())),
             connections: Arc::new(ConnectionMembership::default()),
             // Unit tests never inherit a developer shell's KEPIK_BASE_URL or
@@ -3269,6 +3275,12 @@ impl Daemon {
         gate_id: &str,
         decision: &str,
     ) -> io::Result<Value> {
+        // Asks have their own broker: the approval broker explicitly refuses
+        // non-approval gates, and an ask must resolve even when no effects
+        // posture installed one.
+        if expected == GateKind::Ask {
+            return self.apply_ask_decision(session_id, gate_id, decision);
+        }
         let broker = {
             let gates = self
                 .pending_gates
@@ -3291,11 +3303,6 @@ impl Daemon {
         };
 
         if let Some(broker) = broker {
-            if expected != GateKind::Approval {
-                return Err(invalid(
-                    "ask gates are not connected to the tool approval broker",
-                ));
-            }
             let approval = match decision {
                 "allow" | "allow_similar" => ApprovalDecision::Allow,
                 "allow_family" => ApprovalDecision::AllowFamily,
@@ -3449,6 +3456,12 @@ impl Daemon {
                 .expect("approval broker lock poisoned")
                 .get(session_id)
                 .cloned();
+            let question = self
+                .question_brokers
+                .lock()
+                .expect("question broker lock poisoned")
+                .get(session_id)
+                .cloned();
             let broker_resolved = if matches!(gate.kind, GateKind::Approval) {
                 broker
                     .as_ref()
@@ -3460,8 +3473,20 @@ impl Daemon {
                     .transpose()?
                     .unwrap_or(false)
             } else {
-                false
+                // An interrupted ask takes its declared default so the model
+                // can continue; the broker journals the assumption.
+                question
+                    .as_ref()
+                    .map(|broker| {
+                        broker
+                            .default_now(&gate.gate_id, "interrupted")
+                            .map_err(|error| io::Error::other(error.to_string()))
+                    })
+                    .transpose()?
+                    .unwrap_or(false)
             };
+            // An ask the broker resolved already has its durable row; the
+            // approval path always writes its own.
             if !broker_resolved {
                 let mut journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
                 journal.emit(
@@ -3476,6 +3501,11 @@ impl Daemon {
                     }),
                 )?;
             }
+            let decision = match (&gate.kind, broker_resolved) {
+                (GateKind::Approval, _) => "cancelled",
+                (GateKind::Ask, true) => "defaulted",
+                (GateKind::Ask, false) => "interrupted",
+            };
             let event_n = self.next_event_n(session_id);
             self.publish_live(WireEvent::live(
                 session_id,
@@ -3485,7 +3515,7 @@ impl Daemon {
                     "gate_id": gate.gate_id,
                     "approval_id": if matches!(gate.kind, GateKind::Approval) { Value::String(gate.gate_id.clone()) } else { Value::Null },
                     "ask_id": if matches!(gate.kind, GateKind::Ask) { Value::String(gate.gate_id.clone()) } else { Value::Null },
-                    "decision": if matches!(gate.kind, GateKind::Approval) { "cancelled" } else { "interrupted" },
+                    "decision": decision,
                     "interrupted": true,
                 }),
             ));
@@ -3560,6 +3590,260 @@ impl Daemon {
             }
             (None, false) => {}
         }
+    }
+
+    /// Get or create this session's clarification broker.
+    ///
+    /// The broker is per session; the tool host is per turn. The first
+    /// creation subscribes a forwarder that turns broker requests into
+    /// `ask_request` gates and broker resolutions into `ask_response` frames,
+    /// so exactly one durable row and one live frame exist per transition.
+    fn question_broker_for(&self, session_id: &str) -> io::Result<QuestionBroker> {
+        if let Some(broker) = self
+            .question_brokers
+            .lock()
+            .expect("question broker lock poisoned")
+            .get(session_id)
+            .cloned()
+        {
+            return Ok(broker);
+        }
+        let journal = Arc::new(Mutex::new(Journal::open_existing(
+            &self.config.kepik_home,
+            session_id,
+        )?));
+        // Presence is read at ask time, not at construction: a client that
+        // attaches after the turn started can still answer.
+        let presence_daemon = self.clone();
+        let presence_session = session_id.to_owned();
+        let presence: kepik_core::tools::question::PresenceProbe =
+            Arc::new(move || presence_daemon.attached_clients(&presence_session) > 0);
+        let broker = QuestionBroker::new(journal, Some(session_id.to_owned()), presence);
+        let mut brokers = self
+            .question_brokers
+            .lock()
+            .expect("question broker lock poisoned");
+        if let Some(existing) = brokers.get(session_id).cloned() {
+            return Ok(existing);
+        }
+        brokers.insert(session_id.to_owned(), broker.clone());
+        drop(brokers);
+        let mut requests = broker.subscribe();
+        let mut resolutions = broker.subscribe_resolutions();
+        let daemon = self.clone();
+        let sid = session_id.to_owned();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    request = requests.recv() => match request {
+                        Ok(request) => daemon.publish_ask_request(&sid, request),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    resolved = resolutions.recv() => match resolved {
+                        Ok(resolved) => daemon.publish_ask_resolution(&sid, resolved),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        });
+        Ok(broker)
+    }
+
+    /// Open one ask gate from a broker request. The broker already wrote the
+    /// durable `ask_request` row and refused to ask when nobody is attached;
+    /// this only owns the wire gate and the live frame.
+    fn publish_ask_request(&self, session_id: &str, request: QuestionRequest) {
+        let gate = PendingGate {
+            gate_id: request.id.clone(),
+            session_id: session_id.to_owned(),
+            kind: GateKind::Ask,
+            description: request.question.clone(),
+            call_id: None,
+            fingerprint: None,
+            preview: None,
+            options: request
+                .options
+                .iter()
+                .map(|option| option.label.clone())
+                .collect(),
+            multiple: false,
+        };
+        {
+            let mut gates = self
+                .pending_gates
+                .lock()
+                .expect("pending gate lock poisoned");
+            if gates.contains_key(&gate.gate_id) {
+                return;
+            }
+            gates.insert(gate.gate_id.clone(), gate.clone());
+        }
+        let mut payload = serde_json::to_value(&gate).expect("pending gate is serializable");
+        payload["question"] = json!(request.question);
+        payload["why_blocking"] = json!(request.why_blocking);
+        payload["option_details"] = json!(request.options);
+        payload["default"] = json!(request.default);
+        payload["consequence_of_default"] = json!(request.consequence_of_default);
+        payload["evidence_of_investigation"] = json!(request.evidence_of_investigation);
+        payload["expires_at_ms"] = json!(request.expires_at_ms);
+        let event_n = self.next_event_n(session_id);
+        self.publish_live(WireEvent::live(session_id, event_n, "ask_request", payload));
+    }
+
+    /// Close the gate a broker resolution names. Only the code that removes
+    /// the gate publishes its frame, so a resolution that races a client
+    /// answer produces exactly one `ask_response`.
+    fn publish_ask_resolution(&self, session_id: &str, resolved: QuestionResolved) {
+        let gate = self
+            .pending_gates
+            .lock()
+            .expect("pending gate lock poisoned")
+            .remove(&resolved.id);
+        let Some(gate) = gate else { return };
+        let decision = match resolved.resolution {
+            QuestionResolution::Answered => "answered",
+            QuestionResolution::Defaulted => "defaulted",
+            QuestionResolution::Denied => "deny",
+            QuestionResolution::Interrupted => "interrupted",
+            QuestionResolution::Cancelled => "cancelled",
+        };
+        let event_n = self.next_event_n(session_id);
+        self.publish_live(WireEvent::live(
+            session_id,
+            event_n,
+            "ask_response",
+            json!({
+                "gate_id": gate.gate_id.clone(),
+                "ask_id": gate.gate_id,
+                "decision": decision,
+                "answer": resolved.answer,
+            }),
+        ));
+    }
+
+    /// Resolve one ask gate from the existing `answer` RPC.
+    fn apply_ask_decision(
+        &self,
+        session_id: &str,
+        gate_id: &str,
+        answer: &str,
+    ) -> io::Result<Value> {
+        let broker = self
+            .question_brokers
+            .lock()
+            .expect("question broker lock poisoned")
+            .get(session_id)
+            .cloned();
+        let Some(broker) = broker else {
+            // No broker for this session: the gate survived a restart (or was
+            // registered externally). Answering it must still clear it
+            // durably; nothing is waiting, so no turn can consume the answer.
+            return self.apply_orphan_ask_decision(session_id, gate_id, answer);
+        };
+        {
+            let gates = self
+                .pending_gates
+                .lock()
+                .expect("pending gate lock poisoned");
+            let gate = gates
+                .get(gate_id)
+                .ok_or_else(|| invalid("gate already resolved or unknown"))?;
+            if gate.session_id != session_id {
+                return Err(invalid("gate does not belong to this session"));
+            }
+            if gate.kind != GateKind::Ask {
+                return Err(invalid("decision kind does not match pending gate"));
+            }
+        }
+        // Answer first: if a deadline won, the broker's resolution still owns
+        // the gate and its forwarder publishes the frame.
+        let resolved = broker
+            .respond(gate_id, answer)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if !resolved {
+            return Err(invalid("gate already resolved or unknown"));
+        }
+        let gate = self
+            .pending_gates
+            .lock()
+            .expect("pending gate lock poisoned")
+            .remove(gate_id);
+        if let Some(gate) = gate {
+            let decision = if answer.trim().is_empty() || answer.trim().eq_ignore_ascii_case("deny")
+            {
+                "deny"
+            } else {
+                "answered"
+            };
+            let event_n = self.next_event_n(session_id);
+            self.publish_live(WireEvent::live(
+                session_id,
+                event_n,
+                "ask_response",
+                json!({
+                    "gate_id": gate.gate_id.clone(),
+                    "ask_id": gate.gate_id,
+                    "decision": decision,
+                    "answer": answer,
+                }),
+            ));
+        }
+        Ok(json!({"accepted": true, "gate_id": gate_id, "decision": answer}))
+    }
+
+    /// Answer a gate no live broker owns: remove it, journal the terminal
+    /// `ask_response`, and publish the frame so a stale modal closes.
+    fn apply_orphan_ask_decision(
+        &self,
+        session_id: &str,
+        gate_id: &str,
+        answer: &str,
+    ) -> io::Result<Value> {
+        let gate = {
+            let mut gates = self
+                .pending_gates
+                .lock()
+                .expect("pending gate lock poisoned");
+            let existing = gates
+                .get(gate_id)
+                .ok_or_else(|| invalid("gate already resolved or unknown"))?;
+            if existing.session_id != session_id {
+                return Err(invalid("gate does not belong to this session"));
+            }
+            if existing.kind != GateKind::Ask {
+                return Err(invalid("decision kind does not match pending gate"));
+            }
+            gates
+                .remove(gate_id)
+                .expect("gate was observed pending under the same lock")
+        };
+        let mut journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
+        journal.emit(
+            "ask_response",
+            json!({
+                "gate_id": gate.gate_id.clone(),
+                "ask_id": gate.gate_id,
+                "decision": answer,
+                "orphaned": true,
+                "session_id": session_id,
+            }),
+        )?;
+        let event_n = self.next_event_n(session_id);
+        self.publish_live(WireEvent::live(
+            session_id,
+            event_n,
+            "ask_response",
+            json!({
+                "gate_id": gate.gate_id.clone(),
+                "ask_id": gate.gate_id,
+                "decision": answer,
+                "answer": answer,
+                "orphaned": true,
+            }),
+        ));
+        Ok(json!({"accepted": true, "gate_id": gate_id, "decision": answer}))
     }
 
     fn publish_approval_request(&self, session_id: &str, request: kepik_core::ApprovalRequest) {
@@ -4891,6 +5175,11 @@ impl Daemon {
             }
         }
 
+        // One clarification broker per session. It owns the per-turn question
+        // budget, the unattended rule, the 90 s deadline, and every durable
+        // `ask_*` / `clarification` / `assumption` row; the tool host only
+        // executes it.
+        let question_broker = self.question_broker_for(session_id)?;
         let effects_host = if let Some(root) = effects_root.filter(|_| !deepthink_controller_active)
         {
             if !scoped_effects_host_installable() {
@@ -4914,7 +5203,8 @@ impl Daemon {
             .with_deepthink_guard(
                 self.config.deepthink_enabled(),
                 self.deepthink_thinking_locks.clone(),
-            );
+            )
+            .with_question_broker(question_broker.clone());
             if !thinking_locked {
                 if let Some(folder) = self.settings.reference.lock().unwrap().as_ref() {
                     scoped.inner.set_reference(folder);
@@ -4993,8 +5283,9 @@ impl Daemon {
                 &self.config.kepik_home,
                 session_id,
             )?));
-            let tool_host =
-                self.build_read_only_slice_host(tool_journal, workspace()?, session_id)?;
+            let tool_host = self
+                .build_read_only_slice_host(tool_journal, workspace()?, session_id)?
+                .with_question_broker(question_broker.clone());
             Engine::new_with_provider_and_scoped_host(
                 &self.config.kepik_home,
                 session_id,
@@ -5999,6 +6290,13 @@ impl ScopedEffectsToolHost {
         self
     }
 
+    /// Attach the session's clarification broker to the wrapped host. `ask` is
+    /// not an effect, so it is served in every posture this wrapper enforces.
+    fn with_question_broker(mut self, broker: QuestionBroker) -> Self {
+        self.inner = self.inner.with_question_broker(broker);
+        self
+    }
+
     fn with_deepthink_guard(
         mut self,
         read_only: bool,
@@ -6120,6 +6418,10 @@ impl ToolHost for ScopedEffectsToolHost {
         self.capabilities.allows("read")
     }
 
+    fn can_ask(&self) -> bool {
+        self.inner.can_ask()
+    }
+
     fn exec_network(&self) -> kepik_core::NetworkMode {
         self.inner.exec_network()
     }
@@ -6170,13 +6472,21 @@ impl ToolHost for ScopedEffectsToolHost {
         let is_configured_mcp =
             self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
         let is_configured_skill = self.inner.has_skills() && call.name == "load_skill";
-        if !is_configured_mcp && !is_configured_skill && !self.capabilities.allows(&call.name) {
+        // `ask` is a read-only interaction the broker owns: it is not an
+        // effect, so the staged/project/machine allowlist does not apply.
+        let is_configured_ask = self.inner.can_ask() && call.name == "ask";
+        if !is_configured_mcp
+            && !is_configured_skill
+            && !is_configured_ask
+            && !self.capabilities.allows(&call.name)
+        {
             return self.refuse(call);
         }
         if self.is_deepthink_thinking_locked()
             && call.name != "read"
             && !(self.inner.has_mcp_hub() && call.name == "mcp_search")
             && !is_configured_skill
+            && !is_configured_ask
         {
             return self.refuse_thinking_phase(call);
         }
@@ -6194,13 +6504,19 @@ impl ToolHost for ScopedEffectsToolHost {
         let is_configured_mcp =
             self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
         let is_configured_skill = self.inner.has_skills() && call.name == "load_skill";
-        if !is_configured_mcp && !is_configured_skill && !self.capabilities.allows(&call.name) {
+        let is_configured_ask = self.inner.can_ask() && call.name == "ask";
+        if !is_configured_mcp
+            && !is_configured_skill
+            && !is_configured_ask
+            && !self.capabilities.allows(&call.name)
+        {
             return self.refuse(call);
         }
         if self.is_deepthink_thinking_locked()
             && call.name != "read"
             && !(self.inner.has_mcp_hub() && call.name == "mcp_search")
             && !is_configured_skill
+            && !is_configured_ask
         {
             return self.refuse_thinking_phase(call);
         }

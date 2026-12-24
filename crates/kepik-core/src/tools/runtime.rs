@@ -10,6 +10,7 @@ use super::mcp_http::McpHttpHub;
 use super::model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 use super::policy::{MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};
 use super::process::ProcessSupervisor;
+use super::question::{QuestionBroker, QuestionOption, QuestionOutcome, QuestionRequest};
 use super::receipt::{attempt, effect_id, DurableCallState, ReceiptLedger};
 use super::registry::{
     validate_builtin_arguments, EffectsScope, SUBAGENT_EXECUTOR_DISABLED,
@@ -106,6 +107,13 @@ pub trait ToolHost: Send + Sync {
     /// Notify the host of the active turn identifier before tool dispatches run,
     /// so context-bound approval requests bind to the live turn.
     fn set_turn_id(&self, _turn_id: &str) {}
+
+    /// Whether this host serves the model-facing `ask` clarification gate.
+    /// Default `false`: a host with no [`super::question::QuestionBroker`]
+    /// never advertises a question it cannot deliver.
+    fn can_ask(&self) -> bool {
+        false
+    }
 
     /// Optional read-only observation prewarm for a finalized tool batch.
     /// Implementations must not write receipts or perform mutations here.
@@ -208,6 +216,10 @@ pub struct RuntimeToolHost {
     process_supervisor: Option<Arc<ProcessSupervisor>>,
     mcp_hub: Option<Arc<McpHttpHub>>,
     skills: Option<Arc<SkillCatalog>>,
+    /// Deterministic clarification gate. `None` = this host cannot ask, so the
+    /// engine never advertises `ask`; a call is refused with a named result
+    /// instead of a panic.
+    question: Option<QuestionBroker>,
     prewarmed_reads: Arc<Mutex<HashMap<String, (String, String)>>>,
     #[cfg(test)]
     post_effect_gate: Option<Arc<PostEffectGate>>,
@@ -464,6 +476,7 @@ impl RuntimeToolHost {
             process_supervisor: None,
             mcp_hub: None,
             skills,
+            question: None,
             prewarmed_reads: Arc::new(Mutex::new(HashMap::new())),
             reference: std::sync::Weak::new(),
             #[cfg(test)]
@@ -500,6 +513,14 @@ impl RuntimeToolHost {
     /// Returns `true` when one or more on-demand skills are available.
     pub fn has_skills(&self) -> bool {
         self.skills.as_ref().is_some_and(|c| !c.is_empty())
+    }
+
+    /// Attach the session's clarification broker. This is the only way `ask`
+    /// becomes executable and advertised; the broker enforces the question
+    /// budget and the unattended rule.
+    pub fn with_question_broker(mut self, broker: QuestionBroker) -> Self {
+        self.question = Some(broker);
+        self
     }
 
     pub fn set_reference(&mut self, reference: &Arc<ReferenceFolder>) {
@@ -885,11 +906,15 @@ impl RuntimeToolHost {
         let is_configured_mcp =
             self.mcp_hub.is_some() && matches!(call.tool.as_str(), "mcp_search" | "mcp_call");
         let is_configured_skill = self.has_skills() && call.tool == "load_skill";
+        // `ask` is not an effect: a read-only host that holds a question
+        // broker may still pose one question.
+        let is_configured_ask = self.question.is_some() && call.tool == "ask";
         if self.read_only
             && call.tool != "read"
             && !matches!(call.tool.as_str(), "glob" | "grep" | "list_dir")
             && !is_configured_mcp
             && !is_configured_skill
+            && !is_configured_ask
         {
             let mut result = ToolResult::rejected(
                 &call,
@@ -1252,6 +1277,7 @@ impl RuntimeToolHost {
             "fetch" | "search" | "scrape" => "web:public",
             "mcp_search" | "mcp_call" => "mcp:http",
             "load_skill" => "skills:ro",
+            "ask" => "interaction:ask",
             _ => "unknown",
         };
         // Durable effect-start boundary BEFORE any external work. If it cannot
@@ -1666,6 +1692,7 @@ impl RuntimeToolHost {
             "mcp_search" => self.execute_mcp_search(call).await,
             "mcp_call" => self.execute_mcp_call(call).await,
             "load_skill" => self.execute_load_skill(call),
+            "ask" => self.execute_ask(call, cancellation).await,
             _ => ToolResult::rejected(
                 call,
                 ToolErrorKind::Constraint,
@@ -1719,6 +1746,39 @@ impl RuntimeToolHost {
                 result
             }
         }
+    }
+
+    /// Serve the model-facing clarification gate. The broker owns validation,
+    /// the per-turn budget, the unattended rule, the deadline, and every
+    /// durable row; this executor turns the outcome into the ordinary tool
+    /// result that `execute_with_receipt` has already bound to a receipt.
+    async fn execute_ask(
+        &self,
+        call: &ToolCallEnvelope,
+        cancellation: &TurnCancellation,
+    ) -> ToolResult {
+        let Some(broker) = self.question.as_ref() else {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Constraint,
+                "no clarification channel is attached to this session; proceed on the safest default and state the assumption",
+            );
+        };
+        let request = match question_request(call) {
+            Ok(request) => request,
+            Err(reason) => return ToolResult::rejected(call, ToolErrorKind::Arguments, reason),
+        };
+        let outcome = broker.ask_cancellable(request, Some(cancellation)).await;
+        let (resolution, default) = match &outcome {
+            QuestionOutcome::Answered(_) => ("answered", None),
+            QuestionOutcome::Defaulted(default) => ("defaulted", Some(default.clone())),
+            QuestionOutcome::Refused(reason) => {
+                return ToolResult::rejected(call, ToolErrorKind::Constraint, reason.clone())
+            }
+        };
+        let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, outcome.tool_text());
+        result.meta = serde_json::json!({"resolution": resolution, "default": default});
+        result
     }
 
     async fn execute_mcp_search(&self, call: &ToolCallEnvelope) -> ToolResult {
@@ -2179,6 +2239,15 @@ impl ToolHost for RuntimeToolHost {
 
     fn set_turn_id(&self, turn_id: &str) {
         self.set_active_turn_id(turn_id);
+        // The broker is per session; the host is per turn. This is where the
+        // per-turn question budget is re-armed.
+        if let Some(question) = &self.question {
+            question.begin_turn(turn_id);
+        }
+    }
+
+    fn can_ask(&self) -> bool {
+        self.question.is_some()
     }
 
     fn owns_receipts(&self) -> bool {
@@ -2409,9 +2478,11 @@ fn read_coverage(text: &str) -> Option<String> {
 
 /// Whether a call can change state outside the transcript. A plain `read`
 /// and `proc status|logs` only observe, so their outcome is never in doubt.
+/// `ask` only interacts: its answer is recorded by the broker, never by the
+/// tool receipt, so a cancel after it must not rewrite it as aborted.
 fn has_effect(call: &ToolCallEnvelope) -> bool {
     match call.tool.as_str() {
-        "read" => false,
+        "read" | "ask" => false,
         "proc" => call.arguments.get("op").and_then(Value::as_str) == Some("kill"),
         _ => true,
     }
@@ -2557,8 +2628,48 @@ fn string_argument<'a>(call: &'a ToolCallEnvelope, name: &str) -> Result<&'a str
         })
 }
 
+/// Parse the `ask` arguments into a broker request. The descriptor schema is
+/// the authority on shape; this only maps the fields, keeping a missing or
+/// non-string field an arguments refusal rather than an empty question.
+fn question_request(call: &ToolCallEnvelope) -> Result<QuestionRequest, String> {
+    let field = |name: &str| -> Result<&str, String> {
+        call.arguments
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| format!("ask refused: {name} is empty; no question was asked"))
+    };
+    let options = call
+        .arguments
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| {
+                    Some(QuestionOption {
+                        label: option.get("label")?.as_str()?.trim().to_owned(),
+                        consequence: option.get("consequence")?.as_str()?.trim().to_owned(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(QuestionRequest::new(
+        field("question")?.trim(),
+        field("why_blocking")?.trim(),
+        options,
+        field("default")?.trim(),
+        field("consequence_of_default")?.trim(),
+        field("evidence_of_investigation")?.trim(),
+    ))
+}
+
 fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> {
     match call.tool.as_str() {
+        "ask" => crate::tools::registry::ask_descriptor()
+            .validate_arguments(&call.arguments)
+            .map_err(|error| format!("{error}; no question was asked")),
         "exec" => command::Request::parse(call).map(|_| ()),
         "mcp_search" => {
             if let Some(q) = call.arguments.get("query") {
@@ -2858,6 +2969,99 @@ mod tests {
             );
             assert_eq!(format!("ev:{}", result.n().unwrap()), receipt_id);
         }
+    }
+
+    /// The model-facing `ask` gate, end to end through the real host: the
+    /// broker is reachable, the answer comes back as the tool result, and the
+    /// ordinary receipt protocol still applies (action + tool_result rows).
+    #[tokio::test]
+    async fn ask_returns_the_answer_as_a_receipted_tool_result() {
+        use crate::tools::question::{always_attended, QuestionBroker};
+        use serde_json::json;
+
+        let (host, journal, _workspace) = host();
+        let broker =
+            QuestionBroker::new(journal.clone(), Some("session".into()), always_attended());
+        let host = host
+            .with_read_only_tools()
+            .with_question_broker(broker.clone());
+        assert!(host.can_ask());
+        let responder = broker.clone();
+        let task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if let Some(request) = responder.pending().first() {
+                    let id = request.id.clone();
+                    assert!(responder.respond(&id, "raise it to 5").unwrap());
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("the question was never published");
+        });
+        let result = host
+            .execute(&call(
+                "ask",
+                json!({
+                    "question": "Which retry bound?",
+                    "why_blocking": "it changes the public API",
+                    "options": [{"label": "keep 3", "consequence": "no caller changes"}],
+                    "default": "keep 3",
+                    "consequence_of_default": "the bound stays undocumented",
+                    "evidence_of_investigation": "searched src/ and docs/"
+                }),
+            ))
+            .await;
+        task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        assert!(result.executed);
+        assert!(result.text.contains("raise it to 5"), "{}", result.text);
+        assert_eq!(result.meta["resolution"], "answered");
+        assert!(result.receipt_id.is_some(), "ask must be receipted");
+        let events = journal.lock().unwrap().read_all().unwrap();
+        let kinds: Vec<&str> = events.iter().filter_map(|event| event.kind()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "action",
+                "effect_started",
+                "ask_request",
+                "clarification",
+                "ask_response",
+                "tool_result"
+            ],
+            "{kinds:?}"
+        );
+        assert_eq!(
+            events.last().unwrap().get("meta").unwrap()["capability_id"],
+            "interaction:ask"
+        );
+    }
+
+    /// Without a broker the same read-only host keeps refusing `ask`: the
+    /// gate is a real capability, not a widened allowlist.
+    #[tokio::test]
+    async fn ask_without_a_broker_is_a_named_refusal_not_a_panic() {
+        use serde_json::json;
+
+        let (host, _journal, _workspace) = host();
+        let host = host.with_read_only_tools();
+        assert!(!host.can_ask());
+        let result = host
+            .execute(&call(
+                "ask",
+                json!({
+                    "question": "Which retry bound?",
+                    "why_blocking": "it changes the public API",
+                    "default": "keep 3",
+                    "consequence_of_default": "the bound stays undocumented",
+                    "evidence_of_investigation": "searched src/ and docs/"
+                }),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert!(!result.executed);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Constraint));
+        assert!(result.receipt_id.is_some());
     }
 
     #[tokio::test]

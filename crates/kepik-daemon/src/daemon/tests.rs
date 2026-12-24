@@ -5607,8 +5607,9 @@ async fn read_only_slice_executes_one_read_tool_end_to_end() {
     let bodies = provider.await.unwrap();
     assert_eq!(bodies.len(), 2, "one tool continuation");
     let first_tools = bodies[0]["tools"].as_array().unwrap();
-    // Slice 1.1: read posture advertises `read` plus the discovery family.
-    assert_eq!(first_tools.len(), 4, "{}", bodies[0]);
+    // Slice 1.1: read posture advertises `read` plus the discovery family;
+    // the engine-owned clarification gate rides along with them.
+    assert_eq!(first_tools.len(), 5, "{}", bodies[0]);
     let first_names: Vec<&str> = first_tools
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
@@ -5616,6 +5617,10 @@ async fn read_only_slice_executes_one_read_tool_end_to_end() {
     assert!(
         first_names.contains(&"read"),
         "read must be advertised: {first_names:?}"
+    );
+    assert!(
+        first_names.contains(&"ask"),
+        "the clarification gate must be advertised: {first_names:?}"
     );
     let forbidden = ["edit", "write", "exec", "proc", "fetch"];
     assert!(!forbidden.iter().any(|name| {
@@ -5653,6 +5658,298 @@ async fn read_only_slice_executes_one_read_tool_end_to_end() {
         1,
         "exactly one durable read result"
     );
+}
+
+fn ask_tool_call_sse() -> String {
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call-ask-1",
+            "function": {"name": "ask", "arguments": json!({
+                "question": "Which retry bound should the client keep?",
+                "why_blocking": "it changes the public API",
+                "options": [{"label": "keep 3", "consequence": "no caller changes"}],
+                "default": "keep 3",
+                "consequence_of_default": "the bound stays undocumented",
+                "evidence_of_investigation": "searched src/ and docs/; neither defines the retry bound"
+            }).to_string()}
+        }]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    )
+}
+
+/// Read socket frames until one matches, failing after `deadline`.
+async fn next_matching_frame<S>(
+    socket: &mut WebSocketStream<S>,
+    deadline: Duration,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Value
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let read = async {
+        loop {
+            let message = socket.next().await.expect("socket closed").unwrap();
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if predicate(&value) {
+                return value;
+            }
+        }
+    };
+    tokio::time::timeout(deadline, read)
+        .await
+        .expect("expected frame did not arrive")
+}
+
+/// Send one RPC frame on an attached socket.
+async fn send_request<S>(socket: &mut WebSocketStream<S>, request: RpcRequest)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::SinkExt;
+    let text = serde_json::to_string(&request).unwrap();
+    socket.send(Message::Text(text.into())).await.unwrap();
+}
+
+/// The clarification gate over a real socket: attach, the turn asks, the
+/// client answers with the existing `answer` RPC, the model continues, and the
+/// gate is gone at `turn_end`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ask_gate_round_trips_over_a_real_socket_and_clears() {
+    let root = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let provider = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for body in [ask_tool_call_sse(), answer_sse("done")] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            bodies.push(read_http_json(&mut socket).await);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        bodies
+    });
+    let mut config = provider_config(root.path(), &base_url, "isolated-test");
+    config.read_only_slice = true;
+    let daemon = Daemon::new(config).unwrap();
+    let session_id = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": workspace.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = ws_listener.local_addr().unwrap();
+    let server = tokio::spawn(daemon.clone().serve_listener(ws_listener));
+    let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
+    send_request(
+        &mut socket,
+        RpcRequest::new("attach-1", "attach", json!({"session_id": session_id})),
+    )
+    .await;
+    let attach = next_rpc_response(&mut socket).await;
+    assert!(attach.error.is_none(), "{attach:?}");
+    send_request(
+        &mut socket,
+        RpcRequest::new(
+            "chat-1",
+            "chat",
+            json!({"session_id": session_id, "text": "which retry bound?"}),
+        ),
+    )
+    .await;
+
+    let ask = next_matching_frame(&mut socket, Duration::from_secs(10), |frame| {
+        frame["event"] == json!("ask_request")
+    })
+    .await;
+    let gate_id = ask["gate_id"].as_str().expect("gate id").to_owned();
+    assert_eq!(ask["session"], json!(session_id));
+    assert_eq!(ask["gate_kind"], json!("ask"));
+    assert_eq!(
+        ask["description"],
+        json!("Which retry bound should the client keep?")
+    );
+    assert_eq!(ask["options"], json!(["keep 3"]));
+    assert_eq!(ask["multiple"], json!(false));
+    assert_eq!(
+        ask["default"],
+        json!("keep 3"),
+        "the gate carries the safe default"
+    );
+    assert!(
+        ask["evidence_of_investigation"]
+            .as_str()
+            .unwrap()
+            .contains("searched src/ and docs/"),
+        "{ask}"
+    );
+
+    send_request(
+        &mut socket,
+        RpcRequest::new(
+            "answer-1",
+            "answer",
+            json!({"ask_id": gate_id, "answer": "raise it to 5"}),
+        ),
+    )
+    .await;
+    let response = next_rpc_response(&mut socket).await;
+    assert!(response.error.is_none(), "{response:?}");
+    assert_eq!(response.result.unwrap()["accepted"], json!(true));
+
+    let events = poll_turn_end(root.path(), &session_id).await;
+    let bodies = provider.await.unwrap();
+    server.abort();
+
+    let tool_message = bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == json!("tool"))
+        .expect("the answer reaches the provider as a tool result");
+    assert!(
+        tool_message["content"]
+            .as_str()
+            .unwrap()
+            .contains("raise it to 5"),
+        "{tool_message}"
+    );
+    let kinds: Vec<&str> = events.iter().filter_map(|event| event.kind()).collect();
+    for expected in ["ask_request", "clarification", "ask_response"] {
+        assert!(kinds.contains(&expected), "{expected} missing: {kinds:?}");
+    }
+    assert!(
+        !kinds.contains(&"assumption"),
+        "an answered question is not an assumption: {kinds:?}"
+    );
+    let clarification = events
+        .iter()
+        .find(|event| event.kind() == Some("clarification"))
+        .unwrap();
+    assert_eq!(clarification.get("resolution"), Some(&json!("answered")));
+    assert_eq!(
+        clarification.get("answer"),
+        Some(&json!("raise it to 5")),
+        "the clarification row records the answer"
+    );
+    assert!(
+        daemon.pending_gates.lock().unwrap().is_empty(),
+        "the gate must disappear once answered"
+    );
+    assert!(daemon
+        .question_brokers
+        .lock()
+        .unwrap()
+        .values()
+        .all(|broker| broker.pending().is_empty()));
+}
+
+/// Unattended: nobody is attached, so no gate is created, the tool result is
+/// the declared default, an assumption row is durable, and the turn finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unattended_ask_takes_the_default_without_opening_a_gate() {
+    let root = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let provider = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for body in [ask_tool_call_sse(), answer_sse("done")] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            bodies.push(read_http_json(&mut socket).await);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        bodies
+    });
+    let mut config = provider_config(root.path(), &base_url, "isolated-test");
+    config.read_only_slice = true;
+    let daemon = Daemon::new(config).unwrap();
+    let session_id = rpc(
+        &daemon,
+        "new",
+        json!({"cwd": workspace.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await
+    .result
+    .unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        daemon.attached_clients(&session_id),
+        0,
+        "the fixture has no attached client"
+    );
+    let response = rpc(
+        &daemon,
+        "chat",
+        json!({"session_id": session_id, "text": "which retry bound?"}),
+    )
+    .await;
+    assert!(response.error.is_none(), "{response:?}");
+
+    let events = poll_turn_end(root.path(), &session_id).await;
+    let bodies = provider.await.unwrap();
+    let kinds: Vec<&str> = events.iter().filter_map(|event| event.kind()).collect();
+    assert!(
+        !kinds.contains(&"ask_request"),
+        "an unattended run must not open a gate: {kinds:?}"
+    );
+    assert!(kinds.contains(&"clarification"), "{kinds:?}");
+    assert!(kinds.contains(&"assumption"), "{kinds:?}");
+    let clarification = events
+        .iter()
+        .find(|event| event.kind() == Some("clarification"))
+        .unwrap();
+    assert_eq!(clarification.get("resolution"), Some(&json!("defaulted")));
+    assert_eq!(
+        clarification.get("resolution_reason"),
+        Some(&json!("unattended"))
+    );
+    let assumption = events
+        .iter()
+        .find(|event| event.kind() == Some("assumption"))
+        .unwrap();
+    assert_eq!(assumption.get("origin"), Some(&json!("default")));
+    assert_eq!(assumption.get("statement"), Some(&json!("keep 3")));
+
+    let tool_message = bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == json!("tool"))
+        .expect("the default reaches the provider as a tool result");
+    let text = tool_message["content"].as_str().unwrap();
+    assert!(text.contains("defaulted"), "{text}");
+    assert!(text.contains("keep 3"), "{text}");
+    assert!(daemon.pending_gates.lock().unwrap().is_empty());
 }
 
 /// A present-but-not-UTF-8 `KEPIK_CONTEXT_SPINE` must be a startup error, not
@@ -5747,7 +6044,8 @@ async fn production_default_resolves_read_only_and_refuses_write_without_mutatio
         .map(|tool| tool["function"]["name"].clone())
         .collect();
     // Slice 1.1: the read posture advertises the read-only slice exactly:
-    // `read` plus discovery and the two session-only tools, in registry order.
+    // `read` plus discovery, the two session-only tools, and the engine-owned
+    // clarification gate, in registry order.
     assert_eq!(
         advertised,
         vec![
@@ -5756,7 +6054,8 @@ async fn production_default_resolves_read_only_and_refuses_write_without_mutatio
             json!("grep"),
             json!("list_dir"),
             json!("load_skill"),
-            json!("update_plan")
+            json!("update_plan"),
+            json!("ask")
         ]
     );
     assert!(!target.exists(), "a refused write must not create a file");
@@ -5902,6 +6201,7 @@ async fn subagents_gate_controls_advertisement_and_child_execution_at_the_bounda
     );
     // Slice 1.1: the read-only discovery family is advertised alongside
     // `read` in every read posture; order follows the canonical registry.
+    // The clarification gate is engine-owned and appended last.
     assert_eq!(
         advertised_tool_names(&off_bodies[0]),
         [
@@ -5910,7 +6210,8 @@ async fn subagents_gate_controls_advertisement_and_child_execution_at_the_bounda
             "grep",
             "list_dir",
             "load_skill",
-            "update_plan"
+            "update_plan",
+            "ask"
         ]
     );
     assert_eq!(off_bodies.len(), 1, "gate OFF: exactly one parent request");

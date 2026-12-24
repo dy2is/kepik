@@ -2182,6 +2182,13 @@ impl Engine {
             }
             tools.push(crate::tools::registry::plan_descriptor().provider_schema());
         }
+        // The clarification gate is engine-owned state, not an effect: it is
+        // pushed after the effects-scope filter and only when the installed
+        // host can actually deliver a question. No posture can remove it.
+        if self.tool_host.can_ask() {
+            tools.retain(|t| t.name != "ask");
+            tools.push(crate::tools::registry::ask_descriptor().provider_schema());
+        }
         if let Some(peer) = &self.peer {
             tools.extend(peer.schema());
         }
