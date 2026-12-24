@@ -160,6 +160,12 @@ class SessionViewModel(
         attachError = null,
         hasEarlier = hasEarlier,
       )
+    Log.i(
+      TAG,
+      "snapshot replay=${snapshot.replay.size} tail=${snapshot.liveTail.size} " +
+        "first=${transcript.firstJournalN} last=${transcript.lastJournalN} " +
+        "hasEarlier=$hasEarlier items=${transcript.items.size}",
+    )
     if (!firstContentLogged && transcript.items.isNotEmpty()) {
       firstContentLogged = true
       Log.i(

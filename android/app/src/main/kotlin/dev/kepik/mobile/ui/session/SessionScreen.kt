@@ -19,6 +19,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -245,6 +247,17 @@ fun SessionScreenContent(
         statusTop = statusTop,
         elapsedMillis = elapsedMillis,
         modifier = Modifier.align(Alignment.TopCenter),
+      )
+
+      // Opaque app-background guard below the composer: the transcript may
+      // scroll under the floating card, but nothing may read below its bottom
+      // edge (navigation bar / IME area).
+      Box(
+        modifier =
+          Modifier.align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .height(navBottom + imeBottom + 8.dp)
+            .background(MaterialTheme.colorScheme.background)
       )
 
       SessionComposer(
@@ -477,7 +490,6 @@ private fun SessionTranscriptList(
   val scope = rememberCoroutineScope()
   var autoFollow by remember { mutableStateOf(true) }
   var initialScrollDone by remember { mutableStateOf(false) }
-  val showFab = !autoFollow && items.isNotEmpty()
 
   val atBottom by remember {
     derivedStateOf {
@@ -487,6 +499,7 @@ private fun SessionTranscriptList(
         last.offset + last.size <= info.viewportEndOffset + 4
     }
   }
+  val showFab = !atBottom && items.isNotEmpty()
 
   LaunchedEffect(listState) {
     snapshotFlow { listState.isScrollInProgress to atBottom }.collect { (scrolling, bottom) ->
@@ -504,15 +517,15 @@ private fun SessionTranscriptList(
   LaunchedEffect(items.size, streamingLength) {
     if (items.isEmpty()) return@LaunchedEffect
     if (!initialScrollDone) {
-      listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+      listState.scrollToBottom(items.lastIndex, animate = false)
       initialScrollDone = true
       return@LaunchedEffect
     }
     if (!autoFollow) return@LaunchedEffect
     if (streamingLength > 0) {
-      listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+      listState.scrollToBottom(items.lastIndex, animate = false)
     } else {
-      listState.animateScrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+      listState.scrollToBottom(items.lastIndex, animate = true)
     }
   }
 
@@ -636,7 +649,7 @@ private fun SessionTranscriptList(
           autoFollow = true
           scope.launch {
             if (items.isNotEmpty()) {
-              listState.animateScrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+              listState.scrollToBottom(items.lastIndex, animate = true)
             }
           }
         },
@@ -1801,6 +1814,23 @@ private fun projectName(cwd: String?): String? {
   if (trimmed.isEmpty()) return null
   return trimmed.substringAfterLast('/').substringAfterLast('\\').ifBlank { trimmed }
 }
+
+/**
+ * Align the last item's end, not its start. A tall final assistant message
+ * needs the extra scroll; `scrollToItem(last)` alone leaves its tail under the
+ * composer.
+ */
+private suspend fun LazyListState.scrollToBottom(index: Int, animate: Boolean) {
+  if (animate) {
+    animateScrollToItem(index)
+    animateScrollBy(SCROLL_END_OVERSHOOT)
+  } else {
+    scrollToItem(index)
+    scrollBy(SCROLL_END_OVERSHOOT)
+  }
+}
+
+private const val SCROLL_END_OVERSHOOT = 100_000f
 
 private fun DataConnectionState.toPillState(): PillConnectionState =
   when (this) {
