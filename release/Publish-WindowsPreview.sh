@@ -20,17 +20,29 @@ tr -d '\r' < SHA256SUMS | sha256sum -c --strict
 # Workspace checks are a required dependency of the publish job. Never publish an
 # older product tree or a commit that is no longer on main. The compare API
 # truncates files at 300, so fail closed rather than trust a partial list.
-require_current_product() {
+# Prints "current" when the tree may be published, "superseded" when main moved
+# with product changes. A superseded build is not an error: the newer commit's
+# preview publishes the combined tree.
+product_state() {
     local head
     head=$(gh api "$api/commits/main" --jq .sha)
-    if [[ $head != "$GITHUB_SHA" ]]; then
-        gh api "$api/compare/$GITHUB_SHA...$head" | jq -e '
+    if [[ $head == "$GITHUB_SHA" ]]; then
+        echo current
+        return 0
+    fi
+    if gh api "$api/compare/$GITHUB_SHA...$head" | jq -e '
           .status=="ahead" and (.files|type=="array" and length<300) and
           all(.files[]; .status!="renamed" and
-            (.filename|startswith("docs/") or test("^[^/]+[.]md$")))' >/dev/null
+            (.filename|startswith("docs/") or test("^[^/]+[.]md$")))' >/dev/null; then
+        echo current
+    else
+        echo superseded
     fi
 }
-require_current_product
+if [[ $(product_state) == superseded ]]; then
+    echo "::warning::preview superseded by a newer commit on main; nothing published"
+    exit 0
+fi
 if gh api "$api/git/ref/tags/$tag" >/dev/null 2>&1; then
     echo "::error::Preview tag already exists"; exit 1
 fi
@@ -114,7 +126,14 @@ for file in "${files[@]}"; do
     jq -e --arg f "$file" --arg d "sha256:$digest" \
       '[.assets[]|select(.name==$f and .state=="uploaded" and .digest==$d)]|length==1' <<< "$draft"
 done
-require_current_product
+if [[ $(product_state) == superseded ]]; then
+    # The draft and its tag point at a tree main has left behind: remove them so
+    # no superseded prerelease is left dangling.
+    gh api -X DELETE "$api/releases/$id" >/dev/null 2>&1 || true
+    gh api -X DELETE "$api/git/refs/tags/$tag" >/dev/null 2>&1 || true
+    echo "::warning::preview superseded while publishing; draft removed"
+    exit 0
+fi
 gh api "$api/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
 gh api -X PATCH "$api/releases/$id" -F draft=false -F prerelease=true -f make_latest=false \
     | jq -e 'select(.draft==false and .prerelease==true) | .html_url'
