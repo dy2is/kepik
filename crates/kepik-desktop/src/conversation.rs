@@ -118,16 +118,27 @@ pub enum MessageAction {
     DenyGate {
         gate_id: String,
     },
+    /// An ask gate: the operator's answer to the daemon's question.
+    AnswerGate {
+        gate_id: String,
+        answer: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApproval {
     pub gate_id: String,
+    /// The wire's `gate_kind` (`"approval"` or `"ask"`). Older daemons sent
+    /// `kind`, which stays as the fallback.
     pub kind: String,
     pub description: String,
     pub preview: Option<String>,
     pub scope_key: Option<String>,
     pub scope_label: Option<String>,
+    /// Ask gates only: the offered answers. Empty means a free-form answer.
+    pub options: Vec<String>,
+    /// Ask gates only: several options may be selected at once.
+    pub multiple: bool,
 }
 
 impl PendingApproval {
@@ -136,7 +147,12 @@ impl PendingApproval {
         if id.is_empty() {
             return None;
         }
-        let kind = v["kind"].as_str().unwrap_or("approval").to_owned();
+        let kind = ["gate_kind", "kind"]
+            .into_iter()
+            .find_map(|key| v[key].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("approval")
+            .to_owned();
         let description = v["description"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -155,6 +171,15 @@ impl PendingApproval {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let options = v["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        let multiple = v["multiple"].as_bool().unwrap_or(false);
         Some(Self {
             gate_id: id.to_owned(),
             kind,
@@ -162,6 +187,8 @@ impl PendingApproval {
             preview,
             scope_key,
             scope_label,
+            options,
+            multiple,
         })
     }
 }

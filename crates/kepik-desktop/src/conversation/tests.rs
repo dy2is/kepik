@@ -638,6 +638,77 @@ fn busy_and_recovery_follow_daemon_facts() {
 }
 
 #[test]
+fn pending_gate_reads_gate_kind_options_and_legacy_kind() {
+    let ask = PendingApproval::from_value(&json!({
+        "gate_id": "g-ask",
+        "gate_kind": "ask",
+        "description": "Which retry bound should the client keep?",
+        "options": ["keep 3", "raise to 5"],
+        "multiple": true
+    }))
+    .expect("ask gate");
+    assert_eq!(ask.kind, "ask");
+    assert_eq!(ask.options, vec!["keep 3", "raise to 5"]);
+    assert!(ask.multiple);
+    assert!(ask.description.contains("retry bound"));
+
+    let legacy = PendingApproval::from_value(&json!({
+        "gate_id": "g-legacy",
+        "kind": "approval",
+        "description": "ssh admin@host uptime"
+    }))
+    .expect("legacy gate");
+    assert_eq!(legacy.kind, "approval");
+    assert!(legacy.options.is_empty());
+    assert!(!legacy.multiple);
+
+    // The wire's gate_kind wins over a stale legacy kind.
+    let both = PendingApproval::from_value(&json!({
+        "gate_id": "g-both",
+        "gate_kind": "ask",
+        "kind": "approval"
+    }))
+    .expect("both kinds");
+    assert_eq!(both.kind, "ask");
+
+    // A free-form ask has no options.
+    let free = PendingApproval::from_value(&json!({
+        "gate_id": "g-free",
+        "gate_kind": "ask",
+        "description": "Which retry bound?"
+    }))
+    .expect("free-form ask");
+    assert!(free.options.is_empty());
+    assert!(!free.multiple);
+}
+
+#[test]
+fn ask_response_removes_the_gate_by_gate_id_or_ask_id() {
+    for response in [json!({"gate_id":"q1"}), json!({"ask_id":"q2"})] {
+        let id = response["gate_id"]
+            .as_str()
+            .or(response["ask_id"].as_str())
+            .unwrap()
+            .to_owned();
+        let mut c = attached();
+        c.attach(&json!({
+            "session": {"session_id": "project"},
+            "pending_gates": [{
+                "gate_id": id,
+                "gate_kind": "ask",
+                "description": "Which retry bound?",
+                "options": ["keep 3"]
+            }]
+        }));
+        assert!(c.blocked());
+        assert!(c.pending_approvals.iter().any(|g| g.gate_id == id));
+        send(&mut c, "ask_response", response);
+        assert!(!c.blocked());
+        assert!(c.pending_approvals.is_empty());
+    }
+}
+
+#[test]
 fn long_paths_code_and_responses_stay_inside_the_reading_pane() {
     let ctx = egui::Context::default();
     crate::design::fonts(&ctx);

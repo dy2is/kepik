@@ -164,6 +164,32 @@ fn painted<'a>(output: &'a FullOutput, text: &str) -> Option<&'a egui::text::Lay
     })
 }
 
+/// Press and release one point in consecutive frames, returning the action
+/// the release frame offered. A disabled target never fires.
+fn click(
+    ctx: &Context,
+    c: &mut Conversation,
+    point: Pos2,
+) -> Option<crate::conversation::MessageAction> {
+    click_at(ctx, c, point, true);
+    click_at(ctx, c, point, false).1
+}
+
+fn type_text(ctx: &Context, c: &mut Conversation, time: f64, text: &str) {
+    let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 360.))),
+        time: Some(time),
+        events: vec![Event::Text(text.into())],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            c.show(ui, &theme, true);
+        });
+    });
+}
+
 fn wave(output: &FullOutput) -> Option<&[Pos2]> {
     output.shapes.iter().find_map(|s| match &s.shape {
         Shape::Path(p) if p.points.len() == 49 => Some(p.points.as_slice()),
@@ -1244,6 +1270,107 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
         action,
         Some(super::MessageAction::SwitchFullAccessAndApprove {
             gate_id: "g1".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn ask_gate_shows_the_question_and_sends_the_selected_option() {
+    let ctx = context();
+    let ask_gate = |id: &str, options: serde_json::Value, multiple: bool| {
+        let mut c = attached();
+        send(
+            &mut c,
+            "ask_request",
+            json!({
+                "gate_id": id,
+                "gate_kind": "ask",
+                "description": "Which retry bound should the client keep?",
+                "options": options,
+                "multiple": multiple
+            }),
+        );
+        c
+    };
+
+    // The first option is selected by default.
+    let mut c = ask_gate("g-default", json!(["keep 3", "raise to 5"]), false);
+    let card = show(&ctx, &mut c, 0., false, None);
+    assert!(painted(&card, "Which retry bound should the client keep?").is_some());
+    assert!(painted(&card, "keep 3").is_some());
+    assert!(painted(&card, "raise to 5").is_some());
+    assert_eq!(c.pending_approvals[0].kind, "ask");
+    let send = center(&card, crate::tr("Send")).expect("send action");
+    assert_eq!(
+        click(&ctx, &mut c, send),
+        Some(crate::conversation::MessageAction::AnswerGate {
+            gate_id: "g-default".to_owned(),
+            answer: "keep 3".to_owned(),
+        })
+    );
+
+    // Selecting another option replaces the answer.
+    let mut c = ask_gate("g-single", json!(["keep 3", "raise to 5"]), false);
+    let card = show(&ctx, &mut c, 0.2, false, None);
+    let option = center(&card, "raise to 5").expect("option chip");
+    assert_eq!(click(&ctx, &mut c, option), None);
+    let selected = show(&ctx, &mut c, 0.4, false, None);
+    let send = center(&selected, crate::tr("Send")).expect("send action");
+    assert_eq!(
+        click(&ctx, &mut c, send),
+        Some(crate::conversation::MessageAction::AnswerGate {
+            gate_id: "g-single".to_owned(),
+            answer: "raise to 5".to_owned(),
+        })
+    );
+
+    // `multiple` keeps every checked label in option order.
+    let mut c = ask_gate("g-multi", json!(["keep 3", "raise to 5"]), true);
+    let card = show(&ctx, &mut c, 0.6, false, None);
+    let option = center(&card, "raise to 5").expect("option chip");
+    click(&ctx, &mut c, option);
+    let selected = show(&ctx, &mut c, 0.8, false, None);
+    let send = center(&selected, crate::tr("Send")).expect("send action");
+    assert_eq!(
+        click(&ctx, &mut c, send),
+        Some(crate::conversation::MessageAction::AnswerGate {
+            gate_id: "g-multi".to_owned(),
+            answer: "keep 3, raise to 5".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn free_form_ask_sends_the_typed_answer() {
+    let ctx = context();
+    let mut c = attached();
+    send(
+        &mut c,
+        "ask_request",
+        json!({
+            "gate_id": "g-free",
+            "gate_kind": "ask",
+            "description": "Which retry bound should the client keep?"
+        }),
+    );
+    let card = show(&ctx, &mut c, 0., false, None);
+    assert!(painted(&card, "Which retry bound should the client keep?").is_some());
+    assert!(painted(&card, crate::tr("Type your answer")).is_some());
+    // Send stays disabled until an answer exists.
+    let send = center(&card, crate::tr("Send")).expect("send action");
+    assert_eq!(click(&ctx, &mut c, send), None);
+
+    let field = center(&card, crate::tr("Type your answer")).expect("answer field");
+    click(&ctx, &mut c, field);
+    type_text(&ctx, &mut c, 0.3, "raise it to 5");
+    let typed = show(&ctx, &mut c, 0.4, false, None);
+    assert!(painted(&typed, "raise it to 5").is_some());
+    let send = center(&typed, crate::tr("Send")).expect("send action");
+    assert_eq!(
+        click(&ctx, &mut c, send),
+        Some(crate::conversation::MessageAction::AnswerGate {
+            gate_id: "g-free".to_owned(),
+            answer: "raise it to 5".to_owned(),
         })
     );
 }
