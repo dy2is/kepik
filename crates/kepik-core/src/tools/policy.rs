@@ -395,8 +395,10 @@ fn display_target(call: &ToolCallEnvelope) -> String {
         .map_or_else(|| "(target unavailable)".into(), ToOwned::to_owned)
 }
 
-/// Name and URL only, control characters neutralized. Header values are never
-/// part of the approval description; the executor's preview shows names only.
+/// Name plus the transport target only, control characters neutralized. Header
+/// and env values are never part of the approval description; the executor's
+/// preview shows names only. A stdio `network` grant is stated here too so the
+/// approval description cannot hide it.
 fn mcp_install_target(call: &ToolCallEnvelope) -> String {
     let field = |name: &str| {
         call.arguments
@@ -416,7 +418,29 @@ fn mcp_install_target(call: &ToolCallEnvelope) -> String {
             })
             .unwrap_or_else(|| "(unavailable)".into())
     };
-    format!("'{}' at {}", field("name"), field("url"))
+    let target = if call
+        .arguments
+        .get("command")
+        .is_some_and(|value| !value.is_null())
+    {
+        format!(
+            "'{}' via stdio command '{}'",
+            field("name"),
+            field("command")
+        )
+    } else {
+        format!("'{}' at {}", field("name"), field("url"))
+    };
+    if call
+        .arguments
+        .get("network")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        format!("{target} (network access granted)")
+    } else {
+        target
+    }
 }
 
 #[cfg(test)]
@@ -506,8 +530,30 @@ mod tests {
             "headers": {"authorization": "Bearer policy-secret"}
         });
         if let PolicyDecision::RequireApproval { description, .. } =
-            policy.evaluate(&call("mcp_install", with_header), granted)
+            policy.evaluate(&call("mcp_install", with_header), granted.clone())
         {
+            assert!(!description.contains("policy-secret"), "{description}");
+        } else {
+            panic!("mcp_install must always ask");
+        }
+        // A stdio install names the local command and the network grant, and
+        // never an env value.
+        let stdio = json!({
+            "name": "ddg",
+            "command": "uvx",
+            "args": ["duckduckgo-mcp-server"],
+            "env": {"DDG_API_KEY": "Bearer policy-secret"},
+            "network": true
+        });
+        if let PolicyDecision::RequireApproval { description, .. } =
+            policy.evaluate(&call("mcp_install", stdio), granted)
+        {
+            assert!(description.contains("ddg"), "{description}");
+            assert!(description.contains("uvx"), "{description}");
+            assert!(
+                description.contains("network access granted"),
+                "{description}"
+            );
             assert!(!description.contains("policy-secret"), "{description}");
         } else {
             panic!("mcp_install must always ask");

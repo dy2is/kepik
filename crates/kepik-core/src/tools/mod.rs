@@ -35,7 +35,8 @@ pub use mcp_http::{
     McpToolInfo,
 };
 pub use mcp_install::{
-    mcp_install_descriptor, InstallFailure, InstallOutcome, InstallParams, MCP_INSTALL_TOOL,
+    mcp_install_descriptor, InstallFailure, InstallOutcome, InstallParams, InstallTransport,
+    InstalledTarget, MCP_INSTALL_TOOL,
 };
 pub use model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 pub use plan::{PlanSnapshot, PlanStep, PlanStepStatus, PlanUpdate, WorkingNote};
