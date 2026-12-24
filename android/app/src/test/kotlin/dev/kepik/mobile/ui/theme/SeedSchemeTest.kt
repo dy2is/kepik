@@ -1,0 +1,131 @@
+package dev.kepik.mobile.ui.theme
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SeedSchemeTest {
+    @Test
+    fun accentSeeds_matchTheDesktopPresets() {
+        assertEquals(0x4D5FCD, KepikAccent.Iris.seedArgb!! and 0xFFFFFF)
+        assertEquals(0x008993, KepikAccent.Lagoon.seedArgb!! and 0xFFFFFF)
+        assertEquals(0x688D39, KepikAccent.Moss.seedArgb!! and 0xFFFFFF)
+        assertEquals(0xD05A17, KepikAccent.Ember.seedArgb!! and 0xFFFFFF)
+        assertEquals(0xBC3C6E, KepikAccent.Rose.seedArgb!! and 0xFFFFFF)
+        assertNull(KepikAccent.System.seedArgb)
+        assertEquals(KepikAccent.Lagoon, KepikAccent.Default)
+    }
+
+    @Test
+    fun accentLabels_matchTheDesktopNames() {
+        assertEquals(
+            listOf("System", "Iris", "Lagoon", "Moss", "Ember", "Rose"),
+            KepikAccent.entries.map { it.label },
+        )
+    }
+
+    @Test
+    fun accentKeys_roundTrip() {
+        KepikAccent.entries.forEach { accent ->
+            assertEquals(accent, KepikAccent.fromKey(accent.key))
+        }
+        assertEquals(KepikAccent.Default, KepikAccent.fromKey("unknown"))
+        assertEquals(KepikAccent.Default, KepikAccent.fromKey(null))
+        assertEquals(KepikAccent.Rose, KepikAccent.fromKey(" ROSE "))
+    }
+
+    @Test
+    fun tones_areDeterministic() {
+        KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
+            assertEquals(kepikTones(seed, dark = false), kepikTones(seed, dark = false))
+            assertEquals(kepikTones(seed, dark = true), kepikTones(seed, dark = true))
+        }
+    }
+
+    @Test
+    fun tones_coverEveryRoleAndAreOpaque() {
+        KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
+            listOf(false, true).forEach { dark ->
+                val tones = kepikTones(seed, dark)
+                assertEquals(ColorRole.entries.size, tones.size)
+                ColorRole.entries.forEach { role ->
+                    val color = tones.getValue(role)
+                    assertEquals("$role must be opaque", 0xFF, (color ushr 24) and 0xFF)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun lightSchemes_areReadable() {
+        KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
+            val tones = kepikTones(seed, dark = false)
+            assertReadable(tones, "light")
+        }
+    }
+
+    @Test
+    fun darkSchemes_areReadable() {
+        KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
+            val tones = kepikTones(seed, dark = true)
+            assertReadable(tones, "dark")
+        }
+    }
+
+    @Test
+    fun surfaces_carryTheSeedHue() {
+        val seedArgb = KepikAccent.Lagoon.seedArgb ?: error("Lagoon must have a seed")
+        val tones = kepikTones(seedArgb, dark = false)
+        val surface = argbToOklch(tones.getValue(ColorRole.Surface))
+        val seed = argbToOklch(seedArgb)
+        val hueDistance = kotlin.math.abs(surface.hue - seed.hue)
+        assertTrue("surface hue should stay near the seed hue, was $hueDistance", hueDistance < 25.0)
+    }
+
+    @Test
+    fun containerSteps_areVisible() {
+        listOf(false, true).forEach { dark ->
+            KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
+                val tones = kepikTones(seed, dark)
+                val levels = listOf(
+                    ColorRole.SurfaceContainerLow,
+                    ColorRole.SurfaceContainer,
+                    ColorRole.SurfaceContainerHigh,
+                    ColorRole.SurfaceContainerHighest,
+                )
+                levels.zipWithNext().forEach { (lighter, darker) ->
+                    val delta = kotlin.math.abs(
+                        argbTone(tones.getValue(lighter)) - argbTone(tones.getValue(darker)),
+                    )
+                    assertTrue(
+                        "dark=$dark seed=${seed.toString(16)} $lighter -> $darker was $delta, expected >= 4 L*",
+                        delta >= 3.9,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun assertReadable(tones: Map<ColorRole, Int>, mode: String) {
+        assertContrast(tones, ColorRole.OnPrimary, ColorRole.Primary, 4.5, mode)
+        assertContrast(tones, ColorRole.OnSurface, ColorRole.Surface, 7.0, mode)
+        assertContrast(tones, ColorRole.OnSurfaceVariant, ColorRole.Surface, 4.5, mode)
+        assertContrast(tones, ColorRole.OnPrimaryContainer, ColorRole.PrimaryContainer, 4.5, mode)
+        assertContrast(tones, ColorRole.OnError, ColorRole.Error, 4.5, mode)
+    }
+
+    private fun assertContrast(
+        tones: Map<ColorRole, Int>,
+        foreground: ColorRole,
+        background: ColorRole,
+        minimum: Double,
+        mode: String,
+    ) {
+        val ratio = contrastRatio(tones.getValue(foreground), tones.getValue(background))
+        assertTrue(
+            "$mode $foreground on $background was $ratio, expected >= $minimum",
+            ratio >= minimum,
+        )
+    }
+}
