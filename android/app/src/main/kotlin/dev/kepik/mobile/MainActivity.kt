@@ -1,6 +1,9 @@
 package dev.kepik.mobile
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -14,6 +17,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kepik.mobile.data.AppSettings
 import dev.kepik.mobile.data.ConnectionState
@@ -26,6 +31,7 @@ import dev.kepik.mobile.ui.sessions.isPcDynamic
 import dev.kepik.mobile.ui.theme.KepikAccent
 import dev.kepik.mobile.ui.theme.KepikFallbackSeed
 import dev.kepik.mobile.ui.theme.KepikTheme
+import dev.kepik.mobile.service.TurnNotifier
 import dev.kepik.mobile.ui.theme.enableKepikEdgeToEdge
 import dev.kepik.mobile.ui.theme.seedColorScheme
 import kotlinx.coroutines.CoroutineScope
@@ -36,11 +42,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+private const val NOTIFICATION_PERMISSION_REQUEST = 4102
+
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableKepikEdgeToEdge()
     val app = KepikApp.init(applicationContext)
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+          PackageManager.PERMISSION_GRANTED
+    ) {
+      requestPermissions(
+        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+        NOTIFICATION_PERMISSION_REQUEST,
+      )
+    }
 
     setContent {
       val settings by app.settings.collectAsStateWithLifecycle(initialValue = null)
@@ -115,10 +133,34 @@ class KepikApp private constructor(context: Context) {
       },
     )
 
+  private val lastAssistantText = mutableMapOf<String, String>()
+
   init {
+    TurnNotifier.ensureChannel(appContext)
     scope.launch {
       client.state.collect { state ->
         if (state == ConnectionState.Connected) lastError.value = null
+      }
+    }
+    scope.launch {
+      client.events.collect { event ->
+        when (event.event) {
+          "assistant", "assistant_committed" ->
+            event.text?.let { lastAssistantText[event.session] = it }
+          "turn_end" -> {
+            val current = settingsStore.settings.first()
+            val foreground =
+              ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (TurnNotifier.shouldNotify(current.notifications, foreground, event.event)) {
+              TurnNotifier.notify(
+                appContext,
+                sessionTitle = null,
+                sessionId = event.session,
+                lastAssistantText = lastAssistantText[event.session],
+              )
+            }
+          }
+        }
       }
     }
   }
