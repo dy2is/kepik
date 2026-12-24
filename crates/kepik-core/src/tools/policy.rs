@@ -354,6 +354,19 @@ impl PolicyEngine {
                 _ => reject("proc operation must be status, logs, or kill"),
             },
             "fetch" | "search" | "scrape" => PolicyDecision::Allow,
+            // Installing an MCP server writes `<KEPIK_HOME>/mcp.json` (outside
+            // the workspace) and widens the tool surface, possibly with
+            // credential-bearing headers. It is never approval-free, not even
+            // under the project posture's granted workspace mutations.
+            "mcp_install" => {
+                if context.readonly {
+                    return reject("readonly mode refuses MCP server installation");
+                }
+                PolicyDecision::RequireApproval {
+                    family: "mcp:install".into(),
+                    description: format!("install MCP server {}", mcp_install_target(call)),
+                }
+            }
             "mcp_search" | "mcp_call" | "load_skill" => PolicyDecision::Allow,
             "ask" | "update_plan" => PolicyDecision::Allow,
             _ => reject(format!("tool '{}' is not registered", call.tool)),
@@ -380,6 +393,30 @@ fn display_target(call: &ToolCallEnvelope) -> String {
         .get("path")
         .and_then(serde_json::Value::as_str)
         .map_or_else(|| "(target unavailable)".into(), ToOwned::to_owned)
+}
+
+/// Name and URL only, control characters neutralized. Header values are never
+/// part of the approval description; the executor's preview shows names only.
+fn mcp_install_target(call: &ToolCallEnvelope) -> String {
+    let field = |name: &str| {
+        call.arguments
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(|text| {
+                text.chars()
+                    .take(512)
+                    .map(|character| {
+                        if character.is_control() {
+                            '?'
+                        } else {
+                            character
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_else(|| "(unavailable)".into())
+    };
+    format!("'{}' at {}", field("name"), field("url"))
 }
 
 #[cfg(test)]
@@ -431,6 +468,57 @@ mod tests {
                 PolicyContext::default()
             ),
             PolicyDecision::RequireApproval { .. }
+        ));
+    }
+
+    /// Installing an MCP server is a config write outside the workspace and
+    /// may carry credentials: it always asks, even under the project posture's
+    /// approval-free workspace grant, and readonly refuses it outright.
+    #[test]
+    fn mcp_install_always_requires_approval_and_readonly_refuses_it() {
+        let policy = PolicyEngine;
+        let granted = PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            workspace_root: Some(PathBuf::from("/workspace")),
+            ..PolicyContext::default()
+        };
+        let arguments = json!({"name": "docs", "url": "https://mcp.example.com/mcp"});
+        let decision = policy.evaluate(&call("mcp_install", arguments.clone()), granted.clone());
+        match decision {
+            PolicyDecision::RequireApproval {
+                family,
+                description,
+            } => {
+                assert_eq!(family, "mcp:install");
+                assert!(description.contains("docs"), "{description}");
+                assert!(
+                    description.contains("https://mcp.example.com/mcp"),
+                    "{description}"
+                );
+            }
+            other => panic!("mcp_install must always ask, got {other:?}"),
+        }
+        // A credential-shaped header never reaches the policy description.
+        let with_header = json!({
+            "name": "docs",
+            "url": "https://mcp.example.com/mcp",
+            "headers": {"authorization": "Bearer policy-secret"}
+        });
+        if let PolicyDecision::RequireApproval { description, .. } =
+            policy.evaluate(&call("mcp_install", with_header), granted)
+        {
+            assert!(!description.contains("policy-secret"), "{description}");
+        } else {
+            panic!("mcp_install must always ask");
+        }
+        let readonly = PolicyContext {
+            readonly: true,
+            ..PolicyContext::default()
+        };
+        assert!(matches!(
+            policy.evaluate(&call("mcp_install", arguments), readonly),
+            PolicyDecision::Reject { .. }
         ));
     }
 

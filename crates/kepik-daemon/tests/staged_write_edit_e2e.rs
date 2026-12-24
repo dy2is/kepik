@@ -360,7 +360,8 @@ async fn staged_write_and_edit_advertise_scoped_tools_require_approval_and_recor
         "initial + write continuation + edit continuation"
     );
 
-    // Verify provider tool advertisement is strictly {read, edit, write} only.
+    // Verify provider tool advertisement is the scoped set plus the always
+    // approval-gated `mcp_install` config write.
     let advertised = bodies[0]["tools"].as_array().unwrap();
     let mut advertised_names = advertised
         .iter()
@@ -369,7 +370,16 @@ async fn staged_write_and_edit_advertise_scoped_tools_require_approval_and_recor
     advertised_names.sort_unstable();
     assert_eq!(
         advertised_names,
-        vec!["ask", "edit", "glob", "grep", "list_dir", "read", "write"]
+        vec![
+            "ask",
+            "edit",
+            "glob",
+            "grep",
+            "list_dir",
+            "mcp_install",
+            "read",
+            "write"
+        ]
     );
     for forbidden in ["exec", "proc", "fetch", "search", "scrape", "py"] {
         assert!(

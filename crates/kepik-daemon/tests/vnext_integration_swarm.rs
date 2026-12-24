@@ -414,7 +414,10 @@ async fn check_deepthink_chat(depth: &str) {
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect();
         tools.sort_unstable();
-        assert_eq!(tools, ["ask", "glob", "grep", "list_dir", "read"]);
+        assert_eq!(
+            tools,
+            ["ask", "glob", "grep", "list_dir", "mcp_install", "read"]
+        );
     }
     assert!(!socket
         .events

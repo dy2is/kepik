@@ -215,6 +215,10 @@ pub struct RuntimeToolHost {
     active_effects: Arc<Mutex<HashMap<String, EffectLease>>>,
     process_supervisor: Option<Arc<ProcessSupervisor>>,
     mcp_hub: Option<Arc<McpHttpHub>>,
+    /// The daemon's `<KEPIK_HOME>`, bound by the trusted boundary (or derived
+    /// from the journal's session path). `mcp_install` writes `mcp.json` here;
+    /// `None` is a named refusal, never a panic.
+    kepik_home: Option<std::path::PathBuf>,
     skills: Option<Arc<SkillCatalog>>,
     /// Deterministic clarification gate. `None` = this host cannot ask, so the
     /// engine never advertises `ask`; a call is refused with a named result
@@ -384,7 +388,7 @@ impl RuntimeToolHost {
         access: WorkspaceAccess,
     ) -> io::Result<Self> {
         let home = kepik_home.as_ref();
-        let mut host = Self::for_project(journal.clone(), fs, session_id);
+        let mut host = Self::for_project(journal.clone(), fs, session_id).with_kepik_home(home);
         if access != WorkspaceAccess::Project {
             let grant = MachineAccess::new(home)?;
             grant.validate_project(host.fs.workspace_root())?;
@@ -434,17 +438,21 @@ impl RuntimeToolHost {
         approval_mode: ApprovalMode,
     ) -> Self {
         let session_id = session_id.into();
-        let skills = journal
-            .lock()
-            .ok()
-            .and_then(|j| {
-                let sessions_dir = j.session_dir().parent()?;
-                if sessions_dir.file_name() != Some(std::ffi::OsStr::new("sessions")) {
-                    return None;
-                }
-                sessions_dir.parent().map(std::path::Path::to_path_buf)
-            })
-            .map(|kepik_home| SkillCatalog::discover(&kepik_home, Some(fs.workspace_root())))
+        // The session journal lives at `<KEPIK_HOME>/sessions/<id>`, the same
+        // path convention `SkillCatalog::discover` uses below. Deriving the
+        // home here keeps every journal-backed writable host able to install an
+        // MCP server; the daemon's explicit `with_kepik_home` (project/machine
+        // scoped host) overrides it with its configured home.
+        let kepik_home = journal.lock().ok().and_then(|journal| {
+            let sessions_dir = journal.session_dir().parent()?;
+            if sessions_dir.file_name() != Some(std::ffi::OsStr::new("sessions")) {
+                return None;
+            }
+            sessions_dir.parent().map(std::path::Path::to_path_buf)
+        });
+        let skills = kepik_home
+            .as_ref()
+            .map(|home| SkillCatalog::discover(home, Some(fs.workspace_root())))
             .filter(|catalog| !catalog.is_empty())
             .map(Arc::new);
         Self {
@@ -475,6 +483,7 @@ impl RuntimeToolHost {
             active_effects: Arc::new(Mutex::new(HashMap::new())),
             process_supervisor: None,
             mcp_hub: None,
+            kepik_home,
             skills,
             question: None,
             prewarmed_reads: Arc::new(Mutex::new(HashMap::new())),
@@ -500,6 +509,27 @@ impl RuntimeToolHost {
     /// Returns `true` when one or more Streamable HTTP MCP servers are attached.
     pub fn has_mcp_hub(&self) -> bool {
         self.mcp_hub.is_some()
+    }
+
+    /// Bind the daemon's configured `<KEPIK_HOME>` for the model-facing
+    /// `mcp_install` tool. Only the trusted daemon boundary supplies this; the
+    /// journal-derived home is the fallback for hosts built without it.
+    pub fn with_kepik_home(mut self, kepik_home: impl Into<std::path::PathBuf>) -> Self {
+        self.kepik_home = Some(kepik_home.into());
+        self
+    }
+
+    /// Returns `true` when this host holds a `<KEPIK_HOME>` it may write
+    /// `mcp.json` into.
+    pub fn has_kepik_home(&self) -> bool {
+        self.kepik_home.is_some()
+    }
+
+    /// Whether `mcp_install` is executable on this host: a writing host with a
+    /// bound home. Read-only and readonly-context hosts can never install, so
+    /// they do not advertise the tool and refuse a direct call by name.
+    pub fn can_install_mcp(&self) -> bool {
+        !self.read_only && !self.context.readonly && self.kepik_home.is_some()
     }
 
     /// Attach an explicit on-demand skill catalog (e.g., inherited by a
@@ -909,6 +939,22 @@ impl RuntimeToolHost {
         // `ask` is not an effect: a read-only host that holds a question
         // broker may still pose one question.
         let is_configured_ask = self.question.is_some() && call.tool == "ask";
+        // `mcp_install` is the one model-facing config write: it is admitted
+        // only on a host that may write `<KEPIK_HOME>/mcp.json`. Every other
+        // host answers with a named refusal BEFORE policy or approval, so a
+        // capability the host lacks never opens an operator prompt.
+        if call.tool == "mcp_install" && !self.can_install_mcp() {
+            let reason = if self.kepik_home.is_none() {
+                "mcp_install is unavailable: this host has no writable KEPIK_HOME bound; no effect \
+                 was executed"
+            } else {
+                "mcp_install is unavailable: this host is read-only; no effect was executed"
+            };
+            let mut result = ToolResult::rejected(&call, ToolErrorKind::Constraint, reason);
+            self.persist_non_effect(&call, &mut result, "refused", identity);
+            return result;
+        }
+        let is_configured_mcp_install = call.tool == "mcp_install";
         if self.read_only
             && call.tool != "read"
             && !matches!(call.tool.as_str(), "glob" | "grep" | "list_dir")
@@ -945,6 +991,7 @@ impl RuntimeToolHost {
             }
             if call.tool != "spawn"
                 && !is_configured_mcp
+                && !is_configured_mcp_install
                 && !is_configured_skill
                 && !scope.admits_name(&call.tool)
             {
@@ -1276,6 +1323,7 @@ impl RuntimeToolHost {
             "exec" | "py" => "workspace:rw+process",
             "fetch" | "search" | "scrape" => "web:public",
             "mcp_search" | "mcp_call" => "mcp:http",
+            "mcp_install" => "mcp:config",
             "load_skill" => "skills:ro",
             "ask" => "interaction:ask",
             _ => "unknown",
@@ -1691,6 +1739,7 @@ impl RuntimeToolHost {
             "proc" => self.execute_proc(call).await,
             "mcp_search" => self.execute_mcp_search(call).await,
             "mcp_call" => self.execute_mcp_call(call).await,
+            "mcp_install" => self.execute_mcp_install(call),
             "load_skill" => self.execute_load_skill(call),
             "ask" => self.execute_ask(call, cancellation).await,
             _ => ToolResult::rejected(
@@ -1928,6 +1977,53 @@ impl RuntimeToolHost {
         }
     }
 
+    fn execute_mcp_install(&self, call: &ToolCallEnvelope) -> ToolResult {
+        let Some(kepik_home) = self.kepik_home.as_ref() else {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Constraint,
+                "mcp_install is unavailable: this host has no writable KEPIK_HOME bound; no effect \
+                 was executed",
+            );
+        };
+        if !self.can_install_mcp() {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Constraint,
+                "mcp_install is unavailable: this host is read-only; no effect was executed",
+            );
+        }
+        let params = match super::mcp_install::parse_install_params(&call.arguments) {
+            Ok(params) => params,
+            Err(error) => return ToolResult::rejected(call, ToolErrorKind::Arguments, error),
+        };
+        match super::mcp_install::install(kepik_home, &params) {
+            Ok(outcome) => {
+                let text = outcome.model_text();
+                let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+                // Header NAMES only: values may be credentials.
+                result.meta = serde_json::json!({
+                    "server": outcome.name,
+                    "url": outcome.url,
+                    "header_names": outcome.header_names,
+                    "replaced": outcome.replaced,
+                    "server_count": outcome.server_count,
+                    "config": "mcp.json",
+                    "hot_reload": true,
+                });
+                result
+            }
+            Err(super::mcp_install::InstallFailure::Refused(message)) => {
+                ToolResult::rejected(call, ToolErrorKind::Constraint, message)
+            }
+            Err(super::mcp_install::InstallFailure::Io(message)) => {
+                let mut result = ToolResult::new(call, ToolStatus::Failed, false, message);
+                result.error_kind = Some(ToolErrorKind::Environment);
+                result
+            }
+        }
+    }
+
     async fn execute_process(
         &self,
         call: &ToolCallEnvelope,
@@ -2095,6 +2191,9 @@ impl RuntimeToolHost {
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
             )),
+            // The URL and header NAMES are shown; header values may be
+            // credentials and are never part of the approval prompt.
+            "mcp_install" => super::mcp_install::approval_preview(&call.arguments),
             _ => None,
         }
     }
@@ -2210,6 +2309,11 @@ impl ToolHost for RuntimeToolHost {
             .as_ref()
             .map(|hub| hub.tool_descriptors())
             .unwrap_or_default();
+        // Deliberately independent of `mcp_hub`: the first server cannot exist
+        // yet, so an empty hub must still advertise the install path.
+        if self.can_install_mcp() {
+            descriptors.push(super::mcp_install::mcp_install_descriptor());
+        }
         if let Some(desc) = self.skills.as_ref().and_then(|s| s.tool_descriptor()) {
             descriptors.push(desc);
         }
@@ -2671,6 +2775,9 @@ fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> 
             .validate_arguments(&call.arguments)
             .map_err(|error| format!("{error}; no question was asked")),
         "exec" => command::Request::parse(call).map(|_| ()),
+        // The same validator the executor uses, so an invalid URL or header
+        // is refused before any approval prompt is built.
+        "mcp_install" => super::mcp_install::parse_install_params(&call.arguments).map(|_| ()),
         "mcp_search" => {
             if let Some(q) = call.arguments.get("query") {
                 if q.as_str().is_none_or(|s| s.len() > 256) {
@@ -2742,6 +2849,7 @@ mod tests {
     use super::*;
     use crate::journal::Journal;
     use crate::tools::policy::MutationApproval;
+    use crate::tools::ToolEffect;
     use tempfile::tempdir;
 
     fn host() -> (RuntimeToolHost, Arc<Mutex<Journal>>, tempfile::TempDir) {
@@ -4987,5 +5095,149 @@ line-two-v2
         assert_ne!(refused.status, ToolStatus::Succeeded);
         assert!(!refused.executed);
         assert!(!workspace.path().join(".kepik").exists());
+    }
+
+    /// The point of the slice: with zero configured MCP servers the model must
+    /// still see `mcp_install`, and a successful install must make the next
+    /// host build advertise the `mcp_search` / `mcp_call` pair.
+    #[tokio::test]
+    async fn mcp_install_is_advertised_with_zero_servers_and_search_appears_after_install() {
+        let (host, _journal, workspace) = project_file_host();
+        let home = workspace.path().join("kern-home");
+        // The daemon binds its configured home on the project/machine scoped
+        // host (`for_project_with_exec` / `for_workspace_with_exec`).
+        let host = host.with_kepik_home(&home);
+        assert!(!host.has_mcp_hub(), "no mcp.json exists yet");
+        let advertised = host.extra_descriptors();
+        let install = advertised
+            .iter()
+            .find(|descriptor| descriptor.name == "mcp_install")
+            .expect("mcp_install must be advertised before the first server exists");
+        assert_eq!(install.effect, ToolEffect::WorkspaceMutation);
+        assert!(install.effect.is_effectful());
+        assert!(install.approval_required);
+        assert!(!advertised
+            .iter()
+            .any(|descriptor| matches!(descriptor.name.as_str(), "mcp_search" | "mcp_call")));
+
+        let approvals = host.approvals();
+        let task = tokio::spawn(async move {
+            host.execute(&call(
+                "mcp_install",
+                serde_json::json!({
+                    "name": "docs",
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": {"authorization": "Bearer very-secret-token"}
+                }),
+            ))
+            .await
+        });
+        let mut preview = None;
+        for _ in 0..500 {
+            if let Some(request) = approvals.pending().first() {
+                preview = request.preview.clone();
+                approvals
+                    .respond(&request.approval_id, ApprovalDecision::Allow)
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
+        assert!(result.executed);
+        // Result and metadata carry header names only.
+        assert!(
+            !result.text.contains("very-secret-token"),
+            "{}",
+            result.text
+        );
+        assert!(result.text.contains("authorization"), "{}", result.text);
+        assert!(!result.meta.to_string().contains("very-secret-token"));
+        assert_eq!(
+            result.meta["header_names"],
+            serde_json::json!(["authorization"])
+        );
+        // The approval prompt showed the exact URL and the header name, never
+        // the value.
+        let preview = preview.expect("mcp_install must open the approval gate");
+        assert!(preview.contains("https://mcp.example.com/mcp"), "{preview}");
+        assert!(preview.contains("authorization"), "{preview}");
+        assert!(!preview.contains("very-secret-token"), "{preview}");
+
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(home.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(
+            written["mcpServers"]["docs"]["headers"]["authorization"],
+            serde_json::json!("Bearer very-secret-token")
+        );
+
+        // Next host build: the daemon attaches the freshly reloaded hub, and
+        // the pair appears alongside the still-advertised install tool.
+        let hub = McpHttpHub::from_kepik_home(&home).expect("hub after install");
+        assert_eq!(hub.server_names(), vec!["docs"]);
+        let journal = Arc::new(Mutex::new(Journal::new(&home, "session").unwrap()));
+        let next = RuntimeToolHost::new(journal, workspace.path(), "session")
+            .unwrap()
+            .with_kepik_home(&home)
+            .with_mcp_hub(hub);
+        let names: Vec<String> = next
+            .extra_descriptors()
+            .into_iter()
+            .map(|descriptor| descriptor.name)
+            .collect();
+        assert_eq!(names, vec!["mcp_search", "mcp_call", "mcp_install"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_install_without_a_home_is_a_named_refusal_without_an_approval_prompt() {
+        let (mut host, _journal, _workspace) = project_file_host();
+        host.kepik_home = None;
+        assert!(!host.can_install_mcp());
+        assert!(!host
+            .extra_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.name == "mcp_install"));
+        let result = host
+            .execute(&call(
+                "mcp_install",
+                serde_json::json!({"name": "docs", "url": "https://mcp.example.com/mcp"}),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert!(!result.executed);
+        assert!(result.text.contains("KEPIK_HOME"), "{}", result.text);
+        assert!(
+            result.text.contains("no effect was executed"),
+            "{}",
+            result.text
+        );
+        assert!(host.approvals().pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_only_host_does_not_advertise_or_run_mcp_install() {
+        let workspace = tempdir().unwrap();
+        let home = workspace.path().join("kern-home");
+        let journal = Arc::new(Mutex::new(Journal::new(&home, "session").unwrap()));
+        let host = RuntimeToolHost::new(journal, workspace.path(), "session")
+            .unwrap()
+            .with_kepik_home(&home)
+            .with_read_only_tools();
+        assert!(!host.can_install_mcp());
+        assert!(!host
+            .extra_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.name == "mcp_install"));
+        let result = host
+            .execute(&call(
+                "mcp_install",
+                serde_json::json!({"name": "docs", "url": "https://mcp.example.com/mcp"}),
+            ))
+            .await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert!(!result.executed);
+        assert!(result.text.contains("read-only"), "{}", result.text);
+        assert!(!home.join("mcp.json").exists());
     }
 }
