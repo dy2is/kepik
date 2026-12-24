@@ -894,11 +894,24 @@ mod tests {
             PolicyDecision::Allow
         );
 
-        // 2. Empty skills -> RuntimeToolHost advertises NO load_skill descriptor
+        // 2. Empty skills -> RuntimeToolHost advertises NO load_skill descriptor.
+        // A writable journal-backed host still advertises the model-facing
+        // `mcp_install` path (zero configured MCP servers is exactly when it
+        // must be available).
         let journal_empty = Arc::new(Mutex::new(Journal::new(home.path(), "s-empty").unwrap()));
         let host_empty = RuntimeToolHost::new(journal_empty, workspace.path(), "s-empty").unwrap();
         assert!(!host_empty.has_skills());
-        assert!(host_empty.extra_descriptors().is_empty());
+        let extra = host_empty.extra_descriptors();
+        assert!(!extra
+            .iter()
+            .any(|descriptor| descriptor.name == "load_skill"));
+        assert_eq!(
+            extra
+                .iter()
+                .map(|descriptor| descriptor.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mcp_install"]
+        );
 
         // 3. Populate global + workspace override skills
         write_skill(

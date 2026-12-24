@@ -6471,11 +6471,13 @@ impl ToolHost for ScopedEffectsToolHost {
         }
         let is_configured_mcp =
             self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
+        let is_configured_mcp_install = self.inner.can_install_mcp() && call.name == "mcp_install";
         let is_configured_skill = self.inner.has_skills() && call.name == "load_skill";
         // `ask` is a read-only interaction the broker owns: it is not an
         // effect, so the staged/project/machine allowlist does not apply.
         let is_configured_ask = self.inner.can_ask() && call.name == "ask";
         if !is_configured_mcp
+            && !is_configured_mcp_install
             && !is_configured_skill
             && !is_configured_ask
             && !self.capabilities.allows(&call.name)
@@ -6503,9 +6505,11 @@ impl ToolHost for ScopedEffectsToolHost {
         }
         let is_configured_mcp =
             self.inner.has_mcp_hub() && matches!(call.name.as_str(), "mcp_search" | "mcp_call");
+        let is_configured_mcp_install = self.inner.can_install_mcp() && call.name == "mcp_install";
         let is_configured_skill = self.inner.has_skills() && call.name == "load_skill";
         let is_configured_ask = self.inner.can_ask() && call.name == "ask";
         if !is_configured_mcp
+            && !is_configured_mcp_install
             && !is_configured_skill
             && !is_configured_ask
             && !self.capabilities.allows(&call.name)
@@ -7454,6 +7458,51 @@ mod effects_host_tests {
         let forwarded =
             ToolHost::mcp_hub(&host).expect("ScopedEffectsToolHost must forward mcp_hub");
         assert_eq!(forwarded.server_names(), hub.server_names());
+    }
+
+    /// Every journal-backed writable scoped host derives `<KEPIK_HOME>` from
+    /// its session path, so `mcp_install` is advertised with zero configured
+    /// servers in both the project and staged postures. The daemon's explicit
+    /// `kepik_home` binding wins on the project/machine host.
+    #[test]
+    fn scoped_hosts_advertise_mcp_install_with_zero_servers() {
+        let state = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let staged_root = tempdir().unwrap();
+        assert!(McpHttpHub::from_kepik_home(state.path()).is_none());
+
+        let project_host = build_scoped_effects_host(
+            &ScopedEffectsRoot::Project(FsTool::new(project.path()).unwrap()),
+            Arc::new(Mutex::new(Journal::new(state.path(), "s_install").unwrap())),
+            "s_install",
+            std::time::Duration::from_secs(30),
+            state.path(),
+            kepik_core::NetworkMode::Isolated,
+        )
+        .unwrap();
+        assert!(ToolHost::mcp_hub(&project_host).is_none());
+        let names: Vec<String> = project_host
+            .extra_descriptors()
+            .into_iter()
+            .map(|descriptor| descriptor.name)
+            .collect();
+        assert!(names.iter().any(|name| name == "mcp_install"), "{names:?}");
+
+        let staged_host = build_scoped_effects_host(
+            &ScopedEffectsRoot::Staged(staged_root.path().to_owned()),
+            Arc::new(Mutex::new(
+                Journal::new(state.path(), "s_install_staged").unwrap(),
+            )),
+            "s_install_staged",
+            std::time::Duration::from_secs(30),
+            state.path(),
+            kepik_core::NetworkMode::Isolated,
+        )
+        .unwrap();
+        assert!(staged_host
+            .extra_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.name == "mcp_install"));
     }
 
     #[tokio::test]
