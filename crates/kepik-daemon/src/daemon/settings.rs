@@ -1132,7 +1132,7 @@ mod tests {
             d.settings_request(&p).await.unwrap()["sessions"][0]["title"],
             "First question"
         );
-        assert_eq!(d.sessions()[0].title, "s_preview");
+        assert_eq!(d.sessions()[0].title, "First question");
         p["cwd"] = json!(root.path());
         assert_eq!(d.settings_request(&p).await.unwrap()["sessions"], json!([]));
         p["cwd"] = json!(cwd.path());

@@ -35,14 +35,18 @@ pub(crate) fn summary_from_journal(
         .last()
         .and_then(|event| event.n())
         .unwrap_or_default();
+    let recorded_title = meta
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && *title != session_id);
     SessionSummary {
         session_id: session_id.into(),
         cwd: meta.get("cwd").and_then(Value::as_str).unwrap_or("").into(),
-        title: meta
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(session_id)
-            .into(),
+        title: recorded_title
+            .map(str::to_owned)
+            .or_else(|| derived_title(journal))
+            .unwrap_or_else(|| session_id.into()),
         model: meta
             .get("model")
             .and_then(Value::as_str)
@@ -53,6 +57,30 @@ pub(crate) fn summary_from_journal(
         running: journal.turn_is_open(),
         last_event_n,
     }
+}
+
+/// A readable session title derived from the first user message.
+///
+/// Older sessions carry no `meta.title`, so `sessions` used to return the raw
+/// session id. A client cannot tell two `s_<hex>` rows apart; the first user
+/// line is the title a person recognises. One line, whitespace collapsed, at
+/// most 72 characters; never a secret (the journal boundary already redacts).
+fn derived_title(journal: &Journal) -> Option<String> {
+    let text = journal.events().iter().find_map(|event| {
+        if event.kind() != Some("user") {
+            return None;
+        }
+        event
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    })?;
+    let first_line = text.lines().next().unwrap_or(text);
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = collapsed.chars().take(72).collect::<String>();
+    let title = title.trim_end();
+    (!title.is_empty()).then(|| title.to_owned())
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
