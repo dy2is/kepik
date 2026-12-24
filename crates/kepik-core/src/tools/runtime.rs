@@ -2001,16 +2001,8 @@ impl RuntimeToolHost {
             Ok(outcome) => {
                 let text = outcome.model_text();
                 let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
-                // Header NAMES only: values may be credentials.
-                result.meta = serde_json::json!({
-                    "server": outcome.name,
-                    "url": outcome.url,
-                    "header_names": outcome.header_names,
-                    "replaced": outcome.replaced,
-                    "server_count": outcome.server_count,
-                    "config": "mcp.json",
-                    "hot_reload": true,
-                });
+                // Header and env NAMES only: values may be credentials.
+                result.meta = outcome.meta();
                 result
             }
             Err(super::mcp_install::InstallFailure::Refused(message)) => {
@@ -5187,6 +5179,84 @@ line-two-v2
             .map(|descriptor| descriptor.name)
             .collect();
         assert_eq!(names, vec!["mcp_search", "mcp_call", "mcp_install"]);
+    }
+
+    /// A stdio install runs through the same approval gate, writes the stdio
+    /// entry, and never echoes an env value in the result, preview or metadata.
+    #[tokio::test]
+    async fn mcp_install_stdio_runs_through_approval_without_echoing_env_values() {
+        let (host, _journal, workspace) = project_file_host();
+        let home = workspace.path().join("kern-home");
+        let host = host.with_kepik_home(&home);
+        let approvals = host.approvals();
+        let task = tokio::spawn(async move {
+            host.execute(&call(
+                "mcp_install",
+                serde_json::json!({
+                    "name": "ddg",
+                    "command": "uvx",
+                    "args": ["duckduckgo-mcp-server"],
+                    "env": {"DDG_API_KEY": "stdio-runtime-secret"},
+                    "network": true
+                }),
+            ))
+            .await
+        });
+        let mut preview = None;
+        for _ in 0..500 {
+            if let Some(request) = approvals.pending().first() {
+                preview = request.preview.clone();
+                approvals
+                    .respond(&request.approval_id, ApprovalDecision::Allow)
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let result = task.await.unwrap();
+        assert_eq!(result.status, ToolStatus::Succeeded, "{}", result.text);
+        assert!(result.executed);
+        assert!(
+            !result.text.contains("stdio-runtime-secret"),
+            "{}",
+            result.text
+        );
+        assert!(result.text.contains("DDG_API_KEY"), "{}", result.text);
+        assert!(result.text.contains("uvx"), "{}", result.text);
+        assert!(!result.meta.to_string().contains("stdio-runtime-secret"));
+        assert_eq!(result.meta["env_names"], serde_json::json!(["DDG_API_KEY"]));
+        assert_eq!(result.meta["transport"], serde_json::json!("stdio"));
+        assert_eq!(result.meta["network"], serde_json::json!(true));
+        // The approval prompt shows the exact command and args, the env name,
+        // and the network grant, never the env value.
+        let preview = preview.expect("mcp_install must open the approval gate");
+        assert!(preview.contains("command: \"uvx\""), "{preview}");
+        assert!(preview.contains("duckduckgo-mcp-server"), "{preview}");
+        assert!(
+            preview.contains("env: DDG_API_KEY (values not shown)"),
+            "{preview}"
+        );
+        assert!(preview.contains("network: true"), "{preview}");
+        assert!(!preview.contains("stdio-runtime-secret"), "{preview}");
+
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(home.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(
+            written["mcpServers"]["ddg"]["type"],
+            serde_json::json!("stdio")
+        );
+        assert_eq!(
+            written["mcpServers"]["ddg"]["command"],
+            serde_json::json!("uvx")
+        );
+        assert_eq!(
+            written["mcpServers"]["ddg"]["env"]["DDG_API_KEY"],
+            serde_json::json!("stdio-runtime-secret")
+        );
+        assert_eq!(
+            written["mcpServers"]["ddg"]["network"],
+            serde_json::json!(true)
+        );
     }
 
     #[tokio::test]
