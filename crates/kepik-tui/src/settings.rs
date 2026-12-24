@@ -257,7 +257,7 @@ impl Settings {
                 ),
                 Row::switch(
                     "Auto steps",
-                    "May cost more. Stops after 120 steps without new evidence.",
+                    "May cost more. Stops after repeated steps without new evidence.",
                     self.steps == 0,
                 ),
                 Row::new(
@@ -892,6 +892,25 @@ mod tests {
             panic!("expected fixed step selection")
         };
         assert_eq!(fixed, json!({"op":"steps","steps":120}));
+    }
+
+    #[test]
+    fn auto_steps_hint_never_names_a_step_count_it_cannot_know() {
+        let mut s = Settings::new(Prefs::default(), "Default".into(), 120, false);
+        key(&mut s, KeyCode::Tab);
+
+        // The engine stops on a run of steps with no new evidence, not at the
+        // turn budget. Naming 120 here conflated the two and disagreed with
+        // the daemon's real idle window (32), so the hint names neither.
+        let hint = &s.rows()[1].hint;
+        assert_eq!(
+            hint,
+            "May cost more. Stops after repeated steps without new evidence."
+        );
+        assert!(!hint.contains("120"));
+
+        let drawn = screen(&s, 80, 24, GlyphTier::UnicodeSafe);
+        assert!(!drawn.contains("120 steps"), "{drawn}");
     }
 
     #[test]

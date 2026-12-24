@@ -913,7 +913,7 @@ impl Desktop {
                 ui,
                 t,
                 if adaptive {
-                    tr("No total step cap. Auto stops after 120 steps without new evidence and may use more credits.")
+                    tr("No total step cap. Auto stops after repeated steps without new evidence and may use more credits.")
                 } else {
                     tr("A step may call several tools. Applies to new turns until the project closes.")
                 },
