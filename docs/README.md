@@ -10,6 +10,7 @@
 | [`STATUS.md`](STATUS.md) | Dated snapshot (last entry 2026-12-16): working capabilities, test counts and open gaps as of that date. |
 | [`DESKTOP.md`](DESKTOP.md) | Desktop setup, product decisions and design review. |
 | [`SETTINGS.md`](SETTINGS.md) | Settings, permissions, providers and account handling in Desktop and the terminal. |
+| [`MCP.md`](MCP.md) | Streamable HTTP MCP servers: `mcp.json`, lazy `mcp_search`/`mcp_call`, `mcp_install` and approval rules. |
 | [`PLANS.md`](PLANS.md) | Subscription connections: connecting plan accounts in Desktop and the terminal. (Expected to be renamed later; linked here under its current name.) |
 | [`REPO-SETUP.md`](REPO-SETUP.md) | Repository setup checklist: the labels and GitHub configuration the issue flow expects, and what is still manual. |
 | [Material 3 Expressive field guide](design/material-3/README.md) | Start here for interface decisions, all ten color schemes, component recipes, worked examples and verification. |

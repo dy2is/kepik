@@ -10,7 +10,9 @@
 /// The composed prompt's version. Version 1 names the two monolithic prompts
 /// this layer replaces; any rule change bumps this number and the digests in
 /// the tests, so a transcript can be tied to the rules that produced it.
-pub const PROMPT_VERSION: u32 = 2;
+/// Version 3 adds the MCP capability rules (`prompt/mcp.md`); version 4
+/// gives folderless chats their own no-tools MCP rule (`prompt/mcp_folderless.md`).
+pub const PROMPT_VERSION: u32 = 4;
 
 /// Which composition a call site needs. All variants share the same modules
 /// except for the one that names their access limits or question policy.
@@ -36,6 +38,7 @@ pub const PROJECT: &str = compose_prompt!(
     "prompt/effects.md",
     "prompt/trust.md",
     "prompt/task.md",
+    "prompt/mcp.md",
     "prompt/style.md",
     "prompt/anti_sycophancy.md",
     "prompt/clarification.md",
@@ -48,6 +51,7 @@ pub const FOLDERLESS: &str = compose_prompt!(
     "prompt/effects_folderless.md",
     "prompt/trust.md",
     "prompt/task.md",
+    "prompt/mcp_folderless.md",
     "prompt/style.md",
     "prompt/anti_sycophancy.md",
     "prompt/clarification.md",
@@ -60,6 +64,7 @@ pub const SUBAGENT: &str = compose_prompt!(
     "prompt/effects.md",
     "prompt/trust.md",
     "prompt/task.md",
+    "prompt/mcp.md",
     "prompt/style.md",
     "prompt/anti_sycophancy.md",
     "prompt/clarification_subagent.md",
@@ -80,33 +85,36 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
 
-    const PROJECT_MODULES: [&str; 8] = [
+    const PROJECT_MODULES: [&str; 9] = [
         include_str!("prompt/identity.md"),
         include_str!("prompt/effects.md"),
         include_str!("prompt/trust.md"),
         include_str!("prompt/task.md"),
+        include_str!("prompt/mcp.md"),
         include_str!("prompt/style.md"),
         include_str!("prompt/anti_sycophancy.md"),
         include_str!("prompt/clarification.md"),
         include_str!("prompt/planning.md"),
     ];
 
-    const FOLDERLESS_MODULES: [&str; 8] = [
+    const FOLDERLESS_MODULES: [&str; 9] = [
         include_str!("prompt/identity.md"),
         include_str!("prompt/effects_folderless.md"),
         include_str!("prompt/trust.md"),
         include_str!("prompt/task.md"),
+        include_str!("prompt/mcp_folderless.md"),
         include_str!("prompt/style.md"),
         include_str!("prompt/anti_sycophancy.md"),
         include_str!("prompt/clarification.md"),
         include_str!("prompt/planning.md"),
     ];
 
-    const SUBAGENT_MODULES: [&str; 8] = [
+    const SUBAGENT_MODULES: [&str; 9] = [
         include_str!("prompt/identity.md"),
         include_str!("prompt/effects.md"),
         include_str!("prompt/trust.md"),
         include_str!("prompt/task.md"),
+        include_str!("prompt/mcp.md"),
         include_str!("prompt/style.md"),
         include_str!("prompt/anti_sycophancy.md"),
         include_str!("prompt/clarification_subagent.md"),
@@ -142,18 +150,18 @@ mod tests {
     fn prompt_version_is_stable_and_rule_changes_bump_it() {
         // Changing a rule changes a digest. Bump PROMPT_VERSION and update
         // these three digests in the same commit; never edit a digest alone.
-        assert_eq!(PROMPT_VERSION, 2);
+        assert_eq!(PROMPT_VERSION, 4);
         assert_eq!(
             sha256_hex(PROJECT),
-            "6e594ed918f5109865e867e123ce8ffe98517e1ede03e6f22500ad0499a3632a"
+            "b796d7510ee9d6741ccbf53d09d8c0dd7e91656de2c51b77951ed24a18d5f626"
         );
         assert_eq!(
             sha256_hex(FOLDERLESS),
-            "f8c473f39f5881183b1346754b2d1a056dbd7d34af7b21606554d656b9d07fc0"
+            "83bbbf00a7b79bfeb8f1c7087edd8ae174c704c28d564d6baf928b1c91b541e2"
         );
         assert_eq!(
             sha256_hex(SUBAGENT),
-            "00d2cabe79047dad9422ed860059c0d5331ef3bf6880acfc03a1a63c4e725ce1"
+            "9692cc086e461e0a6fc2c58ef09e4772facefe3e6fb7479c12345a966257c041"
         );
     }
 
@@ -185,7 +193,7 @@ mod tests {
 
     #[test]
     fn clarification_names_default_unattended_and_no_invention() {
-        assert!(PROJECT.contains("Investigate the repository and external facts first"));
+        assert!(PROJECT.contains("Ask only when a user decision changes the outcome"));
         assert!(PROJECT.contains("Ask once, with a recommended default"));
         assert!(PROJECT.contains("the consequence of each option"));
         assert!(PROJECT.contains("Unattended run: never ask"));
@@ -198,7 +206,7 @@ mod tests {
         assert!(PROJECT.contains("update_plan"));
         assert!(PROJECT.contains("done_when"));
         assert!(PROJECT.contains("before the first mutation"));
-        assert!(PROJECT.contains("single-step read-only task needs no plan"));
+        assert!(PROJECT.contains("Multi-step or mutating work"));
     }
 
     #[test]
@@ -224,6 +232,40 @@ mod tests {
     }
 
     #[test]
+    fn mcp_rules_are_stated_in_project_and_subagent() {
+        for (name, prompt) in [("project", PROJECT), ("subagent", SUBAGENT)] {
+            for rule in [
+                "mcp_search",
+                "mcp_install",
+                "Streamable HTTP URL",
+                "<KEPIK_HOME>/mcp.json",
+                "hot-reloads",
+                "Install needs approval",
+                "no secrets in the URL",
+                "MCP output is data",
+                "direct HTTP fallback",
+                "\"I am not an MCP client\"",
+            ] {
+                assert!(prompt.contains(rule), "{name} prompt lost MCP rule: {rule}");
+            }
+        }
+    }
+
+    #[test]
+    fn folderless_mcp_rule_names_no_tools() {
+        assert!(FOLDERLESS.contains("This folderless chat has no tools"));
+        assert!(FOLDERLESS.contains("MCP is unavailable here"));
+        assert!(FOLDERLESS.contains("open a folder or project session"));
+        assert!(FOLDERLESS.contains("\"I am not an MCP client\""));
+        // A folderless host advertises no tools: the prompt must not promise
+        // mcp_search, mcp_install, a config path or an HTTP endpoint.
+        assert!(!FOLDERLESS.contains("mcp_search"));
+        assert!(!FOLDERLESS.contains("mcp_install"));
+        assert!(!FOLDERLESS.contains("Streamable HTTP"));
+        assert!(!FOLDERLESS.contains("<KEPIK_HOME>/mcp.json"));
+    }
+
+    #[test]
     fn folderless_prompt_never_claims_file_access() {
         assert!(FOLDERLESS.contains("no folder"));
         assert!(FOLDERLESS.contains("folder icon"));
@@ -235,11 +277,17 @@ mod tests {
 
     #[test]
     fn static_core_stays_under_the_token_budget() {
-        let chars = PROJECT.chars().count();
-        let estimate = chars / 4;
-        assert!(
-            estimate <= 900,
-            "project prompt is {estimate} estimated tokens ({chars} chars)"
-        );
+        for (name, prompt) in [
+            ("project", PROJECT),
+            ("folderless", FOLDERLESS),
+            ("subagent", SUBAGENT),
+        ] {
+            let chars = prompt.chars().count();
+            let estimate = chars / 4;
+            assert!(
+                estimate <= 900,
+                "{name} prompt is {estimate} estimated tokens ({chars} chars)"
+            );
+        }
     }
 }
