@@ -1,0 +1,231 @@
+package dev.kepik.mobile
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.kepik.mobile.data.AppSettings
+import dev.kepik.mobile.data.ConnectionState
+import dev.kepik.mobile.data.KepikClient
+import dev.kepik.mobile.data.SettingsStore
+import dev.kepik.mobile.data.ThemeMode
+import dev.kepik.mobile.ui.sessions.PC_SYSTEM_SEED
+import dev.kepik.mobile.ui.sessions.extractConnectionError
+import dev.kepik.mobile.ui.sessions.isPcDynamic
+import dev.kepik.mobile.ui.theme.KepikAccent
+import dev.kepik.mobile.ui.theme.KepikFallbackSeed
+import dev.kepik.mobile.ui.theme.KepikTheme
+import dev.kepik.mobile.service.TurnNotifier
+import dev.kepik.mobile.ui.theme.enableKepikEdgeToEdge
+import dev.kepik.mobile.ui.theme.seedColorScheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+private const val NOTIFICATION_PERMISSION_REQUEST = 4102
+
+class MainActivity : ComponentActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableKepikEdgeToEdge()
+    val app = KepikApp.init(applicationContext)
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+          PackageManager.PERMISSION_GRANTED
+    ) {
+      requestPermissions(
+        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+        NOTIFICATION_PERMISSION_REQUEST,
+      )
+    }
+
+    setContent {
+      val settings by app.settings.collectAsStateWithLifecycle(initialValue = null)
+      val current = settings
+      if (current == null) {
+        KepikTheme {
+          Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+        }
+      } else {
+        AppTheme(current) {
+          KepikRoot(app = app, settings = current)
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun AppTheme(settings: AppSettings, content: @Composable () -> Unit) {
+  val darkTheme = isSystemInDarkTheme()
+  val dynamic =
+    settings.themeMode == ThemeMode.Dynamic ||
+      (settings.themeMode == ThemeMode.Pc && isPcDynamic(settings.seedColor))
+  if (dynamic) {
+    KepikTheme(accent = KepikAccent.System, darkTheme = darkTheme, content = content)
+  } else {
+    val seed =
+      if (settings.seedColor == PC_SYSTEM_SEED) KepikFallbackSeed
+      else Color(settings.seedColor)
+    KepikTheme(
+      colorScheme = seedColorScheme(seed, darkTheme),
+      darkTheme = darkTheme,
+      content = content,
+    )
+  }
+}
+
+/**
+ * Application-scoped singleton: one socket, one settings store, one coroutine scope.
+ *
+ * The singleton survives activity recreation. [init] is idempotent and [start] runs the
+ * first-launch decision once: connect to the saved daemon when the user has paired before,
+ * otherwise stay on onboarding.
+ */
+class KepikApp private constructor(context: Context) {
+  private val appContext = context.applicationContext
+
+  val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+  val settingsStore: SettingsStore = SettingsStore(appContext)
+  val settings: Flow<AppSettings> = settingsStore.settings
+
+  /** Exact cause of the latest transport failure, for the pairing and settings sheets. */
+  val lastError: MutableStateFlow<String?> = MutableStateFlow(null)
+
+  private val preferences =
+    appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+
+  /** True once pairing succeeded; the daemon URL is meaningful from then on. */
+  var onboarded: Boolean
+    get() = preferences.getBoolean(KEY_ONBOARDED, false)
+    private set(value) {
+      preferences.edit().putBoolean(KEY_ONBOARDED, value).apply()
+    }
+
+  val client: KepikClient =
+    KepikClient(
+      scope = scope,
+      logger = { message, error ->
+        Log.w(TAG, message, error)
+        extractConnectionError(message)?.let { lastError.value = it }
+      },
+    )
+
+  private val lastAssistantText = mutableMapOf<String, String>()
+
+  init {
+    TurnNotifier.ensureChannel(appContext)
+    scope.launch {
+      client.state.collect { state ->
+        if (state == ConnectionState.Connected) lastError.value = null
+      }
+    }
+    scope.launch {
+      client.events.collect { event ->
+        when (event.event) {
+          "assistant", "assistant_committed" ->
+            event.text?.let { lastAssistantText[event.session] = it }
+          "turn_end" -> {
+            val current = settingsStore.settings.first()
+            val foreground =
+              ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (TurnNotifier.shouldNotify(current.notifications, foreground, event.event)) {
+              TurnNotifier.notify(
+                appContext,
+                sessionTitle = null,
+                sessionId = event.session,
+                lastAssistantText = lastAssistantText[event.session],
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fun start() {
+    scope.launch {
+      if (!onboarded) return@launch
+      val current = settingsStore.settings.first()
+      lastError.value = null
+      try {
+        client.connect(current.serverUrl)
+      } catch (failure: Exception) {
+        lastError.value = failure.message ?: "Could not reach the daemon."
+      }
+    }
+  }
+
+  suspend fun saveServerUrl(url: String) {
+    settingsStore.update(serverUrl = url)
+    onboarded = true
+  }
+
+  suspend fun setThemeMode(mode: ThemeMode) {
+    settingsStore.update(themeMode = mode)
+  }
+
+  suspend fun setSeedColor(seedColor: Long) {
+    settingsStore.update(seedColor = seedColor)
+  }
+
+  suspend fun applyPcTheme(seedColor: Long) {
+    settingsStore.update(themeMode = ThemeMode.Pc, seedColor = seedColor)
+  }
+
+  suspend fun setNotifications(enabled: Boolean) {
+    settingsStore.update(notifications = enabled)
+  }
+
+  suspend fun reconnect(url: String) {
+    lastError.value = null
+    client.connect(url)
+  }
+
+  fun disconnect() {
+    client.disconnect()
+  }
+
+  companion object {
+    private const val TAG = "KepikApp"
+    private const val PREFERENCES_NAME = "kepik_app"
+    private const val KEY_ONBOARDED = "onboarded"
+
+    @Volatile private var instance: KepikApp? = null
+
+    fun init(context: Context): KepikApp {
+      instance?.let { return it }
+      return synchronized(this) {
+        instance ?: KepikApp(context).also {
+          instance = it
+          it.start()
+        }
+      }
+    }
+
+    val current: KepikApp
+      get() = instance ?: error("KepikApp.init() has not been called")
+  }
+}

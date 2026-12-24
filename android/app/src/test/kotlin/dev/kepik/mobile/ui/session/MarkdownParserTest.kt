@@ -1,0 +1,186 @@
+package dev.kepik.mobile.ui.session
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MarkdownParserTest {
+
+  @Test
+  fun `fenced code with backticks keeps the body literal`() {
+    val blocks =
+      MarkdownParser.parse(
+        """
+        ```kotlin
+        val tick = "`"
+        val fence = "```"
+        ```
+        """
+          .trimIndent()
+      )
+
+    assertEquals(1, blocks.size)
+    val code = blocks.single() as MarkdownBlock.CodeFence
+    assertEquals("kotlin", code.language)
+    assertEquals("val tick = \"`\"\nval fence = \"```\"", code.code)
+  }
+
+  @Test
+  fun `inline code wins over bold inside it`() {
+    val blocks = MarkdownParser.parse("Use `**not bold**` and **bold `code`**.")
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+
+    val code = paragraph.spans.filterIsInstance<InlineSpan.Code>().first()
+    assertEquals("**not bold**", code.text)
+
+    val bold = paragraph.spans.filterIsInstance<InlineSpan.Bold>().single()
+    assertTrue(bold.spans.any { it is InlineSpan.Code && it.text == "code" })
+  }
+
+  @Test
+  fun `unordered list becomes a list block`() {
+    val blocks = MarkdownParser.parse("- one\n- two\n- three")
+
+    val list = blocks.single() as MarkdownBlock.ListBlock
+    assertEquals(false, list.ordered)
+    assertEquals(3, list.items.size)
+    assertEquals("one", (list.items[0].single() as InlineSpan.Plain).text)
+  }
+
+  @Test
+  fun `ordered list keeps its start number`() {
+    val blocks = MarkdownParser.parse("3. three\n4. four")
+
+    val list = blocks.single() as MarkdownBlock.ListBlock
+    assertEquals(true, list.ordered)
+    assertEquals(3, list.startNumber)
+    assertEquals(2, list.items.size)
+  }
+
+  @Test
+  fun `link is parsed with its url`() {
+    val blocks = MarkdownParser.parse("Read [the protocol](https://example.com/protocol) first.")
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+
+    val link = paragraph.spans.filterIsInstance<InlineSpan.Link>().single()
+    assertEquals("https://example.com/protocol", link.url)
+    assertEquals("the protocol", (link.spans.single() as InlineSpan.Plain).text)
+  }
+
+  @Test
+  fun `malformed fence does not crash and keeps the tail as code`() {
+    val blocks = MarkdownParser.parse("```\nunclosed **code**\nstill code")
+
+    val code = blocks.single() as MarkdownBlock.CodeFence
+    assertEquals("unclosed **code**\nstill code", code.code)
+  }
+
+  @Test
+  fun `heading levels are preserved`() {
+    val blocks = MarkdownParser.parse("## Release notes")
+
+    val heading = blocks.single() as MarkdownBlock.Heading
+    assertEquals(2, heading.level)
+    assertEquals("Release notes", (heading.spans.single() as InlineSpan.Plain).text)
+  }
+
+  @Test
+  fun `snake case underscores are not italic`() {
+    val blocks = MarkdownParser.parse("call `snake_case_name` here")
+
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+    assertTrue(paragraph.spans.none { it is InlineSpan.Italic })
+  }
+
+  @Test
+  fun `paragraph joins soft line breaks`() {
+    val blocks = MarkdownParser.parse("first line\nsecond line")
+
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+    assertEquals("first line second line", (paragraph.spans.single() as InlineSpan.Plain).text)
+  }
+
+  @Test
+  fun `empty source is an empty block list`() {
+    assertTrue(MarkdownParser.parse("").isEmpty())
+    assertTrue(MarkdownParser.parse("   \n\n").isEmpty())
+  }
+
+  @Test
+  fun `tilde fence is supported`() {
+    val blocks = MarkdownParser.parse("~~~\ncode\n~~~")
+
+    val code = blocks.single() as MarkdownBlock.CodeFence
+    assertEquals("code", code.code)
+  }
+
+  @Test
+  fun `unmatched emphasis stays literal`() {
+    val blocks = MarkdownParser.parse("a ** b and * c")
+
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+    assertTrue(paragraph.spans.none { it is InlineSpan.Bold || it is InlineSpan.Italic })
+    val text = paragraph.spans.filterIsInstance<InlineSpan.Plain>().joinToString("") { it.text }
+    assertEquals("a ** b and * c", text)
+  }
+
+  @Test
+  fun `table becomes a structured table block`() {
+    val blocks =
+      MarkdownParser.parse(
+        """
+        | browser | outcome |
+        |---|---|
+        | without extension | 18.1 s |
+        | with extension | never completes |
+        """
+          .trimIndent()
+      )
+
+    val table = blocks.single() as MarkdownBlock.Table
+    assertEquals(2, table.headers.size)
+    assertEquals(2, table.rows.size)
+    assertEquals("browser", (table.headers[0].single() as InlineSpan.Plain).text)
+    assertEquals("18.1 s", (table.rows[0][1].single() as InlineSpan.Plain).text)
+  }
+
+  @Test
+  fun `system tokens are stripped into inline code`() {
+    val blocks = MarkdownParser.parse("The stream emitted <system_token> here.")
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+
+    val code = paragraph.spans.filterIsInstance<InlineSpan.Code>().single()
+    assertEquals("system_token", code.text)
+    val literal =
+      paragraph.spans.filterIsInstance<InlineSpan.Plain>().joinToString("") { it.text }
+    assertTrue(!literal.contains("<system_token>"))
+  }
+
+  @Test
+  fun `control tokens inside inline code are stripped`() {
+    val blocks = MarkdownParser.parse("`Bearer <system_token>`")
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+    val code = paragraph.spans.filterIsInstance<InlineSpan.Code>().single()
+
+    assertEquals("Bearer system_token", code.text)
+    assertEquals("Bearer system_token", sanitizeControlTokens("Bearer <system_token>"))
+  }
+
+  @Test
+  fun `a pipe paragraph without a separator stays literal`() {
+    val blocks = MarkdownParser.parse("a | b\nnot a table")
+
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+    val text = paragraph.spans.filterIsInstance<InlineSpan.Plain>().joinToString("") { it.text }
+    assertTrue(text.contains("a | b"))
+  }
+
+  @Test
+  fun `single asterisks are italic`() {
+    val blocks = MarkdownParser.parse("an *emphasized* word")
+
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+    val italic = paragraph.spans.filterIsInstance<InlineSpan.Italic>().single()
+    assertEquals("emphasized", (italic.spans.single() as InlineSpan.Plain).text)
+  }
+}
