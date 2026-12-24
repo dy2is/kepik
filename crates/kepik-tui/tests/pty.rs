@@ -557,7 +557,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                         .send(Message::Text(
                             json!({"event": "text", "session": "pty-acceptance",
                                 "text": "startupstream"})
-                            .to_string(),
+                            .to_string().into(),
                         ))
                         .await
                         .map_err(|error| error.to_string())?;
@@ -720,7 +720,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                 socket
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id, "result": result})
-                            .to_string(),
+                            .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -757,7 +757,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                 };
                 if let Some(event) = event {
                     socket
-                        .send(Message::Text(event.to_string()))
+                        .send(Message::Text(event.to_string().into()))
                         .await
                         .map_err(|error| error.to_string())?;
                 }
@@ -784,7 +784,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     };
                     for frame in frames {
                         socket
-                            .send(Message::Text(frame.to_string()))
+                            .send(Message::Text(frame.to_string().into()))
                             .await
                             .map_err(|error| error.to_string())?;
                     }
@@ -805,7 +805,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                         socket
                             .send(Message::Text(
                                 live_frame(3, "text", json!({"text": STOP_KEYS_BARRIER_TEXT}))
-                                    .to_string(),
+                                    .to_string().into(),
                             ))
                             .await
                             .map_err(|error| error.to_string())?;
@@ -827,7 +827,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                             tokio::time::sleep(LIVE_FRAME_PACE).await;
                         }
                         socket
-                            .send(Message::Text(frame.to_string()))
+                            .send(Message::Text(frame.to_string().into()))
                             .await
                             .map_err(|error| error.to_string())?;
                     }
@@ -841,7 +841,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                             tokio::time::sleep(LIVE_FRAME_PACE).await;
                         }
                         socket
-                            .send(Message::Text(frame.to_string()))
+                            .send(Message::Text(frame.to_string().into()))
                             .await
                             .map_err(|error| error.to_string())?;
                     }
@@ -893,7 +893,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                                 tokio::time::sleep(LIVE_FRAME_PACE).await;
                             }
                             socket
-                                .send(Message::Text(frame.to_string()))
+                                .send(Message::Text(frame.to_string().into()))
                                 .await
                                 .map_err(|error| error.to_string())?;
                         }
@@ -921,7 +921,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                             tokio::time::sleep(LIVE_FRAME_PACE).await;
                         }
                         socket
-                            .send(Message::Text(frame.to_string()))
+                            .send(Message::Text(frame.to_string().into()))
                             .await
                             .map_err(|error| error.to_string())?;
                     }
@@ -964,7 +964,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                                 "model": "test-model", "view_only": false, "owner": null,
                                 "queue": [], "replay": [], "live_tail": []
                             }})
-                            .to_string(),
+                            .to_string().into(),
                         ))
                         .await
                         .map_err(|error| error.to_string())?;
@@ -975,7 +975,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     replacement
                         .send(Message::Text(
                             live_frame(4, "turn_end", json!({"reason": "done", "status": "done"}))
-                                .to_string(),
+                                .to_string().into(),
                         ))
                         .await
                         .map_err(|error| error.to_string())?;
@@ -998,7 +998,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                         .send(Message::Text(
                             json!({"req_id": request_id, "id": request_id,
                                 "result": {"detached": "pty-acceptance"}})
-                            .to_string(),
+                            .to_string().into(),
                         ))
                         .await
                         .map_err(|error| error.to_string())?;
@@ -1024,7 +1024,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     json!({"event": "turn_end", "session": "pty-acceptance"}),
                 ] {
                     socket
-                        .send(Message::Text(event.to_string()))
+                        .send(Message::Text(event.to_string().into()))
                         .await
                         .map_err(|error| error.to_string())?;
                 }
@@ -1045,7 +1045,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1087,7 +1087,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                             "tool_receipts": 0, "token_estimate": 42,
                             "authoritative": false, "reason": "bounded fixture context"
                         }})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1111,7 +1111,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                            .to_string(),
+                            .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1147,7 +1147,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                             "models": [{"id": "fixture-model", "provider": "fixture-secret"}],
                             "source": "bounded-pty-fixture"
                         }})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1169,7 +1169,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                            .to_string(),
+                            .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1197,7 +1197,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                            .to_string(),
+                            .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1235,7 +1235,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "error": {"code": "invalid", "message": "too_late"}})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1259,7 +1259,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                            .to_string(),
+                            .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1289,7 +1289,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                            .to_string(),
+                            .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1327,7 +1327,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                            .to_string(),
+                            .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1379,7 +1379,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"event": "error", "error": "fixture refusal",
                             "req_id": request_id, "id": request_id})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1403,7 +1403,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1475,7 +1475,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                             "model": "test-model", "view_only": false,
                             "owner": null, "queue": [], "replay": [], "live_tail": []
                         }})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;
@@ -1503,7 +1503,7 @@ fn fixture(mode: FixtureMode) -> Fixture {
                     .send(Message::Text(
                         json!({"req_id": request_id, "id": request_id,
                             "result": {"detached": "pty-acceptance"}})
-                        .to_string(),
+                        .to_string().into(),
                     ))
                     .await
                     .map_err(|error| error.to_string())?;

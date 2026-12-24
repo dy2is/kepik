@@ -915,7 +915,7 @@ async fn stream_delta_to_render_wake_latency_is_under_50ms_p95() {
                 "payload": {"turn_id": "t1"}
             }
         });
-        ws.send(Message::Text(turn_start.to_string()))
+        ws.send(Message::Text(turn_start.to_string().into()))
             .await
             .unwrap();
         while let Some(index) = trigger_rx.recv().await {
@@ -933,7 +933,9 @@ async fn stream_delta_to_render_wake_latency_is_under_50ms_p95() {
                 }
             });
             let sent_at = Instant::now();
-            ws.send(Message::Text(delta.to_string())).await.unwrap();
+            ws.send(Message::Text(delta.to_string().into()))
+                .await
+                .unwrap();
             let _ = sent_tx.send(sent_at).await;
         }
     });

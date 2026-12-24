@@ -21,7 +21,10 @@ async fn receive_request(socket: &mut WebSocketStream<TcpStream>) -> RpcRequest 
 }
 
 async fn send_json(socket: &mut WebSocketStream<TcpStream>, value: Value) {
-    socket.send(Message::Text(value.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

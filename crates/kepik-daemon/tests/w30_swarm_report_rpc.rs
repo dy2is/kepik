@@ -129,7 +129,9 @@ async fn rpc(socket: &mut Socket, method: &str, params: Value) -> RpcResponse {
     timeout(DEADLINE, async {
         socket
             .send(Message::Text(
-                serde_json::to_string(&RpcRequest::new(method, method, params)).unwrap(),
+                serde_json::to_string(&RpcRequest::new(method, method, params))
+                    .unwrap()
+                    .into(),
             ))
             .await
             .unwrap();

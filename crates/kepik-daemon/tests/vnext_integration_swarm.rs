@@ -71,8 +71,9 @@ impl Socket {
         let request = RpcRequest::new(method, method, params);
         timeout_at(
             deadline,
-            self.stream
-                .send(Message::Text(serde_json::to_string(&request).unwrap())),
+            self.stream.send(Message::Text(
+                serde_json::to_string(&request).unwrap().into(),
+            )),
         )
         .await
         .expect("RPC send timed out")

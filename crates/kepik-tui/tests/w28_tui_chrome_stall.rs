@@ -346,7 +346,7 @@ impl Tui {
 
 async fn send(socket: &mut Socket, message: Value) {
     socket
-        .send(Message::Text(message.to_string()))
+        .send(Message::Text(message.to_string().into()))
         .await
         .unwrap();
 }

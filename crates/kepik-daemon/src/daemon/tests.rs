@@ -341,11 +341,11 @@ fn assistant_committed_wire_event_uses_compatible_name_and_turn_id() {
 async fn full_connection_outbox_returns_a_deadline_instead_of_waiting_forever() {
     let (tx, rx) = mpsc::channel(CONNECTION_OUTBOX_CAPACITY);
     for _ in 0..CONNECTION_OUTBOX_CAPACITY {
-        tx.send(Message::Ping(Vec::new())).await.unwrap();
+        tx.send(Message::Ping(Vec::new().into())).await.unwrap();
     }
     let result = enqueue_socket_message_with_timeout(
         &tx,
-        Message::Ping(Vec::new()),
+        Message::Ping(Vec::new().into()),
         Duration::from_millis(1),
     )
     .await;
@@ -1974,7 +1974,9 @@ async fn websocket_keeps_rpc_and_unsolicited_event_frames_ordered() {
     let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
     let request = RpcRequest::new("rpc-1", "ping", json!({}));
     socket
-        .send(Message::Text(serde_json::to_string(&request).unwrap()))
+        .send(Message::Text(
+            serde_json::to_string(&request).unwrap().into(),
+        ))
         .await
         .unwrap();
     let response = socket.next().await.unwrap().unwrap();
@@ -1990,7 +1992,8 @@ async fn websocket_keeps_rpc_and_unsolicited_event_frames_ordered() {
                 "attach",
                 json!({"session_id":session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2510,7 +2513,8 @@ async fn websocket_interrupt_replies_before_turn_end_push() {
                 "attach",
                 json!({"session_id": session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2523,7 +2527,8 @@ async fn websocket_interrupt_replies_before_turn_end_push() {
                 "interrupt",
                 json!({"session_id": session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2838,7 +2843,8 @@ async fn reconnect_attach_after_interrupt_does_not_push_duplicate_terminal() {
                 "attach",
                 json!({"session_id": session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2898,7 +2904,8 @@ async fn reconnect_cursor_from_replay_turn_end_does_not_replay_again() {
                 "attach",
                 json!({"session_id": session_id.clone()}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2923,7 +2930,8 @@ async fn reconnect_cursor_from_replay_turn_end_does_not_replay_again() {
                 "attach",
                 json!({"session_id": session_id, "since_event_n": turn_end_n}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -2974,7 +2982,8 @@ async fn replay_rpc_streams_events_and_sends_result_last() {
                 "replay",
                 json!({"session_id": session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -3065,7 +3074,8 @@ async fn replay_rpc_since_cursor_is_ordered_and_exclusive() {
                 "replay",
                 json!({"session_id": session_id, "since_event_n": since}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -3169,7 +3179,9 @@ async fn replay_socket_acknowledges_only_the_accepted_snapshot() {
             json!({"session_id": SESSION, "since_event_n": since}),
         );
         client
-            .send(Message::Text(serde_json::to_string(&request).unwrap()))
+            .send(Message::Text(
+                serde_json::to_string(&request).unwrap().into(),
+            ))
             .await
             .unwrap();
 
@@ -3298,7 +3310,9 @@ async fn replay_dispatch_refusal_does_not_emit_or_switch_membership() {
     for (req_id, method, params, expected) in cases {
         let request = RpcRequest::new(req_id, method, params);
         client
-            .send(Message::Text(serde_json::to_string(&request).unwrap()))
+            .send(Message::Text(
+                serde_json::to_string(&request).unwrap().into(),
+            ))
             .await
             .unwrap();
         let raw = tokio::time::timeout(Duration::from_secs(2), client.next())
@@ -3551,7 +3565,8 @@ async fn replay_rpc_invalid_session_returns_replay_error_response() {
                 "replay",
                 json!({"session_id": "does-not-exist"}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -3883,7 +3898,8 @@ async fn model_change_is_broadcast_to_an_already_attached_client() {
                 "attach",
                 json!({"session_id":session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -4286,7 +4302,8 @@ async fn attached_socket_receives_queue_state_after_attach_result() {
                 "attach",
                 json!({"session_id": session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -4329,7 +4346,8 @@ async fn websocket_membership_keeps_other_client_on_detach_and_cleans_disconnect
                     "attach",
                     json!({"session_id": session_id}),
                 ))
-                .unwrap(),
+                .unwrap()
+                .into(),
             ))
             .await
             .unwrap();
@@ -4345,7 +4363,8 @@ async fn websocket_membership_keeps_other_client_on_detach_and_cleans_disconnect
                 "detach",
                 json!({"session_id": session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -4397,7 +4416,8 @@ async fn websocket_attach_switch_and_detach_change_live_fanout_membership() {
                     "attach",
                     json!({"session_id":session_id}),
                 ))
-                .unwrap(),
+                .unwrap()
+                .into(),
             ))
             .await
             .unwrap();
@@ -4446,7 +4466,8 @@ async fn websocket_attach_switch_and_detach_change_live_fanout_membership() {
                 "detach",
                 json!({"session_id":session_b}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -5021,7 +5042,8 @@ async fn cancel_pending_drops_the_parked_provider_lookup_before_its_deadline() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(daemon.serve_listener(listener));
     let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
-    let frame = |request: RpcRequest| Message::Text(serde_json::to_string(&request).unwrap());
+    let frame =
+        |request: RpcRequest| Message::Text(serde_json::to_string(&request).unwrap().into());
     socket
         .send(frame(RpcRequest::new(1, "models", json!({}))))
         .await
@@ -5080,7 +5102,8 @@ async fn pending_models_request_does_not_block_other_requests_on_the_same_socket
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(daemon.serve_listener(listener));
     let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
-    let frame = |request: RpcRequest| Message::Text(serde_json::to_string(&request).unwrap());
+    let frame =
+        |request: RpcRequest| Message::Text(serde_json::to_string(&request).unwrap().into());
 
     socket
         .send(frame(RpcRequest::new("models-1", "models", json!({}))))
@@ -7433,7 +7456,9 @@ where
 {
     socket
         .send(Message::Text(
-            serde_json::to_string(&RpcRequest::new(id, method, params)).unwrap(),
+            serde_json::to_string(&RpcRequest::new(id, method, params))
+                .unwrap()
+                .into(),
         ))
         .await
         .unwrap();
@@ -8121,7 +8146,8 @@ async fn broadcast_lag_sends_session_scoped_resync_marker_and_closes_for_replay(
                 "attach",
                 json!({"session_id": session_id}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();
@@ -8562,7 +8588,9 @@ async fn invalid_rpc_error_is_correlated_and_uses_response_shape() {
 
     socket
         .send(Message::Text(
-            json!({"req_id":"invalid-1", "params": {"ignored": true}}).to_string(),
+            json!({"req_id":"invalid-1", "params": {"ignored": true}})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -8599,7 +8627,7 @@ async fn slow_connection_outbox_preserves_accepted_frame_order() {
     for index in 0..CONNECTION_OUTBOX_CAPACITY {
         enqueue_socket_message_with_timeout(
             &tx,
-            Message::Text(format!("accepted-{index}")),
+            Message::Text(format!("accepted-{index}").into()),
             Duration::from_secs(1),
         )
         .await
@@ -8629,7 +8657,7 @@ async fn slow_connection_outbox_preserves_accepted_frame_order() {
         assert_eq!(frame, &format!("accepted-{index}"));
     }
     assert_eq!(
-        frames.last().map(String::as_str),
+        frames.last().map(|frame| frame.as_str()),
         Some("accepted-after-backpressure")
     );
 }
@@ -8755,7 +8783,8 @@ async fn models_requests_are_bounded_per_connection() {
                     "models",
                     json!({}),
                 ))
-                .unwrap(),
+                .unwrap()
+                .into(),
             ))
             .await
             .unwrap();
@@ -8780,7 +8809,8 @@ async fn models_requests_are_bounded_per_connection() {
     socket
         .send(Message::Text(
             serde_json::to_string(&RpcRequest::new("models-overflow", "models", json!({})))
-                .unwrap(),
+                .unwrap()
+                .into(),
         ))
         .await
         .unwrap();
@@ -8800,7 +8830,8 @@ async fn models_requests_are_bounded_per_connection() {
                 "settings",
                 json!({"op":"library"}),
             ))
-            .unwrap(),
+            .unwrap()
+            .into(),
         ))
         .await
         .unwrap();

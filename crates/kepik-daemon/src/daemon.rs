@@ -38,7 +38,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::{
     accept_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::{protocol::WebSocketConfig, Bytes, Message},
     WebSocketStream,
 };
 
@@ -2705,11 +2705,14 @@ impl Daemon {
     async fn connection(self: Arc<Self>, stream: TcpStream) -> io::Result<()> {
         let socket = accept_async_with_config(
             stream,
-            Some(WebSocketConfig {
-                max_message_size: Some(MAX_WEBSOCKET_MESSAGE_BYTES),
-                max_frame_size: Some(MAX_WEBSOCKET_MESSAGE_BYTES),
-                ..WebSocketConfig::default()
-            }),
+            // `WebSocketConfig` is `#[non_exhaustive]` since tungstenite 0.26:
+            // build from `default()` so every untouched field keeps its
+            // upstream default, exactly as the previous struct-update literal.
+            Some(
+                WebSocketConfig::default()
+                    .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+                    .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES)),
+            ),
         )
         .await
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -2813,7 +2816,7 @@ impl Daemon {
                                     let response = Self::invalid_request_response(&text, &error);
                                     let frame = serde_json::to_string(&ServerFrame::response(response))
                                         .map_err(|error| io::Error::other(error.to_string()))?;
-                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                     continue;
                                 }
                             };
@@ -2821,7 +2824,7 @@ impl Daemon {
                             if let Some(response) = self.refuse_preview_rpc(&request) {
                                 let frame = serde_json::to_string(&ServerFrame::response(response))
                                     .map_err(|error| io::Error::other(error.to_string()))?;
-                                enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                 continue;
                             }
                             let request_method = request.method.clone();
@@ -2842,7 +2845,7 @@ impl Daemon {
                                     }
                                     let reply = RpcResponse::ok(&request, json!({}));
                                     let frame = serde_json::to_string(&ServerFrame::response(reply)).map_err(io::Error::other)?;
-                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                     continue;
                                 }
                                 let (requests, limit, code, message) =
@@ -2860,7 +2863,7 @@ impl Daemon {
                                     let response = RpcResponse::failure(&request, code, message);
                                     let frame = serde_json::to_string(&ServerFrame::response(response))
                                         .map_err(|error| io::Error::other(error.to_string()))?;
-                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                     continue;
                                 }
                                 let daemon = self.clone();
@@ -2892,7 +2895,7 @@ impl Daemon {
                                     if let Ok(frame) = serde_json::to_string(&ServerFrame::response(response)) {
                                         // A closed or stalled client is handled
                                         // by the main loop and writer.
-                                        let _ = enqueue_socket_message(&outgoing, Message::Text(frame)).await;
+                                        let _ = enqueue_socket_message(&outgoing, Message::Text(frame.into())).await;
                                     }
                                 });
                                 continue;
@@ -2926,7 +2929,7 @@ impl Daemon {
                                     let response = RpcResponse::failure(&request, NOT_ATTACHED_CODE, message);
                                     let frame = serde_json::to_string(&ServerFrame::response(response))
                                         .map_err(|error| io::Error::other(error.to_string()))?;
-                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                     continue;
                                 }
                             }
@@ -2951,7 +2954,7 @@ impl Daemon {
                                 };
                                 let frame = serde_json::to_string(&ServerFrame::response(response))
                                     .map_err(|error| io::Error::other(error.to_string()))?;
-                                enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                 continue;
                             }
 
@@ -3025,13 +3028,13 @@ impl Daemon {
                                 for event in batch.events {
                                     let frame = serde_json::to_string(&ServerFrame::Event { event })
                                         .map_err(|error| io::Error::other(error.to_string()))?;
-                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                 }
                             }
 
                             let frame = serde_json::to_string(&ServerFrame::response(response))
                                 .map_err(|error| io::Error::other(error.to_string()))?;
-                            enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                            enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                             if let Some(queue) = attach_queue.filter(|queue| !queue.is_empty()) {
                                 let session = attached_session
                                     .as_deref()
@@ -3052,13 +3055,13 @@ impl Daemon {
                                     event: queue_event,
                                 })
                                 .map_err(|error| io::Error::other(error.to_string()))?;
-                                enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                             }
                             if attach_barrier && attached_session.is_some() {
                                 for event in buffered_events.drain(..) {
                                     let frame = serde_json::to_string(&ServerFrame::Event { event })
                                         .map_err(|error| io::Error::other(error.to_string()))?;
-                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                                    enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                                 }
                                 attach_barrier = false;
                             }
@@ -3094,7 +3097,7 @@ impl Daemon {
                             }
                             let frame = serde_json::to_string(&ServerFrame::Event { event })
                                 .map_err(|error| io::Error::other(error.to_string()))?;
-                            enqueue_socket_message(&outgoing_tx, Message::Text(frame)).await?;
+                            enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
                         }
                         Err(broadcast::error::RecvError::Lagged(dropped)) => {
                             // This socket lagged the live broadcast and lost
@@ -3124,7 +3127,7 @@ impl Daemon {
                                 // full outbox. Failure still ends in a close.
                                 let _ = enqueue_socket_message_with_timeout(
                                     &outgoing_tx,
-                                    Message::Text(frame),
+                                    Message::Text(frame.into()),
                                     RESYNC_MARKER_DEADLINE,
                                 )
                                 .await;
@@ -3136,7 +3139,7 @@ impl Daemon {
                 }
                 _ = heartbeat.tick() => {
                     thread_root = None;
-                    enqueue_socket_message(&outgoing_tx, Message::Ping(Vec::new())).await?;
+                    enqueue_socket_message(&outgoing_tx, Message::Ping(Bytes::new())).await?;
                 }
                 Some(_) = model_requests.join_next(), if !model_requests.is_empty() => {}
                 Some(_) = library_requests.join_next(), if !library_requests.is_empty() => {}
