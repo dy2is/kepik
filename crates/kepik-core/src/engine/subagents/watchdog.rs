@@ -4,9 +4,16 @@
 //! `_wd_guarded` and the `run_subagent` race.
 //!
 //! Contract, unchanged from the frozen oracle:
-//! - A stall fires ONLY after `KEPIK_SUBAGENT_STALL_S` (default 240) with no
-//!   observable progress (streamed text/thinking/tool-label or a live-request
-//!   count delta) — active work resets the clock.
+//! - A stall fires ONLY after the stall window with no observable progress
+//!   (streamed text/thinking/tool-label or a live-request count delta) —
+//!   active work resets the clock. The window is `KEPIK_SUBAGENT_STALL_S`
+//!   when set, else [`DEFAULT_STALL_WINDOW_S`]; an override must be a finite
+//!   number of seconds inside [`MIN_STALL_WINDOW_S`]..=[`MAX_STALL_WINDOW_S`]
+//!   and a malformed value is REFUSED, never silently replaced by the default.
+//!   The live executor does not yet drive this watchdog (no stall poller is
+//!   wired in `subagent_exec.rs`), so today the knob changes the state machine
+//!   and its tests, not a running child. `from_env` is the constructor the
+//!   executor must call once the poller lands.
 //! - Queue time is NOT idle time: while the child waits for a permit, every
 //!   poll refreshes the progress stamp, and the wall-clock budget deadline is
 //!   stamped at permit ACQUISITION, never at spawn (h127 C1).
@@ -26,8 +33,84 @@ use super::{
     STEP_SALVAGE,
 };
 
-/// Default stall window (`KEPIK_SUBAGENT_STALL_S`).
+/// Default stall window, used when `KEPIK_SUBAGENT_STALL_S` is unset.
 pub(crate) const DEFAULT_STALL_WINDOW_S: f64 = 240.0;
+
+/// The environment knob that overrides the stall window.
+pub(crate) const STALL_WINDOW_ENV: &str = "KEPIK_SUBAGENT_STALL_S";
+
+/// Smallest accepted override. A zero or negative window would kill the child
+/// on its first poll, so it is a configuration error, not a shortcut.
+pub(crate) const MIN_STALL_WINDOW_S: f64 = 1.0;
+
+/// Largest accepted override (one day). Beyond this the window no longer
+/// guards against a hang; it silently permits one.
+pub(crate) const MAX_STALL_WINDOW_S: f64 = 86_400.0;
+
+/// Why a configured stall window was refused.
+///
+/// A refusal is an ERROR the caller must surface: replacing a malformed value
+/// with the default would hide an operator typo behind a four-minute hang.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StallWindowRefusal {
+    /// `env::var` would report this as unset and select the default.
+    NotUnicode,
+    Empty,
+    NotANumber,
+    OutOfBounds,
+}
+
+impl std::fmt::Display for StallWindowRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotUnicode => write!(f, "{STALL_WINDOW_ENV} must be valid UTF-8"),
+            Self::Empty => write!(f, "{STALL_WINDOW_ENV} must not be empty"),
+            Self::NotANumber => write!(f, "{STALL_WINDOW_ENV} must be a number of seconds"),
+            Self::OutOfBounds => write!(
+                f,
+                "{STALL_WINDOW_ENV} must be within {MIN_STALL_WINDOW_S}..={MAX_STALL_WINDOW_S} seconds"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StallWindowRefusal {}
+
+/// Resolve the stall window from a raw `KEPIK_SUBAGENT_STALL_S` value.
+///
+/// `None` (unset) selects [`DEFAULT_STALL_WINDOW_S`]. A present value must
+/// parse as a finite number of seconds inside
+/// [`MIN_STALL_WINDOW_S`]..=[`MAX_STALL_WINDOW_S`]; everything else is
+/// refused so the caller can fail closed instead of running with a window the
+/// operator never asked for.
+pub(crate) fn parse_stall_window(raw: Option<&str>) -> Result<f64, StallWindowRefusal> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_STALL_WINDOW_S);
+    };
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(StallWindowRefusal::Empty);
+    }
+    let seconds: f64 = text.parse().map_err(|_| StallWindowRefusal::NotANumber)?;
+    if !seconds.is_finite() || !(MIN_STALL_WINDOW_S..=MAX_STALL_WINDOW_S).contains(&seconds) {
+        return Err(StallWindowRefusal::OutOfBounds);
+    }
+    Ok(seconds)
+}
+
+/// Read [`STALL_WINDOW_ENV`] from the process environment.
+///
+/// A non-Unicode value is refused too: `env::var` maps it to `None`, which
+/// would silently select the default.
+pub(crate) fn stall_window_from_env() -> Result<f64, StallWindowRefusal> {
+    match std::env::var_os(STALL_WINDOW_ENV) {
+        None => Ok(DEFAULT_STALL_WINDOW_S),
+        Some(value) => match value.to_str() {
+            Some(text) => parse_stall_window(Some(text)),
+            None => Err(StallWindowRefusal::NotUnicode),
+        },
+    }
+}
 
 /// The h194-m mark that the watchdog is driving the shutdown, so the dying
 /// body's own cancelled-handler stays SILENT and the outer kill path owns
@@ -94,14 +177,16 @@ pub(crate) struct WatchdogState {
 }
 
 impl WatchdogState {
-    pub(crate) fn at(now: f64) -> Self {
-        Self {
-            last_progress: now,
-            window_s: DEFAULT_STALL_WINDOW_S,
-        }
+    /// Construct from the process environment: the constructor every runner
+    /// must use so `KEPIK_SUBAGENT_STALL_S` actually applies.
+    ///
+    /// A malformed or out-of-range value is REFUSED (fail closed) instead of
+    /// falling back to the default window.
+    pub(crate) fn from_env(now: f64) -> Result<Self, StallWindowRefusal> {
+        Ok(Self::with_window(now, stall_window_from_env()?))
     }
 
-    /// Explicit stall window (the `KEPIK_SUBAGENT_STALL_S` env override).
+    /// Explicit stall window (an injected value, or a validated env override).
     pub(crate) fn with_window(now: f64, window_s: f64) -> Self {
         Self {
             last_progress: now,
