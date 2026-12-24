@@ -128,7 +128,12 @@ async fn capture_request(socket: TcpStream) -> (TcpStream, Value) {
         }
     }
     let length = content_length.unwrap();
-    assert!(length <= 4096);
+    // The composed system prompt is part of the request body now; 4 KiB was
+    // sized for the old prompt and truncates a legitimate request.
+    assert!(
+        length <= 16_384,
+        "unexpectedly large fixture request: {length}"
+    );
     let mut body = vec![0; length];
     request.read_exact(&mut body).await.unwrap();
     assert!(request.buffer().is_empty(), "unexpected pipelined data");

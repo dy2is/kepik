@@ -27,6 +27,21 @@ struct AdmittedCatalog {
     ids: Vec<String>,
 }
 
+/// The conversation rows of an OpenAI Responses request, without the composed
+/// system prompt. The prompt itself is asserted in `quality::prompt`; these
+/// fixtures pin continuity, not the prompt text.
+fn conversation_input(body: &Value) -> Value {
+    Value::Array(
+        body["input"]
+            .as_array()
+            .expect("Responses input is an array")
+            .iter()
+            .filter(|item| item["role"].as_str() != Some("system"))
+            .cloned()
+            .collect(),
+    )
+}
+
 pub(super) const SESSION_REFUSED: &str = "session is not admitted for this preview account";
 const MODEL_REFUSED: &str = "select an exact model from this preview account's catalog";
 const CATALOG_UNAVAILABLE: &str = "this preview account's catalog is unavailable; refresh models";
@@ -451,9 +466,12 @@ async fn native_responses_fixture_lists_models_and_streams_two_plain_turns_over_
     let (listener, first, second) = provider.await.unwrap();
     let message =
         |role, text| json!({"role": role, "content": [{"type": "input_text", "text": text}]});
-    assert_eq!(first["input"], json!([message("user", FIRST_PROMPT)]));
     assert_eq!(
-        second["input"],
+        conversation_input(&first),
+        json!([message("user", FIRST_PROMPT)])
+    );
+    assert_eq!(
+        conversation_input(&second),
         json!([
             message("user", FIRST_PROMPT),
             message("assistant", FIRST_REPLY),
@@ -695,16 +713,22 @@ async fn native_responses_preview_keeps_same_route_and_model_bound_to_separate_a
         let (listener, a_first, a_second, b_first) = provider.await.unwrap();
         let message =
             |role, text| json!({"role": role, "content": [{"type": "input_text", "text": text}]});
-        assert_eq!(a_first["input"], json!([message("user", FIRST_PROMPT)]));
         assert_eq!(
-            a_second["input"],
+            conversation_input(&a_first),
+            json!([message("user", FIRST_PROMPT)])
+        );
+        assert_eq!(
+            conversation_input(&a_second),
             json!([
                 message("user", FIRST_PROMPT),
                 message("assistant", FIRST_REPLY),
                 message("user", SECOND_PROMPT)
             ]),
         );
-        assert_eq!(b_first["input"], json!([message("user", B_PROMPT)]));
+        assert_eq!(
+            conversation_input(&b_first),
+            json!([message("user", B_PROMPT)])
+        );
         a.shutdown_actor_for_test(a_id).await.unwrap();
         b.shutdown_actor_for_test(b_id).await.unwrap();
         a_socket.close(None).await.unwrap();
@@ -845,9 +869,12 @@ async fn native_responses_preview_requires_fresh_complete_catalog_for_admission(
         let (listener, first, second) = provider.await.unwrap();
         let message =
             |role, text| json!({"role": role, "content": [{"type": "input_text", "text": text}]});
-        assert_eq!(first["input"], json!([message("user", FIRST_PROMPT)]));
         assert_eq!(
-            second["input"],
+            conversation_input(&first),
+            json!([message("user", FIRST_PROMPT)])
+        );
+        assert_eq!(
+            conversation_input(&second),
             json!([
                 message("user", FIRST_PROMPT),
                 message("assistant", FIRST_REPLY),
