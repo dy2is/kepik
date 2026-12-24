@@ -32,8 +32,10 @@ use crate::subagents::salvage::{
 };
 use crate::subagents::watchdog::{
     budget_deadline_error, budget_tokens_error, guarded_watchdog, is_kill_diagnosis,
-    race_resolution, run_kill_path, stall_error, timeout_report_body, GuardExit, ProgressEvent,
-    RaceResolution, WatchdogDecision, WatchdogFault, WatchdogRuntime, WatchdogState,
+    parse_stall_window, race_resolution, run_kill_path, stall_error, timeout_report_body,
+    GuardExit, ProgressEvent, RaceResolution, WatchdogDecision, WatchdogFault, WatchdogRuntime,
+    WatchdogState, DEFAULT_STALL_WINDOW_S, MAX_STALL_WINDOW_S, MIN_STALL_WINDOW_S,
+    STALL_WINDOW_ENV,
 };
 use crate::subagents::{
     delegation_guard_refusal, depth_refusal, derive_objective, empty_handoff_refusal, finish_row,
@@ -1211,3 +1213,101 @@ fn send_requeues_objective_reanchor_and_respects_parent_message_cap() {}
 #[test]
 #[ignore = "d2+M8a: inherited review hook needs M8a landed in tree (no engine/review.rs at this base)"]
 fn child_turns_inherit_the_review_hook_and_journal_review_rows_on_the_no_calls_terminal_path() {}
+
+// ===========================================================================
+// `KEPIK_SUBAGENT_STALL_S` — live, bounded, and fail-closed.
+//
+// The knob was documented but never read: `WatchdogState` always used the
+// default. `WatchdogState::from_env` is now the only environment-aware
+// constructor, and it refuses anything that is not a finite number of seconds
+// inside the published bounds.
+// ===========================================================================
+
+/// Serialises the process-wide environment for the stall-window tests.
+static STALL_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Sets or clears `KEPIK_SUBAGENT_STALL_S` and restores it on drop.
+struct StallEnv(Option<std::ffi::OsString>);
+
+impl StallEnv {
+    fn set(value: Option<&str>) -> Self {
+        let previous = std::env::var_os(STALL_WINDOW_ENV);
+        match value {
+            Some(value) => std::env::set_var(STALL_WINDOW_ENV, value),
+            None => std::env::remove_var(STALL_WINDOW_ENV),
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for StallEnv {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => std::env::set_var(STALL_WINDOW_ENV, previous),
+            None => std::env::remove_var(STALL_WINDOW_ENV),
+        }
+    }
+}
+
+fn stall_runtime() -> WatchdogRuntime {
+    WatchdogRuntime {
+        granted_at: Some(0.0),
+        deadline_s: None,
+        max_tokens: None,
+    }
+}
+
+#[test]
+fn subagent_stall_env_changes_the_stall_window_and_the_stall_decision() {
+    let _lock = STALL_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = StallEnv::set(Some("30"));
+
+    let mut watch = WatchdogState::from_env(0.0).expect("30 is a valid stall window");
+    assert_eq!(watch.window_s, 30.0);
+
+    // The override is the window the decision actually uses: idle at 29 polls,
+    // idle at 30 stalls. The default 240 would still be polling at both.
+    assert_eq!(
+        watch.poll(ProgressEvent::IdleTick { at: 29.0 }, &stall_runtime(), 0),
+        WatchdogDecision::Polling
+    );
+    assert_eq!(
+        watch.poll(ProgressEvent::IdleTick { at: 30.0 }, &stall_runtime(), 0),
+        WatchdogDecision::Stall { idle_for_s: 30.0 }
+    );
+}
+
+#[test]
+fn subagent_stall_env_defaults_to_240_when_unset() {
+    let _lock = STALL_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = StallEnv::set(None);
+
+    assert_eq!(DEFAULT_STALL_WINDOW_S, 240.0);
+    let watch = WatchdogState::from_env(0.0).expect("unset selects the default");
+    assert_eq!(watch.window_s, DEFAULT_STALL_WINDOW_S);
+}
+
+#[test]
+fn malformed_subagent_stall_env_is_refused_not_ignored() {
+    let _lock = STALL_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    for bad in ["", "   ", "soon", "30s", "0", "-1", "nan", "inf", "86401"] {
+        let _restore = StallEnv::set(Some(bad));
+        let refused = WatchdogState::from_env(0.0)
+            .expect_err("a malformed stall window must be refused, never defaulted");
+        // The refusal names the knob, so an operator can find it.
+        assert!(refused.to_string().contains(STALL_WINDOW_ENV), "{bad:?}");
+        assert!(parse_stall_window(Some(bad)).is_err(), "{bad:?}");
+    }
+
+    // The bounds themselves are inclusive and an absent value is the default.
+    assert_eq!(parse_stall_window(Some("1")), Ok(MIN_STALL_WINDOW_S));
+    assert_eq!(parse_stall_window(Some("86400")), Ok(MAX_STALL_WINDOW_S));
+    assert_eq!(parse_stall_window(None), Ok(DEFAULT_STALL_WINDOW_S));
+}

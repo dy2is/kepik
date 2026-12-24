@@ -300,6 +300,9 @@ impl RootedDir {
 
         let root_c = std::ffi::CString::new(root_path.as_os_str().as_bytes())
             .map_err(|_| capability_denied("capability root contains NUL"))?;
+        // SAFETY: `root_c` is a NUL-terminated `CString` that outlives the
+        // call, so `open` only reads initialized bytes; the returned fd is
+        // checked for failure before it is wrapped in a `File`.
         let fd = unsafe {
             libc::open(
                 root_c.as_ptr(),
@@ -311,6 +314,8 @@ impl RootedDir {
         }
         Ok(Self {
             root_path,
+            // SAFETY: `fd` was returned non-negative by `open` above and no
+            // other owner exists, so this `File` closes it exactly once.
             root: unsafe { fs::File::from_raw_fd(fd) },
         })
     }
@@ -335,12 +340,17 @@ impl RootedDir {
     pub(crate) fn dup(&self) -> io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
 
+        // SAFETY: `self.root` owns a live descriptor, so `as_raw_fd` is a
+        // valid open fd for the duration of the call; `F_DUPFD_CLOEXEC` only
+        // duplicates it and touches no Rust memory.
         let duplicated = unsafe { libc::fcntl(self.root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if duplicated < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
             root_path: self.root_path.clone(),
+            // SAFETY: `duplicated` is the fresh descriptor returned by the
+            // successful `fcntl` above and has no other owner.
             root: unsafe { fs::File::from_raw_fd(duplicated) },
         })
     }
@@ -353,15 +363,22 @@ impl RootedDir {
         let name = components
             .pop()
             .ok_or_else(|| capability_denied("path has no filename"))?;
+        // SAFETY: `self.root` owns a live descriptor; `fcntl` only duplicates
+        // that fd and never dereferences Rust memory.
         let duplicated = unsafe { libc::fcntl(self.root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if duplicated < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `duplicated` is the fresh descriptor from the checked
+        // `fcntl` above and is owned solely by this `File`.
         let mut directory = unsafe { fs::File::from_raw_fd(duplicated) };
         let mut display_path = self.root_path.clone();
         for component in components {
             let component_c = std::ffi::CString::new(component.as_bytes())
                 .map_err(|_| capability_denied("path component contains NUL"))?;
+            // SAFETY: `directory` owns a live dirfd and `component_c` is a
+            // NUL-terminated `CString` that outlives the call; `openat` only
+            // reads the path and its fd is checked below.
             let fd = unsafe {
                 libc::openat(
                     directory.as_raw_fd(),
@@ -372,6 +389,8 @@ impl RootedDir {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `fd` is the non-negative result of the `openat` above
+            // and no other owner exists for it.
             directory = unsafe { fs::File::from_raw_fd(fd) };
             display_path.push(component);
         }
@@ -411,14 +430,21 @@ impl RootedDir {
         use std::os::unix::ffi::OsStrExt;
 
         let components = validate_relative(relative_dir)?;
+        // SAFETY: `self.root` owns a live descriptor; `fcntl` only duplicates
+        // that fd and never dereferences Rust memory.
         let duplicated = unsafe { libc::fcntl(self.root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if duplicated < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `duplicated` is the fresh descriptor from the checked
+        // `fcntl` above and is owned solely by this `File`.
         let mut directory = unsafe { fs::File::from_raw_fd(duplicated) };
         for component in components {
             let component_c = std::ffi::CString::new(component.as_bytes())
                 .map_err(|_| capability_denied("path component contains NUL"))?;
+            // SAFETY: `directory` owns a live dirfd and `component_c` is a
+            // NUL-terminated `CString` live for the call; `mkdirat` only reads
+            // the path.
             let mk = unsafe { libc::mkdirat(directory.as_raw_fd(), component_c.as_ptr(), 0o700) };
             if mk < 0 {
                 let err = io::Error::last_os_error();
@@ -426,6 +452,9 @@ impl RootedDir {
                     return Err(err);
                 }
             }
+            // SAFETY: `directory` owns a live dirfd and `component_c` is
+            // NUL-terminated for the duration of the call; `openat` only reads
+            // the path and its fd is checked below.
             let fd = unsafe {
                 libc::openat(
                     directory.as_raw_fd(),
@@ -436,6 +465,8 @@ impl RootedDir {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `fd` is the non-negative result of the `openat` above
+            // and has no other owner.
             directory = unsafe { fs::File::from_raw_fd(fd) };
             self.ensure_parent_is_beneath_root(&directory)?;
         }
@@ -581,6 +612,9 @@ impl ResolvedParent {
             let to_c = std::ffi::CString::new(self.name.as_bytes())
                 .map_err(|_| capability_denied("path component contains NUL"))?;
             let flags = if noreplace { libc::RENAME_NOREPLACE } else { 0 };
+            // SAFETY: both names are NUL-terminated `CString`s that outlive the
+            // call and `self.directory` owns a live dirfd; `renameat2` only
+            // reads the two path strings and `flags` is 0 or RENAME_NOREPLACE.
             let rc = unsafe {
                 libc::renameat2(
                     self.directory.as_raw_fd(),
@@ -650,6 +684,9 @@ impl ResolvedParent {
 
             let name_c = std::ffi::CString::new(temp_name.as_bytes())
                 .map_err(|_| capability_denied("path component contains NUL"))?;
+            // SAFETY: `self.directory` owns a live dirfd, `name_c` is
+            // NUL-terminated and outlives the call, and `mode` is only
+            // consulted together with O_CREAT; the fd is checked below.
             let fd = unsafe {
                 libc::openat(
                     self.directory.as_raw_fd(),
@@ -665,6 +702,8 @@ impl ResolvedParent {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `fd` is the non-negative result of the `openat` above
+            // and has no other owner.
             Ok(unsafe { fs::File::from_raw_fd(fd) })
         }
         #[cfg(windows)]
@@ -706,6 +745,9 @@ impl ResolvedParent {
 
             let name_c = std::ffi::CString::new(sibling_name.as_bytes())
                 .map_err(|_| capability_denied("path component contains NUL"))?;
+            // SAFETY: `self.directory` owns a live dirfd and `name_c` is a
+            // NUL-terminated `CString` that outlives the call; `unlinkat` only
+            // reads the path.
             let rc = unsafe { libc::unlinkat(self.directory.as_raw_fd(), name_c.as_ptr(), 0) };
             if rc < 0 {
                 return Err(io::Error::last_os_error());
@@ -731,6 +773,9 @@ impl ResolvedParent {
         {
             use std::os::fd::AsRawFd;
 
+            // SAFETY: `file` owns a live descriptor for the call and `mode` is
+            // masked to the 12 permission bits, so `fchmod` only changes mode
+            // bits on that already-open inode.
             let rc = unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) };
             if rc < 0 {
                 return Err(io::Error::last_os_error());

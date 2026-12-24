@@ -966,6 +966,9 @@ impl JobObject {
         };
         if ok == 0 {
             let err = io::Error::last_os_error();
+            // SAFETY: `handle` came from the successful `CreateJobObjectW`
+            // above and was not stored anywhere else, so this is its only
+            // owner and it is closed exactly once.
             unsafe { CloseHandle(handle) };
             return Err(err);
         }

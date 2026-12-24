@@ -287,17 +287,19 @@ pub(crate) fn event_to_wire(
                 "context_n": context_n,
                 "model": model,
             });
-            let fields = payload
-                .as_object_mut()
-                .expect("context frame payload is an object");
+            // Fail closed: the live context frame is an observation, never
+            // authority. A payload that is not an object, or an observation
+            // that does not serialize, drops this frame instead of panicking
+            // the task that serves the connection.
+            let fields = payload.as_object_mut()?;
             if let Some(window) = context_window {
                 fields.insert("context_window".into(), Value::from(window));
             }
             if let Some(usage) = context_usage {
-                fields.insert(
-                    "context_usage".into(),
-                    serde_json::to_value(usage).expect("ContextUsage serializes to JSON"),
-                );
+                let Ok(usage) = serde_json::to_value(usage) else {
+                    return None;
+                };
+                fields.insert("context_usage".into(), usage);
             }
             (stage.as_str(), payload)
         }
@@ -467,9 +469,9 @@ pub(crate) fn current_context_projection(
             && event.get("context_n").and_then(Value::as_u64) == Some(context_n)
     });
     if let Some(completion) = completion {
-        let fields = context
-            .as_object_mut()
-            .expect("context projection is an object");
+        // Fail closed: an unenriched projection is still a projection, but a
+        // panic here would kill the connection that asked for it.
+        let fields = context.as_object_mut()?;
         if let Some(usage) = completion.get("context_usage") {
             fields.insert("context_usage".into(), usage.clone());
         }

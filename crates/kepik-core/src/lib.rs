@@ -1,3 +1,7 @@
+// Every unsafe block in this crate carries a `// SAFETY:` invariant; an
+// `unsafe fn` body must still mark each unsafe operation it performs.
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod cancellation;
 pub mod caps;
 pub mod context_budget;

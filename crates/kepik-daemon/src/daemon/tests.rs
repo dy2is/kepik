@@ -10164,3 +10164,173 @@ async fn report_rpc_reports_unknown_model_when_no_row_names_one() {
         "no invented model default: {markdown}"
     );
 }
+
+/// A client-supplied `new` identity the daemon cannot turn into a session
+/// directory is refused, never silently replaced with a generated id, and the
+/// connection keeps serving. The daemon's own `new` path used to index that
+/// directory name with `unwrap`, so this shape had to fail closed before it.
+#[tokio::test]
+async fn malformed_new_identity_is_refused_and_the_daemon_keeps_serving() {
+    let root = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(daemon.clone().serve_listener(listener));
+    let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
+    let cwd = workspace.path().to_string_lossy().to_string();
+
+    for (index, (params, expected)) in [
+        (
+            json!({"cwd":cwd,"session_id":5}),
+            "new session_id must be a string",
+        ),
+        (
+            json!({"cwd":cwd,"sid":["x"]}),
+            "new session_id must be a string",
+        ),
+        (
+            json!({"cwd":cwd,"session":{},"session_id":null}),
+            "new session_id must be a string",
+        ),
+        (json!({"cwd":cwd,"session_id":".."}), "invalid session id"),
+        (json!({"cwd":cwd,"session_id":""}), "invalid session id"),
+        (json!({"cwd":cwd,"session_id":"a/b"}), "invalid session id"),
+        (
+            json!({"cwd":cwd,"session_id":"\u{1F600}"}),
+            "invalid session id",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("new-malformed-{index}");
+        send_rpc(&mut socket, &id, "new", params.clone()).await;
+        let response = next_rpc_response(&mut socket).await;
+        assert_eq!(response.req_id, Some(json!(id)), "{params}");
+        let error = response
+            .error
+            .unwrap_or_else(|| panic!("malformed new identity {params} was accepted"));
+        assert_eq!(error.code, "new_session", "{params}");
+        assert!(
+            error.message.contains(expected),
+            "the refusal text must survive: {params}: {error:?}"
+        );
+        assert!(response.result.is_none(), "{params}");
+    }
+
+    // Still serving: the next valid request is answered on the same socket.
+    send_rpc(&mut socket, "ping-after-malformed-new", "ping", json!({})).await;
+    let ping = next_rpc_response(&mut socket).await;
+    assert_eq!(ping.req_id, Some(json!("ping-after-malformed-new")));
+    assert!(ping.error.is_none(), "{ping:?}");
+
+    // And a well-formed `new` still creates a session.
+    send_rpc(&mut socket, "new-valid", "new", json!({"cwd":cwd})).await;
+    let created = next_rpc_response(&mut socket).await;
+    assert!(created.error.is_none(), "{created:?}");
+    let created = created.result.expect("a valid new returns a session");
+    assert_eq!(created["session"]["cwd"], json!(cwd));
+    assert!(created["session"]["session_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("s_")));
+    server.abort();
+}
+
+/// `version` takes no parameters, so no malformed shape may cost the caller
+/// its answer. The version payload itself is built with a fallible
+/// serialization step that must surface as an error frame, not a panic.
+#[tokio::test]
+async fn version_survives_malformed_params_and_keeps_serving() {
+    let root = tempdir().unwrap();
+    let daemon = Daemon::new(offline_config(root.path())).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(daemon.clone().serve_listener(listener));
+    let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
+
+    for (index, params) in [
+        Value::Null,
+        json!([]),
+        json!("x"),
+        json!(5),
+        json!({"nested":[{"a":null}]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("version-{index}");
+        send_rpc(&mut socket, &id, "version", params.clone()).await;
+        let response = next_rpc_response(&mut socket).await;
+        assert_eq!(response.req_id, Some(json!(id)), "{params}");
+        assert!(response.error.is_none(), "{params}: {response:?}");
+        let result = response.result.expect("version returns a payload");
+        assert!(result["protocol"].is_string(), "{result}");
+        assert!(result["schema_version"].is_number(), "{result}");
+        assert!(result["features"].is_array(), "{result}");
+    }
+
+    send_rpc(&mut socket, "ping-after-version", "ping", json!({})).await;
+    let ping = next_rpc_response(&mut socket).await;
+    assert!(ping.error.is_none(), "{ping:?}");
+    server.abort();
+}
+
+/// The live context frame is assembled from an object literal, so its
+/// `as_object_mut` guard is a shape assertion: the frame must stay byte-for-
+/// byte what clients already parse, and the projection must never panic while
+/// a socket is being served from it.
+#[test]
+fn context_frame_projection_is_fail_closed_and_keeps_its_shape() {
+    use kepik_core::engine_event::ProviderContextStage;
+    use kepik_types::ContextUsage;
+
+    let sequence = Mutex::new(BTreeMap::new());
+    let started = event_to_wire(
+        "session-c",
+        EngineEvent::ProviderContext {
+            stage: ProviderContextStage::Request,
+            request_id: "req-1".into(),
+            turn_id: "turn-1".into(),
+            context_n: 7,
+            model: "model-1".into(),
+            context_window: Some(8192),
+            context_usage: None,
+        },
+        &sequence,
+        Some("turn-1"),
+    )
+    .expect("a context request frame stays projected");
+
+    assert_eq!(started.event, "provider_request");
+    assert_eq!(started.payload["request_id"], "req-1");
+    assert_eq!(started.payload["context_n"], 7);
+    assert_eq!(started.payload["context_window"], 8192);
+    assert!(started.payload.get("context_usage").is_none());
+
+    let done = event_to_wire(
+        "session-c",
+        EngineEvent::ProviderContext {
+            stage: ProviderContextStage::Done,
+            request_id: "req-1".into(),
+            turn_id: "turn-1".into(),
+            context_n: 7,
+            model: "model-1".into(),
+            context_window: None,
+            context_usage: Some(ContextUsage {
+                input_tokens: 12,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+                output_tokens: Some(3),
+            }),
+        },
+        &sequence,
+        Some("turn-1"),
+    )
+    .expect("a context done frame stays projected");
+
+    assert_eq!(done.event, "provider_done");
+    assert_eq!(done.payload["context_usage"]["input_tokens"], 12);
+    assert_eq!(done.payload["context_usage"]["output_tokens"], 3);
+    assert!(done.payload.get("context_window").is_none());
+}
