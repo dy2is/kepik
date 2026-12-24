@@ -1,8 +1,23 @@
 # Quality layer — design
 
-Status: design in progress, 2026-12-24. This document maps the verified
-anti-slop corpus and the user's decisions to the smallest correct change set.
-It does not claim any effect size for Kepik.
+Status: slices 1-3 implemented and merged (2026-12-24); this document remains
+the reference for the rest. It maps the verified anti-slop corpus and the
+user's decisions to the smallest correct change set and does not claim any
+effect size for Kepik.
+
+## Implementation status (2026-12-24)
+
+| Slice | State | Evidence |
+|---|---|---|
+| Composed, versioned prompt | **Merged** (PR #14) | `quality/prompt.rs`, `PROMPT_VERSION = 2`, 870 estimated tokens; mutation proofs for anti-sycophancy, clarification and the spine-off fallback |
+| Anti-sycophancy procedure | **Merged** (PR #14) | reframe → evidence → verdict, hold-your-ground, no praise openers; asserted by `anti_sycophancy_is_a_procedure_not_a_prohibition` |
+| Clarification gate | **Merged** (PR #17) | `QuestionBroker` + `ask` tool + real `ask_request` gate; unattended default, 3/turn budget, timeout, dropped-waiter resolution; mutation proofs |
+| Session titles / theme RPC | **Merged** (PRs #13, #15) | first user line as title, 72-char bound; read-only `theme` RPC for PC accent sync |
+| Prompt-version journaling | Open | the version and hashes exist; the journal row is a later slice |
+| Desktop ask card | Open | the TUI modal answers; the desktop card reads `kind` instead of `gate_kind` |
+| Resume after restart | Open | an orphaned gate is answerable and journaled `orphaned:true`; no turn resumes |
+| Children asking | Open | children have no question broker |
+| Paired evaluation | Open | no Kepik effect size is claimed; the R1 lab is the instrument |
 
 ## 1. Decisions (fixed, do not re-litigate)
 
