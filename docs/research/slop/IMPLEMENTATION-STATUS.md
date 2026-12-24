@@ -19,6 +19,7 @@ runtime. This file records sequencing and evidence only.
 | QB (KB) | `CompletionHonestyGate` (`completion_gate.rs`, `quality.completion_honesty_gate`) implemented and wired into `Engine`'s default turn-completion path; success-shaped claims on mutated turns require a fresh digest-bound authoritative `CheckReceipt`, uncertain mutations fail closed as `Blocked`, and read-only turns return `NotApplicable` | Deterministic local gate at 0 extra provider requests; verified by 9 tests in `crates/kepik-core/tests/completion_honesty.rs` including end-to-end engine tests |
 | QC (KC) | `daemon.objective_reconciliation` (`objective.rs`, `actor.rs`, `daemon.rs`) implemented for explicit mid-turn objective preservation and durable reconciliation (`preserve_and_queue`, `merge_followup`, `supersede_now`) across restarts; remaining QC2/QC4/QC7 items open | Mid-turn objective preservation and refused-chat negative controls are durable and tested; remaining coordination items remain open |
 | QD (KD) | `quality.craft_advisory_checks` (`craft.rs`, `craft_checks.rs`) implemented as calibrated, zero-LLM-token, strictly advisory-only (`advisory_only: true`) code and UX craft detectors with 0 false positives on calibrated Kepik production modules; mutation gate remains open | Strictly advisory-only telemetry; no blocking structural or mutation gate is claimed |
+| QE | `quality.prompt_layer` (`quality/prompt.rs`, `PROMPT_VERSION = 2`) and `engine.ask_gate` (`tools/question.rs`) implemented and merged. The composed prompt (870 estimated tokens, under the 900 budget) is sent on every provider route, including the spine-off/no-tools fallback; anti-sycophancy is a reframe procedure; clarification asks once with a default, refuses the fourth question, and an unattended run takes the default without a gate. `daemon.session_title` and the `theme` RPC are client support. | The interaction layer is always on and writes no quality gate row; the deterministic gate stays mode-gated. The decision to ask is still prompt-level, the desktop cannot answer an ask yet, and no turn resumes after a restart. |
 
 The Phase 2 quality candidate mentioned by the research plan exists only in
 external qualification-wave artifacts. It is not an ancestor or commit in
@@ -75,6 +76,12 @@ after compatibility and trust-boundary review; it is not treated as shipped.
 8. **QD — calibration only**: mutation and structural gates remain advisory
    until Kepik's own paired evidence establishes precision, recall, flake, cost,
    and displacement ceilings.
+9. **QE — interaction layer**: the composed prompt, the anti-sycophancy
+   procedure and the ask gate are always on. They are prompt-level priors plus
+   one harness-enforced gate (unattended never blocks, three questions per turn);
+   they do not replace the deterministic completion gate. The register entries
+   are `quality.prompt_layer` and `engine.ask_gate`; the symptom matrix marks
+   A-04 partial with the exact tests and its limits.
 
 Every slice must have production wiring, a positive test, a negative control,
 observed evidence, and a removal condition. A model narrative, a green command
@@ -129,6 +136,8 @@ on tool batches, retries and the normal turn budget.
 | `daemon.request_not_lost_mid_turn` | 0 | Refusal plus a durable queue item; no extra turn. |
 | `engine.operator_override` | One turn per accepted action, variable requests | The Desktop loopback test uses five tool batches and one final answer in a single continuation turn. |
 | `daemon.terminal_publication` | One acknowledgement per foreground turn, up to two ordinary terminal frames | The actor mailbox test holds completion, observes streamed text, checks lease release and verifies ordered terminals during normal completion and drain. |
+| `quality.prompt_layer` | 0 | The static prompt prefix grows from ~400 to ~870 estimated tokens per request (still under the 900 budget); no extra provider request. |
+| `engine.ask_gate` | 0 (the answer returns as the normal tool result) | One gate per question; an unattended run defaults without a gate; at most three questions per turn. |
 
 **Scope of the measurement.** The 8 → 3 figure comes from one scripted-provider
 fixture with a fixed step cap, not from a distribution of live turns. It is a
