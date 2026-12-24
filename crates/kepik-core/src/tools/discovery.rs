@@ -495,7 +495,14 @@ fn entry_kind(dir_fd: std::os::fd::RawFd, name: &std::ffi::OsStr) -> Option<Entr
     use std::os::unix::ffi::OsStrExt;
 
     let name_c = std::ffi::CString::new(name.as_bytes()).ok()?;
+    // SAFETY: `libc::stat` is a plain C struct of integer fields (including
+    // `timespec`), so the all-zero bit pattern is a valid value; `fstatat`
+    // overwrites it before any field is read.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is borrowed from a live `fs::File` in the caller,
+    // `name_c` is NUL-terminated and outlives the call, and `&mut stat` points
+    // to a properly aligned, writable `libc::stat`; `fstatat` writes only into
+    // that struct and its result is checked.
     let rc = unsafe {
         libc::fstatat(
             dir_fd,
@@ -704,11 +711,16 @@ fn open_relative_dir(rooted: &RootedDir, relative: &str) -> io::Result<WalkDir> 
     if relative == "." {
         use std::os::fd::{AsRawFd, FromRawFd};
 
+        // SAFETY: `rooted` owns the pinned root descriptor for the borrow, so
+        // `as_raw_fd` is valid; `fcntl` duplicates it without touching Rust
+        // memory and the result is checked below.
         let duplicated =
             unsafe { libc::fcntl(rooted.root_fd().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if duplicated < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `duplicated` is the fresh descriptor from the checked `fcntl`
+        // above and has no other owner.
         return Ok(unsafe { fs::File::from_raw_fd(duplicated) });
     }
     let resolved = rooted.resolve_parent(relative)?;
@@ -730,6 +742,9 @@ fn open_child_dir(parent: &WalkDir, name: &std::ffi::OsStr) -> io::Result<WalkDi
 
     let name_c = std::ffi::CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path component contains NUL"))?;
+    // SAFETY: `parent` owns a live dirfd for the borrow and `name_c` is a
+    // NUL-terminated `CString` that outlives the call; `openat` only reads the
+    // path and its fd is checked below.
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
@@ -740,6 +755,8 @@ fn open_child_dir(parent: &WalkDir, name: &std::ffi::OsStr) -> io::Result<WalkDi
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is the non-negative result of the `openat` above and has no
+    // other owner.
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
@@ -1306,6 +1323,8 @@ mod tests {
         let (root, tool) = fixture();
         let fifo = root.path().join("pipe");
         let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a NUL-terminated `CString` that outlives the
+        // call; `mkfifo` only creates the named FIFO.
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         fs::write(root.path().join("text.txt"), "needle\n").unwrap();
         // If the walker ever opened the FIFO this would hang; a bounded

@@ -1017,6 +1017,9 @@ pub(crate) fn open_regular_read_handle(resolved: &ResolvedParent) -> io::Result<
     use std::os::fd::{AsRawFd, FromRawFd};
 
     let name = component_cstring(&resolved.name)?;
+    // SAFETY: `resolved.directory` owns a live dirfd for the borrow and `name`
+    // is a NUL-terminated `CString` that outlives the call; `openat` only reads
+    // the path and its fd is checked below.
     let fd = unsafe {
         libc::openat(
             resolved.directory.as_raw_fd(),
@@ -1027,6 +1030,8 @@ pub(crate) fn open_regular_read_handle(resolved: &ResolvedParent) -> io::Result<
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is the non-negative result of the `openat` above and has no
+    // other owner.
     let file = unsafe { fs::File::from_raw_fd(fd) };
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -1052,6 +1057,9 @@ fn open_lock(resolved: &ResolvedParent) -> io::Result<fs::File> {
     let lock_name =
         std::ffi::OsString::from(format!(".{}.kepik.lock", resolved.name.to_string_lossy()));
     let lock_name = component_cstring(&lock_name)?;
+    // SAFETY: `resolved.directory` owns a live dirfd for the borrow, `lock_name`
+    // is NUL-terminated and outlives the call, and `0o600` is only consulted
+    // together with O_CREAT; the returned fd is checked below.
     let fd = unsafe {
         libc::openat(
             resolved.directory.as_raw_fd(),
@@ -1063,6 +1071,8 @@ fn open_lock(resolved: &ResolvedParent) -> io::Result<fs::File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is the non-negative result of the `openat` above and has no
+    // other owner.
     Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
@@ -1154,9 +1164,15 @@ fn atomic_replace(
     let mut publication = Publication::Before;
     let result = (|| {
         if let Some(target) = target {
+            // SAFETY: `temp` owns a live descriptor to the freshly created temp
+            // file and `uid`/`gid` are integers copied from the target's
+            // metadata; `fchown` only changes that inode's owner.
             if unsafe { libc::fchown(temp.as_raw_fd(), target.uid, target.gid) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `temp` owns a live descriptor and `mode` is masked to the
+            // 12 permission bits, so `fchmod` only changes mode bits on the
+            // already-open temp inode.
             if unsafe { libc::fchmod(temp.as_raw_fd(), target.mode & 0o7777) } < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1166,6 +1182,9 @@ fn atomic_replace(
 
         match target {
             None => {
+                // SAFETY: both names are NUL-terminated `CString`s that outlive
+                // the call and `resolved.directory` owns a live dirfd;
+                // `renameat2` only reads the two path strings.
                 let renamed = unsafe {
                     libc::renameat2(
                         resolved.directory.as_raw_fd(),
@@ -1181,6 +1200,9 @@ fn atomic_replace(
                 publication = Publication::Published;
             }
             Some(target) => {
+                // SAFETY: both names are NUL-terminated `CString`s that outlive
+                // the call and `resolved.directory` owns a live dirfd;
+                // `renameat2` only reads the two path strings.
                 let exchanged = unsafe {
                     libc::renameat2(
                         resolved.directory.as_raw_fd(),
@@ -1198,6 +1220,9 @@ fn atomic_replace(
                 // RENAME_EXCHANGE provides an atomic compare-and-swap shape:
                 // the name formerly at the target is now at our private temp
                 // name. Verify that it is the exact inode opened for the edit.
+                // SAFETY: `resolved.directory` owns a live dirfd and
+                // `temp_name_c` is NUL-terminated for the call; `openat` only
+                // reads the path and its fd is validated below.
                 let old_fd = unsafe {
                     libc::openat(
                         resolved.directory.as_raw_fd(),
@@ -1208,12 +1233,17 @@ fn atomic_replace(
                 let old_matches = if old_fd < 0 {
                     false
                 } else {
+                    // SAFETY: `old_fd` is non-negative on this branch (checked
+                    // above) and is not owned by anything else.
                     let old = unsafe { fs::File::from_raw_fd(old_fd) };
                     use std::os::unix::fs::MetadataExt;
                     let metadata = old.metadata()?;
                     metadata.dev() == target.device && metadata.ino() == target.inode
                 };
                 if !old_matches {
+                    // SAFETY: both names are NUL-terminated `CString`s that
+                    // outlive the call and the directory fd is live; this
+                    // restores the pre-exchange names.
                     let rollback = unsafe {
                         libc::renameat2(
                             resolved.directory.as_raw_fd(),
@@ -1235,6 +1265,9 @@ fn atomic_replace(
                         "target identity changed during atomic replacement",
                     ));
                 }
+                // SAFETY: `resolved.directory` owns a live dirfd and
+                // `temp_name_c` is a NUL-terminated `CString` live for the
+                // call; `unlinkat` only reads the path.
                 if unsafe {
                     libc::unlinkat(resolved.directory.as_raw_fd(), temp_name_c.as_ptr(), 0)
                 } < 0
@@ -1250,6 +1283,8 @@ fn atomic_replace(
         // After publication the temp name may hold the displaced inode, not
         // our replacement. Preserve it if verification or rollback failed.
         if matches!(publication, Publication::Before | Publication::RolledBack) {
+            // SAFETY: both the directory fd and `temp_name_c` are still live in
+            // this scope; `unlinkat` only reads the path.
             let _ =
                 unsafe { libc::unlinkat(resolved.directory.as_raw_fd(), temp_name_c.as_ptr(), 0) };
         }
@@ -1285,6 +1320,9 @@ fn create_temp(resolved: &ResolvedParent) -> io::Result<(fs::File, std::ffi::OsS
             resolved.name.to_string_lossy()
         ));
         let name_c = component_cstring(&name)?;
+        // SAFETY: `resolved.directory` owns a live dirfd for the borrow,
+        // `name_c` is NUL-terminated and outlives the call, and `0o600` is only
+        // consulted together with O_CREAT; the fd is checked below.
         let fd = unsafe {
             libc::openat(
                 resolved.directory.as_raw_fd(),
@@ -1294,6 +1332,8 @@ fn create_temp(resolved: &ResolvedParent) -> io::Result<(fs::File, std::ffi::OsS
             )
         };
         if fd >= 0 {
+            // SAFETY: `fd` is non-negative on this branch and has no other
+            // owner.
             return Ok((unsafe { fs::File::from_raw_fd(fd) }, name));
         }
         let error = io::Error::last_os_error();
@@ -1703,6 +1743,8 @@ mod tests {
         let root = tempdir().unwrap();
         let fifo = root.path().join("fifo");
         let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a NUL-terminated `CString` that outlives the
+        // call; `mkfifo` only creates the named FIFO.
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         let tool = FsTool::new(root.path()).unwrap();
         let error = tool.read_file("fifo", 20).unwrap_err();

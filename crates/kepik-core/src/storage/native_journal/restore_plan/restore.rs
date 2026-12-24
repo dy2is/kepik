@@ -3176,6 +3176,8 @@ mod tests {
         let session = journal.path.parent().unwrap().to_path_buf();
         let intent_path = session.join(".restore-intent.json");
         let c_path = std::ffi::CString::new(intent_path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a NUL-terminated `CString` that outlives the
+        // call; `mkfifo` only creates the named FIFO.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         // Must refuse without blocking on the FIFO and without consuming it.
         let error = inspect_native_restore_intent(&session).unwrap_err();

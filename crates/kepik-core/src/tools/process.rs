@@ -774,6 +774,10 @@ async fn wait_for_child(
 #[cfg(unix)]
 fn kill_process_group_sync(pid: Option<u32>) {
     if let Some(pid) = pid {
+        // SAFETY: `kill` takes only integer arguments, and `pid` is the value
+        // from `Child::id()` of a child spawned with `process_group(0)`, so
+        // `-pid` names that child's own group and no unrelated group; an
+        // already-reaped group yields ESRCH, which is ignored here.
         let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     }
 }
@@ -785,11 +789,16 @@ pub(crate) async fn terminate_process_group_pid(pid: Option<u32>) -> io::Result<
             // The child is put in its own process group before exec. Killing
             // the negative pid prevents shell-created descendants surviving a
             // cancellation and becoming invisible orphaned effects.
+            // SAFETY: `pid` is the value from `Child::id()` of a child spawned
+            // with `process_group(0)`, so `-pid` addresses only that child's
+            // group; a vanished group yields ESRCH, which is tolerated below.
             let result = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
             if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                 return Err(io::Error::last_os_error());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+            // SAFETY: same invariant as the SIGTERM above: `-pid` is the
+            // child's own process group and ESRCH is tolerated.
             let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
             if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                 return Err(io::Error::last_os_error());
@@ -1260,6 +1269,10 @@ fn max_handle_numeric_id(handle_dir: &Path) -> io::Result<Option<u64>> {
 
 #[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 performs only an existence/permission check and
+    // delivers no signal, so the sole preconditions are a valid integer `pid`
+    // (from a process handle) and no pointer arguments; EPERM still means the
+    // process exists.
     let result = unsafe { libc::kill(pid as i32, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
