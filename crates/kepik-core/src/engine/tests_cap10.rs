@@ -202,6 +202,11 @@ fn default_anthropic_body(model: &str) -> Value {
         "max_tokens": 8192,
         "stream": true,
         "messages": [{"role": "user", "content": [{"type": "text", "text": "inspect"}]}],
+        "system": [{
+            "type": "text",
+            "text": PROJECT_INSTRUCTIONS,
+            "cache_control": {"type": "ephemeral"}
+        }],
     })
 }
 
@@ -276,7 +281,10 @@ async fn engine_leaves_verified_model_unset_on_chat_route() {
         bodies[0],
         json!({
             "model": "gpt-6-astra",
-            "messages": [{"role": "user", "content": "inspect"}],
+            "messages": [
+                {"role": "system", "content": PROJECT_INSTRUCTIONS},
+                {"role": "user", "content": "inspect"}
+            ],
             "stream": true,
             "stream_options": {"include_usage": true},
         })

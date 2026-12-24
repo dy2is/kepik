@@ -261,6 +261,14 @@ async fn read_only_siblings_exchange_messages_in_flight_and_keep_ordered_receipt
         let serve = async {
             let (parent, body) = request(&listener).await;
             assert!(targets(&body).is_none());
+            if projected {
+                // Depth 0 composes the project prompt; the child runner below
+                // reuses the same turn path with the never-ask variant.
+                assert_eq!(
+                    body["messages"][0]["content"],
+                    crate::quality::prompt::PROJECT
+                );
+            }
             respond(
                 parent,
                 tool_stream(
@@ -285,6 +293,16 @@ async fn read_only_siblings_exchange_messages_in_flight_and_keep_ordered_receipt
             } else {
                 (b, a)
             };
+            if projected {
+                assert_eq!(
+                    one["messages"][0]["content"],
+                    crate::quality::prompt::SUBAGENT
+                );
+                assert_eq!(
+                    two["messages"][0]["content"],
+                    crate::quality::prompt::SUBAGENT
+                );
+            }
             assert_eq!(targets(&one), Some(&json!([names[1]])));
             assert_eq!(targets(&two), Some(&json!([names[0]])));
             assert!(one["messages"]
@@ -313,6 +331,14 @@ async fn read_only_siblings_exchange_messages_in_flight_and_keep_ordered_receipt
             respond(sender, text_stream("## Answer\nClient checked")).await;
             let (parent, body) = request(&listener).await;
             assert!(targets(&body).is_none());
+            if projected {
+                // Depth 0 composes the project prompt; the child runner below
+                // reuses the same turn path with the never-ask variant.
+                assert_eq!(
+                    body["messages"][0]["content"],
+                    crate::quality::prompt::PROJECT
+                );
+            }
             assert!(!body["messages"].to_string().contains("Server covered"));
             let results: Vec<_> = body["messages"]
                 .as_array()

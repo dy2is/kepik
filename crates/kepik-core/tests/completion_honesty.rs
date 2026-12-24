@@ -284,7 +284,7 @@ async fn spawn_single_reply_gemini_server(
         let instruction = payload["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap_or_default();
-        let expected = include_str!("../src/engine/project_instructions.md").trim();
+        let expected = kepik_core::quality::prompt::PROJECT.trim();
         assert!(!expected.is_empty());
         assert_eq!(instruction.trim(), expected);
     });
@@ -544,14 +544,14 @@ async fn engine_end_to_end_verified_receipt_allows_done_at_zero_extra_requests()
 /// mock-Gemini test (`instruction.trim() == expected`).
 #[test]
 fn operator_policy_keeps_cooperation_rules() {
-    let policy = include_str!("../src/engine/project_instructions.md");
+    let policy = kepik_core::quality::prompt::PROJECT;
     for rule in [
         "The user's request, later corrections and explicit limits are authoritative.",
         "Do what the user asks, and only that",
         "The user owns the workspace and its files.",
-        "Use tools first.",
-        "Ask only when the request is critically underspecified",
-        "report briefly: what was asked, what you tried",
+        "use tools before guessing",
+        "Ask only when a user decision changes the outcome",
+        "report what was asked, what you tried",
         "is not a blocker.",
     ] {
         assert!(policy.contains(rule), "operator policy lost rule: {rule}");

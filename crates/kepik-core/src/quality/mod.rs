@@ -22,6 +22,7 @@ pub mod check_runner;
 pub mod classify;
 pub mod completion_gate;
 pub mod craft;
+pub mod prompt;
 pub mod row;
 pub mod schema;
 pub mod tier;

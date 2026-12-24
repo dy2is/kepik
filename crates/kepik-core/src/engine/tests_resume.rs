@@ -195,12 +195,15 @@ async fn resume_after_user_and_provider_request_issues_a_new_request() {
         .expect("chat request messages")
         .clone();
     assert_eq!(
-        sent_messages, projected_before,
-        "identical projected view prefix (no rows re-emitted or duplicated)"
+        sent_messages[1..],
+        projected_before[..],
+        "identical projected view prefix after the static system prompt"
     );
-    assert_eq!(sent_messages.len(), 1);
-    assert_eq!(sent_messages[0]["role"], "user");
-    assert_eq!(sent_messages[0]["content"], "continue after crash");
+    assert_eq!(sent_messages.len(), 2);
+    assert_eq!(sent_messages[0]["role"], "system");
+    assert_eq!(sent_messages[0]["content"], PROJECT_INSTRUCTIONS);
+    assert_eq!(sent_messages[1]["role"], "user");
+    assert_eq!(sent_messages[1]["content"], "continue after crash");
 
     let request_ids = rig
         .events()

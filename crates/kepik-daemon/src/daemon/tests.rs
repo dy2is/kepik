@@ -6540,6 +6540,9 @@ async fn engine_claims_queued_seam_steering_durably_end_to_end() {
             .as_array()
             .unwrap()
             .iter()
+            // The composed system prompt is asserted in `quality::prompt`;
+            // this fixture pins the conversation rows, not the prompt text.
+            .filter(|message| message["role"].as_str() != Some("system"))
             .map(|message| {
                 (
                     message["role"].as_str().unwrap(),
