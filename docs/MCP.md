@@ -84,6 +84,8 @@ stdio mounts are quarantined by default:
 
 HTTP MCP needs no opt-in and loads regardless of this flag. The capability report exposes the stdio gate as `mcp.enabled` (HTTP servers appear separately under `mcp.http_servers`), with `mcp.reason` explaining the opt-in while stdio is off.
 
+The desktop app spawns its own child daemon and inherits the user environment. Set `KEPIK_MCP_STDIO=1` as a persistent user environment variable (then sign out and back in, or launch the desktop from a shell that exports it) so the desktop daemon enables stdio too; `start-daemon.cmd` sets it explicitly for the logon daemon.
+
 ## Model-facing tools
 
 ### `mcp_search`
