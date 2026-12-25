@@ -26,7 +26,7 @@ impl Drop for DaemonChild {
     }
 }
 
-fn spawn_daemon(exec_net: Option<&str>) -> DaemonChild {
+fn spawn_daemon(exec_net: Option<&str>, mcp_stdio: Option<&str>) -> DaemonChild {
     let home = tempfile::tempdir().expect("temporary daemon home");
     // Cross-compiled tests have a build-host path embedded by Cargo.
     // Run the paired executable from the test bundle on native Windows.
@@ -71,6 +71,11 @@ fn spawn_daemon(exec_net: Option<&str>) -> DaemonChild {
         command.env("KEPIK_EXEC_NET", value);
     } else {
         command.env_remove("KEPIK_EXEC_NET");
+    }
+    if let Some(value) = mcp_stdio {
+        command.env("KEPIK_MCP_STDIO", value);
+    } else {
+        command.env_remove("KEPIK_MCP_STDIO");
     }
     let child = command.spawn().expect("spawn kepik-daemon");
     DaemonChild { child, _home: home }
@@ -160,7 +165,7 @@ fn caught_sigint(_child: &Child) -> bool {
 
 #[test]
 fn startup_defaults_to_isolated_network_and_mcp_disabled() {
-    let mut daemon = spawn_daemon(None);
+    let mut daemon = spawn_daemon(None, None);
     let lines = wait_for_ready(&mut daemon.child);
     // Owned-child readiness evidence: the child must still be running at the
     // readiness barrier, otherwise the interrupt below would target a process
@@ -218,8 +223,21 @@ fn startup_defaults_to_isolated_network_and_mcp_disabled() {
     );
 }
 
+#[test]
+fn explicit_mcp_stdio_opt_in_is_reported_at_startup() {
+    let mut daemon = spawn_daemon(None, Some("1"));
+    let lines = wait_for_ready(&mut daemon.child);
+    assert!(
+        lines.iter().any(|line| line.contains("mcp_disabled=false")),
+        "startup log did not report the explicit MCP stdio opt-in: {}",
+        lines.join("\n")
+    );
+    let status = interrupt_and_wait(&mut daemon.child);
+    assert_eq!(status.code(), Some(0));
+}
+
 fn refused(exec_net: &str, needle: &str) {
-    let mut daemon = spawn_daemon(Some(exec_net));
+    let mut daemon = spawn_daemon(Some(exec_net), None);
     // Bounded wait: a regression that lets the daemon start for an invalid or
     // allow network mode must fail the test, not hang it forever.
     let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -267,7 +285,7 @@ async fn capabilities_report_declares_mcp_disabled_and_resolved_sandbox() {
     assert_eq!(report["mcp"]["enabled"], false);
     assert_eq!(
         report["mcp"]["reason"],
-        "MCP stdio mounts are not enabled in this build"
+        "MCP stdio mounts are disabled; set KEPIK_MCP_STDIO=1 to enable them"
     );
     assert_eq!(report["sandbox"]["network"], "isolated");
     let kind = if cfg!(windows) {
@@ -294,7 +312,7 @@ fn windows_full_network_starts_and_reports_full() {
     // MXC may be unavailable on an unqualified host; the daemon must
     // still start (sandbox status reports availability separately) and
     // truthfully report the resolved Full mode.
-    let mut daemon = spawn_daemon(Some("full"));
+    let mut daemon = spawn_daemon(Some("full"), None);
     let lines = wait_for_ready(&mut daemon.child);
     assert!(
         lines.iter().any(|line| line.contains("network=Full")),

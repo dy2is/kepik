@@ -1773,7 +1773,10 @@ impl Daemon {
             },
             "mcp": {
                 "enabled": !self.config.mcp_disabled(),
-                "reason": crate::config::MCP_DISABLED_REASON,
+                "reason": self
+                    .config
+                    .mcp_disabled()
+                    .then_some(crate::config::MCP_DISABLED_REASON),
                 "http_servers": mcp_hub
                     .as_ref()
                     .map(|hub| hub.http_server_names())
