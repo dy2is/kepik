@@ -20,9 +20,9 @@ use kepik_core::tools::scratch_cas::{ScratchLimits, SessionScratch};
 use kepik_core::tools::WorkspaceAccess;
 use kepik_core::tools::{PolicyContext, ToolErrorKind, ToolHost};
 use kepik_core::{
-    recover_events, ApprovalBroker, ApprovalDecision, Engine, EngineEvent, FsTool, Journal,
-    McpHttpHub, QuestionBroker, QuestionRequest, QuestionResolution, QuestionResolved,
-    RuntimeToolHost, ToolCallEnvelope, ToolResult, ToolStatus, TurnCancellation,
+    recover_events, ApprovalBroker, ApprovalDecision, Engine, EngineEvent, FsTool, Journal, McpHub,
+    QuestionBroker, QuestionRequest, QuestionResolution, QuestionResolved, RuntimeToolHost,
+    ToolCallEnvelope, ToolResult, ToolStatus, TurnCancellation,
 };
 use kepik_types::{
     DaemonVersion, EvidenceKind, GateKind, PendingGate, RpcRequest, RpcResponse, ServerFrame,
@@ -664,7 +664,7 @@ fn events_jsonl_stamp(session_dir: &Path) -> Option<(u64, Option<std::time::Syst
 #[derive(Default)]
 struct McpHubCache {
     stamp: Option<(Option<std::time::SystemTime>, u64)>,
-    hub: Option<Arc<McpHttpHub>>,
+    hub: Option<Arc<McpHub>>,
 }
 
 fn mcp_json_stamp(kepik_home: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
@@ -1557,19 +1557,45 @@ impl Daemon {
         }
     }
 
-    pub(crate) fn current_mcp_hub(&self) -> Option<Arc<McpHttpHub>> {
+    pub(crate) fn current_mcp_hub(&self) -> Option<Arc<McpHub>> {
         if self.config.folderless || self.config.paired_read_only() {
             return None;
         }
         let current_stamp = mcp_json_stamp(&self.config.kepik_home);
         let mut cache = self.mcp_hub.lock().expect("mcp hub cache lock poisoned");
         if cache.stamp != current_stamp {
-            cache.hub = current_stamp
-                .as_ref()
-                .and_then(|_| McpHttpHub::from_kepik_home(&self.config.kepik_home));
+            cache.hub = current_stamp.as_ref().and_then(|_| {
+                // `mcp_disabled` is the daemon's stdio quarantine. HTTP
+                // servers load regardless; stdio entries are only eligible
+                // when the policy allows a sandboxed child.
+                let sandbox = if self.config.mcp_disabled() {
+                    None
+                } else {
+                    self.mcp_sandbox_config()
+                };
+                McpHub::from_kepik_home(&self.config.kepik_home, sandbox.as_ref())
+            });
             cache.stamp = current_stamp;
         }
         cache.hub.clone()
+    }
+
+    /// The sandbox a lazily spawned stdio MCP server would run in. The
+    /// workspace is the opened project (or the daemon's launch directory for
+    /// project-less daemons); the network ceiling is the operator's resolved
+    /// `KEPIK_EXEC_NET`. Returns `None` when no sandbox can be detected.
+    fn mcp_sandbox_config(&self) -> Option<kepik_core::SandboxConfig> {
+        let workspace = self
+            .config
+            .skills_workspace_root()
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())?;
+        kepik_core::SandboxConfig::detect(
+            &workspace,
+            &self.config.kepik_home,
+            self.config.sandbox_exec_net(),
+        )
+        .ok()
     }
 
     /// Observable capability report. Public only so integration fixtures can
@@ -1750,7 +1776,11 @@ impl Daemon {
                 "reason": crate::config::MCP_DISABLED_REASON,
                 "http_servers": mcp_hub
                     .as_ref()
-                    .map(|hub| hub.server_names())
+                    .map(|hub| hub.http_server_names())
+                    .unwrap_or_default(),
+                "stdio_servers": mcp_hub
+                    .as_ref()
+                    .map(|hub| hub.stdio_server_names())
                     .unwrap_or_default(),
             },
             "exec_network_default": network,
@@ -6283,10 +6313,8 @@ struct ScopedEffectsToolHost {
 }
 
 impl ScopedEffectsToolHost {
-    fn with_mcp_hub(mut self, hub: Option<Arc<McpHttpHub>>) -> Self {
-        if let Some(hub) = hub {
-            self.inner = self.inner.with_mcp_hub(hub);
-        }
+    fn with_mcp_hub<H: kepik_core::IntoMcpHub>(mut self, hub: H) -> Self {
+        self.inner = self.inner.with_mcp_hub(hub);
         self
     }
 
@@ -6391,7 +6419,7 @@ impl ToolHost for ScopedEffectsToolHost {
         self.inner.project_workspace()
     }
 
-    fn mcp_hub(&self) -> Option<Arc<McpHttpHub>> {
+    fn mcp_hub(&self) -> Option<Arc<McpHub>> {
         self.inner.mcp_hub()
     }
 
@@ -7443,7 +7471,7 @@ mod effects_host_tests {
                 ..Default::default()
             },
         );
-        let hub = Arc::new(McpHttpHub::from_servers(servers).unwrap());
+        let hub = Arc::new(kepik_core::McpHttpHub::from_servers(servers).unwrap());
         let host = build_scoped_effects_host(
             &ScopedEffectsRoot::Project(files),
             journal,
@@ -7469,7 +7497,7 @@ mod effects_host_tests {
         let state = tempdir().unwrap();
         let project = tempdir().unwrap();
         let staged_root = tempdir().unwrap();
-        assert!(McpHttpHub::from_kepik_home(state.path()).is_none());
+        assert!(kepik_core::McpHttpHub::from_kepik_home(state.path()).is_none());
 
         let project_host = build_scoped_effects_host(
             &ScopedEffectsRoot::Project(FsTool::new(project.path()).unwrap()),
@@ -7712,6 +7740,32 @@ mod effects_host_tests {
 
         std::fs::remove_file(state.path().join("mcp.json")).unwrap();
         assert!(daemon.current_mcp_hub().is_none());
+    }
+
+    /// The daemon wires the unified loader: while `mcp_disabled` quarantines
+    /// stdio, a stdio-only file yields no hub; with the gate lifted the daemon
+    /// builds its sandbox config and exposes the stdio server lazily.
+    #[tokio::test]
+    async fn stdio_mcp_entries_load_only_when_the_daemon_policy_allows_a_sandbox() {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state.path().join("mcp.json"),
+            r#"{"mcpServers":{"local":{"type":"stdio","command":"/bin/true"}}}"#,
+        )
+        .unwrap();
+
+        let mut config = DaemonConfig::loopback(state.path());
+        config.mcp_disabled = true;
+        let daemon = Daemon::new(config).unwrap();
+        assert!(daemon.current_mcp_hub().is_none());
+
+        let mut config = DaemonConfig::loopback(state.path());
+        config.mcp_disabled = false;
+        let daemon = Daemon::new(config).unwrap();
+        let hub = daemon.current_mcp_hub().expect("stdio hub");
+        assert_eq!(hub.http_server_names(), Vec::<String>::new());
+        assert_eq!(hub.stdio_server_names(), vec!["local"]);
+        assert_eq!(hub.tool_descriptors().len(), 2);
     }
 
     #[tokio::test]

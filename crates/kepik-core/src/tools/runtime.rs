@@ -6,7 +6,7 @@ use super::approval::{
 };
 use super::fs::publication_occurred;
 use super::machine::{MachineAccess, WorkspaceAccess};
-use super::mcp_http::McpHttpHub;
+use super::mcp_hub::{IntoMcpHub, McpHub};
 use super::model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 use super::policy::{MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};
 use super::process::ProcessSupervisor;
@@ -77,7 +77,7 @@ pub trait ToolHost: Send + Sync {
     /// The MCP hub this host serves, if any — inherited by subagent children
     /// so a child turn advertises the same `mcp_search`/`mcp_call` surface
     /// its parent has instead of a silently tool-less session.
-    fn mcp_hub(&self) -> Option<Arc<super::mcp_http::McpHttpHub>> {
+    fn mcp_hub(&self) -> Option<Arc<super::mcp_hub::McpHub>> {
         None
     }
 
@@ -214,7 +214,7 @@ pub struct RuntimeToolHost {
     call_states: Arc<Mutex<HashMap<String, CallState>>>,
     active_effects: Arc<Mutex<HashMap<String, EffectLease>>>,
     process_supervisor: Option<Arc<ProcessSupervisor>>,
-    mcp_hub: Option<Arc<McpHttpHub>>,
+    mcp_hub: Option<Arc<McpHub>>,
     /// The daemon's `<KEPIK_HOME>`, bound by the trusted boundary (or derived
     /// from the journal's session path). `mcp_install` writes `mcp.json` here;
     /// `None` is a named refusal, never a panic.
@@ -499,14 +499,15 @@ impl RuntimeToolHost {
         self
     }
 
-    /// Attach a Streamable HTTP MCP hub for lazy `mcp_search` + `mcp_call`
-    /// tool discovery and execution.
-    pub fn with_mcp_hub(mut self, hub: Arc<McpHttpHub>) -> Self {
-        self.mcp_hub = Some(hub);
+    /// Attach an MCP hub (HTTP, stdio, or both) for lazy `mcp_search` +
+    /// `mcp_call` tool discovery and execution. A legacy HTTP-only hub is
+    /// accepted through [`IntoMcpHub`] and keeps its exact behavior.
+    pub fn with_mcp_hub<H: IntoMcpHub>(mut self, hub: H) -> Self {
+        self.mcp_hub = hub.into_mcp_hub();
         self
     }
 
-    /// Returns `true` when one or more Streamable HTTP MCP servers are attached.
+    /// Returns `true` when one or more MCP servers are attached.
     pub fn has_mcp_hub(&self) -> bool {
         self.mcp_hub.is_some()
     }
@@ -1835,12 +1836,12 @@ impl RuntimeToolHost {
             return ToolResult::rejected(
                 call,
                 ToolErrorKind::Constraint,
-                "no MCP HTTP servers are configured; no effect was executed",
+                "no MCP servers are configured; no effect was executed",
             );
         };
         let query = call.arguments.get("query").and_then(Value::as_str);
         let server = call.arguments.get("server").and_then(Value::as_str);
-        match hub.search_tools(query, server).await {
+        match hub.search(query, server).await {
             Ok(output) => {
                 let text = serde_json::to_string(&output).unwrap_or_else(|_| "{}".into());
                 // A healthy empty catalog differs from a failed discovery.
@@ -1884,7 +1885,7 @@ impl RuntimeToolHost {
             return ToolResult::rejected(
                 call,
                 ToolErrorKind::Constraint,
-                "no MCP HTTP servers are configured; no effect was executed",
+                "no MCP servers are configured; no effect was executed",
             );
         };
         let server = match string_argument(call, "server") {
@@ -1925,7 +1926,7 @@ impl RuntimeToolHost {
         // snapshot is bound to the catalog generation at dispatch: a
         // session reset or rediscovery during the call invalidates it.
         let snapshot = hub.read_only_snapshot(server, tool).await;
-        match hub.call_tool(server, tool, arguments).await {
+        match hub.call(server, tool, arguments).await {
             Ok(output) => {
                 let remote_read_only = snapshot.still_qualifies(hub, server).await;
                 let status = if output.is_error {
@@ -2312,7 +2313,7 @@ impl ToolHost for RuntimeToolHost {
         descriptors
     }
 
-    fn mcp_hub(&self) -> Option<Arc<super::mcp_http::McpHttpHub>> {
+    fn mcp_hub(&self) -> Option<Arc<super::mcp_hub::McpHub>> {
         self.mcp_hub.clone()
     }
 
@@ -5166,7 +5167,7 @@ line-two-v2
 
         // Next host build: the daemon attaches the freshly reloaded hub, and
         // the pair appears alongside the still-advertised install tool.
-        let hub = McpHttpHub::from_kepik_home(&home).expect("hub after install");
+        let hub = McpHub::from_kepik_home(&home, None).expect("hub after install");
         assert_eq!(hub.server_names(), vec!["docs"]);
         let journal = Arc::new(Mutex::new(Journal::new(&home, "session").unwrap()));
         let next = RuntimeToolHost::new(journal, workspace.path(), "session")

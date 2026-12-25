@@ -429,14 +429,14 @@ fn qualification_refuses_a_mount_that_cannot_be_bounded() {
         McpMountSpec::new("files", "cmd").qualify().unwrap_err(),
         MountRefusal::NoExposedTools
     );
-    assert_eq!(
-        McpMountSpec::new("files", "cmd")
-            .exposing(["read_file"])
-            .requiring_network()
-            .qualify()
-            .unwrap_err(),
-        MountRefusal::NetworkNotPermitted
-    );
+    // Network is an explicit opt-in recorded on the qualified mount; the
+    // spawn boundary grants it only when declared.
+    let networked = McpMountSpec::new("files", "cmd")
+        .exposing(["read_file"])
+        .requiring_network()
+        .qualify()
+        .expect("network opt-in qualifies");
+    assert!(networked.requires_network());
 }
 
 #[tokio::test]
