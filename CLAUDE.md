@@ -62,7 +62,7 @@ Full contract: [`docs/decisions/006-workspace-access.md`](docs/decisions/006-wor
 **In every mutating posture:** full journaling (an `action` row before the effect, an `effect_started` boundary, one truthful terminal `tool_result`; in-doubt writes fail closed and settle via `/recover call=applied|not_applied|unknown`). With `KEPIK_SUBAGENTS=on`, a `mode=rw` child under `project`/`machine` inherits the parent's exact grant, rooted in the same launch directory, with its own durable receipts; under `staged` a writing child is refused because the per-effect approval channel is not routed to child sessions.
 
 **NOT authorized:**
-- The web `fetch` tool and `proc` handle control are not implemented in the daemon runtime, and MCP stdio mounts are not enabled. Streamable HTTP MCP servers from `~/.kepik/mcp.json` are supported.
+- The web `fetch` tool and `proc` handle control are not implemented in the daemon runtime. Streamable HTTP MCP servers from `~/.kepik/mcp.json` need no opt-in; stdio MCP mounts are off by default and enabled with `KEPIK_MCP_STDIO=1` (an invalid value is a startup error).
 - `..`, symlink escapes, a session `cwd` that differs from the launch directory, a launch directory overlapping `KEPIK_HOME`, or writing outside the granted roots.
 - Silent authority switch / cutover of native storage, touching `~/.kern`, or pushing to a remote without explicit authorization.
 
