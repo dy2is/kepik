@@ -18,9 +18,10 @@ const MAX_APPROVAL_TIMEOUT_S: u64 = 86_400;
 const LEGACY_HOME_NAME: &str = ".kern";
 const NATIVE_HOME_NAME: &str = ".kepik";
 
-/// MCP stdio mounts are deliberately quarantined in this build. This reason is
-/// reported to clients and is not configurable at startup.
-pub(crate) const MCP_DISABLED_REASON: &str = "MCP stdio mounts are not enabled in this build";
+/// MCP stdio mounts are off by default and enabled only by an explicit
+/// operator opt-in. This reason is reported to clients while they are off.
+pub(crate) const MCP_DISABLED_REASON: &str =
+    "MCP stdio mounts are disabled; set KEPIK_MCP_STDIO=1 to enable them";
 
 /// Hard bound on the operator-selected DeepThink evidence list. The core
 /// read-only controller reads exactly the named workspace-relative files —
@@ -215,7 +216,10 @@ pub(crate) struct StartupConfig {
     pub sandbox_exec_net: kepik_core::NetworkMode,
     /// Snapshot of platform sandbox availability at startup.
     pub sandbox_status: kepik_core::SandboxStatus,
-    /// Always `true`; MCP stdio mounts are quarantined in this build.
+    /// `true` unless `KEPIK_MCP_STDIO` explicitly opts in to stdio servers
+    /// (sandboxed on Unix; direct and unsandboxed on Windows). Absent or a
+    /// false value preserves the default quarantine; an invalid value is a
+    /// startup error.
     pub mcp_disabled: bool,
 }
 
@@ -228,6 +232,7 @@ impl StartupConfig {
         read_only_slice: Option<OsString>,
         effects: Option<OsString>,
         effects_workspace: Option<OsString>,
+        mcp_stdio: Option<OsString>,
     ) -> io::Result<Self> {
         Self::from_environment_with_deepthink(
             kepik_home,
@@ -245,6 +250,7 @@ impl StartupConfig {
             None,
             None,
             None,
+            mcp_stdio,
         )
     }
 
@@ -265,6 +271,7 @@ impl StartupConfig {
         approval_timeout_s: Option<OsString>,
         exec_net: Option<OsString>,
         tools: Option<OsString>,
+        mcp_stdio: Option<OsString>,
     ) -> io::Result<Self> {
         let home = home.map(PathBuf::from);
         let kepik_home = match kepik_home {
@@ -475,7 +482,10 @@ impl StartupConfig {
 
         let sandbox_exec_net = resolve_exec_net(exec_net)?;
         let sandbox_status = snapshot_sandbox_status(sandbox_exec_net);
-        let mcp_disabled = true;
+        // Explicit opt-in only: absent or a false value keeps the stdio
+        // quarantine; an invalid value is a startup error, never a silent
+        // disable or enable.
+        let mcp_disabled = !parse_mcp_stdio_flag(mcp_stdio)?;
 
         Ok(Self {
             kepik_home,
@@ -841,6 +851,24 @@ fn parse_bool_flag(name: &str, value: OsString) -> io::Result<bool> {
             "{name} must be one of 0, 1, false, true, off, on"
         ))),
     }
+}
+
+/// Resolve the `KEPIK_MCP_STDIO` opt-in ONCE at the product boundary.
+///
+/// DEFAULT OFF (quarantine preserved). Unset => OFF. `1`/`true`/`on` enable,
+/// `0`/`false`/`off` disable. Any other value is a startup error naming the
+/// flag, and a present non-Unicode value is an error rather than "unset".
+///
+/// The user enables stdio servers by setting `KEPIK_MCP_STDIO=1` in the
+/// daemon environment before launch. On Unix they run through the bubblewrap
+/// planner; on Windows they run directly and are unsandboxed, and their
+/// network cannot be isolated. See `McpStdioMount::spawn_with_env` and
+/// `McpStdioMount::spawn_direct`.
+fn parse_mcp_stdio_flag(value: Option<OsString>) -> io::Result<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    parse_bool_flag("KEPIK_MCP_STDIO", value)
 }
 
 fn invalid_startup(message: impl Into<String>) -> io::Error {
@@ -1528,6 +1556,7 @@ impl DaemonConfig {
             std::env::var_os("KEPIK_APPROVAL_TIMEOUT_S"),
             std::env::var_os("KEPIK_EXEC_NET"),
             std::env::var_os("KEPIK_TOOLS"),
+            std::env::var_os("KEPIK_MCP_STDIO"),
         )?;
         let first_party_route =
             crate::provider_routes::resolve_first_party_route_os(&|key| std::env::var_os(key))?;
@@ -1699,8 +1728,8 @@ impl DaemonConfig {
             approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_S),
             // Loopback fixtures get the safe posture: isolated networking, the
             // same bubblewrap snapshot a real startup would take, and MCP
-            // disabled. A fixture therefore cannot accidentally advertise an
-            // open network mode or an enabled MCP mount.
+            // stdio disabled. A fixture therefore cannot accidentally
+            // advertise an open network mode or an enabled MCP mount.
             sandbox_exec_net: kepik_core::NetworkMode::Isolated,
             sandbox_exec_root_machine: false,
             sandbox_status: snapshot_sandbox_status(kepik_core::NetworkMode::Isolated),
@@ -1737,7 +1766,8 @@ impl DaemonConfig {
         &self.sandbox_status
     }
 
-    /// Whether MCP stdio mounts are disabled in this build (always true).
+    /// Whether MCP stdio mounts are disabled. Default `true`; the operator
+    /// opts in with `KEPIK_MCP_STDIO=1` in the daemon environment.
     pub fn mcp_disabled(&self) -> bool {
         self.mcp_disabled
     }
@@ -2323,6 +2353,7 @@ mod effects_config_tests {
             read_only_slice.map(OsString::from),
             effects.map(OsString::from),
             workspace.map(|path| path.as_os_str().to_owned()),
+            None,
         )
     }
 
@@ -2485,6 +2516,7 @@ mod effects_config_tests {
             None,
             None,
             Some(OsString::from("off")),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -2750,6 +2782,7 @@ mod effects_config_tests {
             None,
             value.map(OsString::from),
             None,
+            None,
         )
     }
 
@@ -2808,6 +2841,7 @@ mod effects_config_tests {
             None,
             None,
             value.map(OsString::from),
+            None,
         )
     }
 
@@ -2909,6 +2943,7 @@ mod effects_config_tests {
             None,
             None,
             Some(OsString::from("off")),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -2930,6 +2965,55 @@ mod effects_config_tests {
         assert!(!config.sandbox_status().available);
         #[cfg(target_os = "linux")]
         assert_eq!(config.sandbox_status().kind, "bubblewrap");
+    }
+
+    #[test]
+    fn mcp_stdio_flag_defaults_off_and_refuses_unknown_values() {
+        assert!(!parse_mcp_stdio_flag(None).unwrap());
+        for value in ["0", "false", "off", "FALSE", " Off "] {
+            assert!(
+                !parse_mcp_stdio_flag(Some(OsString::from(value))).unwrap(),
+                "{value}"
+            );
+        }
+        for value in ["1", "true", "on", "TRUE", " On "] {
+            assert!(
+                parse_mcp_stdio_flag(Some(OsString::from(value))).unwrap(),
+                "{value}"
+            );
+        }
+        // Present-but-invalid values are startup errors, never a silent
+        // fallback to either posture.
+        for value in ["", "yes", "enabled", "2"] {
+            let error = parse_mcp_stdio_flag(Some(OsString::from(value))).unwrap_err();
+            assert!(error.to_string().contains("KEPIK_MCP_STDIO"), "{error}");
+        }
+    }
+
+    #[test]
+    fn startup_mcp_stdio_defaults_to_disabled_and_opts_in_explicitly() {
+        let kepik_home = tempdir().unwrap();
+        let startup = |mcp_stdio: Option<&str>| {
+            StartupConfig::from_environment(
+                Some(kepik_home.path().as_os_str().to_owned()),
+                None,
+                Some(OsString::from("127.0.0.1:0")),
+                None,
+                None,
+                None,
+                mcp_stdio.map(OsString::from),
+            )
+        };
+        // Absent and explicit false values preserve the quarantine.
+        for value in [None, Some("0"), Some("false"), Some("off")] {
+            assert!(startup(value).unwrap().mcp_disabled, "{value:?}");
+        }
+        // Only an explicit true value lifts it.
+        for value in [Some("1"), Some("true"), Some("on")] {
+            assert!(!startup(value).unwrap().mcp_disabled, "{value:?}");
+        }
+        let invalid = startup(Some("maybe")).unwrap_err();
+        assert!(invalid.to_string().contains("KEPIK_MCP_STDIO"), "{invalid}");
     }
 
     #[test]
@@ -2965,6 +3049,7 @@ mod effects_config_tests {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -2990,6 +3075,7 @@ mod effects_config_tests {
             controller.map(OsString::from),
             evidence_workspace.map(|path| path.as_os_str().to_owned()),
             evidence_files.map(OsString::from),
+            None,
             None,
             None,
             None,
@@ -3024,6 +3110,7 @@ mod effects_config_tests {
             None,
             None,
             value.map(OsString::from),
+            None,
             None,
             None,
         )

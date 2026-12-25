@@ -25,6 +25,7 @@
 //!   mount notifies the server with `notifications/cancelled`, and any late
 //!   response for that id is discarded.
 
+#[cfg(not(windows))]
 use super::process::configure_sandboxed_command;
 use super::redact;
 use super::sandbox::{NetworkMode, SandboxConfig};
@@ -1405,16 +1406,48 @@ impl McpStdioMount {
         Self::spawn_with_env(mount, sandbox, network, &BTreeMap::new()).await
     }
 
-    /// Spawn with the operator-configured environment for this server.
+    /// Spawn a qualified mount with an explicit argv, without any shell or
+    /// sandbox. This is the Windows transport: `cmd` is deliberately not used,
+    /// so a configured argument containing `&`, `|`, `^`, `%VAR%` or `>` stays
+    /// a literal argv element and can never become shell syntax.
     ///
-    /// The environment is applied *after* [`configure_sandboxed_command`]
-    /// cleared and rebuilt the inherited environment: these values are
-    /// explicit `mcp.json` configuration (like HTTP headers) and may include
-    /// credentials. They are never logged or echoed in an error.
+    /// The daemon environment is inherited; `env` is applied on top. Values may
+    /// be credentials and are never logged. stderr is discarded, stdin/stdout
+    /// are piped for JSON-RPC, and the child is killed on drop.
+    pub async fn spawn_direct(
+        mount: QualifiedMount,
+        command: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<Self, McpError> {
+        let mut process = Command::new(command);
+        process.args(args);
+        process.envs(env.iter().map(|(key, value)| (key, value)));
+        process
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = process.spawn()?;
+        let stdin = child.stdin.take().ok_or(McpError::StdioUnavailable)?;
+        let stdout = child.stdout.take().ok_or(McpError::StdioUnavailable)?;
+        Ok(Self {
+            mount: McpMount::new(mount, BufReader::new(stdout), stdin),
+            child,
+        })
+    }
+
+    /// Spawn a qualified mount through the shared sandbox planner and the
+    /// shared environment/process constructor. Server stderr is discarded: it
+    /// is never model-visible and never retained.
     ///
-    /// `NetworkMode::Full` is granted only when the mount declared
-    /// `requiring_network()`; the sandbox planner still enforces the
-    /// operator-configured network ceiling.
+    /// `network` may only be `Full` for a mount that explicitly declared
+    /// `requiring_network()`; anything else is refused before planning.
+    ///
+    /// This is the Unix sandboxed path. It never falls back to an unsandboxed
+    /// process when bubblewrap is unavailable: the spawn is refused instead.
+    /// Windows has no bubblewrap backend; callers there must choose
+    /// [`McpStdioMount::spawn_direct`] explicitly.
     pub async fn spawn_with_env(
         mount: QualifiedMount,
         sandbox: &SandboxConfig,
@@ -1429,33 +1462,45 @@ impl McpStdioMount {
         if !network_allowed {
             return Err(McpError::NetworkNotPermitted);
         }
-        let env_pairs: Vec<(String, String)> = env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let plan = sandbox
-            .plan_shell_with_network_and_env(mount.command(), network, &env_pairs)
-            .map_err(|error| McpError::Sandbox(error.to_string()))?;
-        let mut command = Command::new(&plan.program);
-        configure_sandboxed_command(&mut command, &plan);
-        // The planner already placed each pair after `--clearenv` inside the
-        // sandbox. Setting it on the launcher too keeps non-bwrap backends
-        // consistent; values are never logged.
-        for (key, value) in env {
-            command.env(key, value);
+
+        #[cfg(windows)]
+        {
+            let _ = (sandbox, env);
+            return Err(McpError::Sandbox(
+                "the bubblewrap sandbox is unavailable on Windows; use spawn_direct".into(),
+            ));
         }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = command.spawn()?;
-        let stdin = child.stdin.take().ok_or(McpError::StdioUnavailable)?;
-        let stdout = child.stdout.take().ok_or(McpError::StdioUnavailable)?;
-        Ok(Self {
-            mount: McpMount::new(mount, BufReader::new(stdout), stdin),
-            child,
-        })
+
+        #[cfg(not(windows))]
+        {
+            let env_pairs: Vec<(String, String)> = env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let plan = sandbox
+                .plan_shell_with_network_and_env(mount.command(), network, &env_pairs)
+                .map_err(|error| McpError::Sandbox(error.to_string()))?;
+            let mut command = Command::new(&plan.program);
+            configure_sandboxed_command(&mut command, &plan);
+            // The planner already placed each pair after `--clearenv` inside
+            // the sandbox. Setting it on the launcher too keeps non-bwrap
+            // backends consistent; values are never logged.
+            for (key, value) in env {
+                command.env(key, value);
+            }
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = command.spawn()?;
+            let stdin = child.stdin.take().ok_or(McpError::StdioUnavailable)?;
+            let stdout = child.stdout.take().ok_or(McpError::StdioUnavailable)?;
+            Ok(Self {
+                mount: McpMount::new(mount, BufReader::new(stdout), stdin),
+                child,
+            })
+        }
     }
 
     pub fn mount(&self) -> &QualifiedMount {

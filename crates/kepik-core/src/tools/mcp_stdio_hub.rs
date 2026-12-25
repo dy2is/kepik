@@ -96,9 +96,10 @@ impl StdioMcpHub {
         super::mcp_http::mcp_descriptors(&self.server_names())
     }
 
-    /// Host PID of the live sandbox child for one server. Test-only: the
-    /// child's own PID inside the sandbox PID namespace is not the host PID.
-    #[cfg(test)]
+    /// Host PID of the live sandbox child for one server. Test-only and
+    /// Linux-only: the child's own PID inside the sandbox PID namespace is not
+    /// the host PID.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) async fn child_id(&self, server: &str) -> Option<u32> {
         let entry = self.servers.get(server)?;
         let state = entry.state.lock().await;
@@ -278,12 +279,16 @@ impl StdioMcpHub {
         }
         if state.mount.is_none() {
             let name = entry.config.name.clone();
-            let spec = McpMountSpec::new(
-                name.clone(),
-                shell_command_line(&entry.config.command, &entry.config.args),
-            )
-            .exposing_all()
-            .with_timeouts(DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT);
+            // The sandboxed branch needs one POSIX shell line; the Windows
+            // direct branch keeps argv separate and never invokes a shell.
+            let command_line = if cfg!(windows) {
+                entry.config.command.clone()
+            } else {
+                shell_command_line(&entry.config.command, &entry.config.args)
+            };
+            let spec = McpMountSpec::new(name.clone(), command_line)
+                .exposing_all()
+                .with_timeouts(DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT);
             let spec = if entry.config.network {
                 spec.requiring_network()
             } else {
@@ -297,12 +302,29 @@ impl StdioMcpHub {
             } else {
                 NetworkMode::Isolated
             };
-            let mut mount =
+            // Windows has no bubblewrap backend: spawn the argv directly,
+            // unsandboxed. Every other platform uses the sandbox planner and
+            // refuses rather than silently running unsandboxed.
+            let spawned = if cfg!(windows) {
+                let env_pairs: Vec<(String, String)> = entry
+                    .config
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                McpStdioMount::spawn_direct(
+                    qualified,
+                    &entry.config.command,
+                    &entry.config.args,
+                    &env_pairs,
+                )
+                .await
+            } else {
                 McpStdioMount::spawn_with_env(qualified, &self.sandbox, network, &entry.config.env)
                     .await
-                    .map_err(|error| {
-                        format!("MCP stdio server '{name}' failed to start: {error}")
-                    })?;
+            };
+            let mut mount = spawned
+                .map_err(|error| format!("MCP stdio server '{name}' failed to start: {error}"))?;
             mount.handshake("kepik").await.map_err(|error| {
                 format!("MCP stdio server '{name}' failed the handshake: {error}")
             })?;
@@ -351,9 +373,11 @@ impl StdioMcpHub {
     }
 }
 
-/// Build the single shell command string the sandbox planner runs for a stdio
-/// server. Every argv token is POSIX-quoted, so a configured argument can
-/// never become shell syntax.
+/// Build the single POSIX command line the sandbox planner runs for a stdio
+/// server. This is used only by the sandboxed branch; the Windows direct
+/// branch keeps `command` and `args` separate and never invokes a shell.
+/// Every argv token is quoted, so a configured argument cannot become shell
+/// syntax.
 pub(crate) fn shell_command_line(command: &str, args: &[String]) -> String {
     std::iter::once(command)
         .chain(args.iter().map(String::as_str))
@@ -384,6 +408,7 @@ pub(crate) mod test_support {
     use crate::tools::mcp_http::McpConfigFile;
     use crate::tools::sandbox::SandboxConfig;
     use serde_json::json;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -511,6 +536,30 @@ while True:
             .valid_stdio_servers()
     }
 
+    /// Python mock without a sandbox. Used by the cross-platform
+    /// `spawn_direct` test; only `python3` is required.
+    pub(crate) struct DirectMock {
+        pub(crate) _workspace: tempfile::TempDir,
+        pub(crate) script: std::path::PathBuf,
+        pub(crate) pidfile: std::path::PathBuf,
+    }
+
+    pub(crate) fn direct_mock() -> Option<DirectMock> {
+        if !python3_available() {
+            eprintln!("skipped: python3 is unavailable");
+            return None;
+        }
+        let workspace = tempdir().unwrap();
+        let script = workspace.path().join("mock_mcp.py");
+        std::fs::write(&script, MOCK_SERVER).unwrap();
+        let pidfile = workspace.path().join("mcp.pid");
+        Some(DirectMock {
+            _workspace: workspace,
+            script,
+            pidfile,
+        })
+    }
+
     #[test]
     fn argv_is_posix_quoted_so_arguments_cannot_become_shell_syntax() {
         assert_eq!(
@@ -632,6 +681,42 @@ while True:
         // Unknown tools never reach the transport but keep a valid name.
         let denied = hub.call("local", "bad/name", json!({})).await.unwrap_err();
         assert_eq!(denied.dispatch, RemoteDispatch::NotSent);
+    }
+
+    /// Cross-platform `spawn_direct` proof: no sandbox, argv only, env applied.
+    /// On Windows this is the production stdio transport; on Linux it exercises
+    /// the same function without bubblewrap. Skips only when `python3` is
+    /// absent.
+    #[tokio::test]
+    async fn spawn_direct_handshakes_lists_and_calls_a_python_mock() {
+        let Some(mock) = direct_mock() else { return };
+        let mount = McpMountSpec::new("direct", "python3")
+            .exposing_all()
+            .with_timeouts(DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .qualify()
+            .expect("mount qualifies");
+        let args = vec![
+            mock.script.to_string_lossy().into_owned(),
+            mock.pidfile.to_string_lossy().into_owned(),
+        ];
+        let env = vec![("KEPIK_MCP_TEST_ENV".to_owned(), "visible-value".to_owned())];
+        let mut child = McpStdioMount::spawn_direct(mount, "python3", &args, &env)
+            .await
+            .expect("direct spawn");
+        let handshake = child.handshake("kepik").await.expect("handshake");
+        assert_eq!(handshake.server_name, "mock-visible-value");
+        let tools = child.list_tools().await.expect("list tools");
+        assert_eq!(tools.len(), 4);
+        let mut registry = McpSchemaRegistry::new();
+        let registered = child.register(&mut registry).await.expect("register");
+        assert_eq!(registered.len(), 4);
+        let output = child
+            .call_tool("echo", json!({"message": "hi"}))
+            .await
+            .expect("call echo");
+        assert!(output.text.contains("hi"), "{}", output.text);
+        // The mock intentionally ignores stdin EOF; kill_on_drop ends it.
+        drop(child);
     }
 
     #[tokio::test]

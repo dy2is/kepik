@@ -212,9 +212,16 @@ impl InstallFailure {
 /// surface, may carry credentials, and a stdio command runs a local program,
 /// so it is never approval-free.
 pub fn mcp_install_descriptor() -> ToolDescriptor {
+    let windows_note = if cfg!(windows) {
+        " On Windows a stdio command runs unsandboxed and its network is not isolated."
+    } else {
+        ""
+    };
     ToolDescriptor {
         name: MCP_INSTALL_TOOL.to_owned(),
-        description: "Install or update one MCP server in the daemon's mcp.json so its tools become callable. Two transports are supported: a Streamable HTTP 'url' (http:// or https://), or a stdio 'command' that runs a local program such as uvx with optional 'args' and 'env'. Exactly one of url and command is required; the entry type is inferred. This is how you add MCP capability yourself: after approval, the daemon hot-reloads mcp.json and mcp_search/mcp_call appear on the next turn. Header and env values are written but never echoed; stdio 'network' defaults to false and grants that local server network access. A duplicate name is refused unless replace=true, and a corrupt mcp.json is never overwritten.".to_owned(),
+        description: format!(
+            "Install or update one MCP server in the daemon's mcp.json so its tools become callable. Two transports are supported: a Streamable HTTP 'url' (http:// or https://), or a stdio 'command' that runs a local program such as uvx with optional 'args' and 'env'. Exactly one of url and command is required; the entry type is inferred. This is how you add MCP capability yourself: after approval, the daemon hot-reloads mcp.json and mcp_search/mcp_call appear on the next turn. Header and env values are written but never echoed; stdio 'network' defaults to false and grants that local server network access. A duplicate name is refused unless replace=true, and a corrupt mcp.json is never overwritten.{windows_note}"
+        ),
         input_schema: json!({
             "type": "object",
             "required": ["name"],
@@ -771,9 +778,15 @@ pub fn approval_preview(arguments: &Value) -> Option<String> {
                 display_names(&names)
             })
             .unwrap_or_else(|| "none".to_owned());
+        let execution = if cfg!(windows) {
+            "\nexecution: runs a local command; unsandboxed on Windows, network not isolated"
+        } else {
+            ""
+        };
         return Some(format!(
             "target: {target}\nserver: {}\ntransport: stdio\ncommand: {}\nargs: {args}\nenv: \
-             {env} (values not shown)\nnetwork: {}\nreplace: {}\ntrust_read_only_hints: {}",
+             {env} (values not shown)\nnetwork: {}\nreplace: {}\ntrust_read_only_hints: \
+             {}{execution}",
             field("name"),
             // The exact command, escaped: display_field would turn a control
             // character into '?' and lose bytes the operator is approving.
