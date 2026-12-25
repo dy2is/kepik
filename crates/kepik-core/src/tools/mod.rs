@@ -7,7 +7,9 @@ pub mod fs;
 mod machine;
 pub mod mcp;
 pub mod mcp_http;
+pub mod mcp_hub;
 pub mod mcp_install;
+pub mod mcp_stdio_hub;
 pub mod model;
 pub mod plan;
 pub mod policy;
@@ -32,12 +34,14 @@ pub use fs::FsTool;
 pub use machine::WorkspaceAccess;
 pub use mcp_http::{
     mcp_descriptors, McpCallOutput, McpConfigFile, McpHttpHub, McpSearchOutput, McpServerConfig,
-    McpToolInfo,
+    McpToolInfo, ValidatedStdioServer,
 };
+pub use mcp_hub::{IntoMcpHub, McpHub, McpReadOnlySnapshot};
 pub use mcp_install::{
     mcp_install_descriptor, InstallFailure, InstallOutcome, InstallParams, InstallTransport,
     InstalledTarget, MCP_INSTALL_TOOL,
 };
+pub use mcp_stdio_hub::StdioMcpHub;
 pub use model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 pub use plan::{PlanSnapshot, PlanStep, PlanStepStatus, PlanUpdate, WorkingNote};
 pub use policy::{ApprovalRule, MutationApproval, PolicyContext, PolicyDecision, PolicyEngine};

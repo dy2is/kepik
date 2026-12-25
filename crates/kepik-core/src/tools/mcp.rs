@@ -7,9 +7,11 @@
 //!
 //! Boundaries this module holds:
 //!
-//! - A mount is refused unless it declares a non-empty, well-formed set of
-//!   exposed tools, a supported protocol version, bounded timeouts, and no
-//!   network need. `QualifiedMount` is the only spawn/register input, so an
+//! - A mount is refused unless it declares either a non-empty, well-formed
+//!   allowlist or the explicit wildcard mode, a supported protocol version,
+//!   and bounded timeouts. Network access is opt-in: the declaration records
+//!   the request, and the spawn boundary grants `Full` only when it was
+//!   declared. `QualifiedMount` is the only spawn/register input, so an
 //!   unqualified mount cannot reach a process.
 //! - Framing is one JSON-RPC message per `\n`-terminated line, bounded before
 //!   allocation, and resumable: partial frames survive a dropped read future so
@@ -62,6 +64,9 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// precede the awaited response before the connection fails closed.
 const MAX_SKIPPED_MESSAGES: usize = 64;
 
+/// Upper bound on `tools/list` pages fetched for one catalog refresh.
+const MAX_LIST_PAGES: usize = 8;
+
 const JSONRPC_VERSION: &str = "2.0";
 const METHOD_INITIALIZE: &str = "initialize";
 const METHOD_INITIALIZED: &str = "notifications/initialized";
@@ -111,7 +116,7 @@ pub enum MountRefusal {
     InvalidHandshakeTimeout,
     #[error("mount request timeout must be 1 ms..=300 s")]
     InvalidRequestTimeout,
-    #[error("MCP mounts cannot request network access in this lane")]
+    #[error("MCP network access was requested without an operator opt-in")]
     NetworkNotPermitted,
 }
 
@@ -201,6 +206,10 @@ pub struct McpMountSpec {
     pub id: String,
     pub command: String,
     pub exposes: Vec<String>,
+    /// Wildcard capability mode: any valid tool name the server lists is
+    /// exposed. Mutually exclusive with an explicit allowlist; the last
+    /// builder call wins.
+    pub expose_all: bool,
     pub protocol_version: Option<String>,
     pub handshake_timeout: Duration,
     pub request_timeout: Duration,
@@ -213,6 +222,7 @@ impl McpMountSpec {
             id: id.into(),
             command: command.into(),
             exposes: Vec::new(),
+            expose_all: false,
             protocol_version: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -227,7 +237,17 @@ impl McpMountSpec {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        self.expose_all = false;
         self.exposes = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Expose any valid tool the server lists. This is the user-installed
+    /// server mode: the server's own `tools/list` is the catalog, bounded by
+    /// [`MAX_TOOLS_PER_MOUNT`] and validated by the mounted schema registry.
+    pub fn exposing_all(mut self) -> Self {
+        self.expose_all = true;
+        self.exposes.clear();
         self
     }
 
@@ -257,21 +277,23 @@ impl McpMountSpec {
         if command.is_empty() || command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
             return Err(MountRefusal::InvalidCommand);
         }
-        if self.exposes.is_empty() {
+        if !self.expose_all && self.exposes.is_empty() {
             return Err(MountRefusal::NoExposedTools);
         }
-        if self.exposes.len() > MAX_TOOLS_PER_MOUNT {
+        if !self.expose_all && self.exposes.len() > MAX_TOOLS_PER_MOUNT {
             return Err(MountRefusal::TooManyTools {
                 count: self.exposes.len(),
                 limit: MAX_TOOLS_PER_MOUNT,
             });
         }
         let mut exposes = BTreeSet::new();
-        for tool in &self.exposes {
-            if !valid_tool_name(tool) {
-                return Err(MountRefusal::InvalidToolName(tool.clone()));
+        if !self.expose_all {
+            for tool in &self.exposes {
+                if !valid_tool_name(tool) {
+                    return Err(MountRefusal::InvalidToolName(tool.clone()));
+                }
+                exposes.insert(tool.clone());
             }
-            exposes.insert(tool.clone());
         }
         let protocol_version = self
             .protocol_version
@@ -286,14 +308,13 @@ impl McpMountSpec {
         if self.request_timeout.is_zero() || self.request_timeout > MAX_REQUEST_TIMEOUT {
             return Err(MountRefusal::InvalidRequestTimeout);
         }
-        if self.requires_network {
-            return Err(MountRefusal::NetworkNotPermitted);
-        }
         Ok(QualifiedMount {
             id: self.id.clone(),
             command: command.to_owned(),
             protocol_version,
             exposes,
+            exposes_all: self.expose_all,
+            requires_network: self.requires_network,
             handshake_timeout: self.handshake_timeout,
             request_timeout: self.request_timeout,
         })
@@ -307,6 +328,8 @@ pub struct QualifiedMount {
     command: String,
     protocol_version: String,
     exposes: BTreeSet<String>,
+    exposes_all: bool,
+    requires_network: bool,
     handshake_timeout: Duration,
     request_timeout: Duration,
 }
@@ -328,9 +351,26 @@ impl QualifiedMount {
         &self.exposes
     }
 
+    /// Whether the mount declared the wildcard capability mode.
+    pub fn exposes_all(&self) -> bool {
+        self.exposes_all
+    }
+
+    /// Whether the mount explicitly opted in to network access. The spawn
+    /// boundary grants `NetworkMode::Full` only when this is true.
+    pub fn requires_network(&self) -> bool {
+        self.requires_network
+    }
+
     /// Capability check used before any tool call reaches the transport.
+    /// Wildcard mounts accept any valid MCP tool name; explicit mounts keep
+    /// the exact allowlist they declared.
     pub fn exposes_tool(&self, tool: &str) -> bool {
-        self.exposes.contains(tool)
+        if self.exposes_all {
+            valid_tool_name(tool)
+        } else {
+            self.exposes.contains(tool)
+        }
     }
 
     pub fn handshake_timeout(&self) -> Duration {
@@ -398,6 +438,7 @@ pub struct RegisteredTool {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct RegisteredMount {
     exposes: BTreeSet<String>,
+    exposes_all: bool,
     tools: BTreeMap<String, McpToolSchema>,
 }
 
@@ -474,6 +515,7 @@ impl McpSchemaRegistry {
             mount.id().to_owned(),
             RegisteredMount {
                 exposes: mount.exposes().clone(),
+                exposes_all: mount.exposes_all(),
                 tools: validated,
             },
         );
@@ -486,7 +528,7 @@ impl McpSchemaRegistry {
             .mounts
             .get(mount_id)
             .ok_or_else(|| RegistryError::UnknownMount(mount_id.to_owned()))?;
-        if !mount.exposes.contains(tool) {
+        if !(mount.exposes_all || mount.exposes.contains(tool)) {
             return Err(RegistryError::CapabilityDenied {
                 mount: mount_id.to_owned(),
                 tool: tool.to_owned(),
@@ -804,28 +846,56 @@ where
     }
 
     pub async fn list_tools(&mut self, limit: Duration) -> Result<Vec<McpToolSchema>, McpError> {
-        let result = self
-            .request(METHOD_LIST_TOOLS, Some(json!({})), limit, None)
-            .await?;
-        let tools = result
-            .get("tools")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                McpError::InvalidMessage("tools/list result has no tools array".into())
-            })?;
-        if tools.len() > MAX_TOOLS_PER_MOUNT {
-            return Err(McpError::InvalidMessage(format!(
-                "tools/list returned {} tools, above the limit of {MAX_TOOLS_PER_MOUNT}",
-                tools.len()
-            )));
+        let mut parsed = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        for _ in 0..MAX_LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
+            };
+            let result = self
+                .request(METHOD_LIST_TOOLS, Some(params), limit, None)
+                .await?;
+            let tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    McpError::InvalidMessage("tools/list result has no tools array".into())
+                })?;
+            if parsed.len() + tools.len() > MAX_TOOLS_PER_MOUNT {
+                return Err(McpError::InvalidMessage(format!(
+                    "tools/list returned more than the limit of {MAX_TOOLS_PER_MOUNT} tools"
+                )));
+            }
+            for value in tools {
+                parsed.push(serde_json::from_value(value.clone()).map_err(|error| {
+                    McpError::InvalidMessage(format!("tools/list entry is invalid: {error}"))
+                })?);
+            }
+            cursor = match result.get("nextCursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(next)) if next.is_empty() => None,
+                Some(Value::String(next)) => Some(next.clone()),
+                Some(_) => {
+                    return Err(McpError::InvalidMessage(
+                        "tools/list nextCursor must be a string".into(),
+                    ));
+                }
+            };
+            let Some(next) = cursor.clone() else {
+                return Ok(parsed);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(McpError::InvalidMessage(
+                    "tools/list repeated a pagination cursor".into(),
+                ));
+            }
+            cursor = Some(next);
         }
-        let mut parsed = Vec::with_capacity(tools.len());
-        for value in tools {
-            parsed.push(serde_json::from_value(value.clone()).map_err(|error| {
-                McpError::InvalidMessage(format!("tools/list entry is invalid: {error}"))
-            })?);
-        }
-        Ok(parsed)
+        Err(McpError::InvalidMessage(format!(
+            "tools/list exceeded the page limit of {MAX_LIST_PAGES}"
+        )))
     }
 
     /// Call one tool and return its redacted text output.
@@ -1322,22 +1392,58 @@ impl std::fmt::Debug for McpStdioMount {
 
 impl McpStdioMount {
     /// Spawn a qualified mount through the shared sandbox planner and the
-    /// shared environment/process constructor. Network other than `Isolated`
-    /// is refused here, whatever the caller asked for. Server stderr is
-    /// discarded: it is never model-visible and never retained.
+    /// shared environment/process constructor. Server stderr is discarded: it
+    /// is never model-visible and never retained.
+    ///
+    /// `network` may only be `Full` for a mount that explicitly declared
+    /// `requiring_network()`; anything else is refused before planning.
     pub async fn spawn(
         mount: QualifiedMount,
         sandbox: &SandboxConfig,
         network: NetworkMode,
     ) -> Result<Self, McpError> {
-        if network != NetworkMode::Isolated {
+        Self::spawn_with_env(mount, sandbox, network, &BTreeMap::new()).await
+    }
+
+    /// Spawn with the operator-configured environment for this server.
+    ///
+    /// The environment is applied *after* [`configure_sandboxed_command`]
+    /// cleared and rebuilt the inherited environment: these values are
+    /// explicit `mcp.json` configuration (like HTTP headers) and may include
+    /// credentials. They are never logged or echoed in an error.
+    ///
+    /// `NetworkMode::Full` is granted only when the mount declared
+    /// `requiring_network()`; the sandbox planner still enforces the
+    /// operator-configured network ceiling.
+    pub async fn spawn_with_env(
+        mount: QualifiedMount,
+        sandbox: &SandboxConfig,
+        network: NetworkMode,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self, McpError> {
+        let network_allowed = match network {
+            NetworkMode::Isolated => true,
+            NetworkMode::Full => mount.requires_network(),
+            NetworkMode::Allow | NetworkMode::Invalid => false,
+        };
+        if !network_allowed {
             return Err(McpError::NetworkNotPermitted);
         }
+        let env_pairs: Vec<(String, String)> = env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         let plan = sandbox
-            .plan_shell_with_network(mount.command(), NetworkMode::Isolated)
+            .plan_shell_with_network_and_env(mount.command(), network, &env_pairs)
             .map_err(|error| McpError::Sandbox(error.to_string()))?;
         let mut command = Command::new(&plan.program);
         configure_sandboxed_command(&mut command, &plan);
+        // The planner already placed each pair after `--clearenv` inside the
+        // sandbox. Setting it on the launcher too keeps non-bwrap backends
+        // consistent; values are never logged.
+        for (key, value) in env {
+            command.env(key, value);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1467,10 +1573,79 @@ mod tests {
                 .qualify(),
             Err(MountRefusal::InvalidHandshakeTimeout)
         );
+        // Network is an explicit opt-in recorded on the qualified mount; the
+        // spawn boundary, not qualification, decides whether to grant it.
+        let networked = spec()
+            .requiring_network()
+            .qualify()
+            .expect("network opt-in");
+        assert!(networked.requires_network());
+    }
+
+    #[test]
+    fn wildcard_exposure_accepts_any_valid_tool_and_keeps_the_allowlist_strict() {
+        let wildcard = McpMountSpec::new("installed", "cmd")
+            .exposing_all()
+            .qualify()
+            .expect("wildcard mount qualifies");
+        assert!(wildcard.exposes_all());
+        assert!(wildcard.exposes_tool("anything_the_server_lists"));
+        assert!(wildcard.exposes_tool("read_file"));
+        // A wildcard is still bounded to well-formed MCP tool names.
+        assert!(!wildcard.exposes_tool("bad/name"));
+        assert!(!wildcard.exposes_tool(""));
+
+        // Explicit allowlists keep the pre-existing strict behavior.
+        let explicit = McpMountSpec::new("files", "cmd")
+            .exposing(["read_file"])
+            .qualify()
+            .expect("explicit mount qualifies");
+        assert!(!explicit.exposes_all());
+        assert!(explicit.exposes_tool("read_file"));
+        assert!(!explicit.exposes_tool("write_file"));
+
+        // A later `exposing` call replaces wildcard mode, and vice versa.
+        let switched = McpMountSpec::new("files", "cmd")
+            .exposing_all()
+            .exposing(["read_file"])
+            .qualify()
+            .expect("allowlist wins");
+        assert!(!switched.exposes_all());
+        assert!(!switched.exposes_tool("write_file"));
+
+        let mut registry = McpSchemaRegistry::new();
+        let registered = registry
+            .register_mount(
+                &wildcard,
+                vec![
+                    McpToolSchema::new("read_file"),
+                    McpToolSchema::new("search_web"),
+                ],
+            )
+            .expect("wildcard registers server tools");
+        assert_eq!(registered.len(), 2);
         assert_eq!(
-            spec().requiring_network().qualify(),
-            Err(MountRefusal::NetworkNotPermitted)
+            registry.authorize("installed", "search_web").unwrap().mount,
+            "installed"
         );
+        // Invalid names are still refused even in wildcard mode.
+        assert!(matches!(
+            registry.register_mount(
+                &McpMountSpec::new("other", "cmd")
+                    .exposing_all()
+                    .qualify()
+                    .unwrap(),
+                vec![McpToolSchema::new("bad/name")]
+            ),
+            Err(RegistryError::InvalidToolName(_))
+        ));
+        // The explicit allowlist still refuses undeclared tools at registration.
+        let mut strict = McpSchemaRegistry::new();
+        assert!(matches!(
+            strict.register_mount(&explicit, vec![McpToolSchema::new("write_file")]),
+            Err(RegistryError::CapabilityDenied { .. })
+        ));
+        assert!(strict.is_empty(), "a refused registration stores nothing");
     }
 
     #[test]

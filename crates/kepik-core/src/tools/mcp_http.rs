@@ -49,7 +49,7 @@ pub struct McpConfigFile {
 }
 
 /// Single server entry inside `mcpServers`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(rename = "type", default)]
     pub server_type: Option<String>,
@@ -67,9 +67,41 @@ pub struct McpServerConfig {
     /// this flag set is trusted for that one decision. Disabled by default.
     #[serde(rename = "trustReadOnlyHints", default)]
     pub trust_read_only_hints: bool,
-    /// Present on stdio entries; always ignored/quarantined by the HTTP loader.
+    /// Executable for a stdio server. The HTTP loader quarantines any entry
+    /// that carries one; the stdio loader requires it.
     #[serde(default)]
     pub command: Option<String>,
+    /// Arguments passed to `command` as separate argv entries. The stdio
+    /// loader shell-quotes each one before the sandbox planner sees it.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Environment applied to the stdio child after the sandbox environment
+    /// policy. Values may be credentials and are never logged.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Explicit network opt-in for a stdio server. Default `false` keeps the
+    /// child isolated; `true` requests `NetworkMode::Full`, which the sandbox
+    /// planner still bounds by the operator's configured ceiling.
+    #[serde(default)]
+    pub network: bool,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpServerConfig")
+            .field("server_type", &self.server_type)
+            .field("transport", &self.transport)
+            .field("url", &self.url)
+            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field("disabled", &self.disabled)
+            .field("trust_read_only_hints", &self.trust_read_only_hints)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("network", &self.network)
+            .finish()
+    }
 }
 
 impl McpServerConfig {
@@ -97,6 +129,34 @@ impl McpServerConfig {
             (Some(false), _) | (_, Some(false)) => false,
             (None, None) => self.url.is_some(),
         }
+    }
+
+    /// Returns `true` when this entry is a stdio MCP server: enabled, with a
+    /// non-empty `command`, and either an explicit `stdio` type/transport or
+    /// no URL. A `url` without an explicit `stdio` type is an HTTP entry (or
+    /// ambiguous, when it also carries a command) and is never launched.
+    pub fn is_stdio(&self) -> bool {
+        if self.disabled || self.command.as_deref().is_none_or(str::is_empty) {
+            return false;
+        }
+        let type_kind = self
+            .server_type
+            .as_deref()
+            .map(|t| t.trim().to_ascii_lowercase());
+        let transport_kind = self
+            .transport
+            .as_deref()
+            .map(|t| t.trim().to_ascii_lowercase());
+        let explicit_stdio =
+            type_kind.as_deref() == Some("stdio") || transport_kind.as_deref() == Some("stdio");
+        let explicit_other = type_kind.as_deref().is_some_and(|kind| kind != "stdio")
+            || transport_kind
+                .as_deref()
+                .is_some_and(|kind| kind != "stdio");
+        if explicit_other {
+            return false;
+        }
+        explicit_stdio || self.url.is_none()
     }
 
     /// Validate and return the normalized URL if this is a valid Streamable
@@ -147,13 +207,117 @@ fn validate_server_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_STDIO_ARGS: usize = 64;
+const MAX_STDIO_ARG_BYTES: usize = 4096;
+const MAX_STDIO_ARGS_TOTAL_BYTES: usize = 8 * 1024;
+const MAX_STDIO_ENV_ENTRIES: usize = 64;
+const MAX_STDIO_ENV_KEY_BYTES: usize = 256;
+const MAX_STDIO_ENV_VALUE_BYTES: usize = 8 * 1024;
+const MAX_STDIO_ENV_TOTAL_BYTES: usize = 32 * 1024;
+
+/// A validated stdio MCP server ready for lazy spawn. `env` values are
+/// secrets-capable and are deliberately absent from the `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ValidatedStdioServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub network: bool,
+}
+
+impl std::fmt::Debug for ValidatedStdioServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ValidatedStdioServer")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("network", &self.network)
+            .finish()
+    }
+}
+
+/// Validate one stdio entry. Invalid entries are skipped by the loader, never
+/// fatal to the rest of `mcp.json`.
+fn validate_stdio_server(
+    name: &str,
+    cfg: &McpServerConfig,
+) -> Result<ValidatedStdioServer, String> {
+    if !cfg.is_stdio() {
+        return Err("server is not a stdio MCP entry".to_owned());
+    }
+    let command = cfg
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| "missing 'command' for stdio MCP server".to_owned())?;
+    if command.len() > super::mcp::MAX_COMMAND_BYTES || command.contains('\0') {
+        return Err("stdio 'command' is invalid".to_owned());
+    }
+    if cfg.args.len() > MAX_STDIO_ARGS {
+        return Err(format!(
+            "stdio server declares more than {MAX_STDIO_ARGS} arguments"
+        ));
+    }
+    let mut args_bytes = 0usize;
+    for arg in &cfg.args {
+        if arg.len() > MAX_STDIO_ARG_BYTES || arg.contains('\0') {
+            return Err("stdio 'args' entry is invalid".to_owned());
+        }
+        args_bytes += arg.len();
+    }
+    if args_bytes > MAX_STDIO_ARGS_TOTAL_BYTES {
+        return Err("stdio 'args' exceed the total size limit".to_owned());
+    }
+    if cfg.env.len() > MAX_STDIO_ENV_ENTRIES {
+        return Err(format!(
+            "stdio server declares more than {MAX_STDIO_ENV_ENTRIES} environment entries"
+        ));
+    }
+    let mut env_bytes = 0usize;
+    for (key, value) in &cfg.env {
+        if key.is_empty()
+            || key.len() > MAX_STDIO_ENV_KEY_BYTES
+            || key.contains(['\0', '='])
+            || value.len() > MAX_STDIO_ENV_VALUE_BYTES
+            || value.contains('\0')
+        {
+            return Err("stdio 'env' entry is invalid".to_owned());
+        }
+        env_bytes += key.len() + value.len();
+    }
+    if env_bytes > MAX_STDIO_ENV_TOTAL_BYTES {
+        return Err("stdio 'env' exceeds the total size limit".to_owned());
+    }
+    Ok(ValidatedStdioServer {
+        name: name.to_owned(),
+        command: command.to_owned(),
+        args: cfg.args.clone(),
+        env: cfg.env.clone(),
+        network: cfg.network,
+    })
+}
+
 impl McpConfigFile {
     /// Load `<kepik_home>/mcp.json` if present and parseable. Never panics or
-    /// fails startup when the file is missing or malformed.
+    /// fails startup when the file is missing or malformed. Entries are
+    /// parsed independently: one corrupt entry is skipped, not fatal to the
+    /// rest of the file.
     pub fn load_from_kepik_home(kepik_home: &Path) -> Option<Self> {
         let path = kepik_home.join("mcp.json");
         let bytes = std::fs::read(&path).ok()?;
-        serde_json::from_slice::<Self>(&bytes).ok()
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
+        let servers = value.get("mcpServers")?.as_object()?;
+        let mut mcp_servers = BTreeMap::new();
+        for (name, entry) in servers {
+            if let Ok(config) = serde_json::from_value::<McpServerConfig>(entry.clone()) {
+                mcp_servers.insert(name.clone(), config);
+            }
+        }
+        Some(Self { mcp_servers })
     }
 
     /// Return only the valid, enabled Streamable HTTP servers from this config.
@@ -196,6 +360,21 @@ impl McpConfigFile {
                     trust_read_only_hints: cfg.trust_read_only_hints,
                 },
             );
+        }
+        out
+    }
+
+    /// Return only the valid, enabled stdio servers from this config. Each
+    /// entry is validated independently; a corrupt entry is skipped.
+    pub fn valid_stdio_servers(&self) -> BTreeMap<String, ValidatedStdioServer> {
+        let mut out = BTreeMap::new();
+        for (name, cfg) in &self.mcp_servers {
+            if validate_server_name(name).is_err() {
+                continue;
+            }
+            if let Ok(server) = validate_stdio_server(name, cfg) {
+                out.insert(name.clone(), server);
+            }
         }
         out
     }
@@ -424,6 +603,18 @@ fn other_names(
     returned: &[McpToolInfo],
     tokens: &[String],
 ) -> BTreeMap<String, Vec<String>> {
+    let tools: Vec<&[McpToolInfo]> = catalogs
+        .iter()
+        .map(|catalog| catalog.tools.as_slice())
+        .collect();
+    other_names_for(&tools, returned, tokens)
+}
+
+pub(crate) fn other_names_for(
+    catalogs: &[&[McpToolInfo]],
+    returned: &[McpToolInfo],
+    tokens: &[String],
+) -> BTreeMap<String, Vec<String>> {
     let parts: Vec<String> = tokens
         .iter()
         .flat_map(|token| {
@@ -436,9 +627,8 @@ fn other_names(
         .collect();
     let mut hints = BTreeMap::<String, Vec<String>>::new();
     let mut bytes = 2; // JSON object braces
-    for catalog in catalogs {
-        let mut ranked: Vec<(usize, usize, &McpToolInfo)> = catalog
-            .tools
+    for tools in catalogs {
+        let mut ranked: Vec<(usize, usize, &McpToolInfo)> = tools
             .iter()
             .enumerate()
             .map(|(index, tool)| {
@@ -703,7 +893,9 @@ impl McpHttpHub {
         Self::from_validated_servers(valid)
     }
 
-    fn from_validated_servers(valid: BTreeMap<String, ValidatedServer>) -> Result<Self, String> {
+    pub(crate) fn from_validated_servers(
+        valid: BTreeMap<String, ValidatedServer>,
+    ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .build()
@@ -718,6 +910,11 @@ impl McpHttpHub {
     /// Sorted names of configured Streamable HTTP servers.
     pub fn server_names(&self) -> Vec<String> {
         self.servers.keys().cloned().collect()
+    }
+
+    /// Whether this hub owns the named server.
+    pub fn has_server(&self, name: &str) -> bool {
+        self.servers.contains_key(name.trim())
     }
 
     /// The two compact anti-bloat meta-tool descriptors (`mcp_search`,
@@ -1744,7 +1941,7 @@ fn call_timeout_for_tool(tool: &str) -> Duration {
 
 /// Keep conjunctive matching. Rank identifiers before prose, preserving
 /// server order for equally relevant matches and unfiltered browsing.
-fn match_rank(tool: &McpToolInfo, tokens: &[String]) -> Option<u8> {
+pub(crate) fn match_rank(tool: &McpToolInfo, tokens: &[String]) -> Option<u8> {
     if tokens.is_empty() {
         return Some(0);
     }
@@ -1773,7 +1970,7 @@ fn match_rank(tool: &McpToolInfo, tokens: &[String]) -> Option<u8> {
     Some(rank)
 }
 
-fn compact_tool_info(tool: &McpToolInfo) -> McpToolInfo {
+pub(crate) fn compact_tool_info(tool: &McpToolInfo) -> McpToolInfo {
     let mut one_line = String::new();
     for word in tool.description.split_whitespace() {
         if !one_line.is_empty() {
@@ -1804,7 +2001,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn compact_schema(schema: &Value) -> Value {
+pub(crate) fn compact_schema(schema: &Value) -> Value {
     let fits = |v: &Value| {
         serde_json::to_vec(v).is_ok_and(|bytes| bytes.len() <= MAX_COMPACT_SCHEMA_BYTES)
     };
@@ -1911,7 +2108,7 @@ fn extract_call_result_text(result: &Value) -> String {
     serde_json::to_string_pretty(result).unwrap_or_default()
 }
 
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_owned(), false);
     }

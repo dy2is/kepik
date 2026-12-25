@@ -335,7 +335,7 @@ impl SandboxConfig {
     #[cfg(not(windows))]
     pub(super) fn plan_exec(&self, command: &str, network: NetworkMode) -> io::Result<SandboxPlan> {
         let home = project_home(&self.workspace)?;
-        self.shell_plan(command, network, Some(path_argument(&home)?))
+        self.shell_plan(command, network, Some(path_argument(&home)?), &[])
     }
 
     pub fn plan_shell(&self, command: &str) -> io::Result<SandboxPlan> {
@@ -348,7 +348,22 @@ impl SandboxConfig {
         network: NetworkMode,
     ) -> io::Result<SandboxPlan> {
         // MCP and workers must retain their private, disposable profiles.
-        self.shell_plan(command, network, None)
+        self.shell_plan(command, network, None, &[])
+    }
+
+    /// Plan a shell with an explicit environment for the sandboxed payload.
+    ///
+    /// The environment is passed to the sandbox itself (`--setenv` after its
+    /// `--clearenv`), because a parent-process `Command::env` is erased by the
+    /// sandbox before the payload starts. Values may be credentials; callers
+    /// must never log them.
+    pub fn plan_shell_with_network_and_env(
+        &self,
+        command: &str,
+        network: NetworkMode,
+        env: &[(String, String)],
+    ) -> io::Result<SandboxPlan> {
+        self.shell_plan(command, network, None, env)
     }
 
     fn shell_plan(
@@ -356,6 +371,7 @@ impl SandboxConfig {
         command: &str,
         network: NetworkMode,
         project_home: Option<String>,
+        extra_env: &[(String, String)],
     ) -> io::Result<SandboxPlan> {
         network.validate()?;
         if network == NetworkMode::Full && self.network != NetworkMode::Full {
@@ -451,6 +467,14 @@ impl SandboxConfig {
                 "--setenv".into(),
                 "LANG".into(),
                 "C.UTF-8".into(),
+            ]);
+            // Configured payload environment is part of the sandbox
+            // configuration: `--clearenv` above erased any inherited values,
+            // so each pair is an explicit grant. Values are never logged.
+            for (key, value) in extra_env {
+                args.extend(["--setenv".into(), key.clone(), value.clone()]);
+            }
+            args.extend([
                 "--chdir".into(),
                 workspace,
                 "--".into(),

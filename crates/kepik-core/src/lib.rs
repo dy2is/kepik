@@ -92,13 +92,13 @@ pub use steering_ledger::{
 pub use tools::FsTool;
 pub use tools::{
     builtin_descriptors, builtin_descriptors_with, mcp_descriptors, Access, ApprovalBroker,
-    ApprovalDecision, ApprovalRequest, CapabilitySource, McpConfigFile, McpHttpHub,
-    McpServerConfig, McpToolInfo, NetworkMode, PathCapability, PathPurpose, Postcondition,
-    ProcessHandleSnapshot, ProcessLogs, ProcessOutcome, ProcessRun, ProcessSupervisor,
-    QuestionBroker, QuestionOption, QuestionOutcome, QuestionRequest, QuestionResolution,
-    QuestionResolved, RuntimeToolHost, SandboxConfig, SandboxPlan, SandboxStatus, SymlinkMode,
-    ToolCallEnvelope, ToolDescriptor, ToolEffect, ToolGates, ToolResult, ToolStatus,
-    WindowsExecutionMode,
+    ApprovalDecision, ApprovalRequest, CapabilitySource, IntoMcpHub, McpConfigFile, McpHttpHub,
+    McpHub, McpReadOnlySnapshot, McpServerConfig, McpToolInfo, NetworkMode, PathCapability,
+    PathPurpose, Postcondition, ProcessHandleSnapshot, ProcessLogs, ProcessOutcome, ProcessRun,
+    ProcessSupervisor, QuestionBroker, QuestionOption, QuestionOutcome, QuestionRequest,
+    QuestionResolution, QuestionResolved, RuntimeToolHost, SandboxConfig, SandboxPlan,
+    SandboxStatus, StdioMcpHub, SymlinkMode, ToolCallEnvelope, ToolDescriptor, ToolEffect,
+    ToolGates, ToolResult, ToolStatus, ValidatedStdioServer, WindowsExecutionMode,
 };
 pub use version::{
     version_manifest, MANIFEST_BUILD_TARGET, MANIFEST_GIT_COMMIT, MANIFEST_GIT_COMMIT_SOURCE,
