@@ -11,6 +11,9 @@ import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.PendingGate
 import dev.kepik.mobile.ui.theme.KepikTheme
+import dev.kepik.mobile.ui.workspace.ActiveSessionWorkspaceContent
+import dev.kepik.mobile.ui.workspace.WorkspaceSessionActions
+import dev.kepik.mobile.ui.workspace.WorkspaceTopCallbacks
 import java.io.File
 import org.junit.Rule
 import org.junit.Test
@@ -70,7 +73,13 @@ class SessionGateScreenshotTest {
     activityRule.scenario.onActivity { activity ->
       activity.setContent {
         KepikTheme(darkTheme = true) {
-          SessionScreenContent(state = state, actions = noopActions())
+          ActiveSessionWorkspaceContent(
+            state = state,
+            knownProjects = listOf("C:\\Users\\Dysis\\Documents\\Projects\\kepik"),
+            hasBackgroundActivity = false,
+            topCallbacks = noopTopCallbacks(),
+            actions = noopActions(),
+          )
         }
       }
     }
@@ -215,17 +224,13 @@ class SessionGateScreenshotTest {
       loading = false,
     )
 
-  private fun noopActions(): SessionActions =
-    SessionActions(
-      onBack = {},
-      onDraftChange = {},
-      onSend = {},
-      onStop = {},
-      onApprove = {},
-      onDeny = {},
-      onAnswer = { _, _ -> },
-      onRefresh = {},
-      onLoadEarlier = {},
-      onCopySessionId = {},
+  private fun noopTopCallbacks(): WorkspaceTopCallbacks =
+    WorkspaceTopCallbacks(
+      onOpenDrawer = {},
+      onNewConversation = {},
+      onOpenSettings = {},
+      onReconnect = {},
     )
+
+  private fun noopActions(): WorkspaceSessionActions = WorkspaceSessionActions()
 }

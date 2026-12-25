@@ -1,80 +1,59 @@
 package dev.kepik.mobile.ui.sessions
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.kepik.mobile.R
-import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.SettingsStore
-import dev.kepik.mobile.ui.components.ConnectionPill
-import dev.kepik.mobile.ui.components.ConnectionState as PillConnectionState
-import dev.kepik.mobile.ui.components.KepikButton
-import dev.kepik.mobile.ui.components.KepikGlyphs
-import dev.kepik.mobile.ui.components.KepikTextButton
-import dev.kepik.mobile.ui.theme.KepikMotion
-import dev.kepik.mobile.ui.theme.KepikShapes
-import dev.kepik.mobile.ui.theme.KepikSpacing
-import dev.kepik.mobile.ui.theme.KepikTextStyles
+import dev.kepik.mobile.ui.components.KepikIcons
+import dev.kepik.mobile.ui.components.KepikSymbol
+import dev.kepik.mobile.ui.components.KepikWelcomeMascot
 import dev.kepik.mobile.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
 
@@ -83,9 +62,9 @@ fun OnboardingRoute(
   client: KepikApi,
   lastError: () -> String?,
   saveServerUrl: suspend (String) -> Unit,
+  recentUrls: List<String> = emptyList(),
   onPaired: () -> Unit,
   modifier: Modifier = Modifier,
-  recentUrls: List<String> = emptyList(),
   settingsStore: SettingsStore? = null,
 ) {
   val viewModel: OnboardingViewModel =
@@ -98,185 +77,157 @@ fun OnboardingRoute(
       )
     }
   val state by viewModel.state.collectAsStateWithLifecycle()
-  val connection by viewModel.connection.collectAsStateWithLifecycle()
   val animationsEnabled = !rememberReducedMotion()
-  val mergedRecentUrls = remember(recentUrls, state.recentUrls) {
-    (state.recentUrls + recentUrls).distinct()
-  }
+  val mergedRecentUrls =
+    remember(recentUrls, state.recentUrls) {
+      (state.recentUrls + recentUrls).distinct()
+    }
 
   LaunchedEffect(state.paired) {
     if (state.paired) {
-      delay(if (animationsEnabled) 700 else 300)
+      delay(if (animationsEnabled) 450 else 200)
       onPaired()
     }
   }
 
-  OnboardingScreen(
+  OnboardingScreenContent(
     state = state.copy(recentUrls = mergedRecentUrls),
-    connection = connection,
     onUrlChange = viewModel::onUrlChange,
-    onSelectRecentUrl = viewModel::selectRecentUrl,
+    onSelectRecent = viewModel::selectRecentUrl,
+    onUseLocal = viewModel::useLocalDaemon,
     onConnect = viewModel::connect,
-    onUseLocalDaemon = viewModel::useLocalDaemon,
-    animationsEnabled = animationsEnabled,
     modifier = modifier,
   )
 }
 
 /**
- * Pairing as a product first screen: the flat tonal slab and scalloped mascot carry identity,
- * while the tonal card carries the daemon URL, recent addresses, and 56dp pill Connect CTA.
+ * Pure onboarding layout exported for direct Robolectric screenshot rendering.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun OnboardingScreen(
+fun OnboardingScreenContent(
   state: OnboardingUiState,
-  connection: ConnectionState,
   onUrlChange: (String) -> Unit,
+  onSelectRecent: (String) -> Unit,
+  onUseLocal: () -> Unit,
   onConnect: () -> Unit,
-  onUseLocalDaemon: () -> Unit,
   modifier: Modifier = Modifier,
-  onSelectRecentUrl: (String) -> Unit = onUrlChange,
-  animationsEnabled: Boolean = true,
 ) {
   val colors = MaterialTheme.colorScheme
-  val cardVisible =
-    remember(animationsEnabled) {
-      MutableTransitionState(!animationsEnabled).apply { targetState = true }
-    }
-  var slabSettled by remember { mutableStateOf(!animationsEnabled) }
-  LaunchedEffect(Unit) { slabSettled = true }
-  val slabOffset by
-    animateDpAsState(
-      targetValue = if (slabSettled) 0.dp else 8.dp,
-      animationSpec = KepikMotion.expand<Dp>(),
-      label = "slab-settle",
-    )
+  val interactive = !state.connecting && !state.paired
 
-  BoxWithConstraints(modifier = modifier.fillMaxSize().background(colors.surface)) {
-    val slabHeight = minOf(372.dp, maxHeight * 0.43f)
+  Box(
+    modifier =
+      modifier
+        .fillMaxSize()
+        .background(colors.surface)
+        .systemBarsPadding()
+        .imePadding(),
+    contentAlignment = Alignment.Center,
+  ) {
     Column(
       modifier =
         Modifier.fillMaxSize()
-          .verticalScroll(rememberScrollState())
-          .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-          .imePadding()
-          .navigationBarsPadding(),
+          .verticalScroll(rememberScrollState()),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.Center,
     ) {
-      KepikHeroSlab(
-        height = slabHeight,
-        animationsEnabled = animationsEnabled,
-        modifier = Modifier.offset(y = slabOffset),
-      )
-
-      AnimatedVisibility(
-        visibleState = cardVisible,
-        enter =
-          fadeIn(animationSpec = KepikMotion.DefaultEffects) +
-            slideInVertically(animationSpec = KepikMotion.expand<IntOffset>()) { height -> height / 10 },
-        modifier = Modifier.fillMaxWidth(),
+      Column(
+        modifier =
+          Modifier.widthIn(max = 440.dp)
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
       ) {
-        ConnectionCard(
-          state = state,
-          connection = connection,
-          onUrlChange = onUrlChange,
-          onSelectRecentUrl = onSelectRecentUrl,
-          onConnect = onConnect,
-          onUseLocalDaemon = onUseLocalDaemon,
-          modifier =
-            Modifier.fillMaxWidth()
-              .padding(horizontal = KepikSpacing.Space200)
-              .offset(y = (-24).dp),
-        )
-      }
+        KepikWelcomeMascot(size = 120.dp)
 
-      Text(
-        text = stringResource(R.string.onboarding_privacy_note),
-        style = MaterialTheme.typography.labelMedium,
-        color = colors.onSurfaceVariant,
-        modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp),
-      )
-      Spacer(Modifier.height(28.dp))
-    }
-  }
-}
+        Spacer(Modifier.height(20.dp))
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ConnectionCard(
-  state: OnboardingUiState,
-  connection: ConnectionState,
-  onUrlChange: (String) -> Unit,
-  onSelectRecentUrl: (String) -> Unit,
-  onConnect: () -> Unit,
-  onUseLocalDaemon: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val colors = MaterialTheme.colorScheme
-  val isFrench = LocalConfiguration.current.locales[0]?.language == "fr"
-
-  Surface(
-    modifier = modifier,
-    shape = KepikShapes.Card,
-    color = colors.surfaceContainerLow,
-    tonalElevation = 0.dp,
-    shadowElevation = 0.dp,
-  ) {
-    Column(
-      modifier = Modifier.fillMaxWidth().padding(20.dp),
-      verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
-          text = stringResource(R.string.connection_sheet_title).uppercase(),
-          style = KepikTextStyles.Overline,
+          text = stringResource(R.string.onboarding_v2_title),
+          style = MaterialTheme.typography.headlineMedium,
+          color = colors.onSurface,
+          textAlign = TextAlign.Center,
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        Text(
+          text = stringResource(R.string.onboarding_v2_subtitle),
+          style = MaterialTheme.typography.bodyMedium,
           color = colors.onSurfaceVariant,
-          modifier = Modifier.weight(1f),
+          textAlign = TextAlign.Center,
         )
-        ConnectionPill(
-          state = connection.toPillState(),
-          latencyMs = null,
-          onClick = {},
+
+        Spacer(Modifier.height(28.dp))
+
+        OutlinedTextField(
+          value = state.url,
+          onValueChange = onUrlChange,
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(18.dp),
+          singleLine = true,
+          enabled = interactive,
+          label = { Text(stringResource(R.string.onboarding_server_url_label)) },
+          placeholder = { Text(stringResource(R.string.onboarding_server_url_placeholder)) },
+          trailingIcon =
+            if (state.url.isNotEmpty() && interactive) {
+              {
+                IconButton(onClick = { onUrlChange("") }) {
+                  KepikSymbol(
+                    glyph = KepikIcons.X,
+                    contentDescription = stringResource(R.string.action_clear),
+                    size = 18.dp,
+                    tint = colors.onSurfaceVariant,
+                  )
+                }
+              }
+            } else {
+              null
+            },
+          keyboardOptions =
+            KeyboardOptions(
+              keyboardType = KeyboardType.Uri,
+              imeAction = ImeAction.Go,
+            ),
+          keyboardActions =
+            KeyboardActions(onGo = { if (interactive) onConnect() }),
         )
-      }
 
-      Text(
-        text = stringResource(R.string.onboarding_subtitle),
-        style = MaterialTheme.typography.bodyMedium,
-        color = colors.onSurfaceVariant,
-      )
-
-      OutlinedTextField(
-        value = state.url,
-        onValueChange = onUrlChange,
-        modifier = Modifier.fillMaxWidth(),
-        label = { Text(stringResource(R.string.onboarding_server_url_label)) },
-        placeholder = { Text(stringResource(R.string.onboarding_server_url_placeholder)) },
-        leadingIcon = { LinkGlyph(tint = colors.onSurfaceVariant) },
-        singleLine = true,
-        enabled = !state.connecting && !state.paired,
-        shape = KepikShapes.Field,
-        keyboardOptions =
-          KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
-        keyboardActions =
-          KeyboardActions(onGo = { if (!state.connecting && !state.paired) onConnect() }),
-      )
-
-      if (state.recentUrls.isNotEmpty()) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(
-            text = if (isFrench) "Adresses récentes" else "Recent addresses",
-            style = MaterialTheme.typography.labelMedium,
-            color = colors.onSurfaceVariant,
-          )
-          FlowRow(
+        if (state.error != null) {
+          Spacer(Modifier.height(10.dp))
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            KepikSymbol(
+              glyph = KepikIcons.WARNING,
+              contentDescription = null,
+              size = 18.dp,
+              tint = colors.error,
+            )
+            Text(
+              text = localizeOnboardingError(state.error),
+              style = MaterialTheme.typography.bodySmall,
+              color = colors.error,
+            )
+          }
+        }
+
+        if (state.recentUrls.isNotEmpty()) {
+          Spacer(Modifier.height(12.dp))
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
           ) {
             state.recentUrls.forEach { recent ->
               AssistChip(
-                onClick = { if (!state.connecting && !state.paired) onSelectRecentUrl(recent) },
-                enabled = !state.connecting && !state.paired,
-                shape = KepikShapes.Chip,
+                onClick = { if (interactive) onSelectRecent(recent) },
+                enabled = interactive,
+                shape = RoundedCornerShape(14.dp),
+                border = null,
                 colors =
                   AssistChipDefaults.assistChipColors(
                     containerColor = colors.surfaceContainerHigh,
@@ -285,6 +236,7 @@ private fun ConnectionCard(
                 label = {
                   Text(
                     text = recent.removePrefix("wss://").removePrefix("ws://").trimEnd('/'),
+                    style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                   )
@@ -293,62 +245,72 @@ private fun ConnectionCard(
             }
           }
         }
-      }
 
-      val buttonLabel =
-        when {
-          state.paired -> stringResource(R.string.onboarding_connected_title)
-          state.connecting -> stringResource(R.string.onboarding_connecting)
-          else -> stringResource(R.string.onboarding_connect)
-        }
-      KepikButton(
-        label = buttonLabel,
-        onClick = onConnect,
-        modifier = Modifier.fillMaxWidth(),
-        loading = state.connecting,
-        enabled = !state.connecting,
-        icon =
-          if (state.paired) {
-            {
-              Icon(
-                imageVector = KepikGlyphs.Check,
-                contentDescription = null,
+        Spacer(Modifier.height(16.dp))
+
+        Button(
+          onClick = onConnect,
+          enabled = !state.connecting,
+          shape = CircleShape,
+          modifier = Modifier.fillMaxWidth().height(52.dp),
+        ) {
+          when {
+            state.connecting -> {
+              CircularProgressIndicator(
                 modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = LocalContentColor.current,
+              )
+              Spacer(Modifier.width(10.dp))
+              Text(
+                text = stringResource(R.string.onboarding_connecting),
+                style = MaterialTheme.typography.titleSmall,
               )
             }
-          } else {
-            null
-          },
-      )
+            state.paired -> {
+              KepikSymbol(
+                glyph = KepikIcons.CHECK,
+                contentDescription = null,
+                size = 18.dp,
+              )
+              Spacer(Modifier.width(8.dp))
+              Text(
+                text = stringResource(R.string.onboarding_connected_title),
+                style = MaterialTheme.typography.titleSmall,
+              )
+            }
+            else -> {
+              Text(
+                text = stringResource(R.string.onboarding_connect),
+                style = MaterialTheme.typography.titleSmall,
+              )
+            }
+          }
+        }
 
-      AnimatedVisibility(
-        visible = state.error != null,
-        enter =
-          fadeIn(animationSpec = KepikMotion.DefaultEffects) +
-            expandVertically(animationSpec = KepikMotion.expand<IntSize>()),
-      ) {
-        InlineConnectionError(
-          error = localizeOnboardingError(state.error.orEmpty()),
-          onRetry = onConnect,
-        )
-      }
+        Spacer(Modifier.height(8.dp))
 
-      TextButton(
-        onClick = onUseLocalDaemon,
-        enabled = !state.connecting && !state.paired,
-        colors =
-          ButtonDefaults.textButtonColors(
-            contentColor = colors.onSurfaceVariant,
-            disabledContentColor = colors.onSurfaceVariant.copy(alpha = 0.38f),
-          ),
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 12.dp),
-        modifier = Modifier.height(48.dp),
-      ) {
-        UsbGlyph()
-        Spacer(Modifier.width(8.dp))
+        TextButton(
+          onClick = onUseLocal,
+          enabled = interactive,
+          colors =
+            ButtonDefaults.textButtonColors(
+              contentColor = colors.onSurfaceVariant,
+            ),
+        ) {
+          Text(
+            text = stringResource(R.string.onboarding_use_local_short),
+            style = MaterialTheme.typography.labelLarge,
+          )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
         Text(
-          text = stringResource(R.string.onboarding_use_local),
-          style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+          text = stringResource(R.string.onboarding_privacy_note),
+          style = MaterialTheme.typography.bodySmall,
+          color = colors.onSurfaceVariant,
+          textAlign = TextAlign.Center,
         )
       }
     }
@@ -367,52 +329,3 @@ private fun localizeOnboardingError(raw: String): String {
     else -> trimmed
   }
 }
-
-@Composable
-private fun InlineConnectionError(error: String, onRetry: () -> Unit) {
-  val colors = MaterialTheme.colorScheme
-  Surface(
-    modifier = Modifier.fillMaxWidth(),
-    shape = KepikShapes.CardSmall,
-    color = colors.errorContainer,
-    contentColor = colors.onErrorContainer,
-  ) {
-    Row(
-      modifier = Modifier.padding(14.dp),
-      verticalAlignment = Alignment.Top,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      Icon(
-        imageVector = KepikGlyphs.Warning,
-        contentDescription = null,
-        tint = colors.onErrorContainer,
-        modifier = Modifier.padding(top = 2.dp).size(18.dp),
-      )
-      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-          text = stringResource(R.string.onboarding_error_unreachable),
-          style = MaterialTheme.typography.titleSmall,
-          color = colors.onErrorContainer,
-        )
-        Text(
-          text = error,
-          style = MaterialTheme.typography.bodySmall,
-          color = colors.onErrorContainer.copy(alpha = 0.86f),
-        )
-        KepikTextButton(
-          label = stringResource(R.string.action_retry),
-          onClick = onRetry,
-        )
-      }
-    }
-  }
-}
-
-internal fun ConnectionState.toPillState(): PillConnectionState =
-  when (this) {
-    ConnectionState.Idle -> PillConnectionState.Idle
-    ConnectionState.Connecting -> PillConnectionState.Connecting
-    ConnectionState.Connected -> PillConnectionState.Connected
-    ConnectionState.Reconnecting -> PillConnectionState.Reconnecting
-    ConnectionState.Failed -> PillConnectionState.Failed
-  }

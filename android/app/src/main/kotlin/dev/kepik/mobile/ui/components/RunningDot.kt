@@ -108,6 +108,16 @@ internal fun formatElapsed(elapsedMillis: Long): String {
     }
 }
 
+/** `42 ms` below a second, `1.2 s` at or above. Locale-independent digits. */
+internal fun formatLatency(latencyMillis: Long): String {
+    val clamped = latencyMillis.coerceAtLeast(0L)
+    return if (clamped < 1_000L) {
+        "$clamped ms"
+    } else {
+        String.format(Locale.ROOT, "%.1f s", clamped / 1_000.0)
+    }
+}
+
 @Preview(name = "RunningDot · light", showBackground = true, widthDp = 360)
 @Composable
 fun RunningDotLightPreview() {

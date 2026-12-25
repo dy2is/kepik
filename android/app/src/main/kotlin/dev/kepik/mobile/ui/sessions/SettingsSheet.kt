@@ -1,38 +1,39 @@
 package dev.kepik.mobile.ui.sessions
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.Icon
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -43,35 +44,39 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kepik.mobile.R
 import dev.kepik.mobile.data.AppSettings
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.ThemeMode
-import dev.kepik.mobile.ui.components.ConnectionPill
-import dev.kepik.mobile.ui.components.KepikButton
-import dev.kepik.mobile.ui.components.KepikGlyphs
-import dev.kepik.mobile.ui.components.KepikTextButton
+import dev.kepik.mobile.ui.components.KepikIcons
+import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.theme.KepikAccent
-import dev.kepik.mobile.ui.theme.KepikShapes
-import dev.kepik.mobile.ui.theme.KepikSpacing
 import dev.kepik.mobile.ui.theme.KepikTextStyles
+import dev.kepik.mobile.ui.theme.KepikTheme
 import dev.kepik.mobile.ui.theme.contrastOnColor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
+typealias SettingsThemeMode = ThemeMode
+
 /** Persistence and connection actions the sheet performs; supplied by the app shell. */
-class SettingsActions(
+data class SettingsActions(
   val saveServerUrl: suspend (String) -> Unit,
   val setThemeMode: suspend (ThemeMode) -> Unit,
   val setSeedColor: suspend (Long) -> Unit,
@@ -81,14 +86,22 @@ class SettingsActions(
   val disconnect: () -> Unit,
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+private val DesktopAccentSwatches: List<KepikAccent> =
+  listOf(
+    KepikAccent.Iris,
+    KepikAccent.Lagoon,
+    KepikAccent.Moss,
+    KepikAccent.Ember,
+    KepikAccent.Rose,
+  )
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsSheet(
   settings: AppSettings,
-  connection: ConnectionState,
   client: KepikApi,
-  lastError: () -> String?,
   actions: SettingsActions,
+  lastError: () -> String?,
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -99,330 +112,540 @@ fun SettingsSheet(
     )
   val colors = MaterialTheme.colorScheme
   val scope = rememberCoroutineScope()
+  val connection by client.state.collectAsStateWithLifecycle()
+  val latencyMs by client.latencyMs.collectAsStateWithLifecycle()
+
+  var urlDraft by rememberSaveable(settings.serverUrl) { mutableStateOf(settings.serverUrl) }
+  var reconnectError by remember { mutableStateOf<String?>(null) }
+  var reconnecting by remember { mutableStateOf(false) }
+  var checkingPing by remember { mutableStateOf(false) }
+  var pingResult by remember { mutableStateOf<String?>(null) }
+  var pcThemeNote by remember { mutableStateOf<String?>(null) }
+  var serverVersion by remember { mutableStateOf<String?>(null) }
+
+  val unreachableLabel = stringResource(R.string.connection_error_unreachable)
+
+  LaunchedEffect(connection) {
+    if (connection == ConnectionState.Connected) {
+      reconnectError = null
+      if (serverVersion == null) {
+        serverVersion =
+          runCatching { daemonVersionLabel(client.version()) }.getOrNull()
+      }
+    }
+  }
+
+  fun saveAndReconnect() {
+    if (reconnecting) return
+    val validation = validateServerUrl(urlDraft)
+    if (validation != null) {
+      reconnectError = validation
+      return
+    }
+    scope.launch {
+      reconnecting = true
+      reconnectError = null
+      try {
+        actions.saveServerUrl(urlDraft)
+        actions.reconnect(urlDraft)
+        if (client.state.value != ConnectionState.Connected) {
+          reconnectError = lastError() ?: unreachableLabel
+        }
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Exception) {
+        reconnectError = failure.message ?: unreachableLabel
+      } finally {
+        reconnecting = false
+      }
+    }
+  }
+
+  fun runPing() {
+    if (checkingPing) return
+    scope.launch {
+      checkingPing = true
+      pingResult = null
+      try {
+        val start = System.nanoTime()
+        client.ping()
+        val rtt = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(0L)
+        pingResult = "$rtt ms"
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Exception) {
+        pingResult = failure.message ?: unreachableLabel
+      } finally {
+        checkingPing = false
+      }
+    }
+  }
+
+  fun selectThemeMode(mode: SettingsThemeMode) {
+    when (mode) {
+      SettingsThemeMode.Pc -> {
+        scope.launch {
+          pcThemeNote = null
+          try {
+            val info = client.theme()
+            val accentKey = (info["accent"] as? JsonPrimitive)?.contentOrNull
+            val source = (info["source"] as? JsonPrimitive)?.contentOrNull
+            val resolution = resolvePcTheme(accentKey, source)
+            actions.applyPcTheme(resolution.seedColor)
+            pcThemeNote = resolution.note
+          } catch (cancellation: CancellationException) {
+            throw cancellation
+          } catch (_: Exception) {
+            val fallback = resolvePcTheme(accentKey = null, source = "invalid")
+            actions.applyPcTheme(fallback.seedColor)
+            pcThemeNote = fallback.note
+          }
+        }
+      }
+      SettingsThemeMode.Seed -> {
+        pcThemeNote = null
+        scope.launch {
+          if (settings.seedColor == PC_SYSTEM_SEED) {
+            actions.setSeedColor(KepikAccent.Lagoon.seedArgb!!.toLong() and 0xFFFFFFFFL)
+          }
+          actions.setThemeMode(SettingsThemeMode.Seed)
+        }
+      }
+      SettingsThemeMode.Dynamic -> {
+        pcThemeNote = null
+        scope.launch { actions.setThemeMode(SettingsThemeMode.Dynamic) }
+      }
+    }
+  }
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
     sheetState = sheetState,
-    modifier = modifier,
-    shape = KepikShapes.Sheet,
-    containerColor = colors.surfaceContainer,
+    containerColor = colors.surfaceContainerLow,
+    shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     dragHandle = { BottomSheetDefaults.DragHandle() },
+    modifier = modifier,
   ) {
-    var urlDraft by remember { mutableStateOf(settings.serverUrl) }
-    var reconnecting by remember { mutableStateOf(false) }
-    var reconnectError by remember { mutableStateOf<String?>(null) }
-    var syncingPc by remember { mutableStateOf(false) }
-    var pcNote by remember { mutableStateOf<String?>(null) }
-
-    var versionInfo by remember { mutableStateOf<JsonObject?>(null) }
-    var versionError by remember { mutableStateOf<String?>(null) }
-    var loadingVersion by remember { mutableStateOf(false) }
-
-    LaunchedEffect(settings.serverUrl) { urlDraft = settings.serverUrl }
-    LaunchedEffect(connection) {
-      if (connection == ConnectionState.Connected) reconnectError = null
-    }
-
-    val versionUnavailableLabel = stringResource(R.string.settings_version_unavailable)
-    val unreachableLabel = stringResource(R.string.connection_error_unreachable)
-
-    suspend fun loadVersion() {
-      loadingVersion = true
-      versionError = null
-      try {
-        versionInfo = client.version()
-      } catch (cancellation: CancellationException) {
-        throw cancellation
-      } catch (failure: Exception) {
-        versionError = failure.message ?: versionUnavailableLabel
-      } finally {
-        loadingVersion = false
-      }
-    }
-
-    LaunchedEffect(connection) {
-      if (connection == ConnectionState.Connected && versionInfo == null) loadVersion()
-    }
-
-    fun reconnect() {
-      val validation = validateServerUrl(urlDraft)
-      if (validation != null) {
-        reconnectError = validation
-        return
-      }
-      scope.launch {
-        reconnecting = true
+    SettingsSheetContent(
+      settings = settings,
+      connection = connection,
+      latencyMs = latencyMs,
+      serverVersion = serverVersion,
+      lastError = reconnectError ?: lastError()?.takeIf { connection != ConnectionState.Connected },
+      urlDraft = urlDraft,
+      onUrlDraftChange = {
+        urlDraft = it
         reconnectError = null
-        try {
-          actions.saveServerUrl(urlDraft)
-          actions.reconnect(urlDraft)
-          if (client.state.value != ConnectionState.Connected) {
-            reconnectError = lastError() ?: unreachableLabel
-          }
-        } catch (cancellation: CancellationException) {
-          throw cancellation
-        } catch (failure: Exception) {
-          reconnectError = failure.message ?: unreachableLabel
-        } finally {
-          reconnecting = false
+      },
+      checkingPing = checkingPing,
+      pingResult = pingResult,
+      pcThemeNote = pcThemeNote,
+      onSaveAndReconnect = ::saveAndReconnect,
+      onDisconnect = {
+        actions.disconnect()
+        onDismiss()
+      },
+      onRunPing = ::runPing,
+      onSelectThemeMode = ::selectThemeMode,
+      onSelectSeed = { argb ->
+        pcThemeNote = null
+        scope.launch {
+          actions.setSeedColor(argb)
+          actions.setThemeMode(SettingsThemeMode.Seed)
         }
-      }
-    }
-
-    fun syncWithPc() {
-      scope.launch {
-        syncingPc = true
-        pcNote = null
-        try {
-          val info = client.theme()
-          val accentKey = (info["accent"] as? JsonPrimitive)?.contentOrNull
-          val source = (info["source"] as? JsonPrimitive)?.contentOrNull
-          val resolution = resolvePcTheme(accentKey, source)
-          actions.applyPcTheme(resolution.seedColor)
-          pcNote = resolution.note
-        } catch (cancellation: CancellationException) {
-          throw cancellation
-        } catch (_: Exception) {
-          val fallback = resolvePcTheme(accentKey = null, source = "invalid")
-          actions.applyPcTheme(fallback.seedColor)
-          pcNote = fallback.note
-        } finally {
-          syncingPc = false
-        }
-      }
-    }
-
-    Column(
+      },
+      onToggleNotifications = { enabled ->
+        scope.launch { actions.setNotifications(enabled) }
+      },
       modifier =
-        Modifier.fillMaxWidth()
-          .verticalScroll(rememberScrollState())
-          .navigationBarsPadding()
-          .padding(horizontal = KepikSpacing.Space300)
-          .padding(bottom = KepikSpacing.Space300),
-      verticalArrangement = Arrangement.spacedBy(KepikSpacing.Space200),
+        Modifier.verticalScroll(rememberScrollState())
+          .navigationBarsPadding(),
+    )
+  }
+}
+
+/** Compatibility overload for legacy callers passing `connection`. */
+@Composable
+fun SettingsSheet(
+  settings: AppSettings,
+  @Suppress("UNUSED_PARAMETER") connection: ConnectionState,
+  client: KepikApi,
+  lastError: () -> String?,
+  actions: SettingsActions,
+  onDismiss: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  SettingsSheet(
+    settings = settings,
+    client = client,
+    actions = actions,
+    lastError = lastError,
+    onDismiss = onDismiss,
+    modifier = modifier,
+  )
+}
+
+/**
+ * Pure stateless settings sheet body exported for direct Robolectric screenshot rendering.
+ */
+@Composable
+fun SettingsSheetContent(
+  settings: AppSettings,
+  connection: ConnectionState,
+  latencyMs: Long?,
+  serverVersion: String?,
+  lastError: String?,
+  urlDraft: String,
+  onUrlDraftChange: (String) -> Unit,
+  checkingPing: Boolean,
+  pingResult: String?,
+  pcThemeNote: String?,
+  onSaveAndReconnect: () -> Unit,
+  onDisconnect: () -> Unit,
+  onRunPing: () -> Unit,
+  onSelectThemeMode: (SettingsThemeMode) -> Unit,
+  onSelectSeed: (Long) -> Unit,
+  onToggleNotifications: (Boolean) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val colors = MaterialTheme.colorScheme
+  val isFrench = LocalConfiguration.current.locales[0]?.language == "fr"
+  var editingUrl by rememberSaveable { mutableStateOf(false) }
+
+  Column(
+    modifier = modifier.fillMaxWidth().padding(top = 8.dp, bottom = 28.dp),
+    verticalArrangement = Arrangement.spacedBy(18.dp),
+  ) {
+    Text(
+      text = stringResource(R.string.settings_title),
+      style = MaterialTheme.typography.titleLarge,
+      color = colors.onSurface,
+      modifier = Modifier.padding(horizontal = 24.dp),
+    )
+
+    // 1. Connexion
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-          text = stringResource(R.string.settings_title),
-          style = MaterialTheme.typography.headlineSmall,
-          color = colors.onSurface,
-          modifier = Modifier.weight(1f),
-        )
-        IconButton(onClick = onDismiss) {
-          Icon(
-            imageVector = KepikGlyphs.Close,
-            contentDescription = stringResource(R.string.action_close),
-            modifier = Modifier.size(20.dp),
-          )
-        }
-      }
-
-      // Connection section card
-      SettingsSectionCard(title = stringResource(R.string.settings_section_connection)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
+      SettingsGroupHeader(stringResource(R.string.settings_section_connection))
+      Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = colors.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          Text(
-            text = connectionSummary(connection),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant,
-            modifier = Modifier.weight(1f).padding(end = KepikSpacing.Space100),
-          )
-          ConnectionPill(
-            state = connection.toPillState(),
-            latencyMs = null,
-            onClick = {},
-          )
-        }
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { editingUrl = !editingUrl },
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            val dotColor =
+              when (connection) {
+                ConnectionState.Connected -> KepikTheme.colors.success
+                ConnectionState.Connecting,
+                ConnectionState.Reconnecting -> colors.primary
+                ConnectionState.Failed -> colors.error
+                ConnectionState.Idle -> colors.outline
+              }
+            Box(modifier = Modifier.size(8.dp).background(dotColor, CircleShape))
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text =
+                  when (connection) {
+                    ConnectionState.Idle -> stringResource(R.string.connection_idle)
+                    ConnectionState.Connecting -> stringResource(R.string.connection_connecting)
+                    ConnectionState.Connected -> stringResource(R.string.connection_connected)
+                    ConnectionState.Reconnecting -> stringResource(R.string.connection_reconnecting)
+                    ConnectionState.Failed -> stringResource(R.string.connection_failed)
+                  },
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurface,
+              )
+              Text(
+                text = settings.serverUrl,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (latencyMs != null && connection == ConnectionState.Connected) {
+              Text(
+                text = "$latencyMs ms",
+                style = KepikTextStyles.Mono,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(end = 4.dp),
+              )
+            }
+            IconButton(
+              onClick = { editingUrl = !editingUrl },
+              modifier = Modifier.size(36.dp),
+            ) {
+              KepikSymbol(
+                glyph = KepikIcons.PENCIL_SIMPLE,
+                contentDescription = stringResource(R.string.settings_server_url),
+                size = 18.dp,
+                tint = colors.onSurfaceVariant,
+              )
+            }
+          }
 
-        OutlinedTextField(
-          value = urlDraft,
-          onValueChange = {
-            urlDraft = it
-            reconnectError = null
-          },
-          modifier = Modifier.fillMaxWidth(),
-          label = { Text(stringResource(R.string.settings_server_url)) },
-          singleLine = true,
-          enabled = !reconnecting,
-          shape = KepikShapes.Field,
-          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-        )
+          AnimatedVisibility(visible = editingUrl) {
+            OutlinedTextField(
+              value = urlDraft,
+              onValueChange = onUrlDraftChange,
+              modifier = Modifier.fillMaxWidth(),
+              label = { Text(stringResource(R.string.settings_server_url)) },
+              singleLine = true,
+              shape = RoundedCornerShape(16.dp),
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            )
+          }
 
-        KepikButton(
-          label =
-            if (reconnecting) stringResource(R.string.settings_reconnecting)
-            else stringResource(R.string.settings_reconnect),
-          onClick = ::reconnect,
-          loading = reconnecting,
-          enabled = !reconnecting,
-          modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (reconnectError != null) {
-          Text(
-            text = reconnectError.orEmpty(),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.error,
-          )
-        }
-      }
-
-      // Appearance section card
-      SettingsSectionCard(title = stringResource(R.string.settings_section_appearance)) {
-        Text(
-          text = stringResource(R.string.settings_theme_label),
-          style = MaterialTheme.typography.labelLarge,
-          color = colors.onSurfaceVariant,
-        )
-
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-          val modes = ThemeMode.entries
-          modes.forEachIndexed { index, mode ->
-            SegmentedButton(
-              selected = settings.themeMode == mode,
-              onClick = {
-                when (mode) {
-                  ThemeMode.Pc -> syncWithPc()
-                  else -> {
-                    pcNote = null
-                    scope.launch {
-                      if (mode == ThemeMode.Seed && settings.seedColor == PC_SYSTEM_SEED) {
-                        actions.setSeedColor(KepikAccent.Lagoon.seedArgb!!.toLong() and 0xFFFFFFFFL)
-                      }
-                      actions.setThemeMode(mode)
-                    }
-                  }
-                }
-              },
-              shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size),
-              label = {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Button(
+              onClick = onSaveAndReconnect,
+              shape = CircleShape,
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+              Text(
+                text = stringResource(R.string.settings_reconnect),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+              )
+            }
+            FilledTonalButton(
+              onClick = onRunPing,
+              enabled = !checkingPing,
+              shape = CircleShape,
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+              if (checkingPing) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(14.dp),
+                  strokeWidth = 2.dp,
+                )
+                Spacer(Modifier.width(6.dp))
+              }
+              Text(
+                text = if (isFrench) "Tester" else "Test",
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+              )
+            }
+            if (connection != ConnectionState.Idle) {
+              OutlinedButton(
+                onClick = onDisconnect,
+                shape = CircleShape,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
+              ) {
                 Text(
-                  text =
-                    when (mode) {
-                      ThemeMode.Dynamic -> stringResource(R.string.settings_theme_system)
-                      ThemeMode.Seed -> stringResource(R.string.settings_theme_kepik)
-                      ThemeMode.Pc -> stringResource(R.string.settings_theme_pc)
-                    },
+                  text = stringResource(R.string.settings_disconnect),
+                  style = MaterialTheme.typography.labelLarge,
                   maxLines = 1,
                 )
-              },
-            )
+              }
+            }
           }
-        }
 
-        if (syncingPc) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(KepikSpacing.Space100),
-          ) {
-            CircularProgressIndicator(
-              modifier = Modifier.size(14.dp),
-              strokeWidth = 2.dp,
-              color = colors.primary,
-            )
+          if (pingResult != null) {
             Text(
-              text = stringResource(R.string.settings_reading_pc_theme),
+              text = "${stringResource(R.string.connection_diagnostics_latency)} · $pingResult",
               style = MaterialTheme.typography.bodySmall,
               color = colors.onSurfaceVariant,
             )
           }
-        }
-        if (pcNote != null) {
-          Text(
-            text = pcNote.orEmpty(),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.tertiary,
-          )
-        }
-        Text(
-          text =
-            when (settings.themeMode) {
-              ThemeMode.Dynamic -> stringResource(R.string.settings_theme_system_desc)
-              ThemeMode.Seed -> stringResource(R.string.settings_theme_kepik_desc)
-              ThemeMode.Pc -> stringResource(R.string.settings_theme_pc_desc)
-            },
-          style = MaterialTheme.typography.bodySmall,
-          color = colors.onSurfaceVariant,
-        )
 
-        Text(
-          text = stringResource(R.string.settings_accent_label),
-          style = MaterialTheme.typography.labelLarge,
-          color = colors.onSurfaceVariant,
-        )
-
-        FlowRow(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(KepikSpacing.Space100),
-          verticalArrangement = Arrangement.spacedBy(KepikSpacing.Space75),
-        ) {
-          KepikSeedPresets.forEach { preset ->
-            val selected =
-              settings.seedColor == preset.argb && settings.themeMode != ThemeMode.Dynamic
-            val swatchColor = Color(preset.argb)
-            FilterChip(
-              selected = selected,
-              onClick = {
-                pcNote = null
-                scope.launch {
-                  actions.setSeedColor(preset.argb)
-                  actions.setThemeMode(ThemeMode.Seed)
-                }
-              },
-              shape = KepikShapes.Chip,
-              colors =
-                FilterChipDefaults.filterChipColors(
-                  containerColor = colors.surfaceContainerHigh,
-                  selectedContainerColor = colors.secondaryContainer,
-                  selectedLabelColor = colors.onSecondaryContainer,
-                ),
-              leadingIcon = {
-                Box(
-                  modifier =
-                    Modifier.size(20.dp)
-                      .background(swatchColor, CircleShape)
-                      .border(
-                        width = 1.dp,
-                        color = colors.outlineVariant,
-                        shape = CircleShape,
-                      ),
-                  contentAlignment = Alignment.Center,
-                ) {
-                  if (selected) {
-                    Icon(
-                      imageVector = KepikGlyphs.Check,
-                      contentDescription = null,
-                      tint = contrastOnColor(swatchColor),
-                      modifier = Modifier.size(12.dp),
-                    )
-                  }
-                }
-              },
-              label = {
-                Text(
-                  text = preset.name,
-                  style = MaterialTheme.typography.labelLarge,
-                  maxLines = 1,
-                )
-              },
+          if (!serverVersion.isNullOrBlank()) {
+            HorizontalDivider(color = KepikTheme.colors.hairline, thickness = 0.5.dp)
+            Text(
+              text = "${stringResource(R.string.settings_server_label)} · $serverVersion",
+              style = MaterialTheme.typography.bodySmall,
+              color = colors.onSurfaceVariant,
             )
+          }
+
+          if (!lastError.isNullOrBlank()) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              KepikSymbol(
+                glyph = KepikIcons.WARNING,
+                contentDescription = null,
+                size = 16.dp,
+                tint = colors.error,
+              )
+              Text(
+                text = lastError,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.error,
+              )
+            }
           }
         }
       }
+    }
 
-      // Notifications section card
-      SettingsSectionCard(title = stringResource(R.string.settings_section_notifications)) {
+    // 2. Apparence
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      SettingsGroupHeader(stringResource(R.string.settings_section_appearance))
+      Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = colors.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          val modes = SettingsThemeMode.entries
+          Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = colors.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(4.dp),
+              horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              modes.forEach { mode ->
+                val selected = settings.themeMode == mode
+                val label =
+                  when (mode) {
+                    SettingsThemeMode.Dynamic -> if (isFrench) "Système" else "System"
+                    SettingsThemeMode.Seed -> "Kepik"
+                    SettingsThemeMode.Pc -> "PC"
+                  }
+                Box(
+                  modifier =
+                    Modifier.weight(1f)
+                      .height(40.dp)
+                      .clip(RoundedCornerShape(14.dp))
+                      .background(
+                        if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
+                      )
+                      .clickable { onSelectThemeMode(mode) },
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+            }
+          }
+
+          Text(
+            text =
+              when (settings.themeMode) {
+                SettingsThemeMode.Dynamic -> stringResource(R.string.settings_theme_system_desc)
+                SettingsThemeMode.Seed -> stringResource(R.string.settings_theme_kepik_desc)
+                SettingsThemeMode.Pc -> stringResource(R.string.settings_theme_pc_desc)
+              },
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+          )
+
+          if (!pcThemeNote.isNullOrBlank()) {
+            Text(
+              text = pcThemeNote,
+              style = MaterialTheme.typography.bodySmall,
+              color = colors.tertiary,
+            )
+          }
+
+          AnimatedVisibility(visible = settings.themeMode == SettingsThemeMode.Seed) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              DesktopAccentSwatches.forEach { accent ->
+                val argb = (accent.seedArgb ?: 0).toLong() and 0xFFFFFFFFL
+                val selected = settings.seedColor == argb
+                val swatchColor = Color(argb)
+                Column(
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                  modifier =
+                    Modifier.clip(RoundedCornerShape(12.dp))
+                      .clickable { onSelectSeed(argb) }
+                      .padding(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                  Box(
+                    modifier =
+                      Modifier.size(38.dp)
+                        .background(swatchColor, CircleShape)
+                        .then(
+                          if (selected) {
+                            Modifier.border(2.dp, colors.onSurface, CircleShape)
+                          } else {
+                            Modifier
+                          },
+                        ),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    if (selected) {
+                      KepikSymbol(
+                        glyph = KepikIcons.CHECK,
+                        contentDescription = accent.label,
+                        size = 18.dp,
+                        tint = contrastOnColor(swatchColor),
+                      )
+                    }
+                  }
+                  Spacer(Modifier.height(4.dp))
+                  Text(
+                    text = accent.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+                    maxLines = 1,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Notifications
+    Column(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      SettingsGroupHeader(stringResource(R.string.settings_section_notifications))
+      Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = colors.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
         Row(
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(KepikSpacing.Space150),
+          horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
           Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(KepikSpacing.Space50),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
           ) {
             Text(
               text = stringResource(R.string.settings_notifications_title),
@@ -437,105 +660,35 @@ fun SettingsSheet(
           }
           Switch(
             checked = settings.notifications,
-            onCheckedChange = { enabled -> scope.launch { actions.setNotifications(enabled) } },
+            onCheckedChange = onToggleNotifications,
           )
         }
       }
-
-      // Server section card
-      SettingsSectionCard(title = stringResource(R.string.settings_section_server)) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-          ) {
-            Text(
-              text =
-                when {
-                  loadingVersion -> stringResource(R.string.settings_version_reading)
-                  versionError != null -> versionError.orEmpty()
-                  versionInfo != null -> daemonVersionLabel(versionInfo)
-                  connection == ConnectionState.Connected ->
-                    stringResource(R.string.settings_version_unavailable)
-                  else -> stringResource(R.string.settings_version_connect_hint)
-                },
-              style =
-                if (versionInfo != null && versionError == null) {
-                  KepikTextStyles.Code
-                } else {
-                  MaterialTheme.typography.bodySmall
-                },
-              color =
-                if (versionError != null) colors.error
-                else colors.onSurfaceVariant,
-            )
-            if (connection == ConnectionState.Connected) {
-              Text(
-                text = stringResource(R.string.settings_server_label),
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant,
-              )
-            }
-          }
-          if (connection == ConnectionState.Connected) {
-            KepikTextButton(
-              label = stringResource(R.string.action_refresh),
-              onClick = { scope.launch { loadVersion() } },
-              enabled = !loadingVersion,
-            )
-          }
-        }
-      }
-
-      // Single destructive disconnect action
-      OutlinedButton(
-        onClick = {
-          actions.disconnect()
-          onDismiss()
-        },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-        shape = KepikShapes.Full,
-        border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
-      ) {
-        Text(
-          text = stringResource(R.string.settings_disconnect),
-          style = MaterialTheme.typography.labelLarge,
-          color = colors.error,
-        )
-      }
-
-      Text(
-        text = stringResource(R.string.settings_footer),
-        style = MaterialTheme.typography.labelSmall,
-        color = colors.onSurfaceVariant,
-      )
     }
+
+    // Subtle centered footer
+    val footerText =
+      if (!serverVersion.isNullOrBlank()) {
+        "${stringResource(R.string.settings_footer)} · $serverVersion"
+      } else {
+        stringResource(R.string.settings_footer)
+      }
+    Text(
+      text = footerText,
+      style = MaterialTheme.typography.labelSmall,
+      color = colors.onSurfaceVariant,
+      textAlign = TextAlign.Center,
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+    )
   }
 }
 
 @Composable
-private fun SettingsSectionCard(
-  title: String,
-  content: @Composable () -> Unit,
-) {
-  Surface(
-    shape = KepikShapes.LargeIncreased,
-    color = MaterialTheme.colorScheme.surfaceContainerLow,
-    modifier = Modifier.fillMaxWidth(),
-  ) {
-    Column(
-      modifier = Modifier.padding(KepikSpacing.Space200),
-      verticalArrangement = Arrangement.spacedBy(KepikSpacing.Space150),
-    ) {
-      Text(
-        text = title,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-      content()
-    }
-  }
+private fun SettingsGroupHeader(title: String) {
+  Text(
+    text = title,
+    style = MaterialTheme.typography.labelMedium,
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    modifier = Modifier.padding(start = 8.dp),
+  )
 }

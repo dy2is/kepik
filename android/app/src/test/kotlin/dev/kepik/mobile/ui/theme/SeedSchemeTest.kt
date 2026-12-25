@@ -77,10 +77,11 @@ class SeedSchemeTest {
     fun surfaces_carryTheSeedHue() {
         val seedArgb = KepikAccent.Lagoon.seedArgb ?: error("Lagoon must have a seed")
         val tones = kepikTones(seedArgb, dark = false)
-        val surface = argbToOklch(tones.getValue(ColorRole.Surface))
+        val container = argbToOklch(tones.getValue(ColorRole.SurfaceContainer))
         val seed = argbToOklch(seedArgb)
-        val hueDistance = kotlin.math.abs(surface.hue - seed.hue)
-        assertTrue("surface hue should stay near the seed hue, was $hueDistance", hueDistance < 25.0)
+        val rawDiff = kotlin.math.abs(container.hue - seed.hue)
+        val hueDistance = kotlin.math.min(rawDiff, 360.0 - rawDiff)
+        assertTrue("surface container hue should stay near the seed hue (+15° Expressive), was $hueDistance", hueDistance < 45.0)
     }
 
     @Test
@@ -89,18 +90,19 @@ class SeedSchemeTest {
             KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
                 val tones = kepikTones(seed, dark)
                 val levels = listOf(
+                    ColorRole.SurfaceContainerLowest,
                     ColorRole.SurfaceContainerLow,
                     ColorRole.SurfaceContainer,
                     ColorRole.SurfaceContainerHigh,
                     ColorRole.SurfaceContainerHighest,
                 )
-                levels.zipWithNext().forEach { (lighter, darker) ->
-                    val delta = kotlin.math.abs(
-                        argbTone(tones.getValue(lighter)) - argbTone(tones.getValue(darker)),
-                    )
+                levels.zipWithNext().forEach { (prev, next) ->
+                    val prevTone = argbTone(tones.getValue(prev))
+                    val nextTone = argbTone(tones.getValue(next))
+                    val delta = if (dark) nextTone - prevTone else prevTone - nextTone
                     assertTrue(
-                        "dark=$dark seed=${seed.toString(16)} $lighter -> $darker was $delta, expected >= 4 L*",
-                        delta >= 3.9,
+                        "dark=$dark seed=${seed.toString(16)} $prev ($prevTone) -> $next ($nextTone) delta was $delta, expected >= 1.5 L*",
+                        delta >= 1.5,
                     )
                 }
             }
@@ -120,19 +122,19 @@ class SeedSchemeTest {
     }
 
     @Test
-    fun expressiveScheme_hasVibrantSecondaryAndTertiary() {
+    fun tonalSpotScheme_hasDistinctSecondaryAndTertiary() {
         KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
             listOf(false, true).forEach { dark ->
                 val tones = kepikTones(seed, dark)
                 val secondary = argbToOklch(tones.getValue(ColorRole.Secondary))
                 val tertiary = argbToOklch(tones.getValue(ColorRole.Tertiary))
                 assertTrue(
-                    "dark=$dark secondary chroma should not be washed out, was ${secondary.chroma}",
-                    secondary.chroma >= 0.045,
+                    "dark=$dark secondary chroma should carry tint, was ${secondary.chroma}",
+                    secondary.chroma >= 0.015,
                 )
                 assertTrue(
-                    "dark=$dark tertiary chroma should be vibrant, was ${tertiary.chroma}",
-                    tertiary.chroma >= 0.065,
+                    "dark=$dark tertiary chroma should be expressive, was ${tertiary.chroma}",
+                    tertiary.chroma >= 0.035,
                 )
             }
         }

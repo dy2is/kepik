@@ -14,11 +14,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -43,7 +43,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.R
-import dev.kepik.mobile.ui.theme.KepikShapes
 import dev.kepik.mobile.ui.theme.KepikTextStyles
 import dev.kepik.mobile.ui.theme.KepikTheme
 import kotlinx.coroutines.delay
@@ -218,8 +217,8 @@ fun DiffBlock(
 
     Surface(
         modifier = modifier,
-        shape = KepikShapes.CardSmall,
-        color = scheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(16.dp),
+        color = scheme.surfaceContainer,
         contentColor = scheme.onSurface,
         border = BorderStroke(1.dp, extended.hairline),
     ) {
@@ -269,22 +268,34 @@ fun DiffBlock(
                     ),
                     modifier = Modifier.semantics { contentDescription = copyLabel },
                 ) {
-                    Icon(
-                        imageVector = if (copied) KepikGlyphs.Check else KepikGlyphs.Copy,
+                    KepikSymbol(
+                        glyph = if (copied) KepikIcons.CHECK else KepikIcons.COPY,
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp),
+                        size = 18.dp,
                     )
                 }
             }
 
+            HorizontalDivider(thickness = 0.5.dp, color = extended.hairline)
+
+            val visibleLines =
+                remember(parsed) {
+                    if (parsed.filePath != null) {
+                        parsed.lines.filterNot { it.kind == DiffLineKind.Header }
+                    } else {
+                        parsed.lines
+                    }
+                }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(scheme.surfaceContainerLow)
                     .horizontalScroll(rememberScrollState())
-                    .padding(bottom = 12.dp),
+                    .padding(vertical = 8.dp),
             ) {
                 Column(modifier = Modifier.width(IntrinsicSize.Max)) {
-                    parsed.lines.forEach { line ->
+                    visibleLines.forEach { line ->
                         DiffRow(line = line)
                     }
                 }

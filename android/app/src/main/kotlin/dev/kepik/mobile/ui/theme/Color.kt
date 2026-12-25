@@ -7,6 +7,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import com.materialkolor.dynamiccolor.ColorSpec
+import com.materialkolor.dynamiccolor.DynamicScheme
+import com.materialkolor.hct.Hct
+import com.materialkolor.scheme.SchemeTonalSpot
 
 /**
  * The accent presets shared with the desktop app.
@@ -113,140 +117,71 @@ internal enum class ColorRole {
 }
 
 /**
- * Builds a full tonal set from one seed.
+ * Builds a full tonal set from one seed using Google Material Color Utilities
+ * ([SchemeTonalSpot], Spec 2025, Phone platform) — cohesive primary/secondary
+ * tones with an expressive tertiary accent and clean neutral surfaces.
  *
- * The hue comes from the seed; chroma is derived per role (secondary is quieter, tertiary is a
- * 60-degree analogue, neutrals carry a trace of the hue). Tones are the Material 3 role tones, so
- * the output behaves like a Material scheme. Deterministic: same seed + mode, same 48 colors.
+ * Deterministic: same seed + mode, same 48 opaque ARGB colors.
  */
 internal fun kepikTones(seedArgb: Int, dark: Boolean): Map<ColorRole, Int> {
-    val seed = argbToOklch(seedArgb)
-    val hue = seed.hue
-    val primaryChroma = seed.chroma.coerceIn(0.06, 0.19)
-    // Expressive variant contrast: secondary carries genuine hue chroma with a gentle +18° drift,
-    // and tertiary steps out into a vibrant +72° analogue rather than washed-out tones.
-    val secondaryHue = hue + 18.0
-    val secondaryChroma = (primaryChroma * 0.68).coerceIn(0.055, 0.13)
-    val tertiaryHue = hue + 72.0
-    val tertiaryChroma = (primaryChroma * 0.92).coerceIn(0.08, 0.17)
-    val neutralChroma = 0.007 + primaryChroma * 0.022
-    val errorHue = 27.0
-    val errorChroma = 0.19
-
-    fun primary(tone: Double) = toneArgb(hue, chromaForTone(primaryChroma, tone), tone)
-    fun secondary(tone: Double) = toneArgb(secondaryHue, chromaForTone(secondaryChroma, tone), tone)
-    fun tertiary(tone: Double) = toneArgb(tertiaryHue, chromaForTone(tertiaryChroma, tone), tone)
-    fun neutral(tone: Double) = toneArgb(hue, neutralChroma, tone)
-    fun error(tone: Double) = toneArgb(errorHue, errorChroma, tone)
-
-    // Fixed roles are identical in light and dark, by Material definition.
-    val fixed = mapOf(
-        ColorRole.PrimaryFixed to primary(90.0),
-        ColorRole.PrimaryFixedDim to primary(80.0),
-        ColorRole.OnPrimaryFixed to primary(10.0),
-        ColorRole.OnPrimaryFixedVariant to primary(30.0),
-        ColorRole.SecondaryFixed to secondary(90.0),
-        ColorRole.SecondaryFixedDim to secondary(80.0),
-        ColorRole.OnSecondaryFixed to secondary(10.0),
-        ColorRole.OnSecondaryFixedVariant to secondary(30.0),
-        ColorRole.TertiaryFixed to tertiary(90.0),
-        ColorRole.TertiaryFixedDim to tertiary(80.0),
-        ColorRole.OnTertiaryFixed to tertiary(10.0),
-        ColorRole.OnTertiaryFixedVariant to tertiary(30.0),
+    val scheme = SchemeTonalSpot(
+        sourceColorHct = Hct.fromInt(seedArgb),
+        isDark = dark,
+        contrastLevel = 0.0,
+        specVersion = ColorSpec.SpecVersion.SPEC_2025,
+        platform = DynamicScheme.Platform.PHONE,
     )
 
-    val roles = if (dark) {
-        mapOf(
-            ColorRole.Primary to primary(80.0),
-            ColorRole.OnPrimary to primary(20.0),
-            ColorRole.PrimaryContainer to primary(30.0),
-            ColorRole.OnPrimaryContainer to primary(90.0),
-            ColorRole.InversePrimary to primary(40.0),
-            ColorRole.Secondary to secondary(80.0),
-            ColorRole.OnSecondary to secondary(20.0),
-            ColorRole.SecondaryContainer to secondary(30.0),
-            ColorRole.OnSecondaryContainer to secondary(90.0),
-            ColorRole.Tertiary to tertiary(80.0),
-            ColorRole.OnTertiary to tertiary(20.0),
-            ColorRole.TertiaryContainer to tertiary(30.0),
-            ColorRole.OnTertiaryContainer to tertiary(90.0),
-            ColorRole.Error to error(80.0),
-            ColorRole.OnError to error(20.0),
-            ColorRole.ErrorContainer to error(30.0),
-            ColorRole.OnErrorContainer to error(90.0),
-            ColorRole.Background to neutral(6.0),
-            ColorRole.OnBackground to neutral(90.0),
-            ColorRole.Surface to neutral(6.0),
-            ColorRole.OnSurface to neutral(90.0),
-            ColorRole.SurfaceVariant to neutral(30.0),
-            ColorRole.OnSurfaceVariant to neutral(80.0),
-            ColorRole.SurfaceTint to primary(80.0),
-            ColorRole.InverseSurface to neutral(90.0),
-            ColorRole.InverseOnSurface to neutral(20.0),
-            ColorRole.Outline to neutral(60.0),
-            ColorRole.OutlineVariant to neutral(30.0),
-            ColorRole.Scrim to 0xFF000000.toInt(),
-            ColorRole.SurfaceBright to neutral(24.0),
-            ColorRole.SurfaceDim to neutral(6.0),
-            ColorRole.SurfaceContainer to neutral(13.0),
-            ColorRole.SurfaceContainerHigh to neutral(17.5),
-            ColorRole.SurfaceContainerHighest to neutral(22.0),
-            ColorRole.SurfaceContainerLow to neutral(8.5),
-            ColorRole.SurfaceContainerLowest to neutral(4.0),
-        )
-    } else {
-        mapOf(
-            ColorRole.Primary to primary(40.0),
-            ColorRole.OnPrimary to primary(100.0),
-            ColorRole.PrimaryContainer to primary(90.0),
-            ColorRole.OnPrimaryContainer to primary(10.0),
-            ColorRole.InversePrimary to primary(80.0),
-            ColorRole.Secondary to secondary(40.0),
-            ColorRole.OnSecondary to secondary(100.0),
-            ColorRole.SecondaryContainer to secondary(90.0),
-            ColorRole.OnSecondaryContainer to secondary(10.0),
-            ColorRole.Tertiary to tertiary(40.0),
-            ColorRole.OnTertiary to tertiary(100.0),
-            ColorRole.TertiaryContainer to tertiary(90.0),
-            ColorRole.OnTertiaryContainer to tertiary(10.0),
-            ColorRole.Error to error(45.0),
-            ColorRole.OnError to error(100.0),
-            ColorRole.ErrorContainer to error(90.0),
-            ColorRole.OnErrorContainer to error(10.0),
-            ColorRole.Background to neutral(98.0),
-            ColorRole.OnBackground to neutral(10.0),
-            ColorRole.Surface to neutral(98.0),
-            ColorRole.OnSurface to neutral(10.0),
-            ColorRole.SurfaceVariant to neutral(90.0),
-            ColorRole.OnSurfaceVariant to neutral(30.0),
-            ColorRole.SurfaceTint to primary(40.0),
-            ColorRole.InverseSurface to neutral(20.0),
-            ColorRole.InverseOnSurface to neutral(95.0),
-            ColorRole.Outline to neutral(50.0),
-            ColorRole.OutlineVariant to neutral(80.0),
-            ColorRole.Scrim to 0xFF000000.toInt(),
-            ColorRole.SurfaceBright to neutral(98.0),
-            ColorRole.SurfaceDim to neutral(87.0),
-            ColorRole.SurfaceContainer to neutral(91.5),
-            ColorRole.SurfaceContainerHigh to neutral(87.0),
-            ColorRole.SurfaceContainerHighest to neutral(82.5),
-            ColorRole.SurfaceContainerLow to neutral(96.0),
-            ColorRole.SurfaceContainerLowest to neutral(100.0),
-        )
-    }
-
-    return roles + fixed
-}
-
-/**
- * Material containers are softer than the primary tone while keeping Expressive vibrancy.
- * Tone-90 containers stay pastel enough for high contrast with tone-10 ink without looking gray.
- */
-private fun chromaForTone(base: Double, tone: Double): Double = when {
-    tone >= 95.0 -> 0.0
-    tone >= 85.0 -> base * 0.66
-    tone >= 75.0 -> base * 0.85
-    else -> base
+    return mapOf(
+        ColorRole.Primary to scheme.primary,
+        ColorRole.OnPrimary to scheme.onPrimary,
+        ColorRole.PrimaryContainer to scheme.primaryContainer,
+        ColorRole.OnPrimaryContainer to scheme.onPrimaryContainer,
+        ColorRole.InversePrimary to scheme.inversePrimary,
+        ColorRole.Secondary to scheme.secondary,
+        ColorRole.OnSecondary to scheme.onSecondary,
+        ColorRole.SecondaryContainer to scheme.secondaryContainer,
+        ColorRole.OnSecondaryContainer to scheme.onSecondaryContainer,
+        ColorRole.Tertiary to scheme.tertiary,
+        ColorRole.OnTertiary to scheme.onTertiary,
+        ColorRole.TertiaryContainer to scheme.tertiaryContainer,
+        ColorRole.OnTertiaryContainer to scheme.onTertiaryContainer,
+        ColorRole.Error to scheme.error,
+        ColorRole.OnError to scheme.onError,
+        ColorRole.ErrorContainer to scheme.errorContainer,
+        ColorRole.OnErrorContainer to scheme.onErrorContainer,
+        ColorRole.Background to scheme.background,
+        ColorRole.OnBackground to scheme.onBackground,
+        ColorRole.Surface to scheme.surface,
+        ColorRole.OnSurface to scheme.onSurface,
+        ColorRole.SurfaceVariant to scheme.surfaceVariant,
+        ColorRole.OnSurfaceVariant to scheme.onSurfaceVariant,
+        ColorRole.SurfaceTint to scheme.surfaceTint,
+        ColorRole.InverseSurface to scheme.inverseSurface,
+        ColorRole.InverseOnSurface to scheme.inverseOnSurface,
+        ColorRole.Outline to scheme.outline,
+        ColorRole.OutlineVariant to scheme.outlineVariant,
+        ColorRole.Scrim to scheme.scrim,
+        ColorRole.SurfaceBright to scheme.surfaceBright,
+        ColorRole.SurfaceDim to scheme.surfaceDim,
+        ColorRole.SurfaceContainer to scheme.surfaceContainer,
+        ColorRole.SurfaceContainerHigh to scheme.surfaceContainerHigh,
+        ColorRole.SurfaceContainerHighest to scheme.surfaceContainerHighest,
+        ColorRole.SurfaceContainerLow to scheme.surfaceContainerLow,
+        ColorRole.SurfaceContainerLowest to scheme.surfaceContainerLowest,
+        ColorRole.PrimaryFixed to scheme.primaryFixed,
+        ColorRole.PrimaryFixedDim to scheme.primaryFixedDim,
+        ColorRole.OnPrimaryFixed to scheme.onPrimaryFixed,
+        ColorRole.OnPrimaryFixedVariant to scheme.onPrimaryFixedVariant,
+        ColorRole.SecondaryFixed to scheme.secondaryFixed,
+        ColorRole.SecondaryFixedDim to scheme.secondaryFixedDim,
+        ColorRole.OnSecondaryFixed to scheme.onSecondaryFixed,
+        ColorRole.OnSecondaryFixedVariant to scheme.onSecondaryFixedVariant,
+        ColorRole.TertiaryFixed to scheme.tertiaryFixed,
+        ColorRole.TertiaryFixedDim to scheme.tertiaryFixedDim,
+        ColorRole.OnTertiaryFixed to scheme.onTertiaryFixed,
+        ColorRole.OnTertiaryFixedVariant to scheme.onTertiaryFixedVariant,
+    )
 }
 
 /** Maps the generated tonal set onto a Material 3 [ColorScheme]. */

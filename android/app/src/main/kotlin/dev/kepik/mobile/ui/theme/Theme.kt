@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -107,7 +108,9 @@ object KepikTheme {
         content: @Composable () -> Unit,
     ) {
         KepikSystemBars(darkTheme = darkTheme)
-        val extendedColors = kepikExtendedColors(colorScheme = colorScheme, dark = darkTheme)
+        val extendedColors = remember(colorScheme, darkTheme) {
+            kepikExtendedColors(colorScheme = colorScheme, dark = darkTheme)
+        }
 
         CompositionLocalProvider(LocalKepikColors provides extendedColors) {
             MaterialExpressiveTheme(

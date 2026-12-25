@@ -7,6 +7,9 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import com.materialkolor.blend.Blend
+import com.materialkolor.hct.Hct
 
 /**
  * Semantic extended color roles that Material 3's [ColorScheme] does not model directly:
@@ -119,11 +122,18 @@ fun kepikExtendedColors(
     )
 }
 
-fun kepikExtendedColors(colorScheme: ColorScheme, dark: Boolean): KepikExtendedColors =
-    kepikExtendedColors(
+fun kepikExtendedColors(colorScheme: ColorScheme, dark: Boolean): KepikExtendedColors {
+    val harmonized = Hct.fromInt(
+        Blend.harmonize(0xFF196449.toInt(), colorScheme.primary.toArgb()),
+    )
+    val success = Color(harmonized.withTone(if (dark) 78.0 else 38.0).toInt())
+    return kepikExtendedColors(
         dark = dark,
         hairline = colorScheme.outlineVariant.copy(alpha = if (dark) 0.55f else 0.65f),
+    ).copy(
+        success = success,
     )
+}
 
 val LocalKepikColors = staticCompositionLocalOf { kepikExtendedColors(dark = false) }
 
