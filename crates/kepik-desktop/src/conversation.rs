@@ -123,6 +123,10 @@ pub enum MessageAction {
         gate_id: String,
         answer: String,
     },
+    /// Dismiss an ask gate without supplying an answer.
+    DismissAskGate {
+        gate_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1254,6 +1258,7 @@ impl Conversation {
                 self.ended = true;
                 self.finish_pending();
                 self.pending_gates.clear();
+                self.pending_approvals.clear();
                 if kind == "turn_suspend" {
                     self.recovery = true;
                 } else {

@@ -572,6 +572,18 @@ fn capability_notes(previous: Option<&View>, current: &View, model: &str) -> Vec
     }
 }
 
+fn active_turn_change_set(events: &[crate::journal::JournalEvent]) -> crate::quality::ChangeSet {
+    let start = events
+        .iter()
+        .rposition(|event| event.kind() == Some("turn_end"))
+        .map_or(0, |index| index + 1);
+    let mut changes = crate::quality::ChangeSet::from_journal_events(&events[start..]);
+    if !changes.is_empty() && start > 0 {
+        changes = crate::quality::ChangeSet::from_journal_events(events);
+    }
+    changes
+}
+
 pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
     let mut batched_call_ids = HashSet::new();
@@ -626,6 +638,19 @@ pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessa
                     .filter(|calls| !calls.is_empty());
                 if let Some(calls) = &tool_calls {
                     batched_call_ids.extend(calls.iter().map(|call| call.id.clone()));
+                }
+                let honesty_qualified = event
+                    .get("honesty_qualified")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if honesty_qualified && tool_calls.is_none() {
+                    if let Some(last) = messages
+                        .last_mut()
+                        .filter(|msg| msg.role == "assistant" && msg.tool_calls.is_none())
+                    {
+                        last.content = text.into();
+                        continue;
+                    }
                 }
                 if !text.is_empty() || tool_calls.is_some() {
                     messages.push(ChatMessage {
@@ -4287,6 +4312,7 @@ impl Engine {
                             }),
                         )?;
                     }
+                    let check_started_at = crate::quality::check_runner::unix_millis();
                     let mut result = if session_call {
                         self.execute_session_tool(
                             call,
@@ -4394,6 +4420,7 @@ impl Engine {
                         window.observe(iteration, &key, &call.arguments, &result);
                     }
                     no_progress.after_result(&key, &result);
+                    self.maybe_record_quality_check(call, &result, turn_id, check_started_at)?;
                     emit(EngineEvent::ToolResult(result));
                     // Already-started siblings have real terminal receipts.
                     // Drain them in provider order before skipping any later calls.
@@ -4590,6 +4617,7 @@ impl Engine {
         // Runs on the default path when the legacy LLM completion-review seam
         // (`self.review.enabled`) has not already adjudicated and committed the
         // assistant turn.
+        let mut honesty_downgraded = false;
         if !self.review.enabled {
             self.journal.refresh()?;
             let honesty_decision = crate::quality::CompletionHonestyGate::evaluate_turn(
@@ -4607,6 +4635,7 @@ impl Engine {
                         .effective_narrative(&final_text)
                         .into_owned();
                     text.observed.push_str(&final_text);
+                    honesty_downgraded = true;
                 }
                 if stop_reason == "done" {
                     if let Some(reason) = honesty_decision.stop_reason() {
@@ -4648,6 +4677,30 @@ impl Engine {
                 tool_calls: None,
                 ..Default::default()
             });
+        } else if honesty_downgraded {
+            self.journal.emit(
+                "assistant",
+                serde_json::json!({
+                    "text": final_text,
+                    "turn_id": turn_id,
+                    "honesty_qualified": true,
+                }),
+            )?;
+            if let Some(last) = self
+                .messages
+                .last_mut()
+                .filter(|msg| msg.role == "assistant" && msg.tool_calls.is_none())
+            {
+                last.content = final_text;
+            } else {
+                self.messages.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: final_text,
+                    tool_call_id: None,
+                    tool_calls: None,
+                    ..Default::default()
+                });
+            }
         }
         emit(EngineEvent::AssistantCommitted {
             text: text.observed,
@@ -5127,6 +5180,102 @@ impl Engine {
             _ = stop => Ok(RetryDisposition::Cancelled),
             _ = tokio::time::sleep(delay) => Ok(RetryDisposition::Retry),
         }
+    }
+
+    /// Emit a durable `quality_check` receipt bound to the current turn's
+    /// `ChangeSet` digest after a settled foreground `exec` verification run.
+    fn maybe_record_quality_check(
+        &mut self,
+        call: &ToolCall,
+        result: &crate::tools::ToolResult,
+        turn_id: &str,
+        started_at: u64,
+    ) -> Result<(), EngineError> {
+        if call.name != "exec" || !result.executed {
+            return Ok(());
+        }
+        if !matches!(
+            result.status,
+            crate::ToolStatus::Succeeded | crate::ToolStatus::Failed
+        ) {
+            return Ok(());
+        }
+        if result.meta["timed_out"] == true
+            || result.meta["cancelled"] == true
+            || result.meta["truncated"] == true
+            || result.meta["output_truncated"] == true
+            || result.meta["excerpt_truncated"] == true
+        {
+            return Ok(());
+        }
+        if matches!(
+            result.error_kind,
+            Some(
+                crate::tools::ToolErrorKind::Timeout
+                    | crate::tools::ToolErrorKind::Cancelled
+                    | crate::tools::ToolErrorKind::Uncertain
+            )
+        ) {
+            return Ok(());
+        }
+        let Some(exit_code_i64) = result.meta.get("exit_code").and_then(Value::as_i64) else {
+            return Ok(());
+        };
+        let Ok(exit_code) = i32::try_from(exit_code_i64) else {
+            return Ok(());
+        };
+        if exit_code == 0 && result.status != crate::ToolStatus::Succeeded {
+            return Ok(());
+        }
+        let Some(cmd) = call
+            .arguments
+            .get("cmd")
+            .or_else(|| call.arguments.get("command"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(());
+        };
+        if !(crate::memory::evidence::is_test_cmd(cmd)
+            && crate::memory::evidence::is_direct_test_command(cmd))
+        {
+            return Ok(());
+        }
+        self.journal.refresh()?;
+        let changes = {
+            let events = self.journal.evidence_events();
+            active_turn_change_set(&events)
+        };
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let finished_at = crate::quality::check_runner::unix_millis().max(started_at);
+        let collected_count = crate::quality::check_runner::observed_collected_count(&result.text);
+        let receipt = crate::quality::CheckReceipt::from_command_output(
+            &call.id,
+            cmd,
+            exit_code,
+            &result.text,
+            collected_count,
+            changes.digest(),
+            started_at,
+            finished_at,
+        );
+        self.journal.emit(
+            "quality_check",
+            serde_json::json!({
+                "schema": crate::quality::schema::QUALITY_CHECK_SCHEMA,
+                "turn_id": turn_id,
+                "check_id": receipt.check_id,
+                "command": receipt.command,
+                "exit_code": receipt.exit_code,
+                "collected_count": receipt.collected_count,
+                "change_set_sha256": receipt.change_set_sha256,
+                "authoritative_exit_status": receipt.authoritative_exit_status,
+                "started_at": receipt.started_at,
+                "finished_at": receipt.finished_at,
+            }),
+        )?;
+        Ok(())
     }
 
     async fn record_unexecuted_calls(

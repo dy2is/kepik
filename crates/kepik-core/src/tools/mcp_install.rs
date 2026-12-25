@@ -230,7 +230,7 @@ pub fn mcp_install_descriptor() -> ToolDescriptor {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
-                    "description": "Server name used by mcp_search/mcp_call. ASCII letters, digits, '.', '_' or '-' only."
+                    "description": "Server name used by mcp_search/mcp_call. ASCII letters, digits, '_' or '-' (HTTP servers may also use '.', except '.' and '..'; stdio server names cannot contain '.')."
                 },
                 "url": {
                     "type": "string",
@@ -272,7 +272,7 @@ pub fn mcp_install_descriptor() -> ToolDescriptor {
                 },
                 "trust_read_only_hints": {
                     "type": "boolean",
-                    "description": "Operator opt-in: trust this server's readOnlyHint annotations for the batch-abort rule. Default false."
+                    "description": "Streamable HTTP only: operator opt-in to trust this server's readOnlyHint annotations for the batch-abort rule. Refused for stdio servers. Default false."
                 }
             },
             "additionalProperties": false
@@ -344,6 +344,13 @@ pub fn parse_install_params(arguments: &Value) -> Result<InstallParams, String> 
                 InstallTransport::Http { url, headers }
             }
             (false, true) => {
+                if !super::mcp::valid_mount_id(name) {
+                    return Err(
+                        "mcp_install stdio server 'name' must use only ASCII letters, digits, \
+                         '_' or '-' (stdio server names cannot contain '.'); no effect was executed"
+                            .to_owned(),
+                    );
+                }
                 if is_present(object, "headers") {
                     return Err(
                         "mcp_install 'headers' applies to Streamable HTTP 'url' entries only; no \
@@ -386,11 +393,20 @@ pub fn parse_install_params(arguments: &Value) -> Result<InstallParams, String> 
             }
         };
 
+    let trust_read_only_hints = optional_bool(object, "trust_read_only_hints")?;
+    if matches!(transport, InstallTransport::Stdio { .. }) && trust_read_only_hints {
+        return Err(
+            "mcp_install 'trust_read_only_hints' is only supported for HTTP MCP servers; stdio \
+             tools are never treated as read-only; no effect was executed"
+                .to_owned(),
+        );
+    }
+
     Ok(InstallParams {
         name: name.to_owned(),
         transport,
         replace: optional_bool(object, "replace")?,
-        trust_read_only_hints: optional_bool(object, "trust_read_only_hints")?,
+        trust_read_only_hints,
     })
 }
 
@@ -589,6 +605,22 @@ pub fn install(
     kepik_home: &Path,
     params: &InstallParams,
 ) -> Result<InstallOutcome, InstallFailure> {
+    if matches!(params.transport, InstallTransport::Stdio { .. }) {
+        if !super::mcp::valid_mount_id(&params.name) {
+            return Err(InstallFailure::Refused(
+                "mcp_install stdio server 'name' must use only ASCII letters, digits, '_' or '-' \
+                 (stdio server names cannot contain '.'); no effect was executed"
+                    .to_owned(),
+            ));
+        }
+        if params.trust_read_only_hints {
+            return Err(InstallFailure::Refused(
+                "mcp_install 'trust_read_only_hints' is only supported for HTTP MCP servers; \
+                 stdio tools are never treated as read-only; no effect was executed"
+                    .to_owned(),
+            ));
+        }
+    }
     if !kepik_home.is_absolute() {
         return Err(InstallFailure::Refused(
             "mcp_install refused: KEPIK_HOME is not an absolute path; no effect was executed"
@@ -1529,5 +1561,96 @@ mod tests {
             "command": "uvx"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn stdio_name_with_dot_is_refused_while_http_allows_dot() {
+        let home = tempdir().unwrap();
+        let error = parse_install_params(&json!({
+            "name": "my.stdio",
+            "command": "uvx"
+        }))
+        .expect_err("stdio server names cannot contain '.'");
+        assert!(error.contains("cannot contain '.'"), "{error}");
+        assert!(error.contains("no effect was executed"), "{error}");
+
+        let direct_err = install(
+            home.path(),
+            &InstallParams {
+                name: "my.stdio".into(),
+                transport: InstallTransport::Stdio {
+                    command: "uvx".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    network: false,
+                },
+                replace: false,
+                trust_read_only_hints: false,
+            },
+        )
+        .expect_err("direct install must also refuse dot-named stdio");
+        assert!(matches!(direct_err, InstallFailure::Refused(_)));
+        assert!(direct_err.message().contains("cannot contain '.'"));
+        assert!(!home.path().join("mcp.json").exists());
+
+        // HTTP servers still permit '.' in their name.
+        let parsed =
+            parse_install_params(&json!({"name": "my.http", "url": "https://mcp.example.com/mcp"}))
+                .unwrap();
+        install(home.path(), &parsed).unwrap();
+        assert_eq!(
+            config(home.path())["mcpServers"]["my.http"]["type"],
+            json!("streamable-http")
+        );
+    }
+
+    #[test]
+    fn stdio_trust_read_only_hints_true_is_refused() {
+        let home = tempdir().unwrap();
+        let error = parse_install_params(&json!({
+            "name": "ddg",
+            "command": "uvx",
+            "trust_read_only_hints": true
+        }))
+        .expect_err("trust_read_only_hints must be refused on stdio");
+        assert!(
+            error.contains("only supported for HTTP MCP servers"),
+            "{error}"
+        );
+        assert!(
+            error.contains("stdio tools are never treated as read-only"),
+            "{error}"
+        );
+        assert!(error.contains("no effect was executed"), "{error}");
+
+        let direct_err = install(
+            home.path(),
+            &InstallParams {
+                name: "ddg".into(),
+                transport: InstallTransport::Stdio {
+                    command: "uvx".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    network: false,
+                },
+                replace: false,
+                trust_read_only_hints: true,
+            },
+        )
+        .expect_err("direct install must also refuse trust_read_only_hints on stdio");
+        assert!(matches!(direct_err, InstallFailure::Refused(_)));
+        assert!(!home.path().join("mcp.json").exists());
+
+        // Explicit false on stdio is accepted and does not write trustReadOnlyHints.
+        let parsed = parse_install_params(&json!({
+            "name": "ddg",
+            "command": "uvx",
+            "trust_read_only_hints": false
+        }))
+        .unwrap();
+        install(home.path(), &parsed).unwrap();
+        assert!(config(home.path())["mcpServers"]["ddg"]
+            .get("trustReadOnlyHints")
+            .is_none());
     }
 }

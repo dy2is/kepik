@@ -119,16 +119,22 @@ fn doctor_json_feature_flag_contract_is_stable() {
             "KEPIK_EFFECTS",
             "KEPIK_EFFECTS_POSTURE",
             "KEPIK_HOME",
+            "KEPIK_MCP_STDIO",
             "KEPIK_READ_ONLY_SLICE",
-            "KEPIK_TOOLS",
             "KEPIK_REVIEW",
+            "KEPIK_REVIEW_MIN_DIFF_LINES",
             "KEPIK_RUNTIME",
+            "KEPIK_SESSION_TOOLS",
+            "KEPIK_TOOLS",
             "max_output_tokens",
         ])
     );
     assert_eq!(report["feature_flags"]["KEPIK_CONTEXT_SPINE"], "on");
+    assert_eq!(report["feature_flags"]["KEPIK_MCP_STDIO"], "off");
+    assert_eq!(report["feature_flags"]["KEPIK_SESSION_TOOLS"], "on");
     assert_eq!(report["feature_flags"]["KEPIK_TOOLS"], "read");
     assert_eq!(report["feature_flags"]["KEPIK_REVIEW"], "off");
+    assert_eq!(report["feature_flags"]["KEPIK_REVIEW_MIN_DIFF_LINES"], 0);
     assert_eq!(report["feature_flags"]["KEPIK_DEEPTHINK"], "off");
     assert_eq!(report["feature_flags"]["KEPIK_DEEPTHINK_EFFORT"], "D0");
     assert_eq!(report["feature_flags"]["KEPIK_EFFECTS"], "off");

@@ -12,8 +12,10 @@
 /// the tests, so a transcript can be tied to the rules that produced it.
 /// Version 3 adds the MCP capability rules (`prompt/mcp.md`); version 4
 /// gives folderless chats their own no-tools MCP rule (`prompt/mcp_folderless.md`);
-/// version 5 teaches both MCP transports: Streamable HTTP and stdio.
-pub const PROMPT_VERSION: u32 = 5;
+/// version 5 teaches both MCP transports: Streamable HTTP and stdio; version 6
+/// gives folderless chats their own reply-only clarification rule
+/// (`prompt/clarification_folderless.md`) with no `ask` tool or assumption gate.
+pub const PROMPT_VERSION: u32 = 6;
 
 /// Which composition a call site needs. All variants share the same modules
 /// except for the one that names their access limits or question policy.
@@ -55,7 +57,7 @@ pub const FOLDERLESS: &str = compose_prompt!(
     "prompt/mcp_folderless.md",
     "prompt/style.md",
     "prompt/anti_sycophancy.md",
-    "prompt/clarification.md",
+    "prompt/clarification_folderless.md",
     "prompt/planning.md",
 );
 
@@ -106,7 +108,7 @@ mod tests {
         include_str!("prompt/mcp_folderless.md"),
         include_str!("prompt/style.md"),
         include_str!("prompt/anti_sycophancy.md"),
-        include_str!("prompt/clarification.md"),
+        include_str!("prompt/clarification_folderless.md"),
         include_str!("prompt/planning.md"),
     ];
 
@@ -151,14 +153,14 @@ mod tests {
     fn prompt_version_is_stable_and_rule_changes_bump_it() {
         // Changing a rule changes a digest. Bump PROMPT_VERSION and update
         // these three digests in the same commit; never edit a digest alone.
-        assert_eq!(PROMPT_VERSION, 5);
+        assert_eq!(PROMPT_VERSION, 6);
         assert_eq!(
             sha256_hex(PROJECT),
             "134d1880dadd41f57f69d0985d81d72e484654a779ab4723c7e72d1417aafaf2"
         );
         assert_eq!(
             sha256_hex(FOLDERLESS),
-            "1655a931675b04219f65ddcddb946062cf0474f13bbcbd324ccc972bfecdb207"
+            "906140ccd828b91ae26cd619e640f5a78ae253d6d926280175e00cf27bd604cb"
         );
         assert_eq!(
             sha256_hex(SUBAGENT),
@@ -278,6 +280,16 @@ mod tests {
         assert!(!FOLDERLESS.contains("Work inside the workspace root"));
         assert!(!FOLDERLESS.contains("Kepik journals each effect"));
         assert!(!FOLDERLESS.contains("outside-root access"));
+    }
+
+    #[test]
+    fn folderless_clarification_asks_in_reply_without_ask_tool() {
+        assert!(FOLDERLESS.contains("directly in your reply"));
+        assert!(FOLDERLESS.contains("only when genuinely ambiguous"));
+        assert!(FOLDERLESS.contains("never claim to call an interactive question tool"));
+        assert!(!FOLDERLESS.contains("Unattended run: never ask"));
+        assert!(!FOLDERLESS.contains("record the assumption"));
+        assert!(!FOLDERLESS.contains("consequence of each option"));
     }
 
     #[test]

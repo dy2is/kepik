@@ -224,6 +224,20 @@ impl Desktop {
         );
     }
 
+    /// Dismiss an ask gate without supplying an answer.
+    pub(crate) fn dismiss_ask(&mut self, gate_id: &str) {
+        if !self.online || gate_id.is_empty() {
+            return;
+        }
+        let _ = self.request(
+            "answer",
+            json!({
+                "gate_id": gate_id,
+                "decision": "deny",
+            }),
+        );
+    }
+
     pub(crate) fn switch_full_access_and_approve(&mut self, gate_id: &str) {
         // Immediate 1-click switch to Full access + approve the waiting gate.
         self.set_session_permission_mode(PermissionMode::FullAccess);
@@ -605,6 +619,33 @@ mod tests {
         // Offline state is refused exactly like an approval.
         app.online = false;
         app.respond_answer("g-ask", "keep 3");
+        assert!(peer.next().is_none());
+    }
+
+    #[test]
+    fn dismiss_ask_sends_deny_decision_and_refuses_empty_or_offline() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Desktop::with_bridge(
+            &ctx,
+            dir.path().to_path_buf(),
+            bridge,
+            Preferences::default(),
+        );
+        app.online = true;
+        app.session = "chat-ask".into();
+
+        app.dismiss_ask("g-ask");
+        let (_, method, params) = peer.next().expect("expected answer RPC");
+        assert_eq!(method, "answer");
+        assert_eq!(params, json!({"gate_id": "g-ask", "decision": "deny"}));
+
+        app.dismiss_ask("");
+        assert!(peer.next().is_none());
+
+        app.online = false;
+        app.dismiss_ask("g-ask");
         assert!(peer.next().is_none());
     }
 

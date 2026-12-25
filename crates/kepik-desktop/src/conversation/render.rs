@@ -1725,9 +1725,61 @@ fn activity(
     col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
 }
 
-/// The ask gate: the daemon's question, one chip per offered answer, or a
-/// free-form field when it offered none. One answer string leaves the card;
-/// several selected labels are joined in option order so none is dropped.
+/// Single-line M3E input used by `ask_card`. Returns the trimmed text and
+/// whether pressing `Enter` submitted a non-empty value.
+fn ask_text_field(
+    ui: &mut Ui,
+    t: Theme,
+    field_id: Id,
+    hint: &str,
+    min_height: f32,
+) -> (String, bool) {
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(field_id))
+        .unwrap_or_default();
+    let width = ui.available_width();
+    let frame = Frame::NONE
+        .fill(t.container)
+        .corner_radius(shape::MEDIUM)
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(&mut text)
+                    .id(field_id)
+                    .hint_text(RichText::new(hint).color(t.muted))
+                    .frame(false)
+                    .vertical_align(Align::Center)
+                    .margin(Margin::symmetric(16, 0))
+                    .font(ty::body_large())
+                    .min_size(vec2(width, min_height))
+                    .desired_width((width - 32.).max(1.)),
+            )
+        });
+    let response = frame.inner;
+    let stroke = if response.has_focus() {
+        Stroke::new(2_f32, t.primary)
+    } else if response.hovered() {
+        Stroke::new(1_f32, t.text)
+    } else {
+        Stroke::new(1_f32, t.outline)
+    };
+    ui.painter().rect_stroke(
+        frame.response.rect,
+        shape::MEDIUM,
+        stroke,
+        StrokeKind::Inside,
+    );
+    let trimmed = text.trim().to_owned();
+    let enter_submit = !trimmed.is_empty()
+        && response.lost_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    ui.data_mut(|d| d.insert_temp(field_id, text));
+    (trimmed, enter_submit)
+}
+
+/// The ask gate: the daemon's question, selectable chips plus an optional
+/// custom free-text fallback when options exist, or a free-form field when it
+/// offered none. One answer string leaves the card; several selected labels
+/// are joined in option order so none is dropped.
 fn ask_card(ui: &mut Ui, t: Theme, gate: &PendingApproval) -> Option<super::MessageAction> {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.;
@@ -1753,36 +1805,11 @@ fn ask_card(ui: &mut Ui, t: Theme, gate: &PendingApproval) -> Option<super::Mess
     );
     ui.add_space(10.);
 
-    let answer = if gate.options.is_empty() {
+    let (answer, enter_submit) = if gate.options.is_empty() {
         let field_id = ui.id().with(("gate-answer", &gate.gate_id));
-        let mut text = ui
-            .data(|d| d.get_temp::<String>(field_id))
-            .unwrap_or_default();
-        let width = ui.available_width();
-        let response = ui.add(
-            TextEdit::singleline(&mut text)
-                .id(field_id)
-                .hint_text(RichText::new(tr("Type your answer")).color(t.muted))
-                .frame(false)
-                .vertical_align(Align::Center)
-                .margin(Margin::symmetric(16, 0))
-                .font(ty::body_large())
-                .min_size(vec2(width, 48.))
-                .desired_width((width - 32.).max(1.)),
-        );
-        let stroke = if response.has_focus() {
-            Stroke::new(2_f32, t.primary)
-        } else if response.hovered() {
-            Stroke::new(1_f32, t.text)
-        } else {
-            Stroke::new(1_f32, t.control_outline)
-        };
-        ui.painter()
-            .rect_stroke(response.rect, shape::XS, stroke, StrokeKind::Inside);
-        let answer = text.trim().to_owned();
-        ui.data_mut(|d| d.insert_temp(field_id, text));
+        let result = ask_text_field(ui, t, field_id, tr("Type your answer"), 48.);
         ui.add_space(10.);
-        answer
+        result
     } else {
         let selection_id = ui.id().with(("gate-selection", &gate.gate_id));
         let mut selected = ui
@@ -1812,7 +1839,11 @@ fn ask_card(ui: &mut Ui, t: Theme, gate: &PendingApproval) -> Option<super::Mess
                 }
             }
         });
-        let answer = selected
+        ui.add_space(8.);
+        let custom_id = ui.id().with(("gate-custom-answer", &gate.gate_id));
+        let (custom_answer, enter_submit) =
+            ask_text_field(ui, t, custom_id, tr("Other answer..."), 40.);
+        let chip_answer = selected
             .iter()
             .filter_map(|index| gate.options.get(*index))
             .map(String::as_str)
@@ -1820,35 +1851,71 @@ fn ask_card(ui: &mut Ui, t: Theme, gate: &PendingApproval) -> Option<super::Mess
             .join(", ");
         ui.data_mut(|d| d.insert_temp(selection_id, selected));
         ui.add_space(10.);
-        answer
+        let answer = if custom_answer.is_empty() {
+            chip_answer
+        } else {
+            custom_answer
+        };
+        (answer, enter_submit)
     };
 
-    let send_label = tr("Send");
     let font = ty::emphasized(ty::label_large());
+    let max_w = ui.available_width().max(1.);
+    let send_label = tr("Send");
     let send_w = (ui
         .painter()
-        .layout_no_wrap(send_label.into(), font, t.text)
+        .layout_no_wrap(send_label.into(), font.clone(), t.text)
         .size()
         .x
         + 44.)
-        .min(ui.available_width().max(1.));
+        .min(max_w);
+    let dismiss_label = tr("Dismiss");
+    let dismiss_w = (ui
+        .painter()
+        .layout_no_wrap(dismiss_label.into(), font, t.text)
+        .size()
+        .x
+        + 44.)
+        .min(max_w);
     let can_send = !answer.trim().is_empty();
-    let send = ui
-        .add_enabled_ui(can_send, |ui| {
-            control(
+    let (send, dismiss) = ui
+        .horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 8.);
+            let send = ui
+                .add_enabled_ui(can_send, |ui| {
+                    control(
+                        ui,
+                        t,
+                        icon::SEND,
+                        send_label,
+                        Kind::Primary,
+                        vec2(send_w, 40.),
+                    )
+                })
+                .inner;
+            let dismiss = control(
                 ui,
                 t,
-                icon::SEND,
-                send_label,
-                Kind::Primary,
-                vec2(send_w, 40.),
-            )
+                icon::X,
+                dismiss_label,
+                Kind::Plain,
+                vec2(dismiss_w, 40.),
+            );
+            (send, dismiss)
         })
         .inner;
-    (can_send && send.clicked()).then(|| super::MessageAction::AnswerGate {
-        gate_id: gate.gate_id.clone(),
-        answer,
-    })
+    if can_send && (send.clicked() || enter_submit) {
+        Some(super::MessageAction::AnswerGate {
+            gate_id: gate.gate_id.clone(),
+            answer,
+        })
+    } else if dismiss.clicked() {
+        Some(super::MessageAction::DismissAskGate {
+            gate_id: gate.gate_id.clone(),
+        })
+    } else {
+        None
+    }
 }
 
 /// One selectable answer chip in the ask card. Filled with the accent when

@@ -1375,6 +1375,115 @@ fn free_form_ask_sends_the_typed_answer() {
     );
 }
 
+fn press_enter(
+    ctx: &Context,
+    c: &mut Conversation,
+    time: f64,
+) -> Option<crate::conversation::MessageAction> {
+    let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 360.))),
+        time: Some(time),
+        events: vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let mut action = None;
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            action = c.show(ui, &theme, true);
+        });
+    });
+    action
+}
+
+#[test]
+fn ask_card_supports_custom_fallback_enter_submit_and_dismiss() {
+    // 1. Free-form ask: whitespace-only Enter does not submit; trimmed Enter submits.
+    let ctx = context();
+    let mut c = attached();
+    send(
+        &mut c,
+        "ask_request",
+        json!({
+            "gate_id": "g-enter-free",
+            "gate_kind": "ask",
+            "description": "What branch name?"
+        }),
+    );
+    let card = show(&ctx, &mut c, 0., false, None);
+    let field = center(&card, crate::tr("Type your answer")).expect("answer field");
+    click(&ctx, &mut c, field);
+    type_text(&ctx, &mut c, 0.1, "   ");
+    assert_eq!(press_enter(&ctx, &mut c, 0.2), None);
+    // Refocus and type a real answer, then press Enter to submit.
+    let card = show(&ctx, &mut c, 0.3, false, None);
+    let field = center(&card, "   ").unwrap_or(field);
+    click(&ctx, &mut c, field);
+    type_text(&ctx, &mut c, 0.4, "feature/ask-ux ");
+    assert_eq!(
+        press_enter(&ctx, &mut c, 0.5),
+        Some(crate::conversation::MessageAction::AnswerGate {
+            gate_id: "g-enter-free".to_owned(),
+            answer: "feature/ask-ux".to_owned(),
+        })
+    );
+
+    // 2. Options ask: custom "Other answer..." overrides chips and submits via Enter or Send;
+    //    Dismiss emits DismissAskGate.
+    let ctx = context();
+    let mut c = attached();
+    send(
+        &mut c,
+        "ask_request",
+        json!({
+            "gate_id": "g-opts",
+            "gate_kind": "ask",
+            "description": "Which retry bound?",
+            "options": ["keep 3", "raise to 5"]
+        }),
+    );
+    let card = show(&ctx, &mut c, 0., false, None);
+    let other_field = center(&card, crate::tr("Other answer...")).expect("other answer field");
+    click(&ctx, &mut c, other_field);
+    type_text(&ctx, &mut c, 0.1, "  use 7 retries  ");
+    let typed = show(&ctx, &mut c, 0.2, false, None);
+    let send_btn = center(&typed, crate::tr("Send")).expect("send button");
+    assert_eq!(
+        click(&ctx, &mut c, send_btn),
+        Some(crate::conversation::MessageAction::AnswerGate {
+            gate_id: "g-opts".to_owned(),
+            answer: "use 7 retries".to_owned(),
+        })
+    );
+
+    // Refocus custom field and submit via Enter as well.
+    let other_center = center(&typed, "  use 7 retries  ").unwrap_or(other_field);
+    click(&ctx, &mut c, other_center);
+    assert_eq!(
+        press_enter(&ctx, &mut c, 0.5),
+        Some(crate::conversation::MessageAction::AnswerGate {
+            gate_id: "g-opts".to_owned(),
+            answer: "use 7 retries".to_owned(),
+        })
+    );
+
+    // Clicking Dismiss emits DismissAskGate.
+    let card = show(&ctx, &mut c, 0.6, false, None);
+    let dismiss = center(&card, crate::tr("Dismiss")).expect("dismiss button");
+    assert_eq!(
+        click(&ctx, &mut c, dismiss),
+        Some(crate::conversation::MessageAction::DismissAskGate {
+            gate_id: "g-opts".to_owned(),
+        })
+    );
+}
+
 #[test]
 fn superseded_error_renders_nothing_live_and_on_replay() {
     let ctx = context();

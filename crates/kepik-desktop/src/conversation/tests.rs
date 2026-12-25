@@ -1664,3 +1664,50 @@ fn repeated_identical_pre_dispatch_failure_unsupersedes_and_increments_attempts(
         ));
     }
 }
+
+#[test]
+fn unanswered_gates_clear_on_turn_end_and_turn_suspend() {
+    for terminal_event in ["turn_end", "turn_suspend"] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+        send(
+            &mut c,
+            "approve_request",
+            json!({
+                "gate_id": "g-approve",
+                "gate_kind": "approval",
+                "description": "Run command"
+            }),
+        );
+        send(
+            &mut c,
+            "ask_request",
+            json!({
+                "gate_id": "g-ask",
+                "gate_kind": "ask",
+                "description": "Pick an option",
+                "options": ["a", "b"]
+            }),
+        );
+        assert!(c.blocked());
+        assert_eq!(c.pending_gates.len(), 2);
+        assert_eq!(c.pending_approvals.len(), 2);
+
+        send(
+            &mut c,
+            terminal_event,
+            json!({"turn_id":"t1","reason":"done"}),
+        );
+        assert!(
+            c.pending_gates.is_empty(),
+            "{terminal_event} must clear pending_gates"
+        );
+        assert!(
+            c.pending_approvals.is_empty(),
+            "{terminal_event} must clear pending_approvals"
+        );
+        if terminal_event == "turn_end" {
+            assert!(!c.blocked());
+        }
+    }
+}

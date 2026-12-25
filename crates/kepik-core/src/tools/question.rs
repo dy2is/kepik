@@ -326,9 +326,9 @@ impl QuestionBroker {
                 "question budget exhausted ({MAX_QUESTIONS_PER_TURN} per turn). Do not ask again: proceed on the safest default and state the assumption"
             )));
         }
-        state.asked_this_turn = state.asked_this_turn.saturating_add(1);
         let turn = state.turn.clone();
         if !(self.presence)() {
+            state.asked_this_turn = state.asked_this_turn.saturating_add(1);
             drop(state);
             let _ = self.record_clarification(
                 &request,
@@ -350,6 +350,7 @@ impl QuestionBroker {
                 "the question could not be durably recorded: {error}; proceed on the safest default and state the assumption"
             )));
         }
+        state.asked_this_turn = state.asked_this_turn.saturating_add(1);
         let (sender, receiver) = oneshot::channel();
         state.pending.insert(
             request.id.clone(),
@@ -1024,5 +1025,46 @@ mod tests {
         assert!(descriptor
             .validate_arguments(&json!({"question": "only a question"}))
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_journal_write_does_not_consume_question_budget() {
+        let (broker, _journal, dir) = broker(always_attended());
+        broker.begin_turn("turn-1");
+
+        // Break journal writes by placing a pending restore intent marker in the session dir.
+        let restore_intent = dir
+            .path()
+            .join("sessions")
+            .join("session")
+            .join(".restore-intent.json");
+        std::fs::write(&restore_intent, b"{}").unwrap();
+
+        let outcome = broker.ask(request("Which retry bound?")).await;
+        match outcome {
+            QuestionOutcome::Refused(reason) => {
+                assert!(reason.contains("could not be durably recorded"), "{reason}");
+            }
+            other => panic!("journal write failure must refuse, got {other:?}"),
+        }
+        assert_eq!(broker.asked_this_turn(), 0);
+        assert!(broker.pending().is_empty());
+
+        // Clear the marker: all MAX_QUESTIONS_PER_TURN slots remain available.
+        std::fs::remove_file(&restore_intent).unwrap();
+        for n in 0..MAX_QUESTIONS_PER_TURN {
+            let waiting = broker.clone();
+            let task = tokio::spawn(async move { waiting.ask(request(&format!("q{n}"))).await });
+            wait_for_pending(&broker).await;
+            let id = broker.pending()[0].id.clone();
+            assert!(broker.respond(&id, "keep 3").unwrap());
+            assert_eq!(
+                task.await.unwrap(),
+                QuestionOutcome::Answered("keep 3".into())
+            );
+        }
+        assert_eq!(broker.asked_this_turn(), MAX_QUESTIONS_PER_TURN);
+        let fourth = broker.ask(request("q4")).await;
+        assert!(matches!(fourth, QuestionOutcome::Refused(_)));
     }
 }

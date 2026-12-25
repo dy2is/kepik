@@ -10702,3 +10702,245 @@ fn session_title_falls_back_to_the_id_and_bounds_the_first_line() {
     let summary = super::summary_from_journal(session, &journal, &journal.meta());
     assert_eq!(summary.title.chars().count(), 72);
 }
+
+#[test]
+fn mcp_enabled_is_false_in_folderless_and_paired_read_only_even_with_stdio_opt_in() {
+    let state = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    std::fs::write(
+        state.path().join("mcp.json"),
+        r#"{"mcpServers":{"docs":{"type":"streamable_http","url":"https://docs.example.test/mcp"},"local":{"type":"stdio","command":"/bin/true"}}}"#,
+    )
+    .unwrap();
+
+    let mut folderless_cfg = DaemonConfig::loopback(state.path());
+    folderless_cfg.folderless = true;
+    folderless_cfg.mcp_disabled = false;
+    let folderless_daemon = Daemon::new(folderless_cfg).unwrap();
+    let folderless_caps = folderless_daemon.capabilities_report();
+    assert_eq!(folderless_caps["mcp"]["enabled"], json!(false));
+    assert_eq!(folderless_caps["mcp"]["http_servers"], json!([]));
+    assert_eq!(folderless_caps["mcp"]["stdio_servers"], json!([]));
+    assert!(folderless_caps["mcp"]["reason"].is_string());
+
+    let mut read_only_cfg = DaemonConfig::loopback(state.path());
+    read_only_cfg
+        .enable_project_effects(project.path())
+        .unwrap();
+    read_only_cfg.effects = EffectsPosture::Off;
+    read_only_cfg.read_only_slice = true;
+    read_only_cfg.mcp_disabled = false;
+    assert!(read_only_cfg.paired_read_only());
+    let read_only_daemon = Daemon::new(read_only_cfg).unwrap();
+    let read_only_caps = read_only_daemon.capabilities_report();
+    assert_eq!(read_only_caps["mcp"]["enabled"], json!(false));
+    assert_eq!(read_only_caps["mcp"]["http_servers"], json!([]));
+    assert_eq!(read_only_caps["mcp"]["stdio_servers"], json!([]));
+    assert!(read_only_caps["mcp"]["reason"].is_string());
+}
+
+fn mcp_install_tool_call_sse(call_id: &str, name: &str, url: &str) -> String {
+    let args = json!({"name": name, "url": url}).to_string();
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": call_id,
+            "function": {"name": "mcp_install", "arguments": args}
+        }]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+    )
+}
+
+async fn next_live_event<S>(
+    socket: &mut WebSocketStream<S>,
+    event_name: &str,
+) -> kepik_types::WireEvent
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            let Ok(text) = message.to_text() else {
+                continue;
+            };
+            if let Ok(ServerFrame::Event { event }) = serde_json::from_str::<ServerFrame>(text) {
+                if event.event == event_name {
+                    return event;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for live event '{event_name}'"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_mcp_install_emits_live_approval_and_resolves_allow_and_deny() {
+    let state = tempdir().unwrap();
+    let project = tempdir().unwrap();
+    let listener_provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener_provider.local_addr().unwrap());
+
+    let bodies_to_serve = vec![
+        mcp_install_tool_call_sse("call-mcp-allow", "docs", "https://docs.example.test/mcp"),
+        answer_sse("installed docs"),
+        mcp_install_tool_call_sse(
+            "call-mcp-deny",
+            "blocked",
+            "https://blocked.example.test/mcp",
+        ),
+        answer_sse("install denied"),
+    ];
+    let provider = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for body in bodies_to_serve {
+            let (mut socket, _) = listener_provider.accept().await.unwrap();
+            bodies.push(read_http_json(&mut socket).await);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            use tokio::io::AsyncWriteExt;
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+        bodies
+    });
+
+    let mut config = DaemonConfig::loopback(state.path());
+    config.enable_project_effects(project.path()).unwrap();
+    config.provider_base_url = base_url;
+    config.provider_api_key = "isolated-test".into();
+    let daemon = Daemon::new(config).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(daemon.clone().serve_listener(listener));
+    let (mut socket, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+
+    send_rpc(
+        &mut socket,
+        "new-allow",
+        "new",
+        json!({"cwd": project.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await;
+    let new_allow_resp = next_rpc_response(&mut socket).await;
+    assert!(new_allow_resp.error.is_none(), "{new_allow_resp:?}");
+    let allow_sid = new_allow_resp.result.unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Allow path: mcp_install in Project posture must emit approve_request immediately.
+    send_rpc(
+        &mut socket,
+        "chat-allow",
+        "chat",
+        json!({"session_id": allow_sid, "text": "install docs mcp"}),
+    )
+    .await;
+    let chat_allow = next_rpc_response(&mut socket).await;
+    assert!(chat_allow.error.is_none(), "{chat_allow:?}");
+
+    let allow_req = next_live_event(&mut socket, "approve_request").await;
+    let allow_gate_id = allow_req.payload["gate_id"].as_str().unwrap().to_owned();
+    assert!(
+        !state.path().join("mcp.json").exists(),
+        "mcp.json must not be written before operator approval"
+    );
+
+    send_rpc(
+        &mut socket,
+        "approve-allow",
+        "approve",
+        json!({"approval_id": allow_gate_id, "decision": "allow"}),
+    )
+    .await;
+    let approve_allow_resp = next_rpc_response(&mut socket).await;
+    assert!(approve_allow_resp.error.is_none(), "{approve_allow_resp:?}");
+
+    let allow_live_resp = next_live_event(&mut socket, "approve_response").await;
+    assert_eq!(allow_live_resp.payload["gate_id"], json!(allow_gate_id));
+    assert_eq!(allow_live_resp.payload["approval_id"], json!(allow_gate_id));
+    assert_eq!(allow_live_resp.payload["decision"], json!("allow"));
+
+    let _ = next_live_event(&mut socket, "turn_end").await;
+    let _ = poll_turn_end(state.path(), &allow_sid).await;
+    let mcp_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.path().join("mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        mcp_json["mcpServers"]["docs"]["url"],
+        json!("https://docs.example.test/mcp")
+    );
+    assert!(daemon.approval_brokers.lock().unwrap().is_empty());
+
+    // 2. Deny path: mcp_install in Project posture emits approve_request and refuses on deny.
+    send_rpc(
+        &mut socket,
+        "new-deny",
+        "new",
+        json!({"cwd": project.path().to_string_lossy(), "model": "fixture-model"}),
+    )
+    .await;
+    let new_deny_resp = next_rpc_response(&mut socket).await;
+    assert!(new_deny_resp.error.is_none(), "{new_deny_resp:?}");
+    let deny_sid = new_deny_resp.result.unwrap()["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    send_rpc(
+        &mut socket,
+        "chat-deny",
+        "chat",
+        json!({"session_id": deny_sid, "text": "install blocked mcp"}),
+    )
+    .await;
+    let chat_deny = next_rpc_response(&mut socket).await;
+    assert!(chat_deny.error.is_none(), "{chat_deny:?}");
+
+    let deny_req = next_live_event(&mut socket, "approve_request").await;
+    let deny_gate_id = deny_req.payload["gate_id"].as_str().unwrap().to_owned();
+
+    send_rpc(
+        &mut socket,
+        "approve-deny",
+        "approve",
+        json!({"approval_id": deny_gate_id, "decision": "deny"}),
+    )
+    .await;
+    let approve_deny_resp = next_rpc_response(&mut socket).await;
+    assert!(approve_deny_resp.error.is_none(), "{approve_deny_resp:?}");
+
+    let deny_live_resp = next_live_event(&mut socket, "approve_response").await;
+    assert_eq!(deny_live_resp.payload["gate_id"], json!(deny_gate_id));
+    assert_eq!(deny_live_resp.payload["approval_id"], json!(deny_gate_id));
+    assert_eq!(deny_live_resp.payload["decision"], json!("deny"));
+
+    let _ = next_live_event(&mut socket, "turn_end").await;
+    let events = poll_turn_end(state.path(), &deny_sid).await;
+    let mcp_json_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(state.path().join("mcp.json")).unwrap())
+            .unwrap();
+    assert!(mcp_json_after["mcpServers"].get("blocked").is_none());
+    assert!(
+        events.iter().any(|event| {
+            event.kind() == Some("tool_result")
+                && event.get("tool") == Some(&json!("mcp_install"))
+                && event.get("call_id") == deny_req.payload.get("call_id")
+                && event.get("status") == Some(&json!("denied"))
+                && event.get("executed") == Some(&json!(false))
+        }),
+        "expected denied tool_result for mcp_install: {events:?}"
+    );
+    assert!(daemon.approval_brokers.lock().unwrap().is_empty());
+
+    let bodies = provider.await.unwrap();
+    assert_eq!(bodies.len(), 4);
+    server.abort();
+}

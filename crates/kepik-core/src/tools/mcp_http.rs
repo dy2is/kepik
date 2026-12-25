@@ -245,6 +245,12 @@ fn validate_stdio_server(
     name: &str,
     cfg: &McpServerConfig,
 ) -> Result<ValidatedStdioServer, String> {
+    if !super::mcp::valid_mount_id(name) {
+        return Err(
+            "stdio server name must be 1..=128 characters of [A-Za-z0-9_-] (cannot contain '.')"
+                .to_owned(),
+        );
+    }
     if !cfg.is_stdio() {
         return Err("server is not a stdio MCP entry".to_owned());
     }
@@ -2868,5 +2874,42 @@ mod tests {
         assert!(
             serde_json::to_vec(&result.other_tool_names).unwrap().len() <= MAX_OTHER_NAMES_BYTES
         );
+    }
+
+    #[test]
+    fn valid_stdio_servers_skips_dot_named_entries_while_http_keeps_them() {
+        let mut mcp_servers = BTreeMap::new();
+        mcp_servers.insert(
+            "dot.stdio".to_owned(),
+            McpServerConfig {
+                server_type: Some("stdio".into()),
+                command: Some("uvx".into()),
+                ..Default::default()
+            },
+        );
+        mcp_servers.insert(
+            "valid_stdio-1".to_owned(),
+            McpServerConfig {
+                server_type: Some("stdio".into()),
+                command: Some("uvx".into()),
+                ..Default::default()
+            },
+        );
+        mcp_servers.insert(
+            "dot.http".to_owned(),
+            McpServerConfig {
+                server_type: Some("streamable-http".into()),
+                url: Some("https://mcp.example.com/mcp".into()),
+                ..Default::default()
+            },
+        );
+        let cfg = McpConfigFile { mcp_servers };
+        let stdio = cfg.valid_stdio_servers();
+        assert_eq!(
+            stdio.keys().cloned().collect::<Vec<_>>(),
+            vec!["valid_stdio-1"]
+        );
+        let http = cfg.valid_http_servers();
+        assert_eq!(http.keys().cloned().collect::<Vec<_>>(), vec!["dot.http"]);
     }
 }

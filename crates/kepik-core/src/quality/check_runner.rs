@@ -1,7 +1,7 @@
 //! Engine-owned quality check execution through the existing bounded sandbox.
 
 use crate::cancellation::TurnCancellation;
-use crate::memory::evidence::collected_a_test;
+use crate::memory::evidence::{collected_a_test, verification_receipt};
 use crate::quality::{ChangeSet, CheckReceipt, CompletionEvidenceVerdict};
 use crate::tools::{NetworkMode, ProcessSupervisor, SandboxConfig};
 use std::io;
@@ -111,7 +111,7 @@ impl CheckRunner {
     }
 }
 
-fn unix_millis() -> u64 {
+pub(crate) fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -120,7 +120,7 @@ fn unix_millis() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn observed_collected_count(output: &str) -> Option<u64> {
+pub(crate) fn observed_collected_count(output: &str) -> Option<u64> {
     if !collected_a_test(output) {
         return Some(0);
     }
@@ -141,5 +141,63 @@ fn observed_collected_count(output: &str) -> Option<u64> {
             }
         }
     }
-    observed.then_some(total)
+    if observed {
+        return Some(total);
+    }
+    if !verification_receipt(output, None) {
+        return None;
+    }
+    let words: Vec<&str> = output.split_whitespace().collect();
+    let mut passed_total = 0_u64;
+    let mut saw_passed = false;
+    for pair in words.windows(2) {
+        let label = pair[1]
+            .trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric())
+            .to_ascii_lowercase();
+        if label == "passed" {
+            let token = pair[0].trim_start_matches(['(', '[', '=']);
+            if let Ok(count) = token.parse::<u64>() {
+                passed_total = passed_total.saturating_add(count);
+                saw_passed = true;
+            }
+        }
+    }
+    if saw_passed {
+        Some(passed_total)
+    } else {
+        Some(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::observed_collected_count;
+
+    #[test]
+    fn observed_collected_count_handles_cargo_pytest_go_and_zero_runs() {
+        assert_eq!(
+            observed_collected_count("running 3 tests\ntest result: ok. 3 passed; 0 failed"),
+            Some(3)
+        );
+        assert_eq!(
+            observed_collected_count("running 0 tests\ntest result: ok. 0 passed; 0 failed"),
+            Some(0)
+        );
+        assert_eq!(observed_collected_count("collected 0 items"), Some(0));
+        assert_eq!(
+            observed_collected_count("=== 0 passed in 0.01s ==="),
+            Some(0)
+        );
+        assert_eq!(
+            observed_collected_count("=== 5 passed in 0.12s ==="),
+            Some(5)
+        );
+        assert_eq!(
+            observed_collected_count("ok  example.com/pkg 0.1s"),
+            Some(1)
+        );
+        assert_eq!(observed_collected_count("All tests passed"), Some(1));
+        assert_eq!(observed_collected_count("1 failed"), None);
+        assert_eq!(observed_collected_count("random console line"), None);
+    }
 }

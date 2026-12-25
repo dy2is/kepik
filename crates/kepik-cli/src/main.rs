@@ -1162,6 +1162,9 @@ fn doctor_report() -> serde_json::Value {
         "KEPIK_READ_ONLY_SLICE": read_only_slice_status(),
         "KEPIK_TOOLS": tools_status(),
         "KEPIK_REVIEW": review_status(),
+        "KEPIK_REVIEW_MIN_DIFF_LINES": review_min_diff_lines_status(),
+        "KEPIK_MCP_STDIO": bool_flag_status("KEPIK_MCP_STDIO"),
+        "KEPIK_SESSION_TOOLS": bool_flag_status_with_default("KEPIK_SESSION_TOOLS", true),
         "KEPIK_RUNTIME": runtime_status(),
         "KEPIK_BWRAP": bwrap_status(),
         "KEPIK_HOME": home_status,
@@ -1555,13 +1558,34 @@ fn effects_posture_status() -> &'static str {
 }
 
 fn bool_flag_status(name: &str) -> &'static str {
+    bool_flag_status_with_default(name, false)
+}
+
+fn bool_flag_status_with_default(name: &str, default_on: bool) -> &'static str {
     match env::var(name) {
-        Err(env::VarError::NotPresent) => "off",
+        Err(env::VarError::NotPresent) => {
+            if default_on {
+                "on"
+            } else {
+                "off"
+            }
+        }
         Err(env::VarError::NotUnicode(_)) => "invalid",
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
             "0" | "false" | "off" => "off",
             "1" | "true" | "on" => "on",
             _ => "invalid",
+        },
+    }
+}
+
+fn review_min_diff_lines_status() -> Value {
+    match env::var("KEPIK_REVIEW_MIN_DIFF_LINES") {
+        Err(env::VarError::NotPresent) => json!(0),
+        Err(env::VarError::NotUnicode(_)) => json!("invalid"),
+        Ok(value) => match value.parse::<usize>() {
+            Ok(lines) => json!(lines),
+            Err(_) => json!("invalid"),
         },
     }
 }

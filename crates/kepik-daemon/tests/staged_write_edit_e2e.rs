@@ -261,7 +261,15 @@ async fn staged_write_and_edit_advertise_scoped_tools_require_approval_and_recor
     assert_eq!(caps["effects_posture"], json!("staged"));
     assert_eq!(
         caps["enabled_tools"],
-        json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+        json!([
+            "read",
+            "edit",
+            "write",
+            "glob",
+            "grep",
+            "list_dir",
+            "mcp_install"
+        ])
     );
     assert_eq!(caps["approval_required_tools"], json!(["edit", "write"]));
     assert_eq!(caps["effects_ready"], json!(true));

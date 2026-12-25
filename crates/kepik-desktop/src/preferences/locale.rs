@@ -466,7 +466,7 @@ pub(crate) fn french(label: &str) -> &str {
         "Did not receive a new session." => "Aucune nouvelle session reçue.",
         "Disconnect OpenRouter" => "Déconnecter OpenRouter",
         "Disconnected" => "Déconnecté",
-        "Dismiss" => "Masquer",
+        "Dismiss" => "Ignorer",
         "Draft" => "Brouillon",
         "Enter a model ID" => "Saisir un identifiant de modèle",
         "Enter" => "Entrée",
@@ -747,6 +747,7 @@ pub(crate) fn french(label: &str) -> &str {
         "Deny" => "Refuser",
         "Kepik needs your input" => "Kepik attend votre réponse",
         "Type your answer" => "Saisissez votre réponse",
+        "Other answer..." => "Autre réponse...",
         "Send" => "Envoyer",
         "Kepik can read and change files in other local folders." => "Kepik peut lire et modifier des fichiers dans d’autres dossiers locaux.",
         "Commands are off." => "Commandes désactivées.",
@@ -817,6 +818,9 @@ pub(crate) fn french(label: &str) -> &str {
         "Copy path" => "Copier le chemin",
         "Model" => "Modèle",
         "Wait for the reply to finish to change models" => "Attendez la fin de la réponse pour changer de modèle",
+        "Code" => "Code",
+        "web" => "web",
+        "Zoom" => "Zoom",
         _ => label,
     }
 }
@@ -931,9 +935,16 @@ mod tests {
             "The issue page is prefilled in your browser. Nothing was sent.",
             "The daemon returned no usable issue link.",
             "Open a conversation before reporting a problem.",
+            "Other answer...",
+            "Dismiss",
         ] {
             assert_ne!(french(label), label, "missing French arm for {label:?}");
         }
+        assert_eq!(french("Other answer..."), "Autre réponse...");
+        assert_eq!(french("Dismiss"), "Ignorer");
+        assert_eq!(french("Code"), "Code");
+        assert_eq!(french("web"), "web");
+        assert_eq!(french("Zoom"), "Zoom");
     }
 
     #[test]

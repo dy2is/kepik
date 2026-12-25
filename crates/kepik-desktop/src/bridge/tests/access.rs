@@ -46,6 +46,46 @@ fn review_launch_inherits_only_in_writable_projects() {
 }
 
 #[test]
+fn mcp_stdio_is_isolated_only_for_folderless_and_read_only_launches() {
+    let project = Some(Path::new("project"));
+    for (folder, access, pre_set, expected) in [
+        (None, AccessLevel::Project, true, Some("0")),
+        (None, AccessLevel::Machine, true, Some("0")),
+        (project, AccessLevel::ReadOnly, true, Some("0")),
+        (project, AccessLevel::ReadOnly, false, Some("0")),
+        (project, AccessLevel::Project, true, Some("1")),
+        (project, AccessLevel::Project, false, None),
+        (project, AccessLevel::Machine, true, Some("1")),
+        (project, AccessLevel::Machine, false, None),
+    ] {
+        let mut command = Command::new("unused");
+        if pre_set {
+            command.env("KEPIK_MCP_STDIO", "1");
+        }
+        configure_with_scope(
+            &mut command,
+            folder,
+            "test",
+            None,
+            None,
+            LaunchPrefs {
+                access,
+                ..Default::default()
+            },
+        );
+        let actual = command
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == "KEPIK_MCP_STDIO").then_some(v).flatten());
+        assert_eq!(
+            actual,
+            expected.map(OsStr::new),
+            "folder={folder:?} access={access:?} pre_set={pre_set}"
+        );
+    }
+}
+
+#[test]
 fn command_permissions_do_not_survive_a_narrower_file_grant() {
     for access in [
         AccessLevel::ReadOnly,

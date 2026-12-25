@@ -84,7 +84,8 @@ fn folderless_launch_removes_ambient_grants_and_refuses_older_daemons() {
         .env("KEPIK_SUBAGENTS", "on")
         .env("KEPIK_CONTEXT_SPINE", "on")
         .env("KEPIK_EXEC_NET", "full")
-        .env("KEPIK_TOOLS", "read");
+        .env("KEPIK_TOOLS", "read")
+        .env("KEPIK_MCP_STDIO", "1");
     configure(
         &mut command,
         None,
@@ -110,6 +111,7 @@ fn folderless_launch_removes_ambient_grants_and_refuses_older_daemons() {
     assert_eq!(env("KEPIK_DESKTOP_CHAT").unwrap(), "1");
     assert_eq!(env("KEPIK_DESKTOP_PIPE").unwrap(), "1");
     assert_eq!(env("KEPIK_READ_ONLY_SLICE").unwrap(), "0");
+    assert_eq!(env("KEPIK_MCP_STDIO").unwrap(), "0");
     assert_eq!(env("KEPIK_EXEC_NET").unwrap(), "isolated");
     assert_eq!(env("KEPIK_UI_CONTROL").unwrap(), "pair");
     assert!(env("KEPIK_EFFECTS_WORKSPACE").is_none());

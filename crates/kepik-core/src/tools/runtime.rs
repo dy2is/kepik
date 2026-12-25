@@ -1323,7 +1323,7 @@ impl RuntimeToolHost {
             "read" | "edit" | "write" | "list_dir" | "glob" | "grep" => "workspace:rw",
             "exec" | "py" => "workspace:rw+process",
             "fetch" | "search" | "scrape" => "web:public",
-            "mcp_search" | "mcp_call" => "mcp:http",
+            "mcp_search" | "mcp_call" => self.mcp_capability_id(call),
             "mcp_install" => "mcp:config",
             "load_skill" => "skills:ro",
             "ask" => "interaction:ask",
@@ -1384,6 +1384,37 @@ impl RuntimeToolHost {
             .remove(&call.call_id);
         self.persist_result(call, &mut result, &action_id, identity);
         result
+    }
+
+    fn mcp_capability_id(&self, call: &ToolCallEnvelope) -> &'static str {
+        let Some(hub) = self.mcp_hub.as_ref() else {
+            return "mcp";
+        };
+        let server = call
+            .arguments
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(server) = server {
+            if hub.http_server_names().iter().any(|name| name == server) {
+                return "mcp:http";
+            }
+            if hub.stdio_server_names().iter().any(|name| name == server) {
+                return "mcp:stdio";
+            }
+            return "mcp";
+        }
+        if call.tool == "mcp_search" {
+            let has_http = !hub.http_server_names().is_empty();
+            let has_stdio = !hub.stdio_server_names().is_empty();
+            return match (has_http, has_stdio) {
+                (true, false) => "mcp:http",
+                (false, true) => "mcp:stdio",
+                _ => "mcp",
+            };
+        }
+        "mcp"
     }
 
     fn persist_result(
@@ -5310,5 +5341,162 @@ line-two-v2
         assert!(!result.executed);
         assert!(result.text.contains("read-only"), "{}", result.text);
         assert!(!home.join("mcp.json").exists());
+    }
+
+    #[tokio::test]
+    async fn mcp_receipt_capability_id_distinguishes_http_stdio_and_mixed() {
+        use super::super::mcp_http::McpConfigFile;
+        use super::super::mcp_stdio_hub::StdioMcpHub;
+        use super::super::sandbox::{NetworkMode, SandboxConfig};
+        use std::collections::BTreeMap;
+
+        let workspace = tempdir().unwrap();
+        let home_dir = tempdir().unwrap();
+        let home = home_dir.path().join("kern-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "docs": {"type": "streamable-http", "url": "http://127.0.0.1:1/mcp"},
+                    "local": {"type": "stdio", "command": "true"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = McpConfigFile::load_from_kepik_home(&home).unwrap();
+        let http_hub =
+            super::super::mcp_http::McpHttpHub::from_validated_servers(cfg.valid_http_servers())
+                .map(Arc::new)
+                .unwrap();
+        let sandbox =
+            SandboxConfig::with_bwrap(workspace.path(), &home, None, NetworkMode::Isolated)
+                .unwrap();
+        let stdio_hub = Arc::new(StdioMcpHub::new(cfg.valid_stdio_servers(), &sandbox));
+
+        let make_host = |hub: Option<Arc<McpHub>>, tag: &str| {
+            let journal = Arc::new(Mutex::new(Journal::new(&home, tag).unwrap()));
+            let mut host = RuntimeToolHost::new(journal, workspace.path(), tag)
+                .unwrap()
+                .with_read_only_tools();
+            if let Some(hub) = hub {
+                host = host.with_mcp_hub(hub);
+            }
+            host
+        };
+
+        let mcp_call = |id: &str, name: &str, arguments: Value| crate::provider::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+            provider_index: 0,
+            args_repaired: false,
+            error: None,
+            provider_id: None,
+        };
+
+        // HTTP-only hub -> "mcp:http" for search and call.
+        let http_only = make_host(McpHub::from_parts(Some(http_hub.clone()), None), "cap-http");
+        assert_eq!(
+            http_only
+                .execute(&mcp_call("c1", "mcp_search", serde_json::json!({})))
+                .await
+                .meta["capability_id"],
+            "mcp:http"
+        );
+        assert_eq!(
+            http_only
+                .execute(&mcp_call(
+                    "c2",
+                    "mcp_call",
+                    serde_json::json!({"server": "docs", "tool": "ping", "arguments": {}})
+                ))
+                .await
+                .meta["capability_id"],
+            "mcp:http"
+        );
+
+        // Stdio-only hub -> "mcp:stdio" for search and call.
+        let stdio_only = make_host(
+            McpHub::from_parts(None, Some(stdio_hub.clone())),
+            "cap-stdio",
+        );
+        assert_eq!(
+            stdio_only
+                .execute(&mcp_call("c3", "mcp_search", serde_json::json!({})))
+                .await
+                .meta["capability_id"],
+            "mcp:stdio"
+        );
+        assert_eq!(
+            stdio_only
+                .execute(&mcp_call(
+                    "c4",
+                    "mcp_call",
+                    serde_json::json!({"server": "local", "tool": "ping", "arguments": {}})
+                ))
+                .await
+                .meta["capability_id"],
+            "mcp:stdio"
+        );
+
+        // Mixed hub -> "mcp" for unfiltered search, per-server transport for targeted search/call.
+        let mixed = make_host(
+            McpHub::from_parts(Some(http_hub), Some(stdio_hub)),
+            "cap-mixed",
+        );
+        assert_eq!(
+            mixed
+                .execute(&mcp_call("c5", "mcp_search", serde_json::json!({})))
+                .await
+                .meta["capability_id"],
+            "mcp"
+        );
+        assert_eq!(
+            mixed
+                .execute(&mcp_call(
+                    "c6",
+                    "mcp_search",
+                    serde_json::json!({"server": "docs"})
+                ))
+                .await
+                .meta["capability_id"],
+            "mcp:http"
+        );
+        assert_eq!(
+            mixed
+                .execute(&mcp_call(
+                    "c7",
+                    "mcp_search",
+                    serde_json::json!({"server": "local"})
+                ))
+                .await
+                .meta["capability_id"],
+            "mcp:stdio"
+        );
+        assert_eq!(
+            mixed
+                .execute(&mcp_call(
+                    "c8",
+                    "mcp_call",
+                    serde_json::json!({"server": "docs", "tool": "ping", "arguments": {}})
+                ))
+                .await
+                .meta["capability_id"],
+            "mcp:http"
+        );
+        assert_eq!(
+            mixed
+                .execute(&mcp_call(
+                    "c9",
+                    "mcp_call",
+                    serde_json::json!({"server": "local", "tool": "ping", "arguments": {}})
+                ))
+                .await
+                .meta["capability_id"],
+            "mcp:stdio"
+        );
+        let _ = BTreeMap::<String, String>::new();
     }
 }

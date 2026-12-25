@@ -9,12 +9,12 @@ effect size for Kepik.
 
 | Slice | State | Evidence |
 |---|---|---|
-| Composed, versioned prompt | **Merged** (PR #14) | `quality/prompt.rs`, `PROMPT_VERSION = 2`, 870 estimated tokens; mutation proofs for anti-sycophancy, clarification and the spine-off fallback |
+| Composed, versioned prompt | **Merged** (PR #14, updated through v6) | `quality/prompt.rs`, `PROMPT_VERSION = 6`, <=900 estimated tokens across project/folderless/subagent (`mcp.md`, `mcp_folderless.md`, `clarification_folderless.md`); mutation proofs for anti-sycophancy, clarification and the spine-off fallback |
 | Anti-sycophancy procedure | **Merged** (PR #14) | reframe → evidence → verdict, hold-your-ground, no praise openers; asserted by `anti_sycophancy_is_a_procedure_not_a_prohibition` |
 | Clarification gate | **Merged** (PR #17) | `QuestionBroker` + `ask` tool + real `ask_request` gate; unattended default, 3/turn budget, timeout, dropped-waiter resolution; mutation proofs |
 | Session titles / theme RPC | **Merged** (PRs #13, #15) | first user line as title, 72-char bound; read-only `theme` RPC for PC accent sync |
 | Prompt-version journaling | Open | the version and hashes exist; the journal row is a later slice |
-| Desktop ask card | Open | the TUI modal answers; the desktop card reads `kind` instead of `gate_kind` |
+| Desktop ask card | **Merged** | the TUI modal answers; the desktop card reads `gate_kind` (with fallback to legacy `kind`), verified by `pending_gate_reads_gate_kind_options_and_legacy_kind` |
 | Resume after restart | Open | an orphaned gate is answerable and journaled `orphaned:true`; no turn resumes |
 | Children asking | Open | children have no question broker |
 | Paired evaluation | Open | no Kepik effect size is claimed; the R1 lab is the instrument |

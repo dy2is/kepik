@@ -82,7 +82,7 @@ pub fn provider_tool_name(mount_id: &str, tool: &str) -> String {
     format!("mcp.{mount_id}.{tool}")
 }
 
-fn valid_mount_id(id: &str) -> bool {
+pub(crate) fn valid_mount_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_MOUNT_ID_BYTES
         && id

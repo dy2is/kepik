@@ -572,6 +572,11 @@ impl Desktop {
                                 } => {
                                     self.respond_answer(&gate_id, &answer);
                                 }
+                                crate::conversation::MessageAction::DismissAskGate {
+                                    gate_id,
+                                } => {
+                                    self.dismiss_ask(&gate_id);
+                                }
                             }
                         }
                     });

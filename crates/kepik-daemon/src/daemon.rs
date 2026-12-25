@@ -646,6 +646,23 @@ impl Drop for ThinkingLockGuard<'_> {
     }
 }
 
+struct ApprovalBrokerGuard<'a> {
+    daemon: &'a Daemon,
+    session: &'a str,
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ApprovalBrokerGuard<'_> {
+    fn drop(&mut self) {
+        self.daemon
+            .approval_brokers
+            .lock()
+            .expect("approval broker lock poisoned")
+            .remove(self.session);
+        self.forwarder.abort();
+    }
+}
+
 struct ConnectionGuard {
     registration: crate::connection::ConnectionRegistration,
     active_connections: Arc<tokio::sync::Notify>,
@@ -1712,13 +1729,20 @@ impl Daemon {
         if gates.subagents && (read_only || mutating) {
             enabled_tools.push("spawn");
         }
-        let mcp_hub = self.current_mcp_hub();
+        let mcp_allowed_in_scope = !self.config.folderless && !paired_read_only && !controller;
+        let mcp_hub = mcp_allowed_in_scope
+            .then(|| self.current_mcp_hub())
+            .flatten();
         if let Some(hub) = &mcp_hub {
             if read_only || mutating {
                 tools.extend(hub.tool_descriptors());
                 enabled_tools.push("mcp_search");
                 enabled_tools.push("mcp_call");
             }
+        }
+        if mutating && !controller && !self.config.folderless {
+            tools.push(kepik_core::tools::mcp_install::mcp_install_descriptor());
+            enabled_tools.push("mcp_install");
         }
         let session_tools = self.config.session_tools
             && !controller
@@ -1761,6 +1785,20 @@ impl Daemon {
         };
         #[cfg(not(windows))]
         let sandbox_status = self.config.sandbox_status().clone();
+        let mcp_enabled = mcp_allowed_in_scope && !self.config.mcp_disabled();
+        let mcp_reason = if !mcp_allowed_in_scope {
+            Some(if self.config.folderless {
+                "MCP servers are disabled in folderless chat"
+            } else if paired_read_only {
+                "MCP servers are disabled in read-only mode"
+            } else {
+                "MCP servers are disabled in DeepThink controller mode"
+            })
+        } else {
+            self.config
+                .mcp_disabled()
+                .then_some(crate::config::MCP_DISABLED_REASON)
+        };
         json!({
             "folderless": self.config.folderless,
             "subagents_enabled": gates.subagents,
@@ -1797,11 +1835,8 @@ impl Daemon {
                 "status_reason": sandbox_status.reason,
             },
             "mcp": {
-                "enabled": !self.config.mcp_disabled(),
-                "reason": self
-                    .config
-                    .mcp_disabled()
-                    .then_some(crate::config::MCP_DISABLED_REASON),
+                "enabled": mcp_enabled,
+                "reason": mcp_reason,
                 "http_servers": mcp_hub
                     .as_ref()
                     .map(|hub| hub.http_server_names())
@@ -3418,7 +3453,11 @@ impl Daemon {
                 }
             }
             let event_n = self.next_event_n(&gate.session_id);
-            let mut event_payload = json!({"approval_id": gate_id, "decision": decision});
+            let mut event_payload = json!({
+                "approval_id": gate_id,
+                "gate_id": gate_id,
+                "decision": decision,
+            });
             let mut response = json!({
                 "accepted": true,
                 "gate_id": gate_id,
@@ -3960,6 +3999,7 @@ impl Daemon {
                             "approve_response",
                             json!({
                                 "approval_id": request_id,
+                                "gate_id": request_id,
                                 "decision": "allow_similar_cached",
                                 "remembered_scope": scope.key,
                             }),
@@ -5280,7 +5320,7 @@ impl Daemon {
             || self.model_catalog.resolve_endpoint(&self.config),
             |fixture| fixture.endpoint(),
         );
-        let mut staged_broker: Option<ApprovalBroker> = None;
+        let mut approval_broker: Option<ApprovalBroker> = None;
         let selected = self.selected_client(session_id, &meta, &model)?;
         let text_only =
             kepik_core::provider::ProviderClient::text_only_route(selected.as_ref(), &model);
@@ -5320,11 +5360,11 @@ impl Daemon {
             } else {
                 EffectsCapabilities::for_posture(effective_posture, effective_network).scope()
             };
-            // Only the staged posture publishes approval gates; the project
-            // posture has none to publish, so no broker is registered.
-            if effective_posture == EffectsPosture::Staged {
-                staged_broker = Some(scoped_host.approvals());
-            }
+            // Register the scoped host's approval broker for every mutating
+            // posture (`Staged`, `Project`, `Machine`). Even approval-free
+            // postures like `Project` and `Machine` gate `mcp_install` behind
+            // operator approval (`mcp:config`).
+            approval_broker = Some(scoped_host.approvals());
             Engine::new_with_provider_and_scoped_host(
                 &self.config.kepik_home,
                 session_id,
@@ -5479,7 +5519,7 @@ impl Daemon {
             None
         };
 
-        let approval_forwarder = staged_broker.map(|broker| {
+        let approval_forwarder = approval_broker.map(|broker| {
             let mut rx = broker.subscribe();
             self.approval_brokers
                 .lock()
@@ -5522,6 +5562,11 @@ impl Daemon {
             let mut terminal = Vec::new();
             {
                 let _turn_lease = turn_lease;
+                let _approval_guard = approval_forwarder.map(|forwarder| ApprovalBrokerGuard {
+                    daemon: &daemon,
+                    session: &session_id,
+                    forwarder,
+                });
                 let _thinking_guard =
                     (deepthink.is_some() || deepthink_controller_active).then(|| {
                         daemon.set_deepthink_thinking_lock(&session_id, true);
@@ -5642,14 +5687,6 @@ impl Daemon {
                     }
                 }
                 spooler.finish().await;
-                if let Some(forwarder) = approval_forwarder {
-                    daemon
-                        .approval_brokers
-                        .lock()
-                        .expect("approval broker lock poisoned")
-                        .remove(&session_id);
-                    forwarder.abort();
-                }
             }
             running_guard
                 .finish(&actor_command_tx, run_id, terminal)
@@ -7278,9 +7315,26 @@ mod effects_host_tests {
         assert_eq!(
             report["enabled_tools"],
             if EffectsScope::project() == EffectsScope::WriteEditExec {
-                json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
+                json!([
+                    "read",
+                    "edit",
+                    "write",
+                    "glob",
+                    "grep",
+                    "list_dir",
+                    "exec",
+                    "mcp_install"
+                ])
             } else {
-                json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+                json!([
+                    "read",
+                    "edit",
+                    "write",
+                    "glob",
+                    "grep",
+                    "list_dir",
+                    "mcp_install"
+                ])
             }
         );
         assert_eq!(report["approval_required_tools"], json!([]));
@@ -7330,7 +7384,7 @@ mod effects_host_tests {
             kepik_core::NetworkMode::Isolated,
         )
         .unwrap();
-        let host_tools = host
+        let mut host_tools = host
             .allowed_tools()
             .iter()
             .map(|name| (*name).to_owned())
@@ -7341,21 +7395,29 @@ mod effects_host_tests {
             .iter()
             .map(|name| name.as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
-        assert_eq!(report_tools, host_tools);
         assert_eq!(
             host_tools,
             ["read", "edit", "write", "glob", "grep", "list_dir"]
         );
+        if host
+            .extra_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.name == "mcp_install")
+        {
+            host_tools.push("mcp_install".to_owned());
+        }
+        assert_eq!(report_tools, host_tools);
         let catalog = report["tools"]
             .as_array()
             .unwrap()
             .iter()
             .map(|descriptor| descriptor["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
-        // The host allowlist and the report catalog hold the same set; the
-        // catalog order follows the registry (read, then the discovery
-        // family, then edit/write), so compare as sorted sets and pin the
-        // catalog order separately.
+        // The host allowlist (plus extra config-write descriptors) and the
+        // report catalog hold the same set; the catalog order follows the
+        // registry (read, then the discovery family, then edit/write, then
+        // mcp_install), so compare as sorted sets and pin the catalog order
+        // separately.
         let mut catalog_sorted = catalog.clone();
         catalog_sorted.sort();
         let mut host_sorted = host_tools.clone();
@@ -7366,7 +7428,15 @@ mod effects_host_tests {
         );
         assert_eq!(
             catalog,
-            ["read", "glob", "grep", "list_dir", "edit", "write"],
+            [
+                "read",
+                "glob",
+                "grep",
+                "list_dir",
+                "edit",
+                "write",
+                "mcp_install"
+            ],
             "the mutating catalog keeps registry order"
         );
         assert_eq!(report["approval_required_tools"], json!(["edit", "write"]));

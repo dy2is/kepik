@@ -210,9 +210,26 @@ async fn project_write_needs_no_approval_and_records_receipts() {
     assert_eq!(
         caps["enabled_tools"],
         if cfg!(target_os = "linux") || (cfg!(windows) && caps["sandbox"]["available"] == true) {
-            json!(["read", "edit", "write", "glob", "grep", "list_dir", "exec"])
+            json!([
+                "read",
+                "edit",
+                "write",
+                "glob",
+                "grep",
+                "list_dir",
+                "exec",
+                "mcp_install"
+            ])
         } else {
-            json!(["read", "edit", "write", "glob", "grep", "list_dir"])
+            json!([
+                "read",
+                "edit",
+                "write",
+                "glob",
+                "grep",
+                "list_dir",
+                "mcp_install"
+            ])
         }
     );
     assert_eq!(caps["approval_required_tools"], json!([]));

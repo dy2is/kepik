@@ -380,6 +380,7 @@ fn configure_with_scope(
     if project.is_none() || prefs.access == AccessLevel::ReadOnly {
         command
             .env("KEPIK_REVIEW", "0")
+            .env("KEPIK_MCP_STDIO", "0")
             .env_remove("KEPIK_REVIEW_MIN_DIFF_LINES");
         for key in [
             "KEPIK_DEEPTHINK",
