@@ -11,7 +11,7 @@
 
 use super::mcp::{
     valid_tool_name, McpError, McpMountSpec, McpSchemaRegistry, McpStdioMount,
-    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT, MAX_HANDSHAKE_TIMEOUT,
 };
 use super::mcp_http::{
     compact_schema, compact_tool_info, match_rank, other_names_for, truncate_utf8_bytes,
@@ -286,14 +286,7 @@ impl StdioMcpHub {
             } else {
                 shell_command_line(&entry.config.command, &entry.config.args)
             };
-            let spec = McpMountSpec::new(name.clone(), command_line)
-                .exposing_all()
-                .with_timeouts(DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT);
-            let spec = if entry.config.network {
-                spec.requiring_network()
-            } else {
-                spec
-            };
+            let spec = stdio_mount_spec(&name, command_line, entry.config.network);
             let qualified = spec.qualify().map_err(|error| {
                 format!("MCP stdio server '{name}' was refused before spawn: {error}")
             })?;
@@ -401,10 +394,25 @@ fn shell_quote(token: &str) -> String {
     format!("'{}'", token.replace('\'', "'\\''"))
 }
 
+/// The mount spec every lazily spawned stdio server uses. A cold `uvx`/`npx`
+/// package install can legitimately exceed the 10s default handshake (the
+/// real DuckDuckGo server took longer on a fresh cache), so stdio allows the
+/// full 60s bound. The request timeout keeps its 30s default.
+fn stdio_mount_spec(name: &str, command_line: String, network: bool) -> McpMountSpec {
+    let spec = McpMountSpec::new(name.to_owned(), command_line)
+        .exposing_all()
+        .with_timeouts(MAX_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT);
+    if network {
+        spec.requiring_network()
+    } else {
+        spec
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::tools::mcp::McpMountSpec;
+    use crate::tools::mcp::{McpMountSpec, DEFAULT_HANDSHAKE_TIMEOUT};
     use crate::tools::mcp_http::McpConfigFile;
     use crate::tools::sandbox::SandboxConfig;
     use serde_json::json;
@@ -716,6 +724,60 @@ while True:
             .expect("call echo");
         assert!(output.text.contains("hi"), "{}", output.text);
         // The mock intentionally ignores stdin EOF; kill_on_drop ends it.
+        drop(child);
+    }
+
+    /// A cold package install must be allowed to finish: the stdio mount uses
+    /// the full handshake bound instead of the 10s default.
+    #[test]
+    fn stdio_mount_spec_allows_a_cold_package_install() {
+        let spec = stdio_mount_spec("ddg", "uvx duckduckgo-mcp-server".to_owned(), true);
+        assert_eq!(spec.handshake_timeout, MAX_HANDSHAKE_TIMEOUT);
+        assert_eq!(spec.request_timeout, DEFAULT_REQUEST_TIMEOUT);
+        assert!(spec.requires_network);
+        assert!(spec.expose_all);
+        let isolated = stdio_mount_spec("local", "python3 mock.py".to_owned(), false);
+        assert!(!isolated.requires_network);
+    }
+
+    /// Real-server smoke test (ignored by default): the argv-only direct spawn
+    /// must handshake, list and call the real `uvx duckduckgo-mcp-server`.
+    /// This is the exact path Windows uses; it needs `uvx` and network.
+    #[tokio::test]
+    #[ignore = "requires uvx and network; run explicitly"]
+    async fn spawn_direct_runs_the_real_duckduckgo_server() {
+        if std::process::Command::new("uvx")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: uvx is unavailable");
+            return;
+        }
+        let mount = McpMountSpec::new("ddg", "uvx")
+            .exposing_all()
+            .with_timeouts(MAX_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .qualify()
+            .expect("mount qualifies");
+        let args = vec!["duckduckgo-mcp-server".to_owned()];
+        let mut child = McpStdioMount::spawn_direct(mount, "uvx", &args, &[])
+            .await
+            .expect("direct spawn");
+        let handshake = child.handshake("kepik").await.expect("handshake");
+        assert!(!handshake.server_name.is_empty());
+        let tools = child.list_tools().await.expect("list tools");
+        assert!(
+            tools.iter().any(|tool| tool.name == "search"),
+            "tools: {:?}",
+            tools.iter().map(|tool| &tool.name).collect::<Vec<_>>()
+        );
+        let mut registry = McpSchemaRegistry::new();
+        child.register(&mut registry).await.expect("register");
+        let output = child
+            .call_tool("search", json!({"query": "kepik agent"}))
+            .await
+            .expect("call search");
+        assert!(!output.text.trim().is_empty());
         drop(child);
     }
 
