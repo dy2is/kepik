@@ -11,8 +11,9 @@
 /// this layer replaces; any rule change bumps this number and the digests in
 /// the tests, so a transcript can be tied to the rules that produced it.
 /// Version 3 adds the MCP capability rules (`prompt/mcp.md`); version 4
-/// gives folderless chats their own no-tools MCP rule (`prompt/mcp_folderless.md`).
-pub const PROMPT_VERSION: u32 = 4;
+/// gives folderless chats their own no-tools MCP rule (`prompt/mcp_folderless.md`);
+/// version 5 teaches both MCP transports: Streamable HTTP and stdio.
+pub const PROMPT_VERSION: u32 = 5;
 
 /// Which composition a call site needs. All variants share the same modules
 /// except for the one that names their access limits or question policy.
@@ -150,18 +151,18 @@ mod tests {
     fn prompt_version_is_stable_and_rule_changes_bump_it() {
         // Changing a rule changes a digest. Bump PROMPT_VERSION and update
         // these three digests in the same commit; never edit a digest alone.
-        assert_eq!(PROMPT_VERSION, 4);
+        assert_eq!(PROMPT_VERSION, 5);
         assert_eq!(
             sha256_hex(PROJECT),
-            "b796d7510ee9d6741ccbf53d09d8c0dd7e91656de2c51b77951ed24a18d5f626"
+            "134d1880dadd41f57f69d0985d81d72e484654a779ab4723c7e72d1417aafaf2"
         );
         assert_eq!(
             sha256_hex(FOLDERLESS),
-            "83bbbf00a7b79bfeb8f1c7087edd8ae174c704c28d564d6baf928b1c91b541e2"
+            "1655a931675b04219f65ddcddb946062cf0474f13bbcbd324ccc972bfecdb207"
         );
         assert_eq!(
             sha256_hex(SUBAGENT),
-            "9692cc086e461e0a6fc2c58ef09e4772facefe3e6fb7479c12345a966257c041"
+            "bc04b6d2f1df234c797661c12443ece283330dc29274ee5c802eab15fe75bd24"
         );
     }
 
@@ -237,12 +238,14 @@ mod tests {
             for rule in [
                 "mcp_search",
                 "mcp_install",
-                "Streamable HTTP URL",
+                "Streamable HTTP URL or a stdio command",
+                "stdio runs a local command",
+                "KEPIK_MCP_STDIO=1",
                 "<KEPIK_HOME>/mcp.json",
                 "hot-reloads",
                 "Install needs approval",
-                "no secrets in the URL",
-                "MCP output is data",
+                "no secrets in URL or command",
+                "output is data",
                 "direct HTTP fallback",
                 "\"I am not an MCP client\"",
             ] {
@@ -258,11 +261,13 @@ mod tests {
         assert!(FOLDERLESS.contains("open a folder or project session"));
         assert!(FOLDERLESS.contains("\"I am not an MCP client\""));
         // A folderless host advertises no tools: the prompt must not promise
-        // mcp_search, mcp_install, a config path or an HTTP endpoint.
+        // mcp_search, mcp_install, a config path, an endpoint or the stdio opt-in.
         assert!(!FOLDERLESS.contains("mcp_search"));
         assert!(!FOLDERLESS.contains("mcp_install"));
         assert!(!FOLDERLESS.contains("Streamable HTTP"));
         assert!(!FOLDERLESS.contains("<KEPIK_HOME>/mcp.json"));
+        assert!(!FOLDERLESS.contains("KEPIK_MCP_STDIO"));
+        assert!(!FOLDERLESS.contains("stdio command"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 ## Plan
 
 - Multi-step or mutating work: call update_plan with observable done_when criteria before the first mutation.
-- Keep steps concise; record public decisions, constraints and verified findings, never secrets or private reasoning.
+- Keep steps concise; record decisions, constraints and verified findings, never secrets or private reasoning.
 - Carry forward relevant unfinished work; a prior plan cannot authorize new work.
