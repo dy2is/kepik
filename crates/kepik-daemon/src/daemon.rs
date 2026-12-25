@@ -672,6 +672,30 @@ fn mcp_json_stamp(kepik_home: &Path) -> Option<(Option<std::time::SystemTime>, u
     Some((meta.modified().ok(), meta.len()))
 }
 
+/// Resolve the stdio MCP sandbox from the configured workspace, falling back
+/// to a disposable directory when the launch directory cannot host a sandbox.
+///
+/// A service or scheduled task can start the daemon in a reserved directory
+/// (for example `C:\Windows\System32`), and a sandbox rooted there is refused.
+/// Stdio MCP must not silently disappear depending on where the daemon was
+/// launched once the operator opted in, so the fallback keeps the transport
+/// available without widening any boundary: the child is still bound to a
+/// sandbox profile, and the fallback directory is disposable.
+fn mcp_sandbox_config_for(
+    workspace: Option<&Path>,
+    kepik_home: &Path,
+    network: kepik_core::NetworkMode,
+    fallback: &Path,
+) -> Option<kepik_core::SandboxConfig> {
+    if let Some(workspace) = workspace {
+        if let Ok(config) = kepik_core::SandboxConfig::detect(workspace, kepik_home, network) {
+            return Some(config);
+        }
+    }
+    std::fs::create_dir_all(fallback).ok()?;
+    kepik_core::SandboxConfig::detect(fallback, kepik_home, network).ok()
+}
+
 #[derive(Debug, Clone)]
 struct BoundApprovalBinding {
     context_digest: String,
@@ -1585,17 +1609,18 @@ impl Daemon {
     /// project-less daemons); the network ceiling is the operator's resolved
     /// `KEPIK_EXEC_NET`. Returns `None` when no sandbox can be detected.
     fn mcp_sandbox_config(&self) -> Option<kepik_core::SandboxConfig> {
-        let workspace = self
+        let configured = self
             .config
             .skills_workspace_root()
             .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok())?;
-        kepik_core::SandboxConfig::detect(
-            &workspace,
+            .or_else(|| std::env::current_dir().ok());
+        let fallback = std::env::temp_dir().join("kepik-mcp-workspace");
+        mcp_sandbox_config_for(
+            configured.as_deref(),
             &self.config.kepik_home,
             self.config.sandbox_exec_net(),
+            &fallback,
         )
-        .ok()
     }
 
     /// Observable capability report. Public only so integration fixtures can
@@ -7769,6 +7794,49 @@ mod effects_host_tests {
         assert_eq!(hub.http_server_names(), Vec::<String>::new());
         assert_eq!(hub.stdio_server_names(), vec!["local"]);
         assert_eq!(hub.tool_descriptors().len(), 2);
+    }
+
+    /// The stdio sandbox must not depend on the directory the daemon was
+    /// launched from: a scheduled task starts in a reserved Windows directory
+    /// and a sandbox rooted there is refused.
+    #[test]
+    fn mcp_sandbox_falls_back_when_the_launch_workspace_is_refused() {
+        let state = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("does-not-exist");
+        let fallback = scratch.path().join("mcp-workspace");
+        let config = mcp_sandbox_config_for(
+            Some(&missing),
+            state.path(),
+            kepik_core::NetworkMode::Isolated,
+            &fallback,
+        )
+        .expect("fallback sandbox");
+        assert_eq!(
+            config.workspace(),
+            std::fs::canonicalize(&fallback).unwrap()
+        );
+        assert!(fallback.is_dir());
+    }
+
+    /// A usable project workspace stays the sandbox root; the fallback is only
+    /// for launch directories that cannot host one.
+    #[test]
+    fn mcp_sandbox_prefers_a_valid_launch_workspace() {
+        let state = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let project = scratch.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let fallback = scratch.path().join("mcp-workspace");
+        let config = mcp_sandbox_config_for(
+            Some(&project),
+            state.path(),
+            kepik_core::NetworkMode::Isolated,
+            &fallback,
+        )
+        .expect("project sandbox");
+        assert_eq!(config.workspace(), std::fs::canonicalize(&project).unwrap());
+        assert!(!fallback.exists());
     }
 
     #[tokio::test]
