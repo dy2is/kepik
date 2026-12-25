@@ -21,6 +21,10 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for the next painted fact while the gate flow types. The whole
+/// exchange settles in ~0.2 s locally; the bound exists so a paint that never
+/// arrives fails with its stage number instead of riding the harness deadline.
+const GATE_PAINT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FixtureMode {
@@ -2252,6 +2256,7 @@ fn run_tui_with_wait(
     let mut answered_keyboard_query = false;
     let mut keys_stage = 0;
     let mut gate_stage = 0;
+    let mut gate_wait: Option<Instant> = None;
     let mut switch_stage = 0;
     let mut chat_stage = 0;
     let mut cards_stage = 0;
@@ -2792,26 +2797,79 @@ fn run_tui_with_wait(
             let ask = mode == Some(FixtureMode::AskGate);
             let resolved = if ask { "staging, production" } else { "allow" };
             let modal_open = screen.contains("QUESTION") || screen.contains("[y]");
+            // Each key waits for the paint that proves the previous one landed.
+            // Sending the ask burst in one write let a loaded machine consume
+            // space/down/space/enter before the next frame, so the first frame
+            // showing a checked option was already the "Decision sent" footer
+            // and the multiple-choice hint was never on screen. `hint` is the
+            // exact fact the test asserts, so the frame it reads is the frame
+            // this stage observed.
+            let checked = |option: &str| {
+                screen
+                    .lines()
+                    .any(|line| line.contains("[x]") && line.contains(option))
+            };
+            let focused = |option: &str| {
+                screen
+                    .lines()
+                    .any(|line| (line.contains('▸') || line.contains('>')) && line.contains(option))
+            };
+            let hint = screen.contains("[Space]");
             match gate_stage {
                 0 if ready => {
-                    // Ask: check the first option, move, check the second, send.
-                    // Approval: allow once.
-                    let keys: &[u8] = if ask { b" \x1b[B \r" } else { b"y" };
+                    // Approval: allow once. Ask: check the first option.
+                    let keys: &[u8] = if ask { b" " } else { b"y" };
                     write_all(master.as_raw_fd(), keys).map_err(|error| error.to_string())?;
                     gate_stage = 1;
+                    gate_wait = Some(Instant::now() + GATE_PAINT_TIMEOUT);
+                }
+                1 if ask && checked("staging") && hint => {
+                    write_all(master.as_raw_fd(), b"\x1b[B").map_err(|error| error.to_string())?;
+                    gate_stage = 2;
+                    gate_wait = Some(Instant::now() + GATE_PAINT_TIMEOUT);
+                }
+                2 if ask && focused("production") => {
+                    write_all(master.as_raw_fd(), b" ").map_err(|error| error.to_string())?;
+                    gate_stage = 3;
+                    gate_wait = Some(Instant::now() + GATE_PAINT_TIMEOUT);
+                }
+                3 if ask && checked("production") => {
+                    write_all(master.as_raw_fd(), b"\r").map_err(|error| error.to_string())?;
+                    gate_stage = 4;
+                    gate_wait = Some(Instant::now() + GATE_PAINT_TIMEOUT);
+                }
+                // The resolved transcript record must be painted before
+                // detaching. The daemon's "gate response acknowledged" notice
+                // can arrive first, and detaching on that notice alone
+                // captured a final screen with zero records of the question.
+                4 if ask && screen.contains(resolved) && !modal_open => {
+                    write_all(master.as_raw_fd(), b"\x04").map_err(|error| error.to_string())?;
+                    sent_exit_probe = true;
+                    sent_final_detach = true;
+                    gate_stage = 5;
+                    gate_wait = None;
                 }
                 // The positive ack resolves the gate locally; the daemon's
                 // response event may arrive after it and changes nothing.
-                1 if (screen.contains(resolved)
-                    || screen.contains("gate response acknowledged"))
+                1 if !ask
+                    && (screen.contains(resolved)
+                        || screen.contains("gate response acknowledged"))
                     && !modal_open =>
                 {
                     write_all(master.as_raw_fd(), b"\x04").map_err(|error| error.to_string())?;
                     sent_exit_probe = true;
                     sent_final_detach = true;
                     gate_stage = 2;
+                    gate_wait = None;
                 }
-                _ => {}
+                _ => {
+                    if gate_wait.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Err(format!(
+                            "gate modal stage {gate_stage} painted no new fact within {}s: {screen}",
+                            GATE_PAINT_TIMEOUT.as_secs()
+                        ));
+                    }
+                }
             }
         } else if mode == Some(FixtureMode::KeyFallbacks) {
             // Legacy terminals deliver Enter/Tab/Backspace as raw bytes; with
@@ -3274,6 +3332,16 @@ fn run_tui_with_wait(
         }
     };
     read_available(master.as_raw_fd(), &mut output).map_err(|error| error.to_string())?;
+    // The loop above stops at `try_wait`, so the last pushed frame can lag the
+    // child's final paint: it may have been half-written when it was read, or
+    // the exit paint may still have been queued. Every caller reads
+    // `screens.last()` as "the final screen", so replay the fully drained
+    // stream once the child is gone. This cannot block: the slave is closed and
+    // `read_available` stops at EAGAIN/EIO.
+    let final_screen = screen_text(&output, config);
+    if screens.last() != Some(&final_screen) {
+        screens.push(final_screen);
+    }
     let final_flags = termios(slave.as_raw_fd())
         .map_err(|error| error.to_string())?
         .c_lflag;
@@ -3361,8 +3429,11 @@ fn run_tui_with_wait(
             "session switch flow stopped at stage {switch_stage}"
         ));
     }
-    if matches!(mode, Some(FixtureMode::AskGate | FixtureMode::ApprovalDiff)) && gate_stage != 2 {
-        return Err(format!("gate modal flow stopped at stage {gate_stage}"));
+    if mode == Some(FixtureMode::AskGate) && gate_stage != 5 {
+        return Err(format!("ask gate flow stopped at stage {gate_stage}"));
+    }
+    if mode == Some(FixtureMode::ApprovalDiff) && gate_stage != 2 {
+        return Err(format!("approval gate flow stopped at stage {gate_stage}"));
     }
     if mode == Some(FixtureMode::KeyFallbacks) && keys_stage != 12 {
         return Err(format!("key fallback flow stopped at stage {keys_stage}"));
