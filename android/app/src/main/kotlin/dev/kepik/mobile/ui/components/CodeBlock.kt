@@ -1,8 +1,7 @@
 package dev.kepik.mobile.ui.components
 
+import android.content.ClipData
 import android.content.res.Configuration
-
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,9 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -24,38 +23,37 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import dev.kepik.mobile.R
 import dev.kepik.mobile.ui.theme.KepikShapes
 import dev.kepik.mobile.ui.theme.KepikTextStyles
 import dev.kepik.mobile.ui.theme.KepikTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
  * Monospace code / tool output on a tonal surface, horizontally scrollable, with a copy affordance.
  * 13sp, 1.45 line height per the architecture contract; long lines never wrap, they scroll.
  */
-@Suppress("DEPRECATION")
 @Composable
 fun CodeBlock(
     code: String,
     modifier: Modifier = Modifier,
     language: String? = null,
 ) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
@@ -63,6 +61,13 @@ fun CodeBlock(
             copied = false
         }
     }
+
+    val copyLabel = if (copied) {
+        stringResource(R.string.action_copied)
+    } else {
+        stringResource(R.string.action_copy_code)
+    }
+    val label = (language ?: stringResource(R.string.code_label)).uppercase(Locale.ROOT)
 
     Surface(
         modifier = modifier,
@@ -78,7 +83,7 @@ fun CodeBlock(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = (language ?: "code").uppercase(Locale.ROOT),
+                    text = label,
                     style = KepikTextStyles.Overline,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
@@ -86,17 +91,27 @@ fun CodeBlock(
                 )
                 IconButton(
                     onClick = {
-                        clipboard.setText(AnnotatedString(code))
-                        copied = true
+                        scope.launch {
+                            clipboard.setClipEntry(
+                                ClipEntry(ClipData.newPlainText(label, code)),
+                            )
+                            copied = true
+                        }
                     },
                     colors = IconButtonDefaults.iconButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        contentColor = if (copied) {
+                            KepikTheme.colors.success
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     ),
-                    modifier = Modifier.semantics {
-                        contentDescription = if (copied) "Copied" else "Copy code"
-                    },
+                    modifier = Modifier.semantics { contentDescription = copyLabel },
                 ) {
-                    CopyGlyph(copied = copied)
+                    Icon(
+                        imageVector = if (copied) KepikGlyphs.Check else KepikGlyphs.Copy,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
 
@@ -112,47 +127,6 @@ fun CodeBlock(
                     softWrap = false,
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun CopyGlyph(copied: Boolean) {
-    val color = LocalContentColor.current
-    Canvas(modifier = Modifier.size(18.dp)) {
-        val stroke = 1.6.dp.toPx()
-        val corner = CornerRadius(2.dp.toPx())
-        if (copied) {
-            drawLine(
-                color = color,
-                start = Offset(size.width * 0.20f, size.height * 0.55f),
-                end = Offset(size.width * 0.42f, size.height * 0.76f),
-                strokeWidth = stroke,
-                cap = StrokeCap.Round,
-            )
-            drawLine(
-                color = color,
-                start = Offset(size.width * 0.42f, size.height * 0.76f),
-                end = Offset(size.width * 0.82f, size.height * 0.28f),
-                strokeWidth = stroke,
-                cap = StrokeCap.Round,
-            )
-        } else {
-            val sheet = Size(size.width * 0.50f, size.height * 0.50f)
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(size.width * 0.32f, size.height * 0.12f),
-                size = sheet,
-                cornerRadius = corner,
-                style = Stroke(stroke),
-            )
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(size.width * 0.12f, size.height * 0.32f),
-                size = sheet,
-                cornerRadius = corner,
-                style = Stroke(stroke),
-            )
         }
     }
 }

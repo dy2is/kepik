@@ -1,7 +1,6 @@
 package dev.kepik.mobile.ui.components
 
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -27,21 +26,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import dev.kepik.mobile.R
 import dev.kepik.mobile.ui.theme.KepikMotion
+import dev.kepik.mobile.ui.theme.KepikShapes
 import dev.kepik.mobile.ui.theme.KepikSpacing
 import dev.kepik.mobile.ui.theme.KepikTheme
 import dev.kepik.mobile.ui.theme.rememberReducedMotion
 
 /**
- * The one filled action: 56dp tall, full pill, primary/onPrimary, press scale 0.97.
+ * The primary filled action: 56dp tall, full pill at rest, morphing to 16dp corners on press
+ * using Material 3 Expressive fast spatial spring while keeping hit bounds fixed.
  *
- * [loading] keeps the label and hit area stable, swaps in a 18dp indicator, and ignores taps while
- * the caller owns the pending request. The caller still decides when the action succeeded.
+ * [loading] keeps the label and hit area stable, swaps in an 18dp indicator, and ignores taps
+ * while the caller owns the pending request.
  */
 @Composable
 fun KepikButton(
@@ -55,33 +57,27 @@ fun KepikButton(
     val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val targetScale = if (enabled && !loading && pressed) 0.97f else 1f
-    val scale = if (reducedMotion) {
-        targetScale
+    val targetCorner = if (enabled && !loading && pressed) {
+        KepikShapes.PressedPillCorner
     } else {
-        animateFloatAsState(
-            targetValue = targetScale,
-            animationSpec = KepikMotion.press(),
-            label = "kepik-button-press",
-        ).value
+        KepikShapes.PillCorner
     }
-    val targetCorner = if (enabled && !loading && pressed) 16.dp else 28.dp
     val corner = if (reducedMotion) {
         targetCorner
     } else {
         animateDpAsState(
             targetValue = targetCorner,
-            animationSpec = KepikMotion.press(),
+            animationSpec = KepikMotion.fastSpatial(),
             label = "kepik-button-corner",
         ).value
     }
+    val loadingStateText = stringResource(R.string.state_loading)
 
     Button(
         onClick = { if (!loading) onClick() },
         modifier = modifier
             .height(56.dp)
-            .scale(scale)
-            .semantics { if (loading) stateDescription = "Loading" },
+            .semantics { if (loading) stateDescription = loadingStateText },
         enabled = enabled,
         shape = RoundedCornerShape(corner),
         contentPadding = PaddingValues(horizontal = KepikSpacing.Space300),

@@ -2,32 +2,21 @@ package dev.kepik.mobile.ui.theme
 
 import android.animation.ValueAnimator
 import androidx.compose.animation.core.FiniteAnimationSpec
-import androidx.compose.animation.core.spring
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.platform.LocalInspectionMode
 
 /**
- * Motion for an instrument: fast, physical, never floaty.
+ * Motion for an instrument: backed by Material 3 Expressive's [MotionScheme.expressive].
  *
- * Material 3 1.4.0 (the version the Compose BOM resolves) keeps `MotionScheme`,
- * `MotionScheme.expressive()` and `MaterialExpressiveTheme` internal to the library, so we ship
- * the Expressive spring set ourselves. The pairs are the AndroidX Expressive tokens from the
- * Material 3 field guide (`motion.md`): damping ratio ζ and stiffness k.
- *
- * | Token | ζ | k | Use |
- * |---|---:|---:|---|
- * | fast spatial | 0.60 | 800 | thumb travel, small local moves |
- * | default spatial | 0.80 | 380 | sheet travel, container expansion |
- * | slow spatial | 0.80 | 200 | full-screen expansion |
- * | fast effects | 1.00 | 3800 | tint, state layer |
- * | default effects | 1.00 | 1600 | opacity, press cue |
- * | slow effects | 1.00 | 800 | large fades |
- *
- * [Press] is deliberately critically damped: a control should acknowledge input without the
- * radius or ink rebounding (the desktop makes the same adaptation).
+ * Exposes both the `MotionScheme` instance (applied in `MaterialExpressiveTheme`) and typed
+ * spring presets (`fastSpatial`, `defaultSpatial`, `slowSpatial`, `fastEffects`, `defaultEffects`,
+ * `slowEffects`), while preserving the existing `Float` specs for backwards compatibility.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 object KepikMotion {
     /**
      * One live-indicator pulse for the whole app. Connection pills, status chips and the running
@@ -35,14 +24,16 @@ object KepikMotion {
      */
     const val LivePulseMillis = 1200
 
-    val FastSpatial: FiniteAnimationSpec<Float> = spring(dampingRatio = 0.60f, stiffness = 800f)
-    val DefaultSpatial: FiniteAnimationSpec<Float> = spring(dampingRatio = 0.80f, stiffness = 380f)
-    val SlowSpatial: FiniteAnimationSpec<Float> = spring(dampingRatio = 0.80f, stiffness = 200f)
-    val FastEffects: FiniteAnimationSpec<Float> = spring(dampingRatio = 1.00f, stiffness = 3800f)
-    val DefaultEffects: FiniteAnimationSpec<Float> = spring(dampingRatio = 1.00f, stiffness = 1600f)
-    val SlowEffects: FiniteAnimationSpec<Float> = spring(dampingRatio = 1.00f, stiffness = 800f)
+    val expressiveScheme: MotionScheme = MotionScheme.expressive()
 
-    /** Finger-down/up scale and state-layer change. Critically damped. */
+    val FastSpatial: FiniteAnimationSpec<Float> = expressiveScheme.fastSpatialSpec()
+    val DefaultSpatial: FiniteAnimationSpec<Float> = expressiveScheme.defaultSpatialSpec()
+    val SlowSpatial: FiniteAnimationSpec<Float> = expressiveScheme.slowSpatialSpec()
+    val FastEffects: FiniteAnimationSpec<Float> = expressiveScheme.fastEffectsSpec()
+    val DefaultEffects: FiniteAnimationSpec<Float> = expressiveScheme.defaultEffectsSpec()
+    val SlowEffects: FiniteAnimationSpec<Float> = expressiveScheme.slowEffectsSpec()
+
+    /** Finger-down/up state-layer and press transitions. */
     val Press: FiniteAnimationSpec<Float> = DefaultEffects
 
     /** Release back to rest. */
@@ -57,18 +48,28 @@ object KepikMotion {
     /** Route and shared-element transitions. */
     val Screen: FiniteAnimationSpec<Float> = SlowSpatial
 
-    fun <T> press(): FiniteAnimationSpec<T> = spring(dampingRatio = 1.00f, stiffness = 1600f)
+    fun <T> fastSpatial(): FiniteAnimationSpec<T> = expressiveScheme.fastSpatialSpec()
 
-    fun <T> expand(): FiniteAnimationSpec<T> = spring(dampingRatio = 0.80f, stiffness = 380f)
+    fun <T> defaultSpatial(): FiniteAnimationSpec<T> = expressiveScheme.defaultSpatialSpec()
 
-    fun <T> screen(): FiniteAnimationSpec<T> = spring(dampingRatio = 0.80f, stiffness = 200f)
+    fun <T> slowSpatial(): FiniteAnimationSpec<T> = expressiveScheme.slowSpatialSpec()
+
+    fun <T> fastEffects(): FiniteAnimationSpec<T> = expressiveScheme.fastEffectsSpec()
+
+    fun <T> defaultEffects(): FiniteAnimationSpec<T> = expressiveScheme.defaultEffectsSpec()
+
+    fun <T> slowEffects(): FiniteAnimationSpec<T> = expressiveScheme.slowEffectsSpec()
+
+    fun <T> press(): FiniteAnimationSpec<T> = fastSpatial()
+
+    fun <T> expand(): FiniteAnimationSpec<T> = defaultSpatial()
+
+    fun <T> screen(): FiniteAnimationSpec<T> = slowSpatial()
 }
 
 /**
  * True when decorative motion must be still: preview, system animators disabled, or the
- * composition's [MotionDurationScale] set to zero. Compose 1.10 has no `LocalMotionDurationScale`
- * composition local; reading the scale from the remembered coroutine scope is the equivalent
- * public path, with `ValueAnimator.areAnimatorsEnabled()` as the Android fallback.
+ * composition's [MotionDurationScale] set to zero.
  */
 @Composable
 fun rememberReducedMotion(): Boolean {

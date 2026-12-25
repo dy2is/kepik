@@ -183,4 +183,70 @@ class MarkdownParserTest {
     val italic = paragraph.spans.filterIsInstance<InlineSpan.Italic>().single()
     assertEquals("emphasized", (italic.spans.single() as InlineSpan.Plain).text)
   }
+
+  @Test
+  fun `strikethrough is parsed as Strikethrough span`() {
+    val blocks = MarkdownParser.parse("This is ~~deprecated~~ now.")
+    val paragraph = blocks.single() as MarkdownBlock.Paragraph
+    val strike = paragraph.spans.filterIsInstance<InlineSpan.Strikethrough>().single()
+    assertEquals("deprecated", (strike.spans.single() as InlineSpan.Plain).text)
+  }
+
+  @Test
+  fun `horizontal rules become HorizontalRule blocks`() {
+    val blocks = MarkdownParser.parse("Above\n\n---\n\n***\n\nBelow")
+    assertEquals(4, blocks.size)
+    assertTrue(blocks[0] is MarkdownBlock.Paragraph)
+    assertTrue(blocks[1] is MarkdownBlock.HorizontalRule)
+    assertTrue(blocks[2] is MarkdownBlock.HorizontalRule)
+    assertTrue(blocks[3] is MarkdownBlock.Paragraph)
+  }
+
+  @Test
+  fun `blockquotes parse nested markdown blocks`() {
+    val blocks = MarkdownParser.parse("> Quoted **text**\n> second line")
+    val quote = blocks.single() as MarkdownBlock.Blockquote
+    val inner = quote.blocks.single() as MarkdownBlock.Paragraph
+    assertTrue(inner.spans.any { it is InlineSpan.Bold })
+  }
+
+  @Test
+  fun `task list items and nested bullet indentation are preserved`() {
+    val blocks =
+      MarkdownParser.parse(
+        """
+        - [x] Finished item
+        - [ ] Open item
+          - Nested bullet
+            - Deep bullet
+        """
+          .trimIndent()
+      )
+
+    val list = blocks.single() as MarkdownBlock.ListBlock
+    assertEquals(4, list.items.size)
+    assertEquals(listOf(true, false, null, null), list.taskStates)
+    assertEquals(listOf(0, 0, 1, 2), list.indents)
+    assertEquals("Finished item", (list.items[0].single() as InlineSpan.Plain).text)
+    assertEquals("Open item", (list.items[1].single() as InlineSpan.Plain).text)
+  }
+
+  @Test
+  fun `incremental parsing matches full parse during streaming`() {
+    val chunks =
+      listOf(
+        "First paragraph.\n\n",
+        "Second ",
+        "~~para~~ with **bold**.\n\n```kotlin\nval x = 1\n",
+        "val y = 2\n```\n\n> Quoted line",
+      )
+    var text = ""
+    var blocks = emptyList<MarkdownBlock>()
+    for (chunk in chunks) {
+      val prevText = text
+      text += chunk
+      blocks = MarkdownParser.parseIncremental(text, prevText, blocks)
+      assertEquals(MarkdownParser.parse(text), blocks)
+    }
+  }
 }

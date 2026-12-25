@@ -227,4 +227,104 @@ class ProtocolTest {
     assertEquals("https://already.example/", normalizeServerUrl("https://already.example/"))
     assertEquals(normalizeServerUrl(DEFAULT_SERVER_URL), normalizeServerUrl(""))
   }
+
+  @Test
+  fun gateParsesScopeKeyAndScopeLabel() {
+    val gate =
+      parsePendingGate(
+        obj(
+          """{"gate_id":"g_scope","gate_kind":"approval","description":"Run tests",
+              "scope_key":"exec:cargo","scope_label":"cargo test commands"}"""
+        )
+      )
+
+    assertNotNull(gate)
+    assertEquals("exec:cargo", gate!!.scopeKey)
+    assertEquals("cargo test commands", gate.scopeLabel)
+  }
+
+  @Test
+  fun snapshotParsesPlanReasoningPermissionsContextAndQueue() {
+    val snapshot =
+      parseSessionSnapshot(
+        obj(
+          """
+          {
+            "session":{"session_id":"s_1","model":"gpt-5.4","running":true},
+            "todo":[
+              {"id":"s1","text":"Inspect code","status":"done"},
+              {"id":"s2","text":"Run tests","status":"in_progress","done_when":"All green"}
+            ],
+            "working_notes":[
+              {"id":1,"text":"Keep API compatible","kind":"constraint"}
+            ],
+            "reasoning":{"supported":true,"levels":["low","medium","high","max"],"effort":"high","override":"high"},
+            "permissions":{"mode":"auto","override":"auto","default_mode":"ask","posture":"project"},
+            "context":{"model":"gpt-5.4","context_window":200000,"context_usage":{"input_tokens":40000,"cache_read_input_tokens":10000}},
+            "queue":[{"qid":"q_1","text":"Next prompt","mode":"seam","state":"queued"}]
+          }
+          """
+            .trimIndent()
+        ),
+        fallbackSessionId = "s_1",
+      )
+
+    assertEquals(2, snapshot.plan.steps.size)
+    assertEquals(1, snapshot.plan.completedCount)
+    assertEquals("s2", snapshot.plan.activeStep?.id)
+    assertEquals(PlanStepStatus.Active, snapshot.plan.steps[1].status)
+    assertEquals("All green", snapshot.plan.steps[1].doneWhen)
+    assertEquals(1, snapshot.plan.notes.size)
+    assertEquals("constraint", snapshot.plan.notes[0].kind)
+
+    val reasoning = snapshot.reasoning!!
+    assertTrue(reasoning.supported)
+    assertEquals(listOf("low", "medium", "high", "max"), reasoning.levels)
+    assertEquals("high", reasoning.effort)
+    assertEquals("high", reasoning.`override`)
+
+    val permissions = snapshot.permissions!!
+    assertEquals("auto", permissions.mode)
+    assertEquals("auto", permissions.`override`)
+    assertEquals("ask", permissions.defaultMode)
+    assertEquals("project", permissions.posture)
+
+    val context = snapshot.context!!
+    assertEquals("gpt-5.4", context.model)
+    assertEquals(200_000L, context.contextWindow)
+    assertEquals(50_000L, context.usedTokens)
+    assertEquals(0.25f, context.percent!!, 0.0001f)
+
+    assertEquals(1, snapshot.queue.size)
+    assertEquals("q_1", snapshot.queue[0].qid)
+    assertEquals("Next prompt", snapshot.queue[0].text)
+    assertEquals("seam", snapshot.queue[0].mode)
+    assertEquals("queued", snapshot.queue[0].state)
+  }
+
+  @Test
+  fun modelsCatalogParsesOptionsAndDefaultsLabelToId() {
+    val catalog =
+      parseModelsCatalog(
+        obj(
+          """
+          {
+            "current":"gpt-5.4",
+            "models":[
+              {"id":"gpt-5.4","label":"GPT-5.4","provider":"OpenAI","context_length":400000},
+              {"id":"local-model"}
+            ]
+          }
+          """
+            .trimIndent()
+        )
+      )
+
+    assertEquals("gpt-5.4", catalog.current)
+    assertEquals(2, catalog.models.size)
+    assertEquals("GPT-5.4", catalog.models[0].label)
+    assertEquals("OpenAI", catalog.models[0].provider)
+    assertEquals(400_000L, catalog.models[0].contextLength)
+    assertEquals("local-model", catalog.models[1].label)
+  }
 }

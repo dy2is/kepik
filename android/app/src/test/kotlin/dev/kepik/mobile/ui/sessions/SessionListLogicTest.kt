@@ -231,4 +231,55 @@ class SessionListLogicTest {
     assertEquals(sessions.map { it.sessionId }.toSet(), flattened.map { it.sessionId }.toSet())
     assertTrue(flattened.size == sessions.size)
   }
+
+  @Test
+  fun `pinned sessions sort first within and across groups`() {
+    val sessions =
+      listOf(
+        session("s_old", cwd = "/code/alpha", title = "Old pinned", lastEventN = 2),
+        session("s_new", cwd = "/code/beta", title = "Newest unpinned", lastEventN = 99),
+        session("s_mid", cwd = "/code/alpha", title = "Unpinned in alpha", lastEventN = 50),
+      )
+
+    val groups = groupSessionsByProject(sessions, pinnedIds = setOf("s_old"))
+    assertEquals(listOf("alpha", "beta"), groups.map { it.project })
+    assertEquals(listOf("s_old", "s_mid"), groups.first().sessions.map { it.sessionId })
+
+    val flat = sortWithPinnedFirst(sessions, pinnedIds = setOf("s_old"))
+    assertEquals(listOf("s_old", "s_new", "s_mid"), flat.map { it.sessionId })
+  }
+
+  @Test
+  fun `knownProjects returns distinct non-blank cwds sorted by recency`() {
+    val projects =
+      knownProjects(
+        listOf(
+          session("s_1", cwd = "/work/old", lastEventN = 5),
+          session("s_2", cwd = "/work/hot", lastEventN = 80),
+          session("s_3", cwd = "/work/hot", lastEventN = 10),
+          session("s_4", cwd = "  ", lastEventN = 99),
+        )
+      )
+
+    assertEquals(listOf("/work/hot", "/work/old"), projects)
+  }
+
+  @Test
+  fun `applySessionFilters combines project runningOnly and query`() {
+    val sessions =
+      listOf(
+        session("s_1", cwd = "/work/a", title = "Build fix", running = true),
+        session("s_2", cwd = "/work/a", title = "Build old", running = false),
+        session("s_3", cwd = "/work/b", title = "Build other", running = true),
+      )
+
+    val filtered =
+      applySessionFilters(
+        sessions = sessions,
+        query = "build",
+        projectCwd = "/work/a",
+        runningOnly = true,
+      )
+    assertEquals(listOf("s_1"), filtered.map { it.sessionId })
+  }
 }

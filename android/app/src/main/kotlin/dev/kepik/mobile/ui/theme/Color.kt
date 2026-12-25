@@ -54,6 +54,12 @@ val KepikFallbackSeed: Color = Color(0xFF008993)
 /** The original brand teal (#00668A) used by the launcher mark, not by the default scheme. */
 val KepikBrandTeal: Color = Color(0xFF00668A)
 
+/**
+ * Returns [Color.Black] or [Color.White], whichever achieves higher WCAG 2.1 contrast against [bg].
+ * Keeps swatch checkmarks and badges readable on light or vibrant accent seeds.
+ */
+fun contrastOnColor(bg: Color): Color = Color(contrastOnArgb(bg.toArgb()))
+
 /** Every role the generator fills. Kept as an enum so tests can iterate the whole palette. */
 internal enum class ColorRole {
     Primary,
@@ -116,16 +122,19 @@ internal enum class ColorRole {
 internal fun kepikTones(seedArgb: Int, dark: Boolean): Map<ColorRole, Int> {
     val seed = argbToOklch(seedArgb)
     val hue = seed.hue
-    val primaryChroma = seed.chroma.coerceIn(0.045, 0.16)
-    val secondaryChroma = primaryChroma * 0.42
-    val tertiaryChroma = primaryChroma * 0.78
-    val neutralChroma = 0.006 + primaryChroma * 0.022
+    val primaryChroma = seed.chroma.coerceIn(0.06, 0.19)
+    // Expressive variant contrast: secondary carries genuine hue chroma with a gentle +18° drift,
+    // and tertiary steps out into a vibrant +72° analogue rather than washed-out tones.
+    val secondaryHue = hue + 18.0
+    val secondaryChroma = (primaryChroma * 0.68).coerceIn(0.055, 0.13)
+    val tertiaryHue = hue + 72.0
+    val tertiaryChroma = (primaryChroma * 0.92).coerceIn(0.08, 0.17)
+    val neutralChroma = 0.007 + primaryChroma * 0.022
     val errorHue = 27.0
     val errorChroma = 0.19
-    val tertiaryHue = hue + 60.0
 
     fun primary(tone: Double) = toneArgb(hue, chromaForTone(primaryChroma, tone), tone)
-    fun secondary(tone: Double) = toneArgb(hue, chromaForTone(secondaryChroma, tone), tone)
+    fun secondary(tone: Double) = toneArgb(secondaryHue, chromaForTone(secondaryChroma, tone), tone)
     fun tertiary(tone: Double) = toneArgb(tertiaryHue, chromaForTone(tertiaryChroma, tone), tone)
     fun neutral(tone: Double) = toneArgb(hue, neutralChroma, tone)
     fun error(tone: Double) = toneArgb(errorHue, errorChroma, tone)
@@ -230,13 +239,13 @@ internal fun kepikTones(seedArgb: Int, dark: Boolean): Map<ColorRole, Int> {
 }
 
 /**
- * Material containers are softer than the primary tone. Without this, tone-90 containers at full
- * seed chroma turn neon; the 0.55 factor keeps them pastel without losing the hue.
+ * Material containers are softer than the primary tone while keeping Expressive vibrancy.
+ * Tone-90 containers stay pastel enough for high contrast with tone-10 ink without looking gray.
  */
 private fun chromaForTone(base: Double, tone: Double): Double = when {
     tone >= 95.0 -> 0.0
-    tone >= 85.0 -> base * 0.55
-    tone >= 75.0 -> base * 0.8
+    tone >= 85.0 -> base * 0.66
+    tone >= 75.0 -> base * 0.85
     else -> base
 }
 

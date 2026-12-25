@@ -2,6 +2,7 @@ package dev.kepik.mobile.ui.session
 
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.PendingGate
+import dev.kepik.mobile.data.PlanStepStatus
 import dev.kepik.mobile.data.SessionSnapshot
 import dev.kepik.mobile.data.SessionSummary
 import dev.kepik.mobile.data.WireEvent
@@ -546,6 +547,196 @@ class SessionReducerTest {
 
     assertTrue(stale.items.isEmpty())
   }
+
+  @Test
+  fun `todo and structured note events update plan state live`() {
+    var state =
+      reducer.apply(
+        SessionTranscript(),
+        event(
+          "todo",
+          eventN = 1,
+          fields =
+            mapOf(
+              "items" to
+                buildJsonArray {
+                  add(buildJsonObject { put("id", "s1"); put("text", "Step 1"); put("status", "done") })
+                  add(buildJsonObject { put("id", "s2"); put("text", "Step 2"); put("status", "active") })
+                },
+              "notes" to
+                buildJsonArray {
+                  add(buildJsonObject { put("id", 1); put("text", "Keep compat"); put("kind", "constraint") })
+                },
+            ),
+        ),
+      )
+
+    assertEquals(2, state.plan.steps.size)
+    assertEquals(1, state.plan.completedCount)
+    assertEquals("Step 2", state.plan.activeStep?.text)
+    assertEquals(1, state.plan.notes.size)
+
+    // Structured note array updates plan.notes without emitting a transcript notice.
+    state =
+      reducer.apply(
+        state,
+        event(
+          "note",
+          eventN = 2,
+          fields =
+            mapOf(
+              "items" to
+                buildJsonArray {
+                  add(buildJsonObject { put("id", 1); put("text", "Keep compat") })
+                  add(buildJsonObject { put("id", 2); put("text", "Tests pass") })
+                },
+            ),
+        ),
+      )
+
+    assertEquals(2, state.plan.notes.size)
+    assertEquals(2, state.plan.steps.size)
+    assertTrue(state.items.isEmpty())
+  }
+
+  @Test
+  fun `turn end and turn suspend clear pending gates`() {
+    var state = approvalGate("g1")
+    assertEquals(1, state.pendingGates.size)
+
+    state = reducer.apply(state, event("turn_end", eventN = 2))
+    assertTrue(state.pendingGates.isEmpty())
+
+    state = approvalGate("g2")
+    assertEquals(1, state.pendingGates.size)
+    state = reducer.apply(state, event("turn_suspend", eventN = 3))
+    assertTrue(state.pendingGates.isEmpty())
+  }
+
+  @Test
+  fun `rich tool target extraction covers exec grep mcp and plan tools`() {
+    val events =
+      listOf(
+        toolEvent("c1", "exec", buildJsonObject { put("cmd", "cargo test -p kepik-daemon") }, 1),
+        toolEvent("c2", "grep", buildJsonObject { put("pattern", "fn main") }, 2),
+        toolEvent(
+          "c3",
+          "mcp_call",
+          buildJsonObject { put("server", "github"); put("tool", "list_issues") },
+          3,
+        ),
+        toolEvent("c4", "mcp_search", buildJsonObject { put("query", "pull request") }, 4),
+        toolEvent("c5", "load_skill", buildJsonObject { put("name", "pdf") }, 5),
+        toolEvent(
+          "c6",
+          "update_plan",
+          buildJsonObject {
+            put("steps", buildJsonArray { add(buildJsonObject { put("text", "A") }); add(buildJsonObject { put("text", "B") }) })
+          },
+          6,
+        ),
+      )
+
+    val state = reducer.applyAll(SessionTranscript(), events)
+    val tools = state.items.filterIsInstance<TranscriptItem.Tool>()
+
+    assertEquals("cargo test -p kepik-daemon", tools[0].target)
+    assertEquals("fn main", tools[1].target)
+    assertEquals("github/list_issues", tools[2].target)
+    assertEquals("pull request", tools[3].target)
+    assertEquals("pdf", tools[4].target)
+    assertEquals("2 steps", tools[5].target)
+  }
+
+  @Test
+  fun `subagent and context and queue live events update transcript state`() {
+    var state =
+      reducer.applyAll(
+        SessionTranscript(),
+        listOf(
+          event(
+            "subagent_spawn",
+            eventN = 1,
+            fields = mapOf("handle" to JsonPrimitive("worker-1"), "role" to JsonPrimitive("Explorer"), "task" to JsonPrimitive("Scan repo")),
+          ),
+          event(
+            "subagent_progress",
+            eventN = 2,
+            fields = mapOf("handle" to JsonPrimitive("worker-1"), "status" to JsonPrimitive("running"), "active_tool" to JsonPrimitive("grep")),
+          ),
+          event(
+            "provider_done",
+            eventN = 3,
+            fields = mapOf("model" to JsonPrimitive("gpt-5.4"), "context_window" to JsonPrimitive(100_000), "context_usage" to buildJsonObject { put("input_tokens", 25_000) }),
+          ),
+          event(
+            "queue_added",
+            eventN = 4,
+            fields =
+              mapOf(
+                "queue" to
+                  buildJsonArray {
+                    add(buildJsonObject { put("qid", "q1"); put("text", "Follow up"); put("mode", "seam"); put("state", "queued") })
+                  },
+              ),
+          ),
+        ),
+      )
+
+    assertEquals(1, state.subagents.size)
+    assertEquals("Explorer", state.subagents[0].role)
+    assertEquals("Running grep", state.subagents[0].summary)
+    assertEquals(25_000L, state.context?.usedTokens)
+    assertEquals(0.25f, state.context?.percent!!, 0.0001f)
+    assertEquals(1, state.queuedItems.size)
+    assertEquals(1, state.queuedCount)
+
+    state =
+      reducer.apply(
+        state,
+        event(
+          "subagent_finish",
+          eventN = 5,
+          fields = mapOf("handle" to JsonPrimitive("worker-1"), "status" to JsonPrimitive("completed")),
+        ),
+      )
+    assertEquals("completed", state.subagents[0].status)
+  }
+
+  @Test
+  fun `groupTranscriptEntries collapses consecutive settled tools and preserves running tools`() {
+    val settled1 = TranscriptItem.Tool("tool:1", "1", "read", "a.kt", "ok", "a")
+    val settled2 = TranscriptItem.Tool("tool:2", "2", "grep", "foo", "ok", "b")
+    val running = TranscriptItem.Tool("tool:3", "3", "exec", "gradle", "running", null)
+    val settled3 = TranscriptItem.Tool("tool:4", "4", "write", "b.kt", "ok", "c")
+    val user = TranscriptItem.User("u1", "go")
+
+    val entries = groupTranscriptEntries(listOf(user, settled1, settled2, running, settled3))
+
+    assertEquals(4, entries.size)
+    assertTrue(entries[0] is TranscriptEntry.Single)
+    val burst = entries[1] as TranscriptEntry.ToolBurst
+    assertEquals(2, burst.tools.size)
+    assertEquals("tool:3", (entries[2] as TranscriptEntry.Single).item.stableId())
+    assertEquals("tool:4", (entries[3] as TranscriptEntry.Single).item.stableId())
+  }
+
+  private fun toolEvent(
+    callId: String,
+    toolName: String,
+    arguments: JsonObject,
+    eventN: Long,
+  ): WireEvent =
+    event(
+      "tool",
+      eventN = eventN,
+      fields =
+        mapOf(
+          "call_id" to JsonPrimitive(callId),
+          "tool" to JsonPrimitive(toolName),
+          "arguments" to arguments,
+        ),
+    )
 
   // -------------------------------------------------------------------------
   // Fixtures

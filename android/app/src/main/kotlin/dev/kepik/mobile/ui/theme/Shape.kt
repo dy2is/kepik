@@ -7,10 +7,8 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
 
 /**
- * Expressive shape scale. The Material [Shapes] instance keeps the Kepik scale from the brief
- * (8/12/16/24/32); the named tokens below add the Material 3 Expressive vocabulary from the field
- * guide (`shape.md`): `largeIncreased` 20, `extraLarge` 28, `extraLargeIncreased` 32,
- * `extraExtraLarge` 48.
+ * Expressive shape scale. The Material [Shapes] instance keeps the Kepik scale (8/12/16/24/32);
+ * [KepikShapes] adds Material 3 Expressive tokens, segmented group shapes, and press morph targets.
  */
 val KepikShapeScale = Shapes(
     extraSmall = RoundedCornerShape(8.dp),
@@ -21,11 +19,7 @@ val KepikShapeScale = Shapes(
 )
 
 /**
- * Named shapes the components share.
- *
- * Cards use 28dp (`extraLarge`), chips 20dp (`largeIncreased`), sheets and dialogs 32dp
- * (`extraLargeIncreased`), and filled buttons the full pill. Concentric nesting follows
- * `max(0, outerRadius - inset)`.
+ * Named shapes shared across components and screens.
  */
 object KepikShapes {
     val ExtraSmall = RoundedCornerShape(8.dp)
@@ -47,6 +41,14 @@ object KepikShapes {
     val Dialog = ExtraLargeIncreased
     val Sheet = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
 
+    /** Pressed morph targets for interactive cards and pills (M3 Expressive shape morphing). */
+    val CardCorner = 28.dp
+    val PressedCardCorner = 16.dp
+    val PillCorner = 28.dp
+    val PressedPillCorner = 16.dp
+    val PressedCard = RoundedCornerShape(PressedCardCorner)
+    val PressedPill = RoundedCornerShape(PressedPillCorner)
+
     /** Right-aligned user message: the tail squares the trailing (bottom-end) edge. */
     val Bubble = RoundedCornerShape(
         topStart = 20.dp,
@@ -55,8 +57,17 @@ object KepikShapes {
         bottomStart = 20.dp,
     )
 
-    /** Grouped list rows: outside ends 20, seams 6. */
+    /** Grouped vertical list rows: outside ends 20dp, inner seams 6dp. */
     val GroupFirst = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomEnd = 6.dp, bottomStart = 6.dp)
     val GroupMiddle = RoundedCornerShape(6.dp)
     val GroupLast = RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp, bottomEnd = 20.dp, bottomStart = 20.dp)
+    val GroupSingle = RoundedCornerShape(20.dp)
+
+    /** Helper to pick the appropriate vertical segmented-group shape for an item at [index]. */
+    fun groupShape(index: Int, count: Int): Shape = when {
+        count <= 1 -> GroupSingle
+        index == 0 -> GroupFirst
+        index == count - 1 -> GroupLast
+        else -> GroupMiddle
+    }
 }

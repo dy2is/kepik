@@ -25,8 +25,8 @@ import kotlinx.serialization.json.JsonPrimitive
  */
 val DEFAULT_SERVER_URL: String = BuildConfig.KEPIK_SERVER_URL
 
-/** Kepik teal, the fallback seed color when dynamic color is unavailable or disabled. */
-const val DEFAULT_SEED_COLOR: Long = 0xFF00668A
+/** Kepik Lagoon, the fallback seed color when dynamic color is unavailable or disabled. */
+const val DEFAULT_SEED_COLOR: Long = 0xFF008993L
 
 /** Connection lifecycle as observed by the UI. */
 enum class ConnectionState {
@@ -68,6 +68,113 @@ data class PendingGate(
   val preview: String?,
   val options: List<String>,
   val multiple: Boolean,
+  val scopeKey: String? = null,
+  val scopeLabel: String? = null,
+)
+
+/** Status of a step inside the session's live plan (`todo` events & attach). */
+enum class PlanStepStatus {
+  Pending,
+  Active,
+  Done,
+  Blocked;
+
+  companion object {
+    fun fromWire(value: String?): PlanStepStatus =
+      when (value?.trim()?.lowercase()) {
+        "active",
+        "in_progress" -> Active
+        "done",
+        "complete",
+        "completed" -> Done
+        "blocked" -> Blocked
+        else -> Pending
+      }
+  }
+}
+
+/** One step in the session plan checklist. */
+data class PlanStep(
+  val id: String,
+  val text: String,
+  val status: PlanStepStatus = PlanStepStatus.Pending,
+  val doneWhen: String? = null,
+)
+
+/** Durable working note attached to the session plan. */
+data class WorkingNote(
+  val text: String,
+  val kind: String? = null,
+  val id: Long? = null,
+)
+
+/** Session-local plan checklist and working notes. */
+data class PlanState(
+  val steps: List<PlanStep> = emptyList(),
+  val notes: List<WorkingNote> = emptyList(),
+) {
+  val completedCount: Int
+    get() = steps.count { it.status == PlanStepStatus.Done }
+
+  val activeStep: PlanStep?
+    get() = steps.firstOrNull { it.status == PlanStepStatus.Active }
+
+  val isEmpty: Boolean
+    get() = steps.isEmpty() && notes.isEmpty()
+}
+
+/** One entry in the `models` RPC response. */
+data class ModelOption(
+  val id: String,
+  val label: String = id,
+  val provider: String? = null,
+  val contextLength: Long? = null,
+)
+
+/** Available models plus the currently active model id. */
+data class ModelsCatalog(
+  val current: String = "",
+  val models: List<ModelOption> = emptyList(),
+)
+
+/** Session-scoped reasoning effort configuration from `attach.reasoning` or `reasoning` RPC. */
+data class ReasoningState(
+  val supported: Boolean = false,
+  val levels: List<String> = emptyList(),
+  val effort: String? = null,
+  val `override`: String = "default",
+)
+
+/** Session-scoped permission posture from `attach.permissions` or `permissions` RPC. */
+data class PermissionsState(
+  val mode: String = "ask",
+  val `override`: String? = null,
+  val defaultMode: String = "ask",
+  val posture: String = "staged",
+)
+
+/** Context window consumption observed from `attach.context` or `provider_done`. */
+data class ContextUsageState(
+  val model: String? = null,
+  val contextWindow: Long? = null,
+  val usedTokens: Long? = null,
+  val percent: Float? = null,
+)
+
+/** One queued steering/prompt item from `attach.queue` or live `queue_*` events. */
+data class QueueItem(
+  val qid: String,
+  val text: String,
+  val mode: String = "seam",
+  val state: String = "queued",
+)
+
+/** Live subagent status tracked from `subagent_spawn` / `subagent_progress` / `subagent_finish`. */
+data class SubagentItem(
+  val handle: String,
+  val role: String? = null,
+  val status: String = "running",
+  val summary: String? = null,
 )
 
 /** The `attach` result: session summary plus replay, live tail and pending gates. */
@@ -78,6 +185,11 @@ data class SessionSnapshot(
   val liveTail: List<WireEvent>,
   val pendingGates: List<PendingGate>,
   val attachedClients: Int,
+  val plan: PlanState = PlanState(),
+  val reasoning: ReasoningState? = null,
+  val permissions: PermissionsState? = null,
+  val context: ContextUsageState? = null,
+  val queue: List<QueueItem> = emptyList(),
 )
 
 /**
@@ -242,7 +354,133 @@ fun parsePendingGate(element: JsonElement?): PendingGate? {
     preview = obj.stringOrNull("preview"),
     options = options,
     multiple = obj.booleanOrNull("multiple") ?: false,
+    scopeKey = obj.stringOrNull("scope_key"),
+    scopeLabel = obj.stringOrNull("scope_label"),
   )
+}
+
+fun parsePlanStep(element: JsonElement?, index: Int = 0): PlanStep? {
+  val obj = element as? JsonObject ?: return null
+  val text = obj.stringOrNull("text")?.takeIf { it.isNotBlank() } ?: return null
+  val id = obj.stringOrNull("id")?.takeIf { it.isNotBlank() } ?: "s${index + 1}"
+  val status = PlanStepStatus.fromWire(obj.stringOrNull("status"))
+  val doneWhen = obj.stringOrNull("done_when")?.takeIf { it.isNotBlank() }
+  return PlanStep(id = id, text = text, status = status, doneWhen = doneWhen)
+}
+
+fun parseWorkingNote(element: JsonElement?): WorkingNote? {
+  val obj = element as? JsonObject ?: return null
+  val text = obj.stringOrNull("text")?.takeIf { it.isNotBlank() } ?: return null
+  val kind = obj.stringOrNull("kind")?.takeIf { it.isNotBlank() }
+  val id = obj.longOrNull("id")
+  return WorkingNote(text = text, kind = kind, id = id)
+}
+
+fun parsePlanSteps(element: JsonElement?): List<PlanStep> {
+  val array = element as? JsonArray ?: return emptyList()
+  return array.mapIndexedNotNull { index, item -> parsePlanStep(item, index) }
+}
+
+fun parseWorkingNotes(element: JsonElement?): List<WorkingNote> {
+  val array = element as? JsonArray ?: return emptyList()
+  return array.mapNotNull(::parseWorkingNote)
+}
+
+fun parsePlanState(element: JsonElement?): PlanState {
+  val obj = element as? JsonObject ?: return PlanState()
+  return PlanState(
+    steps = parsePlanSteps(obj.arrayOrNull("items", "steps")),
+    notes = parseWorkingNotes(obj.arrayOrNull("notes", "working_notes")),
+  )
+}
+
+fun parseModelOption(element: JsonElement?): ModelOption? {
+  val obj = element as? JsonObject ?: return null
+  val id = obj.stringOrNull("id")?.takeIf { it.isNotBlank() } ?: return null
+  val label = obj.stringOrNull("label", "name")?.takeIf { it.isNotBlank() } ?: id
+  val provider = obj.stringOrNull("provider")?.takeIf { it.isNotBlank() }
+  val contextLength = obj.longOrNull("context_length", "context_window")
+  return ModelOption(id = id, label = label, provider = provider, contextLength = contextLength)
+}
+
+fun parseModelsCatalog(result: JsonObject, current: String = ""): ModelsCatalog {
+  val models = result.arrayOrNull("models")?.mapNotNull(::parseModelOption).orEmpty()
+  val resolvedCurrent = current.ifBlank { result.stringOrNull("current", "model") ?: "" }
+  return ModelsCatalog(current = resolvedCurrent, models = models)
+}
+
+fun parseReasoningState(element: JsonElement?): ReasoningState? {
+  val obj = element as? JsonObject ?: return null
+  val levels = obj.arrayOrNull("levels")?.stringList().orEmpty()
+  val supported = obj.booleanOrNull("supported") ?: levels.isNotEmpty()
+  val effort = obj.stringOrNull("effort")
+  val overrideValue = obj.stringOrNull("override") ?: "default"
+  return ReasoningState(
+    supported = supported,
+    levels = levels,
+    effort = effort,
+    `override` = overrideValue,
+  )
+}
+
+fun parsePermissionsState(element: JsonElement?): PermissionsState? {
+  val obj = element as? JsonObject ?: return null
+  val mode = obj.stringOrNull("mode") ?: return null
+  val overrideValue = obj.stringOrNull("override")
+  val defaultMode = obj.stringOrNull("default_mode") ?: mode
+  val posture = obj.stringOrNull("posture") ?: "staged"
+  return PermissionsState(
+    mode = mode,
+    `override` = overrideValue,
+    defaultMode = defaultMode,
+    posture = posture,
+  )
+}
+
+fun parseContextUsageState(element: JsonElement?): ContextUsageState? {
+  val obj = element as? JsonObject ?: return null
+  val model = obj.stringOrNull("model")?.takeIf { it.isNotBlank() }
+  val contextWindow = obj.longOrNull("context_window", "context_length")
+  val usage = obj["context_usage"] as? JsonObject
+  val usedTokens =
+    obj.longOrNull("used_tokens", "total_tokens")
+      ?: usage?.let { u ->
+        u.longOrNull("total_tokens")
+          ?: run {
+            val input = u.longOrNull("input_tokens")
+            val cacheRead = u.longOrNull("cache_read_input_tokens") ?: 0L
+            val cacheCreate = u.longOrNull("cache_creation_input_tokens") ?: 0L
+            input?.let { it + cacheRead + cacheCreate }
+          }
+      }
+  if (model == null && contextWindow == null && usedTokens == null) return null
+  val percent =
+    obj.floatOrNull("percent")
+      ?: if (contextWindow != null && contextWindow > 0L && usedTokens != null) {
+        (usedTokens.toFloat() / contextWindow.toFloat()).coerceIn(0f, 1f)
+      } else {
+        null
+      }
+  return ContextUsageState(
+    model = model,
+    contextWindow = contextWindow,
+    usedTokens = usedTokens,
+    percent = percent,
+  )
+}
+
+fun parseQueueItem(element: JsonElement?): QueueItem? {
+  val obj = element as? JsonObject ?: return null
+  val qid = obj.stringOrNull("qid", "id") ?: return null
+  val text = obj.stringOrNull("text") ?: ""
+  val mode = obj.stringOrNull("mode") ?: "seam"
+  val state = obj.stringOrNull("state") ?: "queued"
+  return QueueItem(qid = qid, text = text, mode = mode, state = state)
+}
+
+fun parseQueueList(element: JsonElement?): List<QueueItem> {
+  val array = element as? JsonArray ?: return emptyList()
+  return array.mapNotNull(::parseQueueItem)
 }
 
 /**
@@ -260,6 +498,22 @@ fun parseSessionSnapshot(result: JsonObject, fallbackSessionId: String = ""): Se
         running = result.booleanOrNull("running") ?: false,
         lastEventN = 0L,
       )
+  val plan =
+    (result["plan"] as? JsonObject)?.let(::parsePlanState)
+      ?: run {
+        val todoElement = result["todo"]
+        val steps =
+          when (todoElement) {
+            is JsonArray -> parsePlanSteps(todoElement)
+            is JsonObject -> parsePlanSteps(todoElement.arrayOrNull("items", "steps"))
+            else -> emptyList()
+          }
+        val notes =
+          parseWorkingNotes(
+            result["working_notes"] ?: (todoElement as? JsonObject)?.arrayOrNull("notes"),
+          )
+        PlanState(steps = steps, notes = notes)
+      }
   return SessionSnapshot(
     session = session,
     recoveryRequired = result.booleanOrNull("recovery_required") ?: false,
@@ -268,6 +522,11 @@ fun parseSessionSnapshot(result: JsonObject, fallbackSessionId: String = ""): Se
     pendingGates =
       (result["pending_gates"] as? JsonArray)?.mapNotNull(::parsePendingGate).orEmpty(),
     attachedClients = result.longOrNull("attached_clients")?.toInt() ?: 0,
+    plan = plan,
+    reasoning = parseReasoningState(result["reasoning"]),
+    permissions = parsePermissionsState(result["permissions"]),
+    context = parseContextUsageState(result["context"]),
+    queue = parseQueueList(result["queue"]),
   )
 }
 
@@ -306,6 +565,15 @@ internal fun JsonObject.longOrNull(vararg keys: String): Long? {
 }
 
 internal fun JsonObject.intOrNull(vararg keys: String): Int? = longOrNull(*keys)?.toInt()
+
+internal fun JsonObject.floatOrNull(vararg keys: String): Float? {
+  for (key in keys) {
+    val primitive = this[key] as? JsonPrimitive ?: continue
+    if (primitive is JsonNull) continue
+    primitive.content.trim().toFloatOrNull()?.let { return it }
+  }
+  return null
+}
 
 internal fun JsonObject.booleanOrNull(vararg keys: String): Boolean? {
   for (key in keys) {

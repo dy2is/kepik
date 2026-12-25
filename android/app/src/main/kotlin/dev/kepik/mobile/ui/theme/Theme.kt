@@ -6,10 +6,14 @@ import android.content.ContextWrapper
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -24,94 +28,101 @@ enum class ThemeMode {
 }
 
 /**
- * The Kepik theme.
+ * The Kepik theme, built on Material 3 Expressive (`MaterialExpressiveTheme` +
+ * `MotionScheme.expressive()`) and providing [KepikExtendedColors] via `KepikTheme.colors` (and
+ * `MaterialTheme.kepikColors`).
  *
- * - [ThemeMode.Dynamic] uses the phone's wallpaper palette on Android 12+.
- * - [ThemeMode.Seed] generates a full tonal scheme from [seed] (default: Lagoon).
- * - Kepik type, shapes and expressive motion (Material 3 1.4.0 keeps `MaterialExpressiveTheme`
- *   internal, so the expressive character comes from our tokens and components).
- * - Full-bleed friendly: system bar icon appearance follows the theme and bar colors are forced
- *   transparent here, so the app paints behind the status and navigation bars.
+ * Call as a composable function `KepikTheme(...) { ... }` or read `KepikTheme.colors`.
  */
-@Composable
-fun KepikTheme(
-    mode: ThemeMode,
-    seed: Color?,
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    content: @Composable () -> Unit,
-) {
-    val dynamicAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    val colorScheme: ColorScheme = if (mode == ThemeMode.Dynamic && dynamicAvailable) {
-        val context = LocalContext.current
-        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else {
-        rememberSeedScheme(seed ?: KepikAccent.Default.seedOrFallback(), darkTheme)
+object KepikTheme {
+    val colors: KepikExtendedColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalKepikColors.current
+
+    /**
+     * - [ThemeMode.Dynamic] uses the phone's wallpaper palette on Android 12+.
+     * - [ThemeMode.Seed] generates a full tonal scheme from [seed] (default: Lagoon).
+     */
+    @Composable
+    operator fun invoke(
+        mode: ThemeMode,
+        seed: Color?,
+        darkTheme: Boolean = isSystemInDarkTheme(),
+        content: @Composable () -> Unit,
+    ) {
+        val dynamicAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val colorScheme: ColorScheme = if (mode == ThemeMode.Dynamic && dynamicAvailable) {
+            val context = LocalContext.current
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        } else {
+            rememberSeedScheme(seed ?: KepikAccent.Default.seedOrFallback(), darkTheme)
+        }
+
+        invoke(colorScheme = colorScheme, darkTheme = darkTheme, content = content)
     }
 
-    KepikTheme(colorScheme = colorScheme, darkTheme = darkTheme, content = content)
-}
+    /**
+     * Convenience overload for the accent picker: [KepikAccent.System] means dynamic, every other
+     * accent is a seed.
+     */
+    @Composable
+    operator fun invoke(
+        accent: KepikAccent,
+        darkTheme: Boolean = isSystemInDarkTheme(),
+        content: @Composable () -> Unit,
+    ) {
+        invoke(
+            mode = if (accent.isDynamic) ThemeMode.Dynamic else ThemeMode.Seed,
+            seed = accent.seedOrFallback(),
+            darkTheme = darkTheme,
+            content = content,
+        )
+    }
 
-/**
- * Convenience overload for the accent picker: [KepikAccent.System] means dynamic, every other
- * accent is a seed. This is the API the settings sheet should call.
- */
-@Composable
-fun KepikTheme(
-    accent: KepikAccent,
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    content: @Composable () -> Unit,
-) {
-    KepikTheme(
-        mode = if (accent.isDynamic) ThemeMode.Dynamic else ThemeMode.Seed,
-        seed = accent.seedOrFallback(),
-        darkTheme = darkTheme,
-        content = content,
-    )
-}
+    /** Default theme: Lagoon seed. */
+    @Composable
+    operator fun invoke(
+        darkTheme: Boolean = isSystemInDarkTheme(),
+        content: @Composable () -> Unit,
+    ) {
+        invoke(
+            mode = ThemeMode.Seed,
+            seed = KepikAccent.Default.seedOrFallback(),
+            darkTheme = darkTheme,
+            content = content,
+        )
+    }
 
-/** Default theme: Lagoon seed (or dynamic when the caller opts in explicitly). */
-@Composable
-fun KepikTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    content: @Composable () -> Unit,
-) {
-    KepikTheme(
-        mode = ThemeMode.Seed,
-        seed = KepikAccent.Default.seedOrFallback(),
-        darkTheme = darkTheme,
-        content = content,
-    )
-}
+    /**
+     * Escape hatch for a scheme computed elsewhere (dynamic previews, tests, a daemon-provided
+     * palette). Applies Material 3 Expressive motion, shapes, typography, extended colors, and
+     * transparent edge-to-edge system bars.
+     */
+    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+    @Composable
+    operator fun invoke(
+        colorScheme: ColorScheme,
+        darkTheme: Boolean,
+        content: @Composable () -> Unit,
+    ) {
+        KepikSystemBars(darkTheme = darkTheme)
+        val extendedColors = kepikExtendedColors(colorScheme = colorScheme, dark = darkTheme)
 
-/**
- * Escape hatch for a scheme computed elsewhere (dynamic previews, tests, a daemon-provided
- * palette). Still applies the Kepik type, shapes, motion, and system-bar behavior.
- */
-@Composable
-fun KepikTheme(
-    colorScheme: ColorScheme,
-    darkTheme: Boolean,
-    content: @Composable () -> Unit,
-) {
-    KepikSystemBars(darkTheme = darkTheme)
-
-    MaterialTheme(
-        colorScheme = colorScheme,
-        shapes = KepikShapeScale,
-        typography = KepikTypography,
-        content = content,
-    )
+        CompositionLocalProvider(LocalKepikColors provides extendedColors) {
+            MaterialExpressiveTheme(
+                colorScheme = colorScheme,
+                motionScheme = MotionScheme.expressive(),
+                shapes = KepikShapeScale,
+                typography = KepikTypography,
+                content = content,
+            )
+        }
+    }
 }
 
 /**
  * Keeps the status/navigation bar icons readable and the bars themselves transparent.
- *
- * `enableEdgeToEdge()` in the activity already lays the app out behind the bars; this composable
- * makes the icon appearance follow the app's own light/dark choice and removes the scrims some
- * API levels add. It is a no-op in previews and when hosted outside an activity.
- *
- * Prefer also calling [enableKepikEdgeToEdge] from the activity so the transparent styles are
- * explicit before the first frame.
  */
 @Composable
 fun KepikSystemBars(darkTheme: Boolean) {
@@ -130,8 +141,6 @@ fun KepikSystemBars(darkTheme: Boolean) {
 
         @Suppress("DEPRECATION")
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            // Transparent, never a solid strip. On API 35+ edge-to-edge is enforced and these
-            // setters are no-ops, so we do not touch them.
             window.statusBarColor = android.graphics.Color.TRANSPARENT
             window.navigationBarColor = android.graphics.Color.TRANSPARENT
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

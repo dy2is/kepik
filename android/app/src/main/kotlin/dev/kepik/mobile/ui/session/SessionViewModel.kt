@@ -8,9 +8,13 @@ import dev.kepik.mobile.data.ApprovalDecision
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.KepikApi
+import dev.kepik.mobile.data.ModelsCatalog
+import dev.kepik.mobile.data.SessionSummary
 import dev.kepik.mobile.data.WireEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +35,11 @@ data class SessionUiState(
   /** The transcript starts at a durable tail; older events can be paged in. */
   val hasEarlier: Boolean = false,
   val loadingEarlier: Boolean = false,
+  val modelsCatalog: ModelsCatalog? = null,
+  val loadingModels: Boolean = false,
+  val planExpanded: Boolean = false,
+  val latencyMs: Long? = null,
+  val actionBusy: Boolean = false,
 ) {
   val connected: Boolean
     get() = connection == ConnectionState.Connected
@@ -75,6 +84,9 @@ class SessionViewModel(
     }
     viewModelScope.launch {
       client.events.collect { event -> onWireEvent(event) }
+    }
+    viewModelScope.launch {
+      client.latencyMs.collect { ms -> _state.value = _state.value.copy(latencyMs = ms) }
     }
   }
 
@@ -269,6 +281,9 @@ class SessionViewModel(
     }
   }
 
+  fun approveGate(gateId: String, decision: String = ApprovalDecision.ALLOW) =
+    approve(gateId, decision)
+
   fun deny(gateId: String) = approve(gateId, ApprovalDecision.DENY)
 
   fun answer(gateId: String, answer: String) {
@@ -289,6 +304,215 @@ class SessionViewModel(
         addLocalNotice("Answer failed: ${failure.message ?: failure}", error = true)
       }
     }
+  }
+
+  fun dismissAsk(gateId: String) {
+    if (gateId in _state.value.gateBusy) return
+    _state.value = _state.value.copy(gateBusy = _state.value.gateBusy + gateId)
+    viewModelScope.launch {
+      try {
+        client.dismissAsk(sessionId, gateId)
+        _state.value =
+          _state.value.copy(
+            transcript = reducer.removeGate(_state.value.transcript, GateKind.Ask, gateId),
+            gateBusy = _state.value.gateBusy - gateId,
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(gateBusy = _state.value.gateBusy - gateId)
+        addLocalNotice("Dismiss failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun loadModelsAndSettings() {
+    if (_state.value.loadingModels) return
+    viewModelScope.launch {
+      _state.value = _state.value.copy(loadingModels = true)
+      try {
+        coroutineScope {
+          val catalogDeferred = async { runCatching { client.modelsCatalog(sessionId) }.getOrNull() }
+          val reasoningDeferred = async { runCatching { client.reasoning(sessionId) }.getOrNull() }
+          val permissionsDeferred =
+            async { runCatching { client.permissions(sessionId) }.getOrNull() }
+          val catalog = catalogDeferred.await()
+          val reasoning = reasoningDeferred.await()
+          val permissions = permissionsDeferred.await()
+          val currentModel =
+            catalog?.current?.takeIf { it.isNotBlank() }
+              ?: _state.value.transcript.model.orEmpty()
+          _state.value =
+            _state.value.copy(
+              modelsCatalog = catalog?.copy(current = currentModel),
+              loadingModels = false,
+              transcript =
+                _state.value.transcript.copy(
+                  reasoning = reasoning ?: _state.value.transcript.reasoning,
+                  permissions = permissions ?: _state.value.transcript.permissions,
+                ),
+            )
+        }
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(loadingModels = false)
+        addLocalNotice("Settings load failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun selectModel(model: String) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        client.setModel(sessionId, model)
+        val updatedReasoning = runCatching { client.reasoning(sessionId) }.getOrNull()
+        _state.value =
+          _state.value.copy(
+            actionBusy = false,
+            modelsCatalog = _state.value.modelsCatalog?.copy(current = model),
+            transcript =
+              _state.value.transcript.copy(
+                model = model,
+                reasoning = updatedReasoning ?: _state.value.transcript.reasoning,
+              ),
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(actionBusy = false)
+        addLocalNotice("Model switch failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun selectReasoning(effort: String) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        val reasoning = client.reasoning(sessionId, effort)
+        _state.value =
+          _state.value.copy(
+            actionBusy = false,
+            transcript = _state.value.transcript.copy(reasoning = reasoning),
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(actionBusy = false)
+        addLocalNotice("Reasoning update failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun selectPermissionMode(mode: String) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        val permissions = client.permissions(sessionId, mode)
+        _state.value =
+          _state.value.copy(
+            actionBusy = false,
+            transcript = _state.value.transcript.copy(permissions = permissions),
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(actionBusy = false)
+        addLocalNotice("Permissions update failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun editQueued(qid: String, text: String) {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return
+    viewModelScope.launch {
+      try {
+        client.queueEdit(sessionId, qid, trimmed)
+        val updated =
+          _state.value.transcript.queuedItems.map { item ->
+            if (item.qid == qid) item.copy(text = trimmed) else item
+          }
+        _state.value =
+          _state.value.copy(transcript = _state.value.transcript.copy(queuedItems = updated))
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        addLocalNotice("Queue edit failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun cancelQueued(qid: String) {
+    viewModelScope.launch {
+      try {
+        client.queueCancel(sessionId, qid)
+        val updated = _state.value.transcript.queuedItems.filterNot { it.qid == qid }
+        _state.value =
+          _state.value.copy(
+            transcript =
+              _state.value.transcript.copy(
+                queuedItems = updated,
+                queuedCount = updated.size,
+              )
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        addLocalNotice("Queue cancel failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  suspend fun forkAtTurn(turnId: String): SessionSummary {
+    _state.value = _state.value.copy(actionBusy = true)
+    return try {
+      client.forkAtTurn(sessionId, turnId)
+    } finally {
+      _state.value = _state.value.copy(actionBusy = false)
+    }
+  }
+
+  fun editTurn(turnId: String, text: String) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        val latest = _state.value.transcript.latestTurnId
+        client.editTurn(sessionId, turnId, text, latestTurnId = latest)
+        refresh()
+        if (text.isNotBlank()) {
+          client.queue(sessionId, text.trim())
+        }
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        addLocalNotice("Edit turn failed: ${failure.message ?: failure}", error = true)
+      } finally {
+        _state.value = _state.value.copy(actionBusy = false)
+      }
+    }
+  }
+
+  fun overrideRefusal(turnId: String? = null) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        val target = turnId ?: _state.value.transcript.latestTurnId
+        client.overrideRefusal(sessionId, target)
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        addLocalNotice("Override failed: ${failure.message ?: failure}", error = true)
+      } finally {
+        _state.value = _state.value.copy(actionBusy = false)
+      }
+    }
+  }
+
+  fun togglePlanExpanded() {
+    _state.value = _state.value.copy(planExpanded = !_state.value.planExpanded)
   }
 
   fun refresh() {

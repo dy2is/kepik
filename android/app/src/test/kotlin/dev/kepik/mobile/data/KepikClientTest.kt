@@ -11,6 +11,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -294,5 +295,113 @@ class KepikClientTest {
         error
       }
     assertEquals(KepikClient.CODE_NOT_CONNECTED, failure?.code)
+    assertEquals(null, client.latencyMs.value)
+  }
+
+  @Test
+  fun pingMeasuresLatencyMsAndControlRpcsSendExpectedPayloads() = runTest {
+    val received = mutableListOf<JsonObject>()
+    upgrade { webSocket, text ->
+      val frame = request(text)
+      received += frame
+      val method = frame["method"]!!.jsonPrimitive.content
+      val result =
+        when (method) {
+          "ping" -> buildJsonObject { put("ok", true) }
+          "new" ->
+            buildJsonObject {
+              put(
+                "session",
+                buildJsonObject {
+                  put("session_id", "s_new")
+                  put("cwd", "/work/kepik")
+                  put("model", "gpt-5.4")
+                },
+              )
+            }
+          "reasoning" ->
+            buildJsonObject {
+              put("supported", true)
+              put("levels", buildJsonArray { add(JsonPrimitive("low")); add(JsonPrimitive("high")) })
+              put("effort", "high")
+              put("override", "high")
+            }
+          "permissions" ->
+            buildJsonObject {
+              put("mode", "auto")
+              put("override", "auto")
+              put("default_mode", "ask")
+              put("posture", "project")
+            }
+          "queue_cancel",
+          "answer",
+          "queue_edit",
+          "edit_turn",
+          "override_refusal" -> buildJsonObject { put("accepted", true) }
+          "fork_at_turn" -> buildJsonObject { put("session_id", "sess_forked") }
+          "models" ->
+            buildJsonObject {
+              put("current", "gpt-5.4")
+              put("models", buildJsonArray { add(buildJsonObject { put("id", "gpt-5.4") }) })
+            }
+          else -> buildJsonObject { put("ok", true) }
+        }
+      webSocket.send(response(frame, result))
+    }
+
+    val client = KepikClient(scope = backgroundScope, httpClient = httpClient, logger = { _, _ -> })
+    try {
+      client.connect(endpoint())
+      client.ping()
+      assertNotNull(client.latencyMs.value)
+
+      val created = client.createSession("/work/kepik", "gpt-5.4")
+      assertEquals("s_new", created.sessionId)
+      assertEquals("gpt-5.4", created.model)
+
+      val r = client.reasoning("s_new", "high")
+      assertEquals("high", r.effort)
+
+      val p = client.permissions("s_new", "auto")
+      assertEquals("auto", p.mode)
+
+      client.queueCancel("s_new", "q_9")
+      client.dismissAsk("s_new", "g_ask_1")
+      val forked = client.forkAtTurn("s_new", "turn_1")
+      assertEquals("sess_forked", forked.sessionId)
+      client.editTurn("s_new", "turn_1", "revised", latestTurnId = "turn_2")
+      client.overrideRefusal("s_new", "turn_1")
+
+      val newReq = received.first { it["method"]!!.jsonPrimitive.content == "new" }
+      assertEquals("/work/kepik", newReq["cwd"]!!.jsonPrimitive.content)
+      assertEquals("gpt-5.4", newReq["model"]!!.jsonPrimitive.content)
+
+      val reasoningReq = received.first { it["method"]!!.jsonPrimitive.content == "reasoning" }
+      assertEquals("s_new", reasoningReq["session_id"]!!.jsonPrimitive.content)
+      assertEquals("high", reasoningReq["effort"]!!.jsonPrimitive.content)
+
+      val permsReq = received.first { it["method"]!!.jsonPrimitive.content == "permissions" }
+      assertEquals("s_new", permsReq["session_id"]!!.jsonPrimitive.content)
+      assertEquals("auto", permsReq["mode"]!!.jsonPrimitive.content)
+
+      val cancelReq = received.first { it["method"]!!.jsonPrimitive.content == "queue_cancel" }
+      assertEquals("s_new", cancelReq["session_id"]!!.jsonPrimitive.content)
+      assertEquals("q_9", cancelReq["qid"]!!.jsonPrimitive.content)
+
+      val dismissReq = received.first { it["method"]!!.jsonPrimitive.content == "answer" }
+      assertEquals("s_new", dismissReq["session_id"]!!.jsonPrimitive.content)
+      assertEquals("g_ask_1", dismissReq["gate_id"]!!.jsonPrimitive.content)
+      assertEquals("deny", dismissReq["decision"]!!.jsonPrimitive.content)
+
+      val forkReq = received.first { it["method"]!!.jsonPrimitive.content == "fork_at_turn" }
+      assertEquals("turn_1", forkReq["turn_id"]!!.jsonPrimitive.content)
+      assertEquals("after", forkReq["boundary"]!!.jsonPrimitive.content)
+
+      val editReq = received.first { it["method"]!!.jsonPrimitive.content == "edit_turn" }
+      assertEquals("turn_1", editReq["turn_id"]!!.jsonPrimitive.content)
+      assertEquals("turn_2", editReq["latest_turn_id"]!!.jsonPrimitive.content)
+    } finally {
+      client.disconnect()
+    }
   }
 }

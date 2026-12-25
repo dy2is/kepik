@@ -8,11 +8,15 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 
 /** How the theme picks its color scheme. */
 enum class ThemeMode(val wire: String) {
@@ -38,7 +42,35 @@ data class AppSettings(
   val themeMode: ThemeMode = ThemeMode.Dynamic,
   val seedColor: Long = DEFAULT_SEED_COLOR,
   val notifications: Boolean = true,
+  val pinnedSessions: Set<String> = emptySet(),
+  val recentUrls: List<String> = emptyList(),
 )
+
+internal fun togglePinnedInSet(current: Set<String>, sessionId: String): Set<String> {
+  val trimmed = sessionId.trim()
+  if (trimmed.isEmpty()) return current
+  return if (trimmed in current) current - trimmed else current + trimmed
+}
+
+internal fun recordRecentUrlInList(
+  current: List<String>,
+  url: String,
+  maxEntries: Int = SettingsStore.MAX_RECENT_URLS,
+): List<String> {
+  val trimmed = url.trim()
+  if (trimmed.isEmpty()) return current
+  return (listOf(trimmed) + current.filterNot { it == trimmed }).take(maxEntries)
+}
+
+internal fun decodeRecentUrls(raw: String?): List<String> {
+  if (raw.isNullOrBlank()) return emptyList()
+  return runCatching {
+    (WireJson.parseToJsonElement(raw) as? JsonArray)?.stringList().orEmpty()
+  }.getOrElse { emptyList() }
+}
+
+internal fun encodeRecentUrls(urls: List<String>): String =
+  buildJsonArray { urls.forEach { add(JsonPrimitive(it)) } }.toString()
 
 private val Context.kepikSettingsDataStore: DataStore<Preferences> by
   preferencesDataStore(name = "kepik_settings")
@@ -68,6 +100,8 @@ class SettingsStore(context: Context) {
           themeMode = ThemeMode.fromWire(preferences[Keys.ThemeMode]),
           seedColor = preferences[Keys.SeedColor] ?: DEFAULT_SEED_COLOR,
           notifications = preferences[Keys.Notifications] ?: true,
+          pinnedSessions = preferences[Keys.PinnedSessions] ?: emptySet(),
+          recentUrls = decodeRecentUrls(preferences[Keys.RecentUrls]),
         )
       }
 
@@ -80,6 +114,8 @@ class SettingsStore(context: Context) {
     themeMode: ThemeMode? = null,
     seedColor: Long? = null,
     notifications: Boolean? = null,
+    pinnedSessions: Set<String>? = null,
+    recentUrls: List<String>? = null,
   ) {
     dataStore.edit { preferences ->
       if (serverUrl != null) {
@@ -88,6 +124,26 @@ class SettingsStore(context: Context) {
       if (themeMode != null) preferences[Keys.ThemeMode] = themeMode.wire
       if (seedColor != null) preferences[Keys.SeedColor] = seedColor
       if (notifications != null) preferences[Keys.Notifications] = notifications
+      if (pinnedSessions != null) preferences[Keys.PinnedSessions] = pinnedSessions
+      if (recentUrls != null) {
+        preferences[Keys.RecentUrls] = encodeRecentUrls(recentUrls.take(MAX_RECENT_URLS))
+      }
+    }
+  }
+
+  /** Toggles [sessionId] in the persisted set of pinned sessions. */
+  suspend fun togglePinnedSession(sessionId: String) {
+    dataStore.edit { preferences ->
+      val current = preferences[Keys.PinnedSessions] ?: emptySet()
+      preferences[Keys.PinnedSessions] = togglePinnedInSet(current, sessionId)
+    }
+  }
+
+  /** Records [url] at the front of the recent daemon URL list (bounded to 5). */
+  suspend fun recordRecentUrl(url: String) {
+    dataStore.edit { preferences ->
+      val current = decodeRecentUrls(preferences[Keys.RecentUrls])
+      preferences[Keys.RecentUrls] = encodeRecentUrls(recordRecentUrlInList(current, url))
     }
   }
 
@@ -101,5 +157,11 @@ class SettingsStore(context: Context) {
     val ThemeMode = stringPreferencesKey("theme_mode")
     val SeedColor = longPreferencesKey("seed_color")
     val Notifications = booleanPreferencesKey("notifications")
+    val PinnedSessions = stringSetPreferencesKey("pinned_sessions")
+    val RecentUrls = stringPreferencesKey("recent_urls")
+  }
+
+  companion object {
+    const val MAX_RECENT_URLS: Int = 5
   }
 }

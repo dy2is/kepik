@@ -33,24 +33,76 @@ fun projectName(cwd: String): String {
 }
 
 /**
- * Groups sessions by `cwd`, newest activity first inside each group and between groups.
- * The full path stays on [ProjectGroup.cwd] so the UI can show it as the subtitle.
+ * Groups sessions by `cwd`, pinned sessions first and newest activity first inside each
+ * group and between groups. The full path stays on [ProjectGroup.cwd] so the UI can show it
+ * as the subtitle.
  */
-fun groupSessionsByProject(sessions: List<SessionSummary>): List<ProjectGroup> =
-    sessions
+fun groupSessionsByProject(
+    sessions: List<SessionSummary>,
+    pinnedIds: Set<String> = emptySet(),
+): List<ProjectGroup> {
+    val itemComparator =
+        compareByDescending<SessionSummary> { it.sessionId in pinnedIds }
+            .then(sessionRecencyComparator)
+    return sessions
         .groupBy { it.cwd }
         .map { (cwd, group) ->
             ProjectGroup(
                 project = projectName(cwd),
                 cwd = cwd,
-                sessions = group.sortedWith(sessionRecencyComparator),
+                sessions = group.sortedWith(itemComparator),
             )
         }
         .sortedWith(
-            compareByDescending<ProjectGroup> { it.latestEventN }
+            compareByDescending<ProjectGroup> { group ->
+                group.sessions.any { it.sessionId in pinnedIds }
+            }
+                .thenByDescending { it.latestEventN }
                 .thenBy { it.project.lowercase() }
                 .thenBy { it.cwd },
         )
+}
+
+/** Sorts [sessions] with pinned items first, preserving recency within each bucket. */
+fun sortWithPinnedFirst(
+    sessions: List<SessionSummary>,
+    pinnedIds: Set<String>,
+): List<SessionSummary> =
+    sessions.sortedWith(
+        compareByDescending<SessionSummary> { it.sessionId in pinnedIds }
+            .then(sessionRecencyComparator),
+    )
+
+/** Distinct non-blank project `cwd`s sorted by most recent session activity. */
+fun knownProjects(sessions: List<SessionSummary>): List<String> =
+    sessions
+        .filter { it.cwd.isNotBlank() }
+        .groupBy { it.cwd }
+        .entries
+        .sortedWith(
+            compareByDescending<Map.Entry<String, List<SessionSummary>>> { entry ->
+                entry.value.maxOfOrNull { it.lastEventN } ?: 0L
+            }
+                .thenBy { projectName(it.key).lowercase() }
+                .thenBy { it.key },
+        )
+        .map { it.key }
+
+/** Applies optional project `cwd` filter, `runningOnly` filter, and search query together. */
+fun applySessionFilters(
+    sessions: List<SessionSummary>,
+    query: String = "",
+    projectCwd: String? = null,
+    runningOnly: Boolean = false,
+): List<SessionSummary> {
+    val byProject =
+        if (projectCwd.isNullOrBlank()) sessions
+        else sessions.filter { it.cwd == projectCwd }
+    val byRunning =
+        if (!runningOnly) byProject
+        else byProject.filter { it.running }
+    return filterSessions(byRunning, query)
+}
 
 /** Newest activity first; the title breaks ties so the order is stable. */
 val sessionRecencyComparator: Comparator<SessionSummary> =

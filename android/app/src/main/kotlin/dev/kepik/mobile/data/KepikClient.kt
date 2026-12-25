@@ -37,6 +37,9 @@ interface KepikApi {
   /** Connection lifecycle, safe to collect from the UI. */
   val state: StateFlow<ConnectionState>
 
+  /** Most recent round-trip latency measured by [ping], in milliseconds. */
+  val latencyMs: StateFlow<Long?>
+
   /**
    * Every server frame carrying an `event` field. Replay is 0: the attach
    * snapshot owns history, this flow owns live frames only. The UI dedupes by
@@ -54,11 +57,17 @@ interface KepikApi {
 
   suspend fun sessions(): List<SessionSummary>
 
+  suspend fun createSession(cwd: String, model: String? = null): SessionSummary
+
   suspend fun attach(sessionId: String, sinceEventN: Long? = null): SessionSnapshot
 
   suspend fun history(sessionId: String, start: Long? = null, limit: Int? = null): JsonObject
 
   suspend fun queue(sessionId: String, text: String)
+
+  suspend fun queueEdit(sessionId: String, qid: String, text: String)
+
+  suspend fun queueCancel(sessionId: String, qid: String)
 
   suspend fun interrupt(sessionId: String)
 
@@ -66,11 +75,25 @@ interface KepikApi {
 
   suspend fun answer(sessionId: String, gateId: String, answer: String)
 
+  suspend fun dismissAsk(sessionId: String, gateId: String)
+
   suspend fun setModel(sessionId: String, model: String)
 
   suspend fun ping(): JsonObject
 
   suspend fun models(sessionId: String): JsonObject
+
+  suspend fun modelsCatalog(sessionId: String): ModelsCatalog
+
+  suspend fun reasoning(sessionId: String, effort: String? = null): ReasoningState
+
+  suspend fun permissions(sessionId: String, mode: String? = null): PermissionsState
+
+  suspend fun forkAtTurn(sessionId: String, turnId: String, boundary: String = "after"): SessionSummary
+
+  suspend fun editTurn(sessionId: String, turnId: String, text: String, latestTurnId: String? = null)
+
+  suspend fun overrideRefusal(sessionId: String, turnId: String? = null)
 
   /** Read-only PC theme projection: `{accent, dark, color_style, source}`. */
   suspend fun theme(): JsonObject
@@ -125,6 +148,9 @@ class KepikClient(
 
   private val mutableState = MutableStateFlow(ConnectionState.Idle)
   override val state: StateFlow<ConnectionState> = mutableState.asStateFlow()
+
+  private val mutableLatencyMs = MutableStateFlow<Long?>(null)
+  override val latencyMs: StateFlow<Long?> = mutableLatencyMs.asStateFlow()
 
   private val mutableEvents =
     MutableSharedFlow<WireEvent>(
@@ -235,6 +261,7 @@ class KepikClient(
       closing?.close(CLOSE_NORMAL, "client disconnect")
     }
     failPending(KepikException(CODE_DISCONNECTED, "Disconnected from the Kepik daemon"))
+    mutableLatencyMs.value = null
     mutableState.value = ConnectionState.Idle
   }
 
@@ -243,6 +270,16 @@ class KepikClient(
   override suspend fun sessions(): List<SessionSummary> {
     val result = request(METHOD_SESSIONS)
     return parseSessionList(result["sessions"] ?: result["items"])
+  }
+
+  override suspend fun createSession(cwd: String, model: String?): SessionSummary {
+    val params = buildJsonObject {
+      put("cwd", cwd)
+      if (!model.isNullOrBlank()) put("model", model)
+    }
+    val result = request(METHOD_NEW, params)
+    return parseSessionSummary(result["session"] ?: result)
+      ?: throw KepikException(CODE_PROTOCOL, "Daemon returned an invalid session from $METHOD_NEW")
   }
 
   override suspend fun attach(sessionId: String, sinceEventN: Long?): SessionSnapshot {
@@ -264,6 +301,27 @@ class KepikClient(
 
   override suspend fun queue(sessionId: String, text: String) {
     request(METHOD_QUEUE, buildJsonObject { put("session_id", sessionId); put("text", text) })
+  }
+
+  override suspend fun queueEdit(sessionId: String, qid: String, text: String) {
+    request(
+      METHOD_QUEUE_EDIT,
+      buildJsonObject {
+        put("session_id", sessionId)
+        put("qid", qid)
+        put("text", text)
+      },
+    )
+  }
+
+  override suspend fun queueCancel(sessionId: String, qid: String) {
+    request(
+      METHOD_QUEUE_CANCEL,
+      buildJsonObject {
+        put("session_id", sessionId)
+        put("qid", qid)
+      },
+    )
   }
 
   override suspend fun interrupt(sessionId: String) {
@@ -292,14 +350,95 @@ class KepikClient(
     )
   }
 
+  override suspend fun dismissAsk(sessionId: String, gateId: String) {
+    request(
+      METHOD_ANSWER,
+      buildJsonObject {
+        put("session_id", sessionId)
+        put("gate_id", gateId)
+        put("decision", ApprovalDecision.DENY)
+      },
+    )
+  }
+
   override suspend fun setModel(sessionId: String, model: String) {
     request(METHOD_MODEL, buildJsonObject { put("session_id", sessionId); put("model", model) })
   }
 
-  override suspend fun ping(): JsonObject = request(METHOD_PING)
+  override suspend fun ping(): JsonObject {
+    val startNanos = System.nanoTime()
+    val result = request(METHOD_PING)
+    val elapsedMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
+    mutableLatencyMs.value = elapsedMs
+    return result
+  }
 
   override suspend fun models(sessionId: String): JsonObject =
     request(METHOD_MODELS, buildJsonObject { put("session_id", sessionId) })
+
+  override suspend fun modelsCatalog(sessionId: String): ModelsCatalog {
+    val result = models(sessionId)
+    return parseModelsCatalog(result)
+  }
+
+  override suspend fun reasoning(sessionId: String, effort: String?): ReasoningState {
+    val params = buildJsonObject {
+      put("session_id", sessionId)
+      if (effort != null) put("effort", effort)
+    }
+    return parseReasoningState(request(METHOD_REASONING, params)) ?: ReasoningState()
+  }
+
+  override suspend fun permissions(sessionId: String, mode: String?): PermissionsState {
+    val params = buildJsonObject {
+      put("session_id", sessionId)
+      if (mode != null) put("mode", mode)
+    }
+    return parsePermissionsState(request(METHOD_PERMISSIONS, params)) ?: PermissionsState()
+  }
+
+  override suspend fun forkAtTurn(
+    sessionId: String,
+    turnId: String,
+    boundary: String,
+  ): SessionSummary {
+    val result =
+      request(
+        METHOD_FORK_AT_TURN,
+        buildJsonObject {
+          put("session_id", sessionId)
+          put("turn_id", turnId)
+          put("boundary", boundary)
+        },
+      )
+    return parseSessionSummary(result["session"] ?: result)
+      ?: throw KepikException(CODE_PROTOCOL, "Daemon returned an invalid session from $METHOD_FORK_AT_TURN")
+  }
+
+  override suspend fun editTurn(
+    sessionId: String,
+    turnId: String,
+    text: String,
+    latestTurnId: String?,
+  ) {
+    request(
+      METHOD_EDIT_TURN,
+      buildJsonObject {
+        put("session_id", sessionId)
+        put("turn_id", turnId)
+        put("latest_turn_id", latestTurnId ?: turnId)
+        put("text", text)
+      },
+    )
+  }
+
+  override suspend fun overrideRefusal(sessionId: String, turnId: String?) {
+    val params = buildJsonObject {
+      put("session_id", sessionId)
+      if (!turnId.isNullOrBlank()) put("turn_id", turnId)
+    }
+    request(METHOD_OVERRIDE_REFUSAL, params)
+  }
 
   override suspend fun theme(): JsonObject = request(METHOD_THEME)
 
@@ -502,15 +641,23 @@ class KepikClient(
     private const val LOG_FRAME_LIMIT = 200
     private const val METHOD_VERSION = "version"
     private const val METHOD_SESSIONS = "sessions"
+    private const val METHOD_NEW = "new"
     private const val METHOD_ATTACH = "attach"
     private const val METHOD_HISTORY = "history"
     private const val METHOD_QUEUE = "queue"
+    private const val METHOD_QUEUE_EDIT = "queue_edit"
+    private const val METHOD_QUEUE_CANCEL = "queue_cancel"
     private const val METHOD_INTERRUPT = "interrupt"
     private const val METHOD_APPROVE = "approve"
     private const val METHOD_ANSWER = "answer"
     private const val METHOD_MODEL = "model"
     private const val METHOD_PING = "ping"
     private const val METHOD_MODELS = "models"
+    private const val METHOD_REASONING = "reasoning"
+    private const val METHOD_PERMISSIONS = "permissions"
+    private const val METHOD_FORK_AT_TURN = "fork_at_turn"
+    private const val METHOD_EDIT_TURN = "edit_turn"
+    private const val METHOD_OVERRIDE_REFUSAL = "override_refusal"
     private const val METHOD_THEME = "theme"
     const val CODE_NOT_CONNECTED: String = "not_connected"
     const val CODE_TRANSPORT: String = "transport"

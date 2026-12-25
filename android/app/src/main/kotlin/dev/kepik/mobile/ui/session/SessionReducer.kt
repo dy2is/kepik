@@ -1,9 +1,22 @@
 package dev.kepik.mobile.ui.session
 
+import dev.kepik.mobile.data.ContextUsageState
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.PendingGate
+import dev.kepik.mobile.data.PermissionsState
+import dev.kepik.mobile.data.PlanState
+import dev.kepik.mobile.data.QueueItem
+import dev.kepik.mobile.data.ReasoningState
 import dev.kepik.mobile.data.SessionSnapshot
+import dev.kepik.mobile.data.SubagentItem
 import dev.kepik.mobile.data.WireEvent
+import dev.kepik.mobile.data.parseContextUsageState
+import dev.kepik.mobile.data.parsePermissionsState
+import dev.kepik.mobile.data.parsePlanSteps
+import dev.kepik.mobile.data.parseQueueItem
+import dev.kepik.mobile.data.parseQueueList
+import dev.kepik.mobile.data.parseReasoningState
+import dev.kepik.mobile.data.parseWorkingNotes
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -16,9 +29,14 @@ import kotlinx.serialization.json.JsonPrimitive
  * the composer can answer with the exact daemon identity.
  */
 sealed interface TranscriptItem {
-  data class User(val id: String, val text: String) : TranscriptItem
+  data class User(val id: String, val text: String, val turnId: String? = null) : TranscriptItem
 
-  data class Assistant(val id: String, val text: String, val streaming: Boolean) : TranscriptItem
+  data class Assistant(
+    val id: String,
+    val text: String,
+    val streaming: Boolean,
+    val turnId: String? = null,
+  ) : TranscriptItem
 
   data class Thinking(val id: String, val text: String) : TranscriptItem
 
@@ -34,6 +52,55 @@ sealed interface TranscriptItem {
   data class Gate(val gate: PendingGate) : TranscriptItem
 
   data class Notice(val id: String, val text: String, val error: Boolean) : TranscriptItem
+}
+
+/**
+ * UI-oriented projection of [TranscriptItem]s that collapses runs of `>= 2`
+ * consecutive settled tool calls into an expandable [ToolBurst] while keeping
+ * active/running tools visible as [Single] rows.
+ */
+sealed interface TranscriptEntry {
+  data class Single(val item: TranscriptItem) : TranscriptEntry
+
+  data class ToolBurst(val id: String, val tools: List<TranscriptItem.Tool>) : TranscriptEntry
+
+  val stableId: String
+    get() =
+      when (this) {
+        is Single -> item.stableId()
+        is ToolBurst -> id
+      }
+}
+
+fun groupTranscriptEntries(items: List<TranscriptItem>): List<TranscriptEntry> {
+  if (items.isEmpty()) return emptyList()
+  val entries = mutableListOf<TranscriptEntry>()
+  val settledRun = mutableListOf<TranscriptItem.Tool>()
+
+  fun flushRun() {
+    if (settledRun.isEmpty()) return
+    if (settledRun.size >= 2) {
+      entries +=
+        TranscriptEntry.ToolBurst(
+          id = "burst:${settledRun.first().id}",
+          tools = settledRun.toList(),
+        )
+    } else {
+      entries += TranscriptEntry.Single(settledRun.first())
+    }
+    settledRun.clear()
+  }
+
+  for (item in items) {
+    if (item is TranscriptItem.Tool && classifyToolStatus(item.status) != ToolOutcome.Running) {
+      settledRun += item
+    } else {
+      flushRun()
+      entries += TranscriptEntry.Single(item)
+    }
+  }
+  flushRun()
+  return entries
 }
 
 /** Stable key for LazyColumn and local UI state. */
@@ -140,6 +207,13 @@ data class SessionTranscript(
   val syntheticSeq: Long = 0,
   val turnStartEventN: Long? = null,
   val turnTerminal: Boolean = false,
+  val plan: PlanState = PlanState(),
+  val reasoning: ReasoningState? = null,
+  val permissions: PermissionsState? = null,
+  val context: ContextUsageState? = null,
+  val queuedItems: List<QueueItem> = emptyList(),
+  val subagents: List<SubagentItem> = emptyList(),
+  val latestTurnId: String? = null,
 ) {
   val streaming: Boolean
     get() = (items.lastOrNull() as? TranscriptItem.Assistant)?.streaming == true
@@ -168,6 +242,7 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
 
   /** Replay, then live tail, then reconcile the authoritative pending gates. */
   fun applySnapshot(state: SessionTranscript, snapshot: SessionSnapshot): SessionTranscript {
+    val activeQueue = activeQueueItems(snapshot.queue)
     var next =
       state.copy(
         running = snapshot.session.running,
@@ -176,6 +251,12 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         title = snapshot.session.title.ifBlank { state.title },
         lastEventN =
           maxOf(state.lastEventN ?: 0L, snapshot.session.lastEventN).takeIf { it > 0L },
+        plan = snapshot.plan,
+        reasoning = snapshot.reasoning ?: state.reasoning,
+        permissions = snapshot.permissions ?: state.permissions,
+        context = snapshot.context ?: state.context,
+        queuedItems = activeQueue,
+        queuedCount = activeQueue.size,
       )
     next = applyAll(next, snapshot.replay)
     next = applyAll(next, snapshot.liveTail)
@@ -224,6 +305,7 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         firstJournalN =
           event.journalN?.let { n -> minOf(state.firstJournalN ?: n, n) }
             ?: state.firstJournalN,
+        latestTurnId = event.turnId?.takeIf { it.isNotBlank() } ?: state.latestTurnId,
       )
 
     next =
@@ -242,8 +324,18 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         "phase" -> applyPhase(next, event, identity)
         "error" -> applyError(next, event, identity)
         "meta" -> applyMeta(next, event)
+        "todo" -> applyTodo(next, event)
         "note" -> applyNote(next, event, identity)
         "compact" -> applyCompact(next, event, identity)
+        "reasoning" ->
+          parseReasoningState(event.payload)?.let { next.copy(reasoning = it) } ?: next
+        "permissions" ->
+          parsePermissionsState(event.payload)?.let { next.copy(permissions = it) } ?: next
+        "provider_done", "provider_request" ->
+          parseContextUsageState(event.payload)?.let { next.copy(context = it) } ?: next
+        "subagent_spawn" -> applySubagentSpawn(next, event)
+        "subagent_progress" -> applySubagentProgress(next, event)
+        "subagent_finish", "subagent_terminal" -> applySubagentFinish(next, event)
         "queue_state",
         "queue_added",
         "queue_updated",
@@ -303,11 +395,13 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
   ): SessionTranscript {
     val text = event.text ?: return state
     if (identity != null) {
-      return state.copy(items = state.items + TranscriptItem.User("user:$identity", text))
+      return state.copy(
+        items = state.items + TranscriptItem.User("user:$identity", text, turnId = event.turnId)
+      )
     }
     val (generated, sequence) = synthetic(state)
     return state.copy(
-      items = state.items + TranscriptItem.User("user:$generated", text),
+      items = state.items + TranscriptItem.User("user:$generated", text, turnId = event.turnId),
       syntheticSeq = sequence,
     )
   }
@@ -325,13 +419,18 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
     if (index >= 0) {
       val existing = state.items[index] as TranscriptItem.Assistant
       val items = state.items.toMutableList()
-      items[index] = existing.copy(text = existing.text + delta, streaming = true)
+      items[index] =
+        existing.copy(
+          text = existing.text + delta,
+          streaming = true,
+          turnId = event.turnId ?: existing.turnId,
+        )
       return state.copy(items = items, running = true)
     }
     val (generated, sequence) = synthetic(state)
     val id = currentId ?: "assistant:${identity ?: generated}"
     return state.copy(
-      items = state.items + TranscriptItem.Assistant(id, delta, streaming = true),
+      items = state.items + TranscriptItem.Assistant(id, delta, streaming = true, turnId = event.turnId),
       assistantId = id,
       sealedAssistantId = null,
       running = true,
@@ -367,7 +466,12 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
     if (index >= 0) {
       val existing = state.items[index] as TranscriptItem.Assistant
       val items = state.items.toMutableList()
-      items[index] = existing.copy(text = text, streaming = false)
+      items[index] =
+        existing.copy(
+          text = text,
+          streaming = false,
+          turnId = event.turnId ?: existing.turnId,
+        )
       return state.copy(
         items = items,
         assistantId = targetId ?: existing.id,
@@ -377,7 +481,7 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
     val (generated, sequence) = synthetic(state)
     val id = currentId ?: "assistant:${identity ?: generated}"
     return state.copy(
-      items = state.items + TranscriptItem.Assistant(id, text, streaming = false),
+      items = state.items + TranscriptItem.Assistant(id, text, streaming = false, turnId = event.turnId),
       assistantId = id,
       sealedAssistantId = null,
       syntheticSeq = sequence,
@@ -425,7 +529,7 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
       )
     }
     val name = event.toolName?.takeIf { it.isNotBlank() } ?: "tool"
-    val target = (event.payload["arguments"] as? JsonObject)?.str("path")
+    val target = extractToolTarget(name, event.payload)
     val existingIndex = state.items.indexOfLast { it is TranscriptItem.Tool && it.callId == callId }
     // A tool call seals streaming prose so post-tool text opens a new bubble
     // below the card instead of appending above it. The sealed bubble stays
@@ -567,6 +671,8 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
           event.payload.str("preview", "diff")?.takeIf { it.isNotBlank() },
         options = options,
         multiple = event.payload.bool("multiple") ?: false,
+        scopeKey = event.payload.str("scope_key"),
+        scopeLabel = event.payload.str("scope_label"),
       )
     return upsertGate(next, gate)
   }
@@ -608,13 +714,15 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
 
   private fun applyTurnEnd(state: SessionTranscript, event: WireEvent): SessionTranscript {
     val interrupted =
-      sealStreaming(state).items.map { item ->
-        if (item is TranscriptItem.Tool && classifyToolStatus(item.status) == ToolOutcome.Running) {
-          item.copy(status = "interrupted before receipt")
-        } else {
-          item
+      sealStreaming(state).items
+        .filterNot { it is TranscriptItem.Gate }
+        .map { item ->
+          if (item is TranscriptItem.Tool && classifyToolStatus(item.status) == ToolOutcome.Running) {
+            item.copy(status = "interrupted before receipt")
+          } else {
+            item
+          }
         }
-      }
     return state.copy(
       items = interrupted,
       running = false,
@@ -680,14 +788,29 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
     return state.copy(model = model ?: state.model, cwd = cwd ?: state.cwd)
   }
 
+  private fun applyTodo(state: SessionTranscript, event: WireEvent): SessionTranscript {
+    val stepsElement = event.payload["items"] ?: event.payload["steps"]
+    val notesElement = event.payload["notes"] ?: event.payload["working_notes"]
+    val updatedSteps =
+      if (stepsElement is JsonArray) parsePlanSteps(stepsElement) else state.plan.steps
+    val updatedNotes =
+      if (notesElement is JsonArray) parseWorkingNotes(notesElement) else state.plan.notes
+    return state.copy(plan = state.plan.copy(steps = updatedSteps, notes = updatedNotes))
+  }
+
   private fun applyNote(
     state: SessionTranscript,
     event: WireEvent,
     identity: String?,
   ): SessionTranscript {
-    val text = event.text?.takeIf { it.isNotBlank() } ?: return state
+    val itemsElement = event.payload["items"]
+    var next = state
+    if (itemsElement is JsonArray) {
+      next = next.copy(plan = next.plan.copy(notes = parseWorkingNotes(itemsElement)))
+    }
+    val text = event.text?.takeIf { it.isNotBlank() } ?: return next
     return syntheticNotice(
-      state,
+      next,
       identity = identity,
       prefix = "note",
       text = text.take(NOTE_TEXT_MAX),
@@ -712,9 +835,88 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
   }
 
   private fun applyQueue(state: SessionTranscript, event: WireEvent): SessionTranscript {
-    val queue = event.payload["queue"] as? JsonArray ?: return state
-    return state.copy(queuedCount = queue.size)
+    val queueArray = event.payload["queue"] as? JsonArray
+    if (queueArray != null) {
+      val items = activeQueueItems(parseQueueList(queueArray))
+      return state.copy(queuedItems = items, queuedCount = items.size)
+    }
+    val qid = event.payload.str("qid") ?: return state
+    val updated =
+      when (event.event) {
+        "queue_cancelled",
+        "queue_injected" -> state.queuedItems.filterNot { it.qid == qid }
+        "queue_added",
+        "queue_updated" -> {
+          val item = parseQueueItem(event.payload["item"]) ?: return state
+          val list = state.queuedItems.toMutableList()
+          val idx = list.indexOfFirst { it.qid == item.qid }
+          if (idx >= 0) list[idx] = item else list += item
+          activeQueueItems(list)
+        }
+        else -> state.queuedItems
+      }
+    return state.copy(queuedItems = updated, queuedCount = updated.size)
   }
+
+  private fun applySubagentSpawn(state: SessionTranscript, event: WireEvent): SessionTranscript {
+    val handle = event.payload.str("handle")?.takeIf { it.isNotBlank() } ?: return state
+    val role = event.payload.str("role", "name")?.takeIf { it.isNotBlank() }
+    val status = event.payload.str("status")?.takeIf { it.isNotBlank() } ?: "running"
+    val summary = event.payload.str("summary", "task", "objective")?.takeIf { it.isNotBlank() }
+    return upsertSubagent(state, SubagentItem(handle = handle, role = role, status = status, summary = summary))
+  }
+
+  private fun applySubagentProgress(state: SessionTranscript, event: WireEvent): SessionTranscript {
+    val handle = event.payload.str("handle")?.takeIf { it.isNotBlank() } ?: return state
+    val existing = state.subagents.firstOrNull { it.handle == handle }
+    val status = event.payload.str("status")?.takeIf { it.isNotBlank() } ?: existing?.status ?: "running"
+    val activeTool = event.payload.str("active_tool")?.takeIf { it.isNotBlank() }
+    val summary =
+      event.payload.str("summary")?.takeIf { it.isNotBlank() }
+        ?: activeTool?.let { "Running $it" }
+        ?: existing?.summary
+    return upsertSubagent(
+      state,
+      SubagentItem(
+        handle = handle,
+        role = existing?.role ?: event.payload.str("role", "name"),
+        status = status,
+        summary = summary,
+      ),
+    )
+  }
+
+  private fun applySubagentFinish(state: SessionTranscript, event: WireEvent): SessionTranscript {
+    val handle = event.payload.str("handle")?.takeIf { it.isNotBlank() } ?: return state
+    val existing = state.subagents.firstOrNull { it.handle == handle }
+    val status = event.payload.str("status")?.takeIf { it.isNotBlank() } ?: "done"
+    val summary =
+      event.payload.str("error", "reason", "summary")?.takeIf { it.isNotBlank() }
+        ?: existing?.summary
+    return upsertSubagent(
+      state,
+      SubagentItem(
+        handle = handle,
+        role = existing?.role ?: event.payload.str("role", "name"),
+        status = status,
+        summary = summary,
+      ),
+    )
+  }
+
+  private fun upsertSubagent(state: SessionTranscript, item: SubagentItem): SessionTranscript {
+    val list = state.subagents.toMutableList()
+    val index = list.indexOfFirst { it.handle == item.handle }
+    if (index >= 0) {
+      list[index] = item
+    } else {
+      list += item
+    }
+    return state.copy(subagents = list)
+  }
+
+  private fun activeQueueItems(items: List<QueueItem>): List<QueueItem> =
+    items.filter { it.state !in TERMINAL_QUEUE_STATES }
 
   // -------------------------------------------------------------------------
   // Helpers
@@ -838,6 +1040,8 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         "result",
       )
 
+    private val TERMINAL_QUEUE_STATES = setOf("cancelled", "canceled", "injected", "expired")
+
     /**
      * Engine frames the session screen intentionally absorbs: they carry
      * bookkeeping (provider attempts, usage, sub-agent telemetry, deep-think
@@ -846,8 +1050,6 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
      */
     private val SILENT_KINDS =
       setOf(
-        "provider_request",
-        "provider_done",
         "provider_retry",
         "provider_error",
         "provider_cancelled",
@@ -857,16 +1059,11 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         "retry",
         "effect_started",
         "budget",
-        "permissions",
         "review",
-        "todo",
-        "subagent_spawn",
-        "subagent_progress",
         "subagent_steer",
         "subagent_report",
         "subagent_lease_released",
-        "subagent_finish",
-        "subagent_terminal",
+        "subagent_message",
         "dt_route",
         "dt_phase",
         "dt_candidate",
@@ -882,6 +1079,45 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         "dt_revise",
       )
   }
+}
+
+internal fun extractToolTarget(name: String, payload: JsonObject): String? {
+  val args = payload["arguments"] as? JsonObject
+  val normalized = name.trim().lowercase()
+  return when (normalized) {
+    "exec",
+    "bash",
+    "shell",
+    "run_command" -> args?.str("cmd", "command") ?: payload.str("cmd", "command")
+    "grep",
+    "glob",
+    "search",
+    "find" -> args?.str("pattern", "query", "path") ?: payload.str("pattern", "query", "path")
+    "read",
+    "write",
+    "edit",
+    "patch",
+    "list_dir" -> args?.str("path") ?: payload.str("path")
+    "mcp_call" -> {
+      val server = args?.str("server")?.takeIf { it.isNotBlank() }
+      val tool = args?.str("tool", "name")?.takeIf { it.isNotBlank() }
+      when {
+        server != null && tool != null -> "$server/$tool"
+        tool != null -> tool
+        server != null -> server
+        else -> null
+      }
+    }
+    "mcp_search" -> args?.str("query") ?: payload.str("query")
+    "load_skill" -> args?.str("name", "skill") ?: payload.str("name", "skill")
+    "update_plan" -> {
+      val steps =
+        (args?.get("steps") ?: args?.get("items") ?: payload["steps"] ?: payload["items"])
+          as? JsonArray
+      steps?.let { "${it.size} ${if (it.size == 1) "step" else "steps"}" }
+    }
+    else -> args?.str("path", "cmd", "command", "pattern", "query", "name", "url")
+  }?.takeIf { it.isNotBlank() }
 }
 
 // ---------------------------------------------------------------------------

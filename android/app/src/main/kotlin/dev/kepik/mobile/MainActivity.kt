@@ -2,6 +2,7 @@ package dev.kepik.mobile
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -24,16 +25,16 @@ import dev.kepik.mobile.data.AppSettings
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikClient
 import dev.kepik.mobile.data.SettingsStore
-import dev.kepik.mobile.data.ThemeMode
+import dev.kepik.mobile.data.ThemeMode as SettingsThemeMode
+import dev.kepik.mobile.service.TurnNotifier
 import dev.kepik.mobile.ui.sessions.PC_SYSTEM_SEED
 import dev.kepik.mobile.ui.sessions.extractConnectionError
 import dev.kepik.mobile.ui.sessions.isPcDynamic
 import dev.kepik.mobile.ui.theme.KepikAccent
 import dev.kepik.mobile.ui.theme.KepikFallbackSeed
 import dev.kepik.mobile.ui.theme.KepikTheme
-import dev.kepik.mobile.service.TurnNotifier
+import dev.kepik.mobile.ui.theme.ThemeMode as UiThemeMode
 import dev.kepik.mobile.ui.theme.enableKepikEdgeToEdge
-import dev.kepik.mobile.ui.theme.seedColorScheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,10 +46,15 @@ import kotlinx.coroutines.launch
 private const val NOTIFICATION_PERMISSION_REQUEST = 4102
 
 class MainActivity : ComponentActivity() {
+  private val pendingSessionId = MutableStateFlow<String?>(null)
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableKepikEdgeToEdge()
     val app = KepikApp.init(applicationContext)
+    if (savedInstanceState == null) {
+      pendingSessionId.value = extractNotificationSessionId(intent)
+    }
     if (
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
@@ -62,6 +68,7 @@ class MainActivity : ComponentActivity() {
 
     setContent {
       val settings by app.settings.collectAsStateWithLifecycle(initialValue = null)
+      val deepLinkSessionId by pendingSessionId.collectAsStateWithLifecycle()
       val current = settings
       if (current == null) {
         KepikTheme {
@@ -69,19 +76,35 @@ class MainActivity : ComponentActivity() {
         }
       } else {
         AppTheme(current) {
-          KepikRoot(app = app, settings = current)
+          KepikRoot(
+            app = app,
+            settings = current,
+            pendingSessionId = deepLinkSessionId,
+            onConsumePendingSession = { pendingSessionId.value = null },
+          )
         }
       }
     }
   }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    extractNotificationSessionId(intent)?.let { sessionId ->
+      pendingSessionId.value = sessionId
+    }
+  }
+
+  private fun extractNotificationSessionId(intent: Intent?): String? =
+    intent?.getStringExtra(TurnNotifier.EXTRA_SESSION_ID)?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 @Composable
 private fun AppTheme(settings: AppSettings, content: @Composable () -> Unit) {
   val darkTheme = isSystemInDarkTheme()
   val dynamic =
-    settings.themeMode == ThemeMode.Dynamic ||
-      (settings.themeMode == ThemeMode.Pc && isPcDynamic(settings.seedColor))
+    settings.themeMode == SettingsThemeMode.Dynamic ||
+      (settings.themeMode == SettingsThemeMode.Pc && isPcDynamic(settings.seedColor))
   if (dynamic) {
     KepikTheme(accent = KepikAccent.System, darkTheme = darkTheme, content = content)
   } else {
@@ -89,7 +112,8 @@ private fun AppTheme(settings: AppSettings, content: @Composable () -> Unit) {
       if (settings.seedColor == PC_SYSTEM_SEED) KepikFallbackSeed
       else Color(settings.seedColor)
     KepikTheme(
-      colorScheme = seedColorScheme(seed, darkTheme),
+      mode = UiThemeMode.Seed,
+      seed = seed,
       darkTheme = darkTheme,
       content = content,
     )
@@ -180,10 +204,11 @@ class KepikApp private constructor(context: Context) {
 
   suspend fun saveServerUrl(url: String) {
     settingsStore.update(serverUrl = url)
+    settingsStore.recordRecentUrl(url)
     onboarded = true
   }
 
-  suspend fun setThemeMode(mode: ThemeMode) {
+  suspend fun setThemeMode(mode: SettingsThemeMode) {
     settingsStore.update(themeMode = mode)
   }
 
@@ -192,7 +217,7 @@ class KepikApp private constructor(context: Context) {
   }
 
   suspend fun applyPcTheme(seedColor: Long) {
-    settingsStore.update(themeMode = ThemeMode.Pc, seedColor = seedColor)
+    settingsStore.update(themeMode = SettingsThemeMode.Pc, seedColor = seedColor)
   }
 
   suspend fun setNotifications(enabled: Boolean) {

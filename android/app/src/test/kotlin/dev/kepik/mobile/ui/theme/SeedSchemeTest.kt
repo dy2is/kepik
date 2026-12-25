@@ -109,10 +109,49 @@ class SeedSchemeTest {
 
     private fun assertReadable(tones: Map<ColorRole, Int>, mode: String) {
         assertContrast(tones, ColorRole.OnPrimary, ColorRole.Primary, 4.5, mode)
+        assertContrast(tones, ColorRole.OnSecondary, ColorRole.Secondary, 4.5, mode)
+        assertContrast(tones, ColorRole.OnTertiary, ColorRole.Tertiary, 4.5, mode)
         assertContrast(tones, ColorRole.OnSurface, ColorRole.Surface, 7.0, mode)
         assertContrast(tones, ColorRole.OnSurfaceVariant, ColorRole.Surface, 4.5, mode)
         assertContrast(tones, ColorRole.OnPrimaryContainer, ColorRole.PrimaryContainer, 4.5, mode)
+        assertContrast(tones, ColorRole.OnSecondaryContainer, ColorRole.SecondaryContainer, 4.5, mode)
+        assertContrast(tones, ColorRole.OnTertiaryContainer, ColorRole.TertiaryContainer, 4.5, mode)
         assertContrast(tones, ColorRole.OnError, ColorRole.Error, 4.5, mode)
+    }
+
+    @Test
+    fun expressiveScheme_hasVibrantSecondaryAndTertiary() {
+        KepikAccent.entries.mapNotNull { it.seedArgb }.forEach { seed ->
+            listOf(false, true).forEach { dark ->
+                val tones = kepikTones(seed, dark)
+                val secondary = argbToOklch(tones.getValue(ColorRole.Secondary))
+                val tertiary = argbToOklch(tones.getValue(ColorRole.Tertiary))
+                assertTrue(
+                    "dark=$dark secondary chroma should not be washed out, was ${secondary.chroma}",
+                    secondary.chroma >= 0.045,
+                )
+                assertTrue(
+                    "dark=$dark tertiary chroma should be vibrant, was ${tertiary.chroma}",
+                    tertiary.chroma >= 0.065,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun contrastOnArgb_alwaysExceedsWcagMinimum() {
+        val backgrounds = KepikAccent.entries.mapNotNull { it.seedArgb } + listOf(
+            0xFFFFFFFF.toInt(),
+            0xFF000000.toInt(),
+            0xFFF5E653.toInt(),
+            0xFFB8F3FF.toInt(),
+            0xFF1A1C1E.toInt(),
+        )
+        backgrounds.forEach { bg ->
+            val fg = contrastOnArgb(bg)
+            val ratio = contrastRatio(fg, bg)
+            assertTrue("contrast for 0x${bg.toString(16)} was $ratio, expected >= 4.5", ratio >= 4.5)
+        }
     }
 
     private fun assertContrast(

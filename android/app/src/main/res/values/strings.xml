@@ -1,3 +1,180 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Kepik</string>
+
+    <!-- Common actions & labels -->
+    <string name="action_back">Back</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied</string>
+    <string name="action_copy_code">Copy code</string>
+    <string name="action_copy_diff">Copy diff</string>
+    <string name="action_search">Search</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_more">More actions</string>
+    <string name="state_loading">Loading</string>
+    <string name="code_label">Code</string>
+    <string name="diff_label">Diff</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_overline">Pair with desktop</string>
+    <string name="onboarding_title">Every session, in reach.</string>
+    <string name="onboarding_subtitle">Connect once to follow live turns, review diffs, and answer approvals from your phone.</string>
+    <string name="onboarding_server_url_label">Daemon URL</string>
+    <string name="onboarding_server_url_placeholder">wss://your-machine.your-tailnet.ts.net/</string>
+    <string name="onboarding_connect">Connect</string>
+    <string name="onboarding_connecting">Connecting…</string>
+    <string name="onboarding_use_local">Use local emulator daemon</string>
+    <string name="onboarding_privacy_note">Sessions stay on your machine.</string>
+    <string name="onboarding_connected_title">Paired</string>
+    <string name="onboarding_error_invalid_url">Enter a valid ws:// or wss:// daemon address.</string>
+    <string name="onboarding_error_unreachable">Could not reach the daemon.</string>
+
+    <!-- Sessions -->
+    <string name="sessions_title">Sessions</string>
+    <string name="sessions_search_hint">Search sessions or folders…</string>
+    <string name="sessions_empty_title">No sessions yet</string>
+    <string name="sessions_empty_body">Start a new session or pair with your computer to follow live runs here.</string>
+    <string name="sessions_empty_action">New session</string>
+    <string name="sessions_search_empty_title">No matching sessions</string>
+    <string name="sessions_search_empty_body">Try another keyword or clear the search filter.</string>
+    <string name="sessions_section_active">Active</string>
+    <string name="sessions_section_pinned">Pinned</string>
+    <string name="sessions_section_recent">Recent</string>
+    <string name="sessions_status_running">Running</string>
+    <string name="sessions_status_idle">Idle</string>
+    <string name="sessions_status_waiting">Needs input</string>
+    <string name="sessions_attached_count">%1$d attached</string>
+    <string name="sessions_action_pin">Pin</string>
+    <string name="sessions_action_unpin">Unpin</string>
+    <string name="sessions_action_rename">Rename</string>
+    <string name="sessions_action_delete">Delete</string>
+    <string name="sessions_delete_confirm_title">Delete session?</string>
+    <string name="sessions_delete_confirm_body">This removes the session from your daemon history.</string>
+    <string name="sessions_new_session">New session</string>
+
+    <!-- New Session -->
+    <string name="new_session_title">New session</string>
+    <string name="new_session_directory_label">Working directory</string>
+    <string name="new_session_directory_placeholder">~/projects/app</string>
+    <string name="new_session_prompt_label">Opening prompt</string>
+    <string name="new_session_prompt_placeholder">Describe what Kepik should inspect or build…</string>
+    <string name="new_session_model_label">Model</string>
+    <string name="new_session_permissions_label">Permissions</string>
+    <string name="new_session_create">Start session</string>
+    <string name="new_session_creating">Starting…</string>
+
+    <!-- Session Workspace -->
+    <string name="session_default_title">Session</string>
+    <string name="session_composer_placeholder">Message Kepik…</string>
+    <string name="session_send">Send</string>
+    <string name="session_stop">Stop</string>
+    <string name="session_interrupt">Interrupt</string>
+    <string name="session_load_earlier">Load earlier messages</string>
+    <string name="session_copy_id">Copy session ID</string>
+    <string name="session_copied_id">Session ID copied</string>
+    <string name="session_queued_one">1 message waiting</string>
+    <string name="session_queued_many">%1$d messages waiting</string>
+    <string name="session_chars_one">1 character</string>
+    <string name="session_chars_many">%1$d characters</string>
+    <string name="session_writing">writing</string>
+    <string name="session_disconnected">Disconnected</string>
+    <string name="session_empty_title">Ready when you are</string>
+    <string name="session_empty_body">Ask Kepik to read, edit, or run something in this project.</string>
+    <string name="session_thinking_label">Reasoning</string>
+    <string name="session_tool_running">Running tool</string>
+    <string name="session_tool_done">Completed</string>
+    <string name="session_tool_error">Failed</string>
+    <string name="session_jump_to_bottom">Jump to latest</string>
+
+    <!-- Plan / Todo Card -->
+    <string name="plan_title">Plan</string>
+    <string name="plan_progress">%1$d of %2$d done</string>
+    <string name="plan_step_pending">Pending</string>
+    <string name="plan_step_in_progress">In progress</string>
+    <string name="plan_step_completed">Completed</string>
+    <string name="plan_expand">Show plan steps</string>
+    <string name="plan_collapse">Hide plan steps</string>
+
+    <!-- Model / Reasoning / Permissions Sheet -->
+    <string name="session_options_title">Session controls</string>
+    <string name="session_options_model">Model</string>
+    <string name="session_options_reasoning">Reasoning effort</string>
+    <string name="session_options_permissions">Approval mode</string>
+    <string name="reasoning_low">Low</string>
+    <string name="reasoning_medium">Medium</string>
+    <string name="reasoning_high">High</string>
+    <string name="reasoning_max">Max</string>
+    <string name="permission_ask">Ask each time</string>
+    <string name="permission_auto_edit">Auto-edit files</string>
+    <string name="permission_full_auto">Full auto</string>
+    <string name="permission_read_only">Read-only</string>
+
+    <!-- Gates -->
+    <string name="gate_approval_title">Approval required</string>
+    <string name="gate_ask_title">Kepik needs your input</string>
+    <string name="gate_waiting_subtitle">Waiting for you</string>
+    <string name="gate_approve">Approve</string>
+    <string name="gate_deny">Deny</string>
+    <string name="gate_dismiss">Dismiss</string>
+    <string name="gate_send_answer">Send</string>
+    <string name="gate_other_option">Other</string>
+    <string name="gate_answer_placeholder">Type an answer…</string>
+    <string name="gate_preview_label">Preview</string>
+    <string name="gate_multiple_hint">Select one or more options</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_section_connection">Connection</string>
+    <string name="settings_server_url">Server URL</string>
+    <string name="settings_reconnect">Reconnect</string>
+    <string name="settings_reconnecting">Reconnecting…</string>
+    <string name="settings_disconnect">Disconnect</string>
+    <string name="settings_section_appearance">Appearance</string>
+    <string name="settings_theme_label">Theme</string>
+    <string name="settings_theme_system">System colors</string>
+    <string name="settings_theme_kepik">Kepik colors</string>
+    <string name="settings_theme_pc">Match my PC</string>
+    <string name="settings_theme_system_desc">System follows your wallpaper.</string>
+    <string name="settings_theme_kepik_desc">Kepik uses the accent below.</string>
+    <string name="settings_theme_pc_desc">Mirrors the accent chosen in Kepik on your PC.</string>
+    <string name="settings_reading_pc_theme">Reading your PC theme…</string>
+    <string name="settings_accent_label">Accent</string>
+    <string name="settings_section_notifications">Notifications</string>
+    <string name="settings_notifications_title">Completion notifications</string>
+    <string name="settings_notifications_desc">Tell me when a turn finishes while the app is in the background.</string>
+    <string name="settings_section_server">Server</string>
+    <string name="settings_server_label">Kepik server</string>
+    <string name="settings_version_reading">Reading…</string>
+    <string name="settings_version_unavailable">Version unavailable</string>
+    <string name="settings_version_connect_hint">Connect to read the server version.</string>
+    <string name="settings_footer">Kepik for Android</string>
+
+    <!-- Connection & Diagnostics -->
+    <string name="connection_idle">Idle</string>
+    <string name="connection_connecting">Linking</string>
+    <string name="connection_connected">Live</string>
+    <string name="connection_reconnecting">Retry</string>
+    <string name="connection_failed">Offline</string>
+    <string name="connection_sheet_title">Connection</string>
+    <string name="connection_diagnostics_latency">Latency</string>
+    <string name="connection_diagnostics_endpoint">Endpoint</string>
+    <string name="connection_diagnostics_status">Status</string>
+    <string name="connection_diagnostics_last_error">Last error</string>
+    <string name="connection_diagnostics_check">Run check</string>
+    <string name="connection_error_unreachable">Could not reach the daemon.</string>
+    <string name="connection_error_not_connected">Not connected to the Kepik daemon.</string>
+
+    <!-- Message Actions -->
+    <string name="message_action_copy">Copy message</string>
+    <string name="message_action_quote">Quote in reply</string>
+    <string name="message_action_branch">Branch from here</string>
+    <string name="message_action_regenerate">Regenerate</string>
+    <string name="message_action_delete">Delete message</string>
+    <string name="message_action_view_raw">View raw markdown</string>
+    <string name="message_copied">Message copied</string>
 </resources>

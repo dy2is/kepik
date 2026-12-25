@@ -9,14 +9,18 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
@@ -39,19 +43,23 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.kepik.mobile.R
 import dev.kepik.mobile.ui.theme.KepikMotion
+import dev.kepik.mobile.ui.theme.KepikTextStyles
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * The onboarding hero: one flat `primaryContainer` slab with a 56dp bottom curve, a
- * `secondaryContainer` plane behind the mascot, and the wordmark. No gradients, no ambient
- * drift; the only motion is the mascot's first-frame quill fan.
+ * The onboarding hero: one flat `primaryContainer` slab with a 56dp bottom curve, the
+ * scalloped-star Kepik mascot composition from desktop, and the headline. Zero ambient loops.
  */
 @Composable
 fun KepikHeroSlab(
@@ -67,33 +75,50 @@ fun KepikHeroSlab(
         .height(height)
         .clip(RoundedCornerShape(bottomStart = 56.dp, bottomEnd = 56.dp))
         .background(colors.primaryContainer)
+        .windowInsetsPadding(WindowInsets.statusBars)
   ) {
-    val mascotSize = minOf(180.dp, maxHeight * 0.55f)
-    Box(
+    val mascotSize = minOf(176.dp, maxHeight * 0.50f)
+    Column(
       modifier =
-        Modifier.align(Alignment.Center)
-          .offset(x = (-12).dp, y = (-12).dp)
-          .size(width = mascotSize * 1.22f, height = mascotSize * 0.84f)
-          .clip(RoundedCornerShape(48.dp))
-          .background(colors.secondaryContainer.copy(alpha = 0.4f))
-    )
-    KepikMascot(
-      size = mascotSize,
-      animationsEnabled = animationsEnabled,
-      modifier = Modifier.align(Alignment.Center).padding(bottom = 16.dp),
-    )
-    Text(
-      text = "Kepik",
-      style = MaterialTheme.typography.displaySmall,
-      color = colors.onPrimaryContainer,
-      modifier = Modifier.align(Alignment.BottomStart).padding(start = 24.dp, bottom = 48.dp),
-    )
+        Modifier.fillMaxWidth()
+          .padding(horizontal = 24.dp)
+          .padding(top = 12.dp, bottom = 44.dp),
+      horizontalAlignment = Alignment.Start,
+      verticalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Box(
+        modifier = Modifier.fillMaxWidth().weight(1f),
+        contentAlignment = Alignment.Center,
+      ) {
+        KepikMascot(
+          size = mascotSize,
+          animationsEnabled = animationsEnabled,
+        )
+      }
+      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+          text = stringResource(R.string.onboarding_overline).uppercase(),
+          style = KepikTextStyles.Overline,
+          color = colors.onPrimaryContainer.copy(alpha = 0.78f),
+        )
+        Text(
+          text = stringResource(R.string.app_name),
+          style = MaterialTheme.typography.displaySmall,
+          color = colors.onPrimaryContainer,
+        )
+        Text(
+          text = stringResource(R.string.onboarding_title),
+          style = MaterialTheme.typography.titleMedium,
+          color = colors.onPrimaryContainer.copy(alpha = 0.86f),
+        )
+      }
+    }
   }
 }
 
 /**
- * A dot-and-oval hedgehog, ported from the desktop's composition rather than a stock image.
- * The quills fan once on first frame; after that the drawing is still.
+ * Kepik Desktop's warm multi-tone hedgehog perched in an M3 Expressive 8-lobed scalloped star.
+ * Performs a single expressive entrance spring on first frame with zero infinite idle loops.
  */
 @Composable
 fun KepikMascot(
@@ -102,85 +127,172 @@ fun KepikMascot(
   modifier: Modifier = Modifier,
 ) {
   val colors = MaterialTheme.colorScheme
-  val body = colors.onPrimaryContainer
-  val accent = colors.tertiaryContainer
-  val eye = colors.surface
+  val starTint = colors.tertiaryContainer
+  val footShadow = colors.onTertiaryContainer.copy(alpha = 0.16f)
 
-  var grown by remember { mutableStateOf(!animationsEnabled) }
-  LaunchedEffect(Unit) { grown = true }
+  val brown = Color(0xFF402116)
+  val ember = Color(0xFFD44E14)
+  val mango = Color(0xFFFFAA58)
+  val peach = Color(0xFFFFD8AA)
+  val blush = Color(0xFFFA9775)
+
+  var settled by remember { mutableStateOf(!animationsEnabled) }
+  LaunchedEffect(Unit) { settled = true }
+
+  val starScale by
+    animateFloatAsState(
+      targetValue = if (settled) 1f else 0.86f,
+      animationSpec = KepikMotion.defaultSpatial(),
+      label = "mascot-star-scale",
+    )
   val quillScale by
     animateFloatAsState(
-      targetValue = if (grown) 1f else 0.86f,
-      animationSpec = KepikMotion.FastSpatial,
-      label = "mascot-quills",
+      targetValue = if (settled) 1f else 0.82f,
+      animationSpec = KepikMotion.fastSpatial(),
+      label = "mascot-quill-scale",
     )
 
   Canvas(modifier = modifier.size(size)) {
     val w = this.size.width
     val h = this.size.height
-    val centerX = w * 0.45f
-    val centerY = h * 0.55f
+    val centerX = w * 0.50f
+    val centerY = h * 0.50f
+    val s = min(w, h) / 188f
 
-    // Quills: a fan of nine rounded triangles around the back. One tertiary accent.
-    val quillCount = 9
-    repeat(quillCount) { index ->
-      val t = index / (quillCount - 1f)
-      val angle = (-0.95f + 0.9f * t) * PI.toFloat()
-      val baseX = centerX + cos(angle) * w * 0.24f
-      val baseY = centerY + sin(angle) * h * 0.22f
-      val length = w * 0.2f * (0.82f + 0.18f * sin(t * PI).toFloat()) * quillScale
-      val tipX = baseX + cos(angle) * length
-      val tipY = baseY + sin(angle) * length
-      val perp = angle + PI.toFloat() / 2f
-      val half = w * 0.032f
-      val quill =
-        Path().apply {
-          moveTo(baseX + cos(perp) * half, baseY + sin(perp) * half)
-          lineTo(tipX, tipY)
-          lineTo(baseX - cos(perp) * half, baseY - sin(perp) * half)
-          close()
-        }
-      drawPath(quill, if (index == 4) accent else body)
+    // 1. M3E 8-lobed scalloped star backdrop (`welcome` geometry from Kepik Desktop).
+    val starCenterX = centerX - 2f * s
+    val starRadius = 84f * s * starScale
+    val starPath = Path()
+    val segments = 192
+    for (j in 0..segments) {
+      val angle = (2.0 * PI * j / segments).toFloat()
+      val lobes = cos(8f * angle - 0.42f)
+      val r = starRadius * (1f + 0.064f * lobes)
+      val px = starCenterX + cos(angle) * r
+      val py = centerY + sin(angle) * r
+      if (j == 0) starPath.moveTo(px, py) else starPath.lineTo(px, py)
+    }
+    starPath.close()
+    drawPath(path = starPath, color = starTint)
+
+    // 2. Soft ground shadow below the hedgehog.
+    drawOval(
+      color = footShadow,
+      topLeft = Offset(centerX - 67f * s, centerY + 47f * s),
+      size = Size(134f * s, 10f * s),
+    )
+
+    // 3. Hedgehog mapped from Desktop's 200x128 coordinates around (100, 64).
+    val bodyCenterX = centerX + 2f * s
+    val bodyCenterY = centerY + 2f * s
+    val bs = s * 1.03f
+    fun at(x: Float, y: Float): Offset =
+      Offset(bodyCenterX + (x - 100f) * bs, bodyCenterY + (y - 64f) * bs)
+
+    fun drawCenteredOval(x: Float, y: Float, rx: Float, ry: Float, color: Color) {
+      val c = at(x, y)
+      drawOval(
+        color = color,
+        topLeft = Offset(c.x - rx * bs, c.y - ry * bs),
+        size = Size(rx * 2f * bs, ry * 2f * bs),
+      )
     }
 
-    // Feet, then body, head and snout. The body hides the quill bases.
-    drawOval(
-      color = body,
-      topLeft = Offset(w * 0.27f, h * 0.78f),
-      size = Size(w * 0.13f, h * 0.06f),
-    )
-    drawOval(
-      color = body,
-      topLeft = Offset(w * 0.54f, h * 0.8f),
-      size = Size(w * 0.13f, h * 0.06f),
-    )
-    drawOval(
-      color = body,
-      topLeft = Offset(w * 0.14f, h * 0.4f),
-      size = Size(w * 0.68f, h * 0.44f),
-    )
-    drawOval(
-      color = body,
-      topLeft = Offset(w * 0.55f, h * 0.42f),
-      size = Size(w * 0.32f, h * 0.3f),
-    )
-    drawOval(
-      color = body,
-      topLeft = Offset(w * 0.78f, h * 0.53f),
-      size = Size(w * 0.13f, h * 0.11f),
-    )
+    // Feet
+    drawCenteredOval(75f, 102f, 11f, 6f, brown)
+    drawCenteredOval(124f, 102f, 11f, 6f, brown)
 
-    // Ear.
-    drawCircle(
-      color = body,
-      radius = w * 0.055f,
-      center = Offset(w * 0.63f, h * 0.43f),
-    )
+    // Base ember torso
+    drawCenteredOval(91f, 69f, 55f, 36f, ember)
 
-    // Eye and nose.
-    drawCircle(color = eye, radius = w * 0.028f, center = Offset(w * 0.73f, h * 0.52f))
-    drawCircle(color = body, radius = w * 0.012f, center = Offset(w * 0.735f, h * 0.525f))
-    drawCircle(color = eye, radius = w * 0.014f, center = Offset(w * 0.895f, h * 0.595f))
+    // 12 warm ember quills fanned around the back
+    for (i in 0 until 12) {
+      val a = 3.0f + i * 0.285f
+      val tipX = 92f + cos(a) * (50f + 15f * quillScale)
+      val tipY = 72f + sin(a) * (43f + 16f * quillScale)
+      val p1 = at(92f + cos(a - 0.31f) * 50f, 72f + sin(a - 0.31f) * 43f)
+      val p2 = at(tipX, tipY)
+      val p3 = at(92f + cos(a + 0.21f) * 52f, 72f + sin(a + 0.21f) * 45f)
+      val quillPath =
+        Path().apply {
+          moveTo(p1.x, p1.y)
+          lineTo(p2.x, p2.y)
+          lineTo(p3.x, p3.y)
+          close()
+        }
+      drawPath(quillPath, ember)
+    }
+
+    // Rounded back dome
+    drawCenteredOval(90f, 65f, 53f, 44f, ember)
+
+    // Mango quill flecks
+    val flecks =
+      listOf(
+        53f to 54f,
+        71f to 39f,
+        81f to 60f,
+        53f to 82f,
+        100f to 34f,
+        69f to 73f,
+        118f to 38f,
+        67f to 91f,
+      )
+    flecks.forEach { (fx, fy) ->
+      drawLine(
+        color = mango,
+        start = at(fx - 3f, fy - 2f),
+        end = at(fx + 2f, fy + 3f),
+        strokeWidth = 3.8f * bs,
+        cap = StrokeCap.Round,
+      )
+    }
+
+    // Warm mango belly + ear
+    drawCenteredOval(109f, 79f, 37f, 28f, mango)
+    drawCircle(color = brown, radius = 13f * bs, center = at(98f, 57f))
+    drawCircle(color = mango, radius = 9f * bs, center = at(98f, 57f))
+
+    // Peach cheek & snout
+    drawCenteredOval(123f, 75f, 30f, 27f, peach)
+    val snout =
+      Path().apply {
+        val pts =
+          listOf(
+            at(139f, 53f),
+            at(166f, 76f),
+            at(149f, 92f),
+            at(123f, 101f),
+            at(122f, 66f),
+          )
+        moveTo(pts[0].x, pts[0].y)
+        for (idx in 1 until pts.size) lineTo(pts[idx].x, pts[idx].y)
+        close()
+      }
+    drawPath(snout, peach)
+
+    // Nose, eye + catchlight, blush, and smile
+    drawCircle(color = brown, radius = 6.5f * bs, center = at(162f, 75f))
+    drawCircle(color = brown, radius = 4.7f * bs, center = at(134f, 67f))
+    drawCircle(color = Color.White, radius = 1.45f * bs, center = at(135.2f, 65.5f))
+    drawCenteredOval(122f, 78f, 6f, 3.8f, blush)
+
+    val smile =
+      Path().apply {
+        val p0 = at(137f, 81f)
+        val p1 = at(140f, 83f)
+        val p2 = at(144f, 83f)
+        val p3 = at(147f, 80f)
+        moveTo(p0.x, p0.y)
+        lineTo(p1.x, p1.y)
+        lineTo(p2.x, p2.y)
+        lineTo(p3.x, p3.y)
+      }
+    drawPath(
+      path = smile,
+      color = brown,
+      style = Stroke(width = 1.7f * bs, cap = StrokeCap.Round, join = StrokeJoin.Round),
+    )
   }
 }
 
@@ -232,7 +344,7 @@ private fun PulsingDot(color: Color, pulsing: Boolean) {
         targetValue = 1f,
         animationSpec =
           infiniteRepeatable(
-            animation = tween(durationMillis = 1_200, easing = LinearEasing),
+            animation = tween(durationMillis = KepikMotion.LivePulseMillis, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse,
           ),
         label = "status-dot-alpha",

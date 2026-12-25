@@ -103,6 +103,20 @@ internal fun contrastRatio(foreground: Int, background: Int): Double {
     return (lighter + 0.05) / (darker + 0.05)
 }
 
+/**
+ * Picks opaque black or white, whichever achieves the higher WCAG 2.1 contrast ratio against
+ * [backgroundArgb]. Ensures swatch checkmarks and glyphs stay legible on light or bright seeds.
+ */
+internal fun contrastOnArgb(backgroundArgb: Int): Int {
+    val black = 0xFF000000.toInt()
+    val white = 0xFFFFFFFF.toInt()
+    return if (contrastRatio(black, backgroundArgb) >= contrastRatio(white, backgroundArgb)) {
+        black
+    } else {
+        white
+    }
+}
+
 private fun normalizeHue(hueDegrees: Double): Double {
     val wrapped = hueDegrees % 360.0
     return if (wrapped < 0.0) wrapped + 360.0 else wrapped

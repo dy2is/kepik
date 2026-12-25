@@ -1,36 +1,46 @@
 package dev.kepik.mobile.ui.components
 
 import android.content.res.Configuration
-
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.kepik.mobile.ui.theme.KepikMotion
+import dev.kepik.mobile.ui.theme.KepikShapes
+import dev.kepik.mobile.ui.theme.KepikSpacing
 import dev.kepik.mobile.ui.theme.KepikTheme
+import dev.kepik.mobile.ui.theme.rememberReducedMotion
 
 /**
- * Empty state: a quiet tonal mark, a one-line title, one sentence of guidance, one action.
- * The action is optional; never render a dead button.
+ * Editorial empty state: left-aligned inside the top third of the viewport, a quiet accent rule,
+ * a `titleLarge` headline, a concise one-sentence subtitle, and an optional expressive action pill.
  */
 @Composable
 fun EmptyState(
@@ -40,65 +50,89 @@ fun EmptyState(
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
 ) {
+    val reducedMotion = rememberReducedMotion()
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp, vertical = 48.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+            .padding(horizontal = KepikSpacing.Space300, vertical = KepikSpacing.Space250),
+        horizontalAlignment = Alignment.Start,
     ) {
-        Surface(
-            modifier = Modifier.size(56.dp),
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        Spacer(modifier = Modifier.weight(0.24f))
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(KepikSpacing.Space75),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    EmptyStateRule(width = 20.dp, alpha = 1f)
-                    EmptyStateRule(width = 13.dp, alpha = 0.72f)
-                    EmptyStateRule(width = 17.dp, alpha = 0.5f)
-                }
-            }
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.primary),
+            )
+            Box(
+                modifier = Modifier
+                    .width(8.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.secondaryContainer),
+            )
         }
 
         Text(
             text = title,
-            modifier = Modifier.padding(top = 20.dp),
-            style = MaterialTheme.typography.headlineSmall,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = KepikSpacing.Space200),
+            style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.Center,
+            textAlign = TextAlign.Start,
         )
         Text(
             text = body,
-            modifier = Modifier.padding(top = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = KepikSpacing.Space100),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
+            textAlign = TextAlign.Start,
         )
         if (actionLabel != null && onAction != null) {
+            val interactionSource = remember { MutableInteractionSource() }
+            val pressed by interactionSource.collectIsPressedAsState()
+            val targetCorner = if (pressed) KepikShapes.PressedPillCorner else KepikShapes.PillCorner
+            val corner = if (reducedMotion) {
+                targetCorner
+            } else {
+                animateDpAsState(
+                    targetValue = targetCorner,
+                    animationSpec = KepikMotion.fastSpatial(),
+                    label = "empty-action-corner",
+                ).value
+            }
             FilledTonalButton(
                 onClick = onAction,
-                modifier = Modifier.padding(top = 24.dp),
+                modifier = Modifier
+                    .padding(top = KepikSpacing.Space250)
+                    .heightIn(min = 48.dp),
+                shape = RoundedCornerShape(corner),
+                contentPadding = PaddingValues(
+                    horizontal = KepikSpacing.Space250,
+                    vertical = KepikSpacing.Space150,
+                ),
+                colors = ButtonDefaults.filledTonalButtonColors(),
+                interactionSource = interactionSource,
             ) {
-                Text(actionLabel)
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                )
             }
         }
-    }
-}
 
-@Composable
-private fun EmptyStateRule(width: Dp, alpha: Float) {
-    Box(
-        modifier = Modifier
-            .width(width)
-            .height(2.dp)
-            .clip(RoundedCornerShape(1.dp))
-            .background(LocalContentColor.current.copy(alpha = alpha)),
-    )
+        Spacer(modifier = Modifier.weight(0.76f))
+    }
 }
 
 @Preview(name = "EmptyState · light", showBackground = true, widthDp = 360, heightDp = 480)
@@ -108,7 +142,7 @@ fun EmptyStateLightPreview() {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             EmptyState(
                 title = "No sessions yet",
-                body = "Pair with your PC to see live sessions.",
+                body = "Start a new session or pair with your computer to follow live runs here.",
                 actionLabel = "Pair a device",
                 onAction = {},
             )
@@ -123,7 +157,7 @@ fun EmptyStateDarkPreview() {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             EmptyState(
                 title = "No sessions yet",
-                body = "Pair with your PC to see live sessions.",
+                body = "Start a new session or pair with your computer to follow live runs here.",
                 actionLabel = "Pair a device",
                 onAction = {},
             )

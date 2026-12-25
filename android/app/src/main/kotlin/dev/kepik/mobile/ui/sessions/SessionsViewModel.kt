@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.SessionSummary
+import dev.kepik.mobile.data.SettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,12 +19,32 @@ data class SessionsUiState(
   val sessions: List<SessionSummary> = emptyList(),
   val error: String? = null,
   val query: String = "",
+  val selectedProjectFilter: String? = null,
+  val runningOnlyFilter: Boolean = false,
+  val pinnedSessionIds: Set<String> = emptySet(),
+  val creatingSession: Boolean = false,
+  val createSessionError: String? = null,
+  val latencyMs: Long? = null,
 ) {
+  val knownProjects: List<String>
+    get() = knownProjects(sessions)
+
+  val filteredSessions: List<SessionSummary>
+    get() =
+      sortWithPinnedFirst(
+        applySessionFilters(sessions, query, selectedProjectFilter, runningOnlyFilter),
+        pinnedSessionIds,
+      )
+
   val groups: List<ProjectGroup>
-    get() = groupSessionsByProject(filterSessions(sessions, query))
+    get() =
+      groupSessionsByProject(
+        applySessionFilters(sessions, query, selectedProjectFilter, runningOnlyFilter),
+        pinnedIds = pinnedSessionIds,
+      )
 
   val isSearching: Boolean
-    get() = query.isNotBlank()
+    get() = query.isNotBlank() || selectedProjectFilter != null || runningOnlyFilter
 
   val showEmptyState: Boolean
     get() = !loading && error == null && sessions.isEmpty()
@@ -34,18 +56,39 @@ data class SessionsUiState(
 class SessionsViewModel(
   private val client: KepikApi,
   private val lastError: () -> String? = { null },
+  private val settingsStore: SettingsStore? = null,
 ) : ViewModel() {
 
   private val _state = MutableStateFlow(SessionsUiState())
   val state: StateFlow<SessionsUiState> = _state.asStateFlow()
 
   val connection = client.state
+  val latencyMs: StateFlow<Long?> = client.latencyMs
+
+  val selectedProjectFilter: String?
+    get() = _state.value.selectedProjectFilter
+
+  val runningOnlyFilter: Boolean
+    get() = _state.value.runningOnlyFilter
+
+  val knownProjects: List<String>
+    get() = _state.value.knownProjects
 
   init {
     if (client.state.value == ConnectionState.Connected) {
       refresh(initial = true)
     } else {
       _state.update { it.copy(loading = true) }
+    }
+    viewModelScope.launch {
+      client.latencyMs.collect { ms -> _state.update { it.copy(latencyMs = ms) } }
+    }
+    settingsStore?.let { store ->
+      viewModelScope.launch {
+        store.settings.collect { settings ->
+          _state.update { it.copy(pinnedSessionIds = settings.pinnedSessions) }
+        }
+      }
     }
     viewModelScope.launch {
       var wasConnected = client.state.value == ConnectionState.Connected
@@ -90,6 +133,70 @@ class SessionsViewModel(
 
   fun clearQuery() {
     _state.update { it.copy(query = "") }
+  }
+
+  fun selectProjectFilter(cwd: String?) {
+    _state.update {
+      it.copy(selectedProjectFilter = if (it.selectedProjectFilter == cwd) null else cwd)
+    }
+  }
+
+  fun setRunningOnlyFilter(runningOnly: Boolean) {
+    _state.update { it.copy(runningOnlyFilter = runningOnly) }
+  }
+
+  fun toggleRunningOnlyFilter() {
+    _state.update { it.copy(runningOnlyFilter = !it.runningOnlyFilter) }
+  }
+
+  fun togglePin(sessionId: String) {
+    _state.update { current ->
+      val nextPins =
+        if (sessionId in current.pinnedSessionIds) current.pinnedSessionIds - sessionId
+        else current.pinnedSessionIds + sessionId
+      current.copy(pinnedSessionIds = nextPins)
+    }
+    settingsStore?.let { store ->
+      viewModelScope.launch { store.togglePinnedSession(sessionId) }
+    }
+  }
+
+  fun clearCreateSessionError() {
+    _state.update { it.copy(createSessionError = null) }
+  }
+
+  fun createSession(
+    cwd: String,
+    model: String? = null,
+    onCreated: (SessionSummary) -> Unit = {},
+  ) {
+    if (_state.value.creatingSession) return
+    viewModelScope.launch {
+      _state.update { it.copy(creatingSession = true, createSessionError = null) }
+      try {
+        val created = client.createSession(cwd = cwd, model = model)
+        _state.update { current ->
+          val nextSessions =
+            listOf(created) + current.sessions.filterNot { it.sessionId == created.sessionId }
+          current.copy(
+            creatingSession = false,
+            createSessionError = null,
+            sessions = nextSessions,
+          )
+        }
+        onCreated(created)
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Exception) {
+        _state.update {
+          it.copy(
+            creatingSession = false,
+            createSessionError =
+              failure.message ?: failure::class.simpleName ?: "Could not create session",
+          )
+        }
+      }
+    }
   }
 
   fun refresh(initial: Boolean = false) {

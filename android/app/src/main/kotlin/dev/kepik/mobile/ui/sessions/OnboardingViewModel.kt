@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.DEFAULT_SERVER_URL
 import dev.kepik.mobile.data.KepikApi
+import dev.kepik.mobile.data.SettingsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +20,7 @@ data class OnboardingUiState(
   val connecting: Boolean = false,
   val error: String? = null,
   val paired: Boolean = false,
+  val recentUrls: List<String> = emptyList(),
 )
 
 /**
@@ -33,6 +35,7 @@ class OnboardingViewModel(
   private val client: KepikApi,
   private val lastError: () -> String?,
   private val saveServerUrl: suspend (String) -> Unit,
+  private val settingsStore: SettingsStore? = null,
 ) : ViewModel() {
 
   private val _state = MutableStateFlow(OnboardingUiState())
@@ -43,6 +46,13 @@ class OnboardingViewModel(
   private val pairMutex = Mutex()
 
   init {
+    settingsStore?.let { store ->
+      viewModelScope.launch {
+        store.settings.collect { settings ->
+          _state.update { it.copy(recentUrls = settings.recentUrls) }
+        }
+      }
+    }
     viewModelScope.launch {
       client.state.collect { connectionState ->
         when (connectionState) {
@@ -71,6 +81,10 @@ class OnboardingViewModel(
       // Editing the address cancels a background retry loop aimed at the old one.
       client.disconnect()
     }
+  }
+
+  fun selectRecentUrl(url: String) {
+    onUrlChange(url)
   }
 
   fun useLocalDaemon() {
@@ -122,10 +136,12 @@ class OnboardingViewModel(
 
   private suspend fun pair(url: String) {
     if (_state.value.paired) return
+    val trimmed = url.trim()
     pairMutex.withLock {
       if (_state.value.paired) return
       try {
-        saveServerUrl(url.trim())
+        saveServerUrl(trimmed)
+        settingsStore?.recordRecentUrl(trimmed)
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Exception) {
@@ -139,7 +155,7 @@ class OnboardingViewModel(
       }
       _state.update {
         it.copy(
-          url = url.trim(),
+          url = trimmed,
           connecting = false,
           error = null,
           paired = true,

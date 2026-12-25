@@ -1,7 +1,6 @@
 package dev.kepik.mobile.ui.components
 
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -20,19 +19,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import dev.kepik.mobile.ui.theme.KepikElevation
 import dev.kepik.mobile.ui.theme.KepikMotion
+import dev.kepik.mobile.ui.theme.KepikShapes
 import dev.kepik.mobile.ui.theme.KepikSpacing
 import dev.kepik.mobile.ui.theme.KepikTheme
 import dev.kepik.mobile.ui.theme.rememberReducedMotion
 
 /**
- * The shared card: 28dp shape, a filled tonal plane (no shadow), optional 1dp outline, and a
- * press scale that keeps the hit bounds fixed. Use `surfaceContainerLow` for passive cards and
- * `surfaceContainerHigh` for the one card that owns the eye.
+ * The shared card: 28dp resting shape morphing to 16dp on press via Material 3 Expressive fast
+ * spatial spring, paired with subtle tonal elevation and state layer while keeping hit bounds
+ * fixed. Use `surfaceContainerLow` for passive cards and `surfaceContainerHigh` for emphasis.
  */
 @Composable
 fun KepikCard(
@@ -47,35 +47,44 @@ fun KepikCard(
     val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val targetScale = if (onClick != null && pressed) 0.98f else 1f
-    val scale = if (reducedMotion) {
-        targetScale
-    } else {
-        animateFloatAsState(
-            targetValue = targetScale,
-            animationSpec = KepikMotion.press(),
-            label = "kepik-card-press",
-        ).value
-    }
 
-    val targetCorner = if (onClick != null && pressed) 20.dp else 28.dp
+    val targetCorner = if (onClick != null && pressed) {
+        KepikShapes.PressedCardCorner
+    } else {
+        KepikShapes.CardCorner
+    }
     val corner = if (reducedMotion) {
         targetCorner
     } else {
         animateDpAsState(
             targetValue = targetCorner,
-            animationSpec = KepikMotion.press(),
+            animationSpec = KepikMotion.fastSpatial(),
             label = "kepik-card-corner",
         ).value
     }
-    val shape = RoundedCornerShape(corner)
 
+    val targetElevation = if (onClick != null && pressed) {
+        KepikElevation.Level2
+    } else {
+        KepikElevation.Level0
+    }
+    val tonalElevation = if (reducedMotion) {
+        targetElevation
+    } else {
+        animateDpAsState(
+            targetValue = targetElevation,
+            animationSpec = KepikMotion.fastEffects(),
+            label = "kepik-card-elevation",
+        ).value
+    }
+
+    val shape = RoundedCornerShape(corner)
     val border = if (tonalBorder) {
-        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        BorderStroke(1.dp, KepikTheme.colors.hairline)
     } else {
         null
     }
-    val cardModifier = modifier.fillMaxWidth().scale(scale)
+    val cardModifier = modifier.fillMaxWidth()
 
     if (onClick != null) {
         Surface(
@@ -84,6 +93,7 @@ fun KepikCard(
             shape = shape,
             color = color,
             contentColor = contentColor,
+            tonalElevation = tonalElevation,
             border = border,
             interactionSource = interactionSource,
         ) {
@@ -140,7 +150,7 @@ private fun KepikCardPreviewContent() {
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = "surfaceContainerLow, 28dp, press scale 0.98",
+                text = "surfaceContainerLow, 28dp -> 16dp expressive morph on press",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = KepikSpacing.Space75),
@@ -156,7 +166,7 @@ private fun KepikCardPreviewContent() {
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = "surfaceContainerHigh with an outlineVariant boundary",
+                text = "surfaceContainerHigh with a hairline boundary",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = KepikSpacing.Space75),

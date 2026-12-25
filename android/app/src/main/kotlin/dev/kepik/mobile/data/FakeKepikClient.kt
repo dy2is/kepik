@@ -31,6 +31,9 @@ class FakeKepikApi(
   private val mutableState = MutableStateFlow(ConnectionState.Connected)
   override val state: StateFlow<ConnectionState> = mutableState.asStateFlow()
 
+  private val mutableLatencyMs = MutableStateFlow<Long?>(latencyMillis)
+  override val latencyMs: StateFlow<Long?> = mutableLatencyMs.asStateFlow()
+
   private val mutableEvents =
     MutableSharedFlow<WireEvent>(
       replay = 0,
@@ -40,7 +43,12 @@ class FakeKepikApi(
   override val events: SharedFlow<WireEvent> = mutableEvents.asSharedFlow()
 
   private val sessionsById = sessions.associateByTo(LinkedHashMap()) { it.sessionId }
+  private val queueBySession = LinkedHashMap<String, MutableList<QueueItem>>()
+  private val reasoningBySession = LinkedHashMap<String, ReasoningState>()
+  private val permissionsBySession = LinkedHashMap<String, PermissionsState>()
   private var liveEventN = SampleData.transcript.maxOfOrNull { it.eventN ?: 0L } ?: 0L
+  private var syntheticSessionSeq = 0
+  private var syntheticQueueSeq = 0
 
   /** Sessions as returned by [sessions], without suspending. Handy in previews. */
   val previewSessions: List<SessionSummary> get() = sessionsById.values.toList()
@@ -83,6 +91,24 @@ class FakeKepikApi(
     return previewSessions
   }
 
+  override suspend fun createSession(cwd: String, model: String?): SessionSummary {
+    delay(latencyMillis)
+    syntheticSessionSeq += 1
+    val id = "s_fake_$syntheticSessionSeq"
+    val resolvedModel = model?.takeIf { it.isNotBlank() } ?: "claude-sonnet-4.5"
+    val summary =
+      SessionSummary(
+        sessionId = id,
+        cwd = cwd,
+        title = "",
+        model = resolvedModel,
+        running = false,
+        lastEventN = 0L,
+      )
+    sessionsById[id] = summary
+    return summary
+  }
+
   override suspend fun attach(sessionId: String, sinceEventN: Long?): SessionSnapshot {
     delay(latencyMillis)
     val summary =
@@ -106,7 +132,33 @@ class FakeKepikApi(
 
   override suspend fun queue(sessionId: String, text: String) {
     delay(latencyMillis)
-    emit(sessionId, "user", mapOf("text" to JsonPrimitive(text)))
+    val running = sessionsById[sessionId]?.running == true
+    if (running) {
+      syntheticQueueSeq += 1
+      val item = QueueItem(qid = "q_fake_$syntheticQueueSeq", text = text, mode = "seam", state = "queued")
+      val list = queueBySession.getOrPut(sessionId) { mutableListOf() }
+      list += item
+      emitQueue(sessionId, "queue_added", list)
+    } else {
+      emit(sessionId, "user", mapOf("text" to JsonPrimitive(text)))
+    }
+  }
+
+  override suspend fun queueEdit(sessionId: String, qid: String, text: String) {
+    delay(latencyMillis)
+    val list = queueBySession[sessionId] ?: return
+    val idx = list.indexOfFirst { it.qid == qid }
+    if (idx >= 0) {
+      list[idx] = list[idx].copy(text = text)
+      emitQueue(sessionId, "queue_updated", list)
+    }
+  }
+
+  override suspend fun queueCancel(sessionId: String, qid: String) {
+    delay(latencyMillis)
+    val list = queueBySession[sessionId] ?: return
+    list.removeAll { it.qid == qid }
+    emitQueue(sessionId, "queue_cancelled", list)
   }
 
   override suspend fun interrupt(sessionId: String) {
@@ -148,6 +200,19 @@ class FakeKepikApi(
     )
   }
 
+  override suspend fun dismissAsk(sessionId: String, gateId: String) {
+    delay(latencyMillis)
+    emit(
+      sessionId,
+      "ask_response",
+      mapOf(
+        "gate_id" to JsonPrimitive(gateId),
+        "ask_id" to JsonPrimitive(gateId),
+        "decision" to JsonPrimitive(ApprovalDecision.DENY),
+      ),
+    )
+  }
+
   override suspend fun setModel(sessionId: String, model: String) {
     delay(latencyMillis)
     sessionsById[sessionId]?.let { summary -> sessionsById[sessionId] = summary.copy(model = model) }
@@ -155,6 +220,7 @@ class FakeKepikApi(
 
   override suspend fun ping(): JsonObject {
     delay(latencyMillis)
+    mutableLatencyMs.value = latencyMillis
     return buildJsonObject { put("ok", true) }
   }
 
@@ -164,13 +230,166 @@ class FakeKepikApi(
       put(
         "models",
         buildJsonArray {
-          add(buildJsonObject { put("id", "claude-sonnet-4.5"); put("label", "Claude Sonnet 4.5") })
-          add(buildJsonObject { put("id", "gpt-5.1-codex"); put("label", "GPT-5.1 Codex") })
-          add(buildJsonObject { put("id", "gemini-3-pro"); put("label", "Gemini 3 Pro") })
+          add(
+            buildJsonObject {
+              put("id", "claude-sonnet-4.5")
+              put("label", "Claude Sonnet 4.5")
+              put("provider", "Anthropic")
+              put("context_length", 200_000L)
+            }
+          )
+          add(
+            buildJsonObject {
+              put("id", "gpt-5.1-codex")
+              put("label", "GPT-5.1 Codex")
+              put("provider", "OpenAI")
+              put("context_length", 200_000L)
+            }
+          )
+          add(
+            buildJsonObject {
+              put("id", "gemini-3-pro")
+              put("label", "Gemini 3 Pro")
+              put("provider", "Google")
+              put("context_length", 1_000_000L)
+            }
+          )
         },
       )
       put("source", "fake")
     }
+  }
+
+  override suspend fun modelsCatalog(sessionId: String): ModelsCatalog {
+    val raw = models(sessionId)
+    val current = sessionsById[sessionId]?.model.orEmpty()
+    return parseModelsCatalog(raw, current = current)
+  }
+
+  override suspend fun reasoning(sessionId: String, effort: String?): ReasoningState {
+    delay(latencyMillis)
+    val current =
+      reasoningBySession[sessionId]
+        ?: ReasoningState(
+          supported = true,
+          levels = listOf("low", "medium", "high", "max"),
+          effort = "medium",
+          `override` = "default",
+        )
+    val next =
+      if (effort != null) {
+        val effective = if (effort == "default") "medium" else effort
+        current.copy(effort = effective, `override` = effort)
+      } else {
+        current
+      }
+    reasoningBySession[sessionId] = next
+    if (effort != null) {
+      emit(
+        sessionId,
+        "reasoning",
+        mapOf(
+          "supported" to JsonPrimitive(next.supported),
+          "levels" to buildJsonArray { next.levels.forEach { add(JsonPrimitive(it)) } },
+          "effort" to JsonPrimitive(next.effort ?: "off"),
+          "override" to JsonPrimitive(next.`override`),
+        ),
+      )
+    }
+    return next
+  }
+
+  override suspend fun permissions(sessionId: String, mode: String?): PermissionsState {
+    delay(latencyMillis)
+    val current =
+      permissionsBySession[sessionId]
+        ?: PermissionsState(mode = "ask", `override` = "default", defaultMode = "ask", posture = "staged")
+    val next =
+      if (mode != null) {
+        val effective = if (mode == "default") current.defaultMode else mode
+        val posture =
+          when (effective) {
+            "read_only" -> "read"
+            "auto" -> "project"
+            "full_access" -> "machine"
+            else -> "staged"
+          }
+        current.copy(mode = effective, `override` = mode, posture = posture)
+      } else {
+        current
+      }
+    permissionsBySession[sessionId] = next
+    if (mode != null) {
+      emit(
+        sessionId,
+        "permissions",
+        mapOf(
+          "mode" to JsonPrimitive(next.mode),
+          "override" to JsonPrimitive(next.`override` ?: "default"),
+          "default_mode" to JsonPrimitive(next.defaultMode),
+          "posture" to JsonPrimitive(next.posture),
+        ),
+      )
+    }
+    return next
+  }
+
+  override suspend fun forkAtTurn(
+    sessionId: String,
+    turnId: String,
+    boundary: String,
+  ): SessionSummary {
+    delay(latencyMillis)
+    syntheticSessionSeq += 1
+    val source = sessionsById[sessionId]
+    val id = "s_fork_$syntheticSessionSeq"
+    val forked =
+      SessionSummary(
+        sessionId = id,
+        cwd = source?.cwd ?: "/home/marty/kepik",
+        title = source?.title?.let { "$it (branch)" } ?: "Forked session",
+        model = source?.model ?: "claude-sonnet-4.5",
+        running = false,
+        lastEventN = source?.lastEventN ?: 0L,
+      )
+    sessionsById[id] = forked
+    return forked
+  }
+
+  override suspend fun editTurn(
+    sessionId: String,
+    turnId: String,
+    text: String,
+    latestTurnId: String?,
+  ) {
+    delay(latencyMillis)
+  }
+
+  override suspend fun overrideRefusal(sessionId: String, turnId: String?) {
+    delay(latencyMillis)
+    emit(sessionId, "assistant_committed", mapOf("text" to JsonPrimitive("Continuing after operator override.")))
+  }
+
+  private suspend fun emitQueue(sessionId: String, kind: String, items: List<QueueItem>) {
+    emit(
+      sessionId,
+      kind,
+      mapOf(
+        "queue" to
+          buildJsonArray {
+            items.forEach { item ->
+              add(
+                buildJsonObject {
+                  put("qid", item.qid)
+                  put("text", item.text)
+                  put("mode", item.mode)
+                  put("state", item.state)
+                }
+              )
+            }
+          }
+      ),
+    )
   }
 
   override suspend fun theme(): JsonObject {

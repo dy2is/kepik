@@ -1,0 +1,180 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Kepik</string>
+
+    <!-- Actions et libellés communs -->
+    <string name="action_back">Retour</string>
+    <string name="action_close">Fermer</string>
+    <string name="action_cancel">Annuler</string>
+    <string name="action_save">Enregistrer</string>
+    <string name="action_refresh">Actualiser</string>
+    <string name="action_retry">Réessayer</string>
+    <string name="action_copy">Copier</string>
+    <string name="action_copied">Copié</string>
+    <string name="action_copy_code">Copier le code</string>
+    <string name="action_copy_diff">Copier le diff</string>
+    <string name="action_search">Rechercher</string>
+    <string name="action_clear">Effacer</string>
+    <string name="action_more">Plus d\'actions</string>
+    <string name="state_loading">Chargement</string>
+    <string name="code_label">Code</string>
+    <string name="diff_label">Diff</string>
+
+    <!-- Appairage initial -->
+    <string name="onboarding_overline">Appairer avec le poste</string>
+    <string name="onboarding_title">Toutes vos sessions à portée.</string>
+    <string name="onboarding_subtitle">Connectez votre téléphone une seule fois pour suivre les échanges, lire les diffs et valider les demandes à distance.</string>
+    <string name="onboarding_server_url_label">URL du démon</string>
+    <string name="onboarding_server_url_placeholder">wss://votre-machine.votre-tailnet.ts.net/</string>
+    <string name="onboarding_connect">Connecter</string>
+    <string name="onboarding_connecting">Connexion…</string>
+    <string name="onboarding_use_local">Utiliser le démon local de l\'émulateur</string>
+    <string name="onboarding_privacy_note">Vos sessions restent sur votre machine.</string>
+    <string name="onboarding_connected_title">Appairé</string>
+    <string name="onboarding_error_invalid_url">Saisissez une adresse ws:// ou wss:// valide.</string>
+    <string name="onboarding_error_unreachable">Impossible de joindre le démon.</string>
+
+    <!-- Sessions -->
+    <string name="sessions_title">Sessions</string>
+    <string name="sessions_search_hint">Rechercher une session ou un dossier…</string>
+    <string name="sessions_empty_title">Aucune session</string>
+    <string name="sessions_empty_body">Démarrez une nouvelle session ou appairez votre ordinateur pour suivre les tâches en direct ici.</string>
+    <string name="sessions_empty_action">Nouvelle session</string>
+    <string name="sessions_search_empty_title">Aucun résultat</string>
+    <string name="sessions_search_empty_body">Essayez un autre mot-clé ou effacez le filtre de recherche.</string>
+    <string name="sessions_section_active">Actives</string>
+    <string name="sessions_section_pinned">Épinglées</string>
+    <string name="sessions_section_recent">Récentes</string>
+    <string name="sessions_status_running">En cours</string>
+    <string name="sessions_status_idle">En veille</string>
+    <string name="sessions_status_waiting">Action requise</string>
+    <string name="sessions_attached_count">%1$d connecté(s)</string>
+    <string name="sessions_action_pin">Épingler</string>
+    <string name="sessions_action_unpin">Désépingler</string>
+    <string name="sessions_action_rename">Renommer</string>
+    <string name="sessions_action_delete">Supprimer</string>
+    <string name="sessions_delete_confirm_title">Supprimer la session ?</string>
+    <string name="sessions_delete_confirm_body">Cette action retire la session de l\'historique du démon.</string>
+    <string name="sessions_new_session">Nouvelle session</string>
+
+    <!-- Nouvelle session -->
+    <string name="new_session_title">Nouvelle session</string>
+    <string name="new_session_directory_label">Répertoire de travail</string>
+    <string name="new_session_directory_placeholder">~/projets/app</string>
+    <string name="new_session_prompt_label">Instruction initiale</string>
+    <string name="new_session_prompt_placeholder">Décrivez ce que Kepik doit analyser ou construire…</string>
+    <string name="new_session_model_label">Modèle</string>
+    <string name="new_session_permissions_label">Autorisations</string>
+    <string name="new_session_create">Lancer la session</string>
+    <string name="new_session_creating">Démarrage…</string>
+
+    <!-- Espace de session -->
+    <string name="session_default_title">Session</string>
+    <string name="session_composer_placeholder">Écrire à Kepik…</string>
+    <string name="session_send">Envoyer</string>
+    <string name="session_stop">Arrêter</string>
+    <string name="session_interrupt">Interrompre</string>
+    <string name="session_load_earlier">Charger les messages précédents</string>
+    <string name="session_copy_id">Copier l\'identifiant</string>
+    <string name="session_copied_id">Identifiant copié</string>
+    <string name="session_queued_one">1 message en file</string>
+    <string name="session_queued_many">%1$d messages en file</string>
+    <string name="session_chars_one">1 caractère</string>
+    <string name="session_chars_many">%1$d caractères</string>
+    <string name="session_writing">rédige</string>
+    <string name="session_disconnected">Déconnecté</string>
+    <string name="session_empty_title">Prêt à démarrer</string>
+    <string name="session_empty_body">Demandez à Kepik de lire, modifier ou exécuter une commande dans ce projet.</string>
+    <string name="session_thinking_label">Réflexion</string>
+    <string name="session_tool_running">Exécution en cours</string>
+    <string name="session_tool_done">Terminé</string>
+    <string name="session_tool_error">Échec</string>
+    <string name="session_jump_to_bottom">Aller au dernier message</string>
+
+    <!-- Carte Plan / Tâches -->
+    <string name="plan_title">Plan</string>
+    <string name="plan_progress">%1$d sur %2$d terminées</string>
+    <string name="plan_step_pending">À faire</string>
+    <string name="plan_step_in_progress">En cours</string>
+    <string name="plan_step_completed">Terminée</string>
+    <string name="plan_expand">Afficher les étapes</string>
+    <string name="plan_collapse">Masquer les étapes</string>
+
+    <!-- Panneau Modèle / Réflexion / Autorisations -->
+    <string name="session_options_title">Réglages de session</string>
+    <string name="session_options_model">Modèle</string>
+    <string name="session_options_reasoning">Niveau de réflexion</string>
+    <string name="session_options_permissions">Mode d\'autorisation</string>
+    <string name="reasoning_low">Faible</string>
+    <string name="reasoning_medium">Moyen</string>
+    <string name="reasoning_high">Élevé</string>
+    <string name="reasoning_max">Max</string>
+    <string name="permission_ask">Demander à chaque fois</string>
+    <string name="permission_auto_edit">Édition automatique</string>
+    <string name="permission_full_auto">Automatique complet</string>
+    <string name="permission_read_only">Lecture seule</string>
+
+    <!-- Demandes d'approbation et questions -->
+    <string name="gate_approval_title">Approbation requise</string>
+    <string name="gate_ask_title">Kepik attend votre réponse</string>
+    <string name="gate_waiting_subtitle">En attente de votre décision</string>
+    <string name="gate_approve">Approuver</string>
+    <string name="gate_deny">Refuser</string>
+    <string name="gate_dismiss">Ignorer</string>
+    <string name="gate_send_answer">Envoyer</string>
+    <string name="gate_other_option">Autre</string>
+    <string name="gate_answer_placeholder">Saisir une réponse…</string>
+    <string name="gate_preview_label">Aperçu</string>
+    <string name="gate_multiple_hint">Sélectionnez une ou plusieurs options</string>
+
+    <!-- Paramètres -->
+    <string name="settings_title">Paramètres</string>
+    <string name="settings_section_connection">Connexion</string>
+    <string name="settings_server_url">URL du serveur</string>
+    <string name="settings_reconnect">Reconnecter</string>
+    <string name="settings_reconnecting">Reconnexion…</string>
+    <string name="settings_disconnect">Déconnecter</string>
+    <string name="settings_section_appearance">Apparence</string>
+    <string name="settings_theme_label">Thème</string>
+    <string name="settings_theme_system">Couleurs du système</string>
+    <string name="settings_theme_kepik">Couleurs Kepik</string>
+    <string name="settings_theme_pc">Assortir au PC</string>
+    <string name="settings_theme_system_desc">Suit la palette de votre fond d\'écran.</string>
+    <string name="settings_theme_kepik_desc">Kepik applique l\'accent ci-dessous.</string>
+    <string name="settings_theme_pc_desc">Reprend l\'accent choisi dans Kepik sur votre PC.</string>
+    <string name="settings_reading_pc_theme">Lecture du thème du PC…</string>
+    <string name="settings_accent_label">Accent</string>
+    <string name="settings_section_notifications">Notifications</string>
+    <string name="settings_notifications_title">Notifications de fin de tour</string>
+    <string name="settings_notifications_desc">M\'avertir lorsqu\'un tour se termine en arrière-plan.</string>
+    <string name="settings_section_server">Serveur</string>
+    <string name="settings_server_label">Serveur Kepik</string>
+    <string name="settings_version_reading">Lecture…</string>
+    <string name="settings_version_unavailable">Version indisponible</string>
+    <string name="settings_version_connect_hint">Connectez-vous pour lire la version du serveur.</string>
+    <string name="settings_footer">Kepik pour Android</string>
+
+    <!-- Connexion et diagnostics -->
+    <string name="connection_idle">Inactif</string>
+    <string name="connection_connecting">Connexion</string>
+    <string name="connection_connected">En ligne</string>
+    <string name="connection_reconnecting">Reprise</string>
+    <string name="connection_failed">Hors ligne</string>
+    <string name="connection_sheet_title">Connexion</string>
+    <string name="connection_diagnostics_latency">Latence</string>
+    <string name="connection_diagnostics_endpoint">Point de terminaison</string>
+    <string name="connection_diagnostics_status">État</string>
+    <string name="connection_diagnostics_last_error">Dernière erreur</string>
+    <string name="connection_diagnostics_check">Tester la connexion</string>
+    <string name="connection_error_unreachable">Impossible de joindre le démon.</string>
+    <string name="connection_error_not_connected">Non connecté au démon Kepik.</string>
+
+    <!-- Actions sur les messages -->
+    <string name="message_action_copy">Copier le message</string>
+    <string name="message_action_quote">Citer dans la réponse</string>
+    <string name="message_action_branch">Créer une branche ici</string>
+    <string name="message_action_regenerate">Régénérer</string>
+    <string name="message_action_delete">Supprimer le message</string>
+    <string name="message_action_view_raw">Voir le Markdown brut</string>
+    <string name="message_copied">Message copié</string>
+</resources>

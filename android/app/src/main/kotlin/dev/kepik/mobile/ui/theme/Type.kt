@@ -135,7 +135,7 @@ val KepikTypography = Typography(
     labelSmall = TextStyle(
         fontFamily = KepikBodyFont,
         fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
+        fontSize = 12.sp,
         lineHeight = 16.sp,
         letterSpacing = 0.5.sp,
     ),
@@ -168,12 +168,12 @@ object KepikTextStyles {
         letterSpacing = 0.2.sp,
     )
 
-    /** Uppercase tracked label for section headers; never for required information. */
+    /** Uppercase tracked label for section headers; kept >= 12sp for legibility. */
     val Overline = TextStyle(
         fontFamily = KepikBodyFont,
         fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
+        fontSize = 12.sp,
         lineHeight = 16.sp,
-        letterSpacing = 1.2.sp,
+        letterSpacing = 1.1.sp,
     )
 }
