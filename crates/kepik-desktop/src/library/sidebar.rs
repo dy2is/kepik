@@ -25,6 +25,7 @@ impl Desktop {
         let on = (self.can_navigate() || in_scope_new)
             && (!self.session.is_empty()
                 || !self.draft.is_empty()
+                || !self.attachments.is_empty()
                 || self.explicit_project().is_some());
         let (r, response) = ui.allocate_exact_size(vec2(width, 56.), Sense::click());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, label));

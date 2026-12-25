@@ -224,4 +224,70 @@
     <string name="onboarding_v2_title">Connectez votre Kepik</string>
     <string name="onboarding_v2_subtitle">Saisissez l\u2019adresse Tailscale ou locale de votre PC pour retrouver vos conversations et vos projets.</string>
     <string name="onboarding_use_local_short">Utiliser le démon local (USB / émulateur)</string>
+
+    <!-- Sélecteur multi-providers et connexions -->
+    <string name="providers_title">Connexions et modèles</string>
+    <string name="providers_add_connection">Ajouter une connexion</string>
+    <string name="providers_add_custom">Ajouter un provider personnalisé</string>
+    <string name="providers_default_connection">Connexion par défaut</string>
+    <string name="providers_connected_section">Connectés</string>
+    <string name="providers_available_section">Providers disponibles</string>
+    <string name="providers_custom_section">Providers personnalisés</string>
+    <string name="providers_add_key">Ajouter une clé API</string>
+    <string name="providers_change_key">Changer la clé API</string>
+    <string name="providers_save_key">Enregistrer la clé</string>
+    <string name="providers_key_placeholder">Collez la clé API…</string>
+    <string name="providers_forget_key">Retirer la clé</string>
+    <string name="providers_accounts_section">Comptes enregistrés</string>
+    <string name="providers_auto_switch">Basculer automatiquement si limite atteinte</string>
+    <string name="providers_remove_provider">Supprimer le provider</string>
+    <string name="providers_custom_name_label">Nom du provider</string>
+    <string name="providers_custom_url_label">URL de base API</string>
+    <string name="providers_custom_url_placeholder">https://api.exemple.com/v1</string>
+    <string name="providers_custom_format_label">Format du catalogue</string>
+    <string name="providers_custom_manual_label">IDs de modèles manuels (optionnel, séparés par virgules)</string>
+    <string name="providers_custom_preview">Aperçu des modèles</string>
+    <string name="providers_custom_save">Enregistrer le provider</string>
+    <string name="providers_no_connections">Ajoutez une connexion pour choisir un modèle.</string>
+    <string name="providers_reload">Actualiser les modèles</string>
+    <string name="providers_search_hint">Rechercher un provider ou un modèle…</string>
+    <string name="reasoning_off">Désactivé</string>
+
+    <!-- Pièces jointes et menu + identique au PC -->
+    <string name="plus_menu_title">Ajouter à la conversation</string>
+    <string name="plus_attach_photos">Joindre des photos</string>
+    <string name="plus_attach_files">Joindre des fichiers</string>
+    <string name="plus_open_folder">Ouvrir un dossier sur le PC</string>
+    <string name="plus_switch_folder">Changer de dossier</string>
+    <string name="plus_remove_folder">Retirer le dossier</string>
+    <string name="plus_copy_path">Copier le chemin</string>
+    <string name="plus_folder_none">Fichiers de la conversation (aucun dossier projet)</string>
+    <string name="attachment_remove">Retirer la pièce jointe</string>
+    <string name="attachment_preview_title">Aperçu de la pièce jointe</string>
+    <string name="attachment_uploading">Envoi…</string>
+    <string name="attachment_binary_note">Aperçu indisponible pour ce format. Kepik peut tout de même l\u2019analyser.</string>
+
+    <!-- Sous-agents, reprise, note opérateur, MCP et apparence -->
+    <string name="subagent_sheet_title">Activité du sous-agent</string>
+    <string name="subagent_empty">En attente d\u2019activité…</string>
+    <string name="session_resume_turn">Reprendre le tour</string>
+    <string name="message_action_override_note">Forcer avec une note opérateur…</string>
+    <string name="operator_note_banner">Votre prochain message sera envoyé comme note opérateur.</string>
+    <string name="gate_switch_full_access">Passer en Accès complet</string>
+    <string name="report_problem">Signaler ce problème</string>
+    <string name="perm_network_auto">Autoriser le réseau en mode Auto</string>
+    <string name="perm_read_outside">Autoriser la lecture hors du projet</string>
+    <string name="settings_appearance_mode">Affichage</string>
+    <string name="settings_mode_system">Système</string>
+    <string name="settings_mode_light">Clair</string>
+    <string name="settings_mode_dark">Sombre</string>
+    <string name="settings_color_style">Style de couleurs</string>
+    <string name="settings_style_tonal">Tonal</string>
+    <string name="settings_style_expressive">Expressif</string>
+    <string name="settings_style_vibrant">Vibrant</string>
+    <string name="settings_style_mono">Mono</string>
+    <string name="settings_reduce_motion">Réduire les animations</string>
+    <string name="settings_reduce_motion_desc">Remplace les ressorts par des transitions instantanées.</string>
+    <string name="settings_tools_section">Outils et MCP</string>
+    <string name="settings_mcp_none">Aucun serveur MCP actif</string>
 </resources>

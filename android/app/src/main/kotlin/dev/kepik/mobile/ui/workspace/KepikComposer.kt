@@ -1,8 +1,13 @@
 package dev.kepik.mobile.ui.workspace
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -43,18 +48,20 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.R
+import dev.kepik.mobile.data.AttachmentItem
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.components.ProviderMark
 import dev.kepik.mobile.ui.components.RoundedPlayMark
 import dev.kepik.mobile.ui.components.formatModelDisplayName
+import dev.kepik.mobile.ui.sessions.isManagedConversationPath
 import dev.kepik.mobile.ui.sessions.projectName
 import dev.kepik.mobile.ui.theme.KepikMotion
 
 /**
  * Floating unified composer pill inspired by Kepik Desktop and flagship mobile AI chats:
- * borderless multiline editor above a compact action row with workspace/permissions pill,
- * model pill, and a morphing send/stop button.
+ * optional operator-note header, attachment strip, borderless multiline editor, and a compact
+ * action row with workspace/attachments pill, model pill, and a 3-state send/play/stop button.
  */
 @Composable
 fun KepikComposer(
@@ -74,6 +81,14 @@ fun KepikComposer(
   interrupting: Boolean = false,
   loading: Boolean = false,
   reducedMotion: Boolean = false,
+  attachments: List<AttachmentItem> = emptyList(),
+  uploadingAttachments: Boolean = false,
+  onRemoveAttachment: (String) -> Unit = {},
+  onPreviewAttachment: (AttachmentItem) -> Unit = {},
+  canResumeTurn: Boolean = false,
+  onResumeTurn: () -> Unit = {},
+  operatorNoteArmed: Boolean = false,
+  onCancelOperatorNote: () -> Unit = {},
 ) {
   val colors = MaterialTheme.colorScheme
   var focused by remember { mutableStateOf(false) }
@@ -81,16 +96,24 @@ fun KepikComposer(
   val borderColor by
     animateColorAsState(
       targetValue =
-        if (focused) colors.primary
+        if (focused || operatorNoteArmed) colors.primary
         else colors.outlineVariant.copy(alpha = 0.7f),
       animationSpec = if (reducedMotion) snap() else KepikMotion.fastEffects(),
       label = "composer-border-color",
     )
-  val borderWidth = if (focused) 1.5.dp else 1.dp
+  val borderWidth = if (focused || operatorNoteArmed) 1.5.dp else 1.dp
 
-  val hasFolder = !selectedFolder.isNullOrBlank()
-  val showStop = running && draft.isBlank()
-  val canSend = connected && !sending && !loading && draft.isNotBlank()
+  val hasFolder =
+    !selectedFolder.isNullOrBlank() && !isManagedConversationPath(selectedFolder)
+  val draftAndAttachmentsEmpty = draft.isBlank() && attachments.isEmpty()
+  val showStop = running && draftAndAttachmentsEmpty
+  val showPlay = !running && canResumeTurn && draftAndAttachmentsEmpty
+  val canSend =
+    connected &&
+      !sending &&
+      !loading &&
+      !uploadingAttachments &&
+      (draft.isNotBlank() || attachments.isNotEmpty())
 
   Surface(
     shape = RoundedCornerShape(26.dp),
@@ -100,6 +123,66 @@ fun KepikComposer(
     modifier = modifier.fillMaxWidth(),
   ) {
     Column(modifier = Modifier.fillMaxWidth()) {
+      AnimatedVisibility(
+        visible = operatorNoteArmed,
+        enter = expandVertically(KepikMotion.fastSpatial()) + fadeIn(KepikMotion.fastEffects()),
+        exit = shrinkVertically(KepikMotion.fastSpatial()) + fadeOut(KepikMotion.fastEffects()),
+      ) {
+        Surface(
+          color = colors.primaryContainer,
+          contentColor = colors.onPrimaryContainer,
+          shape =
+            RoundedCornerShape(
+              topStart = 20.dp,
+              topEnd = 20.dp,
+              bottomStart = 8.dp,
+              bottomEnd = 8.dp,
+            ),
+          modifier =
+            Modifier.fillMaxWidth()
+              .padding(start = 6.dp, end = 6.dp, top = 6.dp),
+        ) {
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .padding(start = 14.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.operator_note_banner),
+              style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+              color = colors.onPrimaryContainer,
+              modifier = Modifier.weight(1f),
+            )
+            Surface(
+              onClick = onCancelOperatorNote,
+              shape = CircleShape,
+              color = colors.surface.copy(alpha = 0.78f),
+              contentColor = colors.onSurface,
+            ) {
+              Text(
+                text = stringResource(R.string.action_cancel),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+              )
+            }
+          }
+        }
+      }
+
+      if (attachments.isNotEmpty() || uploadingAttachments) {
+        ComposerAttachmentStrip(
+          attachments = attachments,
+          uploading = uploadingAttachments,
+          onRemove = onRemoveAttachment,
+          onPreview = onPreviewAttachment,
+          modifier =
+            Modifier.fillMaxWidth()
+              .padding(start = 12.dp, end = 12.dp, top = 10.dp),
+        )
+      }
+
       @Suppress("DEPRECATION")
       BasicTextField(
         value = draft,
@@ -154,12 +237,16 @@ fun KepikComposer(
 
         ComposerActionButton(
           showStop = showStop,
+          showPlay = showPlay,
           canSend = canSend,
           sending = sending,
           interrupting = interrupting,
           connected = connected,
+          loading = loading,
+          uploadingAttachments = uploadingAttachments,
           reducedMotion = reducedMotion,
           onSend = onSend,
+          onResumeTurn = onResumeTurn,
           onStop = onStop,
         )
       }
@@ -181,6 +268,29 @@ private fun FolderAndPermissionsPill(
     if (hasFolder) colors.onSecondaryContainer else colors.onSurfaceVariant
   val description = stringResource(R.string.composer_attach_folder)
 
+  if (!hasFolder) {
+    Surface(
+      shape = CircleShape,
+      color = containerColor,
+      contentColor = contentColor,
+      modifier =
+        Modifier.size(36.dp)
+          .clip(CircleShape)
+          .clickable(onClick = onClick)
+          .semantics { contentDescription = description },
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        KepikSymbol(
+          glyph = KepikIcons.PLUS,
+          contentDescription = null,
+          size = 18.dp,
+          tint = contentColor,
+        )
+      }
+    }
+    return
+  }
+
   val normalizedPerm = permissionMode.trim().lowercase()
   val permDotColor =
     when (normalizedPerm) {
@@ -201,7 +311,7 @@ private fun FolderAndPermissionsPill(
         .semantics { contentDescription = description },
   ) {
     Row(
-      modifier = Modifier.padding(horizontal = if (hasFolder) 11.dp else 10.dp),
+      modifier = Modifier.padding(horizontal = 11.dp),
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -211,16 +321,14 @@ private fun FolderAndPermissionsPill(
         size = 18.dp,
         tint = contentColor,
       )
-      if (hasFolder) {
-        Text(
-          text = projectName(selectedFolder.orEmpty()),
-          style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-          color = contentColor,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.widthIn(max = 118.dp),
-        )
-      }
+      Text(
+        text = projectName(selectedFolder.orEmpty()),
+        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+        color = contentColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.widthIn(max = 118.dp),
+      )
       if (permDotColor != null) {
         Box(
           modifier =
@@ -286,12 +394,16 @@ private fun ModelSelectorPill(
 @Composable
 private fun ComposerActionButton(
   showStop: Boolean,
+  showPlay: Boolean,
   canSend: Boolean,
   sending: Boolean,
   interrupting: Boolean,
   connected: Boolean,
+  loading: Boolean,
+  uploadingAttachments: Boolean,
   reducedMotion: Boolean,
   onSend: () -> Unit,
+  onResumeTurn: () -> Unit,
   onStop: () -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
@@ -302,28 +414,42 @@ private fun ComposerActionButton(
       label = "composer-action-corner",
     )
 
+  val playEnabled = connected && !sending && !loading && !uploadingAttachments
   val enabled =
-    if (showStop) connected && !interrupting
-    else canSend
+    when {
+      showStop -> connected && !interrupting
+      showPlay -> playEnabled
+      else -> canSend
+    }
 
   val containerColor =
     when {
       showStop -> colors.secondaryContainer
+      showPlay && playEnabled -> colors.primary
       canSend -> colors.primary
       else -> colors.surfaceContainerHighest
     }
   val contentColor =
     when {
       showStop -> colors.onSecondaryContainer
-      canSend -> colors.onPrimary
+      (showPlay && playEnabled) || canSend -> colors.onPrimary
       else -> colors.onSurfaceVariant.copy(alpha = 0.5f)
     }
   val description =
-    if (showStop) stringResource(R.string.session_stop)
-    else stringResource(R.string.session_send)
+    when {
+      showStop -> stringResource(R.string.session_stop)
+      showPlay -> stringResource(R.string.session_resume_turn)
+      else -> stringResource(R.string.session_send)
+    }
 
   Surface(
-    onClick = { if (showStop) onStop() else onSend() },
+    onClick = {
+      when {
+        showStop -> onStop()
+        showPlay -> onResumeTurn()
+        else -> onSend()
+      }
+    },
     enabled = enabled,
     shape = RoundedCornerShape(cornerRadius),
     color = containerColor,
@@ -350,10 +476,18 @@ private fun ComposerActionButton(
             filled = true,
           )
         }
-        else -> {
+        showPlay -> {
           RoundedPlayMark(
             color = contentColor,
             modifier = Modifier.size(18.dp),
+          )
+        }
+        else -> {
+          KepikSymbol(
+            glyph = KepikIcons.ARROW_UP,
+            contentDescription = null,
+            size = 20.dp,
+            tint = contentColor,
           )
         }
       }

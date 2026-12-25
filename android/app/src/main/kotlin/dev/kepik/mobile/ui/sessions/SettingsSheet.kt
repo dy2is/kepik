@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -52,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,18 +62,22 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kepik.mobile.R
 import dev.kepik.mobile.data.AppSettings
+import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
+import dev.kepik.mobile.data.DisplayThemeMode
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.ThemeMode
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.theme.KepikAccent
+import dev.kepik.mobile.ui.theme.KepikColorStyle
 import dev.kepik.mobile.ui.theme.KepikTextStyles
 import dev.kepik.mobile.ui.theme.KepikTheme
 import dev.kepik.mobile.ui.theme.contrastOnColor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 
 typealias SettingsThemeMode = ThemeMode
@@ -80,11 +87,35 @@ data class SettingsActions(
   val saveServerUrl: suspend (String) -> Unit,
   val setThemeMode: suspend (ThemeMode) -> Unit,
   val setSeedColor: suspend (Long) -> Unit,
-  val applyPcTheme: suspend (Long) -> Unit,
+  val applyPcTheme: suspend (Long, DisplayThemeMode?, String?) -> Unit,
+  val setDisplayMode: suspend (DisplayThemeMode) -> Unit = {},
+  val setColorStyle: suspend (String) -> Unit = {},
+  val setReduceMotion: suspend (Boolean) -> Unit = {},
   val setNotifications: suspend (Boolean) -> Unit,
   val reconnect: suspend (String) -> Unit,
   val disconnect: () -> Unit,
-)
+) {
+  constructor(
+    saveServerUrl: suspend (String) -> Unit,
+    setThemeMode: suspend (ThemeMode) -> Unit,
+    setSeedColor: suspend (Long) -> Unit,
+    applyPcTheme: suspend (Long) -> Unit,
+    setNotifications: suspend (Boolean) -> Unit,
+    reconnect: suspend (String) -> Unit,
+    disconnect: () -> Unit,
+  ) : this(
+    saveServerUrl = saveServerUrl,
+    setThemeMode = setThemeMode,
+    setSeedColor = setSeedColor,
+    applyPcTheme = { seed, _, _ -> applyPcTheme(seed) },
+    setDisplayMode = {},
+    setColorStyle = {},
+    setReduceMotion = {},
+    setNotifications = setNotifications,
+    reconnect = reconnect,
+    disconnect = disconnect,
+  )
+}
 
 private val DesktopAccentSwatches: List<KepikAccent> =
   listOf(
@@ -122,6 +153,7 @@ fun SettingsSheet(
   var pingResult by remember { mutableStateOf<String?>(null) }
   var pcThemeNote by remember { mutableStateOf<String?>(null) }
   var serverVersion by remember { mutableStateOf<String?>(null) }
+  var capabilities by remember { mutableStateOf<CapabilitiesSnapshot?>(null) }
 
   val unreachableLabel = stringResource(R.string.connection_error_unreachable)
 
@@ -131,6 +163,9 @@ fun SettingsSheet(
       if (serverVersion == null) {
         serverVersion =
           runCatching { daemonVersionLabel(client.version()) }.getOrNull()
+      }
+      if (capabilities == null) {
+        capabilities = runCatching { client.capabilities() }.getOrNull()
       }
     }
   }
@@ -190,14 +225,24 @@ fun SettingsSheet(
             val info = client.theme()
             val accentKey = (info["accent"] as? JsonPrimitive)?.contentOrNull
             val source = (info["source"] as? JsonPrimitive)?.contentOrNull
-            val resolution = resolvePcTheme(accentKey, source)
-            actions.applyPcTheme(resolution.seedColor)
+            val dark = (info["dark"] as? JsonPrimitive)?.booleanOrNull
+            val colorStyle = (info["color_style"] as? JsonPrimitive)?.contentOrNull
+            val resolution = resolvePcTheme(accentKey, source, dark, colorStyle)
+            actions.applyPcTheme(
+              resolution.seedColor,
+              resolution.displayMode,
+              resolution.colorStyle,
+            )
             pcThemeNote = resolution.note
           } catch (cancellation: CancellationException) {
             throw cancellation
           } catch (_: Exception) {
             val fallback = resolvePcTheme(accentKey = null, source = "invalid")
-            actions.applyPcTheme(fallback.seedColor)
+            actions.applyPcTheme(
+              fallback.seedColor,
+              fallback.displayMode,
+              fallback.colorStyle,
+            )
             pcThemeNote = fallback.note
           }
         }
@@ -257,6 +302,16 @@ fun SettingsSheet(
       onToggleNotifications = { enabled ->
         scope.launch { actions.setNotifications(enabled) }
       },
+      onSelectDisplayMode = { mode ->
+        scope.launch { actions.setDisplayMode(mode) }
+      },
+      onSelectColorStyle = { style ->
+        scope.launch { actions.setColorStyle(style) }
+      },
+      onToggleReduceMotion = { reduced ->
+        scope.launch { actions.setReduceMotion(reduced) }
+      },
+      capabilities = capabilities,
       modifier =
         Modifier.verticalScroll(rememberScrollState())
           .navigationBarsPadding(),
@@ -288,6 +343,7 @@ fun SettingsSheet(
 /**
  * Pure stateless settings sheet body exported for direct Robolectric screenshot rendering.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsSheetContent(
   settings: AppSettings,
@@ -307,6 +363,10 @@ fun SettingsSheetContent(
   onSelectSeed: (Long) -> Unit,
   onToggleNotifications: (Boolean) -> Unit,
   modifier: Modifier = Modifier,
+  onSelectDisplayMode: (DisplayThemeMode) -> Unit = {},
+  onSelectColorStyle: (String) -> Unit = {},
+  onToggleReduceMotion: (Boolean) -> Unit = {},
+  capabilities: CapabilitiesSnapshot? = null,
 ) {
   val colors = MaterialTheme.colorScheme
   val isFrench = LocalConfiguration.current.locales[0]?.language == "fr"
@@ -514,42 +574,98 @@ fun SettingsSheetContent(
           modifier = Modifier.fillMaxWidth().padding(16.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          val modes = SettingsThemeMode.entries
-          Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = colors.surfaceContainerHigh,
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Row(
-              modifier = Modifier.fillMaxWidth().padding(4.dp),
-              horizontalArrangement = Arrangement.spacedBy(4.dp),
+          // Affichage: Système | Clair | Sombre
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = stringResource(R.string.settings_appearance_mode),
+              style = MaterialTheme.typography.labelMedium,
+              color = colors.onSurfaceVariant,
+            )
+            val displayModes =
+              listOf(
+                DisplayThemeMode.System to stringResource(R.string.settings_mode_system),
+                DisplayThemeMode.Light to stringResource(R.string.settings_mode_light),
+                DisplayThemeMode.Dark to stringResource(R.string.settings_mode_dark),
+              )
+            Surface(
+              shape = RoundedCornerShape(18.dp),
+              color = colors.surfaceContainerHigh,
+              modifier = Modifier.fillMaxWidth(),
             ) {
-              modes.forEach { mode ->
-                val selected = settings.themeMode == mode
-                val label =
-                  when (mode) {
-                    SettingsThemeMode.Dynamic -> if (isFrench) "Système" else "System"
-                    SettingsThemeMode.Seed -> "Kepik"
-                    SettingsThemeMode.Pc -> "PC"
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                displayModes.forEach { (mode, label) ->
+                  val selected = settings.displayMode == mode
+                  Box(
+                    modifier =
+                      Modifier.weight(1f)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                          if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
+                        )
+                        .clickable { onSelectDisplayMode(mode) },
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    Text(
+                      text = label,
+                      style = MaterialTheme.typography.labelLarge,
+                      color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
                   }
-                Box(
-                  modifier =
-                    Modifier.weight(1f)
-                      .height(40.dp)
-                      .clip(RoundedCornerShape(14.dp))
-                      .background(
-                        if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
-                      )
-                      .clickable { onSelectThemeMode(mode) },
-                  contentAlignment = Alignment.Center,
-                ) {
-                  Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
+                }
+              }
+            }
+          }
+
+          // Couleurs: Système | Kepik | PC
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = stringResource(R.string.settings_theme_label),
+              style = MaterialTheme.typography.labelMedium,
+              color = colors.onSurfaceVariant,
+            )
+            val modes = SettingsThemeMode.entries
+            Surface(
+              shape = RoundedCornerShape(18.dp),
+              color = colors.surfaceContainerHigh,
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                modes.forEach { mode ->
+                  val selected = settings.themeMode == mode
+                  val label =
+                    when (mode) {
+                      SettingsThemeMode.Dynamic -> if (isFrench) "Système" else "System"
+                      SettingsThemeMode.Seed -> "Kepik"
+                      SettingsThemeMode.Pc -> "PC"
+                    }
+                  Box(
+                    modifier =
+                      Modifier.weight(1f)
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                          if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
+                        )
+                        .clickable { onSelectThemeMode(mode) },
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    Text(
+                      text = label,
+                      style = MaterialTheme.typography.labelLarge,
+                      color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
                 }
               }
             }
@@ -623,6 +739,87 @@ fun SettingsSheetContent(
               }
             }
           }
+
+          // Style de couleurs: Tonal | Expressif | Vibrant | Mono (when not Dynamic)
+          AnimatedVisibility(visible = settings.themeMode != SettingsThemeMode.Dynamic) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = stringResource(R.string.settings_color_style),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant,
+              )
+              val currentStyle = KepikColorStyle.fromWire(settings.colorStyle)
+              val styles =
+                listOf(
+                  KepikColorStyle.Tonal to stringResource(R.string.settings_style_tonal),
+                  KepikColorStyle.Expressive to stringResource(R.string.settings_style_expressive),
+                  KepikColorStyle.Vibrant to stringResource(R.string.settings_style_vibrant),
+                  KepikColorStyle.Monochrome to stringResource(R.string.settings_style_mono),
+                )
+              Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = colors.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(4.dp),
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  styles.forEach { (style, label) ->
+                    val selected = currentStyle == style
+                    Box(
+                      modifier =
+                        Modifier.weight(1f)
+                          .height(38.dp)
+                          .clip(RoundedCornerShape(14.dp))
+                          .background(
+                            if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
+                          )
+                          .clickable { onSelectColorStyle(style.wire) },
+                      contentAlignment = Alignment.Center,
+                    ) {
+                      Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          HorizontalDivider(color = KepikTheme.colors.hairline, thickness = 0.5.dp)
+
+          // Réduire les animations
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              Text(
+                text = stringResource(R.string.settings_reduce_motion),
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.onSurface,
+              )
+              Text(
+                text = stringResource(R.string.settings_reduce_motion_desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = settings.reduceMotion,
+              onCheckedChange = onToggleReduceMotion,
+            )
+          }
         }
       }
     }
@@ -666,6 +863,83 @@ fun SettingsSheetContent(
       }
     }
 
+    // 4. Outils et MCP
+    if (capabilities != null) {
+      Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        SettingsGroupHeader(stringResource(R.string.settings_tools_section))
+        Surface(
+          shape = RoundedCornerShape(20.dp),
+          color = colors.surfaceContainer,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            val allServers = capabilities.mcpHttpServers + capabilities.mcpStdioServers
+            if (allServers.isEmpty()) {
+              Text(
+                text = stringResource(R.string.settings_mcp_none),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+              )
+            } else {
+              Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                capabilities.mcpHttpServers.forEach { server ->
+                  McpServerBadgeRow(name = server, transport = "HTTP")
+                }
+                capabilities.mcpStdioServers.forEach { server ->
+                  McpServerBadgeRow(name = server, transport = "stdio")
+                }
+              }
+            }
+
+            if (capabilities.skills.isNotEmpty() || capabilities.enabledTools.isNotEmpty()) {
+              HorizontalDivider(color = KepikTheme.colors.hairline, thickness = 0.5.dp)
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                if (capabilities.skills.isNotEmpty()) {
+                  Surface(
+                    shape = CircleShape,
+                    color = colors.secondaryContainer,
+                    contentColor = colors.onSecondaryContainer,
+                  ) {
+                    Text(
+                      text =
+                        if (isFrench) "${capabilities.skills.size} compétences"
+                        else "${capabilities.skills.size} skills",
+                      style = MaterialTheme.typography.labelMedium,
+                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                  }
+                }
+                if (capabilities.enabledTools.isNotEmpty()) {
+                  Surface(
+                    shape = CircleShape,
+                    color = colors.surfaceContainerHigh,
+                    contentColor = colors.onSurfaceVariant,
+                  ) {
+                    Text(
+                      text =
+                        if (isFrench) "${capabilities.enabledTools.size} outils actifs"
+                        else "${capabilities.enabledTools.size} active tools",
+                      style = MaterialTheme.typography.labelMedium,
+                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Subtle centered footer
     val footerText =
       if (!serverVersion.isNullOrBlank()) {
@@ -680,6 +954,45 @@ fun SettingsSheetContent(
       textAlign = TextAlign.Center,
       modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
     )
+  }
+}
+
+@Composable
+private fun McpServerBadgeRow(
+  name: String,
+  transport: String,
+) {
+  val colors = MaterialTheme.colorScheme
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    KepikSymbol(
+      glyph = KepikIcons.PLUGS_CONNECTED,
+      contentDescription = null,
+      size = 16.dp,
+      tint = colors.primary,
+    )
+    Text(
+      text = name,
+      style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+      color = colors.onSurface,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
+    Surface(
+      shape = CircleShape,
+      color = colors.surfaceContainerHigh,
+      contentColor = colors.onSurfaceVariant,
+    ) {
+      Text(
+        text = transport,
+        style = KepikTextStyles.Mono,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+      )
+    }
   }
 }
 

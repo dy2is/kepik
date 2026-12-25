@@ -120,7 +120,9 @@ const SWARM_RPC_METHODS: &[&str] = &[
 ];
 pub(crate) const READ_ONLY_SLICE_CODE: &str = "read_only_slice";
 
+mod attachments_rpc;
 mod permissions;
+mod providers_rpc;
 mod reasoning;
 mod settings;
 mod subagent_thread;
@@ -942,8 +944,10 @@ impl Daemon {
 
     fn refuse_if_draining(&self, request: &RpcRequest) -> Option<RpcResponse> {
         (self.is_draining()
-            && (request.method == "new"
-                || SESSION_MUTATING_METHODS.contains(&request.method.as_str())))
+            && (matches!(
+                request.method.as_str(),
+                "new" | "providers" | "upload_attachment"
+            ) || SESSION_MUTATING_METHODS.contains(&request.method.as_str())))
         .then(|| {
             RpcResponse::failure(
                 request,
@@ -1122,6 +1126,22 @@ impl Daemon {
                 Ok(result) => RpcResponse::ok(&request, result),
                 Err(error) => RpcResponse::failure(&request, "settings", error.to_string()),
             },
+            "providers" => match self.providers_request(&request.params).await {
+                Ok(result) => RpcResponse::ok(&request, result),
+                Err(error) => RpcResponse::failure(&request, "providers", error.to_string()),
+            },
+            "upload_attachment" => match self.upload_attachment(&request.params) {
+                Ok(result) => RpcResponse::ok(&request, result),
+                Err(error) => {
+                    RpcResponse::failure(&request, "upload_attachment", error.to_string())
+                }
+            },
+            "attachment_preview" => match self.attachment_preview(&request.params) {
+                Ok(result) => RpcResponse::ok(&request, result),
+                Err(error) => {
+                    RpcResponse::failure(&request, "attachment_preview", error.to_string())
+                }
+            },
             "ping" => RpcResponse::ok(&request, json!({"ok": true})),
             "theme" => RpcResponse::ok(&request, self.theme()),
             "version" => match serde_json::to_value(self.version()) {
@@ -1134,6 +1154,13 @@ impl Daemon {
                     .sessions()
                     .into_iter()
                     .filter(|session| cwd.is_none_or(|cwd| session_cwd_matches(&session.cwd, cwd)))
+                    .map(|session| {
+                        let is_managed = !self.config.folderless
+                            && is_managed_conversation_path(&self.config.kepik_home, &session.cwd);
+                        let mut value = json!(session);
+                        value["managed_space"] = json!(is_managed);
+                        value
+                    })
                     .collect::<Vec<_>>();
                 RpcResponse::ok(&request, json!({"sessions": sessions}))
             }
@@ -1169,9 +1196,16 @@ impl Daemon {
             }
             "new" => match self.new_session(&request.params) {
                 Ok(session) => {
-                    let mut result =
-                        json!({"session":session,"attached":true,"model":session.model});
+                    let is_managed = !self.config.folderless
+                        && is_managed_conversation_path(&self.config.kepik_home, &session.cwd);
+                    let mut result = json!({
+                        "session": session,
+                        "attached": true,
+                        "model": session.model,
+                        "managed_space": is_managed,
+                    });
                     result["session"]["folderless"] = json!(self.config.folderless);
+                    result["session"]["managed_space"] = json!(is_managed);
                     RpcResponse::ok(&request, result)
                 }
                 Err(error) => RpcResponse::failure(&request, "new_session", error.to_string()),
@@ -2009,6 +2043,55 @@ impl Daemon {
         Ok(journal)
     }
 
+    fn resolve_session_workspace(&self, params: &Value) -> io::Result<(PathBuf, bool)> {
+        let requested = match params.get("cwd") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()).filter(|s| !s.trim().is_empty()),
+            Some(_) => return Err(invalid("new requires cwd")),
+        };
+        if let Some(cwd) = requested {
+            let path = Path::new(cwd);
+            let files = self.config.project_files_for(path)?;
+            let path = files.map_or(path, FsTool::workspace_root);
+            if !path.is_dir() {
+                return Err(invalid("cwd is not a directory"));
+            }
+            return Ok((
+                path.to_owned(),
+                is_managed_conversation_path(&self.config.kepik_home, cwd),
+            ));
+        }
+        // A bound launcher cannot grant a different project via session metadata.
+        if let Some(root) = self.config.skills_workspace_root() {
+            if self.config.project_files_for(root)?.is_some() {
+                if is_managed_conversation_path(&self.config.kepik_home, &root.to_string_lossy()) {
+                    return Ok((root.to_owned(), true));
+                }
+                return Err(invalid("This daemon is bound to a project. Select its launch folder or use a standalone daemon."));
+            }
+        }
+        let base = if let Some(root) = self.config.effects_workspace() {
+            root.join("conversations")
+        } else if self.config.read_only_slice {
+            // Read tools must never receive a root inside the journal directory.
+            desktop_conversations_dir()
+                .ok_or_else(|| invalid("Conversation storage unavailable."))?
+        } else {
+            self.config.kepik_home.join("conversations")
+        };
+        create_private_dir_all(&base)?;
+        let base = base.canonicalize()?;
+        if self.config.read_only_slice {
+            let home = self.config.kepik_home.canonicalize()?;
+            if base.starts_with(&home) || home.starts_with(&base) {
+                return Err(invalid("Conversation storage overlaps daemon state."));
+            }
+        }
+        let dir = base.join(uuid::Uuid::new_v4().simple().to_string());
+        create_private_dir(&dir)?;
+        Ok((dir, true))
+    }
+
     fn new_session(&self, params: &Value) -> io::Result<SessionSummary> {
         if self.config.folderless {
             let control = self.settings.control.as_deref().filter(|s| !s.is_empty());
@@ -2040,16 +2123,8 @@ impl Daemon {
             self.sessions.write().unwrap().insert(sid, summary.clone());
             return Ok(summary);
         }
-        let cwd = params
-            .get("cwd")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("new requires cwd"))?;
-        let cwd_path = Path::new(cwd);
-        let project_files = self.config.project_files_for(cwd_path)?;
-        let cwd_path = project_files.map_or(cwd_path, FsTool::workspace_root);
-        if project_files.is_none() && !cwd_path.is_dir() {
-            return Err(invalid("cwd is not a directory"));
-        }
+        let (allocated_cwd, is_managed) = self.resolve_session_workspace(params)?;
+        let cwd_path = allocated_cwd.as_path();
         #[cfg(test)]
         if let Some(preview) = self.account_preview() {
             let journal = preview.create(&self.config.kepik_home, cwd_path, params)?;
@@ -2089,8 +2164,11 @@ impl Daemon {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("s_{}", uuid::Uuid::new_v4().simple()));
-        let journal =
+        let mut journal =
             Journal::create_session(&self.config.kepik_home, &session_id, cwd_path, None, &model)?;
+        if is_managed {
+            journal.emit("meta", json!({"managed_space": true}))?;
+        }
         if journal.is_folderless()? {
             return Err(invalid("This conversation has no project."));
         }
@@ -2221,6 +2299,7 @@ impl Daemon {
             context,
         };
         let model = snapshot.session.model.clone();
+        let session_cwd = snapshot.session.cwd.clone();
         let mut result = attach_result(
             snapshot,
             self.composer_metadata(&model, model_revision).as_ref(),
@@ -2232,10 +2311,19 @@ impl Daemon {
                 composer.insert("planned_effort".into(), reasoning["effort"].clone());
             }
         }
+        let is_managed = !self.config.folderless
+            && (meta.get("managed_space").and_then(Value::as_bool) == Some(true)
+                || is_managed_conversation_path(&self.config.kepik_home, &session_cwd));
         result["reasoning"] = reasoning;
         result["permissions"] = self.permissions_state(session_id, &meta);
         result["session"]["folderless"] = json!(self.config.folderless);
+        result["session"]["managed_space"] = json!(is_managed);
+        result["managed_space"] = json!(is_managed);
         result["connection_name"] = json!(self.settings.label(&meta));
+        result["provider"] = json!(meta
+            .get("connection")
+            .and_then(Value::as_str)
+            .unwrap_or_default());
         if let Some(provider) = meta
             .get("connection")
             .and_then(Value::as_str)
@@ -2272,11 +2360,12 @@ impl Daemon {
                 .transpose()
         };
         let text = string_param("text")?;
+        let attachments = attachments_rpc::parse_attachments_param(params)?;
         let mode = string_param("mode")?;
         let cqid = string_param("cqid")?;
         let reconciliation = string_param("reconciliation")?;
         if let Some(cqid) = &cqid {
-            if text.is_none()
+            if (text.is_none() && attachments.is_empty())
                 || cqid.trim().is_empty()
                 || cqid.len() > 256
                 || cqid.chars().any(char::is_control)
@@ -2287,8 +2376,15 @@ impl Daemon {
                 return Err(invalid("queue cqid must be an opaque ID, not a credential"));
             }
         }
-        self.send_actor_queue(session_id, text, mode, cqid, reconciliation)
-            .await
+        self.send_actor_queue_with_attachments(
+            session_id,
+            text,
+            mode,
+            cqid,
+            reconciliation,
+            attachments,
+        )
+        .await
     }
 
     async fn queue_edit(&self, params: &Value) -> io::Result<Value> {
@@ -2405,7 +2501,16 @@ impl Daemon {
             .iter()
             .filter(|event| event.n().unwrap_or_default() >= start)
             .take(limit as usize)
-            .map(|event| event.to_value())
+            .map(|event| {
+                let mut value = event.to_value();
+                if event.kind() == Some("user") && event.get("attachments").is_some() {
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.remove("media");
+                        fields.remove("provider_text");
+                    }
+                }
+                value
+            })
             .collect::<Vec<_>>();
         Ok(json!({
             "session_id": session_id,
@@ -2964,9 +3069,19 @@ impl Daemon {
                             // and gate requests on this socket keep flowing;
                             // req_id correlation makes out-of-order replies
                             // safe. This path never touches attach state.
-                            if matches!(request_method.as_str(),"models"|"settings") {
+                            if request_method == "providers" && request.params["op"] == "switch_model"
+                                && !session_id_from(&request.params, "switch_model").is_ok_and(|sid| Some(sid) == attached_session.as_deref())
+                            {
+                                let reply = RpcResponse::failure(&request, NOT_ATTACHED_CODE, "Attach to this conversation before switching providers.");
+                                let frame = serde_json::to_string(&ServerFrame::response(reply)).map_err(io::Error::other)?;
+                                enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
+                                continue;
+                            }
+                            if matches!(request_method.as_str(), "models" | "settings" | "providers") {
                                 picker_stops.retain(|_, stop| !stop.is_closed());
-                                if request_method == "settings" && request.params["op"] == "cancel_pending" {
+                                if matches!(request_method.as_str(), "settings" | "providers")
+                                    && request.params["op"] == "cancel_pending"
+                                {
                                     if let Some(stop) = request.params["request_id"].as_u64().and_then(|id| picker_stops.remove(&id)) {
                                         let (done, wait) = oneshot::channel();
                                         if stop.send(done).is_ok() {
@@ -2998,7 +3113,16 @@ impl Daemon {
                                 }
                                 let daemon = self.clone();
                                 let outgoing = outgoing_tx.clone();
-                                let cancellable = request_method == "models" || (matches!(request.params["op"].as_str(),Some("connect" | "add_account" | "preview_provider")) && !matches!(request.params["provider"].as_str(),Some("logout"|"forget_router")));
+                                let cancellable = request_method == "models"
+                                    || (matches!(request_method.as_str(), "settings" | "providers")
+                                        && matches!(
+                                            request.params["op"].as_str(),
+                                            Some("connect" | "add_account" | "preview_provider")
+                                        )
+                                        && !matches!(
+                                            request.params["provider"].as_str(),
+                                            Some("logout" | "forget_router")
+                                        ));
                                 let stop = request.correlation_id().and_then(Value::as_u64).filter(|_|cancellable).map(|id| {
                                     let (send, receive) = oneshot::channel();
                                     picker_stops.insert(id,send);
@@ -4184,14 +4308,16 @@ impl Daemon {
 
     async fn start_chat(&self, params: &Value) -> io::Result<Value> {
         let session_id = session_id_from(params, "chat")?.to_owned();
-        let prompt = params
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("chat requires text"))?
-            .to_owned();
+        let attachments = attachments_rpc::parse_attachments_param(params)?;
+        let prompt = match params.get("text") {
+            Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) if !attachments.is_empty() => String::new(),
+            _ => return Err(invalid("chat requires text")),
+        };
         if params["continue_turn"] == true {
             let target = validate_override_turn_id(params["turn_id"].as_str().unwrap_or_default())?;
             if !prompt.is_empty()
+                || !attachments.is_empty()
                 || self.config.deepthink_enabled()
                 || params.as_object().is_none_or(|o| {
                     o.keys().any(|k| {
@@ -4210,10 +4336,10 @@ impl Daemon {
                 .send_actor_chat(&session_id, prompt, None, Some(target.to_owned()), None)
                 .await;
         }
-        if prompt.is_empty() {
+        if prompt.is_empty() && attachments.is_empty() {
             return Err(invalid("chat text is empty"));
         }
-        self.send_actor_chat(&session_id, prompt, None, None, None)
+        self.send_actor_chat_with_attachments(&session_id, prompt, attachments, None, None, None)
             .await
     }
 
@@ -4630,6 +4756,18 @@ impl Daemon {
     /// check. Gate answers name a gate, so their session comes from the
     /// pending gate; an unknown gate is left to the normal handler error.
     fn mutation_target_session(&self, request: &RpcRequest) -> Option<Result<String, String>> {
+        if request.method == "attachment_preview"
+            || (request.method == "upload_attachment"
+                && ["session_id", "session", "sid"]
+                    .iter()
+                    .any(|key| request.params.get(key).is_some()))
+        {
+            return Some(
+                session_id_from(&request.params, &request.method)
+                    .map(str::to_owned)
+                    .map_err(|e| e.to_string()),
+            );
+        }
         // Swarm RPCs check membership in the dispatcher, including for
         // callers without a socket. Other mutations use this socket gate.
         if SWARM_RPC_METHODS.contains(&request.method.as_str())
@@ -4637,8 +4775,11 @@ impl Daemon {
         {
             return None;
         }
-        // `queue` without text is a snapshot read, not a mutation.
-        if request.method == "queue" && request.params.get("text").is_none() {
+        // `queue` without text or attachments is a snapshot read, not a mutation.
+        if request.method == "queue"
+            && request.params.get("text").is_none()
+            && request.params.get("attachments").is_none()
+        {
             return None;
         }
         // Global or read-only `permissions` queries do not target a session mutation.
@@ -4679,6 +4820,26 @@ impl Daemon {
         override_target: Option<String>,
         submission_id: Option<String>,
     ) -> io::Result<Value> {
+        self.send_actor_chat_with_attachments(
+            session_id,
+            prompt,
+            Vec::new(),
+            model,
+            override_target,
+            submission_id,
+        )
+        .await
+    }
+
+    async fn send_actor_chat_with_attachments(
+        &self,
+        session_id: &str,
+        prompt: String,
+        attachments: Vec<Value>,
+        model: Option<String>,
+        override_target: Option<String>,
+        submission_id: Option<String>,
+    ) -> io::Result<Value> {
         self.await_active_login(session_id).await?;
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
@@ -4687,6 +4848,7 @@ impl Daemon {
                 .tx
                 .send(SessionActorCommand::Chat {
                     prompt: prompt.clone(),
+                    attachments: attachments.clone(),
                     model: model.clone(),
                     override_target: override_target.clone(),
                     submission_id: submission_id.clone(),
@@ -4738,6 +4900,7 @@ impl Daemon {
         ))
     }
 
+    #[cfg(test)]
     async fn send_actor_queue(
         &self,
         session_id: &str,
@@ -4746,6 +4909,26 @@ impl Daemon {
         cqid: Option<String>,
         reconciliation: Option<String>,
     ) -> io::Result<Value> {
+        self.send_actor_queue_with_attachments(
+            session_id,
+            text,
+            mode,
+            cqid,
+            reconciliation,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn send_actor_queue_with_attachments(
+        &self,
+        session_id: &str,
+        text: Option<String>,
+        mode: Option<String>,
+        cqid: Option<String>,
+        reconciliation: Option<String>,
+        attachments: Vec<Value>,
+    ) -> io::Result<Value> {
         for _ in 0..2 {
             let actor = self.ensure_session_actor(session_id)?;
             let (response_tx, response_rx) = oneshot::channel();
@@ -4753,6 +4936,7 @@ impl Daemon {
                 .tx
                 .send(SessionActorCommand::Queue {
                     text: text.clone(),
+                    attachments: attachments.clone(),
                     mode: mode.clone(),
                     cqid: cqid.clone(),
                     reconciliation: reconciliation.clone(),
@@ -5137,6 +5321,7 @@ impl Daemon {
         &self,
         session_id: &str,
         prompt: String,
+        attachments: Vec<Value>,
         continuation: Option<String>,
         running_guard: RunningFlagGuard,
         actor_command_tx: mpsc::Sender<SessionActorCommand>,
@@ -5509,12 +5694,24 @@ impl Daemon {
             })?)
         };
 
+        let (effective_prompt, media_parts, attachment_metas) = if attachments.is_empty() {
+            (prompt.clone(), Vec::new(), Vec::new())
+        } else {
+            let root = self.attachment_root(&lease_journal)?;
+            let resolved = self.resolve_turn_attachments(&root, &prompt, &attachments)?;
+            (
+                resolved.effective_prompt,
+                resolved.media_parts,
+                resolved.attachment_metas,
+            )
+        };
+
         let mut deepthink = if self.config.deepthink_enabled() && !deepthink_controller_active {
             let mut forbidden = vec![workspace()?, self.config.kepik_home.as_path()];
             if let Some(root) = self.config.effects_workspace() {
                 forbidden.push(root);
             }
-            Some(self.bind_deepthink(session_id, &prompt, &forbidden)?)
+            Some(self.bind_deepthink(session_id, &effective_prompt, &forbidden)?)
         } else {
             None
         };
@@ -5549,7 +5746,7 @@ impl Daemon {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("run_{run_id}")),
             None,
-            &prompt,
+            &effective_prompt,
             unix_seconds(),
         );
         let turn_id_for_task = turn_id_ref.clone();
@@ -5578,6 +5775,7 @@ impl Daemon {
                 let mut engine = engine;
                 let mut spooler = StreamSpooler::new(&daemon.config.kepik_home, &session_id);
                 {
+                    let live_attachments = attachment_metas.clone();
                     let mut on_event = |event: EngineEvent| {
                         if let EngineEvent::TurnStarted {
                             turn_id: started,
@@ -5639,6 +5837,13 @@ impl Daemon {
                         if let Some(mut wire) =
                             event_to_wire(&session_id, event, &event_seq, turn_id.as_deref())
                         {
+                            if wire.event == "user"
+                                && wire.payload.get("accepted_event_n").is_some()
+                                && wire.payload.get("steer").is_none()
+                                && !live_attachments.is_empty()
+                            {
+                                wire.payload["attachments"] = json!(live_attachments);
+                            }
                             if let Some(previous) = continuation
                                 .as_deref()
                                 .filter(|_| wire.event == "turn_start")
@@ -5680,9 +5885,24 @@ impl Daemon {
                                 journal_n: None,
                             });
                         }
+                    } else if media_parts.is_empty() && attachment_metas.is_empty() {
+                        let _ = engine
+                            .chat_events_cancellable(
+                                &effective_prompt,
+                                &cancellation_for_task,
+                                &mut on_event,
+                            )
+                            .await;
                     } else {
                         let _ = engine
-                            .chat_events_cancellable(&prompt, &cancellation_for_task, &mut on_event)
+                            .chat_events_cancellable_with_attachments(
+                                &prompt,
+                                &effective_prompt,
+                                media_parts,
+                                attachment_metas,
+                                &cancellation_for_task,
+                                &mut on_event,
+                            )
                             .await;
                     }
                 }
@@ -7979,6 +8199,61 @@ mod effects_host_tests {
         assert!(daemon.sessions().is_empty());
         assert!(daemon.session_summary_cache.lock().unwrap().is_empty());
     }
+}
+
+fn private_dir_builder() -> std::fs::DirBuilder {
+    #[cfg(unix)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
+fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    private_dir_builder().recursive(true).create(path)
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    private_dir_builder().create(path)
+}
+
+fn desktop_conversations_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    data.filter(|p| p.is_absolute())
+        .map(|p| p.join("Kepik/Conversations"))
+}
+
+pub(crate) fn is_managed_conversation_path(kepik_home: &Path, cwd: &str) -> bool {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = normalize_cwd_for_match(trimmed);
+    let home_convs = normalize_cwd_for_match(&kepik_home.join("conversations").to_string_lossy());
+    let path = Path::new(&norm);
+    let is_32_hex = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !is_32_hex {
+        return false;
+    }
+    if path.parent() == Some(Path::new(&home_convs)) {
+        return true;
+    }
+    desktop_conversations_dir().is_some_and(|base| {
+        path.parent() == Some(Path::new(&normalize_cwd_for_match(&base.to_string_lossy())))
+    })
 }
 
 /// Compare two session `cwd` strings tolerating Windows `\\?\` verbatim

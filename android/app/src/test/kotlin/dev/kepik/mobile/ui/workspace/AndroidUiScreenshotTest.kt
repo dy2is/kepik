@@ -1,6 +1,11 @@
 package dev.kepik.mobile.ui.workspace
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import android.util.Base64
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +14,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -20,8 +28,11 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.data.AppSettings
+import dev.kepik.mobile.data.AttachmentItem
+import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.ContextUsageState
+import dev.kepik.mobile.data.DisplayThemeMode
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.ModelOption
 import dev.kepik.mobile.data.ModelsCatalog
@@ -30,6 +41,11 @@ import dev.kepik.mobile.data.PermissionsState
 import dev.kepik.mobile.data.PlanState
 import dev.kepik.mobile.data.PlanStep
 import dev.kepik.mobile.data.PlanStepStatus
+import dev.kepik.mobile.data.ProviderAccountInfo
+import dev.kepik.mobile.data.ProviderModelItem
+import dev.kepik.mobile.data.ProviderPresetInfo
+import dev.kepik.mobile.data.ProviderProfilePool
+import dev.kepik.mobile.data.ProviderStatusSnapshot
 import dev.kepik.mobile.data.ReasoningState
 import dev.kepik.mobile.data.SessionSummary
 import dev.kepik.mobile.data.SubagentItem
@@ -44,6 +60,7 @@ import dev.kepik.mobile.ui.sessions.SessionsUiState
 import dev.kepik.mobile.ui.sessions.SettingsSheetContent
 import dev.kepik.mobile.ui.theme.KepikAccent
 import dev.kepik.mobile.ui.theme.KepikTheme
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import org.junit.Before
@@ -71,10 +88,38 @@ class AndroidUiScreenshotTest {
 
   private val sampleProjects =
     listOf(
-      "C:\\Users\\Dysis\\Documents\\Projects\\vsllm-hub",
-      "C:\\Users\\Dysis\\Documents\\Projects\\kepik",
-      "C:\\Users\\Dysis\\Documents\\Projects\\rpi-web-stack",
+      "C:\\Users\\Alex\\Documents\\Projects\\relay-hub",
+      "C:\\Users\\Alex\\Documents\\Projects\\kepik",
+      "C:\\Users\\Alex\\Documents\\Projects\\web-search",
     )
+
+  private val sampleImageBase64: String by lazy {
+    val bmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val bgPaint =
+      Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader =
+          LinearGradient(
+            0f,
+            0f,
+            128f,
+            128f,
+            intArrayOf(0xFF3E2D6D.toInt(), 0xFF7B57C9.toInt(), 0xFFE58DB2.toInt()),
+            null,
+            Shader.TileMode.CLAMP,
+          )
+      }
+    canvas.drawRect(0f, 0f, 128f, 128f, bgPaint)
+    val sunPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFE0A3.toInt() }
+    canvas.drawCircle(92f, 34f, 18f, sunPaint)
+    val hillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF23193F.toInt() }
+    canvas.drawCircle(36f, 124f, 56f, hillPaint)
+    canvas.drawCircle(104f, 130f, 48f, hillPaint)
+    val out = ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+    bmp.recycle()
+    Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+  }
 
   private val sampleCatalog =
     ModelsCatalog(
@@ -85,10 +130,101 @@ class AndroidUiScreenshotTest {
           ModelOption("claude-sonnet-4.5", "Claude Sonnet 4.5", "anthropic", 200_000L),
           ModelOption("gpt-6.2-sol", "GPT-6.2 Sol", "openai", 256_000L),
           ModelOption("gemini-2.5-pro", "Gemini 2.5 Pro", "google", 1_000_000L),
-          ModelOption("grok-3-mini", "Grok 3 Mini", "xai", 131_072L),
-          ModelOption("moonshot/kimi-k2", "Kimi K2", "moonshot", 128_000L),
-          ModelOption("qwen-3-coder", "Qwen 3 Coder", "qwen", 128_000L),
         ),
+    )
+
+  private val sampleProviderStatus =
+    ProviderStatusSnapshot(
+      connected = true,
+      account = "alex@example.com",
+      router = true,
+      routerSaved = true,
+      defaultAvailable = true,
+      defaultModel = "deepseek/deepseek-v4.1-flash",
+      canImport = true,
+      customProviders = true,
+      keys = setOf("openai", "anthropic", "google", "deepseek"),
+      saved = setOf("openai", "anthropic", "google", "deepseek"),
+      presets =
+        listOf(
+          ProviderPresetInfo(
+            id = "custom-0123456789abcdef0123456789abcdef",
+            label = "LM Studio Local",
+            custom = true,
+            origin = "http://127.0.0.1:1234/v1",
+            source = "lmstudio",
+            anonymous = true,
+          ),
+          ProviderPresetInfo(id = "deepseek", label = "DeepSeek", origin = "https://api.deepseek.com"),
+          ProviderPresetInfo(id = "xai", label = "xAI", origin = "https://api.x.ai/v1"),
+          ProviderPresetInfo(id = "mistral", label = "Mistral", origin = "https://api.mistral.ai/v1"),
+          ProviderPresetInfo(id = "groq", label = "Groq", origin = "https://api.groq.com/openai/v1"),
+        ),
+      profiles =
+        mapOf(
+          "chatgpt" to
+            ProviderProfilePool(
+              accounts =
+                listOf(
+                  ProviderAccountInfo("acc_1", "#1 · alex@example.com", active = true, connected = true),
+                  ProviderAccountInfo("acc_2", "#2 · team@example.com", active = false, connected = true),
+                ),
+              autoSwitch = true,
+            ),
+          "openrouter" to
+            ProviderProfilePool(
+              accounts =
+                listOf(
+                  ProviderAccountInfo("or_1", "#1 · OpenRouter Pro", active = true, connected = true),
+                ),
+            ),
+        ),
+    )
+
+  private val sampleProviderModels =
+    listOf(
+      ProviderModelItem(
+        id = "deepseek/deepseek-v4.1-flash",
+        label = "DeepSeek V4.1 Flash",
+        contextLength = 128_000L,
+        vision = true,
+        reasoning = true,
+        tools = true,
+      ),
+      ProviderModelItem(
+        id = "anthropic/claude-sonnet-4.5",
+        label = "Claude Sonnet 4.5",
+        contextLength = 200_000L,
+        vision = true,
+        reasoning = true,
+        tools = true,
+      ),
+      ProviderModelItem(
+        id = "openai/gpt-6.2-sol",
+        label = "GPT-6.2 Sol",
+        contextLength = 400_000L,
+        vision = true,
+        reasoning = true,
+        tools = true,
+      ),
+      ProviderModelItem(
+        id = "google/gemini-2.5-pro",
+        label = "Gemini 2.5 Pro",
+        contextLength = 1_000_000L,
+        vision = true,
+        reasoning = true,
+        tools = true,
+      ),
+    )
+
+  private val sampleCapabilities =
+    CapabilitiesSnapshot(
+      folderless = false,
+      mcpEnabled = true,
+      mcpHttpServers = listOf("web-search"),
+      mcpStdioServers = listOf("github"),
+      enabledTools = listOf("read", "edit", "write", "grep", "exec"),
+      skills = listOf("pdf", "rust-audit", "android-m3e"),
     )
 
   private val sampleSessions =
@@ -103,8 +239,8 @@ class AndroidUiScreenshotTest {
       ),
       SessionSummary(
         sessionId = "s_01a2b3c4d5e6f702",
-        cwd = sampleProjects[1],
-        title = "Refonte UI Android Material 3 Expressive",
+        cwd = "C:\\Users\\Alex\\.kepik\\conversations\\0123456789abcdef0123456789abcdef",
+        title = "Discussion rapide sans dossier",
         model = "claude-sonnet-4.5",
         running = false,
         lastEventN = 184L,
@@ -150,7 +286,7 @@ class AndroidUiScreenshotTest {
 
   private fun captureScreen(
     filename: String,
-    accent: KepikAccent = KepikAccent.Rose,
+    accent: KepikAccent = KepikAccent.Iris,
     darkTheme: Boolean = true,
     content: @Composable () -> Unit,
   ) {
@@ -172,10 +308,10 @@ class AndroidUiScreenshotTest {
   }
 
   @Test
-  fun capture01_welcomeDarkIris() {
+  fun capture01_welcomeFolderlessDarkIris() {
     captureScreen("01_welcome_dark_iris.png", accent = KepikAccent.Iris, darkTheme = true) {
       WelcomeWorkspace(
-        selectedFolder = sampleProjects[0],
+        selectedFolder = null,
         knownProjects = sampleProjects,
         selectedModel = "deepseek/deepseek-v4.1-flash",
         modelsCatalog = sampleCatalog,
@@ -192,6 +328,8 @@ class AndroidUiScreenshotTest {
         onSelectPermissionMode = {},
         onLoadModels = {},
         topCallbacks = noopTop,
+        providerStatus = sampleProviderStatus,
+        capabilities = sampleCapabilities,
       )
     }
   }
@@ -201,7 +339,7 @@ class AndroidUiScreenshotTest {
     captureScreen("02_drawer_dark_iris.png", accent = KepikAccent.Iris, darkTheme = true) {
       Box(modifier = Modifier.fillMaxSize()) {
         WelcomeWorkspace(
-          selectedFolder = sampleProjects[0],
+          selectedFolder = null,
           knownProjects = sampleProjects,
           selectedModel = "deepseek/deepseek-v4.1-flash",
           modelsCatalog = sampleCatalog,
@@ -218,6 +356,7 @@ class AndroidUiScreenshotTest {
           onSelectPermissionMode = {},
           onLoadModels = {},
           topCallbacks = noopTop,
+          providerStatus = sampleProviderStatus,
         )
         Box(
           modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)),
@@ -225,7 +364,7 @@ class AndroidUiScreenshotTest {
         Row(modifier = Modifier.fillMaxSize()) {
           Surface(
             modifier = Modifier.width(312.dp).fillMaxHeight(),
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+            shape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
           ) {
             KepikDrawerSheetContent(
@@ -254,14 +393,58 @@ class AndroidUiScreenshotTest {
   }
 
   @Test
-  fun capture03_chatDarkRose() {
+  fun capture03_chatAttachmentsAndSubagentsDarkIris() {
+    val bubbleImage =
+      AttachmentItem(
+        id = "att_bubble_img",
+        name = "mockup_dashboard.png",
+        relativePath = "attachments-abc1234567/mockup_dashboard.png",
+        mediaType = "image/png",
+        sizeBytes = 248_900L,
+        isImage = true,
+        previewBase64 = sampleImageBase64,
+      )
+    val bubbleDoc =
+      AttachmentItem(
+        id = "att_bubble_doc",
+        name = "relay_config.toml",
+        relativePath = "attachments-abc1234567/relay_config.toml",
+        mediaType = "application/toml",
+        sizeBytes = 3_420L,
+        isImage = false,
+        textPreview = "[relay]\nport = 8790\nkeepalive_secs = 30",
+      )
+    val stagedImage =
+      AttachmentItem(
+        id = "att_staged_img",
+        name = "capture_tel.png",
+        relativePath = "attachments-def9876543/capture_tel.png",
+        mediaType = "image/png",
+        sizeBytes = 192_400L,
+        isImage = true,
+        previewBase64 = sampleImageBase64,
+      )
+    val stagedDoc =
+      AttachmentItem(
+        id = "att_staged_doc",
+        name = "attachments_rpc.rs",
+        relativePath = "attachments-def9876543/attachments_rpc.rs",
+        mediaType = "text/x-rust",
+        sizeBytes = 14_820L,
+        isImage = false,
+        textPreview = "pub(super) fn upload_attachment(&self, params: &Value)",
+      )
+
     val state =
       SessionUiState(
         sessionId = "s_01a2b3c4d5e6f701",
         connection = ConnectionState.Connected,
         loading = false,
-        draft = "Applique le correctif et relance les tests",
+        draft = "",
         modelsCatalog = sampleCatalog,
+        providerStatus = sampleProviderStatus,
+        capabilities = sampleCapabilities,
+        pendingAttachments = listOf(stagedImage, stagedDoc),
         planExpanded = false,
         transcript =
           SessionTranscript(
@@ -269,9 +452,17 @@ class AndroidUiScreenshotTest {
             cwd = sampleProjects[0],
             title = "Continue my MiniMax Code session",
             running = false,
+            canResumeTurn = true,
+            reportableError = true,
             permissions = PermissionsState(mode = "auto"),
             reasoning = ReasoningState(supported = true, levels = listOf("low", "medium", "high"), effort = "high"),
-            context = ContextUsageState(model = "deepseek/deepseek-v4.1-flash", contextWindow = 128_000L, usedTokens = 18_420L, percent = 14.4f),
+            context =
+              ContextUsageState(
+                model = "deepseek/deepseek-v4.1-flash",
+                contextWindow = 128_000L,
+                usedTokens = 18_458L,
+                percent = 0.1442f,
+              ),
             plan =
               PlanState(
                 steps =
@@ -284,14 +475,39 @@ class AndroidUiScreenshotTest {
               ),
             subagents =
               listOf(
-                SubagentItem("Jasper", "Auditeur", "interrupted", "Audit /home/marty/vsllm-hub (local workspace)"),
-                SubagentItem("Aksel", "Cloudflare", "failed", "Audit farming system and Cloudflare integration"),
-                SubagentItem("Hiro", "Raspberry Pi", "ok", "Audit Raspberry Pi deployment and redundancy"),
+                SubagentItem(
+                  handle = "w_1",
+                  role = "Auditeur",
+                  status = "interrupted",
+                  summary = "Audit /home/alex/relay-hub (local workspace)",
+                  name = "Jasper",
+                  childSessionId = "s_child_1",
+                ),
+                SubagentItem(
+                  handle = "w_2",
+                  role = "Cloudflare",
+                  status = "failed",
+                  summary = "Audit farming system and Cloudflare integration",
+                  name = "Aksel",
+                  childSessionId = "s_child_2",
+                ),
+                SubagentItem(
+                  handle = "w_3",
+                  role = "Raspberry Pi",
+                  status = "ok",
+                  summary = "Audit Raspberry Pi deployment and redundancy",
+                  name = "Hiro",
+                  childSessionId = "s_child_3",
+                ),
               ),
             items =
               listOf(
-                TranscriptItem.User("u1", "Relance l'audit du relais et montre-moi ce qui coince.", turnId = "t1"),
-                TranscriptItem.Thinking("th1", "Je vais vérifier les logs du relais et comparer les deux profils."),
+                TranscriptItem.User(
+                  id = "u1",
+                  text = "Regarde cette capture et ce fichier de config, puis relance l'audit.",
+                  turnId = "t1",
+                  attachments = listOf(bubbleImage, bubbleDoc),
+                ),
                 TranscriptItem.Tool(
                   id = "tool:1",
                   callId = "c1",
@@ -308,27 +524,16 @@ class AndroidUiScreenshotTest {
                   status = "ok",
                   output = "pub fn start_relay() -> Result<()> { Ok(()) }",
                 ),
-                TranscriptItem.Tool(
-                  id = "tool:3",
-                  callId = "c3",
-                  name = "exec",
-                  target = "cargo test -p relay",
-                  status = "ok",
-                  output = "test result: ok. 12 passed; 0 failed",
-                ),
                 TranscriptItem.Assistant(
                   id = "a1",
                   text =
-                    "J'ai isolé le problème sur le relais local. Le profil propre répond normalement, tandis que le profil étendu coupe la session :\n\n" +
-                      "```rust\npub async fn reconnect(url: &str) -> Result<Socket> {\n    connect_with_backoff(url, Duration::from_secs(30)).await\n}\n```\n\n" +
-                      "Je peux appliquer le correctif dès que tu valides.",
+                    "J'ai analysé la capture et `relay_config.toml`. Le relais répond bien, je peux relancer les sous-agents dès que tu veux.",
                   streaming = false,
                   turnId = "t1",
                 ),
-                TranscriptItem.User("u2", "Relaunch the subagents", turnId = "t2"),
                 TranscriptItem.Notice(
                   id = "n1",
-                  text = "provider stream could not start: provider HTTP 400: This prompt is longer than the free tier allows.",
+                  text = "provider stream could not start: provider HTTP 400: prompt limit reached.",
                   error = true,
                 ),
               ),
@@ -414,27 +619,186 @@ class AndroidUiScreenshotTest {
   }
 
   @Test
-  fun capture05_onboardingDarkIris() {
-    captureScreen("05_onboarding_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
-      OnboardingScreenContent(
-        state =
-          OnboardingUiState(
-            url = "wss://windows2dysis.tail9f3c.ts.net/",
-            connecting = false,
-            error = null,
-            recentUrls = listOf("wss://windows2dysis.tail9f3c.ts.net/", "ws://10.0.2.2:7777/"),
-          ),
-        onUrlChange = {},
-        onSelectRecent = {},
-        onUseLocal = {},
-        onConnect = {},
-      )
+  fun capture05_providerSourcesDarkIris() {
+    captureScreen("05_provider_sources_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+      ) {
+        ProviderPickerSourcesContent(
+          status = sampleProviderStatus,
+          currentModel = "deepseek/deepseek-v4.1-flash",
+          reasoning =
+            ReasoningState(
+              supported = true,
+              levels = listOf("low", "medium", "high", "max"),
+              effort = "high",
+            ),
+          connected = true,
+          busy = false,
+          loading = false,
+          error = null,
+          onSelectSource = { _, _ -> },
+          onSelectReasoning = {},
+          onAddConnection = {},
+          onRetry = {},
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+        )
+      }
     }
   }
 
   @Test
-  fun capture06_settingsDarkIris() {
-    captureScreen("06_settings_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+  fun capture06_providerConnectionsManagerDarkIris() {
+    captureScreen("06_provider_connections_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+      ) {
+        ProviderConnectionsManagerContent(
+          status = sampleProviderStatus,
+          query = "",
+          onQueryChange = {},
+          onSelectProvider = {},
+          onAddCustomProvider = {},
+          onBack = {},
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+        )
+      }
+    }
+  }
+
+  @Test
+  fun capture07_providerModelsDarkIris() {
+    captureScreen("07_provider_models_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+      ) {
+        ProviderModelsView(
+          providerId = "openrouter",
+          providerLabel = "OpenRouter",
+          models = sampleProviderModels,
+          currentModel = "deepseek/deepseek-v4.1-flash",
+          query = "",
+          onQueryChange = {},
+          reasoning =
+            ReasoningState(
+              supported = true,
+              levels = listOf("low", "medium", "high"),
+              effort = "high",
+            ),
+          loading = false,
+          connected = true,
+          busy = false,
+          error = null,
+          onSelectModel = {},
+          onSelectReasoning = {},
+          onReload = {},
+          onOpenConnections = {},
+          onBack = {},
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+        )
+      }
+    }
+  }
+
+  @Test
+  fun capture08_plusSheetDesktopParityDarkIris() {
+    captureScreen("08_plus_sheet_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+      ) {
+        WorkspacePlusSheetContent(
+          selectedFolder = null,
+          knownProjects = sampleProjects,
+          permissionMode = "auto",
+          canChangeFolder = true,
+          contextUsage =
+            ContextUsageState(
+              model = "deepseek/deepseek-v4.1-flash",
+              contextWindow = 128_000L,
+              usedTokens = 18_458L,
+              percent = 0.1442f,
+            ),
+          sessionId = "s_01a2b3c4d5e6f701",
+          connected = true,
+          busy = false,
+          onSelectFolder = {},
+          onSelectPermissionMode = {},
+          onCopySessionId = {},
+          onPickPhotos = {},
+          onPickFiles = {},
+          capabilities = sampleCapabilities,
+          allowNetworkInAuto = true,
+          allowReadOutsideProject = false,
+          onToggleAllowNetworkInAuto = {},
+          onToggleAllowReadOutsideProject = {},
+        )
+      }
+    }
+  }
+
+  @Test
+  fun capture09_subagentThreadSheetDarkIris() {
+    captureScreen("09_subagent_sheet_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+      ) {
+        SubagentThreadSheetContent(
+          subagent =
+            SubagentItem(
+              handle = "w_1",
+              role = "Auditeur",
+              status = "running",
+              summary = "Vérification de la configuration réseau",
+              name = "Jasper",
+              childSessionId = "s_child_1",
+              objective = "Auditer le relais Raspberry Pi et Cloudflare",
+            ),
+          parentSessionId = "s_01a2b3c4d5e6f701",
+          transcript =
+            SessionTranscript(
+              running = true,
+              items =
+                listOf(
+                  TranscriptItem.User("u1", "Audite le relais Raspberry Pi dans relay-hub."),
+                  TranscriptItem.Tool(
+                    id = "t1",
+                    callId = "c1",
+                    name = "read",
+                    target = "scripts/relay_health.sh",
+                    status = "ok",
+                    output = "curl -fsS http://127.0.0.1:8790/health",
+                  ),
+                  TranscriptItem.Tool(
+                    id = "t2",
+                    callId = "c2",
+                    name = "exec",
+                    target = "cargo test -p relay",
+                    status = "running",
+                    output = null,
+                  ),
+                  TranscriptItem.Assistant(
+                    id = "a1",
+                    text = "Le script de santé répond correctement. Je vérifie maintenant les tests d'intégration du relais.",
+                    streaming = true,
+                  ),
+                ),
+            ),
+          loading = false,
+          error = null,
+          onRefresh = {},
+        )
+      }
+    }
+  }
+
+  @Test
+  fun capture10_settingsFullDarkIris() {
+    captureScreen("10_settings_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
       Surface(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -442,16 +806,19 @@ class AndroidUiScreenshotTest {
         SettingsSheetContent(
           settings =
             AppSettings(
-              serverUrl = "wss://windows2dysis.tail9f3c.ts.net/",
+              serverUrl = "wss://windows.example.ts.net/",
               themeMode = ThemeMode.Seed,
               seedColor = KepikAccent.Iris.seedArgb!!.toLong() and 0xFFFFFFFFL,
+              displayMode = DisplayThemeMode.Dark,
+              colorStyle = "tonal",
+              reduceMotion = false,
               notifications = true,
             ),
           connection = ConnectionState.Connected,
           latencyMs = 14L,
           serverVersion = "kepik 0.6.0",
           lastError = null,
-          urlDraft = "wss://windows2dysis.tail9f3c.ts.net/",
+          urlDraft = "wss://windows.example.ts.net/",
           onUrlDraftChange = {},
           checkingPing = false,
           pingResult = null,
@@ -462,66 +829,32 @@ class AndroidUiScreenshotTest {
           onSelectThemeMode = {},
           onSelectSeed = {},
           onToggleNotifications = {},
+          onSelectDisplayMode = {},
+          onSelectColorStyle = {},
+          onToggleReduceMotion = {},
+          capabilities = sampleCapabilities,
+          modifier = Modifier.verticalScroll(rememberScrollState()),
         )
       }
     }
   }
 
   @Test
-  fun capture07_modelSheetDarkIris() {
-    captureScreen("07_model_sheet_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
-      Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-      ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-          ModelReasoningSheetContent(
-            currentModel = "deepseek/deepseek-v4.1-flash",
-            modelsCatalog = sampleCatalog,
-            loadingModels = false,
-            reasoning =
-              ReasoningState(
-                supported = true,
-                levels = listOf("low", "medium", "high", "max"),
-                effort = "high",
-              ),
-            connected = true,
-            busy = false,
-            onSelectModel = {},
-            onSelectReasoning = {},
-          )
-        }
-      }
-    }
-  }
-
-  @Test
-  fun capture08_plusSheetDarkIris() {
-    captureScreen("08_plus_sheet_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
-      Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-      ) {
-        WorkspacePlusSheetContent(
-          selectedFolder = sampleProjects[0],
-          knownProjects = sampleProjects,
-          permissionMode = "auto",
-          canChangeFolder = true,
-          contextUsage =
-            ContextUsageState(
-              model = "deepseek/deepseek-v4.1-flash",
-              contextWindow = 128_000L,
-              usedTokens = 18_420L,
-              percent = 14.4f,
-            ),
-          sessionId = "s_01a2b3c4d5e6f701",
-          connected = true,
-          busy = false,
-          onSelectFolder = {},
-          onSelectPermissionMode = {},
-          onCopySessionId = {},
-        )
-      }
+  fun capture11_onboardingDarkIris() {
+    captureScreen("11_onboarding_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      OnboardingScreenContent(
+        state =
+          OnboardingUiState(
+            url = "wss://windows.example.ts.net/",
+            connecting = false,
+            error = null,
+            recentUrls = listOf("wss://windows.example.ts.net/", "ws://10.0.2.2:7777/"),
+          ),
+        onUrlChange = {},
+        onSelectRecent = {},
+        onUseLocal = {},
+        onConnect = {},
+      )
     }
   }
 }

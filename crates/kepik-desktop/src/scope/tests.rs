@@ -1,6 +1,98 @@
 use super::*;
 use bridge::fixture::{pair, Peer};
 
+fn attachment_fixture(root: &Path) -> attachments::Attachment {
+    let dir = root.join("attachments-abcdef1234/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "A fact").unwrap();
+    attachments::from_imported_path(root, "attachments-abcdef1234/1/notes.txt".into()).unwrap()
+}
+
+#[test]
+fn attachment_only_draft_stays_with_its_scope_and_requires_a_matching_receipt() {
+    let (ctx, mut app, mut peer) = desktop();
+    let root = tempfile::tempdir().unwrap();
+    let project = Some(root.path().to_owned());
+    let other = tempfile::tempdir().unwrap();
+    app.project = project.clone();
+    app.attachments.push(attachment_fixture(root.path()));
+    let scratch = app.scratch.clone();
+    app.activate_blank("", Some(other.path().to_owned()), false);
+    assert!(app.attachments.is_empty() && app.draft.is_empty());
+    assert_eq!(app.draft_attachments[&scratch].len(), 1);
+    app.activate_blank(&scratch, project.clone(), false);
+    assert_eq!(app.attachments.len(), 1);
+    assert!(app.draft.is_empty());
+    app.accounts.info = json!({"default_available":true,"default_model":"chosen"});
+    app.submit();
+    let (id, method, _) = peer.next().unwrap();
+    assert_eq!(method, "new");
+    peer.reply(id, "new", Ok(json!({"session":{"session_id":"fresh"}})));
+    app.receive(&ctx);
+    let (id, method, _) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    let mut next = snapshot("fresh", project.as_deref());
+    next["replay"] = json!([]);
+    peer.reply(id, "attach", Ok(next));
+    app.receive(&ctx);
+    let (id, params) = std::iter::from_fn(|| peer.next())
+        .find_map(|(id, method, params)| (method == "chat").then_some((id, params)))
+        .expect("chat after fresh attach");
+    assert_eq!(params["session_id"], "fresh");
+    assert_eq!(params["text"], "");
+    assert_eq!(
+        params["attachments"][0]["relative_path"],
+        "attachments-abcdef1234/1/notes.txt"
+    );
+    assert!(params["attachments"][0].get("abs_path").is_none());
+    assert_eq!(app.attachments.len(), 1);
+    peer.reply(id, "chat", Err("rejected".into()));
+    app.receive(&ctx);
+    assert_eq!(app.attachments.len(), 1);
+    app.submit();
+    let (id, method, _) = peer.next().unwrap();
+    assert_eq!(method, "chat");
+    peer.reply(
+        id,
+        "chat",
+        Ok(
+            json!({"accepted":true,"delivery":"accepted","session_id":"fresh",
+        "accepted_event_n":27,"accepted_event_id":"e_journal_fresh_27"}),
+        ),
+    );
+    app.receive(&ctx);
+    assert!(app.attachments.is_empty());
+    assert!(app.draft_attachments.is_empty());
+}
+
+#[test]
+fn attachment_queue_uses_the_same_session_and_delivery_checks_as_text() {
+    let (ctx, mut app, mut peer) = desktop();
+    let root = tempfile::tempdir().unwrap();
+    let project = Some(root.path().to_owned());
+    app.accept_snapshot(&snapshot("work", project.as_deref()), project, false);
+    app.conversation
+        .frame(&json!({"event":"turn_start","session":"work","turn_id":"t2"}));
+    app.attachments.push(attachment_fixture(root.path()));
+    app.submit();
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "queue");
+    assert_eq!(params["session_id"], "work");
+    assert_eq!(params["attachments"][0]["name"], "notes.txt");
+    assert_eq!(params["text"], "");
+    peer.reply(
+        id,
+        "queue",
+        Ok(
+            json!({"accepted":true,"delivery":"queued","session_id":"elsewhere",
+        "cqid":params["cqid"],"qid":"q"}),
+        ),
+    );
+    app.receive(&ctx);
+    assert_eq!(app.attachments.len(), 1);
+    assert!(app.override_indeterminate_block);
+}
+
 #[test]
 fn reconnect_retires_old_permissions_and_keeps_settings_and_draft() {
     let (ctx, mut app, mut peer) = desktop();
@@ -397,19 +489,29 @@ fn attachments_join_the_current_draft_without_a_turn_or_scope_switch() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.importing = Some(rx);
     app.draft = "Compare".into();
+    let workspace = tempfile::tempdir().unwrap();
+    app.project = Some(workspace.path().to_owned());
+    std::fs::create_dir_all(workspace.path().join("attachments-abc/1")).unwrap();
+    std::fs::write(workspace.path().join("attachments-abc/1/file.csv"), "a,b").unwrap();
+    std::fs::create_dir_all(workspace.path().join("attachments-abc/2/data")).unwrap();
     assert!(!app.can_navigate());
     tx.send(Ok(vec![
-        "attachments-one/1/file.csv".into(),
-        "attachments-one/2/data".into(),
+        "attachments-abc/1/file.csv".into(),
+        "attachments-abc/2/data".into(),
     ]))
     .unwrap();
     app.poll_import();
     assert!(app.can_navigate());
-    assert!(
-        app.draft.starts_with("Compare\n")
-            && app.draft.contains("file.csv")
-            && app.draft.contains("/data")
-    );
+    assert_eq!(app.draft, "Compare");
+    assert_eq!(app.attachments.len(), 2);
+    assert!(app
+        .attachments
+        .iter()
+        .any(|a| a.relative_path.contains("file.csv")));
+    assert!(app
+        .attachments
+        .iter()
+        .any(|a| a.relative_path.contains("/data")));
     assert!(peer.next().is_none());
     let root = tempfile::tempdir().unwrap();
     app.project = Some(root.path().join("active"));

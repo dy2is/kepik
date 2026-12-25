@@ -5,12 +5,19 @@ import androidx.lifecycle.viewModelScope
 import android.os.SystemClock
 import android.util.Log
 import dev.kepik.mobile.data.ApprovalDecision
+import dev.kepik.mobile.data.AttachmentItem
+import dev.kepik.mobile.data.AttachmentPreviewResult
+import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.ModelsCatalog
+import dev.kepik.mobile.data.PendingUpload
+import dev.kepik.mobile.data.PermissionsState
+import dev.kepik.mobile.data.ProviderStatusSnapshot
 import dev.kepik.mobile.data.SessionSummary
 import dev.kepik.mobile.data.WireEvent
+import dev.kepik.mobile.data.uploadSelection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -40,12 +47,24 @@ data class SessionUiState(
   val planExpanded: Boolean = false,
   val latencyMs: Long? = null,
   val actionBusy: Boolean = false,
+  val pendingAttachments: List<AttachmentItem> = emptyList(),
+  val uploadingAttachments: Boolean = false,
+  val operatorNoteArmed: Boolean = false,
+  val providerStatus: ProviderStatusSnapshot? = null,
+  val capabilities: CapabilitiesSnapshot? = null,
+  val globalPermissions: PermissionsState? = null,
+  val reportUrl: String? = null,
 ) {
   val connected: Boolean
     get() = connection == ConnectionState.Connected
 
   val canSend: Boolean
-    get() = connected && !sending && !loading && draft.isNotBlank()
+    get() =
+      connected &&
+        !sending &&
+        !loading &&
+        !uploadingAttachments &&
+        (draft.isNotBlank() || pendingAttachments.isNotEmpty())
 }
 
 /**
@@ -70,6 +89,7 @@ class SessionViewModel(
   private var interruptJob: Job? = null
 
   private var attached = false
+  private var active = false
   private var attaching = false
   private var needsAttach = true
   private var initialLoadDone = false
@@ -77,6 +97,7 @@ class SessionViewModel(
   private val openedAt = SystemClock.elapsedRealtime()
   private val buffered = ArrayDeque<WireEvent>()
   private var localNoticeSeq = 0L
+  private var armedTurnId: String? = null
 
   init {
     viewModelScope.launch {
@@ -94,10 +115,24 @@ class SessionViewModel(
   // Attach lifecycle
   // -------------------------------------------------------------------------
 
+  /** One socket has one attached session, even when several drafts are cached. */
+  fun setActive(selected: Boolean) {
+    if (active == selected) return
+    active = selected
+    if (selected) {
+      if (_state.value.connected) attach()
+    } else {
+      attachJob?.cancel()
+      attached = false
+      needsAttach = true
+      buffered.clear()
+    }
+  }
+
   private fun onConnectionChanged(connection: ConnectionState) {
     _state.value = _state.value.copy(connection = connection)
     when (connection) {
-      ConnectionState.Connected -> if (needsAttach) attach()
+      ConnectionState.Connected -> if (active && needsAttach) attach()
       ConnectionState.Connecting,
       ConnectionState.Reconnecting -> {
         if (attached) needsAttach = true
@@ -109,12 +144,12 @@ class SessionViewModel(
             loading = false,
             attachError = "Connection failed. Check the daemon URL in settings.",
           )
-      ConnectionState.Idle -> Unit
+      ConnectionState.Idle -> needsAttach = true
     }
   }
 
   private fun attach(sinceOverride: Long? = null, tailOnly: Boolean = false) {
-    if (attachJob?.isActive == true) return
+    if (!active || attachJob?.isActive == true) return
     attachJob =
       viewModelScope.launch {
         attaching = true
@@ -130,6 +165,7 @@ class SessionViewModel(
                 // counter when no replay row has been seen yet.
                 _state.value.transcript.lastJournalN ?: _state.value.transcript.lastEventN
             }
+          if (!active) return@launch
           val snapshot = client.attach(sessionId, since)
           val fromTail = tailOnly || (!initialLoadDone && since != null && since > 0L)
           applySnapshot(snapshot, fromTail)
@@ -188,6 +224,7 @@ class SessionViewModel(
   }
 
   private fun onWireEvent(event: WireEvent) {
+    if (!active || event.session != sessionId) return
     if (attaching || !attached) {
       // Cap the buffer so a session that never attaches cannot grow forever.
       if (buffered.size >= MAX_BUFFERED_EVENTS) buffered.removeFirst()
@@ -218,19 +255,54 @@ class SessionViewModel(
   }
 
   fun send() {
-    val text = _state.value.draft.trim()
-    if (text.isEmpty() || sendJob?.isActive == true) return
-    if (!_state.value.connected) {
+    val snapshot = _state.value
+    val text = snapshot.draft.trim()
+    val attachments = snapshot.pendingAttachments
+    if ((text.isEmpty() && attachments.isEmpty()) ||
+      snapshot.uploadingAttachments ||
+      sendJob?.isActive == true
+    ) {
+      return
+    }
+    if (!snapshot.connected) {
       _state.value =
-        _state.value.copy(composerError = "Not connected to the Kepik daemon.")
+        snapshot.copy(composerError = "Not connected to the Kepik daemon.")
       return
     }
     sendJob =
       viewModelScope.launch {
         _state.value = _state.value.copy(sending = true, composerError = null)
         try {
-          client.queue(sessionId, text)
-          _state.value = _state.value.copy(sending = false, draft = "")
+          if (_state.value.operatorNoteArmed) {
+            if (text.isEmpty()) {
+              _state.value =
+                _state.value.copy(
+                  sending = false,
+                  composerError = "Enter an operator note before sending.",
+                )
+              return@launch
+            }
+            val targetTurn =
+              armedTurnId
+                ?: _state.value.transcript.latestClosedTurnId
+                ?: _state.value.transcript.latestTurnId
+            client.overrideRefusal(sessionId, targetTurn, note = text)
+            armedTurnId = null
+            _state.value =
+              _state.value.copy(
+                sending = false,
+                draft = "",
+                operatorNoteArmed = false,
+              )
+          } else {
+            client.queue(sessionId, text, attachments = attachments)
+            _state.value =
+              _state.value.copy(
+                sending = false,
+                draft = "",
+                pendingAttachments = emptyList(),
+              )
+          }
         } catch (cancellation: CancellationException) {
           throw cancellation
         } catch (failure: Throwable) {
@@ -242,6 +314,41 @@ class SessionViewModel(
         }
       }
   }
+
+  fun uploadAndStageAttachments(files: List<PendingUpload>) {
+    if (_state.value.uploadingAttachments || _state.value.sending) return
+    viewModelScope.launch {
+      _state.value = _state.value.copy(uploadingAttachments = true, composerError = null)
+      try {
+        client.uploadSelection(sessionId, _state.value.pendingAttachments, files) { item ->
+          _state.value = _state.value.copy(pendingAttachments = _state.value.pendingAttachments + item)
+        }
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Exception) {
+        _state.value = _state.value.copy(composerError = failure.message ?: failure.toString())
+      } finally {
+        _state.value = _state.value.copy(uploadingAttachments = false)
+      }
+    }
+  }
+
+  fun removePendingAttachment(id: String) {
+    _state.value =
+      _state.value.copy(
+        pendingAttachments =
+          _state.value.pendingAttachments.filterNot { it.id == id || it.relativePath == id },
+      )
+  }
+
+  suspend fun loadAttachmentPreview(relativePath: String): AttachmentPreviewResult? =
+    try {
+      client.attachmentPreview(sessionId, relativePath)
+    } catch (cancellation: CancellationException) {
+      throw cancellation
+    } catch (_: Throwable) {
+      null
+    }
 
   fun interrupt() {
     if (interruptJob?.isActive == true) return
@@ -495,18 +602,161 @@ class SessionViewModel(
     }
   }
 
-  fun overrideRefusal(turnId: String? = null) {
+  fun overrideRefusal(turnId: String? = null) = overrideRefusal(turnId, note = null)
+
+  fun overrideRefusal(turnId: String?, note: String?) {
     viewModelScope.launch {
       _state.value = _state.value.copy(actionBusy = true)
       try {
-        val target = turnId ?: _state.value.transcript.latestTurnId
-        client.overrideRefusal(sessionId, target)
+        val target =
+          turnId
+            ?: _state.value.transcript.latestClosedTurnId
+            ?: _state.value.transcript.latestTurnId
+        client.overrideRefusal(sessionId, target, note = note)
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
         addLocalNotice("Override failed: ${failure.message ?: failure}", error = true)
       } finally {
         _state.value = _state.value.copy(actionBusy = false)
+      }
+    }
+  }
+
+  fun armOperatorNote(turnId: String? = null) {
+    armedTurnId =
+      turnId
+        ?: _state.value.transcript.latestClosedTurnId
+        ?: _state.value.transcript.latestTurnId
+    _state.value = _state.value.copy(operatorNoteArmed = true, composerError = null)
+  }
+
+  fun cancelOperatorNote() {
+    armedTurnId = null
+    _state.value = _state.value.copy(operatorNoteArmed = false)
+  }
+
+  fun resumeTurn() {
+    val turnId =
+      _state.value.transcript.latestClosedTurnId
+        ?: _state.value.transcript.latestTurnId
+        ?: return
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        client.continueTurn(sessionId, turnId)
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        addLocalNotice("Resume failed: ${failure.message ?: failure}", error = true)
+      } finally {
+        _state.value = _state.value.copy(actionBusy = false)
+      }
+    }
+  }
+
+  fun loadProvidersAndCapabilities() {
+    viewModelScope.launch {
+      try {
+        coroutineScope {
+          val providersDeferred = async { runCatching { client.providersStatus() }.getOrNull() }
+          val capsDeferred = async { runCatching { client.capabilities() }.getOrNull() }
+          val globalPermsDeferred =
+            async { runCatching { client.permissionsGlobal() }.getOrNull() }
+          val status = providersDeferred.await()
+          val caps = capsDeferred.await()
+          val globalPerms = globalPermsDeferred.await()
+          _state.value =
+            _state.value.copy(
+              providerStatus = status ?: _state.value.providerStatus,
+              capabilities = caps ?: _state.value.capabilities,
+              globalPermissions = globalPerms ?: _state.value.globalPermissions,
+            )
+        }
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        addLocalNotice("Capabilities load failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun switchProviderModel(provider: String, model: String) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        client.providersSwitchModel(sessionId, provider, model)
+        val updatedReasoning = runCatching { client.reasoning(sessionId) }.getOrNull()
+        _state.value =
+          _state.value.copy(
+            actionBusy = false,
+            modelsCatalog = _state.value.modelsCatalog?.copy(current = model),
+            transcript =
+              _state.value.transcript.copy(
+                model = model,
+                provider = provider,
+                reasoning = updatedReasoning ?: _state.value.transcript.reasoning,
+              ),
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(actionBusy = false)
+        addLocalNotice("Provider model switch failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun setGlobalPermissions(
+    mode: String? = null,
+    allowNetworkInAuto: Boolean? = null,
+    allowReadOutsideProject: Boolean? = null,
+  ) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        val updatedGlobal =
+          client.permissionsGlobal(
+            mode = mode,
+            allowNetworkInAuto = allowNetworkInAuto,
+            allowReadOutsideProject = allowReadOutsideProject,
+          )
+        val sessionPerms = runCatching { client.permissions(sessionId) }.getOrNull()
+        _state.value =
+          _state.value.copy(
+            actionBusy = false,
+            globalPermissions = updatedGlobal,
+            transcript =
+              _state.value.transcript.copy(
+                permissions = sessionPerms ?: _state.value.transcript.permissions,
+              ),
+          )
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(actionBusy = false)
+        addLocalNotice("Global permissions update failed: ${failure.message ?: failure}", error = true)
+      }
+    }
+  }
+
+  fun reportProblem(onIssueUrl: (String) -> Unit = {}) {
+    viewModelScope.launch {
+      _state.value = _state.value.copy(actionBusy = true)
+      try {
+        val result = client.report(sessionId)
+        _state.value = _state.value.copy(actionBusy = false, reportUrl = result.issueUrl)
+        val url = result.issueUrl
+        if (!url.isNullOrBlank()) {
+          onIssueUrl(url)
+        } else {
+          addLocalNotice("Diagnostic report generated.", error = false)
+        }
+      } catch (cancellation: CancellationException) {
+        throw cancellation
+      } catch (failure: Throwable) {
+        _state.value = _state.value.copy(actionBusy = false)
+        addLocalNotice("Report failed: ${failure.message ?: failure}", error = true)
       }
     }
   }

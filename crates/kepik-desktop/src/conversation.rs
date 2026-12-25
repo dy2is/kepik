@@ -127,6 +127,8 @@ pub enum MessageAction {
     DismissAskGate {
         gate_id: String,
     },
+    /// Open the full preview modal for a user bubble attachment.
+    PreviewAttachment(crate::attachments::Attachment),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +282,9 @@ pub struct Conversation {
     pending_approvals: Vec<PendingApproval>,
     seen: HashSet<String>,
     rows: Vec<Row>,
+    user_attachments: HashMap<usize, Vec<crate::attachments::Attachment>>,
+    project_root: Option<std::path::PathBuf>,
+    thumbnails: crate::attachments::ThumbnailCache,
     layout_cache: render::LayoutCache,
     pinned_rows: BTreeSet<usize>,
     copied_action: Option<(usize, f64)>,
@@ -1003,14 +1008,24 @@ impl Conversation {
         self.report = ReportState::Failed(message);
     }
 
+    pub(crate) fn share_thumbnails(&mut self, cache: &crate::attachments::ThumbnailCache) {
+        self.thumbnails = cache.clone();
+    }
+
     /// Always request a full attach. Replay and live_tail share journal positions.
     /// Sorting by that common cursor places text BEFORE the tool it introduced.
     pub fn attach(&mut self, result: &Value) {
+        let project_root = result["session"]["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
         *self = Self {
             session: field(&result["session"], "session_id").into(),
             view_only: result["view_only"] == true || result["session"]["view_only"] == true,
             options: self.options,
             offers_report: true,
+            project_root,
+            thumbnails: self.thumbnails.clone(),
             ..Self::default()
         };
         let mut events: Vec<_> = ["replay", "live_tail"]
@@ -1329,6 +1344,7 @@ impl Conversation {
             "note" if event["items"].is_array() => self.update_plan(&Value::Null, &event["items"]),
             _ if self.ended => {}
             "user" | "user_accepted" => {
+                let row_idx = self.rows.len();
                 let row = match self.assignment.take() {
                     Some(objective) if objective != text => Row::Assignment {
                         objective,
@@ -1337,7 +1353,18 @@ impl Conversation {
                     },
                     _ => Row::User(text.into()),
                 };
-                self.record_message(event, self.rows.len());
+                if let Some(arr) = event["attachments"].as_array() {
+                    let parsed: Vec<crate::attachments::Attachment> = arr
+                        .iter()
+                        .filter_map(|v| {
+                            crate::attachments::from_wire_json(self.project_root.as_deref(), v)
+                        })
+                        .collect();
+                    if !parsed.is_empty() {
+                        self.user_attachments.insert(row_idx, parsed);
+                    }
+                }
+                self.record_message(event, row_idx);
                 self.rows.push(row);
             }
             "provider_retry"

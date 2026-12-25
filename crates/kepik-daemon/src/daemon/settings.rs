@@ -24,6 +24,7 @@ type CatalogCache = BTreeMap<CatalogKey, Catalog>;
 pub(super) struct Settings {
     home: PathBuf,
     accounts: Arc<Accounts>,
+    pub(super) mobile_providers: bool,
     pub control: Option<String>,
     // None inherits the launch configuration. Without a configured limit
     // the daemon uses Auto (wire value zero) for parent turns.
@@ -31,7 +32,7 @@ pub(super) struct Settings {
     catalog: Mutex<CatalogCache>,
     preview: Mutex<Option<custom::Preview>>,
     pub(super) reference: Mutex<Option<Arc<ReferenceFolder>>>,
-    serial: tokio::sync::Mutex<()>,
+    pub(super) serial: tokio::sync::Mutex<()>,
     library: Arc<Mutex<library::Cache>>,
 }
 #[derive(Clone)]
@@ -102,7 +103,18 @@ fn selected_steps(request: &Value, configured: Option<u32>) -> io::Result<u32> {
 
 impl Settings {
     pub fn new(home: &Path, control: Option<String>) -> Self {
-        let accounts = if control.as_deref().is_some_and(|s| !s.is_empty()) {
+        let mobile = !cfg!(test) && std::env::var("KEPIK_MOBILE_PROVIDERS").as_deref() == Ok("1");
+        Self::with_mobile_providers(home, control, mobile)
+    }
+
+    pub(super) fn with_mobile_providers(
+        home: &Path,
+        control: Option<String>,
+        mobile: bool,
+    ) -> Self {
+        let control = control.filter(|c| !c.is_empty());
+        let mobile_providers = mobile && control.is_none();
+        let accounts = if control.is_some() || mobile_providers {
             Accounts::new(home)
         } else {
             Arc::default()
@@ -110,6 +122,7 @@ impl Settings {
         Self {
             home: home.into(),
             accounts,
+            mobile_providers,
             control,
             ..Self::default()
         }
@@ -139,7 +152,7 @@ impl Settings {
     }
 
     #[cfg(test)]
-    fn fixture_key(&self, id: &str, key: &str) {
+    pub(super) fn fixture_key(&self, id: &str, key: &str) {
         self.accounts.fixture(id, Some(Credential::Key(key.into())));
     }
 
@@ -276,7 +289,7 @@ impl Settings {
                 .unwrap_or_default(),
         )
     }
-    fn account_info(&self) -> Value {
+    pub(super) fn account_info(&self) -> Value {
         let mut info = json!({"connected":false,"steps":self.steps()});
         info["reference"] = json!(self
             .reference
@@ -326,7 +339,12 @@ impl Settings {
         info
     }
 
-    async fn account_action(&self, request: &Value, id: &str, action: &str) -> io::Result<Value> {
+    pub(super) async fn account_action(
+        &self,
+        request: &Value,
+        id: &str,
+        action: &str,
+    ) -> io::Result<Value> {
         let custom = custom::is_id(id);
         if !custom
             && id != "chatgpt"
@@ -363,7 +381,8 @@ impl Settings {
                 }
                 let notice = match action {
                     "save_key"
-                        if (custom || presets::key_name(id).is_some()) && target.is_none() =>
+                        if (custom || id == "openrouter" || presets::key_name(id).is_some())
+                            && target.is_none() =>
                     {
                         let key = custom::key(request)?;
                         presets::key_allowed(id, key).map_err(invalid)?;
@@ -395,7 +414,12 @@ impl Settings {
                     "remove_account" | "forget_key" | "forget_router" => {
                         let item = match action {
                             "remove_account" => required()?,
-                            "forget_key" if presets::key_name(id).is_some() || id == "zai" => {
+                            "forget_key"
+                                if presets::key_name(id).is_some()
+                                    || id == "zai"
+                                    || id == "openrouter"
+                                    || custom =>
+                            {
                                 pool.active.ok_or_else(|| invalid("Select a saved key."))?
                             }
                             "forget_router" if id == "openrouter" => pool
@@ -605,6 +629,18 @@ impl Daemon {
         }
     }
 
+    pub(super) fn with_default_provider(&self, mut info: Value) -> Value {
+        let endpoint = self.model_catalog.resolve_endpoint(&self.config);
+        info["default_model"] = json!(self.configured_default_model());
+        info["default_available"] = json!(!endpoint.base_url.is_empty());
+        // Never forward the configured endpoint or credential in a status snapshot.
+        info["can_import"] = json!(
+            self.config.first_party_route().is_none()
+                && custom::template(&endpoint.base_url, &endpoint.api_key).is_ok()
+        );
+        info
+    }
+
     pub(super) async fn settings_request(&self, p: &Value) -> io::Result<Value> {
         let control = self.settings.control.as_deref().filter(|c| !c.is_empty());
         if control.is_none() || control != p["control"].as_str() {
@@ -705,19 +741,7 @@ impl Daemon {
                 op @ ("save_key" | "forget_key" | "add_account" | "select_account" | "sign_out"
                 | "remove_account" | "auto_switch"),
             ) => self.settings.account_action(p, id, op).await,
-            Some("status") => {
-                let mut status = self.settings.account_info();
-                status["default_model"] = json!(self.configured_default_model());
-                let endpoint = self.model_catalog.resolve_endpoint(&self.config);
-                status["default_available"] = json!(!endpoint.base_url.is_empty());
-                // Do not forward the configured URL or key to the UI. A
-                // paired client may explicitly request an import template.
-                status["can_import"] = json!(
-                    self.config.first_party_route().is_none()
-                        && custom::canonical_base(&endpoint.base_url).is_ok()
-                );
-                Ok(status)
-            }
+            Some("status") => Ok(self.with_default_provider(self.settings.account_info())),
             Some("compatible_template") if self.config.first_party_route().is_none() => {
                 let endpoint = self.model_catalog.resolve_endpoint(&self.config);
                 let url = custom::template(&endpoint.base_url, &endpoint.api_key)?;
@@ -758,66 +782,7 @@ impl Daemon {
             Some("connect") if id == "logout" => {
                 self.settings.account_action(p, "chatgpt", "logout").await
             }
-            Some("connect") => {
-                if id == "chatgpt" {
-                    self.provider_pool(id)?;
-                    self.settings.accounts.prepare_chatgpt_catalog().await?;
-                } else if id == "openrouter" && self.provider_pool(id)?.accounts.is_empty() {
-                    self.settings.accounts.add_account(id, None, false).await?;
-                }
-                let pool = self.provider_pool(id)?;
-                let discovered = if let Some(model) = p["model"].as_str().filter(|_| {
-                    presets::find(id).is_some() || id == "compatible" || custom::is_id(id)
-                }) {
-                    require_real_model(Some(model))?;
-                    if !kepik_core::provider::is_valid_catalog_model_id(model) {
-                        return Err(invalid("Check the model ID."));
-                    }
-                    self.compatible_client(id)?;
-                    kepik_core::provider::DiscoveredModels {
-                        models: vec![json!({"id":model})],
-                        ..Default::default()
-                    }
-                } else {
-                    let read = if p["refresh"] != true {
-                        custom::CatalogRead::Open
-                    } else if p["manual_reload"] == true {
-                        custom::CatalogRead::Reload
-                    } else {
-                        custom::CatalogRead::Automatic
-                    };
-                    self.connect_models(id, &pool, read).await?
-                };
-                let current = self.provider_pool(id)?;
-                if current.active != pool.active || current.revision != pool.revision {
-                    return Err(invalid("Account changed. Load models again."));
-                }
-                if discovered.models.is_empty() {
-                    return Err(invalid("No models available for this account."));
-                }
-                let mut info = self.settings.account_info();
-                info["partial"] = json!(discovered.partial);
-                info["models"] = custom::public_models(&discovered.models);
-                if info["notice"].is_null() {
-                    info["notice"] = if let Some(plan) = presets::plan(id) {
-                        json!(format!("{} Access depends on your plan.", plan.billing))
-                    } else {
-                        json!(format!(
-                            "{}   Select a model to start a fresh session.",
-                            self.settings.route_name(id)
-                        ))
-                    };
-                }
-                self.settings.store_catalog(Catalog {
-                    provider: id.into(),
-                    active: pool.active,
-                    revision: pool.revision,
-                    models: discovered.models,
-                    detail_endpoint_unsupported: discovered.detail_endpoint_unsupported,
-                    created: Instant::now(),
-                });
-                Ok(info)
-            }
+            Some("connect") => self.connect_provider_models(p, id, true).await,
             Some("repeat") => {
                 if self.config.deepthink_controller_enabled() {
                     return Err(invalid("Provider sessions require the standard chat loop."));
@@ -869,33 +834,8 @@ impl Daemon {
                     {
                         return Err(invalid("Default connection unavailable."));
                     }
-                } else {
-                    let pool = self.provider_pool(id)?;
-                    let catalog_guard = self.settings.catalog.lock().unwrap();
-                    let entry = catalog_guard
-                        .get(&(id.to_owned(), pool.active, pool.revision))
-                        .or_else(|| {
-                            (!custom::is_id(id))
-                                .then(|| {
-                                    catalog_guard
-                                        .iter()
-                                        .filter(|((p, active, _), _)| {
-                                            p == id && *active == pool.active
-                                        })
-                                        .max_by_key(|(_, c)| c.created)
-                                        .map(|(_, c)| c)
-                                })
-                                .flatten()
-                        });
-                    let valid = entry.is_some_and(|c| {
-                        c.created.elapsed() < std::time::Duration::from_secs(300)
-                            && c.models
-                                .iter()
-                                .any(|entry| entry["id"] == model && entry["chat"] != false)
-                    });
-                    if !valid {
-                        return Err(invalid("Select the provider again to refresh its models."));
-                    }
+                } else if !self.has_cached_catalog_model(id, model)? {
+                    return Err(invalid("Select the provider again to refresh its models."));
                 }
                 let path = if self.config.folderless {
                     None
@@ -913,7 +853,7 @@ impl Daemon {
                 if switching {
                     let sid = session_id_from(p, "switch_model")?;
                     let journal = self.open_client_journal(sid)?;
-                    let mut meta = journal.meta();
+                    let meta = journal.meta();
                     if subagent_thread::is_child(sid, &meta)
                         || path.is_some_and(|root| {
                             !meta.get("cwd").and_then(Value::as_str).is_some_and(|cwd| {
@@ -924,25 +864,138 @@ impl Daemon {
                     {
                         return Err(invalid("Select a conversation in this folder."));
                     }
-                    if id.is_empty() {
-                        meta.remove("connection");
-                    } else {
-                        meta.insert("connection".into(), json!(id));
-                    }
-                    self.selected_client(sid, &meta, model)?;
-                    let mut result = self
-                        .send_model_choice(sid, model.into(), Some(id.into()))
-                        .await?;
-                    result["connection_name"] = json!(self.settings.route_name(id));
-                    if custom::is_id(id) {
-                        result["custom_provider_id"] = json!(id);
-                    }
-                    return Ok(result);
+                    return self.switch_provider_model(sid, meta, id, model).await;
                 }
                 self.start_paired_session(path, model, id)
             }
             _ => Err(invalid("Unknown settings action.")),
         }
+    }
+
+    pub(super) async fn switch_provider_model(
+        &self,
+        sid: &str,
+        mut meta: Map<String, Value>,
+        id: &str,
+        model: &str,
+    ) -> io::Result<Value> {
+        if id.is_empty() {
+            meta.remove("connection");
+        } else {
+            meta.insert("connection".into(), json!(id));
+        }
+        if id == "chatgpt" && self.settings.accounts.renewal_pending() {
+            self.settings.accounts.await_renewal().await?;
+        }
+        self.selected_client(sid, &meta, model)?;
+        let mut result = self
+            .send_model_choice(sid, model.into(), Some(id.into()))
+            .await?;
+        result["provider"] = json!(id);
+        result["connection_name"] = json!(self.settings.route_name(id));
+        if custom::is_id(id) {
+            result["custom_provider_id"] = json!(id);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn has_cached_catalog_model(&self, id: &str, model: &str) -> io::Result<bool> {
+        let pool = self.provider_pool(id)?;
+        let catalog_guard = self.settings.catalog.lock().unwrap();
+        let entry = catalog_guard
+            .get(&(id.to_owned(), pool.active, pool.revision))
+            .or_else(|| {
+                (!custom::is_id(id))
+                    .then(|| {
+                        catalog_guard
+                            .iter()
+                            .filter(|((p, active, _), _)| p == id && *active == pool.active)
+                            .max_by_key(|(_, c)| c.created)
+                            .map(|(_, c)| c)
+                    })
+                    .flatten()
+            });
+        Ok(entry.is_some_and(|c| {
+            c.created.elapsed() < std::time::Duration::from_secs(300)
+                && c.models
+                    .iter()
+                    .any(|entry| entry["id"] == model && entry["chat"] != false)
+        }))
+    }
+
+    pub(super) async fn connect_provider_models(
+        &self,
+        p: &Value,
+        id: &str,
+        allow_browser_login: bool,
+    ) -> io::Result<Value> {
+        if id == "chatgpt" {
+            let pool = self.provider_pool(id)?;
+            if !allow_browser_login && pool.accounts.is_empty() {
+                return Err(invalid(
+                    "Connect ChatGPT on Kepik Desktop first, then reopen this provider.",
+                ));
+            }
+            self.settings.accounts.prepare_chatgpt_catalog().await?;
+        } else if id == "openrouter"
+            && allow_browser_login
+            && self.provider_pool(id)?.accounts.is_empty()
+        {
+            self.settings.accounts.add_account(id, None, false).await?;
+        }
+        let pool = self.provider_pool(id)?;
+        let discovered = if let Some(model) = p["model"]
+            .as_str()
+            .filter(|_| presets::find(id).is_some() || id == "compatible" || custom::is_id(id))
+        {
+            require_real_model(Some(model))?;
+            if !kepik_core::provider::is_valid_catalog_model_id(model) {
+                return Err(invalid("Check the model ID."));
+            }
+            self.compatible_client(id)?;
+            kepik_core::provider::DiscoveredModels {
+                models: vec![json!({"id":model})],
+                ..Default::default()
+            }
+        } else {
+            let read = if p["refresh"] != true {
+                custom::CatalogRead::Open
+            } else if p["manual_reload"] == true {
+                custom::CatalogRead::Reload
+            } else {
+                custom::CatalogRead::Automatic
+            };
+            self.connect_models(id, &pool, read).await?
+        };
+        let current = self.provider_pool(id)?;
+        if current.active != pool.active || current.revision != pool.revision {
+            return Err(invalid("Account changed. Load models again."));
+        }
+        if discovered.models.is_empty() {
+            return Err(invalid("No models available for this account."));
+        }
+        let mut info = self.settings.account_info();
+        info["partial"] = json!(discovered.partial);
+        info["models"] = custom::public_models(&discovered.models);
+        if info["notice"].is_null() {
+            info["notice"] = if let Some(plan) = presets::plan(id) {
+                json!(format!("{} Access depends on your plan.", plan.billing))
+            } else {
+                json!(format!(
+                    "{}   Select a model to start a fresh session.",
+                    self.settings.route_name(id)
+                ))
+            };
+        }
+        self.settings.store_catalog(Catalog {
+            provider: id.into(),
+            active: pool.active,
+            revision: pool.revision,
+            models: discovered.models,
+            detail_endpoint_unsupported: discovered.detail_endpoint_unsupported,
+            created: Instant::now(),
+        });
+        Ok(info)
     }
 
     fn selected_project(&self, p: &Value) -> io::Result<&FsTool> {

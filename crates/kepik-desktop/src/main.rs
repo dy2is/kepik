@@ -2,6 +2,7 @@
 //! Conversations run on the local daemon. Projects are optional, explicit grants.
 mod agent_mark;
 mod agent_threads;
+mod attachments;
 mod bridge;
 mod chrome;
 mod preferences;
@@ -253,6 +254,10 @@ struct Desktop {
     drafts: BTreeMap<String, String>,
     draft_scopes: BTreeMap<String, Option<PathBuf>>,
     scratch: String,
+    attachments: Vec<attachments::Attachment>,
+    draft_attachments: BTreeMap<String, Vec<attachments::Attachment>>,
+    preview_attachment: Option<attachments::Attachment>,
+    thumbnails: attachments::ThumbnailCache,
     focus: bool,
     panel: Option<Panel>,
     outgoing: Option<panels::Outgoing>,
@@ -401,6 +406,10 @@ impl Desktop {
             drafts: BTreeMap::new(),
             draft_scopes: BTreeMap::new(),
             scratch: scope::scratch_id(),
+            attachments: Vec::new(),
+            draft_attachments: BTreeMap::new(),
+            preview_attachment: None,
+            thumbnails: Default::default(),
             focus: true,
             panel: None,
             outgoing: None,
@@ -537,6 +546,7 @@ impl Desktop {
             && !id.starts_with('@')
             && id != self.session
             && !self.drafts.contains_key(id)
+            && !self.draft_attachments.contains_key(id)
     }
 
     fn attach(&mut self, id: &str) {
@@ -574,7 +584,7 @@ impl Desktop {
         }
         self.error.clear();
         if let Some(text) = action.draft {
-            if !self.draft.is_empty() {
+            if !self.draft.is_empty() || !self.attachments.is_empty() {
                 self.error = tr("Save or clear your draft before editing a message.").into();
                 return;
             }
@@ -650,11 +660,30 @@ impl Desktop {
         self.focus = true;
     }
 
+    fn include_attachments(&self, params: &mut Value) {
+        if !self.attachments.is_empty() {
+            params["attachments"] = Value::Array(
+                self.attachments
+                    .iter()
+                    .map(attachments::Attachment::to_wire_json)
+                    .collect(),
+            );
+        }
+    }
+
     fn submit(&mut self) {
         if !self.ready_to_send() {
             return;
         }
         self.error.clear();
+        if self
+            .attachments
+            .iter()
+            .any(|a| !a.belongs_to(self.project.as_deref()))
+        {
+            self.error = tr("An attachment is unavailable. Remove it or attach it again.").into();
+            return;
+        }
         if let Some(target) = self.play_target() {
             self.submitting = self.request(
                 "chat",
@@ -693,8 +722,9 @@ impl Desktop {
             self.opening = self.request("new", json!({}));
             self.send_on_attach = self.opening.is_some();
         } else {
-            self.submitting =
-                self.request("chat", json!({"session_id":self.session,"text":self.draft}));
+            let mut params = json!({"session_id": self.session, "text": self.draft});
+            self.include_attachments(&mut params);
+            self.submitting = self.request("chat", params);
         }
     }
     fn stop(&mut self) {
@@ -1113,6 +1143,9 @@ impl Desktop {
                     if method == "chat" || note_inflight.as_deref() == Some(self.draft.trim()) {
                         self.editor = Default::default();
                         self.draft.clear();
+                        if method == "chat" {
+                            self.attachments.clear();
+                        }
                     }
                     self.focus = true;
                     if method == "chat" {
@@ -1273,15 +1306,28 @@ impl eframe::App for Desktop {
         self.receive(ctx);
         self.poll_scope(ctx);
         self.poll_import();
+        let dropped: Vec<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.clone())
+            .into_iter()
+            .filter_map(|f| f.path)
+            .collect();
+        if !dropped.is_empty() && self.panel.is_none() && self.preview_attachment.is_none() {
+            self.import_paths(ctx, dropped);
+        }
         self.poll_library(ctx);
         self.poll_thread(ctx);
         self.updates.poll(ctx, self.prefs.channel);
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close
-            && (self.locked() || !self.draft.is_empty() || !self.drafts.is_empty())
+            && (self.locked()
+                || !self.draft.is_empty()
+                || !self.drafts.is_empty()
+                || !self.attachments.is_empty()
+                || !self.draft_attachments.is_empty())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.cancel_picker_requests();
+            self.preview_attachment = None;
             self.panel = Some(Panel::Exit);
         }
         if self.panel == Some(Panel::Review)
@@ -1289,7 +1335,7 @@ impl eframe::App for Desktop {
         {
             self.panel = None;
         }
-        if self.panel.is_none() {
+        if self.panel.is_none() && self.preview_attachment.is_none() {
             use keys::Action;
             if self.threads.inspecting()
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -1366,5 +1412,11 @@ impl Desktop {
             });
         self.process_recovery();
         self.modal(ctx);
+        attachments::render_preview_modal(
+            ctx,
+            self.theme,
+            &mut self.preview_attachment,
+            &self.thumbnails,
+        );
     }
 }

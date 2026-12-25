@@ -882,6 +882,12 @@ pub(crate) fn journal_replay(
             let kind = kind.to_owned();
             let mut payload = event.fields;
             payload.retain(|key, _| !matches!(key.as_str(), "n" | "ts" | "kind"));
+            if kind == "user" && payload.contains_key("attachments") {
+                // Clients fetch bounded previews on demand. A reconnect must
+                // not duplicate every original image and provider excerpt.
+                payload.remove("media");
+                payload.remove("provider_text");
+            }
             if kind == "assistant" {
                 payload.remove("thinking");
                 payload.remove("thinking_signature");

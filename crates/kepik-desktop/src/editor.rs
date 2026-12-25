@@ -98,19 +98,37 @@ impl Editor {
         self.measure_cache = Some((key, h));
     }
 
+    #[cfg(test)]
     pub fn inline_height(&self, available: f32, welcome: bool, narrow: bool, empty: bool) -> f32 {
-        let base: f32 = match (welcome, narrow) {
+        self.inline_height_with_strip(available, welcome, narrow, empty, 0.)
+    }
+
+    pub fn inline_height_with_strip(
+        &self,
+        available: f32,
+        welcome: bool,
+        narrow: bool,
+        empty: bool,
+        strip_height: f32,
+    ) -> f32 {
+        let base_text: f32 = match (welcome, narrow) {
             (true, false) => 152.,
             (true, true) => 132.,
             (false, false) => 122.,
             (false, true) => 112.,
         };
-        let cap = (available * 0.46).clamp(base, 310.);
+        let base = base_text + strip_height;
+        let cap = (available * 0.46 + strip_height).clamp(base, (available - 12.).max(base));
+        let cap = if strip_height == 0. {
+            (available * 0.46).clamp(base, 310.)
+        } else {
+            cap.min(310. + strip_height)
+        };
         if empty {
             base
         } else {
             let height = self.measure_cache.map_or(self.measured.y, |(_, h)| h);
-            (height + 86.).clamp(base, cap)
+            (height + 86. + strip_height).clamp(base, cap)
         }
     }
 

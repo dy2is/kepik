@@ -64,4 +64,23 @@ class ThemeSyncTest {
     assertEquals(KepikSeedPresets.map { it.name }.toSet().size, KepikSeedPresets.size)
     assertTrue(KepikSeedPresets.all { it.argb in 0..0xFFFFFFFFL })
   }
+
+  @Test
+  fun `pc theme projects dark mode and color style alongside accent`() {
+    val resolved =
+      resolvePcTheme(
+        accentKey = "iris",
+        source = "preferences",
+        dark = true,
+        colorStyle = "vibrant",
+      )
+    assertEquals(KepikAccent.Iris.seedArgb!!.toLong() and 0xFFFFFFFFL, resolved.seedColor)
+    assertEquals(dev.kepik.mobile.data.DisplayThemeMode.Dark, resolved.displayMode)
+    assertEquals("vibrant", resolved.colorStyle)
+    assertFalse(resolved.usedFallback)
+
+    val light = resolvePcTheme("rose", "preferences", dark = false, colorStyle = "EXPRESSIVE")
+    assertEquals(dev.kepik.mobile.data.DisplayThemeMode.Light, light.displayMode)
+    assertEquals("expressive", light.colorStyle)
+  }
 }

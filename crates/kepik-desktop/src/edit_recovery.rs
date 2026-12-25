@@ -34,7 +34,7 @@ impl Desktop {
             let id = scope::scratch_id();
             self.draft_scopes.insert(id.clone(), self.project.clone());
             self.drafts.insert(id, text);
-            self.library.sync_drafts(&self.drafts, &self.draft_scopes);
+            self.sync_library_drafts();
         }
         self.pending_override = None;
         self.focus = true;

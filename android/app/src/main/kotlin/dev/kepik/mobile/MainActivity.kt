@@ -23,6 +23,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kepik.mobile.data.AppSettings
 import dev.kepik.mobile.data.ConnectionState
+import dev.kepik.mobile.data.DisplayThemeMode
 import dev.kepik.mobile.data.KepikClient
 import dev.kepik.mobile.data.SettingsStore
 import dev.kepik.mobile.data.ThemeMode as SettingsThemeMode
@@ -31,6 +32,7 @@ import dev.kepik.mobile.ui.sessions.PC_SYSTEM_SEED
 import dev.kepik.mobile.ui.sessions.extractConnectionError
 import dev.kepik.mobile.ui.sessions.isPcDynamic
 import dev.kepik.mobile.ui.theme.KepikAccent
+import dev.kepik.mobile.ui.theme.KepikColorStyle
 import dev.kepik.mobile.ui.theme.KepikFallbackSeed
 import dev.kepik.mobile.ui.theme.KepikTheme
 import dev.kepik.mobile.ui.theme.ThemeMode as UiThemeMode
@@ -101,12 +103,24 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun AppTheme(settings: AppSettings, content: @Composable () -> Unit) {
-  val darkTheme = isSystemInDarkTheme()
+  val darkTheme =
+    when (settings.displayMode) {
+      DisplayThemeMode.System -> isSystemInDarkTheme()
+      DisplayThemeMode.Light -> false
+      DisplayThemeMode.Dark -> true
+    }
+  val style = KepikColorStyle.fromWire(settings.colorStyle)
   val dynamic =
     settings.themeMode == SettingsThemeMode.Dynamic ||
       (settings.themeMode == SettingsThemeMode.Pc && isPcDynamic(settings.seedColor))
   if (dynamic) {
-    KepikTheme(accent = KepikAccent.System, darkTheme = darkTheme, content = content)
+    KepikTheme(
+      accent = KepikAccent.System,
+      darkTheme = darkTheme,
+      colorStyle = style,
+      reduceMotion = settings.reduceMotion,
+      content = content,
+    )
   } else {
     val seed =
       if (settings.seedColor == PC_SYSTEM_SEED) KepikFallbackSeed
@@ -115,6 +129,8 @@ private fun AppTheme(settings: AppSettings, content: @Composable () -> Unit) {
       mode = UiThemeMode.Seed,
       seed = seed,
       darkTheme = darkTheme,
+      colorStyle = style,
+      reduceMotion = settings.reduceMotion,
       content = content,
     )
   }
@@ -216,8 +232,29 @@ class KepikApp private constructor(context: Context) {
     settingsStore.update(seedColor = seedColor)
   }
 
-  suspend fun applyPcTheme(seedColor: Long) {
-    settingsStore.update(themeMode = SettingsThemeMode.Pc, seedColor = seedColor)
+  suspend fun applyPcTheme(
+    seedColor: Long,
+    displayMode: DisplayThemeMode? = null,
+    colorStyle: String? = null,
+  ) {
+    settingsStore.update(
+      themeMode = SettingsThemeMode.Pc,
+      seedColor = seedColor,
+      displayMode = displayMode,
+      colorStyle = colorStyle,
+    )
+  }
+
+  suspend fun setDisplayMode(displayMode: DisplayThemeMode) {
+    settingsStore.update(displayMode = displayMode)
+  }
+
+  suspend fun setColorStyle(colorStyle: String) {
+    settingsStore.update(colorStyle = colorStyle)
+  }
+
+  suspend fun setReduceMotion(reduceMotion: Boolean) {
+    settingsStore.update(reduceMotion = reduceMotion)
   }
 
   suspend fun setNotifications(enabled: Boolean) {

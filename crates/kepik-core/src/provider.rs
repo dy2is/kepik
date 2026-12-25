@@ -44,8 +44,7 @@ pub struct ChatMessage {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ChatToolCall>>,
-    /// Staged media attachments. No request adapter currently supports them;
-    /// requests carrying this field fail before transport rather than dropping it.
+    /// Optional multimodal attachments (validated before transport for `role == "user"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<MediaPart>>,
     /// Staged reasoning input. It is not replayed without a bound artifact.
@@ -745,8 +744,8 @@ fn openai_tool_schemas(tools: &[ToolSchema]) -> Vec<Value> {
 
 // ChatMessage is Kern's provider-neutral history, not the Chat Completions
 // wire schema. In particular, function arguments must be JSON-encoded text.
-// Staged media/reasoning fields never reach this serializer: request validation
-// refuses them before transport.
+// User media parts serialize as multimodal content blocks; non-user media and
+// staged reasoning fields are refused by validation before transport.
 fn serialize_chat_messages<S>(messages: &[ChatMessage], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -754,9 +753,30 @@ where
     let messages = messages
         .iter()
         .map(|message| {
+            let content = match &message.media {
+                Some(media) if message.role == "user" && !media.is_empty() => {
+                    let mut parts = Vec::with_capacity(media.len() + 1);
+                    if !message.content.is_empty() {
+                        parts.push(serde_json::json!({
+                            "type": "text",
+                            "text": message.content,
+                        }));
+                    }
+                    for part in media {
+                        parts.push(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", part.media_type, part.data),
+                            },
+                        }));
+                    }
+                    Value::Array(parts)
+                }
+                _ => Value::String(message.content.clone()),
+            };
             let mut value = serde_json::json!({
                 "role": message.role,
-                "content": message.content,
+                "content": content,
             });
             if let Some(calls) = &message.tool_calls {
                 value["tool_calls"] = Value::Array(
@@ -1417,9 +1437,26 @@ impl ProviderClient {
                         "tool_calls": tool_calls,
                     });
                 }
+                let mut content = Vec::new();
+                if !message.content.is_empty()
+                    || message.role != "user"
+                    || message.media.as_ref().is_none_or(Vec::is_empty)
+                {
+                    content.push(serde_json::json!({"type": "input_text", "text": message.content}));
+                }
+                if message.role == "user" {
+                    if let Some(media) = &message.media {
+                        for part in media {
+                            content.push(serde_json::json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{};base64,{}", part.media_type, part.data),
+                            }));
+                        }
+                    }
+                }
                 serde_json::json!({
                     "role": message.role,
-                    "content": [{"type": "input_text", "text": message.content}],
+                    "content": content,
                 })
             })
             .collect::<Vec<_>>();
@@ -1641,12 +1678,7 @@ impl ProviderClient {
             } else {
                 // A plain user message merges into a trailing user message
                 // (steering can directly follow a tool-result group).
-                if !message.content.is_empty() {
-                    append_anthropic_user(
-                        &mut converted,
-                        vec![serde_json::json!({"type": "text", "text": message.content})],
-                    );
-                }
+                append_anthropic_user(&mut converted, anthropic_user_blocks(message));
             }
         }
         let mut body = serde_json::json!({
@@ -1768,8 +1800,25 @@ impl ProviderClient {
                 continue;
             }
             let mut parts = Vec::new();
-            if message.tool_calls.is_none() || !message.content.is_empty() {
+            let has_user_media = message.role == "user"
+                && message
+                    .media
+                    .as_ref()
+                    .is_some_and(|media| !media.is_empty());
+            if !message.content.is_empty() || (message.tool_calls.is_none() && !has_user_media) {
                 parts.push(serde_json::json!({"text":message.content}));
+            }
+            if has_user_media {
+                if let Some(media) = &message.media {
+                    for part in media {
+                        parts.push(serde_json::json!({
+                            "inlineData": {
+                                "mimeType": part.media_type,
+                                "data": part.data,
+                            }
+                        }));
+                    }
+                }
             }
             if let Some(calls) = &message.tool_calls {
                 parts.extend(calls.iter().map(|call| {
@@ -1993,11 +2042,9 @@ impl ProviderClient {
             // Plain user message (the mapper remaps harness `system` blocks to
             // Python-IR `user`/`system`; Python `_append_user` merges them at
             // position). Empty blocks are dropped and contribute no seat mark.
-            if !message.content.is_empty() {
-                append_anthropic_user(
-                    &mut converted,
-                    vec![serde_json::json!({"type": "text", "text": message.content})],
-                );
+            let blocks = anthropic_user_blocks(message);
+            if !blocks.is_empty() {
+                append_anthropic_user(&mut converted, blocks);
                 if *seat {
                     if let Some(coordinate) = last_block_coordinate(&converted) {
                         seat_marks.push(coordinate);
@@ -3297,6 +3344,28 @@ fn append_anthropic_user(converted: &mut Vec<Value>, blocks: Vec<Value>) {
     converted.push(serde_json::json!({"role": "user", "content": blocks}));
 }
 
+fn anthropic_user_blocks(message: &ChatMessage) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if !message.content.is_empty() {
+        blocks.push(serde_json::json!({"type": "text", "text": message.content}));
+    }
+    if message.role == "user" {
+        if let Some(media) = &message.media {
+            for part in media {
+                blocks.push(serde_json::json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": part.media_type,
+                        "data": part.data,
+                    }
+                }));
+            }
+        }
+    }
+    blocks
+}
+
 /// The (message index, content block index) of the LAST content block in
 /// `converted`, or `None` when nothing has been emitted yet. Used by the
 /// projected Anthropic serializer to translate a cache seat into a
@@ -3307,26 +3376,19 @@ fn last_block_coordinate(converted: &[Value]) -> Option<(usize, usize)> {
     Some((converted.len() - 1, blocks.len().saturating_sub(1)))
 }
 
-/// Convert the pager-shaped projection media value (a JSON array or object
-/// of `{type, mime, data}` dicts from `ContextMessage.media`) into the
-/// provider IR's `Vec<MediaPart>`. Used by the context-pipeline mapper to
-/// carry staged media through to `validate_staged_message_fields`, which
-/// refuses it loudly before transport — matching the legacy loud-refusal
-/// contract (`ChatMessage` contract, provider.rs:30-40). The exact field
-/// values are immaterial because the validator runs before any wire
-/// serializer sees them; a sentinel fallback ensures a non-empty vec is
-/// always returned when the value is present, so the `is_some()` check in
-/// the validator fires.
+/// Preserve user images through the context pipeline. Invalid media stays
+/// visible to the request validator so it cannot be silently discarded.
 pub(crate) fn media_from_projection_value(v: &Value) -> Vec<MediaPart> {
     let items: &[Value] = match v {
         Value::Array(arr) => arr.as_slice(),
         single => std::slice::from_ref(single),
     };
-    let mut out: Vec<MediaPart> = items
+    items
         .iter()
         .map(|item| {
             let media_type = item
-                .get("mime")
+                .get("media_type")
+                .or_else(|| item.get("mime"))
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream")
                 .to_owned();
@@ -3337,17 +3399,7 @@ pub(crate) fn media_from_projection_value(v: &Value) -> Vec<MediaPart> {
                 .to_owned();
             MediaPart { media_type, data }
         })
-        .collect();
-    if out.is_empty() {
-        // Sentinel: the caller guarantees the value is present; the
-        // validator only tests `is_some()`, so a one-element sentinel vec
-        // is sufficient to reach the refusal.
-        out.push(MediaPart {
-            media_type: "application/octet-stream".into(),
-            data: String::new(),
-        });
-    }
-    out
+        .collect()
 }
 
 /// F6a2: the projected message list for the two role-passthrough routes
@@ -3766,17 +3818,53 @@ fn normalize_base_url(value: &str) -> String {
         .to_owned()
 }
 
+fn is_valid_base64_payload(data: &str) -> bool {
+    let mut stripped_len: usize = 0;
+    let mut pad_count: usize = 0;
+    for byte in data.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if stripped_len >= 24_000_000 {
+            return false;
+        }
+        if byte == b'=' {
+            pad_count += 1;
+            if pad_count > 2 {
+                return false;
+            }
+        } else if pad_count > 0 || !(byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/') {
+            return false;
+        }
+        stripped_len += 1;
+    }
+    stripped_len >= 4 && stripped_len.is_multiple_of(4)
+}
+
+pub(crate) fn is_valid_image_media_part(part: &MediaPart) -> bool {
+    matches!(
+        part.media_type.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) && is_valid_base64_payload(&part.data)
+}
+
 /// Refuse staged message fields that no adapter can project losslessly.
-/// Silently dropping an image or replaying an unbound opaque signature would
-/// change what the model sees; refusing before transport keeps the failure
-/// observable. Messages never contain the values in the error text.
+/// User messages may carry validated image `MediaPart`s; non-user media and
+/// invalid/empty payloads are refused before transport without echoing values.
 fn validate_staged_message_fields(messages: &[ChatMessage]) -> Result<(), ProviderError> {
     for message in messages {
-        if message.media.is_some() {
-            return Err(ProviderError::Configuration(
-                "media attachments are unsupported in provider requests; leave ChatMessage.media unset"
-                    .into(),
-            ));
+        if let Some(media) = &message.media {
+            if message.role != "user" {
+                return Err(ProviderError::Configuration(
+                    "media attachments are unsupported in provider requests for non-user messages; leave ChatMessage.media unset"
+                        .into(),
+                ));
+            }
+            if media.is_empty() || !media.iter().all(is_valid_image_media_part) {
+                return Err(ProviderError::Configuration(
+                    "invalid or unsupported media attachments in user message".into(),
+                ));
+            }
         }
         if message.reasoning.is_some() {
             return Err(ProviderError::Configuration(
@@ -8011,6 +8099,99 @@ mod cap01_tool_argument_repair_tests {
             error.chars().count()
         );
         assert!(error.starts_with("invalid tool arguments: "), "{error}");
+    }
+
+    #[tokio::test]
+    async fn valid_user_image_media_serializes_across_all_providers() {
+        let png_b64 = "iVBORw0KGgo=";
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: "Inspect this screenshot.".into(),
+            media: Some(vec![MediaPart {
+                media_type: "image/png".into(),
+                data: png_b64.into(),
+            }]),
+            ..Default::default()
+        }];
+
+        for protocol in TEST_PROTOCOLS {
+            let (base, server) = chat_body_fixture(protocol, ChatEntrypoint::ProtocolOptions).await;
+            let client = fixture_client(base, protocol);
+            call_fixture_chat(
+                &client,
+                ChatEntrypoint::ProtocolOptions,
+                protocol,
+                messages.clone(),
+                &RequestOptions::default(),
+            )
+            .await
+            .unwrap();
+            let body = server.await.unwrap();
+            match protocol {
+                ProviderProtocol::OpenAi => {
+                    assert_eq!(
+                        body["messages"][0]["content"],
+                        serde_json::json!([
+                            {"type": "text", "text": "Inspect this screenshot."},
+                            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png_b64}")}},
+                        ])
+                    );
+                }
+                ProviderProtocol::OpenAiResponses => {
+                    assert_eq!(
+                        body["input"][0]["content"],
+                        serde_json::json!([
+                            {"type": "input_text", "text": "Inspect this screenshot."},
+                            {"type": "input_image", "image_url": format!("data:image/png;base64,{png_b64}")},
+                        ])
+                    );
+                }
+                ProviderProtocol::Anthropic => {
+                    assert_eq!(
+                        body["messages"][0]["content"],
+                        serde_json::json!([
+                            {"type": "text", "text": "Inspect this screenshot."},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png_b64}},
+                        ])
+                    );
+                }
+                ProviderProtocol::Gemini => {
+                    assert_eq!(
+                        body["contents"][0]["parts"],
+                        serde_json::json!([
+                            {"text": "Inspect this screenshot."},
+                            {"inlineData": {"mimeType": "image/png", "data": png_b64}},
+                        ])
+                    );
+                }
+            }
+        }
+
+        // Stateless OpenAI Responses route serializes user media identically.
+        let (base, server) = chat_body_fixture(
+            ProviderProtocol::OpenAiResponses,
+            ChatEntrypoint::ProtocolOptions,
+        )
+        .await;
+        let client = fixture_client(base, ProviderProtocol::OpenAiResponses)
+            .with_stateless_tools(ResponseHistory::default());
+        call_fixture_chat(
+            &client,
+            ChatEntrypoint::ProtocolOptions,
+            ProviderProtocol::OpenAiResponses,
+            messages,
+            &RequestOptions::default(),
+        )
+        .await
+        .unwrap();
+        let body = server.await.unwrap();
+        assert_eq!(
+            body["input"][0]["content"],
+            serde_json::json!([
+                {"type": "input_text", "text": "Inspect this screenshot."},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{png_b64}")},
+            ])
+        );
     }
 
     // Merge seam (provider-lane fix pass): the parity regression module is

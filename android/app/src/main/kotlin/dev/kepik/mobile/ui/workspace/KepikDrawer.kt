@@ -481,9 +481,9 @@ private fun DrawerSessionRow(
 
   val subtitle =
     remember(session.cwd, session.model) {
-      val project = projectName(session.cwd)
-      val shortModel = formatShortModel(session.model)
-      if (shortModel.isNotEmpty()) "$project · $shortModel" else project
+      val project = projectName(session.cwd).takeIf { it.isNotBlank() }
+      val shortModel = formatShortModel(session.model).takeIf { it.isNotBlank() }
+      listOfNotNull(project, shortModel).joinToString(" · ")
     }
 
   Box(

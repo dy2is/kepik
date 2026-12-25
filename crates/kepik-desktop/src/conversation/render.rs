@@ -231,7 +231,17 @@ impl Conversation {
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
                                     Row::User(s) => {
                                         let avail = ui.available_rect_before_wrap();
-                                        let bubble = user(ui, t, s);
+                                        let atts = self
+                                            .user_attachments
+                                            .get(&i)
+                                            .map(Vec::as_slice)
+                                            .unwrap_or(&[]);
+                                        let (bubble, clicked_att) =
+                                            user(ui, t, s, atts, &self.thumbnails);
+                                        if let Some(att) = clicked_att {
+                                            action =
+                                                Some(super::MessageAction::PreviewAttachment(att));
+                                        }
                                         Reveal::mark(&mut self.reveal, ui, t, i, bubble);
                                         action_targets.push(ActionTarget {
                                             row: i,
@@ -275,7 +285,7 @@ impl Conversation {
                                         prompt,
                                         open,
                                     } => {
-                                        user(ui, t, objective);
+                                        let _ = user(ui, t, objective, &[], &self.thumbnails);
                                         animating = disclosure(
                                             ui,
                                             t,
@@ -1245,10 +1255,17 @@ fn plain(ui: &mut Ui, text: &str, font_id: FontId, height: f32, color: Color32) 
     );
 }
 
-fn user(ui: &mut Ui, t: Theme, prompt: &str) -> Rect {
+fn user(
+    ui: &mut Ui,
+    t: Theme,
+    prompt: &str,
+    attachments: &[crate::attachments::Attachment],
+    thumbnails: &crate::attachments::ThumbnailCache,
+) -> (Rect, Option<crate::attachments::Attachment>) {
     let width = (ui.available_width() * 0.84 - 36.).max(1.);
     ui.with_layout(Layout::top_down(Align::Max), |ui| {
-        Frame::new()
+        let mut clicked = None;
+        let resp = Frame::new()
             .fill(t.accent)
             .corner_radius(CornerRadius {
                 nw: shape::LARGE_PLUS,
@@ -1261,10 +1278,23 @@ fn user(ui: &mut Ui, t: Theme, prompt: &str) -> Rect {
                 ui.set_max_width(width);
                 // The normal selection fill is also the bubble's background.
                 ui.visuals_mut().selection.bg_fill = t.on_accent.gamma_multiply(0.16);
-                plain(ui, prompt, ty::body_large(), 24., t.on_accent);
+                if !attachments.is_empty() {
+                    clicked = crate::attachments::render_bubble_attachments(
+                        ui,
+                        t,
+                        attachments,
+                        thumbnails,
+                    );
+                    if !prompt.is_empty() {
+                        ui.add_space(8.);
+                    }
+                }
+                if !prompt.is_empty() || attachments.is_empty() {
+                    plain(ui, prompt, ty::body_large(), 24., t.on_accent);
+                }
             })
-            .response
-            .rect
+            .response;
+        (resp.rect, clicked)
     })
     .inner
 }

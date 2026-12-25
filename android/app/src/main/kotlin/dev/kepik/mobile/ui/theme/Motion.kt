@@ -5,9 +5,12 @@ import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.platform.LocalInspectionMode
+
+val LocalReducedMotionOverride = compositionLocalOf { false }
 
 /**
  * Motion for an instrument: backed by Material 3 Expressive's [MotionScheme.expressive].
@@ -74,6 +77,7 @@ object KepikMotion {
 @Composable
 fun rememberReducedMotion(): Boolean {
     if (LocalInspectionMode.current) return true
+    if (LocalReducedMotionOverride.current) return true
     val scope = rememberCoroutineScope()
     val scaleFactor = scope.coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
     return scaleFactor == 0f || !ValueAnimator.areAnimatorsEnabled()

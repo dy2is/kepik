@@ -24,8 +24,8 @@ android {
     applicationId = "dev.kepik.mobile"
     minSdk = 26
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 3
+    versionName = "0.6.0.3"
     buildConfigField("String", "KEPIK_SERVER_URL", "\"$kepikServerUrl\"")
   }
 

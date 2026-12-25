@@ -21,13 +21,31 @@ data class ProjectGroup(
         get() = sessions.maxOfOrNull { it.lastEventN } ?: 0L
 }
 
+private val Hex32 = Regex("^[0-9a-f]{32}$", RegexOption.IGNORE_CASE)
+
+/**
+ * True when [cwd] is a private managed conversation space allocated by Kepik
+ * Desktop (`.../Kepik/Conversations/<32hex>`) or Daemon (`.../conversations/<32hex>`).
+ */
+fun isManagedConversationPath(cwd: String?): Boolean {
+    val trimmed = cwd?.trim()?.trimEnd('/', '\\').orEmpty()
+    if (trimmed.isEmpty()) return true
+    val parts = trimmed.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+    if (parts.size < 2) return false
+    val leaf = parts.last()
+    val parent = parts[parts.size - 2]
+    return parent.equals("conversations", ignoreCase = true) && Hex32.matches(leaf)
+}
+
 /**
  * The project name is the last path segment of `cwd`. Handles POSIX and Windows separators
- * and trailing separators. Blank paths fall back to a stable label.
+ * and trailing separators. Managed conversation spaces and blank paths return an empty or
+ * clean label depending on caller.
  */
 fun projectName(cwd: String): String {
     val trimmed = cwd.trim().trimEnd('/', '\\')
     if (trimmed.isEmpty()) return "Unknown project"
+    if (isManagedConversationPath(trimmed)) return ""
     val segment = trimmed.substringAfterLast('/').substringAfterLast('\\')
     return segment.ifBlank { "Unknown project" }
 }
@@ -73,10 +91,10 @@ fun sortWithPinnedFirst(
             .then(sessionRecencyComparator),
     )
 
-/** Distinct non-blank project `cwd`s sorted by most recent session activity. */
+/** Distinct non-blank explicit project `cwd`s (excluding private managed spaces) sorted by most recent activity. */
 fun knownProjects(sessions: List<SessionSummary>): List<String> =
     sessions
-        .filter { it.cwd.isNotBlank() }
+        .filter { !it.managedSpace && it.cwd.isNotBlank() && !isManagedConversationPath(it.cwd) }
         .groupBy { it.cwd }
         .entries
         .sortedWith(
@@ -177,7 +195,7 @@ fun shortSessionId(sessionId: String): String {
 
 /**
  * A path with a middle omission, preserving the two distinguishing segments.
- * `\\?\C:\Users\Dysis\Documents\Projects\vsllm-hub` becomes `…\Projects\vsllm-hub`.
+ * `\\?\C:\Users\Alex\Documents\Projects\relay-hub` becomes `…\Projects\relay-hub`.
  * The full path stays available through the row's accessibility label.
  */
 fun compactPath(cwd: String): String {

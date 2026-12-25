@@ -10,6 +10,22 @@ import org.junit.Test
 
 class ProtocolTest {
 
+  @Test
+  fun remoteAttachmentCannotRequestAccessToAPhoneUri() {
+    val item = parseAttachmentItem(obj("""{"name":"img","is_image":true,"local_uri":"content://local"}"""))
+    assertNotNull(item)
+    assertEquals(null, item?.localUri)
+  }
+
+  @Test
+  fun inactiveKeysDoNotOfferAProviderForChat() {
+    val status = parseProviderStatusSnapshot(
+      obj("""{"profiles":{"openai":{"accounts":[{"id":"a","active":false,"connected":true}]}}}""")
+    )
+    assertTrue(status.connectedSources().isEmpty())
+    assertTrue(status.allProviders().any { it.id == "openai" })
+  }
+
   private fun obj(text: String) = WireJson.parseToJsonElement(text).jsonObject
 
   @Test
@@ -84,7 +100,7 @@ class ProtocolTest {
     val summary =
       parseSessionSummary(
         obj(
-          """{"session_id":"s_1","cwd":"/home/marty/kepik","title":"Wire protocol review",
+          """{"session_id":"s_1","cwd":"/home/alex/kepik","title":"Wire protocol review",
               "model":"claude-sonnet-4.5","owner":null,"view_only":false,"running":true,
               "last_event_n":42}"""
         )
@@ -92,7 +108,7 @@ class ProtocolTest {
 
     assertNotNull(summary)
     assertEquals("s_1", summary!!.sessionId)
-    assertEquals("/home/marty/kepik", summary.cwd)
+    assertEquals("/home/alex/kepik", summary.cwd)
     assertEquals("Wire protocol review", summary.title)
     assertEquals("claude-sonnet-4.5", summary.model)
     assertTrue(summary.running)
@@ -118,7 +134,7 @@ class ProtocolTest {
       parseSessionSnapshot(
         obj(
           """
-          {"session":{"session_id":"s_1","cwd":"/home/marty/kepik","title":"Review",
+          {"session":{"session_id":"s_1","cwd":"/home/alex/kepik","title":"Review",
                       "model":"claude-sonnet-4.5","owner":null,"view_only":false,
                       "running":true,"last_event_n":42},
            "recovery_required":true,
@@ -326,5 +342,60 @@ class ProtocolTest {
     assertEquals("OpenAI", catalog.models[0].provider)
     assertEquals(400_000L, catalog.models[0].contextLength)
     assertEquals("local-model", catalog.models[1].label)
+  }
+
+  @Test
+  fun providerStatusAndAttachmentsAndCapabilitiesParseCleanly() {
+    val status =
+      parseProviderStatusSnapshot(
+        obj(
+          """
+          {
+            "connected": true,
+            "account": "alex@example.com",
+            "router": true,
+            "default_available": true,
+            "default_model": "gpt-6.3-astra",
+            "keys": ["openai", "anthropic"],
+            "saved": ["openai"],
+            "presets": [
+              {"id": "custom-0123456789abcdef0123456789abcdef", "label": "LM Studio", "custom": true, "origin": "http://127.0.0.1:1234/v1", "anonymous": true}
+            ],
+            "profiles": {
+              "chatgpt": {
+                "auto_switch": true,
+                "accounts": [{"id": "acc_1", "label": "#1 · alex@example.com", "active": true, "connected": true}]
+              }
+            }
+          }
+          """
+            .trimIndent()
+        )
+      )
+    assertTrue(status.isProviderConnected("chatgpt"))
+    assertTrue(status.isProviderConnected("openrouter"))
+    assertTrue(status.isProviderConnected("openai"))
+    assertTrue(status.isProviderConnected("custom-0123456789abcdef0123456789abcdef"))
+    assertTrue(status.connectedSources().size >= 5)
+
+    val preview =
+      parseAttachmentPreviewResult(
+        obj(
+          """{"name":"notes.md","relative_path":"attachments-123/notes.md","media_type":"text/markdown","size_bytes":42,"is_image":false,"text_preview":"# Title"}"""
+        )
+      )
+    assertNotNull(preview)
+    assertEquals("notes.md", preview!!.name)
+    assertEquals("# Title", preview.textPreview)
+
+    val caps =
+      parseCapabilitiesSnapshot(
+        obj(
+          """{"folderless":false,"mcp":{"enabled":true,"http_servers":["web-search"],"stdio_servers":["github"]},"enabled_tools":["read","exec"],"skills":["pdf","rust"]}"""
+        )
+      )
+    assertTrue(caps.mcpEnabled)
+    assertEquals(listOf("web-search"), caps.mcpHttpServers)
+    assertEquals(listOf("pdf", "rust"), caps.skills)
   }
 }

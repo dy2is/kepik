@@ -239,7 +239,23 @@ impl ResponseHistory {
                 "developer" | "assistant" | "user" => m.role.as_str(),
                 _ => return Err(invalid()),
             };
-            input.push(serde_json::json!({"role":role,"content":m.content}));
+            let content = match &m.media {
+                Some(media) if m.role == "user" && !media.is_empty() => {
+                    let mut parts = Vec::with_capacity(media.len() + 1);
+                    if !m.content.is_empty() {
+                        parts.push(serde_json::json!({"type": "input_text", "text": m.content}));
+                    }
+                    for part in media {
+                        parts.push(serde_json::json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{};base64,{}", part.media_type, part.data),
+                        }));
+                    }
+                    Value::Array(parts)
+                }
+                _ => Value::String(m.content.clone()),
+            };
+            input.push(serde_json::json!({"role": role, "content": content}));
         }
         Ok(input)
     }

@@ -689,6 +689,7 @@ async fn terminal_waits_for_actor_cleanup_before_branching_or_retry() {
                 .spawn_turn_task(
                     sid,
                     "test the boundary".into(),
+                    Vec::new(),
                     None,
                     RunningFlagGuard::new(running.clone()),
                     tx.clone(),
@@ -5556,6 +5557,105 @@ async fn poll_turn_end(root: &Path, session_id: &str) -> Vec<kepik_core::journal
     panic!("turn did not finish");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_attachments_reach_the_provider_and_survive_reconnect() {
+    use tokio::io::AsyncWriteExt;
+    let root = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_http_json(&mut socket).await;
+        let body = answer_sse("ok");
+        socket.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+        ).as_bytes()).await.unwrap();
+        request
+    });
+    let mut config = provider_config(root.path(), &base_url, "isolated-test");
+    config.context_spine = true;
+    let daemon = Daemon::new(config).unwrap();
+    let mut live = daemon.subscribe_events();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let image = rpc(
+        &daemon,
+        "upload_attachment",
+        json!({"name":"pixel.png","data_base64":png}),
+    )
+    .await
+    .result
+    .unwrap();
+    let new = rpc(&daemon, "new", json!({"model":"fixture-model"}))
+        .await
+        .result
+        .unwrap();
+    let sid = new["session"]["session_id"].as_str().unwrap();
+    let note = rpc(
+        &daemon,
+        "upload_attachment",
+        json!({"name":"note.txt","session_id":sid,"data_base64":"SGVsbG8="}),
+    )
+    .await
+    .result
+    .unwrap();
+    let reply = rpc(
+        &daemon,
+        "queue",
+        json!({"session_id":sid,"text":"Compare","attachments":[image, note]}),
+    )
+    .await;
+    assert_eq!(
+        reply.result.as_ref().unwrap()["delivery"],
+        "promoted",
+        "{reply:?}"
+    );
+    let events = poll_turn_end(root.path(), sid).await;
+    let body = tokio::time::timeout(Duration::from_secs(3), provider)
+        .await
+        .unwrap()
+        .unwrap();
+    let user = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user" && m["content"].is_array())
+        .unwrap();
+    assert!(user["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Hello"));
+    assert_eq!(
+        user["content"][1]["image_url"]["url"],
+        format!("data:image/png;base64,{png}")
+    );
+    let row = events.iter().find(|e| e.kind() == Some("user")).unwrap();
+    assert_eq!(row.get("text"), Some(&json!("Compare")));
+    let user_live = std::iter::from_fn(|| live.try_recv().ok())
+        .find(|e| e.event == "user")
+        .unwrap();
+    let attach = rpc(&daemon, "attach", json!({"session_id":sid}))
+        .await
+        .result
+        .unwrap();
+    let replayed = attach["replay"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"] == "user")
+        .unwrap();
+    assert_eq!(replayed["text"], "Compare");
+    assert_eq!(replayed["attachments"], user_live.payload["attachments"]);
+    assert_eq!(replayed["attachments"][1]["name"], "note.txt");
+    assert!(replayed.get("provider_text").is_none() && replayed.get("media").is_none());
+    let preview = rpc(
+        &daemon,
+        "attachment_preview",
+        json!({"session_id":sid,"relative_path":replayed["attachments"][0]["relative_path"]}),
+    )
+    .await;
+    assert_eq!(preview.result.unwrap()["data_base64"], png);
+}
+
 /// Tranche 1: the opt-in read-only slice advertises exactly `read`, executes it
 /// through the durable host, and returns its bytes to the provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7795,6 +7895,18 @@ async fn socket_mutations_require_attachment_to_the_target_session() {
     // Unattached: every mutating RPC is refused with a clear code.
     let mutations = [
         ("chat", json!({"session_id":"target","text":"hi"})),
+        (
+            "upload_attachment",
+            json!({"session_id":"target","name":"test.txt","data_base64":"YQ=="}),
+        ),
+        (
+            "attachment_preview",
+            json!({"session_id":"target","relative_path":"notes.txt"}),
+        ),
+        (
+            "providers",
+            json!({"op":"switch_model","session_id":"target","provider":"","model":"fixture"}),
+        ),
         ("override_refusal", json!({"session_id":"target"})),
         ("queue", json!({"session_id":"target","text":"hi"})),
         (

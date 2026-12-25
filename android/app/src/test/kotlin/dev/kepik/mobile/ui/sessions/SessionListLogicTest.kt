@@ -10,7 +10,7 @@ class SessionListLogicTest {
 
   private fun session(
     id: String,
-    cwd: String = "/home/marty/code/kepik",
+    cwd: String = "/home/alex/code/kepik",
     title: String = "Fix the daemon",
     model: String = "gpt-5.2-codex",
     running: Boolean = false,
@@ -26,16 +26,16 @@ class SessionListLogicTest {
 
   @Test
   fun `project name is the last posix segment`() {
-    assertEquals("kepik", projectName("/home/marty/code/kepik"))
-    assertEquals("kepik", projectName("/home/marty/code/kepik/"))
-    assertEquals("crates", projectName("/home/marty/code/kepik/crates"))
+    assertEquals("kepik", projectName("/home/alex/code/kepik"))
+    assertEquals("kepik", projectName("/home/alex/code/kepik/"))
+    assertEquals("crates", projectName("/home/alex/code/kepik/crates"))
   }
 
   @Test
   fun `project name is the last windows segment`() {
-    assertEquals("kepik", projectName("C:\\Users\\Dysis\\Documents\\Projects\\kepik"))
-    assertEquals("kepik", projectName("C:\\Users\\Dysis\\Documents\\Projects\\kepik\\"))
-    assertEquals("kepik-android", projectName("C:/Users/Dysis/Projects/kepik-android"))
+    assertEquals("kepik", projectName("C:\\Users\\Alex\\Documents\\Projects\\kepik"))
+    assertEquals("kepik", projectName("C:\\Users\\Alex\\Documents\\Projects\\kepik\\"))
+    assertEquals("kepik-android", projectName("C:/Users/Alex/Projects/kepik-android"))
   }
 
   @Test
@@ -153,12 +153,12 @@ class SessionListLogicTest {
     val untitled =
       session(
         "s_afd0f8a194034f66857e226701d3fd10",
-        cwd = "C:\\Users\\Dysis\\Documents\\Projects\\vsllm-hub",
+        cwd = "C:\\Users\\Alex\\Documents\\Projects\\relay-hub",
         title = "s_afd0f8a194034f66857e226701d3fd10",
         model = "deepseek-v4.1-flash",
       )
-    val line = sessionSecondaryLine(untitled, project = "vsllm-hub")
-    assertEquals("vsllm-hub · deepseek-v4.1-flash · #afd0f8", line)
+    val line = sessionSecondaryLine(untitled, project = "relay-hub")
+    assertEquals("relay-hub · deepseek-v4.1-flash · #afd0f8", line)
     assertFalse(line.contains(untitled.sessionId))
 
     val titled = session("s_123", title = "Fix the daemon", model = "gpt-5.2-codex")
@@ -185,15 +185,15 @@ class SessionListLogicTest {
     assertEquals(setOf(first.sessionId, second.sessionId), duplicateTitleSessionIds(all))
     assertEquals(
       "deepseek-v4.1-flash · #5b2a6a",
-      sessionSecondaryLine(first, project = "vsllm-hub", disambiguate = true),
+      sessionSecondaryLine(first, project = "relay-hub", disambiguate = true),
     )
     assertEquals(
       "gpt-6.3-astra · #9c1d4e",
-      sessionSecondaryLine(second, project = "vsllm-hub", disambiguate = true),
+      sessionSecondaryLine(second, project = "relay-hub", disambiguate = true),
     )
     assertEquals(
       "claude-sonnet-4.5",
-      sessionSecondaryLine(unique, project = "vsllm-hub", disambiguate = false),
+      sessionSecondaryLine(unique, project = "relay-hub", disambiguate = false),
     )
     assertFalse(sessionSecondaryLine(first, disambiguate = true).contains(first.sessionId))
   }
@@ -208,10 +208,10 @@ class SessionListLogicTest {
   @Test
   fun `compact paths keep the two distinguishing segments`() {
     assertEquals(
-      "…\\Projects\\vsllm-hub",
-      compactPath("\\\\?\\C:\\Users\\Dysis\\Documents\\Projects\\vsllm-hub"),
+      "…\\Projects\\relay-hub",
+      compactPath("\\\\?\\C:\\Users\\Alex\\Documents\\Projects\\relay-hub"),
     )
-    assertEquals("…/code/kepik", compactPath("/home/marty/code/kepik"))
+    assertEquals("…/code/kepik", compactPath("/home/alex/code/kepik"))
     assertEquals("C:\\kepik", compactPath("C:\\kepik"))
     assertEquals("", compactPath("  "))
   }
@@ -281,5 +281,27 @@ class SessionListLogicTest {
         runningOnly = true,
       )
     assertEquals(listOf("s_1"), filtered.map { it.sessionId })
+  }
+
+  @Test
+  fun `managed conversation spaces are hidden from project badges and known projects`() {
+    val managedDaemon = "/home/alex/.kepik/conversations/0123456789abcdef0123456789abcdef"
+    val managedDesktop = "C:\\Users\\Alex\\AppData\\Local\\Kepik\\Conversations\\abcdef0123456789abcdef0123456789"
+    assertTrue(isManagedConversationPath(managedDaemon))
+    assertTrue(isManagedConversationPath(managedDesktop))
+    assertTrue(isManagedConversationPath(null))
+    assertFalse(isManagedConversationPath("C:\\Users\\Alex\\Documents\\Projects\\kepik"))
+    assertEquals("", projectName(managedDaemon))
+    assertEquals("", projectName(managedDesktop))
+    val projects =
+      knownProjects(
+        listOf(
+          session("s_1", cwd = managedDaemon, lastEventN = 99),
+          session("s_2", cwd = managedDesktop, lastEventN = 98),
+          session("s_3", cwd = "/work/kepik", lastEventN = 5),
+          session("s_4", cwd = "/private/opaque", lastEventN = 100).copy(managedSpace = true),
+        )
+      )
+    assertEquals(listOf("/work/kepik"), projects)
   }
 }

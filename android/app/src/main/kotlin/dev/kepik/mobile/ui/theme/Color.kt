@@ -10,7 +10,10 @@ import androidx.compose.ui.graphics.toArgb
 import com.materialkolor.dynamiccolor.ColorSpec
 import com.materialkolor.dynamiccolor.DynamicScheme
 import com.materialkolor.hct.Hct
+import com.materialkolor.scheme.SchemeExpressive
+import com.materialkolor.scheme.SchemeMonochrome
 import com.materialkolor.scheme.SchemeTonalSpot
+import com.materialkolor.scheme.SchemeVibrant
 
 /**
  * The accent presets shared with the desktop app.
@@ -116,21 +119,67 @@ internal enum class ColorRole {
     OnTertiaryFixedVariant,
 }
 
+/** Palette styles matching Kepik Desktop's ColorStyle presets. */
+enum class KepikColorStyle(val wire: String) {
+    Tonal("tonal"),
+    Expressive("expressive"),
+    Vibrant("vibrant"),
+    Monochrome("monochrome"),
+    ;
+
+    companion object {
+        fun fromWire(value: String?): KepikColorStyle =
+            when (value?.trim()?.lowercase()) {
+                "expressive" -> Expressive
+                "vibrant" -> Vibrant
+                "monochrome", "mono" -> Monochrome
+                else -> Tonal
+            }
+    }
+}
+
 /**
  * Builds a full tonal set from one seed using Google Material Color Utilities
- * ([SchemeTonalSpot], Spec 2025, Phone platform) — cohesive primary/secondary
- * tones with an expressive tertiary accent and clean neutral surfaces.
+ * (Spec 2025, Phone platform) in the requested [style].
  *
- * Deterministic: same seed + mode, same 48 opaque ARGB colors.
+ * Deterministic: same seed + mode + style, same 48 opaque ARGB colors.
  */
-internal fun kepikTones(seedArgb: Int, dark: Boolean): Map<ColorRole, Int> {
-    val scheme = SchemeTonalSpot(
-        sourceColorHct = Hct.fromInt(seedArgb),
-        isDark = dark,
-        contrastLevel = 0.0,
-        specVersion = ColorSpec.SpecVersion.SPEC_2025,
-        platform = DynamicScheme.Platform.PHONE,
-    )
+internal fun kepikTones(
+    seedArgb: Int,
+    dark: Boolean,
+    style: KepikColorStyle = KepikColorStyle.Tonal,
+): Map<ColorRole, Int> {
+    val hct = Hct.fromInt(seedArgb)
+    val scheme: DynamicScheme = when (style) {
+        KepikColorStyle.Tonal -> SchemeTonalSpot(
+            sourceColorHct = hct,
+            isDark = dark,
+            contrastLevel = 0.0,
+            specVersion = ColorSpec.SpecVersion.SPEC_2025,
+            platform = DynamicScheme.Platform.PHONE,
+        )
+        KepikColorStyle.Expressive -> SchemeExpressive(
+            sourceColorHct = hct,
+            isDark = dark,
+            contrastLevel = 0.0,
+            specVersion = ColorSpec.SpecVersion.SPEC_2025,
+            platform = DynamicScheme.Platform.PHONE,
+        )
+        KepikColorStyle.Vibrant -> SchemeVibrant(
+            sourceColorHct = hct,
+            isDark = dark,
+            contrastLevel = 0.0,
+            specVersion = ColorSpec.SpecVersion.SPEC_2025,
+            platform = DynamicScheme.Platform.PHONE,
+        )
+        KepikColorStyle.Monochrome -> SchemeMonochrome(
+            sourceColorHct = hct,
+            isDark = dark,
+            contrastLevel = 0.0,
+            specVersion = ColorSpec.SpecVersion.SPEC_2021,
+            platform = DynamicScheme.Platform.PHONE,
+        )
+    }
 
     return mapOf(
         ColorRole.Primary to scheme.primary,
@@ -185,8 +234,12 @@ internal fun kepikTones(seedArgb: Int, dark: Boolean): Map<ColorRole, Int> {
 }
 
 /** Maps the generated tonal set onto a Material 3 [ColorScheme]. */
-fun seedColorScheme(seed: Color, dark: Boolean): ColorScheme {
-    val tones = kepikTones(seed.toArgb(), dark)
+fun seedColorScheme(
+    seed: Color,
+    dark: Boolean,
+    style: KepikColorStyle = KepikColorStyle.Tonal,
+): ColorScheme {
+    val tones = kepikTones(seed.toArgb(), dark, style)
     fun color(role: ColorRole): Color = Color(tones.getValue(role))
 
     return if (dark) {
@@ -302,5 +355,9 @@ val KepikDarkColorScheme: ColorScheme = seedColorScheme(KepikFallbackSeed, dark 
 
 /** Seed override path used by the settings sheet and previews. Deterministic and cheap. */
 @Composable
-fun rememberSeedScheme(seed: Color, dark: Boolean): ColorScheme =
-    remember(seed, dark) { seedColorScheme(seed, dark) }
+fun rememberSeedScheme(
+    seed: Color,
+    dark: Boolean,
+    style: KepikColorStyle = KepikColorStyle.Tonal,
+): ColorScheme =
+    remember(seed, dark, style) { seedColorScheme(seed, dark, style) }

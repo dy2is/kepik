@@ -821,6 +821,15 @@ pub(crate) fn french(label: &str) -> &str {
         "Code" => "Code",
         "web" => "web",
         "Zoom" => "Zoom",
+        "Loading preview…" => "Chargement de l’aperçu…",
+        "Image preview unavailable." => "Aperçu de l’image indisponible.",
+        "Binary or non-text file" => "Fichier binaire ou non textuel",
+        "Remove attachment" => "Retirer la pièce jointe",
+        "An attachment is unavailable. Remove it or attach it again." => "Une pièce jointe est indisponible. Retirez-la ou ajoutez-la à nouveau.",
+        "Up to 6 images per message." => "Jusqu’à 6 images par message.",
+        "Each image must be 8 MiB or smaller." => "Chaque image doit faire 8 Mio maximum.",
+        "Each file must be 12 MiB or smaller." => "Chaque fichier doit faire 12 Mio maximum.",
+        "Up to 12 attachments per message." => "Jusqu’à 12 pièces jointes par message.",
         _ => label,
     }
 }

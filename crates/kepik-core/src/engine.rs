@@ -605,12 +605,35 @@ pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessa
                 }
             }
             Some("user") => {
-                if let Some(text) = event.get("text").and_then(serde_json::Value::as_str) {
+                let text = event
+                    .get("provider_text")
+                    .or_else(|| event.get("text"))
+                    .and_then(serde_json::Value::as_str);
+                let media = event
+                    .get("media")
+                    .filter(
+                        |value| matches!(value, serde_json::Value::Array(arr) if !arr.is_empty()),
+                    )
+                    .map(crate::provider::media_from_projection_value)
+                    .filter(|parts| !parts.is_empty());
+                let has_attachments = event
+                    .get("attachments")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+                if text.is_some() || media.is_some() || has_attachments {
+                    let raw_text = text.unwrap_or_default();
+                    let content =
+                        if raw_text.trim().is_empty() && (media.is_some() || has_attachments) {
+                            "Please inspect the attached file(s).".into()
+                        } else {
+                            raw_text.into()
+                        };
                     messages.push(ChatMessage {
                         role: "user".into(),
-                        content: text.into(),
+                        content,
                         tool_call_id: None,
                         tool_calls: None,
+                        media,
                         ..Default::default()
                     });
                 }
@@ -2689,12 +2712,29 @@ impl Engine {
     }
 
     pub async fn chat(&mut self, prompt: &str) -> Result<String, EngineError> {
+        self.chat_with_attachments(prompt, Vec::new(), Vec::new())
+            .await
+    }
+
+    pub async fn chat_with_attachments(
+        &mut self,
+        prompt: &str,
+        media: Vec<crate::provider::MediaPart>,
+        attachments: Vec<serde_json::Value>,
+    ) -> Result<String, EngineError> {
         let mut response = String::new();
-        self.chat_events(prompt, |event| match event {
-            EngineEvent::AssistantDelta { text } => response.push_str(&text),
-            EngineEvent::AssistantCommitted { text } if !text.is_empty() => response = text,
-            _ => {}
-        })
+        self.chat_events_cancellable_with_attachments(
+            prompt,
+            prompt,
+            media,
+            attachments,
+            &TurnCancellation::default(),
+            |event| match event {
+                EngineEvent::AssistantDelta { text } => response.push_str(&text),
+                EngineEvent::AssistantCommitted { text } if !text.is_empty() => response = text,
+                _ => {}
+            },
+        )
         .await?;
         Ok(response)
     }
@@ -2732,8 +2772,38 @@ impl Engine {
         &mut self,
         prompt: &str,
         cancellation: &TurnCancellation,
+        emit: impl FnMut(EngineEvent) + Send,
+    ) -> Result<(), EngineError> {
+        self.chat_events_cancellable_with_attachments(
+            prompt,
+            prompt,
+            Vec::new(),
+            Vec::new(),
+            cancellation,
+            emit,
+        )
+        .await
+    }
+
+    pub async fn chat_events_cancellable_with_attachments(
+        &mut self,
+        prompt: &str,
+        effective_prompt: &str,
+        media: Vec<crate::provider::MediaPart>,
+        attachments: Vec<serde_json::Value>,
+        cancellation: &TurnCancellation,
         mut emit: impl FnMut(EngineEvent) + Send,
     ) -> Result<(), EngineError> {
+        if prompt.trim().is_empty() && media.is_empty() && attachments.is_empty() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "Prompt cannot be empty.").into(),
+            );
+        }
+        let provider_prompt = if effective_prompt.trim().is_empty() {
+            "Please inspect the attached file(s)."
+        } else {
+            effective_prompt
+        };
         let _deepthink_lease = if self.deepthink.is_some() {
             let lease = self.journal.try_acquire_turn_lease()?;
             self.journal.refresh()?;
@@ -2772,10 +2842,18 @@ impl Engine {
             turn_id: turn_id.clone(),
             context_boundary_n: turn_boundary_n,
         });
-        let user_event = self.journal.emit(
-            "user",
-            serde_json::json!({ "text": prompt, "turn_id": turn_id }),
-        )?;
+        let mut user_fields = serde_json::json!({ "text": prompt, "turn_id": turn_id });
+        if provider_prompt != prompt {
+            user_fields["provider_text"] = Value::String(provider_prompt.into());
+        }
+        if !attachments.is_empty() {
+            user_fields["attachments"] = Value::Array(attachments);
+        }
+        if !media.is_empty() {
+            user_fields["media"] = serde_json::to_value(&media)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        }
+        let user_event = self.journal.emit("user", user_fields)?;
         // H1 observation: Starting is emitted only after its witness rows
         // (`turn_start` AND the prompt `user`) are durable (journal_n == 2).
         self.observe_phase(&mut emit, TurnPhase::Starting, 0)?;
@@ -2785,15 +2863,16 @@ impl Engine {
         });
         self.messages.push(ChatMessage {
             role: "user".into(),
-            content: prompt.into(),
+            content: provider_prompt.into(),
             tool_call_id: None,
             tool_calls: None,
+            media: (!media.is_empty()).then_some(media),
             ..Default::default()
         });
 
         if self.deepthink.is_some() {
             return self
-                .run_deepthink_turn(&turn_id, prompt, cancellation, &mut emit)
+                .run_deepthink_turn(&turn_id, provider_prompt, cancellation, &mut emit)
                 .await;
         }
         self.run_turn_loop(&turn_id, turn_start_n, cancellation, &mut emit)
@@ -5858,5 +5937,64 @@ mod effects_scope_advertisement_tests {
             stateless.max_output_tokens_setting(Some(ProviderProtocol::OpenAiResponses)),
             None
         );
+    }
+
+    #[test]
+    fn project_messages_reconstructs_user_media_and_empty_prompt_fallback() {
+        use crate::journal::Journal;
+        use crate::provider::MediaPart;
+        use serde_json::json;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let mut journal = Journal::new(dir.path(), "s-media-proj").unwrap();
+        journal
+            .emit(
+                "user",
+                json!({
+                    "text": "",
+                    "turn_id": "t1",
+                    "attachments": [{"name": "screen.png", "kind": "image"}],
+                    "media": [{"media_type": "image/png", "data": "iVBORw0KGgo="}],
+                }),
+            )
+            .unwrap();
+        let projected = super::project_messages(&journal.read_all().unwrap());
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].role, "user");
+        assert_eq!(projected[0].content, "Please inspect the attached file(s).");
+        assert_eq!(
+            projected[0].media,
+            Some(vec![MediaPart {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_with_attachments_rejects_empty_turn_without_attachments() {
+        use super::Engine;
+        use crate::journal::Journal;
+        use crate::provider::{ProviderClient, ProviderProtocol};
+        use crate::tools::{FsTool, RejectingToolHost};
+        use tempfile::tempdir;
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Journal::new(home.path(), "s-empty-chat").unwrap();
+        let fs = FsTool::new(workspace.path()).unwrap();
+        let mut engine = Engine::with_parts(
+            journal,
+            fs,
+            ProviderClient::with_protocol("http://127.0.0.1:9", "", ProviderProtocol::OpenAi),
+            Box::new(RejectingToolHost),
+            "fixture-model",
+        );
+        let err = engine
+            .chat_with_attachments("   ", Vec::new(), Vec::new())
+            .await
+            .expect_err("blank prompt without media or attachments must fail");
+        assert!(err.to_string().contains("Prompt cannot be empty"), "{err}");
     }
 }

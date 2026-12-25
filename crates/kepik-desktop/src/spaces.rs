@@ -83,12 +83,13 @@ impl Desktop {
     }
 
     pub(super) fn choose_attachments(&mut self, ctx: &Context, folders: bool) {
-        if !self.can_navigate() {
+        if !self.can_switch_in_scope() {
             return;
         }
-        let Some(root) = self.project.clone() else {
+        if self.attachments.len() >= crate::attachments::MAX_ATTACHMENTS {
+            self.error = tr("Up to 12 attachments per message.").into();
             return;
-        };
+        }
         let dialog = rfd::FileDialog::new();
         let Some(paths) = (if folders {
             dialog.pick_folders()
@@ -97,6 +98,20 @@ impl Desktop {
         }) else {
             return;
         };
+        self.import_paths(ctx, paths);
+    }
+
+    pub(super) fn import_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
+        if !self.can_switch_in_scope() || self.threads.blocking() || paths.is_empty() {
+            return;
+        }
+        let Some(root) = self.project.clone() else {
+            return;
+        };
+        if self.attachments.len() + paths.len() > attachments::MAX_ATTACHMENTS {
+            self.error = tr("Up to 12 attachments per message.").into();
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.importing = Some(rx);
         self.error.clear();
@@ -114,14 +129,24 @@ impl Desktop {
         match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return,
             Ok(Ok(paths)) => {
-                for path in paths {
-                    if !self.draft.is_empty() && !self.draft.ends_with('\n') {
-                        self.draft.push('\n');
+                let batch = self.project.as_deref().and_then(|root| {
+                    paths
+                        .into_iter()
+                        .map(|path| attachments::from_imported_path(root, path))
+                        .collect::<Option<Vec<_>>>()
+                });
+                if let Some(batch) = batch {
+                    let before = self.attachments.len();
+                    self.attachments.extend(batch);
+                    if let Err(message) = attachments::validate_limits(&self.attachments) {
+                        self.attachments.truncate(before);
+                        self.error = message.into();
                     }
-                    self.draft.push_str(&format!(
-                        "\u{60}{}\u{60} ",
-                        path.replace('\u{60}', "\\\u{60}")
-                    ));
+                } else {
+                    self.error = tr(
+                        "Could not attach. Check access, links and limits (1 GiB, 10,000 entries).",
+                    )
+                    .into();
                 }
                 self.focus = true;
             }

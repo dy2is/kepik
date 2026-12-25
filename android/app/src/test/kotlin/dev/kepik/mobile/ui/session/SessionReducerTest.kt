@@ -721,6 +721,118 @@ class SessionReducerTest {
     assertEquals("tool:4", (entries[3] as TranscriptEntry.Single).item.stableId())
   }
 
+  @Test
+  fun `user attachments and provider_request preserve context and subagent identity`() {
+    var state =
+      reducer.applyAll(
+        SessionTranscript(),
+        listOf(
+          event(
+            "user",
+            eventN = 1,
+            turnId = "t1",
+            fields =
+              mapOf(
+                "text" to JsonPrimitive("Inspect screenshot"),
+                "attachments" to
+                  buildJsonArray {
+                    add(
+                      buildJsonObject {
+                        put("name", "shot.png")
+                        put("relative_path", "attachments-abc1234567/shot.png")
+                        put("media_type", "image/png")
+                        put("size_bytes", 1024)
+                        put("is_image", true)
+                      }
+                    )
+                  },
+              ),
+          ),
+          event(
+            "provider_done",
+            eventN = 2,
+            turnId = "t1",
+            fields =
+              mapOf(
+                "model" to JsonPrimitive("gpt-5.4"),
+                "context_window" to JsonPrimitive(200_000),
+                "context_usage" to buildJsonObject { put("input_tokens", 28_840) },
+              ),
+          ),
+          event(
+            "provider_request",
+            eventN = 3,
+            turnId = "t1",
+            fields = mapOf("model" to JsonPrimitive("gpt-5.4")),
+          ),
+          event(
+            "subagent_spawn",
+            eventN = 4,
+            turnId = "t1",
+            fields =
+              mapOf(
+                "handle" to JsonPrimitive("w_1"),
+                "name" to JsonPrimitive("Jasper"),
+                "role" to JsonPrimitive("Auditor"),
+                "child_session_id" to JsonPrimitive("s_child_1"),
+                "objective" to JsonPrimitive("Audit relay scripts"),
+              ),
+          ),
+          event(
+            "error",
+            eventN = 5,
+            turnId = "t1",
+            fields = mapOf("text" to JsonPrimitive("provider HTTP 400"), "terminal" to JsonPrimitive(true)),
+          ),
+          event(
+            "turn_end",
+            eventN = 6,
+            turnId = "t1",
+            fields = mapOf("stop_reason" to JsonPrimitive("error")),
+          ),
+        ),
+      )
+
+    val user = state.items.filterIsInstance<TranscriptItem.User>().single()
+    assertEquals(1, user.attachments.size)
+    assertEquals("shot.png", user.attachments.single().name)
+    assertTrue(user.attachments.single().isImage)
+
+    // provider_request without context_usage must NOT wipe previous context percentage.
+    assertEquals(28_840L, state.context?.usedTokens)
+    assertEquals(200_000L, state.context?.contextWindow)
+    assertEquals("14.42%", dev.kepik.mobile.data.formatContextPercent(state.context?.percent!!))
+
+    val sub = state.subagents.single()
+    assertEquals("Jasper", sub.name)
+    assertEquals("s_child_1", sub.childSessionId)
+    assertEquals("Audit relay scripts", sub.objective)
+
+    assertTrue(state.canResumeTurn)
+    assertTrue(state.reportableError)
+    assertEquals("t1", state.latestClosedTurnId)
+
+    // Subsequent subagent_message emits a readable notice without duplicating subagent entries.
+    state =
+      reducer.apply(
+        state,
+        event(
+          "subagent_message",
+          eventN = 7,
+          fields =
+            mapOf(
+              "from_name" to JsonPrimitive("Jasper"),
+              "to_name" to JsonPrimitive("Kepik"),
+              "text" to JsonPrimitive("Found 2 issues"),
+            ),
+        ),
+      )
+    assertEquals(1, state.subagents.size)
+    assertTrue(
+      state.items.any { it is TranscriptItem.Notice && it.text.contains("Jasper") && it.text.contains("Found 2 issues") },
+    )
+  }
+
   private fun toolEvent(
     callId: String,
     toolName: String,

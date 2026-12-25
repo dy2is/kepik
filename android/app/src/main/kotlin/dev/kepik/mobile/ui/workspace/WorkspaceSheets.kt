@@ -1,5 +1,7 @@
 package dev.kepik.mobile.ui.workspace
 
+import android.content.ClipData
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -7,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,33 +34,41 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.R
+import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ContextUsageState
 import dev.kepik.mobile.data.ModelOption
 import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.ReasoningState
+import dev.kepik.mobile.data.formatContextPercent
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.components.ProviderMark
 import dev.kepik.mobile.ui.components.formatModelDisplayName
 import dev.kepik.mobile.ui.session.TranscriptItem
 import dev.kepik.mobile.ui.sessions.compactPath
+import dev.kepik.mobile.ui.sessions.isManagedConversationPath
 import dev.kepik.mobile.ui.sessions.projectName
 import dev.kepik.mobile.ui.theme.KepikMotion
 import dev.kepik.mobile.ui.theme.KepikShapes
@@ -64,9 +76,10 @@ import dev.kepik.mobile.ui.theme.KepikTextStyles
 import dev.kepik.mobile.ui.theme.KepikTheme
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------------------
-// 1. Workspace & Permissions Sheet
+// 1. Workspace, Attachments & Permissions Sheet (mirrors Desktop Panel::Folder)
 // ---------------------------------------------------------------------------
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -75,7 +88,7 @@ fun WorkspacePlusSheet(
   selectedFolder: String?,
   knownProjects: List<String>,
   permissionMode: String,
-  onSelectFolder: (String) -> Unit,
+  onSelectFolder: (String?) -> Unit,
   onSelectPermissionMode: (String) -> Unit,
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
@@ -85,6 +98,13 @@ fun WorkspacePlusSheet(
   connected: Boolean = true,
   busy: Boolean = false,
   onCopySessionId: (() -> Unit)? = null,
+  onPickPhotos: (() -> Unit)? = null,
+  onPickFiles: (() -> Unit)? = null,
+  capabilities: CapabilitiesSnapshot? = null,
+  allowNetworkInAuto: Boolean? = null,
+  allowReadOutsideProject: Boolean? = null,
+  onToggleAllowNetworkInAuto: ((Boolean) -> Unit)? = null,
+  onToggleAllowReadOutsideProject: ((Boolean) -> Unit)? = null,
 ) {
   val sheetState =
     rememberBottomSheetState(
@@ -121,16 +141,36 @@ fun WorkspacePlusSheet(
             onDismiss()
           }
         },
+      onPickPhotos =
+        onPickPhotos?.let { pick ->
+          {
+            onDismiss()
+            pick()
+          }
+        },
+      onPickFiles =
+        onPickFiles?.let { pick ->
+          {
+            onDismiss()
+            pick()
+          }
+        },
+      capabilities = capabilities,
+      allowNetworkInAuto = allowNetworkInAuto,
+      allowReadOutsideProject = allowReadOutsideProject,
+      onToggleAllowNetworkInAuto = onToggleAllowNetworkInAuto,
+      onToggleAllowReadOutsideProject = onToggleAllowReadOutsideProject,
     )
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WorkspacePlusSheetContent(
   selectedFolder: String?,
   knownProjects: List<String>,
   permissionMode: String,
-  onSelectFolder: (String) -> Unit,
+  onSelectFolder: (String?) -> Unit,
   onSelectPermissionMode: (String) -> Unit,
   modifier: Modifier = Modifier,
   canChangeFolder: Boolean = true,
@@ -139,9 +179,28 @@ fun WorkspacePlusSheetContent(
   connected: Boolean = true,
   busy: Boolean = false,
   onCopySessionId: (() -> Unit)? = null,
+  onPickPhotos: (() -> Unit)? = null,
+  onPickFiles: (() -> Unit)? = null,
+  capabilities: CapabilitiesSnapshot? = null,
+  allowNetworkInAuto: Boolean? = null,
+  allowReadOutsideProject: Boolean? = null,
+  onToggleAllowNetworkInAuto: ((Boolean) -> Unit)? = null,
+  onToggleAllowReadOutsideProject: ((Boolean) -> Unit)? = null,
 ) {
   val colors = MaterialTheme.colorScheme
+  val clipboard = LocalClipboard.current
+  val scope = rememberCoroutineScope()
   var customFolder by rememberSaveable(selectedFolder) { mutableStateOf("") }
+  var folderDrawerExpanded by rememberSaveable { mutableStateOf(false) }
+
+  val hasExplicitFolder =
+    !selectedFolder.isNullOrBlank() && !isManagedConversationPath(selectedFolder)
+  val recentSuggestions =
+    remember(knownProjects, selectedFolder) {
+      knownProjects
+        .filter { it.isNotBlank() && !isManagedConversationPath(it) && it != selectedFolder }
+        .take(3)
+    }
 
   Column(
     modifier =
@@ -150,114 +209,57 @@ fun WorkspacePlusSheetContent(
         .verticalScroll(rememberScrollState())
         .padding(horizontal = 24.dp)
         .padding(top = 8.dp, bottom = 32.dp),
-    verticalArrangement = Arrangement.spacedBy(20.dp),
+    verticalArrangement = Arrangement.spacedBy(18.dp),
   ) {
-    // Workspace Folder section
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-      Text(
-        text = stringResource(R.string.sheet_workspace_title),
-        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-        color = colors.primary,
-      )
+    Text(
+      text = stringResource(R.string.plus_menu_title),
+      style = MaterialTheme.typography.titleLarge,
+      color = colors.onSurface,
+    )
 
-      val projects =
-        remember(selectedFolder, knownProjects) {
-          buildList {
-            selectedFolder?.takeIf { it.isNotBlank() }?.let { add(it) }
-            knownProjects.forEach { if (it.isNotBlank() && it !in this) add(it) }
-          }
-        }
-
-      if (projects.isNotEmpty()) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-          projects.forEachIndexed { index, cwd ->
-            val selected = cwd == selectedFolder
-            val shape = segmentedRowShape(index, projects.size)
-            Surface(
-              shape = shape,
-              color = if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
-              contentColor = if (selected) colors.onSecondaryContainer else colors.onSurface,
-              modifier =
-                Modifier.fillMaxWidth()
-                  .clip(shape)
-                  .clickable(enabled = canChangeFolder) { onSelectFolder(cwd) },
-            ) {
-              Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-              ) {
-                KepikSymbol(
-                  glyph = if (selected) KepikIcons.FOLDER_OPEN else KepikIcons.FOLDER,
-                  contentDescription = null,
-                  size = 20.dp,
-                  tint = if (selected) colors.primary else colors.onSurfaceVariant,
-                )
-                Column(
-                  modifier = Modifier.weight(1f),
-                  verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                  Text(
-                    text = projectName(cwd),
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                      fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                  Text(
-                    text = compactPath(cwd),
-                    style = MaterialTheme.typography.bodySmall,
-                    color =
-                      if (selected) colors.onSecondaryContainer.copy(alpha = 0.78f)
-                      else colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                }
-                if (selected) {
-                  KepikSymbol(
-                    glyph = KepikIcons.CHECK,
-                    contentDescription = null,
-                    size = 18.dp,
-                    tint = colors.primary,
-                  )
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (canChangeFolder) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
+    // 1. Primary Actions Group (Attach photos / Attach files)
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+      val actionsEnabled = connected && !busy
+      val primaryActions =
+        listOf(
+          Triple(
+            KepikIcons.PALETTE,
+            stringResource(R.string.plus_attach_photos),
+            onPickPhotos,
+          ),
+          Triple(
+            KepikIcons.PAPERCLIP,
+            stringResource(R.string.plus_attach_files),
+            onPickFiles,
+          ),
+        )
+      primaryActions.forEachIndexed { index, (glyph, label, action) ->
+        val shape = segmentedRowShape(index, primaryActions.size)
+        val rowEnabled = actionsEnabled && action != null
+        Surface(
+          shape = shape,
+          color = colors.surfaceContainerHigh,
+          contentColor = if (rowEnabled) colors.onSurface else colors.onSurfaceVariant.copy(alpha = 0.6f),
+          modifier =
+            Modifier.fillMaxWidth()
+              .clip(shape)
+              .clickable(enabled = rowEnabled) { action?.invoke() },
         ) {
-          OutlinedTextField(
-            value = customFolder,
-            onValueChange = { customFolder = it },
-            placeholder = {
-              Text(
-                text = stringResource(R.string.sheet_workspace_custom_placeholder),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.weight(1f),
-          )
-          FilledTonalIconButton(
-            onClick = { onSelectFolder(customFolder.trim()) },
-            enabled = customFolder.isNotBlank(),
-            modifier = Modifier.size(48.dp),
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
           ) {
             KepikSymbol(
-              glyph = KepikIcons.ARROW_FORWARD,
-              contentDescription = stringResource(R.string.sheet_workspace_apply),
+              glyph = glyph,
+              contentDescription = null,
               size = 20.dp,
+              tint = if (rowEnabled) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.6f),
+            )
+            Text(
+              text = label,
+              style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+              modifier = Modifier.weight(1f),
             )
           }
         }
@@ -266,7 +268,205 @@ fun WorkspacePlusSheetContent(
 
     HorizontalDivider(color = KepikTheme.colors.hairline)
 
-    // Permissions 3-way animated M3E segmented selector
+    // 2. Working Folder (compact, zero project history spam)
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Text(
+        text = stringResource(R.string.sheet_workspace_title),
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = colors.primary,
+      )
+
+      if (hasExplicitFolder) {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = colors.surfaceContainerHigh,
+          contentColor = colors.onSurface,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              KepikSymbol(
+                glyph = KepikIcons.FOLDER,
+                contentDescription = null,
+                size = 20.dp,
+                tint = colors.primary,
+              )
+              Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+              ) {
+                Text(
+                  text = projectName(selectedFolder),
+                  style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = compactPath(selectedFolder),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = colors.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              PlusCompactActionPill(
+                glyph = KepikIcons.COPY,
+                label = stringResource(R.string.plus_copy_path),
+                onClick = {
+                  scope.launch {
+                    clipboard.setClipEntry(
+                      ClipEntry(ClipData.newPlainText("Folder path", selectedFolder)),
+                    )
+                  }
+                },
+              )
+              if (canChangeFolder) {
+                PlusCompactActionPill(
+                  glyph = KepikIcons.FOLDER_OPEN,
+                  label = stringResource(R.string.plus_switch_folder),
+                  onClick = { folderDrawerExpanded = !folderDrawerExpanded },
+                )
+                PlusCompactActionPill(
+                  glyph = KepikIcons.X,
+                  label = stringResource(R.string.plus_remove_folder),
+                  onClick = { onSelectFolder(null) },
+                )
+              }
+            }
+          }
+        }
+      } else if (canChangeFolder) {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = colors.surfaceContainerHigh,
+          contentColor = colors.onSurface,
+          modifier =
+            Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(16.dp))
+              .clickable { folderDrawerExpanded = !folderDrawerExpanded },
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            KepikSymbol(
+              glyph = KepikIcons.FOLDER_OPEN,
+              contentDescription = null,
+              size = 20.dp,
+              tint = colors.primary,
+            )
+            Text(
+              text = stringResource(R.string.plus_open_folder),
+              style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+              modifier = Modifier.weight(1f),
+            )
+            KepikSymbol(
+              glyph = if (folderDrawerExpanded) KepikIcons.CARET_DOWN else KepikIcons.CARET_RIGHT,
+              contentDescription = null,
+              size = 18.dp,
+              tint = colors.onSurfaceVariant,
+            )
+          }
+        }
+      } else {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = colors.surfaceContainer,
+          contentColor = colors.onSurfaceVariant,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            KepikSymbol(
+              glyph = KepikIcons.FOLDER_OFF,
+              contentDescription = null,
+              size = 18.dp,
+              tint = colors.onSurfaceVariant,
+            )
+            Text(
+              text = stringResource(R.string.plus_folder_none),
+              style = MaterialTheme.typography.bodyMedium,
+              color = colors.onSurfaceVariant,
+            )
+          }
+        }
+      }
+
+      AnimatedVisibility(visible = canChangeFolder && folderDrawerExpanded) {
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedTextField(
+              value = customFolder,
+              onValueChange = { customFolder = it },
+              placeholder = {
+                Text(
+                  text = stringResource(R.string.sheet_workspace_custom_placeholder),
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              },
+              singleLine = true,
+              shape = RoundedCornerShape(16.dp),
+              modifier = Modifier.weight(1f),
+            )
+            FilledTonalIconButton(
+              onClick = { onSelectFolder(customFolder.trim()) },
+              enabled = customFolder.isNotBlank(),
+              modifier = Modifier.size(48.dp),
+            ) {
+              KepikSymbol(
+                glyph = KepikIcons.ARROW_FORWARD,
+                contentDescription = stringResource(R.string.sheet_workspace_apply),
+                size = 20.dp,
+              )
+            }
+          }
+
+          if (recentSuggestions.isNotEmpty()) {
+            FlowRow(
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              recentSuggestions.forEach { cwd ->
+                PlusCompactActionPill(
+                  glyph = KepikIcons.FOLDER,
+                  label = projectName(cwd),
+                  onClick = { onSelectFolder(cwd) },
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
+    HorizontalDivider(color = KepikTheme.colors.hairline)
+
+    // 3. Permissions 3-way animated M3E segmented selector + optional global toggles
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
       Text(
         text = stringResource(R.string.sheet_permissions_title),
@@ -350,17 +550,71 @@ fun WorkspacePlusSheetContent(
         style = MaterialTheme.typography.bodySmall,
         color = colors.onSurfaceVariant,
       )
+
+      if (onToggleAllowNetworkInAuto != null || onToggleAllowReadOutsideProject != null) {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = colors.surfaceContainerHigh,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+          ) {
+            if (onToggleAllowNetworkInAuto != null) {
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Text(
+                  text = stringResource(R.string.perm_network_auto),
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = colors.onSurface,
+                  modifier = Modifier.weight(1f),
+                )
+                Switch(
+                  checked = allowNetworkInAuto == true,
+                  onCheckedChange = onToggleAllowNetworkInAuto,
+                  enabled = connected && !busy,
+                )
+              }
+            }
+            if (onToggleAllowNetworkInAuto != null && onToggleAllowReadOutsideProject != null) {
+              HorizontalDivider(color = KepikTheme.colors.hairline, thickness = 0.5.dp)
+            }
+            if (onToggleAllowReadOutsideProject != null) {
+              Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Text(
+                  text = stringResource(R.string.perm_read_outside),
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = colors.onSurface,
+                  modifier = Modifier.weight(1f),
+                )
+                Switch(
+                  checked = allowReadOutsideProject == true,
+                  onCheckedChange = onToggleAllowReadOutsideProject,
+                  enabled = connected && !busy,
+                )
+              }
+            }
+          }
+        }
+      }
     }
 
-    // Optional active session info (context bar + copy ID)
-    if (contextUsage != null || (sessionId != null && onCopySessionId != null)) {
+    // 4. Context & Tools (when in active session or capabilities loaded)
+    if (contextUsage != null || capabilities != null || (sessionId != null && onCopySessionId != null)) {
       HorizontalDivider(color = KepikTheme.colors.hairline)
 
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         contextUsage?.let { ctx ->
           val pctNormalized =
             ctx.percent?.let { p -> if (p <= 1f) p else p / 100f }?.coerceIn(0f, 1f)
-          val pctText = pctNormalized?.let { String.format(Locale.ROOT, "%.1f%%", it * 100f) }
+          val pctText = ctx.percent?.let { formatContextPercent(it) }
           val tokensText =
             if (ctx.usedTokens != null && ctx.contextWindow != null) {
               "${formatTokenCount(ctx.usedTokens)} / ${formatTokenCount(ctx.contextWindow)}"
@@ -392,6 +646,73 @@ fun WorkspacePlusSheetContent(
                   },
                 trackColor = colors.surfaceContainerHighest,
               )
+            }
+          }
+        }
+
+        capabilities?.let { caps ->
+          val mcpServers = remember(caps) { (caps.mcpHttpServers + caps.mcpStdioServers).distinct() }
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            val mcpText =
+              if (caps.mcpEnabled && mcpServers.isNotEmpty()) {
+                "MCP · ${mcpServers.joinToString(", ")}"
+              } else {
+                stringResource(R.string.settings_mcp_none)
+              }
+            Surface(
+              shape = CircleShape,
+              color =
+                if (caps.mcpEnabled && mcpServers.isNotEmpty()) colors.secondaryContainer
+                else colors.surfaceContainerHigh,
+              contentColor =
+                if (caps.mcpEnabled && mcpServers.isNotEmpty()) colors.onSecondaryContainer
+                else colors.onSurfaceVariant,
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                KepikSymbol(
+                  glyph = KepikIcons.PLUGS_CONNECTED,
+                  contentDescription = null,
+                  size = 15.dp,
+                )
+                Text(
+                  text = mcpText,
+                  style = MaterialTheme.typography.labelMedium,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+
+            if (caps.skills.isNotEmpty()) {
+              Surface(
+                shape = CircleShape,
+                color = colors.surfaceContainerHigh,
+                contentColor = colors.onSurfaceVariant,
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  KepikSymbol(
+                    glyph = KepikIcons.LIBRARY,
+                    contentDescription = null,
+                    size = 15.dp,
+                  )
+                  Text(
+                    text = "${caps.skills.size} ${workspaceLocalizedText("skills", "compétences")}",
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                  )
+                }
+              }
             }
           }
         }
@@ -431,6 +752,40 @@ fun WorkspacePlusSheetContent(
           }
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun PlusCompactActionPill(
+  glyph: String,
+  label: String,
+  onClick: () -> Unit,
+) {
+  val colors = MaterialTheme.colorScheme
+  Surface(
+    onClick = onClick,
+    shape = CircleShape,
+    color = colors.surfaceContainerHighest,
+    contentColor = colors.onSurface,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      KepikSymbol(
+        glyph = glyph,
+        contentDescription = null,
+        size = 14.dp,
+        tint = colors.onSurfaceVariant,
+      )
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
     }
   }
 }
@@ -494,6 +849,8 @@ fun ModelReasoningSheetContent(
   onSelectModel: (String) -> Unit,
   onSelectReasoning: (String) -> Unit,
   modifier: Modifier = Modifier,
+  providerNotice: String? = null,
+  onRetryProviders: () -> Unit = {},
 ) {
   val colors = MaterialTheme.colorScheme
   val allModels = modelsCatalog?.models.orEmpty()
@@ -536,6 +893,19 @@ fun ModelReasoningSheetContent(
       )
       if (loadingModels || busy) {
         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+      }
+    }
+
+    if (providerNotice != null) {
+      Column {
+        Text(
+          text = providerNotice,
+          style = MaterialTheme.typography.bodySmall,
+          color = colors.onSurfaceVariant,
+        )
+        TextButton(onClick = onRetryProviders, enabled = connected) {
+          Text(stringResource(R.string.action_retry))
+        }
       }
     }
 
@@ -779,6 +1149,8 @@ fun MessageActionsSheet(
   onOverrideRefusal: (String?) -> Unit,
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
+  isLatestClosedAssistantTurn: Boolean = false,
+  onArmOperatorNote: (String?) -> Unit = {},
 ) {
   val sheetState =
     rememberBottomSheetState(
@@ -798,6 +1170,7 @@ fun MessageActionsSheet(
       target = target,
       connected = connected,
       actionBusy = actionBusy,
+      isLatestClosedAssistantTurn = isLatestClosedAssistantTurn,
       onCopy = { text ->
         onCopy(text)
         onDismiss()
@@ -814,6 +1187,10 @@ fun MessageActionsSheet(
         onDismiss()
         onOverrideRefusal(turnId)
       },
+      onArmOperatorNote = { turnId ->
+        onDismiss()
+        onArmOperatorNote(turnId)
+      },
     )
   }
 }
@@ -828,6 +1205,8 @@ fun MessageActionsSheetContent(
   onForkTurn: (String) -> Unit,
   onOverrideRefusal: (String?) -> Unit,
   modifier: Modifier = Modifier,
+  isLatestClosedAssistantTurn: Boolean = false,
+  onArmOperatorNote: (String?) -> Unit = {},
 ) {
   val actions =
     buildList<Triple<String, String, () -> Unit>> {
@@ -864,12 +1243,18 @@ fun MessageActionsSheetContent(
               ) { onForkTurn(turnId) },
             )
           }
-          if (connected && !actionBusy) {
+          if (isLatestClosedAssistantTurn && connected && !actionBusy) {
             add(
               Triple(
                 KepikIcons.ARROW_CLOCKWISE,
                 stringResource(R.string.message_action_override),
               ) { onOverrideRefusal(turnId) },
+            )
+            add(
+              Triple(
+                KepikIcons.NOTE_PENCIL,
+                stringResource(R.string.message_action_override_note),
+              ) { onArmOperatorNote(turnId) },
             )
           }
         }

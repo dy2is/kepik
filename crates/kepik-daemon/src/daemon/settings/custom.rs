@@ -390,7 +390,11 @@ impl Settings {
         name(id).into()
     }
 
-    pub(super) async fn preview_custom(&self, p: &Value, provider: &str) -> io::Result<Value> {
+    pub(in crate::daemon) async fn preview_custom(
+        &self,
+        p: &Value,
+        provider: &str,
+    ) -> io::Result<Value> {
         *self.preview.lock().unwrap() = None;
         let mut definition = Definition::from_request(p)?;
         let entered = supplied(p)?;
@@ -451,7 +455,7 @@ impl Settings {
         Ok(result)
     }
 
-    pub(super) fn save_custom(&self, p: &Value) -> io::Result<Value> {
+    pub(in crate::daemon) fn save_custom(&self, p: &Value) -> io::Result<Value> {
         let entered = supplied(p)?;
         let mut guard = self.preview.lock().unwrap();
         let preview = guard
@@ -510,7 +514,7 @@ impl Settings {
         Ok(info)
     }
 
-    pub(super) fn remove_custom(&self, p: &Value, id: &str) -> io::Result<Value> {
+    pub(in crate::daemon) fn remove_custom(&self, p: &Value, id: &str) -> io::Result<Value> {
         if !is_id(id) {
             return Err(invalid(MISSING));
         }

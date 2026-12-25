@@ -1547,7 +1547,11 @@ pub fn materialize(
                 }
             }
             "user" => {
-                let mut m = PagerMessage::user(text_of(ev));
+                let mut m = PagerMessage::user(
+                    ev.get("provider_text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_else(|| text_of(ev)),
+                );
                 m.user_row = true;
                 if let Some(media) = ev.get("media").filter(|v| py_truthy(v)) {
                     m.media = Some(media.clone());

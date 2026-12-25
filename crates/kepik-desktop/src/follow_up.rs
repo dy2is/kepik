@@ -48,7 +48,11 @@ impl Queue {
                 }
                 Some(Entry {
                     id: item["qid"].as_str().filter(|id| !id.is_empty())?.into(),
-                    text: item["text"].as_str()?.into(),
+                    text: item["text"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| item["attachments"][0]["name"].as_str())?
+                        .into(),
                     claimed: state == "injecting",
                 })
             })
@@ -63,14 +67,21 @@ pub(super) struct Pending {
 }
 
 enum Action {
-    Send { client_id: String, text: String },
-    Cancel { id: String },
+    Send {
+        client_id: String,
+        text: String,
+        attachment_ids: Vec<String>,
+    },
+    Cancel {
+        id: String,
+    },
 }
 
 impl Desktop {
     pub(super) fn play_target(&self) -> Option<&str> {
         if self.conversation.can_resume(&self.session)
             && self.draft.is_empty()
+            && self.attachments.is_empty()
             && self.pending_override.is_none()
             && !self.session.is_empty()
         {
@@ -89,7 +100,10 @@ impl Desktop {
             && !self.stopping
             && !self.send_on_attach
             && self.edit_draft.is_none()
-            && (!self.draft.trim().is_empty() || self.play_target().is_some())
+            && (self.attachments.is_empty() || self.pending_override.is_none())
+            && (!self.draft.trim().is_empty()
+                || !self.attachments.is_empty()
+                || self.play_target().is_some())
             && (!self.conversation.busy()
                 || (!self.session.is_empty()
                     && self.pending_override.is_none()
@@ -98,13 +112,12 @@ impl Desktop {
 
     pub(super) fn send_follow_up(&mut self) {
         let client_id = format!("desktop-{}", uuid::Uuid::new_v4());
-        let Some(id) = self.request(
-            "queue",
-            json!({
-                "session_id":self.session, "text":self.draft, "mode":"seam",
-                "reconciliation":"merge_queued_followup", "cqid":client_id,
-            }),
-        ) else {
+        let mut params = json!({
+            "session_id":self.session, "text":self.draft, "mode":"seam",
+            "reconciliation":"merge_queued_followup", "cqid":client_id,
+        });
+        self.include_attachments(&mut params);
+        let Some(id) = self.request("queue", params) else {
             return;
         };
         self.submitting = Some(id);
@@ -114,6 +127,7 @@ impl Desktop {
             action: Action::Send {
                 client_id,
                 text: self.draft.clone(),
+                attachment_ids: self.attachments.iter().map(|a| a.id.clone()).collect(),
             },
         });
     }
@@ -189,13 +203,19 @@ impl Desktop {
         if self.conversation.queue.revision == pending.revision {
             self.conversation.queue.update(&reply);
         }
-        if let Action::Send { text, .. } = pending.action {
-            self.release_follow_up(&text);
+        if let Action::Send {
+            text,
+            attachment_ids,
+            ..
+        } = pending.action
+        {
+            self.release_follow_up(&text, &attachment_ids);
         }
         self.focus = true;
     }
 
-    fn release_follow_up(&mut self, text: &str) {
+    fn release_follow_up(&mut self, text: &str, attachment_ids: &[String]) {
+        self.attachments.retain(|a| !attachment_ids.contains(&a.id));
         if self.draft == text {
             self.editor = Default::default();
             self.draft.clear();
@@ -214,7 +234,12 @@ impl Desktop {
         if pending.session != self.session {
             return;
         }
-        if let Action::Send { client_id, text } = pending.action {
+        if let Action::Send {
+            client_id,
+            text,
+            attachment_ids,
+        } = pending.action
+        {
             if snapshot["queue"]
                 .as_array()
                 .into_iter()
@@ -227,7 +252,7 @@ impl Desktop {
                         )
                 })
             {
-                self.release_follow_up(&text);
+                self.release_follow_up(&text, &attachment_ids);
             }
         }
     }

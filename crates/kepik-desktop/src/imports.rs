@@ -134,6 +134,36 @@ pub(super) fn protected(path: &Path, importing: bool) -> bool {
     })
 }
 
+/// Use the same no-follow and identity checks for previewing a copy as for importing it.
+pub(super) fn open_plain_file(source: &Path, meta: &Metadata) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000).share_mode(1);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000 | 0o4000);
+    }
+    let input = options.open(source)?;
+    let opened = input.metadata()?;
+    plain(&opened)?;
+    if !opened.is_file() || opened.len() != meta.len() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+            return Err(invalid());
+        }
+    }
+    Ok(input)
+}
+
 struct Batch {
     remaining: u64,
     entries: usize,
@@ -160,31 +190,7 @@ impl Batch {
             if meta.len() > self.remaining {
                 return Err(too_large());
             }
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                options.custom_flags(0x00200000).share_mode(1);
-            }
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(0o400000 | 0o4000);
-            }
-            let input = options.open(source)?;
-            let opened = input.metadata()?;
-            plain(&opened)?;
-            if !opened.is_file() || opened.len() != meta.len() {
-                return Err(invalid());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
-                    return Err(invalid());
-                }
-            }
+            let input = open_plain_file(source, &meta)?;
             let mut output = File::create_new(dest)?;
             let copied = io::copy(&mut input.take(meta.len() + 1), &mut output)?;
             if copied != meta.len() {

@@ -78,6 +78,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.R
 import dev.kepik.mobile.data.ApprovalDecision
+import dev.kepik.mobile.data.AttachmentItem
+import dev.kepik.mobile.data.AttachmentPreviewResult
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.PendingGate
 import dev.kepik.mobile.data.PlanState
@@ -132,6 +134,8 @@ fun UserMessageRow(
   item: TranscriptItem.User,
   onLongPress: (TranscriptItem.User) -> Unit,
   modifier: Modifier = Modifier,
+  onPreviewAttachment: (AttachmentItem) -> Unit = {},
+  loadPreview: (suspend (String) -> AttachmentPreviewResult?)? = null,
 ) {
   val colors = MaterialTheme.colorScheme
   val bubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 4.dp)
@@ -154,12 +158,33 @@ fun UserMessageRow(
               onLongClick = { onLongPress(item) },
             ),
       ) {
-        Text(
-          text = item.text,
-          style = MaterialTheme.typography.bodyLarge,
-          color = colors.onSecondaryContainer,
-          modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
-        )
+        if (item.attachments.isNotEmpty()) {
+          Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            UserBubbleAttachments(
+              attachments = item.attachments,
+              onPreview = onPreviewAttachment,
+              loadPreview = loadPreview,
+            )
+            if (item.text.isNotBlank()) {
+              Text(
+                text = item.text,
+                style = MaterialTheme.typography.bodyLarge,
+                color = colors.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 4.dp),
+              )
+            }
+          }
+        } else if (item.text.isNotBlank()) {
+          Text(
+            text = item.text,
+            style = MaterialTheme.typography.bodyLarge,
+            color = colors.onSecondaryContainer,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+          )
+        }
       }
     }
   }
@@ -734,6 +759,7 @@ fun SubagentSegmentedStack(
   sessionId: String,
   subagents: List<SubagentItem>,
   modifier: Modifier = Modifier,
+  onSelectSubagent: (SubagentItem) -> Unit = {},
 ) {
   if (subagents.isEmpty()) return
   val colors = MaterialTheme.colorScheme
@@ -760,12 +786,19 @@ fun SubagentSegmentedStack(
           "interrupted" -> ToolOutcome.Stopped
           else -> ToolOutcome.Ok
         }
+      val displayName = agent.name?.takeIf { it.isNotBlank() } ?: agent.handle
+      val secondary =
+        agent.summary?.takeIf { it.isNotBlank() }
+          ?: agent.objective?.takeIf { it.isNotBlank() }
 
       Surface(
         shape = shape,
         color = colors.surfaceContainer,
         contentColor = colors.onSurface,
-        modifier = Modifier.fillMaxWidth(),
+        modifier =
+          Modifier.fillMaxWidth()
+            .clip(shape)
+            .clickable { onSelectSubagent(agent) },
       ) {
         Row(
           modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -788,7 +821,7 @@ fun SubagentSegmentedStack(
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
               Text(
-                text = agent.handle,
+                text = displayName,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.onSurface,
                 maxLines = 1,
@@ -804,9 +837,9 @@ fun SubagentSegmentedStack(
                 overflow = TextOverflow.Ellipsis,
               )
             }
-            agent.summary?.takeIf { it.isNotBlank() }?.let { summary ->
+            secondary?.let { line ->
               Text(
-                text = summary,
+                text = line,
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
                 maxLines = 1,
@@ -825,6 +858,12 @@ fun SubagentSegmentedStack(
               style = MaterialTheme.typography.labelSmall,
               color = toolStatusTint(outcome),
               maxLines = 1,
+            )
+            KepikSymbol(
+              glyph = KepikIcons.CARET_RIGHT,
+              contentDescription = null,
+              size = 16.dp,
+              tint = colors.onSurfaceVariant,
             )
           }
         }
@@ -872,6 +911,42 @@ fun NoticeRow(
       overflow = TextOverflow.Ellipsis,
       modifier = Modifier.weight(1f),
     )
+  }
+}
+
+@Composable
+fun ReportProblemRow(
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val colors = MaterialTheme.colorScheme
+  Row(
+    modifier = modifier.fillMaxWidth().padding(start = 28.dp, top = 2.dp, bottom = 4.dp),
+  ) {
+    Surface(
+      onClick = onClick,
+      shape = CircleShape,
+      color = colors.surfaceContainerHigh,
+      contentColor = colors.onSurfaceVariant,
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        KepikSymbol(
+          glyph = KepikIcons.ARROW_SQUARE_OUT,
+          contentDescription = null,
+          size = 14.dp,
+          tint = colors.onSurfaceVariant,
+        )
+        Text(
+          text = stringResource(R.string.report_problem),
+          style = MaterialTheme.typography.labelMedium,
+          maxLines = 1,
+        )
+      }
+    }
   }
 }
 
@@ -1205,6 +1280,7 @@ fun GateDock(
   onAnswer: (String, String) -> Unit,
   onDismissAsk: (String) -> Unit,
   modifier: Modifier = Modifier,
+  onSwitchToFullAccess: (() -> Unit)? = null,
 ) {
   val gate = gates.firstOrNull() ?: return
   val colors = MaterialTheme.colorScheme
@@ -1221,10 +1297,10 @@ fun GateDock(
     Column(
       modifier =
         Modifier.fillMaxWidth()
-          .heightIn(max = 420.dp)
+          .heightIn(max = 472.dp)
           .verticalScroll(rememberScrollState())
-          .padding(16.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+          .padding(horizontal = 16.dp, vertical = 14.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1270,7 +1346,7 @@ fun GateDock(
         Box(
           modifier =
             Modifier.fillMaxWidth()
-              .heightIn(max = 180.dp)
+              .heightIn(max = 152.dp)
               .verticalScroll(rememberScrollState()),
         ) {
           if (isUnifiedDiff(gate.preview)) {
@@ -1295,6 +1371,7 @@ fun GateDock(
           connected = connected,
           onApproveDecision = onApproveDecision,
           onDeny = onDeny,
+          onSwitchToFullAccess = onSwitchToFullAccess,
         )
       } else {
         GateAskActions(
@@ -1316,7 +1393,9 @@ private fun GateApprovalActions(
   connected: Boolean,
   onApproveDecision: (String, String) -> Unit,
   onDeny: (String) -> Unit,
+  onSwitchToFullAccess: (() -> Unit)? = null,
 ) {
+  val colors = MaterialTheme.colorScheme
   Column(
     modifier = Modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1348,7 +1427,7 @@ private fun GateApprovalActions(
           CircularProgressIndicator(
             modifier = Modifier.size(16.dp),
             strokeWidth = 2.dp,
-            color = MaterialTheme.colorScheme.onPrimary,
+            color = colors.onPrimary,
           )
           Spacer(modifier = Modifier.width(6.dp))
         }
@@ -1368,6 +1447,22 @@ private fun GateApprovalActions(
       ) {
         Text(
           text = stringResource(R.string.gate_always_allow_scope, scope),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+    if (onSwitchToFullAccess != null) {
+      TextButton(
+        onClick = onSwitchToFullAccess,
+        enabled = connected && !busy,
+        shape = CircleShape,
+        modifier = Modifier.fillMaxWidth().height(38.dp),
+      ) {
+        Text(
+          text = stringResource(R.string.gate_switch_full_access),
+          style = MaterialTheme.typography.labelLarge,
+          color = colors.onSurfaceVariant,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )

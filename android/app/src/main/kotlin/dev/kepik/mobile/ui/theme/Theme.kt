@@ -50,6 +50,8 @@ object KepikTheme {
         mode: ThemeMode,
         seed: Color?,
         darkTheme: Boolean = isSystemInDarkTheme(),
+        colorStyle: KepikColorStyle = KepikColorStyle.Tonal,
+        reduceMotion: Boolean = false,
         content: @Composable () -> Unit,
     ) {
         val dynamicAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -57,10 +59,15 @@ object KepikTheme {
             val context = LocalContext.current
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         } else {
-            rememberSeedScheme(seed ?: KepikAccent.Default.seedOrFallback(), darkTheme)
+            rememberSeedScheme(seed ?: KepikAccent.Default.seedOrFallback(), darkTheme, colorStyle)
         }
 
-        invoke(colorScheme = colorScheme, darkTheme = darkTheme, content = content)
+        invoke(
+            colorScheme = colorScheme,
+            darkTheme = darkTheme,
+            reduceMotion = reduceMotion,
+            content = content,
+        )
     }
 
     /**
@@ -71,12 +78,16 @@ object KepikTheme {
     operator fun invoke(
         accent: KepikAccent,
         darkTheme: Boolean = isSystemInDarkTheme(),
+        colorStyle: KepikColorStyle = KepikColorStyle.Tonal,
+        reduceMotion: Boolean = false,
         content: @Composable () -> Unit,
     ) {
         invoke(
             mode = if (accent.isDynamic) ThemeMode.Dynamic else ThemeMode.Seed,
             seed = accent.seedOrFallback(),
             darkTheme = darkTheme,
+            colorStyle = colorStyle,
+            reduceMotion = reduceMotion,
             content = content,
         )
     }
@@ -105,6 +116,7 @@ object KepikTheme {
     operator fun invoke(
         colorScheme: ColorScheme,
         darkTheme: Boolean,
+        reduceMotion: Boolean = false,
         content: @Composable () -> Unit,
     ) {
         KepikSystemBars(darkTheme = darkTheme)
@@ -112,7 +124,10 @@ object KepikTheme {
             kepikExtendedColors(colorScheme = colorScheme, dark = darkTheme)
         }
 
-        CompositionLocalProvider(LocalKepikColors provides extendedColors) {
+        CompositionLocalProvider(
+            LocalKepikColors provides extendedColors,
+            LocalReducedMotionOverride provides reduceMotion,
+        ) {
             MaterialExpressiveTheme(
                 colorScheme = colorScheme,
                 motionScheme = MotionScheme.expressive(),

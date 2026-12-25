@@ -1,6 +1,11 @@
 package dev.kepik.mobile.ui.workspace
 
 import android.content.ClipData
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -26,12 +31,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -47,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -60,9 +62,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -73,23 +75,28 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.kepik.mobile.R
+import dev.kepik.mobile.data.AttachmentItem
+import dev.kepik.mobile.data.AttachmentPreviewResult
+import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.ModelsCatalog
+import dev.kepik.mobile.data.PendingUpload
+import dev.kepik.mobile.data.ProviderStatusSnapshot
+import dev.kepik.mobile.data.SubagentItem
+import dev.kepik.mobile.data.formatContextPercent
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.components.KepikWelcomeMascot
-import dev.kepik.mobile.ui.components.ProviderMark
-import dev.kepik.mobile.ui.components.formatModelDisplayName
 import dev.kepik.mobile.ui.session.SessionUiState
 import dev.kepik.mobile.ui.session.SessionViewModel
 import dev.kepik.mobile.ui.session.TranscriptEntry
 import dev.kepik.mobile.ui.session.TranscriptItem
 import dev.kepik.mobile.ui.session.groupTranscriptEntries
+import dev.kepik.mobile.ui.sessions.isManagedConversationPath
 import dev.kepik.mobile.ui.sessions.projectName
 import dev.kepik.mobile.ui.theme.KepikMotion
 import dev.kepik.mobile.ui.theme.rememberReducedMotion
-import java.util.Locale
 import kotlinx.coroutines.launch
 
 @Immutable
@@ -124,6 +131,17 @@ data class WorkspaceSessionActions(
   val onSelectModel: (String) -> Unit = {},
   val onSelectReasoning: (String) -> Unit = {},
   val onSelectPermissionMode: (String) -> Unit = {},
+  val onUploadAttachments: (List<PendingUpload>) -> Unit = {},
+  val onRemoveAttachment: (String) -> Unit = {},
+  val onLoadAttachmentPreview: (suspend (String) -> AttachmentPreviewResult?)? = null,
+  val onLoadProvidersAndCapabilities: () -> Unit = {},
+  val onSwitchProviderModel: (String, String) -> Unit = { _, model -> onSelectModel(model) },
+  val onResumeTurn: () -> Unit = {},
+  val onArmOperatorNote: (String?) -> Unit = {},
+  val onCancelOperatorNote: () -> Unit = {},
+  val onSetGlobalPermissions: ((Boolean?, Boolean?) -> Unit)? = null,
+  val onSwitchToFullAccess: () -> Unit = { onSelectPermissionMode("full_access") },
+  val onReportProblem: () -> Unit = {},
 )
 
 // ---------------------------------------------------------------------------
@@ -144,35 +162,86 @@ fun WelcomeWorkspace(
   errorMessage: String?,
   onDraftChange: (String) -> Unit,
   onSend: () -> Unit,
-  onSelectFolder: (String) -> Unit,
+  onSelectFolder: (String?) -> Unit,
   onSelectModel: (String) -> Unit,
   onSelectPermissionMode: (String) -> Unit,
   onLoadModels: () -> Unit,
   topCallbacks: WorkspaceTopCallbacks,
   modifier: Modifier = Modifier,
+  client: KepikApi? = null,
+  selectedProvider: String? = null,
+  providerStatus: ProviderStatusSnapshot? = null,
+  capabilities: CapabilitiesSnapshot? = null,
+  attachments: List<AttachmentItem> = emptyList(),
+  uploadingAttachments: Boolean = false,
+  onUploadAttachments: (List<PendingUpload>) -> Unit = {},
+  onRemoveAttachment: (String) -> Unit = {},
+  onSelectProviderModel: (String, String) -> Unit = { _, model -> onSelectModel(model) },
+  onProviderStatusUpdated: (ProviderStatusSnapshot) -> Unit = {},
 ) {
   val colors = MaterialTheme.colorScheme
+  val context = LocalContext.current
   val reducedMotion = rememberReducedMotion()
   var showModelSheet by rememberSaveable { mutableStateOf(false) }
   var showPlusSheet by rememberSaveable { mutableStateOf(false) }
+  var previewAttachment by remember { mutableStateOf<AttachmentItem?>(null) }
+
+  val photoPickerLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+      if (uris.isEmpty()) return@rememberLauncherForActivityResult
+      onUploadAttachments(pendingUploads(context, uris))
+    }
+
+  val filePickerLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+      if (uris.isEmpty()) return@rememberLauncherForActivityResult
+      onUploadAttachments(pendingUploads(context, uris))
+    }
 
   val resolvedModel =
     selectedModel?.takeIf { it.isNotBlank() }
       ?: modelsCatalog?.current?.takeIf { it.isNotBlank() }
+      ?: providerStatus?.defaultModel?.takeIf { it.isNotBlank() }
+
+  val hasExplicitFolder =
+    !selectedFolder.isNullOrBlank() && !isManagedConversationPath(selectedFolder)
 
   if (showModelSheet) {
     LaunchedEffect(Unit) { onLoadModels() }
-    ModelReasoningSheet(
-      currentModel = resolvedModel,
-      modelsCatalog = modelsCatalog,
-      loadingModels = modelsCatalog == null,
-      reasoning = null,
-      connected = connection == ConnectionState.Connected,
-      busy = sending,
-      onSelectModel = onSelectModel,
-      onSelectReasoning = {},
-      onDismiss = { showModelSheet = false },
-    )
+    if (client != null) {
+      ProviderModelPickerSheet(
+        client = client,
+        currentModel = resolvedModel,
+        currentProvider = selectedProvider,
+        legacyModels = modelsCatalog,
+        loadingLegacyModels = modelsCatalog == null,
+        onSelectLegacyModel = onSelectModel,
+        initialStatus = providerStatus,
+        reasoning = null,
+        connected = connection == ConnectionState.Connected,
+        busy = sending,
+        onSelectProviderModel = onSelectProviderModel,
+        onSelectReasoning = {},
+        onStatusUpdated = onProviderStatusUpdated,
+        onDismiss = { showModelSheet = false },
+      )
+    } else {
+      ModelReasoningSheet(
+        currentModel = resolvedModel,
+        modelsCatalog = modelsCatalog,
+        loadingModels = modelsCatalog == null,
+        reasoning = null,
+        connected = connection == ConnectionState.Connected,
+        busy = sending,
+        onSelectModel = onSelectModel,
+        onSelectReasoning = {},
+        onDismiss = { showModelSheet = false },
+      )
+    }
   }
 
   if (showPlusSheet) {
@@ -182,10 +251,28 @@ fun WelcomeWorkspace(
       permissionMode = permissionMode,
       canChangeFolder = true,
       connected = connection == ConnectionState.Connected,
-      busy = sending,
+      busy = sending || uploadingAttachments,
       onSelectFolder = onSelectFolder,
       onSelectPermissionMode = onSelectPermissionMode,
+      onPickPhotos = {
+        photoPickerLauncher.launch(
+          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+        )
+      },
+      onPickFiles = {
+        filePickerLauncher.launch(arrayOf("*/*"))
+      },
+      capabilities = capabilities,
       onDismiss = { showPlusSheet = false },
+    )
+  }
+
+  previewAttachment?.let { att ->
+    AttachmentPreviewDialog(
+      attachment = att,
+      loadedPreview = null,
+      loading = false,
+      onDismiss = { previewAttachment = null },
     )
   }
 
@@ -223,7 +310,7 @@ fun WelcomeWorkspace(
 
         Spacer(modifier = Modifier.height(20.dp))
 
-        if (!selectedFolder.isNullOrBlank()) {
+        if (hasExplicitFolder) {
           Text(
             text = stringResource(R.string.welcome_working_in),
             style = MaterialTheme.typography.titleSmall,
@@ -245,51 +332,6 @@ fun WelcomeWorkspace(
             color = colors.primary,
             textAlign = TextAlign.Center,
           )
-        }
-
-        if (knownProjects.size > 1) {
-          Spacer(modifier = Modifier.height(20.dp))
-          LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            contentPadding = PaddingValues(horizontal = 4.dp),
-          ) {
-            items(knownProjects, key = { it }) { cwd ->
-              val selected = cwd == selectedFolder
-              Surface(
-                shape = RoundedCornerShape(14.dp),
-                color =
-                  if (selected) colors.secondaryContainer
-                  else colors.surfaceContainerHigh,
-                contentColor =
-                  if (selected) colors.onSecondaryContainer
-                  else colors.onSurfaceVariant,
-                modifier =
-                  Modifier.clip(RoundedCornerShape(14.dp))
-                    .clickable { onSelectFolder(cwd) },
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                  KepikSymbol(
-                    glyph = KepikIcons.FOLDER,
-                    contentDescription = null,
-                    size = 16.dp,
-                    tint =
-                      if (selected) colors.primary
-                      else colors.onSurfaceVariant,
-                  )
-                  Text(
-                    text = projectName(cwd),
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                }
-              }
-            }
-          }
         }
       }
     }
@@ -313,6 +355,10 @@ fun WelcomeWorkspace(
       sending = sending,
       connected = connection == ConnectionState.Connected,
       reducedMotion = reducedMotion,
+      attachments = attachments,
+      uploadingAttachments = uploadingAttachments,
+      onRemoveAttachment = onRemoveAttachment,
+      onPreviewAttachment = { previewAttachment = it },
       onOpenPlusSheet = { showPlusSheet = true },
       onOpenModelSheet = { showModelSheet = true },
       modifier =
@@ -334,16 +380,28 @@ fun ActiveSessionWorkspace(
   hasBackgroundActivity: Boolean,
   topCallbacks: WorkspaceTopCallbacks,
   onOpenSession: (String) -> Unit,
+  active: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
   val viewModel: SessionViewModel =
     viewModel(key = "session:$sessionId") { SessionViewModel(client, sessionId) }
   val state by viewModel.state.collectAsStateWithLifecycle()
+  DisposableEffect(viewModel, active) {
+    viewModel.setActive(active)
+    onDispose { viewModel.setActive(false) }
+  }
   val clipboard = LocalClipboard.current
+  val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
+  LaunchedEffect(state.connected) {
+    if (state.connected) {
+      viewModel.loadProvidersAndCapabilities()
+    }
+  }
+
   val actions =
-    remember(viewModel, sessionId, onOpenSession) {
+    remember(viewModel, sessionId, onOpenSession, context) {
       WorkspaceSessionActions(
         onDraftChange = viewModel::updateDraft,
         onSend = viewModel::send,
@@ -378,6 +436,29 @@ fun ActiveSessionWorkspace(
         onSelectModel = viewModel::selectModel,
         onSelectReasoning = viewModel::selectReasoning,
         onSelectPermissionMode = viewModel::selectPermissionMode,
+        onUploadAttachments = viewModel::uploadAndStageAttachments,
+        onRemoveAttachment = viewModel::removePendingAttachment,
+        onLoadAttachmentPreview = { relPath -> viewModel.loadAttachmentPreview(relPath) },
+        onLoadProvidersAndCapabilities = viewModel::loadProvidersAndCapabilities,
+        onSwitchProviderModel = viewModel::switchProviderModel,
+        onResumeTurn = viewModel::resumeTurn,
+        onArmOperatorNote = viewModel::armOperatorNote,
+        onCancelOperatorNote = viewModel::cancelOperatorNote,
+        onSetGlobalPermissions = { allowNetwork, allowOutside ->
+          viewModel.setGlobalPermissions(
+            allowNetworkInAuto = allowNetwork,
+            allowReadOutsideProject = allowOutside,
+          )
+        },
+        onSwitchToFullAccess = { viewModel.selectPermissionMode("full_access") },
+        onReportProblem = {
+          viewModel.reportProblem { issueUrl ->
+            if (issueUrl.isNotBlank()) {
+              val intent = Intent(Intent.ACTION_VIEW, Uri.parse(issueUrl))
+              runCatching { context.startActivity(intent) }
+            }
+          }
+        },
       )
     }
 
@@ -387,6 +468,7 @@ fun ActiveSessionWorkspace(
     hasBackgroundActivity = hasBackgroundActivity,
     topCallbacks = topCallbacks,
     actions = actions,
+    client = client,
     modifier = modifier,
   )
 }
@@ -399,8 +481,10 @@ fun ActiveSessionWorkspaceContent(
   topCallbacks: WorkspaceTopCallbacks,
   actions: WorkspaceSessionActions,
   modifier: Modifier = Modifier,
+  client: KepikApi? = null,
 ) {
   val colors = MaterialTheme.colorScheme
+  val context = LocalContext.current
   val reducedMotion = rememberReducedMotion()
   val listState = rememberLazyListState()
   val clipboard = LocalClipboard.current
@@ -410,6 +494,30 @@ fun ActiveSessionWorkspaceContent(
   var showPlusSheet by rememberSaveable { mutableStateOf(false) }
   var actionTarget by remember { mutableStateOf<MessageActionTarget?>(null) }
   var editingTurn by remember { mutableStateOf<Pair<String, String>?>(null) }
+  var selectedSubagent by remember { mutableStateOf<SubagentItem?>(null) }
+  var statusOverride by remember(state.providerStatus) { mutableStateOf(state.providerStatus) }
+
+  var previewTarget by remember { mutableStateOf<AttachmentItem?>(null) }
+
+  fun openAttachmentPreview(attachment: AttachmentItem) {
+    previewTarget = attachment
+  }
+
+  val photoPickerLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+      if (uris.isEmpty()) return@rememberLauncherForActivityResult
+      actions.onUploadAttachments(pendingUploads(context, uris))
+    }
+
+  val filePickerLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+      if (uris.isEmpty()) return@rememberLauncherForActivityResult
+      actions.onUploadAttachments(pendingUploads(context, uris))
+    }
 
   val currentModel =
     state.modelsCatalog?.current?.takeIf { it.isNotBlank() }
@@ -417,49 +525,107 @@ fun ActiveSessionWorkspaceContent(
 
   val contextLabel =
     state.transcript.context?.percent?.let { pct ->
-      val normalized = if (pct <= 1f) pct * 100f else pct
-      val formatted = String.format(Locale.ROOT, "%.1f%%", normalized.coerceIn(0f, 100f))
-      "${stringResource(R.string.context_usage_label)} · $formatted"
+      "${stringResource(R.string.context_usage_label)} · ${formatContextPercent(pct)}"
     }
 
+  val permissionMode = state.transcript.permissions?.mode ?: "ask"
+  val isFullAccess =
+    permissionMode.trim().lowercase() in setOf("full_access", "full_auto")
+
   if (showModelSheet) {
-    LaunchedEffect(Unit) { actions.onLoadModelsAndSettings() }
-    ModelReasoningSheet(
-      currentModel = currentModel,
-      modelsCatalog = state.modelsCatalog,
-      loadingModels = state.loadingModels,
-      reasoning = state.transcript.reasoning,
-      connected = state.connected,
-      busy = state.actionBusy,
-      onSelectModel = actions.onSelectModel,
-      onSelectReasoning = actions.onSelectReasoning,
-      onDismiss = { showModelSheet = false },
-    )
+    LaunchedEffect(Unit) {
+      actions.onLoadModelsAndSettings()
+      actions.onLoadProvidersAndCapabilities()
+    }
+    if (client != null) {
+      ProviderModelPickerSheet(
+        client = client,
+        currentModel = currentModel,
+        currentProvider = state.transcript.provider,
+        legacyModels = state.modelsCatalog,
+        loadingLegacyModels = state.loadingModels,
+        onSelectLegacyModel = actions.onSelectModel,
+        initialStatus = statusOverride ?: state.providerStatus,
+        reasoning = state.transcript.reasoning,
+        connected = state.connected,
+        busy = state.actionBusy,
+        onSelectProviderModel = actions.onSwitchProviderModel,
+        onSelectReasoning = actions.onSelectReasoning,
+        onStatusUpdated = { updated -> statusOverride = updated },
+        onDismiss = { showModelSheet = false },
+      )
+    } else {
+      ModelReasoningSheet(
+        currentModel = currentModel,
+        modelsCatalog = state.modelsCatalog,
+        loadingModels = state.loadingModels,
+        reasoning = state.transcript.reasoning,
+        connected = state.connected,
+        busy = state.actionBusy,
+        onSelectModel = actions.onSelectModel,
+        onSelectReasoning = actions.onSelectReasoning,
+        onDismiss = { showModelSheet = false },
+      )
+    }
   }
 
   if (showPlusSheet) {
-    LaunchedEffect(Unit) { actions.onLoadModelsAndSettings() }
+    LaunchedEffect(Unit) {
+      actions.onLoadModelsAndSettings()
+      actions.onLoadProvidersAndCapabilities()
+    }
+    val allowNetwork =
+      state.globalPermissions?.allowNetworkInAuto
+        ?: state.transcript.permissions?.allowNetworkInAuto
+    val allowOutside =
+      state.globalPermissions?.allowReadOutsideProject
+        ?: state.transcript.permissions?.allowReadOutsideProject
     WorkspacePlusSheet(
       selectedFolder = state.transcript.cwd,
       knownProjects = knownProjects,
-      permissionMode = state.transcript.permissions?.mode ?: "ask",
+      permissionMode = permissionMode,
       canChangeFolder = false,
       contextUsage = state.transcript.context,
       sessionId = state.sessionId,
       connected = state.connected,
-      busy = state.actionBusy,
+      busy = state.actionBusy || state.uploadingAttachments,
       onSelectFolder = {},
       onSelectPermissionMode = actions.onSelectPermissionMode,
       onCopySessionId = actions.onCopySessionId,
+      onPickPhotos = {
+        photoPickerLauncher.launch(
+          PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+        )
+      },
+      onPickFiles = {
+        filePickerLauncher.launch(arrayOf("*/*"))
+      },
+      capabilities = state.capabilities,
+      allowNetworkInAuto = allowNetwork,
+      allowReadOutsideProject = allowOutside,
+      onToggleAllowNetworkInAuto =
+        actions.onSetGlobalPermissions?.let { setter ->
+          { checked -> setter(checked, null) }
+        },
+      onToggleAllowReadOutsideProject =
+        actions.onSetGlobalPermissions?.let { setter ->
+          { checked -> setter(null, checked) }
+        },
       onDismiss = { showPlusSheet = false },
     )
   }
 
   actionTarget?.let { target ->
+    val isLatestClosed =
+      target is MessageActionTarget.AssistantMessage &&
+        !state.transcript.running &&
+        state.transcript.latestClosedTurnId != null &&
+        target.item.turnId == state.transcript.latestClosedTurnId
     MessageActionsSheet(
       target = target,
       connected = state.connected,
       actionBusy = state.actionBusy,
+      isLatestClosedAssistantTurn = isLatestClosed,
       onCopy = { text ->
         scope.launch {
           clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Message", text)))
@@ -470,6 +636,7 @@ fun ActiveSessionWorkspaceContent(
       },
       onForkTurn = actions.onForkTurn,
       onOverrideRefusal = actions.onOverrideRefusal,
+      onArmOperatorNote = actions.onArmOperatorNote,
       onDismiss = { actionTarget = null },
     )
   }
@@ -483,6 +650,39 @@ fun ActiveSessionWorkspaceContent(
         actions.onEditTurn(turnId, updated)
       },
     )
+  }
+
+  previewTarget?.let { att ->
+    var loadedPreview by remember(att) { mutableStateOf<AttachmentPreviewResult?>(null) }
+    var loadingPreview by remember(att) { mutableStateOf(false) }
+    LaunchedEffect(att, state.connected) {
+      val path = att.relativePath?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+      val loader = actions.onLoadAttachmentPreview ?: return@LaunchedEffect
+      if (!state.connected || att.previewBase64 != null) return@LaunchedEffect
+      loadingPreview = true
+      try {
+        loadedPreview = loader(path)
+      } finally {
+        loadingPreview = false
+      }
+    }
+    AttachmentPreviewDialog(
+      attachment = att,
+      loadedPreview = loadedPreview,
+      loading = loadingPreview,
+      onDismiss = { previewTarget = null },
+    )
+  }
+
+  selectedSubagent?.let { agent ->
+    if (client != null) {
+      SubagentThreadSheet(
+        client = client,
+        parentSessionId = state.sessionId,
+        subagent = agent,
+        onDismiss = { selectedSubagent = null },
+      )
+    }
   }
 
   Column(
@@ -517,6 +717,8 @@ fun ActiveSessionWorkspaceContent(
       reducedMotion = reducedMotion,
       actions = actions,
       onOpenMessageActions = { target -> actionTarget = target },
+      onPreviewAttachment = ::openAttachmentPreview,
+      onSelectSubagent = { selectedSubagent = it },
       modifier = Modifier.weight(1f).fillMaxWidth(),
     )
 
@@ -555,6 +757,7 @@ fun ActiveSessionWorkspaceContent(
           onDeny = actions.onDeny,
           onAnswer = actions.onAnswer,
           onDismissAsk = actions.onDismissAsk,
+          onSwitchToFullAccess = if (!isFullAccess) actions.onSwitchToFullAccess else null,
         )
 
         if (!inlineError.isNullOrBlank()) {
@@ -572,13 +775,21 @@ fun ActiveSessionWorkspaceContent(
       onSend = actions.onSend,
       onStop = actions.onStop,
       selectedFolder = state.transcript.cwd,
-      permissionMode = state.transcript.permissions?.mode ?: "ask",
+      permissionMode = permissionMode,
       selectedModel = currentModel,
       running = state.transcript.running,
       sending = state.sending,
       connected = state.connected,
       loading = state.loading,
       reducedMotion = reducedMotion,
+      attachments = state.pendingAttachments,
+      uploadingAttachments = state.uploadingAttachments,
+      onRemoveAttachment = actions.onRemoveAttachment,
+      onPreviewAttachment = ::openAttachmentPreview,
+      canResumeTurn = state.transcript.canResumeTurn,
+      onResumeTurn = actions.onResumeTurn,
+      operatorNoteArmed = state.operatorNoteArmed,
+      onCancelOperatorNote = actions.onCancelOperatorNote,
       onOpenPlusSheet = { showPlusSheet = true },
       onOpenModelSheet = { showModelSheet = true },
       modifier =
@@ -841,6 +1052,8 @@ private fun SessionTranscriptViewport(
   reducedMotion: Boolean,
   actions: WorkspaceSessionActions,
   onOpenMessageActions: (MessageActionTarget) -> Unit,
+  onPreviewAttachment: (AttachmentItem) -> Unit = {},
+  onSelectSubagent: (SubagentItem) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val colors = MaterialTheme.colorScheme
@@ -855,6 +1068,10 @@ private fun SessionTranscriptViewport(
   val latestAssistantId =
     remember(items) {
       (items.lastOrNull { it is TranscriptItem.Assistant } as? TranscriptItem.Assistant)?.id
+    }
+  val lastErrorNoticeId =
+    remember(items) {
+      (items.lastOrNull { it is TranscriptItem.Notice && it.error } as? TranscriptItem.Notice)?.id
     }
   val hasSubagents = state.transcript.subagents.isNotEmpty()
 
@@ -991,6 +1208,8 @@ private fun SessionTranscriptViewport(
                     UserMessageRow(
                       item = item,
                       onLongPress = { onOpenMessageActions(MessageActionTarget.UserMessage(it)) },
+                      onPreviewAttachment = onPreviewAttachment,
+                      loadPreview = actions.onLoadAttachmentPreview.takeIf { state.connected },
                       modifier = rowModifier,
                     )
                   is TranscriptItem.Assistant ->
@@ -1015,11 +1234,14 @@ private fun SessionTranscriptViewport(
                       reducedMotion = reducedMotion,
                       modifier = rowModifier,
                     )
-                  is TranscriptItem.Notice ->
-                    NoticeRow(
-                      item = item,
-                      modifier = rowModifier,
-                    )
+                  is TranscriptItem.Notice -> {
+                    Column(modifier = rowModifier) {
+                      NoticeRow(item = item)
+                      if (state.transcript.reportableError && item.id == lastErrorNoticeId) {
+                        ReportProblemRow(onClick = actions.onReportProblem)
+                      }
+                    }
+                  }
                   is TranscriptItem.Gate -> Unit
                 }
             }
@@ -1030,6 +1252,7 @@ private fun SessionTranscriptViewport(
               SubagentSegmentedStack(
                 sessionId = state.sessionId,
                 subagents = state.transcript.subagents,
+                onSelectSubagent = onSelectSubagent,
                 modifier = if (reducedMotion) Modifier else Modifier.animateItem(),
               )
             }

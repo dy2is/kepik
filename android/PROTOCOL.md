@@ -53,7 +53,7 @@ Common fields: `session`, `event`, `event_n` (live sequence), `journal_n`
 
 | `event` | Payload the app uses |
 |---|---|
-| `user`, `user_accepted` | `text` |
+| `user`, `user_accepted` | `text` and optional `attachments` descriptors |
 | `assistant`, `assistant_committed` | `text` (replace the streaming bubble) |
 | `assistant_delta`, `text` | `text` (append to the streaming bubble) |
 | `thinking`, `thinking_delta` | `summary: true`, `text` (optional; collapsed by default) |
@@ -81,7 +81,43 @@ Params: optional `cwd`.
 Result: `{"sessions":[SessionSummary...]}`.
 
 `SessionSummary`: `session_id`, `cwd`, `title`, `model`, `owner` (nullable),
-`view_only`, `running`, `last_event_n`.
+`view_only`, `running`, `last_event_n`, optional `managed_space`.
+
+### `new` and `providers`
+
+Omit `cwd` to create a conversation with a private folder on a standalone
+daemon. The PC allocates it and returns `managed_space: true`. Exclude these
+paths from recent projects. A daemon bound to a specific launch folder
+requires that folder and cannot silently switch projects.
+
+On the PC, start the standalone daemon with `KEPIK_MOBILE_PROVIDERS=1` to
+share the PC provider vault with Android. Only enable this for a trusted
+endpoint. Any client with access to that endpoint can use saved accounts
+and change connections. A paired desktop daemon still requires its launcher
+control token. Without the opt-in, use the standard `models` and `new` methods.
+
+The `providers` RPC takes an `op`. Use `status` for the provider list and
+`connect` for a provider's catalog. The empty provider ID selects the
+default connection. Choose a model before `start` or `switch_model`.
+After `start`, send `attach` and await its reply before sending a message.
+The `provider` field in the attach result distinguishes identical model IDs
+on different connections. Browser sign-in takes place on the PC.
+
+### `upload_attachment` and `attachment_preview`
+
+Upload one file per request with `name`, `media_type`, and `data_base64`.
+Supply `session_id` only when attached. A draft uploaded before session creation
+has a `staged_id`. Send that ID and the name with the first message. For an
+existing session, use the returned `relative_path`. Never send a local URI
+or file bytes in a queue item. The daemon accepts up to 16 files, including
+up to 6 images, per message. Images are limited to 8 MiB each and other
+files to 12 MiB each. Android limits selection to 10 MiB per file.
+
+The live and replayed user rows contain the original message and file
+descriptors. Request a preview with `session_id` and the final `relative_path`
+from the row. The response includes image data or a UTF-8 preview when
+available. The provider receives supported image data and up to 4,000
+characters of UTF-8 text per document. Other binaries are referenced by path.
 
 ### `attach`
 
@@ -113,9 +149,10 @@ Use `attach` for the live view; `history` is for pagination and search.
 
 ### `queue`
 
-Params: `session_id`, `text`, optional `mode`, optional `cqid`.
+Params: `session_id`, `text`, optional `attachments`, optional `mode`, optional `cqid`.
 Queues a user message. The session actor starts a turn when idle and queues it
-when busy. This is the composer's send path.
+when busy. A file-only message may omit the text. Messages with files wait
+for their own turn. Check the returned delivery state before clearing the draft.
 
 ### `interrupt`
 

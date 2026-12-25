@@ -163,6 +163,7 @@ impl Desktop {
                         // changes a blank conversation into an unsent draft.
                         let can_start = !self.session.is_empty()
                             || !self.draft.is_empty()
+                            || !self.attachments.is_empty()
                             || self.explicit_project().is_some();
                         if ui
                             .add_enabled_ui(can_start && self.can_navigate(), |ui| {

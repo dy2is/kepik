@@ -230,6 +230,25 @@ impl Desktop {
             && !self.override_indeterminate_block
     }
 
+    // The library needs a searchable title even for an attachment-only draft.
+    // Keep that display label out of the actual prompt.
+    pub(super) fn sync_library_drafts(&mut self) {
+        if self.draft_attachments.is_empty() {
+            self.library.sync_drafts(&self.drafts, &self.draft_scopes);
+            return;
+        }
+        let mut labels = self.drafts.clone();
+        for (id, items) in &self.draft_attachments {
+            if let Some(first) = items.first() {
+                let label = labels.entry(id.clone()).or_default();
+                if label.trim().is_empty() {
+                    label.clone_from(&first.name);
+                }
+            }
+        }
+        self.library.sync_drafts(&labels, &self.draft_scopes);
+    }
+
     fn switch_draft(&mut self, id: &str, project: Option<PathBuf>, carry: bool) {
         let key = if self.session.is_empty() {
             &self.scratch
@@ -242,16 +261,26 @@ impl Desktop {
         self.edit_warning = None;
         // A note or an uncertain delivery belongs only to its original
         // session. Do not copy it into a new conversation as a plain prompt.
-        let carry = carry && self.can_carry_draft() && !self.drafts.contains_key(id);
+        let carry = carry
+            && self.can_carry_draft()
+            && !self.drafts.contains_key(id)
+            && !self.draft_attachments.contains_key(id)
+            && (self.attachments.is_empty() || self.project == project);
+        self.preview_attachment = None;
         self.pending_override = None;
         self.override_indeterminate_block = false;
         self.override_note_inflight = None;
         if !carry {
-            if !self.draft.is_empty() {
+            if !self.draft.is_empty() || !self.attachments.is_empty() {
                 self.draft_scopes.insert(key.clone(), self.project.clone());
                 self.drafts
                     .insert(key.clone(), std::mem::take(&mut self.draft));
             }
+            if !self.attachments.is_empty() {
+                self.draft_attachments
+                    .insert(key.clone(), std::mem::take(&mut self.attachments));
+            }
+            self.attachments = self.draft_attachments.remove(id).unwrap_or_default();
             self.draft = self.drafts.remove(id).unwrap_or_default();
             self.draft_scopes.remove(id);
             self.editor = Default::default();
@@ -269,7 +298,7 @@ impl Desktop {
             self.session = id.to_owned();
         }
         self.project = project;
-        self.library.sync_drafts(&self.drafts, &self.draft_scopes);
+        self.sync_library_drafts();
     }
 
     pub(super) fn accept_snapshot(
@@ -292,6 +321,7 @@ impl Desktop {
             self.prefs.permission_mode,
         );
         self.threads.attached(&self.session);
+        self.conversation.share_thumbnails(&self.thumbnails);
         self.conversation.attach(snapshot);
         if self.library.is_running(&self.session) != self.conversation.busy() {
             let sid = self.session.clone();
@@ -389,7 +419,8 @@ impl Desktop {
         let carry = self.project.is_none()
             || (self.explicit_project().is_none()
                 && self.session.is_empty()
-                && !self.draft.contains("attachments-"));
+                && !self.draft.contains("attachments-")
+                && self.attachments.is_empty());
         let destination = if carry && !self.session.is_empty() {
             if let Some(reason) = self.conversation.blocked_reason() {
                 self.error = reason.into();

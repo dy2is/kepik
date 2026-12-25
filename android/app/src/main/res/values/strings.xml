@@ -224,4 +224,70 @@
     <string name="onboarding_v2_title">Connect to your Kepik</string>
     <string name="onboarding_v2_subtitle">Enter your PC\u2019s Tailscale or local address to access your conversations and projects.</string>
     <string name="onboarding_use_local_short">Use local daemon (USB / emulator)</string>
+
+    <!-- Multi-provider picker & connection manager -->
+    <string name="providers_title">Connections &amp; models</string>
+    <string name="providers_add_connection">Add connection</string>
+    <string name="providers_add_custom">Add custom provider</string>
+    <string name="providers_default_connection">Default connection</string>
+    <string name="providers_connected_section">Connected</string>
+    <string name="providers_available_section">Available providers</string>
+    <string name="providers_custom_section">Custom providers</string>
+    <string name="providers_add_key">Add API key</string>
+    <string name="providers_change_key">Change API key</string>
+    <string name="providers_save_key">Save key</string>
+    <string name="providers_key_placeholder">Paste API key…</string>
+    <string name="providers_forget_key">Remove key</string>
+    <string name="providers_accounts_section">Saved accounts</string>
+    <string name="providers_auto_switch">Auto-switch on limit</string>
+    <string name="providers_remove_provider">Remove provider</string>
+    <string name="providers_custom_name_label">Provider name</string>
+    <string name="providers_custom_url_label">API base URL</string>
+    <string name="providers_custom_url_placeholder">https://api.example.com/v1</string>
+    <string name="providers_custom_format_label">Catalog format</string>
+    <string name="providers_custom_manual_label">Manual model IDs (optional, comma-separated)</string>
+    <string name="providers_custom_preview">Preview models</string>
+    <string name="providers_custom_save">Save provider</string>
+    <string name="providers_no_connections">Add a connection to choose a model.</string>
+    <string name="providers_reload">Reload models</string>
+    <string name="providers_search_hint">Search providers or models…</string>
+    <string name="reasoning_off">Off</string>
+
+    <!-- Attachments & Desktop-identical + menu -->
+    <string name="plus_menu_title">Add to conversation</string>
+    <string name="plus_attach_photos">Attach photos</string>
+    <string name="plus_attach_files">Attach files</string>
+    <string name="plus_open_folder">Open a PC folder</string>
+    <string name="plus_switch_folder">Switch folder</string>
+    <string name="plus_remove_folder">Remove folder</string>
+    <string name="plus_copy_path">Copy path</string>
+    <string name="plus_folder_none">Conversation files (no project folder)</string>
+    <string name="attachment_remove">Remove attachment</string>
+    <string name="attachment_preview_title">Attachment preview</string>
+    <string name="attachment_uploading">Uploading…</string>
+    <string name="attachment_binary_note">Preview unavailable for this file type. Kepik can still inspect it.</string>
+
+    <!-- Subagents, Resume, Operator note, MCP & Appearance -->
+    <string name="subagent_sheet_title">Sub-agent activity</string>
+    <string name="subagent_empty">Waiting for activity…</string>
+    <string name="session_resume_turn">Resume turn</string>
+    <string name="message_action_override_note">Force with operator note…</string>
+    <string name="operator_note_banner">Your next message is an operator note.</string>
+    <string name="gate_switch_full_access">Switch to Full access</string>
+    <string name="report_problem">Report this problem</string>
+    <string name="perm_network_auto">Allow network in Auto mode</string>
+    <string name="perm_read_outside">Allow reading outside project</string>
+    <string name="settings_appearance_mode">Display</string>
+    <string name="settings_mode_system">System</string>
+    <string name="settings_mode_light">Light</string>
+    <string name="settings_mode_dark">Dark</string>
+    <string name="settings_color_style">Color style</string>
+    <string name="settings_style_tonal">Tonal</string>
+    <string name="settings_style_expressive">Expressive</string>
+    <string name="settings_style_vibrant">Vibrant</string>
+    <string name="settings_style_mono">Mono</string>
+    <string name="settings_reduce_motion">Reduce motion</string>
+    <string name="settings_reduce_motion_desc">Use instant transitions instead of springs.</string>
+    <string name="settings_tools_section">Tools &amp; MCP</string>
+    <string name="settings_mcp_none">No MCP servers active</string>
 </resources>

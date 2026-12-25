@@ -437,19 +437,25 @@ impl Desktop {
             // Measure draft height synchronously before laying out dock_position
             // and the transcript rect so draft switches, pastes, wraps, and
             // resizes never suffer a 1-frame jump.
+            let strip_h = if self.attachments.is_empty() { 0. } else { 78. };
             self.editor
                 .sync_height(ui, &self.draft, (inline_cw - 76.).max(1.));
 
-            let docked_h = self.editor.inline_height(
+            let docked_h = self.editor.inline_height_with_strip(
                 bottom - top - reserve,
                 false,
                 narrow,
                 self.draft.is_empty(),
+                strip_h,
             );
-            let welcome_h =
-                self.editor
-                    .inline_height(bottom - top, true, narrow, self.draft.is_empty());
-            let expanded_h = (bottom - top - queue_reserve - 12.).max(112.);
+            let welcome_h = self.editor.inline_height_with_strip(
+                bottom - top,
+                true,
+                narrow,
+                self.draft.is_empty(),
+                strip_h,
+            );
+            let expanded_h = (bottom - top - queue_reserve - 12.).max(112. + strip_h);
             // An offline notice and an undo action can coexist, even at the
             // minimum window size. The editor always owns its full action row.
             let banner_h =
@@ -529,6 +535,7 @@ impl Desktop {
                         let available = self.online
                             && !self.locked()
                             && self.panel.is_none()
+                            && self.preview_attachment.is_none()
                             && !self.override_indeterminate_block;
                         if let Some(action) = self.conversation.show(ui, &t, available) {
                             match action {
@@ -576,6 +583,10 @@ impl Desktop {
                                     gate_id,
                                 } => {
                                     self.dismiss_ask(&gate_id);
+                                }
+                                crate::conversation::MessageAction::PreviewAttachment(att) => {
+                                    self.preview_attachment = Some(att);
+                                    ui.ctx().request_repaint();
                                 }
                             }
                         }
@@ -1072,7 +1083,8 @@ impl Desktop {
         };
         let id = Id::new(("prompt", draft_id));
         let focused = ui.memory(|m| m.has_focus(id));
-        let active = (focused || self.focus) && self.panel.is_none();
+        let active =
+            (focused || self.focus) && self.panel.is_none() && self.preview_attachment.is_none();
         let color = Spring::FastEffects.sample(ui.ctx(), id.with("focus-color"), active, t.motion);
         let lift = Spring::FastSpatial.sample(ui.ctx(), id.with("focus-shape"), active, t.motion);
         let outer = lerp(
@@ -1086,10 +1098,18 @@ impl Desktop {
             sw: shape::XL,
             se: shape::XL_PLUS,
         };
-        let stroke = Stroke::new(
-            1. + color,
-            t.control_outline.lerp_to_gamma(t.primary, color),
-        );
+        let dragging_files = self.project.is_some()
+            && self.preview_attachment.is_none()
+            && self.panel.is_none()
+            && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let stroke = if dragging_files {
+            Stroke::new(2_f32, t.primary)
+        } else {
+            Stroke::new(
+                1. + color,
+                t.control_outline.lerp_to_gamma(t.primary, color),
+            )
+        };
         ui.painter()
             .rect_filled(r.translate(vec2(0., 2. + lift * 2.)), radius, t.high);
         ui.painter()
@@ -1147,7 +1167,45 @@ impl Desktop {
             toggle_clicked =
                 icon_button(ui, t, glyph, &tip, Kind::Plain, Vec2::splat(48.)).clicked();
         });
-        let mut text = Rect::from_min_max(r.min + vec2(21., 15. + header), r.max - vec2(55., 58.));
+        let strip_h = if self.attachments.is_empty() { 0. } else { 78. };
+        if !self.attachments.is_empty() {
+            let strip_rect = Rect::from_min_max(
+                pos2(r.left() + 14., r.top() + 8. + header),
+                pos2(r.right() - 55., r.top() + 8. + header + 76.),
+            );
+            let can_remove = self.scope.pending.is_none()
+                && self.edit_draft.is_none()
+                && self.submitting.is_none()
+                && !self.send_on_attach;
+            let mut strip_action = attachments::ComposerStripAction::default();
+            area(ui, "composer_attachments", strip_rect, |ui| {
+                strip_action = attachments::render_composer_strip(
+                    ui,
+                    t,
+                    &self.attachments,
+                    &self.thumbnails,
+                    can_remove,
+                );
+            });
+            if let Some(idx) = strip_action.remove_index {
+                if idx < self.attachments.len() {
+                    let removed = self.attachments.remove(idx);
+                    if self.preview_attachment.as_ref() == Some(&removed) {
+                        self.preview_attachment = None;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            } else if let Some(idx) = strip_action.preview_index {
+                if let Some(att) = self.attachments.get(idx) {
+                    self.preview_attachment = Some(att.clone());
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        let mut text = Rect::from_min_max(
+            r.min + vec2(21., 15. + header + strip_h),
+            r.max - vec2(55., 58.),
+        );
         if self.editor.expanded && text.width() > 900. {
             text.set_width(900.);
             text.set_center(pos2(r.center().x, text.center().y));
@@ -1267,7 +1325,7 @@ impl Desktop {
                         Stop,
                         Send,
                     }
-                    let draft_empty = self.draft.trim().is_empty();
+                    let draft_empty = self.draft.trim().is_empty() && self.attachments.is_empty();
                     let mode = if self.play_target().is_some() && draft_empty && !busy {
                         ComposerAction::Play
                     } else if busy && draft_empty {

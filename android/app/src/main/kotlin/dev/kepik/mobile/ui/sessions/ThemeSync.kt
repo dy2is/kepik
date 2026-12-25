@@ -47,6 +47,8 @@ data class PcThemeResolution(
   val seedColor: Long,
   val usedFallback: Boolean,
   val note: String?,
+  val displayMode: dev.kepik.mobile.data.DisplayThemeMode? = null,
+  val colorStyle: String? = null,
 )
 
 /**
@@ -55,15 +57,42 @@ data class PcThemeResolution(
  * A missing/unknown accent, or `source` equal to `default`/`invalid`, is a fallback: Lagoon,
  * with the one-line note the sheet shows.
  */
-fun resolvePcTheme(accentKey: String?, source: String?): PcThemeResolution {
+fun resolvePcTheme(
+  accentKey: String?,
+  source: String?,
+  dark: Boolean? = null,
+  colorStyle: String? = null,
+): PcThemeResolution {
   val normalizedSource = source?.trim()?.lowercase()
+  val resolvedDisplay =
+    when (dark) {
+      true -> dev.kepik.mobile.data.DisplayThemeMode.Dark
+      false -> dev.kepik.mobile.data.DisplayThemeMode.Light
+      null -> null
+    }
+  val resolvedStyle =
+    colorStyle?.trim()?.lowercase()?.takeIf {
+      it in setOf("tonal", "expressive", "vibrant", "monochrome")
+    }
   val accent = KepikAccent.entries.firstOrNull { it.key.equals(accentKey?.trim(), ignoreCase = true) }
   if (accent == null || normalizedSource == "default" || normalizedSource == "invalid") {
     val lagoon = KepikAccent.Lagoon.seedArgbLong() ?: 0xFF008993
-    return PcThemeResolution(seedColor = lagoon, usedFallback = true, note = PC_FALLBACK_NOTE)
+    return PcThemeResolution(
+      seedColor = lagoon,
+      usedFallback = true,
+      note = PC_FALLBACK_NOTE,
+      displayMode = resolvedDisplay,
+      colorStyle = resolvedStyle,
+    )
   }
   val seed = seedForAccent(accent) ?: PC_SYSTEM_SEED
-  return PcThemeResolution(seedColor = seed, usedFallback = false, note = null)
+  return PcThemeResolution(
+    seedColor = seed,
+    usedFallback = false,
+    note = null,
+    displayMode = resolvedDisplay,
+    colorStyle = resolvedStyle,
+  )
 }
 
 /** True when the persisted PC theme means dynamic color rather than a fixed seed. */

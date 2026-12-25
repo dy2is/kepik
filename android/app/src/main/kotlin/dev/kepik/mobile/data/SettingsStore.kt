@@ -36,11 +36,26 @@ enum class ThemeMode(val wire: String) {
   }
 }
 
+/** Light / Dark / System display mode override. */
+enum class DisplayThemeMode(val wire: String) {
+  System("system"),
+  Light("light"),
+  Dark("dark");
+
+  companion object {
+    fun fromWire(value: String?): DisplayThemeMode =
+      entries.firstOrNull { it.wire == value?.trim()?.lowercase() } ?: System
+  }
+}
+
 /** Everything the settings screen persists. */
 data class AppSettings(
   val serverUrl: String = DEFAULT_SERVER_URL,
   val themeMode: ThemeMode = ThemeMode.Dynamic,
   val seedColor: Long = DEFAULT_SEED_COLOR,
+  val displayMode: DisplayThemeMode = DisplayThemeMode.System,
+  val colorStyle: String = "tonal",
+  val reduceMotion: Boolean = false,
   val notifications: Boolean = true,
   val pinnedSessions: Set<String> = emptySet(),
   val recentUrls: List<String> = emptyList(),
@@ -99,6 +114,9 @@ class SettingsStore(context: Context) {
           serverUrl = preferences[Keys.ServerUrl]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL,
           themeMode = ThemeMode.fromWire(preferences[Keys.ThemeMode]),
           seedColor = preferences[Keys.SeedColor] ?: DEFAULT_SEED_COLOR,
+          displayMode = DisplayThemeMode.fromWire(preferences[Keys.DisplayMode]),
+          colorStyle = preferences[Keys.ColorStyle]?.takeIf { it.isNotBlank() } ?: "tonal",
+          reduceMotion = preferences[Keys.ReduceMotion] ?: false,
           notifications = preferences[Keys.Notifications] ?: true,
           pinnedSessions = preferences[Keys.PinnedSessions] ?: emptySet(),
           recentUrls = decodeRecentUrls(preferences[Keys.RecentUrls]),
@@ -113,6 +131,9 @@ class SettingsStore(context: Context) {
     serverUrl: String? = null,
     themeMode: ThemeMode? = null,
     seedColor: Long? = null,
+    displayMode: DisplayThemeMode? = null,
+    colorStyle: String? = null,
+    reduceMotion: Boolean? = null,
     notifications: Boolean? = null,
     pinnedSessions: Set<String>? = null,
     recentUrls: List<String>? = null,
@@ -123,6 +144,9 @@ class SettingsStore(context: Context) {
       }
       if (themeMode != null) preferences[Keys.ThemeMode] = themeMode.wire
       if (seedColor != null) preferences[Keys.SeedColor] = seedColor
+      if (displayMode != null) preferences[Keys.DisplayMode] = displayMode.wire
+      if (colorStyle != null) preferences[Keys.ColorStyle] = colorStyle.trim().lowercase()
+      if (reduceMotion != null) preferences[Keys.ReduceMotion] = reduceMotion
       if (notifications != null) preferences[Keys.Notifications] = notifications
       if (pinnedSessions != null) preferences[Keys.PinnedSessions] = pinnedSessions
       if (recentUrls != null) {
@@ -156,6 +180,9 @@ class SettingsStore(context: Context) {
     val ServerUrl = stringPreferencesKey("server_url")
     val ThemeMode = stringPreferencesKey("theme_mode")
     val SeedColor = longPreferencesKey("seed_color")
+    val DisplayMode = stringPreferencesKey("display_mode")
+    val ColorStyle = stringPreferencesKey("color_style")
+    val ReduceMotion = booleanPreferencesKey("reduce_motion")
     val Notifications = booleanPreferencesKey("notifications")
     val PinnedSessions = stringSetPreferencesKey("pinned_sessions")
     val RecentUrls = stringPreferencesKey("recent_urls")

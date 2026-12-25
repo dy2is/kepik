@@ -1,5 +1,5 @@
-//! Account identities are opaque to sessions. Only a paired settings request
-//! can see labels or change the selection and opt-in for one billing route.
+//! Account identities are opaque to sessions. The paired launcher and explicitly
+//! enabled mobile client manage labels, selection and automatic switching.
 use super::{invalid, presets, sign_in, vault, Account};
 use kepik_core::provider::{AccountChoice, AccountLimit, AccountSelector, ProviderClient};
 use serde::{Deserialize, Serialize};
@@ -342,7 +342,7 @@ impl Accounts {
     }
 
     fn reload(&self, name: &'static str, locked: bool) -> io::Result<()> {
-        // An unpaired daemon has no vault, including in its working folder.
+        // A daemon without account access must not open a vault in its working folder.
         if self.home.as_os_str().is_empty() {
             return Ok(());
         }

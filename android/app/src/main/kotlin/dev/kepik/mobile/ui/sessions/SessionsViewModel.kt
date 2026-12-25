@@ -166,7 +166,7 @@ class SessionsViewModel(
   }
 
   fun createSession(
-    cwd: String,
+    cwd: String? = null,
     model: String? = null,
     onCreated: (SessionSummary) -> Unit = {},
   ) {

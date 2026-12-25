@@ -16,6 +16,7 @@ import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
@@ -100,6 +101,97 @@ class KepikClientTest {
   private fun request(text: String): JsonObject = WireJson.parseToJsonElement(text).jsonObject
 
   @Test
+  fun providerChatAttachesBeforeQueueAndOnlySendsStagedReferences() = runTest {
+    val frames = mutableListOf<JsonObject>()
+    upgrade { socket, text ->
+      val frame = request(text)
+      frames += frame
+      val result =
+        when (frame["method"]?.jsonPrimitive?.content) {
+          "upload_attachment" ->
+            request("""{"id":"af","staged_id":"af","name":"pic.jpg","is_image":true,"staged_path":"/private/pic.jpg","relative_path":"staged_uploads/af/pic.jpg"}""")
+          "providers" ->
+            request("""{"session":{"session_id":"s_1","model":"vision","managed_space":true}}""")
+          "attach" -> request("""{"session":{"session_id":"s_1"},"provider":"openai"}""")
+          else -> request("""{"accepted":true}""")
+        }
+      socket.send(response(frame, result))
+    }
+    val client = KepikClient(scope = backgroundScope, httpClient = httpClient, logger = { _, _ -> })
+    try {
+      client.connect(endpoint())
+      val draft = mutableListOf<AttachmentItem>()
+      val photo = PendingUpload {
+        DecodedUploadPayload("pic.jpg", "image/jpeg", "YWJj", true, localUri = "content://picker/pic")
+      }
+      client.uploadSelection(null, draft, listOf(photo)) { draft += it }
+      assertEquals("YWJj", draft.single().previewBase64)
+      val created = client.providersStart("openai", "vision")
+      assertTrue(created.managedSpace)
+      client.queue(created.session.sessionId, "", draft)
+      assertEquals(
+        listOf("upload_attachment", "providers", "attach", "queue"),
+        frames.map { it["method"]!!.jsonPrimitive.content },
+      )
+      assertTrue("cwd" !in frames[0] && "session_id" !in frames[0])
+      assertTrue("cwd" !in frames[1])
+      assertEquals("start", frames[1]["op"]!!.jsonPrimitive.content)
+      assertEquals("openai", frames[1]["provider"]!!.jsonPrimitive.content)
+      assertEquals("s_1", frames[2]["session_id"]!!.jsonPrimitive.content)
+      val ref = frames.last()["attachments"]!!.jsonArray.single().jsonObject
+      assertEquals("af", ref["staged_id"]!!.jsonPrimitive.content)
+      assertTrue(listOf("local_uri", "data_base64", "preview_base64", "staged_path").none { it in ref })
+    } finally {
+      client.disconnect()
+    }
+  }
+
+  @Test
+  fun acceptedQueueItemThatExpiredMustNotClearTheDraft() = runTest {
+    upgrade { socket, text ->
+      val frame = request(text)
+      val result = request(
+        """{"accepted":true,"delivery":"expired","qid":"q2","queue":[
+          {"qid":"q1","detail":"Old failure"},
+          {"qid":"q2","detail":"Upload is missing"}
+        ]}"""
+      )
+      socket.send(response(frame, result))
+    }
+    val client = KepikClient(scope = backgroundScope, httpClient = httpClient, logger = { _, _ -> })
+    try {
+      client.connect(endpoint())
+      val failure = runCatching { client.queue("s_1", "Draft") }.exceptionOrNull()
+      assertEquals("expired", (failure as? KepikException)?.code)
+      assertEquals("Upload is missing", failure?.message)
+    } finally {
+      client.disconnect()
+    }
+  }
+
+  @Test
+  fun batchUploadsInOrderAndKeepsEarlierSuccessOnReadFailure() = runTest {
+    val client = FakeKepikApi(latencyMillis = 1)
+    val draft = mutableListOf<AttachmentItem>()
+    val readOrder = mutableListOf<Int>()
+    val files = listOf(
+      PendingUpload { DecodedUploadPayload("a.txt", "text/plain", "YQ==", false) },
+      PendingUpload {
+        readOrder += draft.size
+        null
+      },
+    )
+    val error = runCatching { client.uploadSelection("s_1", draft, files) { draft += it } }.exceptionOrNull()
+    assertTrue(error?.message.orEmpty().contains("file 2"))
+    assertEquals(listOf(1), readOrder)
+    assertEquals("a.txt", draft.single().name)
+    val repeated = List(16) { files.first() }
+    val overflow = runCatching { client.uploadSelection("s_1", draft, repeated) { draft += it } }
+    assertTrue(overflow.exceptionOrNull() is IllegalArgumentException)
+    assertEquals(1, draft.size)
+  }
+
+  @Test
   fun requestsAreCorrelatedByReqIdNotOrder() = runTest {
     val received = mutableListOf<JsonObject>()
     val versionResult = buildJsonObject { put("protocol", "1"); put("schema_version", 7) }
@@ -110,7 +202,7 @@ class KepikClientTest {
           add(
             buildJsonObject {
               put("session_id", "s_1")
-              put("cwd", "/home/marty/kepik")
+              put("cwd", "/home/alex/kepik")
               put("title", "Wire protocol review")
               put("model", "claude-sonnet-4.5")
               put("running", true)

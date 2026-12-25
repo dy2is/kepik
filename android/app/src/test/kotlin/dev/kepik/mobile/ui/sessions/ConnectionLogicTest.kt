@@ -11,14 +11,14 @@ class ConnectionLogicTest {
 
   @Test
   fun `accepts ws and wss urls`() {
-    assertNull(validateServerUrl("wss://windows2dysis.taila40d2c.ts.net/"))
+    assertNull(validateServerUrl("wss://windows.example.ts.net/"))
     assertNull(validateServerUrl("ws://127.0.0.1:8791"))
     assertNull(validateServerUrl("  wss://example.ts.net  "))
   }
 
   @Test
   fun `accepts a scheme-less tailscale host`() {
-    assertNull(validateServerUrl("windows2dysis.taila40d2c.ts.net"))
+    assertNull(validateServerUrl("windows.example.ts.net"))
   }
 
   @Test
@@ -68,7 +68,7 @@ class ConnectionLogicTest {
     assertEquals(
       "Failed to connect to /100.64.0.1:443",
       extractConnectionError(
-        "connect to https://windows2dysis.taila40d2c.ts.net/ failed: Failed to connect to /100.64.0.1:443"
+        "connect to https://windows.example.ts.net/ failed: Failed to connect to /100.64.0.1:443"
       ),
     )
     assertEquals(
@@ -90,7 +90,7 @@ class ConnectionLogicTest {
 
   @Test
   fun `infers the endpoint transport`() {
-    assertEquals(EndpointKind.Tailscale, endpointKind("wss://windows2dysis.taila40d2c.ts.net/"))
+    assertEquals(EndpointKind.Tailscale, endpointKind("wss://windows.example.ts.net/"))
     assertEquals(EndpointKind.LocalUsb, endpointKind("ws://127.0.0.1:8791/"))
     assertEquals(EndpointKind.LocalUsb, endpointKind("ws://localhost:8791"))
     assertEquals(EndpointKind.Remote, endpointKind("wss://kepik.example.com/"))
@@ -99,7 +99,7 @@ class ConnectionLogicTest {
 
   @Test
   fun `status chip names the transport only while live`() {
-    val url = "wss://windows2dysis.taila40d2c.ts.net/"
+    val url = "wss://windows.example.ts.net/"
     assertEquals("Tailscale", statusChipLabel(url, ConnectionState.Connected))
     assertEquals("Tailscale", statusChipLabel(url, ConnectionState.Connecting))
     assertEquals("Not connected", statusChipLabel(url, ConnectionState.Failed))

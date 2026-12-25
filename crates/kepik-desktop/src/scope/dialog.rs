@@ -78,31 +78,6 @@ impl Desktop {
         rows * 36. + (rows - 1.) * shape::GAP + 9. + 16.
     }
 
-    fn choose_attachments_live(&mut self, ctx: &Context, folders: bool) {
-        if !self.online || self.controls_locked() || self.accounts.request.is_some() {
-            return;
-        }
-        let Some(root) = self.project.clone() else {
-            return;
-        };
-        let dialog = rfd::FileDialog::new();
-        let Some(paths) = (if folders {
-            dialog.pick_folders()
-        } else {
-            dialog.pick_files()
-        }) else {
-            return;
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.importing = Some(rx);
-        self.error.clear();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::imports::import(&root, &paths));
-            ctx.request_repaint();
-        });
-    }
-
     pub(crate) fn folder_actions(&mut self, ui: &mut Ui) {
         let t = self.theme;
         if self.importing.is_some() {
@@ -127,18 +102,10 @@ impl Desktop {
         let can_attach = self.online && !self.controls_locked() && self.accounts.request.is_none();
         ui.add_enabled_ui(can_attach, |ui| {
             if menu_row(ui, t, ic::PAPERCLIP, tr("Attach files"), w).clicked() {
-                if self.conversation.busy() {
-                    self.choose_attachments_live(ui.ctx(), false);
-                } else {
-                    self.choose_attachments(ui.ctx(), false);
-                }
+                self.choose_attachments(ui.ctx(), false);
             }
             if menu_row(ui, t, ic::ADD_FOLDER, tr("Attach folders"), w).clicked() {
-                if self.conversation.busy() {
-                    self.choose_attachments_live(ui.ctx(), true);
-                } else {
-                    self.choose_attachments(ui.ctx(), true);
-                }
+                self.choose_attachments(ui.ctx(), true);
             }
             if project
                 && !text_only

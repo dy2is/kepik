@@ -39,6 +39,8 @@ pub(crate) struct SessionActorHandle {
 pub(crate) enum SessionActorCommand {
     Chat {
         prompt: String,
+        /// Optional attachment descriptors/payloads to materialize for this turn.
+        attachments: Vec<Value>,
         /// Operator-chosen model switch applied atomically before the
         /// chat starts (operator override lane only; plain chat is None).
         /// One-shot: the previous model is restored when the turn ends.
@@ -59,6 +61,8 @@ pub(crate) enum SessionActorCommand {
     },
     Queue {
         text: Option<String>,
+        /// Optional attachment descriptors/payloads queued with this item.
+        attachments: Vec<Value>,
         mode: Option<String>,
         /// Client submission id (`cqid`). A repeat of an id this session has
         /// already accepted is an idempotent replay of that acceptance, not a
@@ -832,6 +836,9 @@ pub(crate) struct QueueItem {
     /// Claim identity once an item is claimed, delivered, or uncertain.
     #[serde(default)]
     pub(crate) claim_id: Option<String>,
+    /// Optional attachment descriptors persisted with this queued item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) attachments: Vec<Value>,
 }
 
 fn first_revision() -> u64 {
@@ -1045,6 +1052,7 @@ impl SessionActor {
             match command {
                 SessionActorCommand::Chat {
                     prompt,
+                    attachments,
                     model,
                     override_target,
                     submission_id,
@@ -1096,7 +1104,7 @@ impl SessionActor {
                     } else {
                         None
                     };
-                    match self.start_chat(prompt, continuation) {
+                    match self.start_chat_with_attachments(prompt, continuation, attachments) {
                         Ok(accepted_rx) => {
                             if let Some(submission) = submission_id {
                                 if self.override_submissions.len() >= MAX_OVERRIDE_SUBMISSIONS {
@@ -1127,13 +1135,20 @@ impl SessionActor {
                 }
                 SessionActorCommand::Queue {
                     text,
+                    attachments,
                     mode,
                     cqid,
                     reconciliation,
                     response,
                 } => {
-                    snapshot_dirty = text.is_some();
-                    let result = self.queue_with_reconciliation(text, mode, cqid, reconciliation);
+                    snapshot_dirty = text.is_some() || !attachments.is_empty();
+                    let result = self.queue_with_reconciliation_and_attachments(
+                        text,
+                        mode,
+                        cqid,
+                        reconciliation,
+                        attachments,
+                    );
                     let _ = response.send(result);
                 }
                 SessionActorCommand::QueueEdit {
@@ -1598,10 +1613,20 @@ impl SessionActor {
         }
     }
 
+    #[cfg(test)]
     fn start_chat(
         &mut self,
         prompt: String,
         continuation: Option<String>,
+    ) -> io::Result<oneshot::Receiver<u64>> {
+        self.start_chat_with_attachments(prompt, continuation, Vec::new())
+    }
+
+    fn start_chat_with_attachments(
+        &mut self,
+        prompt: String,
+        continuation: Option<String>,
+        attachments: Vec<Value>,
     ) -> io::Result<oneshot::Receiver<u64>> {
         if self.reap_finished_turn() {
             self.running_turn = None;
@@ -1653,6 +1678,7 @@ impl SessionActor {
         let task = self.daemon.spawn_turn_task(
             &self.session_id,
             prompt,
+            attachments,
             continuation,
             running_guard,
             self.command_tx.clone(),
@@ -2221,6 +2247,7 @@ impl SessionActor {
         self.queue_with_reconciliation(text, mode, cqid, None)
     }
 
+    #[cfg(test)]
     fn queue_with_reconciliation(
         &mut self,
         text: Option<String>,
@@ -2228,7 +2255,18 @@ impl SessionActor {
         cqid: Option<String>,
         reconciliation: Option<String>,
     ) -> io::Result<Value> {
-        let Some(text) = text else {
+        self.queue_with_reconciliation_and_attachments(text, mode, cqid, reconciliation, Vec::new())
+    }
+
+    fn queue_with_reconciliation_and_attachments(
+        &mut self,
+        text: Option<String>,
+        mode: Option<String>,
+        cqid: Option<String>,
+        reconciliation: Option<String>,
+        attachments: Vec<Value>,
+    ) -> io::Result<Value> {
+        if text.is_none() && attachments.is_empty() {
             if reconciliation.is_some() {
                 return Err(invalid("queue reconciliation requires text"));
             }
@@ -2240,8 +2278,11 @@ impl SessionActor {
                 "active_objective": self.active_objective(),
                 "objective_reconciliations": self.objective_reconciliations,
             }));
-        };
-        steering_validation::validate_text(&text).map_err(io::Error::other)?;
+        }
+        let text = text.unwrap_or_default();
+        if !text.trim().is_empty() || attachments.is_empty() {
+            steering_validation::validate_text(&text).map_err(io::Error::other)?;
+        }
         let mode = mode.unwrap_or_else(|| "seam".into());
         if !matches!(mode.as_str(), "seam" | "message" | "now") {
             return Err(invalid("queue mode must be seam, message, or now"));
@@ -2251,21 +2292,27 @@ impl SessionActor {
         let rows = journal.events();
         // Cancelled items disappear from the restarted actor's snapshot, but
         // their acceptance still owns the client submission ID.
-        if let Some((cqid, qid, accepted_text)) = cqid.as_deref().and_then(|cqid| {
-            rows.iter().find_map(|row| {
-                if row.kind() == Some("queue_added")
-                    && row.get("cqid").and_then(Value::as_str) == Some(cqid)
-                {
-                    Some((
-                        cqid,
-                        row.get("qid")?.as_str()?,
-                        row.get("text").and_then(Value::as_str)?,
-                    ))
-                } else {
-                    None
-                }
+        if let Some((cqid, qid, accepted_text, accepted_attachments)) =
+            cqid.as_deref().and_then(|cqid| {
+                rows.iter().find_map(|row| {
+                    if row.kind() == Some("queue_added")
+                        && row.get("cqid").and_then(Value::as_str) == Some(cqid)
+                    {
+                        Some((
+                            cqid,
+                            row.get("qid")?.as_str()?,
+                            row.get("text").and_then(Value::as_str)?,
+                            row.get("attachments")
+                                .and_then(Value::as_array)
+                                .map(Vec::as_slice)
+                                .unwrap_or_default(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
             })
-        }) {
+        {
             // Idempotency means "the same submission again", not "this ID was
             // used once". Reusing the ID with DIFFERENT text must never be
             // acknowledged while the new text is discarded: that loses a
@@ -2274,6 +2321,9 @@ impl SessionActor {
                 return Err(invalid(
                     "cqid already accepted with different text; submit the new text without that cqid, or edit the queued item explicitly",
                 ));
+            }
+            if accepted_attachments != attachments.as_slice() {
+                return Err(invalid("cqid already accepted with different attachments"));
             }
             let existing_reconciliation = self
                 .objective_reconciliations
@@ -2294,8 +2344,13 @@ impl SessionActor {
                 "objective_reconciliations": self.objective_reconciliations,
             }));
         }
+        let validation_text = if text.trim().is_empty() {
+            "attachment"
+        } else {
+            text.as_str()
+        };
         kepik_core::SteeringLedger::from_journal_events(rows)
-            .validate_enqueue_text(&text)
+            .validate_enqueue_text(validation_text)
             .map_err(io::Error::other)?;
         drop(journal);
         if self.reap_finished_turn() {
@@ -2303,11 +2358,12 @@ impl SessionActor {
         }
         let qid = format!("q_{}_{}", self.session_id, uuid::Uuid::new_v4().simple());
         let cqid = cqid.unwrap_or_else(|| qid.clone());
+        let has_media = !attachments.is_empty();
         let item = QueueItem {
             qid: qid.clone(),
             cqid,
             text,
-            has_media: false,
+            has_media,
             state: "queued".into(),
             queued_ts: unix_seconds(),
             queued_by: "client".into(),
@@ -2322,6 +2378,7 @@ impl SessionActor {
             mode: Some(mode.clone()),
             revision: 1,
             claim_id: None,
+            attachments,
         };
         let reconciliation_record = self.active_objective().map(|prior| {
             ObjectiveReconciliationRecord::for_queue(
@@ -2476,6 +2533,9 @@ impl SessionActor {
         for (index, item) in self.queue.iter().enumerate() {
             match item.state.as_str() {
                 "injecting" => return None,
+                // A steering seam only carries text. Keep the FIFO head for
+                // idle promotion so every attachment reaches its own turn.
+                "queued" if item.has_media => return None,
                 "queued" if item.mode.as_deref().unwrap_or("seam") == "seam" => return Some(index),
                 _ => {}
             }
@@ -2635,6 +2695,7 @@ impl SessionActor {
         self.sync_queue_cache();
         self.publish_queue("queue_updated", Some(&self.queue[index]));
         let prompt = self.queue[index].text.clone();
+        let attachments = self.queue[index].attachments.clone();
         let promoting_qid = self.queue[index].qid.clone();
         let running_guard = RunningFlagGuard::new(self.running.clone());
         let run_id = self.next_run_id;
@@ -2642,6 +2703,7 @@ impl SessionActor {
         let turn = self.daemon.spawn_turn_task(
             &self.session_id,
             prompt,
+            attachments,
             None,
             running_guard,
             self.command_tx.clone(),
@@ -3458,6 +3520,7 @@ mod tests {
         let (response, receive) = oneshot::channel();
         let send = tx.send(SessionActorCommand::Queue {
             text: None,
+            attachments: Vec::new(),
             mode: None,
             cqid: None,
             reconciliation: None,
@@ -3529,6 +3592,7 @@ mod tests {
         let (response, late_queue) = oneshot::channel();
         tx.send(SessionActorCommand::Queue {
             text: Some("do not accept during drain".into()),
+            attachments: Vec::new(),
             mode: None,
             cqid: None,
             reconciliation: None,
@@ -3599,6 +3663,31 @@ mod tests {
             .lock()
             .expect("turn id lock poisoned") = Some(SEAM_TURN.into());
         actor
+    }
+
+    #[tokio::test]
+    async fn queued_attachments_wait_for_promotion_and_bind_the_submission_id() {
+        let root = tempfile::tempdir().unwrap();
+        let mut actor = seam_actor(&root, "queued-media");
+        let file = json!({"name":"notes.txt","staged_id":"abcdef1234"});
+        let enqueue = |actor: &mut SessionActor, file: Value| {
+            actor.queue_with_reconciliation_and_attachments(
+                Some("Read this".into()),
+                None,
+                Some("draft1".into()),
+                None,
+                vec![file],
+            )
+        };
+        enqueue(&mut actor, file.clone()).unwrap();
+        assert_eq!(
+            enqueue(&mut actor, file.clone()).unwrap()["idempotent"],
+            true
+        );
+        assert!(enqueue(&mut actor, json!({"name":"other.txt"})).is_err());
+        actor.queue(Some("Next".into()), None, None).unwrap();
+        assert!(claim_for(&mut actor, "A").unwrap().is_none());
+        assert_eq!(actor.queue[0].attachments, vec![file]);
     }
 
     #[tokio::test]
@@ -4803,6 +4892,7 @@ mod tests {
                 mode: Some("seam".into()),
                 revision: 1,
                 claim_id: None,
+                attachments: Vec::new(),
             });
         }
         actor.prune_terminal_history();

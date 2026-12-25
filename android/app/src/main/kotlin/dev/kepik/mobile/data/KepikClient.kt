@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -19,10 +20,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
@@ -57,13 +60,27 @@ interface KepikApi {
 
   suspend fun sessions(): List<SessionSummary>
 
-  suspend fun createSession(cwd: String, model: String? = null): SessionSummary
+  suspend fun createSession(cwd: String? = null, model: String? = null): SessionSummary
 
   suspend fun attach(sessionId: String, sinceEventN: Long? = null): SessionSnapshot
 
   suspend fun history(sessionId: String, start: Long? = null, limit: Int? = null): JsonObject
 
-  suspend fun queue(sessionId: String, text: String)
+  suspend fun queue(
+    sessionId: String,
+    text: String,
+    attachments: List<AttachmentItem> = emptyList(),
+  )
+
+  suspend fun uploadAttachment(
+    sessionId: String?,
+    cwd: String?,
+    name: String,
+    mediaType: String,
+    dataBase64: String,
+  ): AttachmentItem
+
+  suspend fun attachmentPreview(sessionId: String, relativePath: String): AttachmentPreviewResult
 
   suspend fun queueEdit(sessionId: String, qid: String, text: String)
 
@@ -93,7 +110,72 @@ interface KepikApi {
 
   suspend fun editTurn(sessionId: String, turnId: String, text: String, latestTurnId: String? = null)
 
-  suspend fun overrideRefusal(sessionId: String, turnId: String? = null)
+  suspend fun continueTurn(sessionId: String, turnId: String)
+
+  suspend fun overrideRefusal(sessionId: String, turnId: String? = null, note: String? = null)
+
+  suspend fun permissionsGlobal(
+    mode: String? = null,
+    allowNetworkInAuto: Boolean? = null,
+    allowReadOutsideProject: Boolean? = null,
+  ): PermissionsState
+
+  suspend fun capabilities(): CapabilitiesSnapshot
+
+  suspend fun report(sessionId: String): ReportResult
+
+  suspend fun subagentThread(
+    sessionId: String,
+    handle: String,
+    childSessionId: String? = null,
+    sinceEventN: Long? = null,
+  ): SubagentThreadSnapshot
+
+  suspend fun providersStatus(): ProviderStatusSnapshot
+
+  suspend fun providersConnect(
+    provider: String,
+    refresh: Boolean = false,
+    manualReload: Boolean = false,
+    manualModel: String? = null,
+  ): ProviderConnectResult
+
+  suspend fun providersStart(
+    provider: String,
+    model: String,
+    cwd: String? = null,
+  ): ProviderStartResult
+
+  suspend fun providersSwitchModel(sessionId: String, provider: String, model: String): JsonObject
+
+  suspend fun providersSaveKey(provider: String, key: String): ProviderStatusSnapshot
+
+  suspend fun providersForgetKey(provider: String): ProviderStatusSnapshot
+
+  suspend fun providersSelectAccount(provider: String, accountId: String): ProviderStatusSnapshot
+
+  suspend fun providersAutoSwitch(provider: String, enabled: Boolean): ProviderStatusSnapshot
+
+  suspend fun providersRemoveAccount(provider: String, accountId: String): ProviderStatusSnapshot
+
+  suspend fun providersPreviewCustom(
+    label: String,
+    baseUrl: String,
+    source: String = "standard",
+    manual: List<String> = emptyList(),
+    key: String? = null,
+    providerId: String? = null,
+    revision: String? = null,
+  ): CustomProviderPreview
+
+  suspend fun providersSaveCustom(
+    previewId: String,
+    replace: Boolean = false,
+    hidden: List<String> = emptyList(),
+    key: String? = null,
+  ): ProviderStatusSnapshot
+
+  suspend fun providersRemoveCustom(providerId: String, revision: String): ProviderStatusSnapshot
 
   /** Read-only PC theme projection: `{accent, dark, color_style, source}`. */
   suspend fun theme(): JsonObject
@@ -272,9 +354,9 @@ class KepikClient(
     return parseSessionList(result["sessions"] ?: result["items"])
   }
 
-  override suspend fun createSession(cwd: String, model: String?): SessionSummary {
+  override suspend fun createSession(cwd: String?, model: String?): SessionSummary {
     val params = buildJsonObject {
-      put("cwd", cwd)
+      if (!cwd.isNullOrBlank()) put("cwd", cwd)
       if (!model.isNullOrBlank()) put("model", model)
     }
     val result = request(METHOD_NEW, params)
@@ -299,8 +381,71 @@ class KepikClient(
     return request(METHOD_HISTORY, params)
   }
 
-  override suspend fun queue(sessionId: String, text: String) {
-    request(METHOD_QUEUE, buildJsonObject { put("session_id", sessionId); put("text", text) })
+  override suspend fun queue(
+    sessionId: String,
+    text: String,
+    attachments: List<AttachmentItem>,
+  ) {
+    val params = buildJsonObject {
+      put("session_id", sessionId)
+      put("text", text)
+      if (attachments.isNotEmpty()) {
+        put("attachments", buildJsonArray { attachments.forEach { add(it.toWireJson()) } })
+      }
+    }
+    val result = request(METHOD_QUEUE, params)
+    // Admission into the queue is acknowledged even if immediate promotion
+    // failed. Do not clear the text or attachments in that case.
+    if (result.stringOrNull("delivery") == "expired") {
+      val qid = result.stringOrNull("qid")
+      val item = result.arrayOrNull("queue")
+        ?.filterIsInstance<JsonObject>()
+        ?.firstOrNull { qid != null && it.stringOrNull("qid") == qid }
+      throw KepikException(
+        "expired",
+        item?.stringOrNull("detail") ?: result.stringOrNull("message")
+          ?: "The queued message expired before delivery. Check the conversation before retrying.",
+      )
+    }
+  }
+
+  override suspend fun uploadAttachment(
+    sessionId: String?,
+    cwd: String?,
+    name: String,
+    mediaType: String,
+    dataBase64: String,
+  ): AttachmentItem {
+    val params = buildJsonObject {
+      if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+      if (!cwd.isNullOrBlank()) put("cwd", cwd)
+      put("name", name)
+      put("media_type", mediaType)
+      put("data_base64", dataBase64)
+    }
+    // Serializing an upload can touch several MiB. Keep it off the UI thread.
+    val result = withContext(Dispatchers.IO) { request(METHOD_UPLOAD_ATTACHMENT, params) }
+    return parseAttachmentItem(result)
+      ?: throw KepikException(
+        CODE_PROTOCOL,
+        "Daemon returned an invalid attachment from $METHOD_UPLOAD_ATTACHMENT",
+      )
+  }
+
+  override suspend fun attachmentPreview(
+    sessionId: String,
+    relativePath: String,
+  ): AttachmentPreviewResult {
+    val params = buildJsonObject {
+      put("session_id", sessionId)
+      put("relative_path", relativePath)
+    }
+    val result = request(METHOD_ATTACHMENT_PREVIEW, params)
+    return parseAttachmentPreviewResult(result)
+      ?: throw KepikException(
+        CODE_PROTOCOL,
+        "Daemon returned an invalid preview from $METHOD_ATTACHMENT_PREVIEW",
+      )
   }
 
   override suspend fun queueEdit(sessionId: String, qid: String, text: String) {
@@ -432,13 +577,255 @@ class KepikClient(
     )
   }
 
-  override suspend fun overrideRefusal(sessionId: String, turnId: String?) {
+  override suspend fun continueTurn(sessionId: String, turnId: String) {
+    request(
+      METHOD_CHAT,
+      buildJsonObject {
+        put("session_id", sessionId)
+        put("text", "")
+        put("continue_turn", true)
+        put("turn_id", turnId)
+      },
+    )
+  }
+
+  override suspend fun overrideRefusal(sessionId: String, turnId: String?, note: String?) {
     val params = buildJsonObject {
       put("session_id", sessionId)
       if (!turnId.isNullOrBlank()) put("turn_id", turnId)
+      if (!note.isNullOrBlank()) put("note", note)
     }
     request(METHOD_OVERRIDE_REFUSAL, params)
   }
+
+  override suspend fun permissionsGlobal(
+    mode: String?,
+    allowNetworkInAuto: Boolean?,
+    allowReadOutsideProject: Boolean?,
+  ): PermissionsState {
+    val params = buildJsonObject {
+      put("scope", "global")
+      if (!mode.isNullOrBlank()) put("mode", mode)
+      if (allowNetworkInAuto != null) put("allow_network_in_auto", allowNetworkInAuto)
+      if (allowReadOutsideProject != null) {
+        put("allow_read_outside_project", allowReadOutsideProject)
+      }
+    }
+    return parsePermissionsState(request(METHOD_PERMISSIONS, params)) ?: PermissionsState()
+  }
+
+  override suspend fun capabilities(): CapabilitiesSnapshot =
+    parseCapabilitiesSnapshot(request(METHOD_CAPABILITIES))
+
+  override suspend fun report(sessionId: String): ReportResult {
+    val result = request(METHOD_REPORT, buildJsonObject { put("session_id", sessionId) })
+    return parseReportResult(result)
+  }
+
+  override suspend fun subagentThread(
+    sessionId: String,
+    handle: String,
+    childSessionId: String?,
+    sinceEventN: Long?,
+  ): SubagentThreadSnapshot {
+    val params = buildJsonObject {
+      put("session_id", sessionId)
+      put("handle", handle)
+      if (!childSessionId.isNullOrBlank()) put("child_session_id", childSessionId)
+      if (sinceEventN != null) put("since_event_n", sinceEventN)
+    }
+    return parseSubagentThreadSnapshot(
+      request(METHOD_SUBAGENT_THREAD, params),
+      fallbackParentSessionId = sessionId,
+      fallbackHandle = handle,
+    )
+  }
+
+  override suspend fun providersStatus(): ProviderStatusSnapshot =
+    parseProviderStatusSnapshot(
+      request(METHOD_PROVIDERS, buildJsonObject { put("op", "status") }),
+    )
+
+  override suspend fun providersConnect(
+    provider: String,
+    refresh: Boolean,
+    manualReload: Boolean,
+    manualModel: String?,
+  ): ProviderConnectResult {
+    val params = buildJsonObject {
+      put("op", "connect")
+      put("provider", provider)
+      if (refresh) put("refresh", true)
+      if (manualReload) put("manual_reload", true)
+      if (!manualModel.isNullOrBlank()) put("model", manualModel)
+    }
+    return parseProviderConnectResult(request(METHOD_PROVIDERS, params))
+  }
+
+  override suspend fun providersStart(
+    provider: String,
+    model: String,
+    cwd: String?,
+  ): ProviderStartResult {
+    val params = buildJsonObject {
+      put("op", "start")
+      put("provider", provider)
+      put("model", model)
+      if (!cwd.isNullOrBlank()) put("cwd", cwd)
+    }
+    val result = request(METHOD_PROVIDERS, params)
+    val session =
+      parseSessionSummary(result["session"] ?: result)
+        ?: throw KepikException(
+          CODE_PROTOCOL,
+          "Daemon returned an invalid session from $METHOD_PROVIDERS start",
+        )
+    val managed = result.booleanOrNull("managed_space") ?: session.managedSpace
+    // Unlike "new", provider setup runs outside the socket's attachment loop.
+    // Wait for membership before a caller can change permissions or queue work.
+    attach(session.sessionId)
+    return ProviderStartResult(session = session.copy(managedSpace = managed), managedSpace = managed)
+  }
+
+  override suspend fun providersSwitchModel(
+    sessionId: String,
+    provider: String,
+    model: String,
+  ): JsonObject =
+    request(
+      METHOD_PROVIDERS,
+      buildJsonObject {
+        put("op", "switch_model")
+        put("session_id", sessionId)
+        put("provider", provider)
+        put("model", model)
+      },
+    )
+
+  override suspend fun providersSaveKey(provider: String, key: String): ProviderStatusSnapshot =
+    parseProviderStatusSnapshot(
+      request(
+        METHOD_PROVIDERS,
+        buildJsonObject {
+          put("op", "save_key")
+          put("provider", provider)
+          put("key", key)
+        },
+      ),
+    )
+
+  override suspend fun providersForgetKey(provider: String): ProviderStatusSnapshot =
+    parseProviderStatusSnapshot(
+      request(
+        METHOD_PROVIDERS,
+        buildJsonObject {
+          put("op", "forget_key")
+          put("provider", provider)
+        },
+      ),
+    )
+
+  override suspend fun providersSelectAccount(
+    provider: String,
+    accountId: String,
+  ): ProviderStatusSnapshot =
+    parseProviderStatusSnapshot(
+      request(
+        METHOD_PROVIDERS,
+        buildJsonObject {
+          put("op", "select_account")
+          put("provider", provider)
+          put("account_id", accountId)
+        },
+      ),
+    )
+
+  override suspend fun providersAutoSwitch(
+    provider: String,
+    enabled: Boolean,
+  ): ProviderStatusSnapshot =
+    parseProviderStatusSnapshot(
+      request(
+        METHOD_PROVIDERS,
+        buildJsonObject {
+          put("op", "auto_switch")
+          put("provider", provider)
+          put("enabled", enabled)
+        },
+      ),
+    )
+
+  override suspend fun providersRemoveAccount(
+    provider: String,
+    accountId: String,
+  ): ProviderStatusSnapshot =
+    parseProviderStatusSnapshot(
+      request(
+        METHOD_PROVIDERS,
+        buildJsonObject {
+          put("op", "remove_account")
+          put("provider", provider)
+          put("account_id", accountId)
+        },
+      ),
+    )
+
+  override suspend fun providersPreviewCustom(
+    label: String,
+    baseUrl: String,
+    source: String,
+    manual: List<String>,
+    key: String?,
+    providerId: String?,
+    revision: String?,
+  ): CustomProviderPreview {
+    val params = buildJsonObject {
+      put("op", "preview_provider")
+      put("label", label)
+      put("base_url", baseUrl)
+      put("source", source)
+      if (manual.isNotEmpty()) {
+        put("manual", buildJsonArray { manual.forEach { add(JsonPrimitive(it)) } })
+      }
+      if (!key.isNullOrBlank()) put("key", key)
+      if (!providerId.isNullOrBlank()) put("provider", providerId)
+      if (!revision.isNullOrBlank()) put("revision", revision)
+    }
+    return parseCustomProviderPreview(request(METHOD_PROVIDERS, params))
+  }
+
+  override suspend fun providersSaveCustom(
+    previewId: String,
+    replace: Boolean,
+    hidden: List<String>,
+    key: String?,
+  ): ProviderStatusSnapshot {
+    val params = buildJsonObject {
+      put("op", "save_provider")
+      put("preview_id", previewId)
+      put("replace", replace)
+      if (hidden.isNotEmpty()) {
+        put("hidden", buildJsonArray { hidden.forEach { add(JsonPrimitive(it)) } })
+      }
+      if (!key.isNullOrBlank()) put("key", key)
+    }
+    return parseProviderStatusSnapshot(request(METHOD_PROVIDERS, params))
+  }
+
+  override suspend fun providersRemoveCustom(
+    providerId: String,
+    revision: String,
+  ): ProviderStatusSnapshot =
+    parseProviderStatusSnapshot(
+      request(
+        METHOD_PROVIDERS,
+        buildJsonObject {
+          put("op", "remove_provider")
+          put("provider", providerId)
+          put("revision", revision)
+        },
+      ),
+    )
 
   override suspend fun theme(): JsonObject = request(METHOD_THEME)
 
@@ -657,7 +1044,14 @@ class KepikClient(
     private const val METHOD_PERMISSIONS = "permissions"
     private const val METHOD_FORK_AT_TURN = "fork_at_turn"
     private const val METHOD_EDIT_TURN = "edit_turn"
+    private const val METHOD_CHAT = "chat"
     private const val METHOD_OVERRIDE_REFUSAL = "override_refusal"
+    private const val METHOD_UPLOAD_ATTACHMENT = "upload_attachment"
+    private const val METHOD_ATTACHMENT_PREVIEW = "attachment_preview"
+    private const val METHOD_PROVIDERS = "providers"
+    private const val METHOD_SUBAGENT_THREAD = "subagent_thread"
+    private const val METHOD_CAPABILITIES = "capabilities"
+    private const val METHOD_REPORT = "report"
     private const val METHOD_THEME = "theme"
     const val CODE_NOT_CONNECTED: String = "not_connected"
     const val CODE_TRANSPORT: String = "transport"

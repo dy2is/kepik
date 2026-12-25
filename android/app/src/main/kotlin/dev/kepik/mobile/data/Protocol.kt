@@ -54,6 +54,7 @@ data class SessionSummary(
   val model: String,
   val running: Boolean,
   val lastEventN: Long,
+  val managedSpace: Boolean = false,
 )
 
 /** Which kind of interactive gate a [PendingGate] represents. */
@@ -151,6 +152,8 @@ data class PermissionsState(
   val `override`: String? = null,
   val defaultMode: String = "ask",
   val posture: String = "staged",
+  val allowNetworkInAuto: Boolean? = null,
+  val allowReadOutsideProject: Boolean? = null,
 )
 
 /** Context window consumption observed from `attach.context` or `provider_done`. */
@@ -175,6 +178,196 @@ data class SubagentItem(
   val role: String? = null,
   val status: String = "running",
   val summary: String? = null,
+  val name: String? = null,
+  val childSessionId: String? = null,
+  val objective: String? = null,
+)
+
+/** Staged or committed file/image attachment on a turn or draft. */
+data class AttachmentItem(
+  val id: String = "",
+  val name: String,
+  val relativePath: String? = null,
+  val stagedId: String? = null,
+  val stagedPath: String? = null,
+  val mediaType: String = "application/octet-stream",
+  val sizeBytes: Long = 0L,
+  val isImage: Boolean = false,
+  val textPreview: String? = null,
+  val localUri: String? = null,
+  val previewBase64: String? = null,
+) {
+  fun toWireJson(): JsonObject =
+    kotlinx.serialization.json.buildJsonObject {
+      if (id.isNotBlank()) put("id", JsonPrimitive(id))
+      put("name", JsonPrimitive(name))
+      relativePath?.takeIf { it.isNotBlank() }?.let { put("relative_path", JsonPrimitive(it)) }
+      stagedId?.takeIf { it.isNotBlank() }?.let { put("staged_id", JsonPrimitive(it)) }
+      put("media_type", JsonPrimitive(mediaType))
+      put("size_bytes", JsonPrimitive(sizeBytes))
+      put("is_image", JsonPrimitive(isImage))
+      textPreview?.takeIf { it.isNotBlank() }?.let { put("text_preview", JsonPrimitive(it)) }
+    }
+}
+
+/** Result of `attachment_preview` for a workspace-confined file. */
+data class AttachmentPreviewResult(
+  val name: String,
+  val relativePath: String,
+  val mediaType: String,
+  val sizeBytes: Long,
+  val isImage: Boolean,
+  val dataBase64: String? = null,
+  val textPreview: String? = null,
+)
+
+/** One account entry inside a provider's profile pool. */
+data class ProviderAccountInfo(
+  val id: String,
+  val label: String,
+  val active: Boolean = false,
+  val connected: Boolean = false,
+  val exhausted: Boolean = false,
+)
+
+/** Account pool for a single provider from `providers` (`op: "status"`). */
+data class ProviderProfilePool(
+  val accounts: List<ProviderAccountInfo> = emptyList(),
+  val autoSwitch: Boolean = false,
+)
+
+/** Built-in preset or user-defined custom provider metadata. */
+data class ProviderPresetInfo(
+  val id: String,
+  val label: String,
+  val custom: Boolean = false,
+  val origin: String? = null,
+  val source: String? = null,
+  val manual: List<String> = emptyList(),
+  val anonymous: Boolean = false,
+  val revision: String? = null,
+  val plan: Boolean = false,
+  val keyHint: String? = null,
+  val env: String? = null,
+  val manageUrl: String? = null,
+  val oauthOnly: Boolean = false,
+)
+
+/** Snapshot of all provider connections, keys, presets, and pools. */
+data class ProviderStatusSnapshot(
+  val connected: Boolean = false,
+  val account: String? = null,
+  val router: Boolean = false,
+  val routerSaved: Boolean = false,
+  val defaultAvailable: Boolean = false,
+  val defaultModel: String? = null,
+  val canImport: Boolean = false,
+  val customProviders: Boolean = true,
+  val keys: Set<String> = emptySet(),
+  val saved: Set<String> = emptySet(),
+  val presets: List<ProviderPresetInfo> = emptyList(),
+  val profiles: Map<String, ProviderProfilePool> = emptyMap(),
+  val notice: String? = null,
+) {
+  fun allProviders(): List<ProviderPresetInfo> {
+    val builtIns =
+      listOf(
+        ProviderPresetInfo(id = "chatgpt", label = "ChatGPT", oauthOnly = true),
+        ProviderPresetInfo(id = "openrouter", label = "OpenRouter"),
+        ProviderPresetInfo(id = "openai", label = "OpenAI"),
+        ProviderPresetInfo(id = "anthropic", label = "Anthropic"),
+        ProviderPresetInfo(id = "google", label = "Gemini API"),
+      )
+    val customSorted = presets.filter { it.custom }.sortedBy { it.label.lowercase() }
+    val standardPresets = presets.filterNot { it.custom }
+    val seen = HashSet<String>()
+    return (builtIns + customSorted + standardPresets).filter { it.id != "zai" && seen.add(it.id) }
+  }
+
+  fun isProviderConnected(id: String): Boolean {
+    val pool = profiles[id]
+    if (pool != null && pool.accounts.isNotEmpty()) {
+      return pool.accounts.any { it.active && it.connected && !it.exhausted }
+    }
+    return when (id) {
+      "chatgpt" -> connected
+      "openrouter" -> router || id in keys
+      else -> id in keys || presets.any { it.id == id && it.custom && it.anonymous }
+    }
+  }
+
+  fun connectedSources(): List<Pair<String, String>> = buildList {
+    if (defaultAvailable) add("" to (defaultModel?.takeIf { it.isNotBlank() } ?: "Default"))
+    allProviders().forEach { p ->
+      if (isProviderConnected(p.id)) add(p.id to p.label)
+    }
+  }
+}
+
+/** One model returned by `providers` (`op: "connect"` or `"preview_provider"`). */
+data class ProviderModelItem(
+  val id: String,
+  val label: String = id,
+  val contextLength: Long? = null,
+  val maxOutputTokens: Long? = null,
+  val vision: Boolean = false,
+  val reasoning: Boolean = false,
+  val tools: Boolean = false,
+  val chat: Boolean = true,
+  val manual: Boolean = false,
+)
+
+/** Response from `providers` (`op: "connect"`). */
+data class ProviderConnectResult(
+  val status: ProviderStatusSnapshot,
+  val models: List<ProviderModelItem> = emptyList(),
+  val partial: Boolean = false,
+  val notice: String? = null,
+)
+
+/** Response from `providers` (`op: "preview_provider"`). */
+data class CustomProviderPreview(
+  val previewId: String,
+  val models: List<ProviderModelItem> = emptyList(),
+  val partial: Boolean = false,
+  val origin: String? = null,
+  val replace: Boolean = false,
+  val anonymous: Boolean = false,
+  val hidden: Set<String> = emptySet(),
+)
+
+/** Response from `providers` (`op: "start"`). */
+data class ProviderStartResult(
+  val session: SessionSummary,
+  val managedSpace: Boolean = false,
+)
+
+/** Read-only child subagent transcript returned by `subagent_thread`. */
+data class SubagentThreadSnapshot(
+  val parentSessionId: String,
+  val handle: String,
+  val childSessionId: String,
+  val running: Boolean,
+  val finished: Boolean,
+  val lastEventN: Long,
+  val replay: List<WireEvent>,
+  val liveTail: List<WireEvent>,
+)
+
+/** Daemon runtime capabilities returned by `capabilities`. */
+data class CapabilitiesSnapshot(
+  val folderless: Boolean = false,
+  val mcpEnabled: Boolean = false,
+  val mcpHttpServers: List<String> = emptyList(),
+  val mcpStdioServers: List<String> = emptyList(),
+  val enabledTools: List<String> = emptyList(),
+  val skills: List<String> = emptyList(),
+)
+
+/** Diagnostic problem report returned by `report`. */
+data class ReportResult(
+  val markdown: String,
+  val issueUrl: String? = null,
 )
 
 /** The `attach` result: session summary plus replay, live tail and pending gates. */
@@ -190,6 +383,7 @@ data class SessionSnapshot(
   val permissions: PermissionsState? = null,
   val context: ContextUsageState? = null,
   val queue: List<QueueItem> = emptyList(),
+  val provider: String? = null,
 )
 
 /**
@@ -323,6 +517,7 @@ fun parseSessionSummary(element: JsonElement?): SessionSummary? {
     model = obj.stringOrNull("model") ?: "",
     running = obj.booleanOrNull("running") ?: false,
     lastEventN = obj.longOrNull("last_event_n", "last_event") ?: 0L,
+    managedSpace = obj.booleanOrNull("managed_space") ?: false,
   )
 }
 
@@ -429,11 +624,15 @@ fun parsePermissionsState(element: JsonElement?): PermissionsState? {
   val overrideValue = obj.stringOrNull("override")
   val defaultMode = obj.stringOrNull("default_mode") ?: mode
   val posture = obj.stringOrNull("posture") ?: "staged"
+  val allowNetworkInAuto = obj.booleanOrNull("allow_network_in_auto")
+  val allowReadOutsideProject = obj.booleanOrNull("allow_read_outside_project")
   return PermissionsState(
     mode = mode,
     `override` = overrideValue,
     defaultMode = defaultMode,
     posture = posture,
+    allowNetworkInAuto = allowNetworkInAuto,
+    allowReadOutsideProject = allowReadOutsideProject,
   )
 }
 
@@ -527,6 +726,7 @@ fun parseSessionSnapshot(result: JsonObject, fallbackSessionId: String = ""): Se
     permissions = parsePermissionsState(result["permissions"]),
     context = parseContextUsageState(result["context"]),
     queue = parseQueueList(result["queue"]),
+    provider = result.stringOrNull("provider", "custom_provider_id"),
   )
 }
 
@@ -534,6 +734,219 @@ fun parseSessionSnapshot(result: JsonObject, fallbackSessionId: String = ""): Se
 fun parseEventList(element: JsonElement?): List<WireEvent> {
   val array = element as? JsonArray ?: return emptyList()
   return array.mapNotNull(::parseWireEvent)
+}
+
+/** Formats a context window usage percentage (either 0..1 fraction or 0..100). */
+fun formatContextPercent(percent: Float): String {
+  val pct = (if (percent <= 1.0f) percent * 100f else percent).coerceAtLeast(0f)
+  return when {
+    pct > 0f && pct < 0.01f -> String.format(java.util.Locale.US, "%.3f%%", pct)
+    pct < 10f -> String.format(java.util.Locale.US, "%.2f%%", pct)
+    else -> String.format(java.util.Locale.US, "%.2f%%", pct)
+  }
+}
+
+fun parseAttachmentItem(element: JsonElement?): AttachmentItem? {
+  val obj = element as? JsonObject ?: return null
+  val name = obj.stringOrNull("name")?.takeIf { it.isNotBlank() } ?: return null
+  val mediaType = obj.stringOrNull("media_type") ?: "application/octet-stream"
+  return AttachmentItem(
+    id = obj.stringOrNull("id") ?: "",
+    name = name,
+    relativePath = obj.stringOrNull("relative_path"),
+    stagedId = obj.stringOrNull("staged_id"),
+    stagedPath = obj.stringOrNull("staged_path"),
+    mediaType = mediaType,
+    sizeBytes = obj.longOrNull("size_bytes") ?: 0L,
+    isImage = obj.booleanOrNull("is_image") ?: mediaType.startsWith("image/", ignoreCase = true),
+    textPreview = obj.stringOrNull("text_preview"),
+    previewBase64 = obj.stringOrNull("preview_base64"),
+  )
+}
+
+fun parseAttachmentList(element: JsonElement?): List<AttachmentItem> {
+  val array = element as? JsonArray ?: return emptyList()
+  return array.mapNotNull(::parseAttachmentItem)
+}
+
+fun parseAttachmentPreviewResult(element: JsonElement?): AttachmentPreviewResult? {
+  val obj = element as? JsonObject ?: return null
+  val name = obj.stringOrNull("name")?.takeIf { it.isNotBlank() } ?: return null
+  val relativePath = obj.stringOrNull("relative_path") ?: ""
+  val mediaType = obj.stringOrNull("media_type") ?: "application/octet-stream"
+  return AttachmentPreviewResult(
+    name = name,
+    relativePath = relativePath,
+    mediaType = mediaType,
+    sizeBytes = obj.longOrNull("size_bytes") ?: 0L,
+    isImage = obj.booleanOrNull("is_image") ?: mediaType.startsWith("image/", ignoreCase = true),
+    dataBase64 = obj.stringOrNull("data_base64"),
+    textPreview = obj.stringOrNull("text_preview"),
+  )
+}
+
+private fun parseProviderAccountInfo(element: JsonElement?): ProviderAccountInfo? {
+  val obj = element as? JsonObject ?: return null
+  val id = obj.stringOrNull("id")?.takeIf { it.isNotBlank() } ?: return null
+  return ProviderAccountInfo(
+    id = id,
+    label = obj.stringOrNull("label")?.takeIf { it.isNotBlank() } ?: id,
+    active = obj.booleanOrNull("active") ?: false,
+    connected = obj.booleanOrNull("connected") ?: false,
+    exhausted = obj.booleanOrNull("exhausted") ?: false,
+  )
+}
+
+private fun parseProviderPresetInfo(element: JsonElement?): ProviderPresetInfo? {
+  val obj = element as? JsonObject ?: return null
+  val id = obj.stringOrNull("id")?.takeIf { it.isNotBlank() } ?: return null
+  return ProviderPresetInfo(
+    id = id,
+    label = obj.stringOrNull("label")?.takeIf { it.isNotBlank() } ?: id,
+    custom = obj.booleanOrNull("custom") ?: false,
+    origin = obj.stringOrNull("origin"),
+    source = obj.stringOrNull("source"),
+    manual = obj.arrayOrNull("manual")?.stringList().orEmpty(),
+    anonymous = obj.booleanOrNull("anonymous") ?: false,
+    revision = obj.stringOrNull("revision"),
+    plan = obj.booleanOrNull("plan") ?: false,
+    keyHint = obj.stringOrNull("key_hint"),
+    env = obj.stringOrNull("env"),
+    manageUrl = obj.stringOrNull("manage_url"),
+    oauthOnly = obj.booleanOrNull("oauth_only") ?: (id == "chatgpt"),
+  )
+}
+
+private fun parseProviderModelItem(element: JsonElement?): ProviderModelItem? {
+  val obj = element as? JsonObject ?: return null
+  val id = obj.stringOrNull("id")?.takeIf { it.isNotBlank() } ?: return null
+  return ProviderModelItem(
+    id = id,
+    label = obj.stringOrNull("label", "name")?.takeIf { it.isNotBlank() } ?: id,
+    contextLength = obj.longOrNull("context_length", "max_input_tokens", "context_window"),
+    maxOutputTokens = obj.longOrNull("max_output_tokens"),
+    vision = obj.booleanOrNull("vision") ?: false,
+    reasoning = obj.booleanOrNull("reasoning") ?: false,
+    tools = obj.booleanOrNull("tools") ?: false,
+    chat = obj.booleanOrNull("chat") ?: true,
+    manual = obj.booleanOrNull("manual") ?: false,
+  )
+}
+
+fun parseProviderStatusSnapshot(element: JsonElement?): ProviderStatusSnapshot {
+  val obj = element as? JsonObject ?: return ProviderStatusSnapshot()
+  val profilesObj = obj["profiles"] as? JsonObject
+  val profiles =
+    profilesObj
+      ?.entries
+      ?.mapNotNull { (providerId, poolEl) ->
+        val poolObj = poolEl as? JsonObject ?: return@mapNotNull null
+        providerId to
+          ProviderProfilePool(
+            accounts = poolObj.arrayOrNull("accounts")?.mapNotNull(::parseProviderAccountInfo).orEmpty(),
+            autoSwitch = poolObj.booleanOrNull("auto_switch") ?: false,
+          )
+      }
+      ?.toMap()
+      .orEmpty()
+  return ProviderStatusSnapshot(
+    connected = obj.booleanOrNull("connected") ?: false,
+    account = obj.stringOrNull("account"),
+    router = obj.booleanOrNull("router") ?: false,
+    routerSaved = obj.booleanOrNull("router_saved") ?: false,
+    defaultAvailable = obj.booleanOrNull("default_available") ?: false,
+    defaultModel = obj.stringOrNull("default_model"),
+    canImport = obj.booleanOrNull("can_import") ?: false,
+    customProviders = obj.booleanOrNull("custom_providers") ?: true,
+    keys = obj.arrayOrNull("keys")?.stringList()?.toSet().orEmpty(),
+    saved = obj.arrayOrNull("saved")?.stringList()?.toSet().orEmpty(),
+    presets = obj.arrayOrNull("presets")?.mapNotNull(::parseProviderPresetInfo).orEmpty(),
+    profiles = profiles,
+    notice = obj.stringOrNull("notice"),
+  )
+}
+
+fun parseProviderConnectResult(element: JsonElement?): ProviderConnectResult {
+  val obj = element as? JsonObject ?: return ProviderConnectResult(ProviderStatusSnapshot())
+  return ProviderConnectResult(
+    status = parseProviderStatusSnapshot(obj),
+    models = obj.arrayOrNull("models")?.mapNotNull(::parseProviderModelItem).orEmpty(),
+    partial = obj.booleanOrNull("partial") ?: false,
+    notice = obj.stringOrNull("notice"),
+  )
+}
+
+fun parseCustomProviderPreview(element: JsonElement?): CustomProviderPreview {
+  val obj = element as? JsonObject ?: return CustomProviderPreview(previewId = "")
+  return CustomProviderPreview(
+    previewId = obj.stringOrNull("preview_id") ?: "",
+    models = obj.arrayOrNull("preview_models", "models")?.mapNotNull(::parseProviderModelItem).orEmpty(),
+    partial = obj.booleanOrNull("partial") ?: false,
+    origin = obj.stringOrNull("origin"),
+    replace = obj.booleanOrNull("replace") ?: false,
+    anonymous = obj.booleanOrNull("anonymous") ?: false,
+    hidden = obj.arrayOrNull("hidden")?.stringList()?.toSet().orEmpty(),
+  )
+}
+
+fun parseSubagentThreadSnapshot(
+  element: JsonElement?,
+  fallbackParentSessionId: String = "",
+  fallbackHandle: String = "",
+): SubagentThreadSnapshot {
+  val obj = element as? JsonObject
+  if (obj == null) {
+    return SubagentThreadSnapshot(
+      parentSessionId = fallbackParentSessionId,
+      handle = fallbackHandle,
+      childSessionId = "",
+      running = false,
+      finished = true,
+      lastEventN = 0L,
+      replay = emptyList(),
+      liveTail = emptyList(),
+    )
+  }
+  val sessionObj = obj["session"] as? JsonObject
+  val childSessionId =
+    obj.stringOrNull("child_session_id", "session_id")
+      ?: sessionObj?.stringOrNull("session_id")
+      ?: ""
+  val finishedFlag = obj.booleanOrNull("finished")
+  val runningFlag = sessionObj?.booleanOrNull("running")
+  val running = runningFlag ?: !(finishedFlag ?: false)
+  val finished = finishedFlag ?: !running
+  return SubagentThreadSnapshot(
+    parentSessionId = obj.stringOrNull("parent_session_id") ?: fallbackParentSessionId,
+    handle = obj.stringOrNull("handle") ?: fallbackHandle,
+    childSessionId = childSessionId,
+    running = running,
+    finished = finished,
+    lastEventN = obj.longOrNull("last_event_n") ?: 0L,
+    replay = parseEventList(obj["replay"]),
+    liveTail = parseEventList(obj["live_tail"]),
+  )
+}
+
+fun parseCapabilitiesSnapshot(element: JsonElement?): CapabilitiesSnapshot {
+  val obj = element as? JsonObject ?: return CapabilitiesSnapshot()
+  val mcpObj = obj["mcp"] as? JsonObject
+  return CapabilitiesSnapshot(
+    folderless = obj.booleanOrNull("folderless") ?: false,
+    mcpEnabled = mcpObj?.booleanOrNull("enabled") ?: obj.booleanOrNull("mcp_enabled") ?: false,
+    mcpHttpServers = mcpObj?.arrayOrNull("http_servers")?.stringList().orEmpty(),
+    mcpStdioServers = mcpObj?.arrayOrNull("stdio_servers")?.stringList().orEmpty(),
+    enabledTools = obj.arrayOrNull("enabled_tools")?.stringList().orEmpty(),
+    skills = obj.arrayOrNull("skills")?.stringList().orEmpty(),
+  )
+}
+
+fun parseReportResult(element: JsonElement?): ReportResult {
+  val obj = element as? JsonObject ?: return ReportResult(markdown = "")
+  return ReportResult(
+    markdown = obj.stringOrNull("markdown") ?: "",
+    issueUrl = obj.stringOrNull("issue_url")?.takeIf { it.isNotBlank() },
+  )
 }
 
 // ---------------------------------------------------------------------------

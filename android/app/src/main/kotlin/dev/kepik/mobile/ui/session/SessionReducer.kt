@@ -1,5 +1,6 @@
 package dev.kepik.mobile.ui.session
 
+import dev.kepik.mobile.data.AttachmentItem
 import dev.kepik.mobile.data.ContextUsageState
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.PendingGate
@@ -10,6 +11,7 @@ import dev.kepik.mobile.data.ReasoningState
 import dev.kepik.mobile.data.SessionSnapshot
 import dev.kepik.mobile.data.SubagentItem
 import dev.kepik.mobile.data.WireEvent
+import dev.kepik.mobile.data.parseAttachmentList
 import dev.kepik.mobile.data.parseContextUsageState
 import dev.kepik.mobile.data.parsePermissionsState
 import dev.kepik.mobile.data.parsePlanSteps
@@ -29,7 +31,12 @@ import kotlinx.serialization.json.JsonPrimitive
  * the composer can answer with the exact daemon identity.
  */
 sealed interface TranscriptItem {
-  data class User(val id: String, val text: String, val turnId: String? = null) : TranscriptItem
+  data class User(
+    val id: String,
+    val text: String,
+    val turnId: String? = null,
+    val attachments: List<AttachmentItem> = emptyList(),
+  ) : TranscriptItem
 
   data class Assistant(
     val id: String,
@@ -183,6 +190,7 @@ data class SessionTranscript(
   val items: List<TranscriptItem> = emptyList(),
   val running: Boolean = false,
   val model: String? = null,
+  val provider: String? = null,
   val cwd: String? = null,
   val title: String? = null,
   val phase: String? = null,
@@ -214,6 +222,9 @@ data class SessionTranscript(
   val queuedItems: List<QueueItem> = emptyList(),
   val subagents: List<SubagentItem> = emptyList(),
   val latestTurnId: String? = null,
+  val latestClosedTurnId: String? = null,
+  val canResumeTurn: Boolean = false,
+  val reportableError: Boolean = false,
 ) {
   val streaming: Boolean
     get() = (items.lastOrNull() as? TranscriptItem.Assistant)?.streaming == true
@@ -260,6 +271,10 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
       )
     next = applyAll(next, snapshot.replay)
     next = applyAll(next, snapshot.liveTail)
+    next = next.copy(
+      provider = snapshot.provider ?: next.provider,
+      cwd = if (snapshot.session.managedSpace) null else next.cwd,
+    )
     next = syncGates(next, snapshot.pendingGates)
     if (snapshot.recoveryRequired) {
       next = addNotice(
@@ -332,10 +347,13 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         "permissions" ->
           parsePermissionsState(event.payload)?.let { next.copy(permissions = it) } ?: next
         "provider_done", "provider_request" ->
-          parseContextUsageState(event.payload)?.let { next.copy(context = it) } ?: next
+          parseContextUsageState(event.payload)?.let { parsed ->
+            next.copy(context = mergeContextUsage(next.context, parsed))
+          } ?: next
         "subagent_spawn" -> applySubagentSpawn(next, event)
         "subagent_progress" -> applySubagentProgress(next, event)
         "subagent_finish", "subagent_terminal" -> applySubagentFinish(next, event)
+        "subagent_message" -> applySubagentMessage(next, event, identity)
         "queue_state",
         "queue_added",
         "queue_updated",
@@ -393,15 +411,30 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
     event: WireEvent,
     identity: String?,
   ): SessionTranscript {
-    val text = event.text ?: return state
+    val attachments = parseAttachmentList(event.payload["attachments"])
+    val text = event.text ?: if (attachments.isNotEmpty()) "" else return state
     if (identity != null) {
       return state.copy(
-        items = state.items + TranscriptItem.User("user:$identity", text, turnId = event.turnId)
+        items =
+          state.items +
+            TranscriptItem.User(
+              id = "user:$identity",
+              text = text,
+              turnId = event.turnId,
+              attachments = attachments,
+            )
       )
     }
     val (generated, sequence) = synthetic(state)
     return state.copy(
-      items = state.items + TranscriptItem.User("user:$generated", text, turnId = event.turnId),
+      items =
+        state.items +
+          TranscriptItem.User(
+            id = "user:$generated",
+            text = text,
+            turnId = event.turnId,
+            attachments = attachments,
+          ),
       syntheticSeq = sequence,
     )
   }
@@ -707,6 +740,8 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
       sealedAssistantId = null,
       refusedCalls = emptySet(),
       turnTerminal = false,
+      canResumeTurn = false,
+      reportableError = false,
       turnStartEventN =
         maxOf(sealed.turnStartEventN ?: 0L, event.eventN ?: 0L).takeIf { it > 0L },
     )
@@ -723,14 +758,22 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
             item
           }
         }
+    val stopReason = event.stopReason ?: event.payload.str("stop_reason", "status", "reason")
+    val normalizedStop = stopReason?.trim()?.lowercase()
+    val closedTurnId = event.turnId?.takeIf { it.isNotBlank() } ?: state.latestTurnId
+    val resumable = normalizedStop in RESUMABLE_STOP_REASONS
+    val reportable = normalizedStop in REPORTABLE_STOP_REASONS
     return state.copy(
       items = interrupted,
       running = false,
-      stopReason = event.stopReason ?: event.payload.str("stop_reason", "status", "reason"),
+      stopReason = stopReason,
       assistantId = null,
       thinkingId = null,
       sealedAssistantId = null,
       turnTerminal = true,
+      latestClosedTurnId = closedTurnId ?: state.latestClosedTurnId,
+      canResumeTurn = resumable,
+      reportableError = state.reportableError || reportable,
     )
   }
 
@@ -770,12 +813,15 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         error = true,
       )
     return if (terminal) {
+      val closedTurnId = event.turnId?.takeIf { it.isNotBlank() } ?: next.latestTurnId
       sealStreaming(next).copy(
         running = false,
         assistantId = null,
         thinkingId = null,
         sealedAssistantId = null,
         turnTerminal = true,
+        latestClosedTurnId = closedTurnId ?: next.latestClosedTurnId,
+        reportableError = true,
       )
     } else {
       next
@@ -860,15 +906,36 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
 
   private fun applySubagentSpawn(state: SessionTranscript, event: WireEvent): SessionTranscript {
     val handle = event.payload.str("handle")?.takeIf { it.isNotBlank() } ?: return state
-    val role = event.payload.str("role", "name")?.takeIf { it.isNotBlank() }
+    val name = event.payload.str("name")?.takeIf { it.isNotBlank() }
+    val role = event.payload.str("role")?.takeIf { it.isNotBlank() }
+    val childSessionId = event.payload.str("child_session_id", "session_id")?.takeIf { it.isNotBlank() }
+    val objective = event.payload.str("objective", "task")?.takeIf { it.isNotBlank() }
     val status = event.payload.str("status")?.takeIf { it.isNotBlank() } ?: "running"
     val summary = event.payload.str("summary", "task", "objective")?.takeIf { it.isNotBlank() }
-    return upsertSubagent(state, SubagentItem(handle = handle, role = role, status = status, summary = summary))
+    return upsertSubagent(
+      state,
+      SubagentItem(
+        handle = handle,
+        role = role,
+        status = status,
+        summary = summary,
+        name = name,
+        childSessionId = childSessionId,
+        objective = objective,
+      ),
+    )
   }
 
   private fun applySubagentProgress(state: SessionTranscript, event: WireEvent): SessionTranscript {
     val handle = event.payload.str("handle")?.takeIf { it.isNotBlank() } ?: return state
     val existing = state.subagents.firstOrNull { it.handle == handle }
+    val name = event.payload.str("name")?.takeIf { it.isNotBlank() } ?: existing?.name
+    val role = event.payload.str("role")?.takeIf { it.isNotBlank() } ?: existing?.role
+    val childSessionId =
+      event.payload.str("child_session_id", "session_id")?.takeIf { it.isNotBlank() }
+        ?: existing?.childSessionId
+    val objective =
+      event.payload.str("objective", "task")?.takeIf { it.isNotBlank() } ?: existing?.objective
     val status = event.payload.str("status")?.takeIf { it.isNotBlank() } ?: existing?.status ?: "running"
     val activeTool = event.payload.str("active_tool")?.takeIf { it.isNotBlank() }
     val summary =
@@ -879,9 +946,12 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
       state,
       SubagentItem(
         handle = handle,
-        role = existing?.role ?: event.payload.str("role", "name"),
+        role = role,
         status = status,
         summary = summary,
+        name = name,
+        childSessionId = childSessionId,
+        objective = objective,
       ),
     )
   }
@@ -889,6 +959,13 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
   private fun applySubagentFinish(state: SessionTranscript, event: WireEvent): SessionTranscript {
     val handle = event.payload.str("handle")?.takeIf { it.isNotBlank() } ?: return state
     val existing = state.subagents.firstOrNull { it.handle == handle }
+    val name = event.payload.str("name")?.takeIf { it.isNotBlank() } ?: existing?.name
+    val role = event.payload.str("role")?.takeIf { it.isNotBlank() } ?: existing?.role
+    val childSessionId =
+      event.payload.str("child_session_id", "session_id")?.takeIf { it.isNotBlank() }
+        ?: existing?.childSessionId
+    val objective =
+      event.payload.str("objective", "task")?.takeIf { it.isNotBlank() } ?: existing?.objective
     val status = event.payload.str("status")?.takeIf { it.isNotBlank() } ?: "done"
     val summary =
       event.payload.str("error", "reason", "summary")?.takeIf { it.isNotBlank() }
@@ -897,10 +974,57 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
       state,
       SubagentItem(
         handle = handle,
-        role = existing?.role ?: event.payload.str("role", "name"),
+        role = role,
         status = status,
         summary = summary,
+        name = name,
+        childSessionId = childSessionId,
+        objective = objective,
       ),
+    )
+  }
+
+  private fun applySubagentMessage(
+    state: SessionTranscript,
+    event: WireEvent,
+    identity: String?,
+  ): SessionTranscript {
+    val text = event.text?.takeIf { it.isNotBlank() } ?: return state
+    val from =
+      event.payload.str("from_name", "from_handle", "from")?.takeIf { it.isNotBlank() }
+        ?: "subagent"
+    val to =
+      event.payload.str("to_name", "to_handle", "to")?.takeIf { it.isNotBlank() }
+        ?: "parent"
+    return syntheticNotice(
+      state,
+      identity = identity,
+      prefix = "subagent-msg",
+      text = "$from \u2192 $to: $text",
+      error = false,
+    )
+  }
+
+  private fun mergeContextUsage(
+    existing: ContextUsageState?,
+    incoming: ContextUsageState,
+  ): ContextUsageState {
+    if (existing == null) return incoming
+    val model = incoming.model ?: existing.model
+    val contextWindow = incoming.contextWindow ?: existing.contextWindow
+    val usedTokens = incoming.usedTokens ?: existing.usedTokens
+    val percent =
+      incoming.percent
+        ?: if (incoming.usedTokens != null && contextWindow != null && contextWindow > 0L) {
+          (incoming.usedTokens.toFloat() / contextWindow.toFloat()).coerceIn(0f, 1f)
+        } else {
+          existing.percent
+        }
+    return ContextUsageState(
+      model = model,
+      contextWindow = contextWindow,
+      usedTokens = usedTokens,
+      percent = percent,
     )
   }
 
@@ -1042,6 +1166,11 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
 
     private val TERMINAL_QUEUE_STATES = setOf("cancelled", "canceled", "injected", "expired")
 
+    private val RESUMABLE_STOP_REASONS =
+      setOf("cancelled", "canceled", "interrupted", "error", "budget")
+
+    private val REPORTABLE_STOP_REASONS = setOf("error", "unverified")
+
     /**
      * Engine frames the session screen intentionally absorbs: they carry
      * bookkeeping (provider attempts, usage, sub-agent telemetry, deep-think
@@ -1063,7 +1192,6 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
         "subagent_steer",
         "subagent_report",
         "subagent_lease_released",
-        "subagent_message",
         "dt_route",
         "dt_phase",
         "dt_candidate",

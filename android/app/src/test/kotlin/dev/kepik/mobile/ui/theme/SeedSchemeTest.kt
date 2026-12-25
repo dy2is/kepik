@@ -156,6 +156,19 @@ class SeedSchemeTest {
         }
     }
 
+    @Test
+    fun allColorStyles_produceReadableDeterministicSchemes() {
+        val seed = KepikAccent.Iris.seedArgb!!
+        KepikColorStyle.entries.forEach { style ->
+            listOf(false, true).forEach { dark ->
+                val tones = kepikTones(seed, dark, style)
+                assertEquals(ColorRole.entries.size, tones.size)
+                assertEquals(tones, kepikTones(seed, dark, style))
+                assertReadable(tones, "$style/${if (dark) "dark" else "light"}")
+            }
+        }
+    }
+
     private fun assertContrast(
         tones: Map<ColorRole, Int>,
         foreground: ColorRole,

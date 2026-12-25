@@ -46,9 +46,56 @@ class FakeKepikApi(
   private val queueBySession = LinkedHashMap<String, MutableList<QueueItem>>()
   private val reasoningBySession = LinkedHashMap<String, ReasoningState>()
   private val permissionsBySession = LinkedHashMap<String, PermissionsState>()
+  private var globalPermissionsState =
+    PermissionsState(
+      mode = "ask",
+      defaultMode = "ask",
+      posture = "staged",
+      allowNetworkInAuto = false,
+      allowReadOutsideProject = false,
+    )
+  private val stagedAttachments = LinkedHashMap<String, Pair<AttachmentItem, String>>()
+  private val providerKeys = linkedSetOf("openai", "anthropic", "google", "deepseek")
+  private var openRouterConnected = true
+  private val customProviders =
+    linkedMapOf(
+      "custom-ollama000000000000000000000000" to
+        ProviderPresetInfo(
+          id = "custom-ollama000000000000000000000000",
+          label = "Local Ollama",
+          custom = true,
+          origin = "http://localhost:11434/v1",
+          source = "ollama",
+          anonymous = true,
+          revision = "rev-ollama-1",
+        )
+    )
+  private val providerProfiles =
+    linkedMapOf(
+      "openai" to
+        ProviderProfilePool(
+          accounts =
+            listOf(
+              ProviderAccountInfo("acc_openai_1", "Personal key", active = true, connected = true),
+              ProviderAccountInfo("acc_openai_2", "Team key", active = false, connected = true),
+            ),
+          autoSwitch = true,
+        ),
+      "anthropic" to
+        ProviderProfilePool(
+          accounts =
+            listOf(
+              ProviderAccountInfo("acc_anthropic_1", "Primary key", active = true, connected = true),
+            ),
+          autoSwitch = false,
+        ),
+    )
+  private val customPreviews = LinkedHashMap<String, Pair<ProviderPresetInfo, List<ProviderModelItem>>>()
   private var liveEventN = SampleData.transcript.maxOfOrNull { it.eventN ?: 0L } ?: 0L
   private var syntheticSessionSeq = 0
   private var syntheticQueueSeq = 0
+  private var syntheticAttachmentSeq = 0
+  private var syntheticPreviewSeq = 0
 
   /** Sessions as returned by [sessions], without suspending. Handy in previews. */
   val previewSessions: List<SessionSummary> get() = sessionsById.values.toList()
@@ -59,7 +106,7 @@ class FakeKepikApi(
       val summary =
         sessionsById.values.firstOrNull { it.running }
           ?: sessionsById.values.firstOrNull()
-          ?: SessionSummary("s_preview", "/home/marty/kepik", "Preview session", "unknown", false, 0L)
+          ?: SessionSummary("s_preview", "/home/alex/kepik", "Preview session", "unknown", false, 0L)
       return SampleData.snapshotFor(summary)
     }
 
@@ -91,19 +138,22 @@ class FakeKepikApi(
     return previewSessions
   }
 
-  override suspend fun createSession(cwd: String, model: String?): SessionSummary {
+  override suspend fun createSession(cwd: String?, model: String?): SessionSummary {
     delay(latencyMillis)
     syntheticSessionSeq += 1
     val id = "s_fake_$syntheticSessionSeq"
+    val managed = cwd.isNullOrBlank()
+    val resolvedCwd = cwd?.takeIf { it.isNotBlank() } ?: "/home/alex/.kepik/conversations/$id"
     val resolvedModel = model?.takeIf { it.isNotBlank() } ?: "claude-sonnet-4.5"
     val summary =
       SessionSummary(
         sessionId = id,
-        cwd = cwd,
+        cwd = resolvedCwd,
         title = "",
         model = resolvedModel,
         running = false,
         lastEventN = 0L,
+        managedSpace = managed,
       )
     sessionsById[id] = summary
     return summary
@@ -113,7 +163,7 @@ class FakeKepikApi(
     delay(latencyMillis)
     val summary =
       sessionsById[sessionId]
-        ?: SessionSummary(sessionId, "/home/marty/kepik", "Unknown session", "unknown", false, 0L)
+        ?: SessionSummary(sessionId, "/home/alex/kepik", "Unknown session", "unknown", false, 0L)
     return SampleData.snapshotFor(summary)
   }
 
@@ -130,7 +180,11 @@ class FakeKepikApi(
     }
   }
 
-  override suspend fun queue(sessionId: String, text: String) {
+  override suspend fun queue(
+    sessionId: String,
+    text: String,
+    attachments: List<AttachmentItem>,
+  ) {
     delay(latencyMillis)
     val running = sessionsById[sessionId]?.running == true
     if (running) {
@@ -140,8 +194,67 @@ class FakeKepikApi(
       list += item
       emitQueue(sessionId, "queue_added", list)
     } else {
-      emit(sessionId, "user", mapOf("text" to JsonPrimitive(text)))
+      val fields = linkedMapOf<String, JsonElement>("text" to JsonPrimitive(text))
+      if (attachments.isNotEmpty()) {
+        fields["attachments"] = buildJsonArray { attachments.forEach { add(it.toWireJson()) } }
+      }
+      emit(sessionId, "user", fields)
     }
+  }
+
+  override suspend fun uploadAttachment(
+    sessionId: String?,
+    cwd: String?,
+    name: String,
+    mediaType: String,
+    dataBase64: String,
+  ): AttachmentItem {
+    delay(latencyMillis)
+    syntheticAttachmentSeq += 1
+    val id = "att_fake_$syntheticAttachmentSeq"
+    val isImage = mediaType.startsWith("image/", ignoreCase = true)
+    val relativePath = "attachments-$id/$name"
+    val approxSize = ((dataBase64.length * 3L) / 4L).coerceAtLeast(1L)
+    val item =
+      AttachmentItem(
+        id = id,
+        name = name,
+        relativePath = relativePath,
+        mediaType = mediaType,
+        sizeBytes = approxSize,
+        isImage = isImage,
+        textPreview = if (isImage) null else "Preview of $name",
+      )
+    stagedAttachments[relativePath] = item to dataBase64
+    return item
+  }
+
+  override suspend fun attachmentPreview(
+    sessionId: String,
+    relativePath: String,
+  ): AttachmentPreviewResult {
+    delay(latencyMillis)
+    val stored = stagedAttachments[relativePath]
+    if (stored != null) {
+      val (item, base64) = stored
+      return AttachmentPreviewResult(
+        name = item.name,
+        relativePath = relativePath,
+        mediaType = item.mediaType,
+        sizeBytes = item.sizeBytes,
+        isImage = item.isImage,
+        dataBase64 = if (item.isImage) base64 else null,
+        textPreview = item.textPreview,
+      )
+    }
+    return AttachmentPreviewResult(
+      name = relativePath.substringAfterLast('/'),
+      relativePath = relativePath,
+      mediaType = "text/plain",
+      sizeBytes = 128L,
+      isImage = false,
+      textPreview = "Sample preview content for $relativePath",
+    )
   }
 
   override suspend fun queueEdit(sessionId: String, qid: String, text: String) {
@@ -346,7 +459,7 @@ class FakeKepikApi(
     val forked =
       SessionSummary(
         sessionId = id,
-        cwd = source?.cwd ?: "/home/marty/kepik",
+        cwd = source?.cwd ?: "/home/alex/kepik",
         title = source?.title?.let { "$it (branch)" } ?: "Forked session",
         model = source?.model ?: "claude-sonnet-4.5",
         running = false,
@@ -365,9 +478,357 @@ class FakeKepikApi(
     delay(latencyMillis)
   }
 
-  override suspend fun overrideRefusal(sessionId: String, turnId: String?) {
+  override suspend fun continueTurn(sessionId: String, turnId: String) {
     delay(latencyMillis)
-    emit(sessionId, "assistant_committed", mapOf("text" to JsonPrimitive("Continuing after operator override.")))
+    emit(sessionId, "turn_start", mapOf("turn_id" to JsonPrimitive(turnId)))
+    emit(
+      sessionId,
+      "assistant_committed",
+      mapOf("text" to JsonPrimitive("Resumed turn $turnId and finished remaining steps.")),
+    )
+    emit(
+      sessionId,
+      "turn_end",
+      mapOf("turn_id" to JsonPrimitive(turnId), "stop_reason" to JsonPrimitive("done")),
+    )
+  }
+
+  override suspend fun overrideRefusal(sessionId: String, turnId: String?, note: String?) {
+    delay(latencyMillis)
+    val message =
+      if (!note.isNullOrBlank()) {
+        "Continuing with operator note: $note"
+      } else {
+        "Continuing after operator override."
+      }
+    emit(sessionId, "assistant_committed", mapOf("text" to JsonPrimitive(message)))
+  }
+
+  override suspend fun permissionsGlobal(
+    mode: String?,
+    allowNetworkInAuto: Boolean?,
+    allowReadOutsideProject: Boolean?,
+  ): PermissionsState {
+    delay(latencyMillis)
+    val resolvedMode =
+      when (mode?.trim()?.lowercase()) {
+        "ask",
+        "auto",
+        "full_access" -> mode.trim().lowercase()
+        else -> globalPermissionsState.mode
+      }
+    val posture =
+      when (resolvedMode) {
+        "auto" -> "project"
+        "full_access" -> "machine"
+        else -> "staged"
+      }
+    globalPermissionsState =
+      globalPermissionsState.copy(
+        mode = resolvedMode,
+        defaultMode = resolvedMode,
+        posture = posture,
+        allowNetworkInAuto = allowNetworkInAuto ?: globalPermissionsState.allowNetworkInAuto,
+        allowReadOutsideProject =
+          allowReadOutsideProject ?: globalPermissionsState.allowReadOutsideProject,
+      )
+    return globalPermissionsState
+  }
+
+  override suspend fun capabilities(): CapabilitiesSnapshot {
+    delay(latencyMillis)
+    return CapabilitiesSnapshot(
+      folderless = false,
+      mcpEnabled = true,
+      mcpHttpServers = listOf("context7"),
+      mcpStdioServers = listOf("filesystem"),
+      enabledTools = listOf("read", "edit", "write", "exec", "grep", "glob", "mcp_search", "mcp_call", "update_plan"),
+      skills = listOf("kotlin-multiplatform", "wire-protocol-audit"),
+    )
+  }
+
+  override suspend fun report(sessionId: String): ReportResult {
+    delay(latencyMillis)
+    return ReportResult(
+      markdown = "# Kepik Diagnostic Report\n\n- Session: `$sessionId`\n- Status: Sample diagnostic report\n",
+      issueUrl = "https://github.com/kepik-dev/kepik/issues/new?title=Session+$sessionId",
+    )
+  }
+
+  override suspend fun subagentThread(
+    sessionId: String,
+    handle: String,
+    childSessionId: String?,
+    sinceEventN: Long?,
+  ): SubagentThreadSnapshot {
+    delay(latencyMillis)
+    val childId = childSessionId?.takeIf { it.isNotBlank() } ?: "${sessionId}-sub-$handle"
+    val replay =
+      listOf(
+        wireEvent(childId, "user", 1, fields = mapOf("text" to JsonPrimitive("Inspect $handle target files."))),
+        wireEvent(
+          childId,
+          "tool",
+          2,
+          fields =
+            mapOf(
+              "call_id" to JsonPrimitive("sub_c1"),
+              "tool" to JsonPrimitive("grep"),
+              "arguments" to buildJsonObject { put("pattern", "SessionReducer") },
+            ),
+        ),
+        wireEvent(
+          childId,
+          "result",
+          3,
+          fields =
+            mapOf(
+              "call_id" to JsonPrimitive("sub_c1"),
+              "tool" to JsonPrimitive("grep"),
+              "status" to JsonPrimitive("ok"),
+              "text" to JsonPrimitive("Found 1 matching file."),
+            ),
+        ),
+        wireEvent(
+          childId,
+          "assistant_committed",
+          4,
+          fields = mapOf("text" to JsonPrimitive("Subagent $handle finished inspection.")),
+        ),
+      ).filter { sinceEventN == null || (it.eventN ?: 0L) > sinceEventN }
+    return SubagentThreadSnapshot(
+      parentSessionId = sessionId,
+      handle = handle,
+      childSessionId = childId,
+      running = false,
+      finished = true,
+      lastEventN = 4L,
+      replay = replay,
+      liveTail = emptyList(),
+    )
+  }
+
+  override suspend fun providersStatus(): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    return buildFakeProviderStatus()
+  }
+
+  override suspend fun providersConnect(
+    provider: String,
+    refresh: Boolean,
+    manualReload: Boolean,
+    manualModel: String?,
+  ): ProviderConnectResult {
+    delay(latencyMillis)
+    val models =
+      when (provider) {
+        "openai" ->
+          listOf(
+            ProviderModelItem("gpt-5.1-codex", "GPT-5.1 Codex", 200_000L, 32_768L, vision = true, reasoning = true, tools = true),
+            ProviderModelItem("gpt-5.4", "GPT-5.4", 400_000L, 64_000L, vision = true, reasoning = true, tools = true),
+          )
+        "anthropic" ->
+          listOf(
+            ProviderModelItem("claude-sonnet-4.5", "Claude Sonnet 4.5", 200_000L, 64_000L, vision = true, reasoning = true, tools = true),
+            ProviderModelItem("claude-opus-4.1", "Claude Opus 4.1", 200_000L, 32_000L, vision = true, reasoning = true, tools = true),
+          )
+        "deepseek" ->
+          listOf(
+            ProviderModelItem("deepseek-chat", "DeepSeek V3.2", 128_000L, 16_384L, tools = true),
+            ProviderModelItem("deepseek-reasoner", "DeepSeek R1", 128_000L, 32_768L, reasoning = true, tools = true),
+          )
+        "google" ->
+          listOf(
+            ProviderModelItem("gemini-3-pro", "Gemini 3 Pro", 1_000_000L, 65_536L, vision = true, reasoning = true, tools = true),
+            ProviderModelItem("gemini-3-flash", "Gemini 3 Flash", 1_000_000L, 65_536L, vision = true, reasoning = true, tools = true),
+          )
+        "openrouter" ->
+          listOf(
+            ProviderModelItem("anthropic/claude-sonnet-4.5", "Claude Sonnet 4.5 (OR)", 200_000L, vision = true, reasoning = true, tools = true),
+            ProviderModelItem("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 128_000L, tools = true),
+          )
+        else ->
+          listOf(
+            ProviderModelItem("qwen3-coder:30b", "Qwen3 Coder 30B", 131_072L, tools = true),
+            ProviderModelItem("llama3.3:70b", "Llama 3.3 70B", 131_072L, tools = true),
+          )
+      }
+    val withManual =
+      if (!manualModel.isNullOrBlank() && models.none { it.id == manualModel }) {
+        models + ProviderModelItem(manualModel, manualModel, manual = true)
+      } else {
+        models
+      }
+    return ProviderConnectResult(
+      status = buildFakeProviderStatus(),
+      models = withManual,
+      partial = false,
+      notice = "Select a model to start a fresh session.",
+    )
+  }
+
+  override suspend fun providersStart(
+    provider: String,
+    model: String,
+    cwd: String?,
+  ): ProviderStartResult {
+    val summary = createSession(cwd = cwd, model = model)
+    return ProviderStartResult(session = summary, managedSpace = summary.managedSpace)
+  }
+
+  override suspend fun providersSwitchModel(
+    sessionId: String,
+    provider: String,
+    model: String,
+  ): JsonObject {
+    setModel(sessionId, model)
+    return buildJsonObject {
+      put("model", model)
+      put("provider", provider)
+      put("connection_name", provider.ifBlank { "Default" })
+    }
+  }
+
+  override suspend fun providersSaveKey(provider: String, key: String): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    providerKeys.add(provider)
+    if (provider == "openrouter") openRouterConnected = true
+    return buildFakeProviderStatus(notice = "Key saved for $provider.")
+  }
+
+  override suspend fun providersForgetKey(provider: String): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    providerKeys.remove(provider)
+    if (provider == "openrouter") openRouterConnected = false
+    return buildFakeProviderStatus(notice = "Key removed for $provider.")
+  }
+
+  override suspend fun providersSelectAccount(
+    provider: String,
+    accountId: String,
+  ): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    val pool = providerProfiles[provider]
+    if (pool != null) {
+      providerProfiles[provider] =
+        pool.copy(accounts = pool.accounts.map { it.copy(active = it.id == accountId) })
+    }
+    return buildFakeProviderStatus(notice = "Account selected.")
+  }
+
+  override suspend fun providersAutoSwitch(
+    provider: String,
+    enabled: Boolean,
+  ): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    val pool = providerProfiles[provider]
+    if (pool != null) {
+      providerProfiles[provider] = pool.copy(autoSwitch = enabled)
+    }
+    return buildFakeProviderStatus()
+  }
+
+  override suspend fun providersRemoveAccount(
+    provider: String,
+    accountId: String,
+  ): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    val pool = providerProfiles[provider]
+    if (pool != null) {
+      providerProfiles[provider] =
+        pool.copy(accounts = pool.accounts.filterNot { it.id == accountId })
+    }
+    return buildFakeProviderStatus()
+  }
+
+  override suspend fun providersPreviewCustom(
+    label: String,
+    baseUrl: String,
+    source: String,
+    manual: List<String>,
+    key: String?,
+    providerId: String?,
+    revision: String?,
+  ): CustomProviderPreview {
+    delay(latencyMillis)
+    syntheticPreviewSeq += 1
+    val previewId = "preview-fake-$syntheticPreviewSeq"
+    val id = providerId?.takeIf { it.isNotBlank() } ?: "custom-fake000000000000000000000$syntheticPreviewSeq"
+    val models =
+      (listOf("custom-model-1", "custom-model-2") + manual)
+        .distinct()
+        .map { m -> ProviderModelItem(id = m, label = m, manual = m in manual) }
+    val preset =
+      ProviderPresetInfo(
+        id = id,
+        label = label,
+        custom = true,
+        origin = baseUrl,
+        source = source,
+        manual = manual,
+        anonymous = key.isNullOrBlank(),
+        revision = "rev-$syntheticPreviewSeq",
+      )
+    customPreviews[previewId] = preset to models
+    return CustomProviderPreview(
+      previewId = previewId,
+      models = models,
+      partial = false,
+      origin = baseUrl,
+      replace = false,
+      anonymous = key.isNullOrBlank(),
+    )
+  }
+
+  override suspend fun providersSaveCustom(
+    previewId: String,
+    replace: Boolean,
+    hidden: List<String>,
+    key: String?,
+  ): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    val entry = customPreviews.remove(previewId)
+    if (entry != null) {
+      val (preset, _) = entry
+      customProviders[preset.id] = preset.copy(anonymous = key.isNullOrBlank() && preset.anonymous)
+    }
+    return buildFakeProviderStatus(notice = "Provider saved.")
+  }
+
+  override suspend fun providersRemoveCustom(
+    providerId: String,
+    revision: String,
+  ): ProviderStatusSnapshot {
+    delay(latencyMillis)
+    customProviders.remove(providerId)
+    return buildFakeProviderStatus(notice = "Provider removed.")
+  }
+
+  private fun buildFakeProviderStatus(notice: String? = null): ProviderStatusSnapshot {
+    val builtInPresets =
+      listOf(
+        ProviderPresetInfo(
+          id = "deepseek",
+          label = "DeepSeek",
+          origin = "https://api.deepseek.com/v1",
+          env = "DEEPSEEK_API_KEY",
+        )
+      )
+    return ProviderStatusSnapshot(
+      connected = true,
+      account = "alex@example.com",
+      router = openRouterConnected,
+      routerSaved = openRouterConnected,
+      defaultAvailable = true,
+      defaultModel = "claude-sonnet-4.5",
+      canImport = true,
+      customProviders = true,
+      keys = providerKeys.toSet(),
+      saved = providerKeys.toSet(),
+      presets = customProviders.values.toList() + builtInPresets,
+      profiles = providerProfiles.toMap(),
+      notice = notice,
+    )
   }
 
   private suspend fun emitQueue(sessionId: String, kind: String, items: List<QueueItem>) {
@@ -423,7 +884,7 @@ object SampleData {
   private const val SECOND_SESSION_ID = "s_2b9d04"
   private const val THIRD_SESSION_ID = "s_51e8c7"
   private const val TURN_ID = "t_9c1"
-  private const val CWD = "/home/marty/kepik"
+  private const val CWD = "/home/alex/kepik"
 
   val sessions: List<SessionSummary> =
     listOf(
@@ -437,7 +898,7 @@ object SampleData {
       ),
       SessionSummary(
         sessionId = SECOND_SESSION_ID,
-        cwd = "/home/marty/kepik-android",
+        cwd = "/home/alex/kepik-android",
         title = "Android transcript",
         model = "gpt-5.1-codex",
         running = false,
@@ -445,7 +906,7 @@ object SampleData {
       ),
       SessionSummary(
         sessionId = THIRD_SESSION_ID,
-        cwd = "/home/marty/notes",
+        cwd = "/home/alex/notes",
         title = "Weekly plan",
         model = "gemini-3-pro",
         running = false,
