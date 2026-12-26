@@ -1206,24 +1206,36 @@ fn resolve_cache_estimates(
     (Some(ratio), Some(1.0 - ratio * (1.0 - 0.1)))
 }
 
-/// Resolve `KEPIK_CONTEXT_TARGET_INPUT_TOKENS`: the economic working-input
-/// ceiling for the pressure pass, independent of the model's physical
-/// window. Unset or invalid → the active default 65 536; `0` disables the
-/// economic policy (historical physical-only behavior); any other value
-/// clamps to the 2048 floor shared with `KEPIK_CONTEXT_WINDOW`.
-fn resolve_target_input_tokens() -> Option<u64> {
-    resolve_target_input_tokens_from(std::env::var("KEPIK_CONTEXT_TARGET_INPUT_TOKENS").ok())
+const DEFAULT_TARGET_INPUT_TOKENS: usize = 65_536;
+
+pub(crate) fn default_target_for_window(window: usize) -> usize {
+    if window <= 131_072 {
+        DEFAULT_TARGET_INPUT_TOKENS
+    } else {
+        (window / 4).clamp(DEFAULT_TARGET_INPUT_TOKENS, 262_144)
+    }
 }
 
-fn resolve_target_input_tokens_from(env_value: Option<String>) -> Option<u64> {
+/// Resolve `KEPIK_CONTEXT_TARGET_INPUT_TOKENS`: the economic working-input
+/// ceiling for the pressure pass, independent of the model's physical
+/// window. Unset or invalid → the active default 65 536 (`from_env = false`);
+/// `0` disables the economic policy (`from_env = true`); any other valid value
+/// clamps to the 2048 floor shared with `KEPIK_CONTEXT_WINDOW`
+/// (`from_env = true`).
+fn resolve_target_input_tokens_with_origin(env_value: Option<String>) -> (Option<u64>, bool) {
     match env_value {
-        None => Some(65_536),
+        None => (Some(DEFAULT_TARGET_INPUT_TOKENS as u64), false),
         Some(raw) => match raw.trim().parse::<u64>() {
-            Ok(0) => None,
-            Ok(value) => Some(value.max(2048)),
-            Err(_) => Some(65_536),
+            Ok(0) => (None, true),
+            Ok(value) => (Some(value.max(2048)), true),
+            Err(_) => (Some(DEFAULT_TARGET_INPUT_TOKENS as u64), false),
         },
     }
+}
+
+#[cfg(test)]
+fn resolve_target_input_tokens_from(env_value: Option<String>) -> Option<u64> {
+    resolve_target_input_tokens_with_origin(env_value).0
 }
 
 struct PipelineState {
@@ -1249,6 +1261,13 @@ struct PipelineState {
     /// `None` disables the economic policy. Tests inject it through
     /// [`ContextPipeline::set_target_input_tokens`] instead of the env.
     target_input_tokens: Option<u64>,
+    /// True when `target_input_tokens` came from a valid
+    /// `KEPIK_CONTEXT_TARGET_INPUT_TOKENS` env override or an explicit setter;
+    /// large catalog windows only scale the unpinned default target.
+    target_from_env: bool,
+    /// Live session `FileSlate` shared with tool execution so assembly can
+    /// populate `KnownState.slate` and immediately evict cleared `call_id`s.
+    file_slate: Option<std::sync::Arc<std::sync::Mutex<crate::memory::file_slate::FileSlate>>>,
     /// Live per-turn budget counters published by the engine before each
     /// assembly (`None` until the first engine iteration sets them).
     turn_budget: Option<crate::memory::slate_legacy::TurnBudgetView>,
@@ -1348,6 +1367,13 @@ impl ContextPipeline {
             .map(|value| value.max(2048));
         let window_from_env = env_window.is_some();
         let window = env_window.unwrap_or(32768);
+        let (mut target_input_tokens, target_from_env) = resolve_target_input_tokens_with_origin(
+            std::env::var("KEPIK_CONTEXT_TARGET_INPUT_TOKENS").ok(),
+        );
+        if !target_from_env && target_input_tokens.is_some() {
+            target_input_tokens =
+                Some(default_target_for_window(window.min(usize::MAX as u64) as usize) as u64);
+        }
         Ok(Self {
             state: std::sync::Mutex::new(PipelineState {
                 assembler: ContextAssembler::new(),
@@ -1358,7 +1384,9 @@ impl ContextPipeline {
                 sid: session_id.to_owned(),
                 window,
                 window_from_env,
-                target_input_tokens: resolve_target_input_tokens(),
+                target_input_tokens,
+                target_from_env,
+                file_slate: None,
                 turn_budget: None,
                 assemble_calls: 0,
                 #[cfg(test)]
@@ -1490,6 +1518,19 @@ impl ContextPipeline {
             model: intern_model_name(route.model),
         };
         let staging_note = guard.staging_note.clone();
+        let file_slate = guard.file_slate.clone();
+        let slate_snapshot = file_slate.as_ref().and_then(|arc| {
+            arc.lock()
+                .ok()
+                .and_then(|slate| (!slate.is_empty()).then(|| slate.clone()))
+        });
+        let known = match slate_snapshot.as_ref() {
+            Some(slate) => KnownState {
+                slate: Some(slate),
+                ..KnownState::default()
+            },
+            None => KnownState::default(),
+        };
         let PipelineState {
             assembler,
             memory,
@@ -1500,7 +1541,7 @@ impl ContextPipeline {
             events: &events,
             task: &task,
             memory,
-            known: KnownState::default(),
+            known,
             scratch,
             staged: staged.as_ref(),
             profile: &profile,
@@ -1511,6 +1552,14 @@ impl ContextPipeline {
             .map_err(|error| {
                 AssemblyError::Structure(format!("memory assembly failed: {error}"))
             })?;
+        let evicted_call_ids = stats.evicted_call_ids();
+        if !evicted_call_ids.is_empty() {
+            if let Some(ref arc) = file_slate {
+                if let Ok(mut slate) = arc.lock() {
+                    slate.evict_call_ids(evicted_call_ids);
+                }
+            }
+        }
         stats.gaps.extend(gaps);
         if let Some(note) = staging_note {
             stats.gaps.push(note);
@@ -1526,6 +1575,18 @@ impl ContextPipeline {
         })
     }
 
+    /// Attach the session's live `FileSlate` so assembly populates
+    /// `KnownState.slate` (when non-empty) and immediately evicts cleared
+    /// `call_id`s after pressure passes finish.
+    pub fn set_file_slate(
+        &self,
+        slate: std::sync::Arc<std::sync::Mutex<crate::memory::file_slate::FileSlate>>,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.file_slate = Some(slate);
+        }
+    }
+
     /// Feed the daemon-catalog context window into spine budgeting. The
     /// catalog value (resolved by the daemon for the exact endpoint/model/
     /// route) wins over the 32768 fallback; an explicit
@@ -1536,6 +1597,7 @@ impl ContextPipeline {
     pub(crate) fn set_target_input_tokens(&self, target: Option<u64>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.target_input_tokens = target;
+            guard.target_from_env = true;
         }
     }
 
@@ -1556,6 +1618,11 @@ impl ContextPipeline {
         if let Ok(mut guard) = self.state.lock() {
             if !guard.window_from_env {
                 guard.window = window.max(2048);
+            }
+            if !guard.target_from_env && guard.target_input_tokens.is_some() {
+                guard.target_input_tokens = Some(default_target_for_window(
+                    guard.window.min(usize::MAX as u64) as usize,
+                ) as u64);
             }
         }
     }
@@ -2461,5 +2528,281 @@ mod scratch_writer_tests {
             qwen.stats.pressure.micro_compact.threshold_tokens,
             claude.stats.pressure.micro_compact.threshold_tokens,
         );
+    }
+
+    #[test]
+    fn default_target_scales_with_large_catalog_window_unless_env_pinned() {
+        assert_eq!(default_target_for_window(32_768), 65_536);
+        assert_eq!(default_target_for_window(131_072), 65_536);
+        assert_eq!(default_target_for_window(200_000), 65_536);
+        assert_eq!(default_target_for_window(400_000), 100_000);
+        assert_eq!(default_target_for_window(1_000_000), 250_000);
+        assert_eq!(default_target_for_window(1_048_576), 262_144);
+        assert_eq!(default_target_for_window(2_000_000), 262_144);
+
+        assert_eq!(
+            resolve_target_input_tokens_with_origin(None),
+            (Some(65_536), false)
+        );
+        assert_eq!(
+            resolve_target_input_tokens_with_origin(Some("garbage".into())),
+            (Some(65_536), false)
+        );
+        assert_eq!(
+            resolve_target_input_tokens_with_origin(Some("65536".into())),
+            (Some(65_536), true)
+        );
+        assert_eq!(
+            resolve_target_input_tokens_with_origin(Some("0".into())),
+            (None, true)
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut journal = SessionJournal::Flat(Journal::new(home.path(), "s-scale").unwrap());
+        journal
+            .emit("objective", serde_json::json!({"text": "scale test"}))
+            .unwrap();
+        journal
+            .emit("user", serde_json::json!({"text": "hi"}))
+            .unwrap();
+
+        let spine = ContextPipeline::open(
+            ContextSpineConfig { enabled: true },
+            home.path(),
+            workspace.path(),
+            "s-scale",
+        )
+        .unwrap();
+        // Reset env flags in-process so the test stays deterministic even if
+        // the caller shell exports KEPIK_CONTEXT_* variables.
+        {
+            let mut guard = spine.state.lock().unwrap();
+            guard.window = 32_768;
+            guard.window_from_env = false;
+            guard.target_input_tokens = Some(DEFAULT_TARGET_INPUT_TOKENS as u64);
+            guard.target_from_env = false;
+        }
+
+        spine.set_catalog_window(1_048_576);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(262_144),
+            "1M-token catalog window scales default target to 262,144"
+        );
+        let scaled = spine
+            .assemble(
+                journal.read_context_snapshot().unwrap(),
+                "t1",
+                &[],
+                "system",
+                None,
+                Some(&journal),
+                RouteIdentity {
+                    model: "gemini-2.5-pro",
+                    protocol: Some("gemini"),
+                    route: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(scaled.stats.pressure.economic_target, Some(262_144));
+
+        // Windows <= 131,072 stay at 65,536.
+        spine.set_catalog_window(131_072);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(65_536)
+        );
+
+        // Explicit pin (env or setter) resists catalog window scaling.
+        spine.set_target_input_tokens(Some(65_536));
+        spine.set_catalog_window(1_048_576);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(65_536),
+            "pinned target must not be scaled by catalog window"
+        );
+        let pinned = spine
+            .assemble(
+                journal.read_context_snapshot().unwrap(),
+                "t2",
+                &[],
+                "system",
+                None,
+                Some(&journal),
+                RouteIdentity {
+                    model: "gemini-2.5-pro",
+                    protocol: Some("gemini"),
+                    route: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(pinned.stats.pressure.economic_target, Some(65_536));
+
+        // Explicit disable (`0` -> None) stays disabled across catalog updates.
+        spine.set_target_input_tokens(None);
+        spine.set_catalog_window(1_048_576);
+        assert_eq!(spine.state.lock().unwrap().target_input_tokens, None);
+    }
+
+    #[test]
+    fn set_file_slate_populates_known_and_evicts_cleared_call_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let old_file = workspace.path().join("old.rs");
+        let keep_file = workspace.path().join("keep.rs");
+        let old_body = format!(
+            "old.rs  (1 lines, showing 1-1)\n    1\told-{}",
+            "a".repeat(3800)
+        );
+        let keep_body = format!(
+            "keep.rs  (1 lines, showing 1-1)\n    1\tkeep-{}",
+            "b".repeat(3800)
+        );
+        std::fs::write(&old_file, format!("old-{}\n", "a".repeat(3800))).unwrap();
+        std::fs::write(&keep_file, format!("keep-{}\n", "b".repeat(3800))).unwrap();
+
+        let slate = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::memory::file_slate::FileSlate::new(workspace.path()).unwrap(),
+        ));
+        let mut journal = SessionJournal::Flat(Journal::new(home.path(), "s-slate").unwrap());
+        journal
+            .emit("objective", serde_json::json!({"text": "review files"}))
+            .unwrap();
+        journal
+            .emit("user", serde_json::json!({"text": "inspect old and keep"}))
+            .unwrap();
+
+        let mut old_receipt_n = 0_u64;
+        let mut keep_receipt_n = 0_u64;
+        for i in 0..8_u64 {
+            let id = format!("c{i}");
+            let (path, body) = if i == 0 {
+                ("old.rs", old_body.clone())
+            } else if i == 7 {
+                ("keep.rs", keep_body.clone())
+            } else {
+                (
+                    "mid.rs",
+                    format!(
+                        "mid{i}.rs  (1 lines, showing 1-1)\n    1\t{}",
+                        "m".repeat(3800)
+                    ),
+                )
+            };
+            journal
+                .emit(
+                    "assistant",
+                    serde_json::json!({
+                        "text": format!("read {i}"),
+                        "tool_calls": [{"id": id, "name": "read", "arguments": {"path": path}}]
+                    }),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "action",
+                    serde_json::json!({"call_id": id, "name": "read", "arguments": {"path": path}}),
+                )
+                .unwrap();
+            let ev = journal
+                .emit(
+                    "tool_result",
+                    serde_json::json!({"call_id": id, "name": "read", "status": "succeeded", "text": body}),
+                )
+                .unwrap();
+            if i == 0 {
+                old_receipt_n = ev.n().unwrap();
+            } else if i == 7 {
+                keep_receipt_n = ev.n().unwrap();
+            }
+        }
+
+        {
+            let mut guard = slate.lock().unwrap();
+            guard.record_read_with_receipt(
+                std::path::Path::new("old.rs"),
+                1,
+                1,
+                &old_body,
+                "c0",
+                old_receipt_n,
+            );
+            guard.record_read_with_receipt(
+                std::path::Path::new("keep.rs"),
+                1,
+                1,
+                &keep_body,
+                "c7",
+                keep_receipt_n,
+            );
+        }
+
+        let spine = ContextPipeline::open(
+            ContextSpineConfig { enabled: true },
+            home.path(),
+            workspace.path(),
+            "s-slate",
+        )
+        .unwrap();
+        spine.set_window_override(1_048_576);
+        spine.set_target_input_tokens(Some(4096));
+        spine.set_file_slate(slate.clone());
+
+        let prepared = spine
+            .assemble(
+                journal.read_context_snapshot().unwrap(),
+                "t1",
+                &[],
+                "system",
+                None,
+                Some(&journal),
+                RouteIdentity {
+                    model: "claude-sonnet-4",
+                    protocol: Some("anthropic"),
+                    route: None,
+                },
+            )
+            .unwrap();
+
+        // Known slot was populated from the live FileSlate snapshot.
+        assert!(
+            prepared
+                .projection
+                .messages
+                .iter()
+                .any(|m| m.content.starts_with(KNOWN_SLOT_PREFIX)
+                    && m.content.contains("held in slate")),
+            "expected known slot from FileSlate in projection messages: {:?}",
+            prepared
+                .projection
+                .messages
+                .iter()
+                .map(|m| (&m.role, &m.content[..m.content.len().min(80)]))
+                .collect::<Vec<_>>()
+        );
+
+        // Economically cleared `c0` was synced out of FileSlate while intact `c7` survived.
+        assert!(
+            prepared.stats.evicted_call_ids().contains("c0"),
+            "c0 should be economically cleared: {:?}",
+            prepared.stats.evicted_call_ids()
+        );
+        assert!(
+            !prepared.stats.evicted_call_ids().contains("c7"),
+            "c7 should stay intact: {:?}",
+            prepared.stats.evicted_call_ids()
+        );
+        let mut guard = slate.lock().unwrap();
+        assert!(
+            guard
+                .covered_slice_receipt(std::path::Path::new("old.rs"), 1, 1)
+                .is_none(),
+            "cleared c0 must be evicted from FileSlate"
+        );
+        let kept = guard
+            .covered_slice_receipt(std::path::Path::new("keep.rs"), 1, 1)
+            .expect("intact c7 must remain in FileSlate");
+        assert_eq!(kept.receipt_n, keep_receipt_n);
     }
 }

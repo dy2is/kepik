@@ -685,7 +685,8 @@ impl Status {
             "refused" | "denied" | "deny" | "rejected" => Self::Refused,
             "timeout" | "timed_out" => Self::Timeout,
             "uncertain" | "unverified" => Self::Unverified,
-            "cached" | "slate" => Self::Cached,
+            "cached" => Self::Cached,
+            "slate" => Self::Succeeded,
             "failed" | "failure" | "error" => Self::Failed,
             "interrupted" | "cancelled" | "aborted" if event["executed"] == true => {
                 Self::Interrupted

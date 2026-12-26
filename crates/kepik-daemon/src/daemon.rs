@@ -6733,6 +6733,12 @@ impl ToolHost for ScopedEffectsToolHost {
         self.inner.skill_catalog()
     }
 
+    fn file_slate(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<kepik_core::memory::file_slate::FileSlate>>> {
+        self.inner.file_slate()
+    }
+
     fn owns_receipts(&self) -> bool {
         self.inner.owns_receipts()
     }

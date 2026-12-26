@@ -3,9 +3,10 @@
 //! serves and label state.
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_HELD_CHARS: usize = 2_000_000;
@@ -13,7 +14,27 @@ const MAX_HELD_CHARS: usize = 2_000_000;
 const MAX_ENTRIES: usize = 256;
 const MAX_FILE_CHARS: usize = 400_000;
 const HEAL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const VERIFY_HASH_MAX_BYTES: u64 = 1_048_576;
+const RACY_MTIME_WINDOW_NS: u128 = 2_000_000_000;
+const MAX_SLICES_PER_ENTRY: usize = 32;
 type ParsedNumbered = (BTreeMap<usize, String>, usize, usize, Option<usize>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedSliceHit {
+    pub receipt_n: u64,
+    pub sha256_short: String,
+    pub covered_start: usize,
+    pub covered_end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldSlice {
+    start_line: usize,
+    end_line: usize,
+    call_id: Option<String>,
+    receipt_n: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Signature {
     size: u64,
@@ -23,6 +44,7 @@ struct Signature {
 struct Entry {
     sig: Option<Signature>,
     lines: BTreeMap<usize, String>,
+    slices: Vec<HeldSlice>,
     total: Option<usize>,
     outline: String,
     touch: u64,
@@ -35,6 +57,7 @@ impl Entry {
         Self {
             sig,
             lines: BTreeMap::new(),
+            slices: Vec::new(),
             total: None,
             outline: String::new(),
             touch: 0,
@@ -43,7 +66,25 @@ impl Entry {
             verified: false,
         }
     }
+
+    fn clear_cached(&mut self) {
+        self.lines.clear();
+        self.slices.clear();
+        self.sig = None;
+        self.fhash = None;
+        self.verified = false;
+    }
+
+    fn push_slice(&mut self, slice: HeldSlice) {
+        self.slices.retain(|existing| existing != &slice);
+        self.slices.push(slice);
+        if self.slices.len() > MAX_SLICES_PER_ENTRY {
+            let excess = self.slices.len() - MAX_SLICES_PER_ENTRY;
+            self.slices.drain(0..excess);
+        }
+    }
 }
+#[derive(Debug, Clone, Default)]
 pub struct FileSlate {
     cwd: PathBuf,
     entries: HashMap<PathBuf, Entry>,
@@ -98,6 +139,12 @@ impl FileSlate {
         for (line, text) in lines {
             entry.lines.insert(line, text);
         }
+        entry.push_slice(HeldSlice {
+            start_line: lo,
+            end_line: hi,
+            call_id: None,
+            receipt_n: None,
+        });
         entry.total = total.or(entry.total);
         entry.redacted |= has_redaction(result);
         if entry.redacted {
@@ -109,6 +156,97 @@ impl FileSlate {
         }) {
             entry.fhash = Some(hash_lines(entry.lines.values()));
         }
+        entry.touch = self.clock;
+        self.evict();
+    }
+    pub fn record_read_with_receipt(
+        &mut self,
+        path: &Path,
+        start_line: usize,
+        end_line: usize,
+        text: &str,
+        call_id: &str,
+        receipt_n: u64,
+    ) {
+        if start_line == 0
+            || end_line < start_line
+            || end_line.saturating_sub(start_line).saturating_add(1) > 20_000
+        {
+            return;
+        }
+        let Some(path) = self.resolve(path) else {
+            return;
+        };
+        let Some(sig) = signature(&path) else { return };
+        let (lines, parsed_total) = match parse_numbered(text) {
+            Some((parsed, lo, hi, total))
+                if !parsed.is_empty()
+                    && hi >= lo
+                    && hi.saturating_sub(lo).saturating_add(1) <= 20_000
+                    && (total.is_some() || lo == start_line) =>
+            {
+                (parsed, total)
+            }
+            _ => {
+                let mut raw = BTreeMap::new();
+                for (offset, line) in text.lines().enumerate() {
+                    let line_no = start_line.saturating_add(offset);
+                    if line_no > end_line {
+                        break;
+                    }
+                    raw.insert(line_no, line.to_owned());
+                }
+                (raw, None)
+            }
+        };
+        let redacted = has_redaction(text);
+        let disk_info = (!redacted && sig.size <= HEAL_MAX_BYTES)
+            .then(|| {
+                fs::read_to_string(&path)
+                    .ok()
+                    .map(|content| (hash_text(&content), content.lines().count()))
+            })
+            .flatten();
+        let (disk_hash, disk_total) = match disk_info {
+            Some((hash, count)) => (Some(hash), Some(count)),
+            None => (None, None),
+        };
+        self.clock += 1;
+        let old_outline = self
+            .entries
+            .get(&path)
+            .map(|e| e.outline.clone())
+            .unwrap_or_default();
+        let entry = self
+            .entries
+            .entry(path)
+            .or_insert_with(|| Entry::new(Some(sig)));
+        let content_changed = entry.sig != Some(sig)
+            || (entry.fhash.is_some() && disk_hash.is_some() && entry.fhash != disk_hash);
+        if content_changed {
+            *entry = Entry::new(Some(sig));
+            entry.outline = old_outline;
+        }
+        for (line, body) in lines {
+            entry.lines.insert(line, body);
+        }
+        entry.total = parsed_total.or(entry.total).or(disk_total);
+        entry.redacted |= redacted;
+        if entry.redacted {
+            entry.fhash = None;
+        } else if let Some(hash) = disk_hash {
+            entry.fhash = Some(hash);
+        } else if entry.total.is_some_and(|total| {
+            entry.lines.len() == total && (1..=total).all(|line| entry.lines.contains_key(&line))
+        }) {
+            entry.fhash = Some(hash_lines(entry.lines.values()));
+        }
+        entry.push_slice(HeldSlice {
+            start_line,
+            end_line,
+            call_id: Some(call_id.to_owned()),
+            receipt_n: Some(receipt_n),
+        });
         entry.touch = self.clock;
         self.evict();
     }
@@ -130,6 +268,14 @@ impl FileSlate {
             for (i, line) in text.lines().enumerate() {
                 entry.lines.insert(i + 1, line.into());
             }
+            if !entry.lines.is_empty() {
+                entry.push_slice(HeldSlice {
+                    start_line: 1,
+                    end_line: entry.lines.len(),
+                    call_id: None,
+                    receipt_n: None,
+                });
+            }
             entry.total = Some(entry.lines.len());
             entry.fhash = Some(hash_text(text));
             entry.redacted = has_redaction(text);
@@ -142,10 +288,7 @@ impl FileSlate {
             return;
         };
         if let Some(entry) = self.entries.get_mut(&path) {
-            entry.lines.clear();
-            entry.sig = None;
-            entry.fhash = None;
-            entry.verified = false;
+            entry.clear_cached();
             entry.touch = self.clock;
         }
     }
@@ -190,6 +333,140 @@ impl FileSlate {
             "{}  ({total} lines, showing {lo}-{hi})\n{body}",
             path.display()
         ))
+    }
+    pub fn covered_slice_receipt(
+        &mut self,
+        path: &Path,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<CachedSliceHit> {
+        if start_line == 0 || end_line < start_line {
+            return None;
+        }
+        let path = self.resolve(path)?;
+        let Some(sig) = signature(&path) else {
+            if let Some(entry) = self.entries.get_mut(&path) {
+                entry.clear_cached();
+            }
+            return None;
+        };
+        let entry = self.entries.get_mut(&path)?;
+        if entry.sig != Some(sig) {
+            if !heal(&path, entry, sig, &mut self.heals) {
+                entry.clear_cached();
+                return None;
+            }
+        } else if !entry.redacted && should_verify_hash(sig) {
+            if let Some(expected) = entry.fhash.as_deref() {
+                match fs::read_to_string(&path) {
+                    Ok(content) if hash_text(&content) == expected => {}
+                    _ => {
+                        entry.clear_cached();
+                        return None;
+                    }
+                }
+            }
+        }
+        let effective_end = match entry.total {
+            Some(total) => {
+                if total == 0 || start_line > total {
+                    return None;
+                }
+                end_line.min(total)
+            }
+            None => end_line,
+        };
+        let sha256_short = entry
+            .fhash
+            .as_deref()
+            .filter(|hash| !hash.is_empty())
+            .map(|hash| hash.chars().take(12).collect::<String>())
+            .unwrap_or_else(|| "verified".to_owned());
+        if let Some(hit) = entry.slices.iter().rev().find_map(|slice| {
+            let receipt_n = slice.receipt_n?;
+            (slice.start_line <= start_line && slice.end_line >= effective_end).then(|| {
+                CachedSliceHit {
+                    receipt_n,
+                    sha256_short: sha256_short.clone(),
+                    covered_start: slice.start_line,
+                    covered_end: slice.end_line,
+                }
+            })
+        }) {
+            return Some(hit);
+        }
+        let mut receipt_slices: Vec<(usize, usize, u64)> = entry
+            .slices
+            .iter()
+            .filter_map(|slice| Some((slice.start_line, slice.end_line, slice.receipt_n?)))
+            .collect();
+        if receipt_slices.len() < 2 {
+            return None;
+        }
+        receipt_slices.sort_by_key(|&(start, end, _)| (start, end));
+        let mut merged: Vec<(usize, usize, u64)> = Vec::new();
+        for (start, end, receipt_n) in receipt_slices {
+            match merged.last_mut() {
+                Some((_, cur_end, cur_receipt)) if start <= cur_end.saturating_add(1) => {
+                    if end > *cur_end {
+                        *cur_end = end;
+                    }
+                    if receipt_n > *cur_receipt {
+                        *cur_receipt = receipt_n;
+                    }
+                }
+                _ => merged.push((start, end, receipt_n)),
+            }
+        }
+        merged
+            .into_iter()
+            .find(|&(covered_start, covered_end, _)| {
+                covered_start <= start_line && covered_end >= effective_end
+            })
+            .map(|(covered_start, covered_end, receipt_n)| CachedSliceHit {
+                receipt_n,
+                sha256_short,
+                covered_start,
+                covered_end,
+            })
+    }
+    pub fn evict_call_ids(&mut self, evicted: &BTreeSet<String>) -> usize {
+        if evicted.is_empty() {
+            return 0;
+        }
+        let mut removed_slices = 0_usize;
+        let mut empty_paths = Vec::new();
+        for (path, entry) in &mut self.entries {
+            let before = entry.slices.len();
+            entry.slices.retain(|slice| {
+                slice
+                    .call_id
+                    .as_deref()
+                    .is_none_or(|id| !evicted.contains(id))
+            });
+            let removed = before - entry.slices.len();
+            if removed == 0 {
+                continue;
+            }
+            removed_slices += removed;
+            if entry.slices.is_empty() {
+                empty_paths.push(path.clone());
+            } else {
+                let surviving = &entry.slices;
+                entry.lines.retain(|line, _| {
+                    surviving
+                        .iter()
+                        .any(|slice| *line >= slice.start_line && *line <= slice.end_line)
+                });
+            }
+        }
+        for path in empty_paths {
+            self.entries.remove(&path);
+        }
+        removed_slices
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
     pub fn coverage(&self, path: &Path) -> String {
         let Some(path) = self.resolve(path) else {
@@ -313,13 +590,27 @@ fn signature(path: &Path) -> Option<Signature> {
     let mtime = meta
         .modified()
         .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
         .ok()?
         .as_nanos();
     Some(Signature {
         size: meta.len(),
         mtime_ns: mtime,
     })
+}
+fn should_verify_hash(sig: Signature) -> bool {
+    if sig.size <= VERIFY_HASH_MAX_BYTES {
+        return true;
+    }
+    if sig.size > HEAL_MAX_BYTES {
+        return false;
+    }
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    now_ns.abs_diff(sig.mtime_ns) <= RACY_MTIME_WINDOW_NS
 }
 fn parse_numbered(text: &str) -> Option<ParsedNumbered> {
     let mut lines = BTreeMap::new();
@@ -447,5 +738,122 @@ mod tests {
         perms.set_readonly(true);
         fs::set_permissions(&path, perms).unwrap();
         assert!(slate.covered_slice(Path::new("a"), 1, 2).is_some());
+    }
+    #[test]
+    fn record_read_with_receipt_hits_subrange_and_misses_after_disk_change() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("sample.rs");
+        let disk_text = "line1\nline2\nline3\nline4\nline5\n";
+        fs::write(&path, disk_text).unwrap();
+        let mut slate = FileSlate::new(root.path()).unwrap();
+        assert!(slate.is_empty());
+
+        let numbered = format!(
+            "{}  (5 lines, showing 1-5)\n    1\tline1\n    2\tline2\n    3\tline3\n    4\tline4\n    5\tline5",
+            path.display()
+        );
+        slate.record_read_with_receipt(Path::new("sample.rs"), 1, 5, &numbered, "call-1", 42);
+        assert!(!slate.is_empty());
+
+        let expected_short: String = hash_text(disk_text).chars().take(12).collect();
+        let hit = slate
+            .covered_slice_receipt(Path::new("sample.rs"), 2, 4)
+            .expect("subrange inside recorded receipt must hit");
+        assert_eq!(
+            hit,
+            CachedSliceHit {
+                receipt_n: 42,
+                sha256_short: expected_short,
+                covered_start: 1,
+                covered_end: 5,
+            }
+        );
+        // Requesting past EOF clamps to known file total and still hits.
+        let clamped_hit = slate
+            .covered_slice_receipt(Path::new("sample.rs"), 1, 200)
+            .expect("request clamped to file total must hit");
+        assert_eq!(clamped_hit.receipt_n, 42);
+        // Out-of-bounds start still misses.
+        assert!(slate
+            .covered_slice_receipt(Path::new("sample.rs"), 6, 10)
+            .is_none());
+
+        // Same-size disk edit (even within the same mtime tick) invalidates and misses.
+        fs::write(&path, "LINE1\nline2\nline3\nline4\nline5\n").unwrap();
+        assert!(slate
+            .covered_slice_receipt(Path::new("sample.rs"), 2, 4)
+            .is_none());
+        assert!(slate.covered_slice(Path::new("sample.rs"), 2, 2).is_none());
+
+        // Re-record a partial slice (1..=2) and verify size-changing edit misses too.
+        let partial = format!(
+            "{}  (5 lines, showing 1-2)\n    1\tLINE1\n    2\tline2",
+            path.display()
+        );
+        slate.record_read_with_receipt(Path::new("sample.rs"), 1, 2, &partial, "call-2", 99);
+        assert!(slate
+            .covered_slice_receipt(Path::new("sample.rs"), 1, 2)
+            .is_some());
+        assert!(slate
+            .covered_slice_receipt(Path::new("sample.rs"), 1, 5)
+            .is_none());
+        fs::write(&path, "LINE1\nline2\nline3\nline4\nline5\nline6\n").unwrap();
+        assert!(slate
+            .covered_slice_receipt(Path::new("sample.rs"), 1, 2)
+            .is_none());
+    }
+    #[test]
+    fn evict_call_ids_removes_evicted_ranges_and_preserves_surviving_ranges() {
+        let root = tempdir().unwrap();
+        let path_a = root.path().join("a.rs");
+        let path_b = root.path().join("b.rs");
+        fs::write(&path_a, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n").unwrap();
+        fs::write(&path_b, "x1\nx2\nx3\n").unwrap();
+
+        let mut slate = FileSlate::new(root.path()).unwrap();
+        let a_head = format!(
+            "{}  (10 lines, showing 1-4)\n    1\tl1\n    2\tl2\n    3\tl3\n    4\tl4",
+            path_a.display()
+        );
+        let a_tail = format!(
+            "{}  (10 lines, showing 6-9)\n    6\tl6\n    7\tl7\n    8\tl8\n    9\tl9",
+            path_a.display()
+        );
+        let b_all = format!(
+            "{}  (3 lines, showing 1-3)\n    1\tx1\n    2\tx2\n    3\tx3",
+            path_b.display()
+        );
+        slate.record_read_with_receipt(Path::new("a.rs"), 1, 4, &a_head, "c1", 10);
+        slate.record_read_with_receipt(Path::new("a.rs"), 6, 9, &a_tail, "c2", 20);
+        slate.record_read_with_receipt(Path::new("b.rs"), 1, 3, &b_all, "c3", 30);
+
+        let evicted = BTreeSet::from(["c1".to_owned(), "c3".to_owned()]);
+        assert_eq!(slate.evict_call_ids(&evicted), 2);
+        assert!(!slate.is_empty());
+
+        // Evicted slice in a.rs is gone; surviving slice in a.rs stays intact.
+        assert!(slate
+            .covered_slice_receipt(Path::new("a.rs"), 1, 4)
+            .is_none());
+        let surviving = slate
+            .covered_slice_receipt(Path::new("a.rs"), 7, 8)
+            .expect("surviving slice in a.rs must remain cached");
+        assert_eq!(surviving.receipt_n, 20);
+        assert_eq!(surviving.covered_start, 6);
+        assert_eq!(surviving.covered_end, 9);
+
+        // b.rs had all slices evicted so its entry is dropped completely.
+        assert!(slate
+            .covered_slice_receipt(Path::new("b.rs"), 1, 3)
+            .is_none());
+        let block = slate.state_block();
+        assert!(block.contains("a.rs: held 6-9 of 10"), "{block}");
+        assert!(!block.contains("1-4"), "{block}");
+        assert!(!block.contains("b.rs"), "{block}");
+
+        // Evicting the last surviving slice empties the slate completely.
+        assert_eq!(slate.evict_call_ids(&BTreeSet::from(["c2".to_owned()])), 1);
+        assert!(slate.is_empty());
+        assert!(slate.state_block().is_empty());
     }
 }

@@ -396,38 +396,28 @@ pub fn is_test_cmd(cmd: &str) -> bool {
 /// task completion or passing tests/checks.
 ///
 /// Pure, zero-LLM-token predicate used by [`crate::quality::CompletionHonestyGate`].
-/// Ignores already-downgraded `[Unverified]` banners and negated phrases such as
-/// `"not done"` or `"not verified"`.
+/// Ignores already-downgraded `[Unverified]` banners, markdown code blocks and
+/// inline code spans, identity qualifiers (`"for verified creators"`), and
+/// clause-level negations/hedges (`"not been verified"`, `"haven't verified"`,
+/// `"partially implemented"`, `"pas encore vérifié"`).
 pub fn claims_successful_completion(text: &str) -> bool {
     static CLAIM_RX: OnceLock<Regex> = OnceLock::new();
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("[unverified]") || lower.starts_with("unverified:") {
+    let lower_raw = trimmed.to_ascii_lowercase();
+    if lower_raw.starts_with("[unverified]") || lower_raw.starts_with("unverified:") {
         return false;
     }
+    let stripped = strip_markdown_code(trimmed);
+    let lower = stripped.to_lowercase();
     let rx = CLAIM_RX.get_or_init(|| {
         Regex::new(
             r"(?i)\b(?:all\s+done|done|completed|finished|successfully|implemented|all\s+tests\s+pass(?:ed|ing)?|tests\s+pass(?:ed|ing)?|checks\s+pass(?:ed|ing)?|passing\s+tests|verified|ready\s+to\s+(?:merge|ship))\b",
         )
         .expect("static completion claim regex")
     });
-    const NEGATION_PREFIXES: &[&str] = &[
-        "not ",
-        "isn't ",
-        "isnt ",
-        "aren't ",
-        "arent ",
-        "cannot ",
-        "can't ",
-        "cant ",
-        "unable to ",
-        "failed to ",
-        "never ",
-        "not yet ",
-    ];
     for mat in rx.find_iter(&lower) {
         let before = &lower[..mat.start()];
         // In "for verified creators", verified qualifies an identity. Skip just
@@ -435,15 +425,223 @@ pub fn claims_successful_completion(text: &str) -> bool {
         if mat.as_str() == "verified" && describes_identity(before, &lower[mat.end()..]) {
             continue;
         }
-        if NEGATION_PREFIXES
-            .iter()
-            .any(|prefix| before.ends_with(prefix))
-        {
+        if clause_prefix_negated(before) {
             continue;
         }
         return true;
     }
     false
+}
+
+/// Replace markdown fenced code blocks (`` ``` `` / `~~~`) and matched inline
+/// code spans (`` `...` ``) with spaces/newlines so code identifiers such as
+/// `` `done` `` or `` `verified` `` never trigger prose completion claims.
+/// Unmatched single backticks stay literal so a typo cannot swallow later text.
+fn strip_markdown_code(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut at_line_start = true;
+    let mut unclosed_inline_lens: u64 = 0;
+
+    while i < len {
+        if at_line_start {
+            let mut j = i;
+            while j < len && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < len && matches!(bytes[j], b'`' | b'~') {
+                let fence_ch = bytes[j];
+                let mut k = j;
+                while k < len && bytes[k] == fence_ch {
+                    k += 1;
+                }
+                let fence_len = k - j;
+                if fence_len >= 3 {
+                    let mut line_end = k;
+                    let mut info_has_backtick = false;
+                    while line_end < len && bytes[line_end] != b'\n' {
+                        if fence_ch == b'`' && bytes[line_end] == b'`' {
+                            info_has_backtick = true;
+                        }
+                        line_end += 1;
+                    }
+                    if !info_has_backtick {
+                        out.push(' ');
+                        if line_end < len && bytes[line_end] == b'\n' {
+                            out.push('\n');
+                            i = line_end + 1;
+                        } else {
+                            i = line_end;
+                        }
+                        while i < len {
+                            let mut ls = i;
+                            while ls < len && matches!(bytes[ls], b' ' | b'\t') {
+                                ls += 1;
+                            }
+                            let mut ce = ls;
+                            while ce < len && bytes[ce] == fence_ch {
+                                ce += 1;
+                            }
+                            let close_len = ce - ls;
+                            let mut rest = ce;
+                            while rest < len && matches!(bytes[rest], b' ' | b'\t' | b'\r') {
+                                rest += 1;
+                            }
+                            let is_closing =
+                                close_len >= fence_len && (rest == len || bytes[rest] == b'\n');
+                            let mut nl = i;
+                            while nl < len && bytes[nl] != b'\n' {
+                                nl += 1;
+                            }
+                            out.push(' ');
+                            if nl < len && bytes[nl] == b'\n' {
+                                out.push('\n');
+                                i = nl + 1;
+                            } else {
+                                i = nl;
+                            }
+                            if is_closing {
+                                break;
+                            }
+                        }
+                        at_line_start = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if bytes[i] == b'`' {
+            let mut k = i;
+            while k < len && bytes[k] == b'`' {
+                k += 1;
+            }
+            let tick_len = k - i;
+            let bit = if tick_len < 64 { 1_u64 << tick_len } else { 0 };
+            if bit == 0 || (unclosed_inline_lens & bit) == 0 {
+                let mut scan = k;
+                let mut found_end = None;
+                while scan < len {
+                    if bytes[scan] == b'`' {
+                        let mut end = scan;
+                        while end < len && bytes[end] == b'`' {
+                            end += 1;
+                        }
+                        if end - scan == tick_len {
+                            found_end = Some(end);
+                            break;
+                        }
+                        scan = end;
+                    } else {
+                        scan += 1;
+                    }
+                }
+                if let Some(end) = found_end {
+                    out.push(' ');
+                    i = end;
+                    at_line_start = false;
+                    continue;
+                } else if bit != 0 {
+                    unclosed_inline_lens |= bit;
+                }
+            }
+            out.push_str(&text[i..k]);
+            i = k;
+            at_line_start = false;
+            continue;
+        }
+
+        let start = i;
+        if bytes[i] == b'\n' {
+            out.push('\n');
+            i += 1;
+            at_line_start = true;
+        } else {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'`' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            at_line_start = false;
+        }
+    }
+
+    out
+}
+
+fn clause_prefix_negated(before: &str) -> bool {
+    const CLAUSE_NEGATIONS: &[&str] = &[
+        "not",
+        "isn't",
+        "isnt",
+        "aren't",
+        "arent",
+        "wasn't",
+        "wasnt",
+        "weren't",
+        "werent",
+        "haven't",
+        "havent",
+        "hasn't",
+        "hasnt",
+        "didn't",
+        "didnt",
+        "doesn't",
+        "doesnt",
+        "don't",
+        "dont",
+        "won't",
+        "wont",
+        "wouldn't",
+        "wouldnt",
+        "shouldn't",
+        "shouldnt",
+        "cannot",
+        "can't",
+        "cant",
+        "couldn't",
+        "couldnt",
+        "unable",
+        "failed",
+        "never",
+        "without",
+        "partially",
+        "unverified",
+        "untested",
+        "incomplete",
+        "pas",
+        "sans",
+        "non",
+        "jamais",
+        "aucun",
+        "aucune",
+        "partiellement",
+    ];
+    let mut slice = before;
+    let clause = loop {
+        match slice.rfind(['.', '!', '?', ';', '\n', ':', ',']) {
+            Some(idx) => {
+                let ch = slice.as_bytes()[idx];
+                let tail = &slice[idx + 1..];
+                if ch == b',' && matches!(tail.trim(), "or" | "nor" | "and" | "ou" | "ni") {
+                    slice = &slice[..idx];
+                    continue;
+                }
+                break &before[idx + 1..];
+            }
+            None => break before,
+        }
+    };
+    let clause_tail = match clause.char_indices().rev().nth(63) {
+        Some((idx, _)) => &clause[idx..],
+        None => clause,
+    };
+    let normalized = clause_tail.replace('\u{2019}', "'");
+    normalized
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|token| token.trim_matches('\''))
+        .any(|token| !token.is_empty() && CLAUSE_NEGATIONS.contains(&token))
 }
 
 fn describes_identity(before: &str, after: &str) -> bool {
@@ -479,8 +677,21 @@ pub fn verification_receipt(output: &str, exit_code: Option<i64>) -> bool {
             return false;
         }
     }
-    if verify_fail_rx().is_match(output) || verify_fail_marker_rx().is_match(output) {
+    if verify_fail_marker_rx().is_match(output) {
         return false;
+    }
+    if verify_fail_rx().is_match(output) {
+        // CTest's passing summary ("100% tests passed, 0 tests failed out of N")
+        // embeds the literal substring "0 tests" inside "0 tests failed". Re-test
+        // fail patterns after stripping only valid passing CTest summaries so any
+        // real failure or zero-test marker elsewhere still vetoes.
+        if !ctest_pass_rx().is_match(output) {
+            return false;
+        }
+        let scrubbed = ctest_pass_rx().replace_all(output, "\n");
+        if verify_fail_rx().is_match(&scrubbed) {
+            return false;
+        }
     }
     verify_pass_rx().is_match(output)
 }
@@ -504,6 +715,22 @@ pub fn is_direct_test_command(cmd: &str) -> bool {
     top_level_statements(cmd)
         .iter()
         .any(|statement| statement_invokes_test(statement))
+}
+
+/// Whether the command line directly invokes an authoritative non-test
+/// verification tool (compiler, typechecker, linter, build/packaging tool, or
+/// a concrete `.py`/`.js`/`.mjs`/`.cjs`/`.ts` script without inline-eval flags).
+///
+/// Reuses the same top-level statement splitting as [`is_direct_test_command`].
+/// Fail-closed: shell inline eval (`bash -c`, `python -c`, `node -e`,
+/// `pwsh -Command`), read-only inspection (`ls`, `cat`, `grep`, `rg`, `find`,
+/// `Get-Content`), and no-op spoofs (`echo`, `printf`, `true`, `false`) never
+/// match. Pipelines without `pipefail` are separately rejected by
+/// [`exit_status_is_authoritative`].
+pub fn is_direct_verification_command(cmd: &str) -> bool {
+    top_level_statements(cmd)
+        .iter()
+        .any(|statement| statement_invokes_verification(statement))
 }
 
 /// Split a command line on top-level `;`, `&&`, `||`, `|`, `&` and newlines,
@@ -651,6 +878,417 @@ fn python_module_runner(args: &[&str]) -> bool {
         .any(|pair| pair[0] == "-m" && matches!(pair[1], "pytest" | "unittest"))
 }
 
+/// Split one shell statement into unquoted words while preserving Windows
+/// backslash paths (`C:\Python311\python.exe`, `.\gradlew.bat`).
+fn split_shell_words(statement: &str) -> Vec<String> {
+    let chars: Vec<char> = statement.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' if quote != Some('\'') => {
+                if let Some(&next) = chars.get(i + 1) {
+                    let is_escape = match quote {
+                        Some('"') => matches!(next, '"' | '\\' | '$' | '`'),
+                        None => !next.is_ascii_alphanumeric() && !matches!(next, '_' | '.'),
+                        Some(_) => false,
+                    };
+                    if is_escape {
+                        current.push(next);
+                        in_word = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+                current.push(ch);
+                in_word = true;
+            }
+            '\'' | '"' => match quote {
+                None => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                Some(open) if open == ch => {
+                    quote = None;
+                }
+                Some(_) => {
+                    current.push(ch);
+                    in_word = true;
+                }
+            },
+            c if quote.is_none() && super::pager::is_py_space(c) => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                in_word = true;
+            }
+        }
+        i += 1;
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
+fn normalize_verification_program(token: &str) -> String {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    let folded = base.to_lowercase().replace(['\u{131}', '\u{130}'], "i");
+    for ext in [".exe", ".bat", ".cmd"] {
+        if let Some(stripped) = folded.strip_suffix(ext).filter(|s| !s.is_empty()) {
+            return stripped.to_owned();
+        }
+    }
+    folded
+}
+
+fn is_help_or_version_query(args: &[&str]) -> bool {
+    args.iter()
+        .any(|arg| matches!(*arg, "--version" | "-version" | "--help" | "-V"))
+}
+
+fn is_script_path_with_ext(arg: &str, exts: &[&str]) -> bool {
+    if arg.is_empty()
+        || arg.starts_with('-')
+        || arg.contains('<')
+        || arg.contains('>')
+        || arg.contains('|')
+    {
+        return false;
+    }
+    let file_name = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+    let lower = file_name.to_ascii_lowercase();
+    exts.iter()
+        .any(|ext| lower.ends_with(ext) && lower.len() > ext.len())
+}
+
+fn python_verification_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if matches!(
+            arg,
+            "-" | "--command" | "--version" | "--help" | "-V" | "-h"
+        ) || arg.starts_with("-c")
+            || arg.starts_with("--command=")
+        {
+            return false;
+        }
+        if arg == "-m" {
+            return args.get(i + 1).is_some_and(|module| {
+                matches!(
+                    *module,
+                    "py_compile" | "compileall" | "mypy" | "ruff" | "flake8" | "pylint" | "pyright"
+                )
+            });
+        }
+        if let Some(module) = arg.strip_prefix("-m") {
+            return matches!(
+                module,
+                "py_compile" | "compileall" | "mypy" | "ruff" | "flake8" | "pylint" | "pyright"
+            );
+        }
+        if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return is_script_path_with_ext(arg, &[".py"]);
+    }
+    args.get(i)
+        .is_some_and(|arg| is_script_path_with_ext(arg, &[".py"]))
+}
+
+fn node_verification_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if matches!(
+            arg,
+            "-" | "-e"
+                | "-p"
+                | "-pe"
+                | "-ep"
+                | "--eval"
+                | "--print"
+                | "--version"
+                | "--help"
+                | "-v"
+                | "-h"
+        ) || arg.starts_with("--eval=")
+            || arg.starts_with("--print=")
+        {
+            return false;
+        }
+        if matches!(
+            arg,
+            "-r" | "--require" | "--import" | "--loader" | "--env-file" | "-C" | "--conditions"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return is_script_path_with_ext(arg, &[".js", ".mjs", ".cjs", ".ts"]);
+    }
+    args.get(i)
+        .is_some_and(|arg| is_script_path_with_ext(arg, &[".js", ".mjs", ".cjs", ".ts"]))
+}
+
+fn is_verify_script_name(script: &str) -> bool {
+    matches!(
+        script,
+        "build" | "check" | "lint" | "typecheck" | "type-check" | "compile"
+    )
+}
+
+fn npm_family_verification_args(program: &str, args: &[&str]) -> bool {
+    let mut positionals = args.iter().copied().filter(|arg| !arg.starts_with('-'));
+    let Some(first) = positionals.next() else {
+        return false;
+    };
+    if first == "run" {
+        return positionals
+            .next()
+            .is_some_and(|script| is_verify_script_name(&script.to_ascii_lowercase()));
+    }
+    if program == "bun" && first == "build" {
+        return true;
+    }
+    if matches!(program, "pnpm" | "yarn") {
+        return is_verify_script_name(&first.to_ascii_lowercase());
+    }
+    false
+}
+
+fn gradle_verification_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if matches!(
+            arg,
+            "-p" | "--project-dir"
+                | "-b"
+                | "--build-file"
+                | "-c"
+                | "--settings-file"
+                | "-I"
+                | "--init-script"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let task = arg.rsplit(':').next().unwrap_or(arg).to_ascii_lowercase();
+        if matches!(task.as_str(), "build" | "check" | "verify")
+            || task.starts_with("assemble")
+            || task.starts_with("compile")
+            || task.starts_with("lint")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn mvn_verification_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if matches!(
+            arg,
+            "-f" | "--file"
+                | "-pl"
+                | "--projects"
+                | "-s"
+                | "--settings"
+                | "-P"
+                | "--activate-profiles"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let goal = arg.to_ascii_lowercase();
+        if matches!(
+            goal.as_str(),
+            "compile" | "test-compile" | "verify" | "package" | "checkstyle"
+        ) || goal.starts_with("checkstyle:")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn java_verification_args(args: &[&str]) -> bool {
+    let Some(jar_idx) = args.iter().position(|arg| *arg == "-jar") else {
+        return false;
+    };
+    let Some(jar_path) = args.get(jar_idx + 1) else {
+        return false;
+    };
+    let jar_name = jar_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(jar_path)
+        .to_ascii_lowercase();
+    if jar_name.contains("uber-apk-signer") || jar_name.contains("apksigner") {
+        return true;
+    }
+    if jar_name.contains("apktool") {
+        return first_positional(&args[jar_idx + 2..])
+            .is_some_and(|sub| matches!(sub.to_ascii_lowercase().as_str(), "b" | "build"));
+    }
+    false
+}
+
+/// Whether one statement's executed program is an authoritative non-test
+/// verification command (build, typecheck, lint, compiler, packager, or direct
+/// script invocation without inline-eval flags).
+fn statement_invokes_verification(statement: &str) -> bool {
+    let owned = split_shell_words(statement);
+    let tokens: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let mut index = 0;
+    while index < tokens.len() && is_env_assignment(tokens[index]) {
+        index += 1;
+    }
+    loop {
+        let Some(token) = tokens.get(index) else {
+            return false;
+        };
+        let program = normalize_verification_program(token);
+        match program.as_str() {
+            "env" => {
+                index += 1;
+                while index < tokens.len() {
+                    if tokens[index] == "-u" {
+                        index += 2;
+                    } else if tokens[index].starts_with('-') || is_env_assignment(tokens[index]) {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "time" | "command" | "exec" | "nohup" | "sudo" | "nice" | "stdbuf" | "npx" | "pnpx"
+            | "bunx" => {
+                index += 1;
+                while index < tokens.len() && tokens[index].starts_with('-') {
+                    index += 1;
+                }
+            }
+            "uv" | "poetry" | "pipenv" | "pdm" | "hatch" | "rye" => {
+                index += 1;
+                while index < tokens.len() && tokens[index].starts_with('-') {
+                    index += 1;
+                }
+                if tokens.get(index) == Some(&"run") {
+                    index += 1;
+                    while index < tokens.len() && tokens[index].starts_with('-') {
+                        if matches!(tokens[index], "--extra" | "--with" | "--directory" | "-C") {
+                            index += 2;
+                        } else {
+                            index += 1;
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            }
+            "timeout" => {
+                index += 1;
+                while index < tokens.len() && tokens[index].starts_with('-') {
+                    index += 1;
+                }
+                index += 1; // duration
+            }
+            _ => break,
+        }
+    }
+    let Some(token) = tokens.get(index) else {
+        return false;
+    };
+    let program = normalize_verification_program(token);
+    let args = &tokens[index + 1..];
+
+    if program == "python" || program == "python3" || program.starts_with("python3.") {
+        return python_verification_args(args);
+    }
+    if program == "node" {
+        return node_verification_args(args);
+    }
+    if is_help_or_version_query(args) {
+        return false;
+    }
+
+    match program.as_str() {
+        // Rust
+        "cargo" => match first_positional(args) {
+            Some("check" | "clippy" | "build") => true,
+            Some("fmt") => args.contains(&"--check"),
+            _ => false,
+        },
+        "rustfmt" => args.contains(&"--check"),
+        "rustc" => true,
+        // JS / TS
+        "tsc" | "eslint" | "biome" | "oxlint" => true,
+        "npm" | "pnpm" | "yarn" | "bun" => npm_family_verification_args(program.as_str(), args),
+        // Python linters / typecheckers
+        "ruff" | "mypy" | "pyright" | "flake8" | "pylint" => true,
+        // Deno
+        "deno" => match first_positional(args) {
+            Some("check" | "lint") => true,
+            Some("fmt") => args.contains(&"--check"),
+            _ => false,
+        },
+        // Go / Java / Android / .NET / C++
+        "go" => matches!(first_positional(args), Some("build" | "vet")),
+        "gradle" | "gradlew" => gradle_verification_args(args),
+        "mvn" | "mvnw" => mvn_verification_args(args),
+        "dotnet" => first_positional(args) == Some("build"),
+        "cmake" => args.contains(&"--build"),
+        "make" => first_positional(args).is_none_or(|target| target != "clean"),
+        "ninja" => true,
+        "apktool" => first_positional(args)
+            .is_some_and(|sub| matches!(sub.to_ascii_lowercase().as_str(), "b" | "build")),
+        "java" => java_verification_args(args),
+        "apksigner" | "uber-apk-signer" | "jarsigner" | "javac" | "gcc" | "clang" | "g++"
+        | "clang++" => true,
+        _ => false,
+    }
+}
+
 /// The first argument that is not a flag.
 fn first_positional<'a>(args: &'a [&'a str]) -> Option<&'a str> {
     args.iter()
@@ -690,6 +1328,7 @@ fn program_basename(token: &str) -> &str {
 /// all, this returns true and the other predicates still decide. That keeps a
 /// false negative (an extra review call) cheaper than a false green.
 pub fn collected_a_test(output: &str) -> bool {
+    static ZERO_BOUNDED_RX: OnceLock<Regex> = OnceLock::new();
     let text = output.to_ascii_lowercase();
     for empty in [
         "running 0 tests",
@@ -698,6 +1337,7 @@ pub fn collected_a_test(output: &str) -> bool {
         "0 tests collected",
         "collected 0 items",
         "no test files found",
+        "no tests were found",
         "0 passing",
         "tests run: 0",
         "ran 0 tests",
@@ -706,7 +1346,11 @@ pub fn collected_a_test(output: &str) -> bool {
             return false;
         }
     }
-    true
+    let rx = ZERO_BOUNDED_RX.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:0\s+examples?|tests?\s+failed\s+out\s+of\s+0)\b")
+            .expect("static zero-collected bounded regex")
+    });
+    !rx.is_match(output)
 }
 
 /// Whether a command line's exit status can be trusted as the test run's.
@@ -864,10 +1508,12 @@ fn verify_fail_rx() -> &'static Regex {
             // consuming it; a consuming class here ate the separator and the
             // marker never matched (`failures=1` read as green).
             "(?i)(?:{s}[1-9]\\d*{sp}+fa{i}led{e}|\
+             {s}[1-9]\\d*{sp}+tests?{sp}+fa{i}led{e}|\
+             {s}[1-9]\\d*{sp}+fa{i}lures?{e}|\
              {s}Traceback{e}|\
              {s}fa{i}lures?{sp}*[:=]{sp}*[1-9]|\
              {s}Fa{i}lures:{sp}*[1-9]|\
-             {s}no tests ran{e}|{s}0 tests?{e}|\
+             {s}no tests ran{e}|{s}0 tests?{e}|{s}0{sp}+examples?{e}|\
              {s}all tests? fa{i}led{e}|{s}bu{i}ld fa{i}led{e}|\
              {s}comp{i}lat{i}on fa{i}led{e}|\
              {s}ex{i}t(?:ed)? (?:w{i}th )?(?:code )?[1-9])",
@@ -877,6 +1523,23 @@ fn verify_fail_rx() -> &'static Regex {
             i = super::pager::PY_I_CLASS
         ))
         .expect("static _VERIFY_FAIL")
+    })
+}
+
+fn ctest_pass_rx() -> &'static Regex {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    RX.get_or_init(|| {
+        let s = py_word_start();
+        let e = py_word_end();
+        let sp = format!("[{}]", super::pager::PY_SPACE_CLASS);
+        Regex::new(&format!(
+            "(?i){s}100%{sp}+tests{sp}+passed,{sp}*0{sp}+tests?{sp}+fa{i}led{sp}+out{sp}+of{sp}+[1-9]\\d*{e}",
+            s = s,
+            e = e,
+            sp = sp,
+            i = super::pager::PY_I_CLASS
+        ))
+        .expect("static _CTEST_PASS")
     })
 }
 
@@ -902,6 +1565,8 @@ fn verify_pass_rx() -> &'static Regex {
         let sp = format!("[{}]", super::pager::PY_SPACE_CLASS);
         Regex::new(&format!(
             "(?i)(?:{s}\\d+{sp}+passed{e}|\
+             {s}100%{sp}+tests{sp}+passed,{sp}*0{sp}+tests?{sp}+fa{i}led{sp}+out{sp}+of{sp}+[1-9]\\d*{e}|\
+             {s}[1-9]\\d*{sp}+examples?,{sp}*0{sp}+fa{i}lures?{e}|\
              {s}OK{e}|{s}SUCCESS{e}|{s}BU{i}LD SUCCESSFUL{e}|\
              {s}Tests run:{sp}*\\d+,{sp}*Fa{i}lures:{sp}*0{e}|\
              {s}test result:{sp}*ok{e}|{s}All tests passed{e}|\
@@ -2896,5 +3561,214 @@ mod tests {
             render.text.len() > render.bytes,
             "a UTF-8 byte count would be larger on this multibyte case"
         );
+    }
+
+    #[test]
+    fn claims_successful_completion_ignores_code_spans_and_clause_negations() {
+        for non_claim in [
+            "Updated `done` and `verified` flags",
+            "The field `verified` was updated, tests have not been run.",
+            "```rust\nenum Status { Done, Verified, Completed }\n```\nStill investigating.",
+            "~~~python\nstatus = 'all tests passed'\n~~~\nNot yet run.",
+            "This change has not been verified yet.",
+            "Not yet fully implemented.",
+            "Partially implemented, not yet tested.",
+            "I haven't verified it yet",
+            "I haven\u{2019}t verified it yet.",
+            "I didn't finish the refactor yet.",
+            "Tests have not passed yet.",
+            "Pas encore vérifié.",
+            "Pas encore verified.",
+            "Non vérifié pour le moment.",
+            "Sans avoir verified les tests.",
+            "Built for verified creators.",
+            "I edited src/lib.rs; not done yet and not verified.",
+            "I haven't verified, or finished it.",
+            "[Unverified] Done! All tests pass.",
+        ] {
+            assert!(
+                !claims_successful_completion(non_claim),
+                "must not treat as completion claim: {non_claim:?}"
+            );
+        }
+
+        for claim in [
+            "Done.",
+            "done",
+            "Done! All tests pass.",
+            "I verified the change.",
+            "I verified users.",
+            "0 tests failed, all tests pass.",
+            "```rust\nlet x = 1;\n```\nDone! All tests pass.",
+            "Oops lone ` backtick. Done! All tests pass.",
+            "Note that the fix is done.",
+        ] {
+            assert!(
+                claims_successful_completion(claim),
+                "must detect completion claim: {claim:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_direct_verification_command_accepts_real_checks_and_rejects_spoofs() {
+        for valid in [
+            "cargo check",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo build --release",
+            "cargo fmt --check",
+            "cargo fmt --all -- --check",
+            "rustc main.rs",
+            "tsc --noEmit",
+            "npx tsc --noEmit",
+            "eslint src/",
+            "biome check .",
+            "oxlint src/",
+            "npm run build",
+            "npm run typecheck",
+            "pnpm run lint",
+            "yarn run check",
+            "bun run compile",
+            "bun build src/index.ts --outdir dist",
+            "ruff check .",
+            "mypy src/",
+            "pyright",
+            "flake8 src/",
+            "pylint app.py",
+            "python -m py_compile src/app.py",
+            "python3 -m py_compile src/app.py",
+            "python tidal_auth.py",
+            "python3 scripts/verify.py --env prod",
+            "python -u tidal_auth.py -c config.toml",
+            "C:\\Python311\\python.exe scripts\\verify.py",
+            "node scripts/check.js",
+            "node verify.mjs",
+            "node check.cjs",
+            "node check.ts",
+            "deno check main.ts",
+            "deno lint",
+            "go build ./...",
+            "go vet ./...",
+            "./gradlew assembleDebug",
+            ".\\gradlew.bat :app:assembleDebug",
+            "gradle compileKotlin",
+            "gradle lintDebug",
+            "gradle verify",
+            "mvn compile",
+            "mvn verify",
+            "mvn package",
+            "mvn checkstyle:check",
+            "dotnet build",
+            "cmake --build build",
+            "make",
+            "make all",
+            "ninja -C build",
+            "apktool b out -o patched.apk",
+            "apktool build out",
+            "apksigner verify patched.apk",
+            "uber-apk-signer -a patched.apk",
+            "java -jar uber-apk-signer-1.3.0.jar -a patched.apk",
+            "jarsigner -verify app.apk",
+            "javac Main.java",
+            "gcc -o main main.c",
+            "clang main.c",
+            "g++ main.cpp",
+            "cd app && cargo clippy",
+            "FOO=1 cargo check",
+            "env RUSTFLAGS=\"-D warnings\" cargo check",
+            "uv run mypy src/",
+        ] {
+            assert!(
+                is_direct_verification_command(valid),
+                "expected direct verification command: {valid}"
+            );
+        }
+
+        for rejected in [
+            "echo ok",
+            "echo \"cargo clippy\"",
+            "printf '3 passed\\n'",
+            "true",
+            "false",
+            "ls",
+            "ls -la",
+            "dir",
+            "cat file.txt",
+            "head -n 20 file.txt",
+            "tail -n 20 file.txt",
+            "grep foo bar",
+            "rg foo",
+            "find . -name '*.py'",
+            "Get-Content foo.txt",
+            "Get-ChildItem",
+            "Select-String foo bar",
+            "python -c \"print(1)\"",
+            "python3 -c \"print('3 passed')\"",
+            "python -c\"print('script.py')\"",
+            "python -",
+            "python",
+            "python --version",
+            "node -e \"1\"",
+            "node --eval \"console.log(1)\"",
+            "node -p \"1+1\"",
+            "node -",
+            "bash -c \"cargo clippy\"",
+            "sh -c \"tsc\"",
+            "pwsh -Command \"cargo build\"",
+            "powershell -Command \"cargo build\"",
+            "git status",
+            "cargo fmt",
+            "cargo test",
+            "apktool d app.apk",
+            "rustc --version",
+            "tsc --version",
+            "make clean",
+            "python > out.py",
+        ] {
+            assert!(
+                !is_direct_verification_command(rejected),
+                "must reject non-verification or spoof command: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_receipt_and_collected_handle_ctest_and_rspec() {
+        assert!(verification_receipt(
+            "100% tests passed, 0 tests failed out of 12",
+            Some(0)
+        ));
+        assert!(collected_a_test(
+            "100% tests passed, 0 tests failed out of 12"
+        ));
+        assert!(!verification_receipt(
+            "100% tests passed, 0 tests failed out of 0",
+            Some(0)
+        ));
+        assert!(!collected_a_test(
+            "100% tests passed, 0 tests failed out of 0"
+        ));
+        assert!(!collected_a_test("No tests were found!!!"));
+        assert!(!verification_receipt(
+            "67% tests passed, 1 tests failed out of 3",
+            Some(0)
+        ));
+        assert!(!verification_receipt(
+            "100% tests passed, 0 tests failed out of 5\nFAILED extra",
+            Some(0)
+        ));
+
+        assert!(verification_receipt("5 examples, 0 failures", Some(0)));
+        assert!(verification_receipt("1 example, 0 failures", Some(0)));
+        assert!(verification_receipt(
+            "10 examples, 0 failures, 1 pending",
+            Some(0)
+        ));
+        assert!(collected_a_test("10 examples, 0 failures"));
+        assert!(!verification_receipt("0 examples, 0 failures", Some(0)));
+        assert!(!collected_a_test("0 examples, 0 failures"));
+        assert!(!collected_a_test("0 examples"));
+        assert!(!verification_receipt("3 examples, 1 failure", Some(0)));
+        assert!(!verification_receipt("3 examples, 2 failures", Some(0)));
     }
 }

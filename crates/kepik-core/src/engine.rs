@@ -584,6 +584,40 @@ fn active_turn_change_set(events: &[crate::journal::JournalEvent]) -> crate::qua
     changes
 }
 
+/// Read up to the last `max_bytes` bytes of a settled exec output artifact
+/// when the model-facing excerpt was truncated. Returns `None` if the path
+/// cannot be read as a regular non-empty file so callers fall back cleanly.
+fn read_output_tail(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let max_u64 = max_bytes as u64;
+    let start = len.saturating_sub(max_u64);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_u64) as usize);
+    file.take(max_u64).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let mut skip = 0;
+    if start > 0 {
+        while skip < buf.len().min(3) && (buf[skip] & 0b1100_0000) == 0b1000_0000 {
+            skip += 1;
+        }
+    }
+    if skip >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[skip..]).into_owned())
+}
+
 pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
     let mut batched_call_ids = HashSet::new();
@@ -2970,6 +3004,9 @@ impl Engine {
         mut emit: &mut (impl FnMut(EngineEvent) + Send),
     ) -> Result<(), EngineError> {
         self.tool_host.set_turn_id(turn_id);
+        if let (Some(spine), Some(slate)) = (&self.context_spine, self.tool_host.file_slate()) {
+            spine.set_file_slate(slate);
+        }
         let mut text = TurnText::default();
         let mut facts = TerminalFacts::default();
         let mut finish_metadata: Option<serde_json::Value> = None;
@@ -5270,6 +5307,8 @@ impl Engine {
         turn_id: &str,
         started_at: u64,
     ) -> Result<(), EngineError> {
+        const QUALITY_CHECK_TAIL_BYTES: usize = 64 * 1024;
+
         if call.name != "exec" || !result.executed {
             return Ok(());
         }
@@ -5279,12 +5318,7 @@ impl Engine {
         ) {
             return Ok(());
         }
-        if result.meta["timed_out"] == true
-            || result.meta["cancelled"] == true
-            || result.meta["truncated"] == true
-            || result.meta["output_truncated"] == true
-            || result.meta["excerpt_truncated"] == true
-        {
+        if result.meta["timed_out"] == true || result.meta["cancelled"] == true {
             return Ok(());
         }
         if matches!(
@@ -5314,9 +5348,11 @@ impl Engine {
         else {
             return Ok(());
         };
-        if !(crate::memory::evidence::is_test_cmd(cmd)
-            && crate::memory::evidence::is_direct_test_command(cmd))
-        {
+        let is_test = crate::memory::evidence::is_test_cmd(cmd)
+            && crate::memory::evidence::is_direct_test_command(cmd);
+        let is_verification =
+            !is_test && crate::memory::evidence::is_direct_verification_command(cmd);
+        if !is_test && !is_verification {
             return Ok(());
         }
         self.journal.refresh()?;
@@ -5327,13 +5363,32 @@ impl Engine {
         if changes.is_empty() {
             return Ok(());
         }
+        let is_truncated = result.meta["truncated"] == true
+            || result.meta["output_truncated"] == true
+            || result.meta["excerpt_truncated"] == true;
+        let recovered_tail = if is_truncated {
+            result
+                .meta
+                .get("output_path")
+                .and_then(Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .and_then(|path| read_output_tail(Path::new(path), QUALITY_CHECK_TAIL_BYTES))
+        } else {
+            None
+        };
+        let evidence_text = recovered_tail.as_deref().unwrap_or(&result.text);
+
         let finished_at = crate::quality::check_runner::unix_millis().max(started_at);
-        let collected_count = crate::quality::check_runner::observed_collected_count(&result.text);
+        let collected_count = if is_test {
+            crate::quality::check_runner::observed_collected_count(evidence_text)
+        } else {
+            Some(1)
+        };
         let receipt = crate::quality::CheckReceipt::from_command_output(
             &call.id,
             cmd,
             exit_code,
-            &result.text,
+            evidence_text,
             collected_count,
             changes.digest(),
             started_at,
@@ -5996,5 +6051,266 @@ mod effects_scope_advertisement_tests {
             .await
             .expect_err("blank prompt without media or attachments must fail");
         assert!(err.to_string().contains("Prompt cannot be empty"), "{err}");
+    }
+
+    #[test]
+    fn maybe_record_quality_check_recovers_truncated_output_tail_and_accepts_non_test_checks() {
+        use super::Engine;
+        use crate::journal::Journal;
+        use crate::provider::{ProviderClient, ProviderProtocol, ToolCall};
+        use crate::quality::CompletionHonestyGate;
+        use crate::tools::{FsTool, RejectingToolHost, ToolCallEnvelope, ToolResult, ToolStatus};
+        use serde_json::{json, Value};
+        use tempfile::tempdir;
+
+        let make_exec = |id: &str, cmd: &str, status: ToolStatus, text: &str, meta: Value| {
+            let call = ToolCall {
+                id: id.to_owned(),
+                name: "exec".to_owned(),
+                arguments: json!({"cmd": cmd}),
+                provider_index: 0,
+                args_repaired: false,
+                error: None,
+                provider_id: None,
+            };
+            let envelope = ToolCallEnvelope::from_provider(&call, "qc-unit");
+            let mut result = ToolResult::new(&envelope, status, true, text.to_owned());
+            result.meta = meta;
+            (call, result)
+        };
+
+        let make_mutated_engine = |home: &std::path::Path,
+                                   workspace: &std::path::Path,
+                                   sid: &str| {
+            let mut journal = Journal::new(home, sid).unwrap();
+            journal
+                .emit(
+                    "action",
+                    json!({
+                        "call_id": "w1",
+                        "tool": "write",
+                        "arguments": {"path": "src/lib.rs", "content": "pub fn ok() {}\n"},
+                        "executed": false,
+                    }),
+                )
+                .unwrap();
+            journal
+                .emit(
+                    "tool_result",
+                    json!({
+                        "call_id": "w1",
+                        "tool": "write",
+                        "status": "succeeded",
+                        "executed": true,
+                        "text": "wrote src/lib.rs\n",
+                    }),
+                )
+                .unwrap();
+            Engine::with_parts(
+                journal,
+                FsTool::new(workspace).unwrap(),
+                ProviderClient::with_protocol("http://127.0.0.1:9", "", ProviderProtocol::OpenAi),
+                Box::new(RejectingToolHost),
+                "fixture-model",
+            )
+        };
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+
+        // 1. Truncated cargo test output recovers summary from tail of output_path.
+        let log_path = home.path().join("cargo-test-full.log");
+        let mut full_log = "warning: verbose compiler output line\n".repeat(3_000);
+        full_log.push_str("\nrunning 7 tests\ntest result: ok. 7 passed; 0 failed; 0 ignored\n");
+        std::fs::write(&log_path, &full_log).unwrap();
+
+        let mut engine = make_mutated_engine(home.path(), workspace.path(), "s-trunc-pass");
+        let (call, result) = make_exec(
+            "c-trunc-pass",
+            "cargo test --workspace",
+            ToolStatus::Succeeded,
+            "warning: truncated excerpt without summary...",
+            json!({
+                "exit_code": 0,
+                "timed_out": false,
+                "cancelled": false,
+                "output_truncated": false,
+                "excerpt_truncated": true,
+                "output_path": log_path.to_string_lossy(),
+            }),
+        );
+        engine
+            .maybe_record_quality_check(&call, &result, "t1", 100)
+            .unwrap();
+        let events = Journal::new(home.path(), "s-trunc-pass")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let decision = CompletionHonestyGate::evaluate_turn(&events, "Done! All tests pass.");
+        assert!(decision.is_verified(), "{decision:?}");
+
+        // 2. Truncated cargo test with 0 collected tests stays Unverified (zero_collected_tests).
+        let zero_log_path = home.path().join("cargo-test-zero.log");
+        let mut zero_log = "compiling crate...\n".repeat(4_000);
+        zero_log.push_str("\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed\n");
+        std::fs::write(&zero_log_path, &zero_log).unwrap();
+
+        let mut engine = make_mutated_engine(home.path(), workspace.path(), "s-trunc-zero");
+        let (call, result) = make_exec(
+            "c-trunc-zero",
+            "cargo test nonexistent_filter",
+            ToolStatus::Succeeded,
+            "compiling crate... [excerpt truncated]",
+            json!({
+                "exit_code": 0,
+                "timed_out": false,
+                "cancelled": false,
+                "output_truncated": true,
+                "excerpt_truncated": true,
+                "output_path": zero_log_path.to_string_lossy(),
+            }),
+        );
+        engine
+            .maybe_record_quality_check(&call, &result, "t1", 100)
+            .unwrap();
+        let events = Journal::new(home.path(), "s-trunc-zero")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let decision = CompletionHonestyGate::evaluate_turn(&events, "Done! All tests pass.");
+        assert!(decision.is_unverified(), "{decision:?}");
+        assert!(
+            decision
+                .reasons()
+                .iter()
+                .any(|r| r.starts_with("zero_collected_tests:")),
+            "{:?}",
+            decision.reasons()
+        );
+
+        // 3. Direct non-test verification commands (python script / cargo clippy) verify cleanly.
+        for (sid, cmd, output) in [
+            ("s-py-script", "python tidal_auth.py", "Authenticated OK\n"),
+            (
+                "s-clippy",
+                "cargo clippy --all-targets",
+                "Finished dev profile\n",
+            ),
+        ] {
+            let mut engine = make_mutated_engine(home.path(), workspace.path(), sid);
+            let (call, result) = make_exec(
+                "c-verify",
+                cmd,
+                ToolStatus::Succeeded,
+                output,
+                json!({
+                    "exit_code": 0,
+                    "timed_out": false,
+                    "cancelled": false,
+                    "output_truncated": false,
+                    "excerpt_truncated": false,
+                }),
+            );
+            engine
+                .maybe_record_quality_check(&call, &result, "t1", 100)
+                .unwrap();
+            let events = Journal::new(home.path(), sid).unwrap().read_all().unwrap();
+            let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+            assert!(decision.is_verified(), "{sid}: {decision:?}");
+        }
+
+        // 4. Failing non-test verification command records nonzero_exit_code (Unverified).
+        let mut engine = make_mutated_engine(home.path(), workspace.path(), "s-clippy-fail");
+        let (call, result) = make_exec(
+            "c-clippy-fail",
+            "cargo clippy",
+            ToolStatus::Failed,
+            "error: unused variable",
+            json!({
+                "exit_code": 101,
+                "timed_out": false,
+                "cancelled": false,
+                "output_truncated": false,
+                "excerpt_truncated": false,
+            }),
+        );
+        engine
+            .maybe_record_quality_check(&call, &result, "t1", 100)
+            .unwrap();
+        let events = Journal::new(home.path(), "s-clippy-fail")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(decision.is_unverified(), "{decision:?}");
+        assert!(
+            decision
+                .reasons()
+                .iter()
+                .any(|r| r.starts_with("nonzero_exit_code:")),
+            "{:?}",
+            decision.reasons()
+        );
+
+        // 5. Piped non-test verification without pipefail records non_authoritative_exit_status.
+        let mut engine = make_mutated_engine(home.path(), workspace.path(), "s-clippy-piped");
+        let (call, result) = make_exec(
+            "c-clippy-piped",
+            "cargo clippy | tail -n 10",
+            ToolStatus::Succeeded,
+            "Finished",
+            json!({
+                "exit_code": 0,
+                "timed_out": false,
+                "cancelled": false,
+                "output_truncated": false,
+                "excerpt_truncated": false,
+            }),
+        );
+        engine
+            .maybe_record_quality_check(&call, &result, "t1", 100)
+            .unwrap();
+        let events = Journal::new(home.path(), "s-clippy-piped")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(decision.is_unverified(), "{decision:?}");
+        assert!(
+            decision
+                .reasons()
+                .iter()
+                .any(|r| r.starts_with("non_authoritative_exit_status:")),
+            "{:?}",
+            decision.reasons()
+        );
+
+        // 6. Inline-eval spoof and timed-out runs never emit a passing check receipt.
+        for (sid, cmd, timed_out) in [
+            ("s-spoof", "python -c \"print('3 passed')\"", false),
+            ("s-timeout", "cargo clippy", true),
+        ] {
+            let mut engine = make_mutated_engine(home.path(), workspace.path(), sid);
+            let (call, result) = make_exec(
+                "c-reject",
+                cmd,
+                ToolStatus::Succeeded,
+                "3 passed",
+                json!({
+                    "exit_code": 0,
+                    "timed_out": timed_out,
+                    "cancelled": false,
+                    "output_truncated": false,
+                    "excerpt_truncated": false,
+                }),
+            );
+            engine
+                .maybe_record_quality_check(&call, &result, "t1", 100)
+                .unwrap();
+            let events = Journal::new(home.path(), sid).unwrap().read_all().unwrap();
+            let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+            assert!(decision.is_unverified(), "{sid}: {decision:?}");
+            assert_eq!(decision.reasons(), &["missing_check_receipt".to_owned()]);
+        }
     }
 }

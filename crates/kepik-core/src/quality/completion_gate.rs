@@ -331,4 +331,45 @@ mod tests {
         assert!(decision.is_blocked());
         assert_eq!(decision.reasons(), &["uncertain_mutation:src/lib.rs"]);
     }
+
+    #[test]
+    fn code_spans_and_clause_negations_are_not_falsely_downgraded() {
+        let events = write("first").to_vec();
+        for narrative in [
+            "Updated `done` and `verified` flags in src/lib.rs.",
+            "The field `verified` was updated, tests have not been run.",
+            "Partially implemented, not yet tested.",
+            "This change has not been verified yet.",
+            "I haven't verified it yet.",
+        ] {
+            let decision = CompletionHonestyGate::evaluate_turn(&events, narrative);
+            assert!(
+                decision.is_not_applicable(),
+                "expected NotApplicable for {narrative:?}, got {decision:?}"
+            );
+            assert!(!decision.claims_completion);
+            assert_eq!(decision.stop_reason(), None);
+            assert_eq!(decision.effective_narrative(narrative), narrative);
+        }
+    }
+
+    #[test]
+    fn fresh_non_test_verification_receipt_verifies_mutated_turn() {
+        let mut events = write("first").to_vec();
+        let changes = ChangeSet::from_journal_events(&events);
+        events.push(row(json!({
+            "kind": "quality_check",
+            "check_id": "verify-clippy",
+            "command": "cargo clippy --all-targets",
+            "change_set_sha256": changes.digest(),
+            "exit_code": 0,
+            "collected_count": 1,
+            "authoritative_exit_status": true
+        })));
+        let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(decision.is_verified());
+        assert_eq!(decision.matched_receipt_count, 1);
+        assert_eq!(decision.stop_reason(), None);
+        assert_eq!(decision.effective_narrative("Done!"), "Done!");
+    }
 }

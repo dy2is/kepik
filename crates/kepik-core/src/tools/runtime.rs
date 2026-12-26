@@ -18,6 +18,7 @@ use super::registry::{
 };
 use crate::cancellation::TurnCancellation;
 use crate::journal::Journal;
+use crate::memory::file_slate::FileSlate;
 use crate::provider::ToolCall;
 use crate::skills::SkillCatalog;
 use crate::tools::FsTool;
@@ -118,6 +119,11 @@ pub trait ToolHost: Send + Sync {
     /// Optional read-only observation prewarm for a finalized tool batch.
     /// Implementations must not write receipts or perform mutations here.
     fn prewarm_read_batch(&self, _calls: &[ToolCall]) {}
+
+    /// Session-local served-line cache for eviction-aware read cache hits.
+    fn file_slate(&self) -> Option<Arc<Mutex<FileSlate>>> {
+        None
+    }
 
     /// Settle a skipped sibling without consulting an executor or approval.
     /// Receipt-owning hosts must persist this result before returning it.
@@ -225,6 +231,7 @@ pub struct RuntimeToolHost {
     /// instead of a panic.
     question: Option<QuestionBroker>,
     prewarmed_reads: Arc<Mutex<HashMap<String, (String, String)>>>,
+    file_slate: Arc<Mutex<FileSlate>>,
     #[cfg(test)]
     post_effect_gate: Option<Arc<PostEffectGate>>,
 }
@@ -455,6 +462,9 @@ impl RuntimeToolHost {
             .map(|home| SkillCatalog::discover(home, Some(fs.workspace_root())))
             .filter(|catalog| !catalog.is_empty())
             .map(Arc::new);
+        let file_slate = FileSlate::new(fs.workspace_root())
+            .or_else(|_| FileSlate::new(&std::env::temp_dir()))
+            .expect("workspace or temp directory must exist for FileSlate");
         Self {
             fs,
             access: WorkspaceAccess::Project,
@@ -487,6 +497,7 @@ impl RuntimeToolHost {
             skills,
             question: None,
             prewarmed_reads: Arc::new(Mutex::new(HashMap::new())),
+            file_slate: Arc::new(Mutex::new(file_slate)),
             reference: std::sync::Weak::new(),
             #[cfg(test)]
             post_effect_gate: None,
@@ -750,6 +761,92 @@ impl RuntimeToolHost {
 
     pub fn approvals(&self) -> ApprovalBroker {
         self.approvals.clone()
+    }
+
+    pub fn file_slate_handle(&self) -> Arc<Mutex<FileSlate>> {
+        Arc::clone(&self.file_slate)
+    }
+
+    fn resolve_cacheable_read_path<'a>(
+        &self,
+        call: &'a ToolCallEnvelope,
+    ) -> Option<(&'a str, std::path::PathBuf)> {
+        if command::log_handle(call).is_some() || command::scratch_handle(call).is_some() {
+            return None;
+        }
+        let path = call
+            .arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())?;
+        if reference_path(path).is_some() || std::path::Path::new(path).is_absolute() {
+            return None;
+        }
+        let canonical = self.fs.resolve(path).ok()?;
+        if self
+            .machine_access()
+            .is_some_and(|grant| !grant.allows(&canonical))
+        {
+            return None;
+        }
+        Some((path, canonical))
+    }
+
+    fn record_read_in_file_slate(&self, call: &ToolCallEnvelope, result: &ToolResult) {
+        if call.tool != "read" {
+            return;
+        }
+        if !matches!(result.status, ToolStatus::Succeeded | ToolStatus::Slate)
+            || result.error_kind.is_some()
+            || result.meta.get("redacted").is_some_and(|v| !v.is_null())
+            || result.meta.get("redacted_view") == Some(&Value::Bool(true))
+        {
+            return;
+        }
+        let Some((_, canonical_path)) = self.resolve_cacheable_read_path(call) else {
+            return;
+        };
+        let Some(receipt_n) = result
+            .receipt_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("ev:"))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            return;
+        };
+        let Some((actual_start, actual_end, _total)) = super::fs::read_range(&result.text) else {
+            return;
+        };
+        if actual_start == 0 || actual_end < actual_start {
+            return;
+        }
+        self.file_slate
+            .lock()
+            .expect("file slate lock poisoned")
+            .record_read_with_receipt(
+                &canonical_path,
+                actual_start,
+                actual_end,
+                &result.text,
+                &call.call_id,
+                receipt_n,
+            );
+    }
+
+    fn invalidate_file_slate(&self, path: &str) {
+        let target = self
+            .fs
+            .resolve(path)
+            .or_else(|_| self.fs.resolve_for_create(path))
+            .unwrap_or_else(|_| std::path::PathBuf::from(path));
+        self.invalidate_file_slate_path(&target);
+    }
+
+    fn invalidate_file_slate_path(&self, path: &std::path::Path) {
+        self.file_slate
+            .lock()
+            .expect("file slate lock poisoned")
+            .invalidate(path);
     }
 
     fn validate_arguments(&self, call: &ToolCallEnvelope) -> Result<(), String> {
@@ -1028,6 +1125,77 @@ impl RuntimeToolHost {
             && provider_call.name == "read"
             && matches!(self.decide(&call), PolicyDecision::Allow)
         {
+            if let Some((display_path, canonical_path)) = self.resolve_cacheable_read_path(&call) {
+                let (offset, raw_limit) = read_window(&call.arguments);
+                if offset >= 1 {
+                    let limit = raw_limit.clamp(1, FsTool::max_read_limit());
+                    let start_line = offset;
+                    let end_line = start_line.saturating_add(limit - 1);
+                    let cache_hit = self
+                        .file_slate
+                        .lock()
+                        .expect("file slate lock poisoned")
+                        .covered_slice_receipt(&canonical_path, start_line, end_line);
+                    if let Some(hit) = cache_hit {
+                        self.prewarmed_reads
+                            .lock()
+                            .expect("prewarmed read lock poisoned")
+                            .remove(&provider_call.id);
+                        let shown_end = if hit.covered_end < start_line {
+                            start_line
+                        } else {
+                            end_line.clamp(start_line, hit.covered_end)
+                        };
+                        let cache_text = format!(
+                            "[Cached in context: {display_path} lines {start_line}-{shown_end} unchanged since ev:{} (covered {}-{}, sha256:{}). Refer directly to that earlier read — do not re-read unless the file changes.]",
+                            hit.receipt_n,
+                            hit.covered_start,
+                            hit.covered_end,
+                            hit.sha256_short,
+                        );
+                        let mut result =
+                            ToolResult::new(&call, ToolStatus::Cached, false, cache_text);
+                        result.meta = serde_json::json!({
+                            "cached": true,
+                            "covered_by_receipt": hit.receipt_n,
+                            "path": display_path,
+                            "start_line": start_line,
+                            "end_line": shown_end,
+                            "coverage": format!(
+                                "cached: lines {start_line}-{shown_end} already held (ev:{})",
+                                hit.receipt_n
+                            ),
+                            "capability_id": if self.read_only { "workspace:ro" } else { "workspace:rw" },
+                            "policy": "fileslate_cache",
+                            "attempt": attempt(&call),
+                        });
+                        let action_id = match self.receipts.action(&call, "fileslate_cache") {
+                            Ok(action_id) => action_id,
+                            Err(error) => {
+                                self.mark_uncertain(&mut result, error, None);
+                                return result;
+                            }
+                        };
+                        if let Err(error) = self.receipts.effect_started(&call, &action_id) {
+                            let mut not_used = not_executed_result(
+                                &call,
+                                &format!(
+                                    "effect could not be durably started; no read ran: {error}"
+                                ),
+                            );
+                            self.persist_result_with_action(
+                                &call,
+                                &mut not_used,
+                                &action_id,
+                                identity,
+                            );
+                            return not_used;
+                        }
+                        self.persist_result(&call, &mut result, &action_id, identity);
+                        return result;
+                    }
+                }
+            }
             let cached = self
                 .prewarmed_reads
                 .lock()
@@ -1046,11 +1214,19 @@ impl RuntimeToolHost {
                     let (offset, limit) = read_window(&call.arguments);
                     let mut result = ToolResult::new(&call, ToolStatus::Slate, false, text.clone());
                     let coverage = read_coverage(&result.text);
-                    result.meta = serde_json::json!({
+                    let mut slate_meta = serde_json::json!({
                         "constraint":"slate",
                         "fileslate":"slate",
                         "coverage":coverage,
                     });
+                    if let Some((actual_start, actual_end, _)) = super::fs::read_range(&result.text)
+                        .filter(|&(lo, hi, _)| lo >= 1 && hi >= lo)
+                    {
+                        slate_meta["path"] = serde_json::json!(path);
+                        slate_meta["start_line"] = serde_json::json!(actual_start);
+                        slate_meta["end_line"] = serde_json::json!(actual_end);
+                    }
+                    result.meta = slate_meta;
                     // Action first: the filesystem observation below is an
                     // external read, so it must not happen before its durable
                     // action row.
@@ -1080,6 +1256,7 @@ impl RuntimeToolHost {
                         .is_ok_and(|current| current == text);
                     if revalidated {
                         self.persist_result(&call, &mut result, &action_id, identity);
+                        self.record_read_in_file_slate(&call, &result);
                         return result;
                     }
                     let mut not_used = not_executed_result(
@@ -1383,6 +1560,7 @@ impl RuntimeToolHost {
             .expect("effect lease lock poisoned")
             .remove(&call.call_id);
         self.persist_result(call, &mut result, &action_id, identity);
+        self.record_read_in_file_slate(call, &result);
         result
     }
 
@@ -1601,7 +1779,22 @@ impl RuntimeToolHost {
                         .await;
                 }
                 match reader.read_page_as(relative, offset, limit, prefix.map(|_| path)) {
-                    Ok(text) => ToolResult::new(call, ToolStatus::Succeeded, true, text),
+                    Ok(text) => {
+                        let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+                        if shared.is_none() && machine.is_none() {
+                            if let Some((actual_start, actual_end, _)) =
+                                super::fs::read_range(&result.text)
+                                    .filter(|&(lo, hi, _)| lo >= 1 && hi >= lo)
+                            {
+                                result.meta = serde_json::json!({
+                                    "path": path,
+                                    "start_line": actual_start,
+                                    "end_line": actual_end,
+                                });
+                            }
+                        }
+                        result
+                    }
                     Err(error) if shared.is_some() => ToolResult::failed(
                         call,
                         ToolErrorKind::Input,
@@ -1638,8 +1831,12 @@ impl RuntimeToolHost {
                     .lock()
                     .expect("prewarmed read lock poisoned")
                     .clear();
+                self.invalidate_file_slate(path);
                 match reader.edit_span(relative, expected, replacement, prefix.map(|_| path)) {
-                    Ok((edit, updated)) => publication_result(call, path, edit, &updated),
+                    Ok((edit, updated)) => {
+                        self.invalidate_file_slate_path(&edit.path);
+                        publication_result(call, path, edit, &updated)
+                    }
                     Err(error) => file_mutation_error(call, error),
                 }
             }
@@ -1665,6 +1862,7 @@ impl RuntimeToolHost {
                     .lock()
                     .expect("prewarmed read lock poisoned")
                     .clear();
+                self.invalidate_file_slate(path);
                 if expected.is_empty() {
                     if let Some(parent_rel) = std::path::Path::new(relative)
                         .parent()
@@ -1677,7 +1875,10 @@ impl RuntimeToolHost {
                     }
                 }
                 match reader.edit_file(relative, expected, content) {
-                    Ok(edit) => publication_result(call, path, edit, content),
+                    Ok(edit) => {
+                        self.invalidate_file_slate_path(&edit.path);
+                        publication_result(call, path, edit, content)
+                    }
                     Err(error) => file_mutation_error(call, error),
                 }
             }
@@ -2404,6 +2605,10 @@ impl ToolHost for RuntimeToolHost {
         Ok(result)
     }
 
+    fn file_slate(&self) -> Option<Arc<Mutex<FileSlate>>> {
+        Some(Arc::clone(&self.file_slate))
+    }
+
     fn prewarm_read_batch(&self, calls: &[ToolCall]) {
         if !(2..=4).contains(&calls.len())
             || calls.iter().any(|call| {
@@ -2427,27 +2632,43 @@ impl ToolHost for RuntimeToolHost {
         {
             return;
         }
-        let mut cache = self
-            .prewarmed_reads
-            .lock()
-            .expect("prewarmed read lock poisoned");
+        let mut staged = Vec::new();
         for call in calls {
+            let envelope = ToolCallEnvelope::from_provider(call, self.session_id.clone());
+            let (offset, raw_limit) = read_window(&call.arguments);
+            if offset >= 1 {
+                if let Some((_, canonical)) = self.resolve_cacheable_read_path(&envelope) {
+                    let limit = raw_limit.clamp(1, FsTool::max_read_limit());
+                    let end_line = offset.saturating_add(limit - 1);
+                    if self
+                        .file_slate
+                        .lock()
+                        .expect("file slate lock poisoned")
+                        .covered_slice_receipt(&canonical, offset, end_line)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                }
+            }
             let path = call
                 .arguments
                 .get("path")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let (offset, limit) = read_window(&call.arguments);
-            if let Ok(text) = self.fs.read_page(path, offset, limit) {
-                cache.insert(
-                    call.id.clone(),
-                    (
-                        ToolCallEnvelope::from_provider(call, self.session_id.clone())
-                            .fingerprint(),
-                        text,
-                    ),
-                );
+            if let Ok(text) = self.fs.read_page(path, offset, raw_limit) {
+                staged.push((call.id.clone(), (envelope.fingerprint(), text)));
             }
+        }
+        if staged.is_empty() {
+            return;
+        }
+        let mut cache = self
+            .prewarmed_reads
+            .lock()
+            .expect("prewarmed read lock poisoned");
+        for (id, entry) in staged {
+            cache.insert(id, entry);
         }
     }
 
@@ -5498,5 +5719,165 @@ line-two-v2
             "mcp:stdio"
         );
         let _ = BTreeMap::<String, String>::new();
+    }
+
+    #[tokio::test]
+    async fn read_cache_returns_cached_on_unchanged_and_subrange_and_misses_after_edit_disk_or_eviction(
+    ) {
+        use std::collections::BTreeSet;
+
+        let (host, journal, workspace) = project_file_host();
+        assert!(Arc::ptr_eq(
+            &host.file_slate_handle(),
+            &ToolHost::file_slate(&host).expect("RuntimeToolHost exposes file_slate"),
+        ));
+
+        let file = workspace.path().join("src.rs");
+        let lines = (1..=10)
+            .map(|n| format!("line-{n:02}-v1"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, &lines).unwrap();
+
+        let read_call = |id: &str, args: Value| ToolCall {
+            id: id.into(),
+            ..call("read", args)
+        };
+
+        // 1. Initial read: cache miss -> Succeeded, recorded in FileSlate.
+        let r1 = host
+            .execute(&read_call("read-1", serde_json::json!({"path": "src.rs"})))
+            .await;
+        assert_eq!(r1.status, ToolStatus::Succeeded, "{}", r1.text);
+        assert!(r1.executed);
+        assert!(r1.text.contains("line-01-v1"));
+        let r1_n: u64 = r1
+            .receipt_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("ev:"))
+            .and_then(|n| n.parse().ok())
+            .expect("first read receipt sequence");
+
+        // 2. Second identical read -> ToolStatus::Cached with durable action + effect_started + tool_result.
+        let r2 = host
+            .execute(&read_call("read-2", serde_json::json!({"path": "src.rs"})))
+            .await;
+        assert_eq!(r2.status, ToolStatus::Cached, "{}", r2.text);
+        assert!(!r2.executed);
+        assert_eq!(r2.meta["cached"], true);
+        assert_eq!(r2.meta["covered_by_receipt"], r1_n);
+        assert_eq!(r2.meta["path"], "src.rs");
+        assert_eq!(r2.meta["start_line"], 1);
+        assert_eq!(r2.meta["end_line"], 10);
+        assert_eq!(
+            r2.meta["coverage"],
+            format!("cached: lines 1-10 already held (ev:{r1_n})")
+        );
+        assert!(
+            r2.text.starts_with(&format!(
+                "[Cached in context: src.rs lines 1-10 unchanged since ev:{r1_n} (covered 1-10, sha256:"
+            )),
+            "{}",
+            r2.text
+        );
+        assert!(
+            r2.text.contains(
+                "Refer directly to that earlier read — do not re-read unless the file changes.]"
+            ),
+            "{}",
+            r2.text
+        );
+        assert_eq!(
+            kinds(&journal),
+            vec![
+                "action",
+                "effect_started",
+                "tool_result",
+                "action",
+                "effect_started",
+                "tool_result",
+            ]
+        );
+
+        // 3. Sub-range read (lines 3-5) -> ToolStatus::Cached covering 3-5.
+        let r3 = host
+            .execute(&read_call(
+                "read-3",
+                serde_json::json!({"path": "src.rs", "offset": 3, "limit": 3}),
+            ))
+            .await;
+        assert_eq!(r3.status, ToolStatus::Cached, "{}", r3.text);
+        assert!(!r3.executed);
+        assert_eq!(r3.meta["cached"], true);
+        assert_eq!(r3.meta["covered_by_receipt"], r1_n);
+        assert_eq!(r3.meta["start_line"], 3);
+        assert_eq!(r3.meta["end_line"], 5);
+        assert!(
+            r3.text.contains(&format!(
+                "src.rs lines 3-5 unchanged since ev:{r1_n} (covered 1-10, sha256:"
+            )),
+            "{}",
+            r3.text
+        );
+
+        // 4. Context eviction removes call_id "read-1" -> next read misses and serves fresh bytes.
+        let evicted = host
+            .file_slate_handle()
+            .lock()
+            .unwrap()
+            .evict_call_ids(&BTreeSet::from(["read-1".to_owned()]));
+        assert!(evicted >= 1, "evicting read-1 must drop its cached slice");
+        let r4 = host
+            .execute(&read_call(
+                "read-4",
+                serde_json::json!({"path": "src.rs", "offset": 3, "limit": 3}),
+            ))
+            .await;
+        assert_eq!(r4.status, ToolStatus::Succeeded, "{}", r4.text);
+        assert!(r4.executed);
+        assert!(r4.text.contains("line-03-v1"), "{}", r4.text);
+
+        // 5. External disk modification (same byte size) -> misses cache and serves v2.
+        let lines_v2 = (1..=10)
+            .map(|n| format!("line-{n:02}-v2"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file, &lines_v2).unwrap();
+        let r5 = host
+            .execute(&read_call(
+                "read-5",
+                serde_json::json!({"path": "src.rs", "offset": 3, "limit": 3}),
+            ))
+            .await;
+        assert_eq!(r5.status, ToolStatus::Succeeded, "{}", r5.text);
+        assert!(r5.executed);
+        assert!(r5.text.contains("line-03-v2"), "{}", r5.text);
+
+        // 6. Tool edit invalidates cache -> next read serves v3.
+        let edit = host
+            .execute(&ToolCall {
+                id: "edit-v3".into(),
+                ..call(
+                    "edit",
+                    serde_json::json!({
+                        "path": "src.rs",
+                        "old_str": "line-03-v2",
+                        "new_str": "line-03-v3",
+                    }),
+                )
+            })
+            .await;
+        assert_eq!(edit.status, ToolStatus::Succeeded, "{}", edit.text);
+        let r6 = host
+            .execute(&read_call(
+                "read-6",
+                serde_json::json!({"path": "src.rs", "offset": 3, "limit": 3}),
+            ))
+            .await;
+        assert_eq!(r6.status, ToolStatus::Succeeded, "{}", r6.text);
+        assert!(r6.executed);
+        assert!(r6.text.contains("line-03-v3"), "{}", r6.text);
     }
 }

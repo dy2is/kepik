@@ -1446,7 +1446,7 @@ async fn unchanged_inspections_advise_both_routes_without_blocking_or_rewriting_
         assert_eq!(results.len(), 8);
         assert!(results.iter().all(|r| matches!(
             r.get("status").and_then(Value::as_str),
-            Some("succeeded" | "slate")
+            Some("succeeded" | "slate" | "cached")
         )));
         assert!(!format!("{rows:?}").contains("identical list_dir"));
         assert_eq!(rows.iter().filter(|r| r.kind() == Some("user")).count(), 2);

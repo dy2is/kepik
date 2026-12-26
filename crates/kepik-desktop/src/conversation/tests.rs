@@ -1711,3 +1711,43 @@ fn unanswered_gates_clear_on_turn_end_and_turn_suspend() {
         }
     }
 }
+
+#[test]
+fn cached_and_slate_read_statuses_map_honestly() {
+    let read_status = |status: &str, executed: bool| {
+        let mut c = attached();
+        send(
+            &mut c,
+            "tool",
+            json!({"call_id":"r","tool":"read","arguments":{"path":"a.rs"}}),
+        );
+        send(
+            &mut c,
+            "result",
+            json!({"call_id":"r","tool":"read","status":status,"executed":executed,"text":"ok"}),
+        );
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!("missing activity");
+        };
+        item.status
+    };
+    assert_eq!(read_status("cached", false), Status::Cached);
+    assert_eq!(read_status("slate", false), Status::Succeeded);
+    assert_eq!(read_status("succeeded", true), Status::Succeeded);
+
+    let mut replay = attached();
+    replay.attach(&json!({
+        "session": {"session_id": "project"},
+        "replay": [
+            {"session":"project","event":"action","journal_n":1,"call_id":"r1","tool":"read","arguments":{"path":"a.rs"}},
+            {"session":"project","event":"tool_result","journal_n":2,"call_id":"r1","tool":"read","status":"slate","executed":false,"text":"body"},
+            {"session":"project","event":"action","journal_n":3,"call_id":"r2","tool":"read","arguments":{"path":"a.rs"}},
+            {"session":"project","event":"tool_result","journal_n":4,"call_id":"r2","tool":"read","status":"cached","executed":false,"text":"[Cached]"}
+        ]
+    }));
+    assert!(matches!(
+        &replay.rows[..],
+        [Row::Activity(first), Row::Activity(second)]
+            if first.status == Status::Succeeded && second.status == Status::Cached
+    ));
+}

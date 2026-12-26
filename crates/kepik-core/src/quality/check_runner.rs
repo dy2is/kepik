@@ -4,8 +4,10 @@ use crate::cancellation::TurnCancellation;
 use crate::memory::evidence::{collected_a_test, verification_receipt};
 use crate::quality::{ChangeSet, CheckReceipt, CompletionEvidenceVerdict};
 use crate::tools::{NetworkMode, ProcessSupervisor, SandboxConfig};
+use regex::Regex;
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Result of one engine-owned check attempt.
@@ -147,6 +149,40 @@ pub(crate) fn observed_collected_count(output: &str) -> Option<u64> {
     if !verification_receipt(output, None) {
         return None;
     }
+
+    static CTEST_PASS_RX: OnceLock<Regex> = OnceLock::new();
+    let ctest_rx = CTEST_PASS_RX.get_or_init(|| {
+        Regex::new(r"(?i)\b100%\s+tests\s+passed,\s*0\s+tests?\s+failed\s+out\s+of\s+([1-9]\d*)\b")
+            .expect("static ctest pass regex")
+    });
+    let mut ctest_total = 0_u64;
+    let mut saw_ctest = false;
+    for caps in ctest_rx.captures_iter(output) {
+        if let Some(count) = caps.get(1).and_then(|m| m.as_str().parse::<u64>().ok()) {
+            ctest_total = ctest_total.saturating_add(count);
+            saw_ctest = true;
+        }
+    }
+    if saw_ctest {
+        return Some(ctest_total);
+    }
+
+    static RSPEC_PASS_RX: OnceLock<Regex> = OnceLock::new();
+    let rspec_rx = RSPEC_PASS_RX.get_or_init(|| {
+        Regex::new(r"(?i)\b(\d+)\s+examples?,\s*0\s+failures?\b").expect("static rspec pass regex")
+    });
+    let mut rspec_total = 0_u64;
+    let mut saw_rspec = false;
+    for caps in rspec_rx.captures_iter(output) {
+        if let Some(count) = caps.get(1).and_then(|m| m.as_str().parse::<u64>().ok()) {
+            rspec_total = rspec_total.saturating_add(count);
+            saw_rspec = true;
+        }
+    }
+    if saw_rspec {
+        return Some(rspec_total);
+    }
+
     let words: Vec<&str> = output.split_whitespace().collect();
     let mut passed_total = 0_u64;
     let mut saw_passed = false;
@@ -199,5 +235,37 @@ mod tests {
         assert_eq!(observed_collected_count("All tests passed"), Some(1));
         assert_eq!(observed_collected_count("1 failed"), None);
         assert_eq!(observed_collected_count("random console line"), None);
+    }
+
+    #[test]
+    fn observed_collected_count_handles_ctest_and_rspec() {
+        assert_eq!(
+            observed_collected_count("100% tests passed, 0 tests failed out of 12"),
+            Some(12)
+        );
+        assert_eq!(
+            observed_collected_count("100% tests passed, 0 tests failed out of 0"),
+            Some(0)
+        );
+        assert_eq!(observed_collected_count("No tests were found!!!"), Some(0));
+        assert_eq!(
+            observed_collected_count("67% tests passed, 1 tests failed out of 3"),
+            None
+        );
+        assert_eq!(
+            observed_collected_count("50% tests passed, 2 tests failed out of 4"),
+            None
+        );
+
+        assert_eq!(observed_collected_count("5 examples, 0 failures"), Some(5));
+        assert_eq!(observed_collected_count("1 example, 0 failures"), Some(1));
+        assert_eq!(
+            observed_collected_count("10 examples, 0 failures, 2 pending"),
+            Some(10)
+        );
+        assert_eq!(observed_collected_count("0 examples, 0 failures"), Some(0));
+        assert_eq!(observed_collected_count("0 examples"), Some(0));
+        assert_eq!(observed_collected_count("3 examples, 1 failure"), None);
+        assert_eq!(observed_collected_count("3 examples, 2 failures"), None);
     }
 }

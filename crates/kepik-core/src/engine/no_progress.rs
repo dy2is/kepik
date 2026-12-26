@@ -29,12 +29,140 @@ pub(crate) const NEAR_TOLERANCE: u32 = 5;
 /// a file it edited. A command can legitimately be repeated after an edit.
 const EFFECTFUL: &[&str] = &["write", "edit", "exec", "py", "proc"];
 
+/// Normalize a path key for per-file read-coverage and redundant-read tracking.
+fn coverage_path_key(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(normalized) = crate::quality::craft::advisory_path(trimmed) {
+        return Some(normalized);
+    }
+    Some(trimmed.replace('\\', "/"))
+}
+
+fn uncovered_lines(intervals: &[(usize, usize)], start: usize, end: usize) -> usize {
+    if start == 0 || end < start {
+        return 0;
+    }
+    let total = end - start + 1;
+    let mut covered = 0usize;
+    for &(lo, hi) in intervals {
+        if hi < start {
+            continue;
+        }
+        if lo > end {
+            break;
+        }
+        let overlap_lo = lo.max(start);
+        let overlap_hi = hi.min(end);
+        if overlap_lo <= overlap_hi {
+            covered = covered.saturating_add(overlap_hi - overlap_lo + 1);
+        }
+    }
+    total.saturating_sub(covered)
+}
+
+fn merge_interval(intervals: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start == 0 || end < start {
+        return;
+    }
+    if intervals.len() >= 256 {
+        intervals.drain(..128);
+    }
+    let mut merged = Vec::with_capacity(intervals.len() + 1);
+    let mut new_lo = start;
+    let mut new_hi = end;
+    let mut inserted = false;
+    for &(lo, hi) in intervals.iter() {
+        if hi.saturating_add(1) < new_lo {
+            merged.push((lo, hi));
+        } else if new_hi.saturating_add(1) < lo {
+            if !inserted {
+                merged.push((new_lo, new_hi));
+                inserted = true;
+            }
+            merged.push((lo, hi));
+        } else {
+            new_lo = new_lo.min(lo);
+            new_hi = new_hi.max(hi);
+        }
+    }
+    if !inserted {
+        merged.push((new_lo, new_hi));
+    }
+    *intervals = merged;
+}
+
+fn read_line_range(
+    arguments: Option<&serde_json::Value>,
+    result: &ToolResult,
+) -> Option<(usize, usize)> {
+    if let (Some(start), Some(end)) = (
+        result
+            .meta
+            .get("start_line")
+            .and_then(serde_json::Value::as_u64),
+        result
+            .meta
+            .get("end_line")
+            .and_then(serde_json::Value::as_u64),
+    ) {
+        let start = start as usize;
+        let end = end as usize;
+        if start >= 1 && end >= start {
+            return Some((start, end));
+        }
+    }
+    if let Some((lo, hi, _total)) = crate::tools::fs::read_range(&result.text) {
+        if lo >= 1 && hi >= lo {
+            return Some((lo, hi));
+        }
+    }
+    let args = arguments?;
+    let has_offset = args.get("offset").and_then(serde_json::Value::as_u64);
+    let has_limit = args.get("limit").and_then(serde_json::Value::as_u64);
+    if has_offset.is_none() && has_limit.is_none() {
+        return None;
+    }
+    let start = has_offset.unwrap_or(1) as usize;
+    if start == 0 {
+        return None;
+    }
+    let limit = has_limit
+        .unwrap_or(crate::tools::FsTool::default_read_limit() as u64)
+        .clamp(1, crate::tools::FsTool::max_read_limit() as u64) as usize;
+    let end = start.saturating_add(limit - 1);
+    Some((start, end))
+}
+
+fn read_result_path(result: &ToolResult) -> Option<String> {
+    if let Some(path) = result
+        .meta
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .and_then(coverage_path_key)
+    {
+        return Some(path);
+    }
+    if crate::tools::fs::read_range(&result.text).is_some() {
+        return result
+            .text
+            .lines()
+            .next()
+            .and_then(|line| line.rsplit_once("  ("))
+            .and_then(|(header_path, _)| coverage_path_key(header_path));
+    }
+    None
+}
+
 /// Only enabled for an explicitly adaptive parent. Track independent evidence,
 /// not model prose, changing tool IDs, elapsed time or transport attempts.
 #[derive(Default)]
 pub(super) struct ProgressWindow {
     last_progress: u32,
     seen: BTreeSet<[u8; 32]>,
+    read_coverage: BTreeMap<String, Vec<(usize, usize)>>,
 }
 
 impl ProgressWindow {
@@ -61,6 +189,10 @@ impl ProgressWindow {
         arguments: &serde_json::Value,
         result: &ToolResult,
     ) {
+        // A cache hit serves zero new evidence.
+        if result.status == ToolStatus::Cached {
+            return;
+        }
         // Count only completed observations. Re-reading a changing log with
         // the same arguments or varying a command timeout is not fresh work.
         let path = arguments["path"].as_str().unwrap_or_default();
@@ -85,8 +217,42 @@ impl ProgressWindow {
             {
                 return;
             }
+            if result.name == "read" {
+                let effective_path = result
+                    .meta
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(path);
+                if let (Some(path_key), Some((start, end))) = (
+                    coverage_path_key(effective_path),
+                    read_line_range(Some(arguments), result),
+                ) {
+                    if self.read_coverage.len() < 256 || self.read_coverage.contains_key(&path_key)
+                    {
+                        let total_lines = end - start + 1;
+                        let intervals = self.read_coverage.entry(path_key).or_default();
+                        let new_lines = uncovered_lines(intervals, start, end);
+                        merge_interval(intervals, start, end);
+                        if total_lines >= 5 && new_lines.saturating_mul(5) < total_lines {
+                            return;
+                        }
+                    }
+                }
+            }
             evidence(&result.text)
         } else if NoProgress::published(result) {
+            if let Some(key) = coverage_path_key(path) {
+                self.read_coverage.remove(&key);
+            }
+            if let Some(key) = result
+                .meta
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .and_then(coverage_path_key)
+            {
+                self.read_coverage.remove(&key);
+            }
             let Some(hash) = result.meta["content_sha256"]
                 .as_str()
                 .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -101,11 +267,14 @@ impl ProgressWindow {
             && result.meta["timed_out"] != true
             && result.meta["cancelled"] != true
         {
+            let verified = kepik_types::command::FileChecks::from_meta(&result.meta)
+                == kepik_types::command::FileChecks::Confirmed;
+            if verified {
+                self.read_coverage.clear();
+            }
             let Some(cmd) = arguments["cmd"].as_str() else {
                 return;
             };
-            let verified = kepik_types::command::FileChecks::from_meta(&result.meta)
-                == kepik_types::command::FileChecks::Confirmed;
             let test = result.meta["exit_code"].as_i64().is_some()
                 && is_test_cmd(cmd)
                 && is_direct_test_command(cmd)
@@ -189,6 +358,9 @@ pub(crate) struct NoProgress {
     commands: BTreeMap<String, CommandAttempts>,
     replanned: bool,
     inspections: BTreeMap<String, Inspection>,
+    read_coverage: BTreeMap<String, Vec<(usize, usize)>>,
+    redundant_reads: BTreeMap<String, usize>,
+    redundant_read_batch: BTreeMap<String, u32>,
     command_history: BTreeMap<[u8; 32], Frequency>,
     mutations: BTreeMap<String, MutationHistory>,
     batch: u32,
@@ -320,9 +492,22 @@ impl NoProgress {
             }
         }
         self.record_inspection(fingerprint, result);
+        self.record_redundant_read(result);
     }
 
     fn record_inspection(&mut self, fingerprint: &str, result: &ToolResult) {
+        if result.name == "read" && result.status == ToolStatus::Cached {
+            // Preserve a pre-resume inspection link so resuming onto an
+            // unchanged cached file still reports the pre-resume receipt.
+            if let Some(item) = self
+                .inspections
+                .get_mut(fingerprint)
+                .filter(|item| item.prior_receipt.is_some())
+            {
+                item.frequency.record(self.batch);
+            }
+            return;
+        }
         let Some(tool) = inspection_tool(result) else {
             self.inspections.remove(fingerprint);
             return;
@@ -343,6 +528,49 @@ impl NoProgress {
             item.frequency = Frequency::default();
         }
         item.frequency.record(self.batch);
+    }
+
+    fn record_redundant_read(&mut self, result: &ToolResult) {
+        if result.name != "read" || result.meta["idempotent_replay"] == true {
+            return;
+        }
+        if result.status == ToolStatus::Cached {
+            let path_key = read_result_path(result).unwrap_or_else(|| "this file".to_owned());
+            self.bump_redundant_read(path_key);
+            return;
+        }
+        if inspection_tool(result) != Some("read") {
+            return;
+        }
+        let Some(path_key) = read_result_path(result) else {
+            return;
+        };
+        let Some((start, end)) = read_line_range(None, result) else {
+            return;
+        };
+        if self.read_coverage.len() >= 128 && !self.read_coverage.contains_key(&path_key) {
+            return;
+        }
+        let total_lines = end - start + 1;
+        let intervals = self.read_coverage.entry(path_key.clone()).or_default();
+        let new_lines = uncovered_lines(intervals, start, end);
+        merge_interval(intervals, start, end);
+        if total_lines >= 5 && new_lines.saturating_mul(5) < total_lines {
+            self.bump_redundant_read(path_key);
+        }
+    }
+
+    fn bump_redundant_read(&mut self, path_key: String) {
+        if self.redundant_reads.len() >= 128 && !self.redundant_reads.contains_key(&path_key) {
+            return;
+        }
+        if self.redundant_read_batch.get(&path_key) == Some(&self.batch) {
+            return;
+        }
+        self.redundant_read_batch
+            .insert(path_key.clone(), self.batch);
+        let count = self.redundant_reads.entry(path_key).or_default();
+        *count = count.saturating_add(1);
     }
 
     /// The same command may legitimately run after an edit or with another
@@ -380,6 +608,21 @@ impl NoProgress {
 
     pub(crate) fn record_publication(&mut self, path: &str, result: &ToolResult) {
         if Self::published(result) {
+            if let Some(key) = coverage_path_key(path) {
+                self.read_coverage.remove(&key);
+                self.redundant_reads.remove(&key);
+                self.redundant_read_batch.remove(&key);
+            }
+            if let Some(key) = result
+                .meta
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .and_then(coverage_path_key)
+            {
+                self.read_coverage.remove(&key);
+                self.redundant_reads.remove(&key);
+                self.redundant_read_batch.remove(&key);
+            }
             let hash = result.meta["content_sha256"]
                 .as_str()
                 .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -392,6 +635,9 @@ impl NoProgress {
         let Some(path) = crate::quality::craft::advisory_path(path) else {
             return;
         };
+        self.read_coverage.remove(&path);
+        self.redundant_reads.remove(&path);
+        self.redundant_read_batch.remove(&path);
         // Bound both retained state and the scan at the end of each batch.
         if self.mutations.len() >= 128 && !self.mutations.contains_key(&path) {
             return;
@@ -617,6 +863,9 @@ impl NoProgress {
 
     fn reset_command_advice(&mut self) {
         self.inspections.clear();
+        self.read_coverage.clear();
+        self.redundant_reads.clear();
+        self.redundant_read_batch.clear();
         self.command_batches = 0;
         self.command_seen = false;
     }
@@ -636,6 +885,9 @@ impl NoProgress {
                 .retain(|_, item| item.frequency.last_batch >= recent);
             self.command_history
                 .retain(|_, item| item.last_batch >= recent);
+            self.redundant_read_batch.retain(|_, last| *last >= recent);
+            self.redundant_reads
+                .retain(|path, _| self.redundant_read_batch.contains_key(path));
         }
         let repeated = self
             .inspections
@@ -660,6 +912,16 @@ impl NoProgress {
                     || (freq.last_batch == self.batch && freq.count >= 2 && history.reversed())
             })
             .max_by_key(|(_, history)| history.edits_since_check.count);
+        let redundant = self
+            .redundant_reads
+            .iter()
+            .filter(|(path, count)| {
+                **count >= 2
+                    && (**count).is_multiple_of(2)
+                    && self.redundant_read_batch.get(*path) == Some(&self.batch)
+            })
+            .max_by_key(|(_, count)| **count)
+            .map(|(path, count)| (path.clone(), *count));
         self.batch = self.batch.saturating_add(1);
         let mut hint = String::new();
         if let Some(item) = repeated {
@@ -727,6 +989,13 @@ impl NoProgress {
                 hint.push(' ');
             }
             hint.push_str("Consecutive batches failed or were refused. Stop stacking workarounds or speculative patches: inspect primary evidence (files, logs, or docs/web via MCP if available) to diagnose the root cause, verify partial effects, and change strategy. Respect permission limits; if no supported path remains, report the blocker.");
+        }
+        if let Some((path, count)) = redundant.filter(|_| hint.is_empty()) {
+            let display = crate::quality::craft::advisory_path(&path)
+                .unwrap_or_else(|| "this file".to_owned());
+            hint = format!(
+                "Redundant inspection: you already hold {display} in context ({count} repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
+            );
         }
         (!hint.is_empty()).then_some(hint)
     }
@@ -1505,5 +1774,161 @@ mod tests {
         assert!(tracker.take_replan_hint(&first).is_some());
         let second = tracker.observe("exec", "second").unwrap();
         assert!(tracker.take_replan_hint(&second).is_none());
+    }
+
+    #[test]
+    fn progress_window_ignores_cached_and_shifted_offset_reads_but_advances_on_new_ranges() {
+        let mut window = ProgressWindow::default();
+
+        // First slice 4056..=4135 (80 lines): genuinely new -> advances last_progress to 1.
+        window.observe(
+            0,
+            "fp-4056",
+            &json!({"path": "src/engine.rs", "offset": 4056, "limit": 80}),
+            &observation("read", "slice 4056-4135"),
+        );
+        assert_eq!(window.last_progress(), 1);
+
+        // Cached hit -> zero new evidence -> must NOT advance last_progress.
+        let mut cached = observation("read", "[Cached in context: src/engine.rs ...]");
+        cached.status = ToolStatus::Cached;
+        cached.executed = false;
+        cached.meta =
+            json!({"cached": true, "path": "src/engine.rs", "start_line": 4056, "end_line": 4135});
+        window.observe(
+            1,
+            "fp-cached",
+            &json!({"path": "src/engine.rs", "offset": 4056, "limit": 80}),
+            &cached,
+        );
+        assert_eq!(window.last_progress(), 1);
+
+        // Shifted offset 4055..=4134 (79/80 already covered, >80% overlap) -> must NOT advance.
+        window.observe(
+            2,
+            "fp-4055",
+            &json!({"path": "src/engine.rs", "offset": 4055, "limit": 80}),
+            &observation("read", "slice 4055-4134"),
+        );
+        assert_eq!(window.last_progress(), 1);
+
+        // New range 1295..=1354 (60 lines): genuinely new -> advances to 4.
+        window.observe(
+            3,
+            "fp-1295",
+            &json!({"path": "src/engine.rs", "offset": 1295, "limit": 60}),
+            &observation("read", "slice 1295-1354"),
+        );
+        assert_eq!(window.last_progress(), 4);
+
+        // Shifted range 1290..=1359 (60/70 already covered, >85% overlap) -> must NOT advance.
+        window.observe(
+            4,
+            "fp-1290",
+            &json!({"path": "src/engine.rs", "offset": 1290, "limit": 70}),
+            &observation("read", "slice 1290-1359"),
+        );
+        assert_eq!(window.last_progress(), 4);
+
+        // Paging forward 1..=100 then 101..=200 -> both advance normally.
+        window.observe(
+            5,
+            "fp-page-1",
+            &json!({"path": "src/engine.rs", "offset": 1, "limit": 100}),
+            &observation("read", "slice 1-100"),
+        );
+        assert_eq!(window.last_progress(), 6);
+        window.observe(
+            6,
+            "fp-page-2",
+            &json!({"path": "src/engine.rs", "offset": 101, "limit": 100}),
+            &observation("read", "slice 101-200"),
+        );
+        assert_eq!(window.last_progress(), 7);
+
+        // Published edit resets coverage for that path so re-reading after edit counts again.
+        let mut edit = observation("edit", "edited src/engine.rs");
+        edit.meta = json!({"content_sha256": "c".repeat(64)});
+        window.observe(7, "fp-edit", &json!({"path": "src/engine.rs"}), &edit);
+        assert_eq!(window.last_progress(), 8);
+        window.observe(
+            8,
+            "fp-post-edit-page",
+            &json!({"path": "src/engine.rs", "offset": 1, "limit": 100}),
+            &observation("read", "post-edit slice 1-100"),
+        );
+        assert_eq!(window.last_progress(), 9);
+    }
+
+    #[test]
+    fn no_progress_emits_redundant_inspection_advice_on_cached_and_shifted_reads() {
+        let mut tracker = NoProgress::new();
+        let make_cached = |path: &str, start: usize, end: usize| {
+            let mut res = observation("read", "[Cached in context]");
+            res.status = ToolStatus::Cached;
+            res.executed = false;
+            res.meta = json!({
+                "cached": true,
+                "path": path,
+                "start_line": start,
+                "end_line": end,
+            });
+            res
+        };
+
+        // Cached read 1 -> count = 1, no advice yet.
+        tracker.after_result("fp-c1", &make_cached("src/lib.rs", 1, 80));
+        assert!(tracker.finish_batch(true).is_none());
+
+        // Cached read 2 -> count = 2, fires advisory.
+        tracker.after_result("fp-c2", &make_cached("src/lib.rs", 1, 80));
+        let hint = tracker
+            .finish_batch(true)
+            .expect("second redundant cached read must advise");
+        assert_eq!(
+            hint,
+            "Redundant inspection: you already hold src/lib.rs in context (2 repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
+        );
+
+        // Unrelated batch without redundant read -> must not repeat advice.
+        tracker.after_result("fp-other", &observation("list_dir", "dir listing"));
+        assert!(tracker.finish_batch(true).is_none());
+
+        // Cached read 3 -> odd count, silent; cached read 4 -> fires at count = 4.
+        tracker.after_result("fp-c3", &make_cached("src/lib.rs", 1, 80));
+        assert!(tracker.finish_batch(true).is_none());
+        tracker.after_result("fp-c4", &make_cached("src/lib.rs", 1, 80));
+        let hint4 = tracker
+            .finish_batch(true)
+            .expect("fourth redundant cached read must advise");
+        assert!(
+            hint4.contains("(4 repeated reads without edits)"),
+            "{hint4}"
+        );
+
+        // Edit resets redundant read counter and coverage for that path.
+        let edit = observation("edit", "edited");
+        tracker.record_publication("src/lib.rs", &edit);
+        tracker.after_result("fp-edit", &edit);
+        assert!(tracker.finish_batch(true).is_none());
+
+        // Shifted-offset reads on src/engine.rs: 4056..4135 (fresh) -> 4055..4134 (redundant #1) -> 4054..4133 (redundant #2 -> fires!).
+        let make_read = |path: &str, start: usize, end: usize, body: &str| {
+            let mut res = observation("read", body);
+            res.meta = json!({"path": path, "start_line": start, "end_line": end});
+            res
+        };
+        tracker.after_result("fp-s0", &make_read("src/engine.rs", 4056, 4135, "s0"));
+        assert!(tracker.finish_batch(true).is_none());
+        tracker.after_result("fp-s1", &make_read("src/engine.rs", 4055, 4134, "s1"));
+        assert!(tracker.finish_batch(true).is_none());
+        tracker.after_result("fp-s2", &make_read("src/engine.rs", 4054, 4133, "s2"));
+        let shifted_hint = tracker
+            .finish_batch(true)
+            .expect("second shifted-offset redundant read must advise");
+        assert_eq!(
+            shifted_hint,
+            "Redundant inspection: you already hold src/engine.rs in context (2 repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
+        );
     }
 }

@@ -180,7 +180,7 @@
 //!     `_chars_per_token` falls back to 3.0. Defensive only:
 //!     `resolve_chars_per_token` sanitizes first, so `assemble` cannot reach it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -844,7 +844,7 @@ pub struct MetricsEventProposal {
 }
 
 /// The micro-compact telemetry carried in `ContextStats.pressure`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct MicroCompactStats {
     pub cleared: usize,
     pub cleared_chars: u64,
@@ -892,6 +892,12 @@ pub struct MicroCompactStats {
     /// (only possible on the emergency over-window path; observable
     /// derogation, never silent).
     pub physical_evicted_protected: usize,
+    /// Tool `call_id`s whose full result body is no longer intact in the final
+    /// assembled projection (evicted by economic/physical micro-compact,
+    /// repetition compaction, retention spill, degradation, or folded
+    /// episodes). Skipped during JSON serialization to preserve wire format.
+    #[serde(skip)]
+    pub evicted_call_ids: BTreeSet<String>,
 }
 
 /// The full F4d pressure report. Telemetry/fold entries are PROPOSALS; the pure
@@ -1025,6 +1031,14 @@ pub struct ContextStats {
     pub subagents: SubagentStats,
     /// S10 mission-packet telemetry (a mirror of `MissionRender` + seat).
     pub mission: MissionStats,
+}
+
+impl ContextStats {
+    /// Tool `call_id`s whose full result body is no longer intact in the final
+    /// assembled projection (sync source for `FileSlate::evict_call_ids`).
+    pub fn evicted_call_ids(&self) -> &BTreeSet<String> {
+        &self.pressure.micro_compact.evicted_call_ids
+    }
 }
 
 /// Serializable mission-packet telemetry (S10, mission-packet.md §2.5).
@@ -1311,19 +1325,40 @@ pub fn recovered_protected_ids(events: &[Value]) -> std::collections::HashSet<St
     protected
 }
 
+/// Retention priority buckets within the floating economic reserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkingResultTier {
+    /// Failed tool results reserve up to half of the floating budget.
+    Failure,
+    /// Non-failed `read` results from the active turn take priority over older
+    /// turns and `exec` dumps within the remaining reserve.
+    CurrentTurnRead,
+    /// All other eligible results (older-turn reads, `exec` dumps, etc.).
+    Other,
+}
+
 /// Keep whole receipts in their original tool messages. When mandatory
 /// history already fills the economic target, reducing to the low watermark
 /// can otherwise leave no room at all for results outside the last exchange.
 /// Spend at most half the hysteresis band, reserving half of that for errors.
-/// Unused error space flows to the most recent other receipts.
+/// Unused error space flows first to recent current-turn `read` receipts and
+/// then to the most recent other receipts.
 fn retain_working_results(
     view: &[PressureMessage],
     protected: &mut std::collections::HashSet<String>,
     mut remaining: usize,
-    eligible: impl Fn(&str) -> Option<bool>,
+    eligible: impl Fn(&str) -> Option<WorkingResultTier>,
 ) {
-    for failures_first in [true, false] {
-        let floor = if failures_first { remaining / 2 } else { 0 };
+    for tier in [
+        WorkingResultTier::Failure,
+        WorkingResultTier::CurrentTurnRead,
+        WorkingResultTier::Other,
+    ] {
+        let floor = if tier == WorkingResultTier::Failure {
+            remaining / 2
+        } else {
+            0
+        };
         for slot in view.iter().rev() {
             if remaining <= floor + pager::MICRO_COMPACT_MIN_CHARS {
                 break;
@@ -1336,7 +1371,7 @@ fn retain_working_results(
                 || message.role != "tool"
                 || message.media.is_some()
                 || protected.contains(id)
-                || eligible(id) != Some(failures_first)
+                || eligible(id) != Some(tier)
                 || pager::body_structurally_unclearable(
                     &message.text,
                     pager::MICRO_COMPACT_MIN_CHARS,
@@ -5590,25 +5625,45 @@ impl ContextAssembler {
                 let mut call_by_n: std::collections::HashMap<i64, String> =
                     std::collections::HashMap::new();
                 let mut failed = std::collections::HashSet::new();
+                let mut read_calls: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut last_turn_start_n: Option<i64> = None;
+                let mut last_user_n: Option<i64> = None;
                 for event in events {
-                    let kind = event.get("kind").and_then(Value::as_str);
-                    if matches!(kind, Some("action" | "tool_result")) {
-                        if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
-                            present_ids.insert(call_id.to_owned());
-                            if kind == Some("action") {
-                                if let Some(n) = event.get("n").and_then(Value::as_i64) {
-                                    action_n_by_call.insert(call_id.to_owned(), n);
-                                    call_by_n.insert(n, call_id.to_owned());
-                                }
-                            } else if let Some(n) = event.get("n").and_then(Value::as_i64) {
-                                if tool_result_failed(event) {
-                                    failed.insert(call_id);
-                                }
-                                result_n_by_call.insert(call_id.to_owned(), n);
+                    match event.get("kind").and_then(Value::as_str) {
+                        Some("turn_start") => {
+                            if let Some(n) = event.get("n").and_then(Value::as_i64) {
+                                last_turn_start_n = Some(n);
                             }
                         }
+                        Some("user") => {
+                            if let Some(n) = event.get("n").and_then(Value::as_i64) {
+                                last_user_n = Some(n);
+                            }
+                        }
+                        kind @ Some("action" | "tool_result") => {
+                            if let Some(call_id) = event.get("call_id").and_then(Value::as_str) {
+                                present_ids.insert(call_id.to_owned());
+                                if result_tool_name(event).and_then(Value::as_str) == Some("read") {
+                                    read_calls.insert(call_id.to_owned());
+                                }
+                                if kind == Some("action") {
+                                    if let Some(n) = event.get("n").and_then(Value::as_i64) {
+                                        action_n_by_call.insert(call_id.to_owned(), n);
+                                        call_by_n.insert(n, call_id.to_owned());
+                                    }
+                                } else if let Some(n) = event.get("n").and_then(Value::as_i64) {
+                                    if tool_result_failed(event) {
+                                        failed.insert(call_id);
+                                    }
+                                    result_n_by_call.insert(call_id.to_owned(), n);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                let active_turn_start_n = last_turn_start_n.or(last_user_n).unwrap_or(0);
                 let age_n = |id: &str| {
                     action_n_by_call
                         .get(id)
@@ -5685,9 +5740,15 @@ impl ContextAssembler {
                             &mut economic_protected_ids,
                             (reserve as f64 * chars_per_token) as usize,
                             |id| {
-                                age_n(id)
-                                    .filter(|n| **n < protect_n)
-                                    .map(|_| failed.contains(id))
+                                age_n(id).filter(|n| **n < protect_n).map(|n| {
+                                    if failed.contains(id) {
+                                        WorkingResultTier::Failure
+                                    } else if *n >= active_turn_start_n && read_calls.contains(id) {
+                                        WorkingResultTier::CurrentTurnRead
+                                    } else {
+                                        WorkingResultTier::Other
+                                    }
+                                })
                             },
                         );
                     }
@@ -6368,6 +6429,58 @@ impl ContextAssembler {
                 rebuilt.set_active_instruction(active);
             }
             projection = rebuilt;
+        }
+
+        // Collect every tool `call_id` whose full result body is no longer
+        // intact in the final assembled view (cleared by economic/physical
+        // micro-compact, repetition compaction, retention spill, degradation
+        // shrinking/dropping, or folded episodes). `ContextPipeline` syncs
+        // this exact set into `FileSlate::evict_call_ids`.
+        {
+            let mut final_tool_texts: HashMap<&str, Vec<&str>> = HashMap::new();
+            for slot in &final_view {
+                if slot.origin == PressureOrigin::History && slot.message.role == "tool" {
+                    if let Some(cid) = slot
+                        .message
+                        .tool_call_id
+                        .as_deref()
+                        .filter(|id| !id.is_empty())
+                    {
+                        final_tool_texts
+                            .entry(cid)
+                            .or_default()
+                            .push(slot.message.text.as_str());
+                    }
+                }
+            }
+            for event in events {
+                if event.get("kind").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(call_id) = event
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let body = pager::text_of(event);
+                let intact = final_tool_texts.get(call_id).is_some_and(|texts| {
+                    texts.iter().any(|rendered| {
+                        *rendered == body
+                            || (!body.is_empty()
+                                && rendered
+                                    .strip_prefix(body)
+                                    .is_some_and(|suffix| suffix.starts_with("\n[")))
+                    })
+                });
+                if !intact {
+                    pressure_stats
+                        .micro_compact
+                        .evicted_call_ids
+                        .insert(call_id.to_owned());
+                }
+            }
         }
 
         // ---- h130: the SINGLE authoritative post-degradation observation ---
@@ -22401,6 +22514,237 @@ mod tests {
             .map(|m| m.tool_call_id.as_deref())
             .collect();
         assert_eq!(paired, vec![Some("call_1")]);
+    }
+
+    #[test]
+    fn evicted_call_ids_tracks_cleared_reads_and_excludes_intact_reads() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+
+        // Economic eviction + folded episode: folded and economically cleared
+        // read calls appear in `evicted_call_ids`; intact recent reads do not.
+        let mut events = vec![
+            json!({"n": 0, "kind": "objective", "text": "inspect workspace files"}),
+            json!({"n": 1, "kind": "assistant", "text": "folded read", "tool_calls": [{"id": "r_folded", "name": "read", "arguments": {"path": "old.rs"}}]}),
+            json!({"n": 2, "kind": "action", "call_id": "r_folded", "name": "read", "arguments": {"path": "old.rs"}}),
+            json!({"n": 3, "kind": "tool_result", "call_id": "r_folded", "name": "read", "status": "succeeded", "text": "old.rs  (1 lines, showing 1-1)\n    1\told"}),
+            json!({"n": 4, "kind": "episode", "start": 0, "end": 4, "text": "early inspection"}),
+        ];
+        let mut n = 5_u64;
+        for i in 0..8_u64 {
+            let id = format!("r{i}");
+            // Large older reads (`r0..r3`) and compact surviving reads
+            // (`r4..r7`) ensure both the economic pass and the G8-gated
+            // physical micro-compact pass commit clearances cleanly.
+            let body = if i < 4 {
+                format!(
+                    "f{i}.rs  (1 lines, showing 1-1)\n    1\t{}{}",
+                    (b'a' + i as u8) as char,
+                    "x".repeat(3800)
+                )
+            } else {
+                format!("f{i}.rs  (1 lines, showing 1-1)\n    1\trecent-{i}")
+            };
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("read {i}"), "tool_calls": [{"id": id, "name": "read", "arguments": {"path": format!("f{i}.rs")}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": id, "name": "read", "arguments": {"path": format!("f{i}.rs")}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": id, "name": "read", "status": "succeeded", "text": body}));
+            n += 1;
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let mut econ_settings = local_settings("t1");
+        econ_settings.tool_budget = Some(1_000_000);
+        econ_settings.pressure = PressureSettings {
+            micro_compact_fraction: 0.0,
+            target_input_tokens: Some(4096),
+            ..PressureSettings::default()
+        };
+        let scratch = MemoryScratch::new();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &scratch,
+                staged: None,
+                profile: &profile(),
+                settings: &econ_settings,
+            })
+            .unwrap();
+        let evicted = stats.evicted_call_ids();
+        assert!(
+            evicted.contains("r_folded"),
+            "folded episode read must be reported as evicted: {evicted:?}"
+        );
+        assert!(
+            evicted.contains("r0") && evicted.contains("r1"),
+            "economically cleared old reads must be reported as evicted: {evicted:?}"
+        );
+        assert!(
+            !evicted.contains("r7"),
+            "surviving intact read must not be reported as evicted: {evicted:?}"
+        );
+        assert!(
+            projection
+                .messages()
+                .iter()
+                .any(|m| m.tool_call_id.as_deref() == Some("r7")
+                    && !m.text.contains(pager::MARK_CLEARED)),
+            "r7 body survives intact in assembled projection"
+        );
+
+        // Physical micro-compact path (economic disabled): physically cleared
+        // reads appear in `evicted_call_ids` and intact recent reads do not.
+        let mut phys_settings = local_settings("t2");
+        phys_settings.tool_budget = Some(1_000_000);
+        phys_settings.pressure = PressureSettings {
+            micro_compact_fraction: 0.2,
+            target_input_tokens: None,
+            ..PressureSettings::default()
+        };
+        let phys_profile = ModelProfile {
+            window: 18_432,
+            default_max_output: 1024,
+            chars_per_token: Some(3.0),
+            model: "",
+        };
+        let (_, phys_stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &MemoryScratch::new(),
+                staged: None,
+                profile: &phys_profile,
+                settings: &phys_settings,
+            })
+            .unwrap();
+        assert!(
+            phys_stats.pressure.micro_compact.cleared > 0,
+            "physical micro-compact must run in this arm"
+        );
+        let phys_evicted = phys_stats.evicted_call_ids();
+        assert!(
+            phys_evicted.contains("r_folded") && phys_evicted.contains("r0"),
+            "physically cleared and folded reads must be evicted: {phys_evicted:?}"
+        );
+        assert!(
+            !phys_evicted.contains("r7"),
+            "surviving intact read must not be evicted under physical pass: {phys_evicted:?}"
+        );
+    }
+
+    #[test]
+    fn retain_working_results_prioritizes_current_turn_reads_over_exec_dumps() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let memory = seed_store(&home, &cwd, &[], &[]);
+
+        // Build a two-turn journal whose mandatory history floats `high` above
+        // `effective_target`, activating `retain_working_results` with a small
+        // reserve that fits the current-turn `read` but not the newer `exec`
+        // dump. Current-turn `read` must survive ahead of the `exec` dump.
+        let mut events = vec![
+            json!({"n": 0, "kind": "turn_start", "turn_id": "t1"}),
+            json!({"n": 1, "kind": "user", "turn_id": "t1", "text": "audit project"}),
+        ];
+        let mut n = 2_u64;
+        // Turn 1: older exec dumps plus bulky assistant text to build
+        // incompressible mandatory history.
+        for i in 0..30_u64 {
+            let id = format!("old-exec-{i}");
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("turn1 step {i} {}", "a".repeat(1200)), "tool_calls": [{"id": id, "name": "exec", "arguments": {"cmd": "check"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": id, "name": "exec", "arguments": {"cmd": "check"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": id, "name": "exec", "status": "succeeded", "text": format!("old-exec-{i} {}", "e".repeat(900))}));
+            n += 1;
+        }
+        // Turn 2: a current-turn `read` followed by a newer current-turn `exec`
+        // dump, then 7 more exchanges so both fall below `protect_n`.
+        events.push(json!({"n": n, "kind": "turn_start", "turn_id": "t2"}));
+        n += 1;
+        events.push(json!({"n": n, "kind": "user", "turn_id": "t2", "text": "fix lib.rs"}));
+        n += 1;
+        events.push(json!({"n": n, "kind": "assistant", "text": "read lib.rs", "tool_calls": [{"id": "cur-read", "name": "read", "arguments": {"path": "lib.rs"}}]}));
+        n += 1;
+        events.push(json!({"n": n, "kind": "action", "call_id": "cur-read", "name": "read", "arguments": {"path": "lib.rs"}}));
+        n += 1;
+        events.push(json!({"n": n, "kind": "tool_result", "call_id": "cur-read", "name": "read", "status": "succeeded", "text": format!("lib.rs  (1 lines, showing 1-1)\n    1\tCUR_READ_MARKER {}", "r".repeat(900))}));
+        n += 1;
+        // Newer oversized exec dump in the same turn that would exhaust the
+        // reserve if evaluated ahead of current-turn reads.
+        events.push(json!({"n": n, "kind": "assistant", "text": "run noisy cmd", "tool_calls": [{"id": "cur-exec", "name": "exec", "arguments": {"cmd": "dump"}}]}));
+        n += 1;
+        events.push(json!({"n": n, "kind": "action", "call_id": "cur-exec", "name": "exec", "arguments": {"cmd": "dump"}}));
+        n += 1;
+        events.push(json!({"n": n, "kind": "tool_result", "call_id": "cur-exec", "name": "exec", "status": "succeeded", "text": format!("CUR_EXEC_DUMP {}", "d".repeat(3800))}));
+        n += 1;
+        for i in 0..7_u64 {
+            let id = format!("tail-{i}");
+            events.push(json!({"n": n, "kind": "assistant", "text": format!("tail {i} {}", "a".repeat(1200)), "tool_calls": [{"id": id, "name": "exec", "arguments": {"cmd": "ok"}}]}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "action", "call_id": id, "name": "exec", "arguments": {"cmd": "ok"}}));
+            n += 1;
+            events.push(json!({"n": n, "kind": "tool_result", "call_id": id, "name": "exec", "status": "succeeded", "text": "ok"}));
+            n += 1;
+        }
+        let task = TaskProjection::reduce(&native_events(&events)).unwrap();
+        let mut settings = local_settings("t2");
+        settings.tool_budget = Some(1_000_000);
+        settings.pressure = PressureSettings {
+            micro_compact_fraction: 0.0,
+            target_input_tokens: Some(4096),
+            ..PressureSettings::default()
+        };
+        let (projection, stats) = ContextAssembler::new()
+            .assemble(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &MemoryScratch::new(),
+                staged: None,
+                profile: &ModelProfile {
+                    window: 1_000_000,
+                    ..profile()
+                },
+                settings: &settings,
+            })
+            .unwrap();
+        assert!(
+            stats.pressure.micro_compact.economic_high_tokens > 4096,
+            "floating reserve band must be active: high={}",
+            stats.pressure.micro_compact.economic_high_tokens
+        );
+        assert!(
+            !stats.evicted_call_ids().contains("cur-read"),
+            "current-turn read must survive inside floating reserve: {:?}",
+            stats.evicted_call_ids()
+        );
+        assert!(
+            stats.evicted_call_ids().contains("cur-exec"),
+            "oversized exec dump must yield to current-turn read: {:?}",
+            stats.evicted_call_ids()
+        );
+        assert!(
+            projection
+                .messages()
+                .iter()
+                .any(|m| m.tool_call_id.as_deref() == Some("cur-read")
+                    && m.text.contains("CUR_READ_MARKER")),
+            "current-turn read body stays intact in projection"
+        );
     }
 
     #[test]
