@@ -35,11 +35,26 @@ const MAX_DESCRIPTION_CHARS: usize = 160;
 const MAX_COMPACT_SCHEMA_BYTES: usize = 2048;
 const MAX_LIST_PAGES: usize = 8;
 const MAX_CACHED_TOOLS_PER_SERVER: usize = 500;
-const MAX_OTHER_NAMES_PER_SERVER: usize = 12;
-const MAX_OTHER_NAMES_BYTES: usize = 1024;
-const DEFAULT_CALL_TIMEOUT_SECS: u64 = 30;
-const LONG_CALL_TIMEOUT_SECS: u64 = 60;
+pub(crate) const MAX_OTHER_NAMES_PER_SERVER: usize = 12;
+pub(crate) const MAX_OTHER_NAMES_BYTES: usize = 1024;
+pub const MIN_MCP_TIMEOUT_SECS: u64 = 1;
+pub const MAX_MCP_CALL_TIMEOUT_SECS: u64 = 900;
+pub const MAX_MCP_STARTUP_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_CALL_TIMEOUT_SECS: u64 = 60;
+const LONG_CALL_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_STARTUP_TIMEOUT_SECS: u64 = 30;
+const MAX_STREAM_WALL_TIMEOUT_SECS: u64 = 1800;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Clamp an optional per-server tool call timeout to the supported bounds.
+pub fn clamp_call_timeout(secs: Option<u64>) -> Option<u64> {
+    secs.map(|s| s.clamp(MIN_MCP_TIMEOUT_SECS, MAX_MCP_CALL_TIMEOUT_SECS))
+}
+
+/// Clamp an optional per-server startup/handshake timeout to the supported bounds.
+pub fn clamp_startup_timeout(secs: Option<u64>) -> Option<u64> {
+    secs.map(|s| s.clamp(MIN_MCP_TIMEOUT_SECS, MAX_MCP_STARTUP_TIMEOUT_SECS))
+}
 
 /// Top-level `<KEPIK_HOME>/mcp.json` schema.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +99,17 @@ pub struct McpServerConfig {
     /// planner still bounds by the operator's configured ceiling.
     #[serde(default)]
     pub network: bool,
+    /// Optional per-server tool call timeout in seconds (clamped to `1..=900`).
+    #[serde(
+        rename = "timeoutSeconds",
+        alias = "toolTimeoutSec",
+        alias = "timeout",
+        default
+    )]
+    pub timeout_seconds: Option<u64>,
+    /// Optional per-server startup/handshake timeout in seconds (clamped to `1..=60`).
+    #[serde(rename = "startupTimeoutSeconds", alias = "startupTimeoutSec", default)]
+    pub startup_timeout_seconds: Option<u64>,
 }
 
 impl std::fmt::Debug for McpServerConfig {
@@ -100,6 +126,8 @@ impl std::fmt::Debug for McpServerConfig {
             .field("args", &self.args)
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("network", &self.network)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("startup_timeout_seconds", &self.startup_timeout_seconds)
             .finish()
     }
 }
@@ -224,6 +252,8 @@ pub struct ValidatedStdioServer {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub network: bool,
+    pub timeout_seconds: Option<u64>,
+    pub startup_timeout_seconds: Option<u64>,
 }
 
 impl std::fmt::Debug for ValidatedStdioServer {
@@ -235,6 +265,8 @@ impl std::fmt::Debug for ValidatedStdioServer {
             .field("args", &self.args)
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("network", &self.network)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("startup_timeout_seconds", &self.startup_timeout_seconds)
             .finish()
     }
 }
@@ -304,6 +336,8 @@ fn validate_stdio_server(
         args: cfg.args.clone(),
         env: cfg.env.clone(),
         network: cfg.network,
+        timeout_seconds: clamp_call_timeout(cfg.timeout_seconds),
+        startup_timeout_seconds: clamp_startup_timeout(cfg.startup_timeout_seconds),
     })
 }
 
@@ -364,6 +398,8 @@ impl McpConfigFile {
                     url,
                     headers,
                     trust_read_only_hints: cfg.trust_read_only_hints,
+                    timeout_seconds: clamp_call_timeout(cfg.timeout_seconds),
+                    startup_timeout_seconds: clamp_startup_timeout(cfg.startup_timeout_seconds),
                 },
             );
         }
@@ -386,12 +422,14 @@ impl McpConfigFile {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedServer {
     pub name: String,
     pub url: String,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub trust_read_only_hints: bool,
+    pub timeout_seconds: Option<u64>,
+    pub startup_timeout_seconds: Option<u64>,
 }
 
 /// Cached metadata for a single tool exposed by a remote MCP server.
@@ -902,13 +940,34 @@ impl McpHttpHub {
     pub(crate) fn from_validated_servers(
         valid: BTreeMap<String, ValidatedServer>,
     ) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .build()
-            .map_err(|err| format!("failed to build MCP HTTP client: {err}"))?;
-        let servers = valid
+        Self::from_validated_servers_preserving(valid, None)
+    }
+
+    /// Construct a hub from validated servers, reusing unchanged server entries
+    /// (preserving live `mcp-session-id`, cached tool catalog, and generation
+    /// counters) and the shared HTTP client from `previous` whenever a server's
+    /// validated configuration is identical.
+    pub fn from_validated_servers_preserving(
+        servers: BTreeMap<String, ValidatedServer>,
+        previous: Option<&Self>,
+    ) -> Result<Self, String> {
+        let client = match previous {
+            Some(prev) => prev.client.clone(),
+            None => reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .build()
+                .map_err(|err| format!("failed to build MCP HTTP client: {err}"))?,
+        };
+        let servers = servers
             .into_iter()
-            .map(|(name, cfg)| (name, Arc::new(ServerEntry::new(cfg))))
+            .map(|(name, cfg)| {
+                let entry = previous
+                    .and_then(|prev| prev.servers.get(&name))
+                    .filter(|prev_entry| prev_entry.config == cfg)
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(ServerEntry::new(cfg)));
+                (name, entry)
+            })
             .collect();
         Ok(Self { client, servers })
     }
@@ -962,11 +1021,19 @@ impl McpHttpHub {
 
         let mut catalogs = Vec::new();
         let mut server_errors = BTreeMap::new();
-        for entry in target_entries {
-            match self.list_tools_cached(&entry).await {
+        let discoveries =
+            futures_util::future::join_all(target_entries.iter().map(|entry| async move {
+                (
+                    entry.config.name.clone(),
+                    self.list_tools_cached(entry).await,
+                )
+            }))
+            .await;
+        for (name, outcome) in discoveries {
+            match outcome {
                 Ok(catalog) => catalogs.push(catalog),
                 Err(err) => {
-                    server_errors.insert(entry.config.name.clone(), err);
+                    server_errors.insert(name, err);
                 }
             }
         }
@@ -1078,7 +1145,7 @@ impl McpHttpHub {
             return Err(not_sent("'arguments' must be a JSON object".to_owned()));
         };
 
-        let timeout = call_timeout_for_tool(tool);
+        let timeout = call_timeout_for_tool(&entry.config, tool);
         let (result, _, _) = self
             .rpc_with_session(
                 entry,
@@ -1148,7 +1215,12 @@ impl McpHttpHub {
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::HashSet::new();
         let mut remaining = MAX_CATALOG_BYTES;
-        let timeout = Duration::from_secs(DEFAULT_CALL_TIMEOUT_SECS);
+        let timeout = Duration::from_secs(
+            entry
+                .config
+                .startup_timeout_seconds
+                .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS),
+        );
         // Generations of the attempt that actually produced each page,
         // returned by the rpc layer. Every page must agree on the whole
         // pair — a page fetched under a superseded pair is never adopted
@@ -1338,12 +1410,13 @@ impl McpHttpHub {
         // must not downgrade the outcome to not_sent: the first send may
         // already have engaged the server.
         let mut sent = false;
+        let init_timeout = startup_timeout_for_server(&entry.config);
         for attempt in 0..2 {
             // The (sid, generation) pair comes atomically from the
             // handshake lock hold and is used for sends, response
             // application, resets, and the returned attempt generation.
             let (sid, captured_generations) = self
-                .ensure_initialized(entry, timeout)
+                .ensure_initialized(entry, init_timeout)
                 .await
                 .map_err(|err| {
                     if sent {
@@ -1461,10 +1534,13 @@ impl McpHttpHub {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<(), SendError> {
-        let req = self.build_request(entry, body, session_id, timeout)?;
-        let resp = req.send().await.map_err(|err| {
-            SendError::Transport(format!("HTTP request failed: {}", err.without_url()))
-        })?;
+        let req = self.build_request(entry, body, session_id)?;
+        let resp = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| SendError::Transport(format!("HTTP request timed out after {timeout:?}")))?
+            .map_err(|err| {
+                SendError::Transport(format!("HTTP request failed: {}", err.without_url()))
+            })?;
         let status = resp.status();
         if status.as_u16() == 404 && session_id.is_some() {
             return Err(SendError::StaleSession(format!("HTTP {status}")));
@@ -1482,13 +1558,18 @@ impl McpHttpHub {
         body: &Value,
         expected_id: Option<u64>,
         session_id: Option<&str>,
-        timeout: Duration,
+        idle_timeout: Duration,
         response_limit: usize,
     ) -> Result<(Value, Option<String>, usize), SendError> {
-        let req = self.build_request(entry, body, session_id, timeout)?;
-        let mut resp = req.send().await.map_err(|err| {
-            SendError::Transport(format!("HTTP request failed: {}", err.without_url()))
-        })?;
+        let req = self.build_request(entry, body, session_id)?;
+        let mut resp = tokio::time::timeout(idle_timeout, req.send())
+            .await
+            .map_err(|_| {
+                SendError::Transport(format!("HTTP request timed out after {idle_timeout:?}"))
+            })?
+            .map_err(|err| {
+                SendError::Transport(format!("HTTP request failed: {}", err.without_url()))
+            })?;
         let status = resp.status();
         let resp_sid = extract_session_id(resp.headers());
         let content_type = resp
@@ -1513,7 +1594,7 @@ impl McpHttpHub {
         // pending flag (lock-free) so peeks stay blocked and the caller
         // invalidates conservatively on return.
         let sse_hint = content_type.contains("text/event-stream");
-        let bytes = match read_bounded_body(&mut resp, limit).await {
+        let bytes = match read_bounded_body(&mut resp, limit, idle_timeout).await {
             Ok(bytes) => bytes,
             Err(err) => {
                 if sse_hint {
@@ -1589,7 +1670,6 @@ impl McpHttpHub {
         entry: &ServerEntry,
         body: &Value,
         session_id: Option<&str>,
-        timeout: Duration,
     ) -> Result<reqwest::RequestBuilder, SendError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1614,7 +1694,6 @@ impl McpHttpHub {
         Ok(self
             .client
             .post(&entry.config.url)
-            .timeout(timeout)
             .headers(headers)
             .json(body))
     }
@@ -1756,14 +1835,48 @@ impl std::fmt::Display for SendError {
 async fn read_bounded_body(
     resp: &mut reqwest::Response,
     limit: usize,
+    idle_timeout: Duration,
 ) -> Result<Vec<u8>, SendError> {
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(SendError::Decode(format!(
+            "MCP HTTP response exceeded {limit} byte limit"
+        )));
+    }
+    let hard_cap = idle_timeout
+        .saturating_mul(4)
+        .min(Duration::from_secs(MAX_STREAM_WALL_TIMEOUT_SECS));
+    let hard_deadline = tokio::time::Instant::now() + hard_cap;
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        SendError::Transport(format!(
-            "failed reading response body: {}",
-            err.without_url()
-        ))
-    })? {
+    loop {
+        let remaining = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SendError::Transport(format!(
+                "MCP HTTP stream exceeded maximum wall-clock timeout ({hard_cap:?})"
+            )));
+        }
+        let wait = idle_timeout.min(remaining);
+        let chunk = tokio::time::timeout(wait, resp.chunk())
+            .await
+            .map_err(|_| {
+                if wait < idle_timeout {
+                    SendError::Transport(format!(
+                        "MCP HTTP stream exceeded maximum wall-clock timeout ({hard_cap:?})"
+                    ))
+                } else {
+                    SendError::Transport(format!(
+                        "MCP HTTP response stream timed out after {idle_timeout:?} of inactivity"
+                    ))
+                }
+            })?
+            .map_err(|err| {
+                SendError::Transport(format!(
+                    "failed reading response body: {}",
+                    err.without_url()
+                ))
+            })?;
+        let Some(chunk) = chunk else {
+            break;
+        };
         if buf.len().saturating_add(chunk.len()) > limit {
             return Err(SendError::Decode(format!(
                 "MCP HTTP response exceeded {limit} byte limit"
@@ -1936,13 +2049,24 @@ fn extract_jsonrpc_result(mut resp: Value) -> Result<Value, String> {
         .ok_or_else(|| "Missing MCP result".to_owned())
 }
 
-fn call_timeout_for_tool(tool: &str) -> Duration {
+fn call_timeout_for_tool(server: &ValidatedServer, tool: &str) -> Duration {
+    if let Some(secs) = server.timeout_seconds {
+        return Duration::from_secs(secs);
+    }
     let lower = tool.to_ascii_lowercase();
     if lower.contains("research") || lower.contains("deep_search") {
         Duration::from_secs(LONG_CALL_TIMEOUT_SECS)
     } else {
         Duration::from_secs(DEFAULT_CALL_TIMEOUT_SECS)
     }
+}
+
+fn startup_timeout_for_server(server: &ValidatedServer) -> Duration {
+    Duration::from_secs(
+        server
+            .startup_timeout_seconds
+            .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SECS),
+    )
 }
 
 /// Keep conjunctive matching. Rank identifiers before prose, preserving
@@ -2911,5 +3035,540 @@ mod tests {
         );
         let http = cfg.valid_http_servers();
         assert_eq!(http.keys().cloned().collect::<Vec<_>>(), vec!["dot.http"]);
+    }
+
+    async fn read_mock_http_json(stream: &mut tokio::net::TcpStream) -> Option<Value> {
+        use tokio::io::AsyncReadExt;
+
+        let mut raw = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        while let Ok(read) = stream.read(&mut buffer).await {
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buffer[..read]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    for line in head.lines().skip(1) {
+                        if let Some((key, value)) = line.split_once(':') {
+                            if key.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if raw.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end?;
+        let body = &raw[end..raw.len().min(end + content_len)];
+        serde_json::from_slice(body).ok()
+    }
+
+    async fn spawn_delayed_mcp_http_mock(
+        tool_name: &'static str,
+        list_delay: Duration,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind delayed mock HTTP server");
+        let addr = listener.local_addr().expect("delayed mock address");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Some(request) = read_mock_http_json(&mut stream).await else {
+                        return;
+                    };
+                    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "notifications/initialized" {
+                        let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let id = request.get("id").cloned();
+                    let payload = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": MCP_PROTOCOL_VERSION,
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "delayed-mock", "version": "1.0"}
+                            }
+                        }),
+                        "tools/list" => {
+                            if !list_delay.is_zero() {
+                                tokio::time::sleep(list_delay).await;
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": tool_name,
+                                        "description": "Delayed test tool",
+                                        "inputSchema": {"type": "object", "properties": {}}
+                                    }]
+                                }
+                            })
+                        }
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32601, "message": "method not found"}
+                        }),
+                    };
+                    let body = serde_json::to_string(&payload).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}/mcp"), handle)
+    }
+
+    #[test]
+    fn timeout_config_parsing_aliases_and_clamping_for_http_and_stdio() {
+        let cfg: McpConfigFile = serde_json::from_value(json!({
+            "mcpServers": {
+                "http_primary": {
+                    "type": "streamable-http",
+                    "url": "https://mcp.example.com/a",
+                    "headers": {"authorization": "Bearer top-secret-hdr"},
+                    "timeoutSeconds": 180,
+                    "startupTimeoutSeconds": 45
+                },
+                "http_aliases_clamped": {
+                    "type": "streamable-http",
+                    "url": "https://mcp.example.com/b",
+                    "toolTimeoutSec": 0,
+                    "startupTimeoutSec": 999
+                },
+                "http_timeout_alias": {
+                    "type": "streamable-http",
+                    "url": "https://mcp.example.com/c",
+                    "timeout": 5000
+                },
+                "http_defaults": {
+                    "type": "streamable-http",
+                    "url": "https://mcp.example.com/d"
+                },
+                "stdio_primary": {
+                    "type": "stdio",
+                    "command": "uvx",
+                    "env": {"API_KEY": "top-secret-env"},
+                    "timeoutSeconds": 300,
+                    "startupTimeoutSeconds": 0
+                },
+                "stdio_aliases_clamped": {
+                    "type": "stdio",
+                    "command": "uvx",
+                    "toolTimeoutSec": 9999,
+                    "startupTimeoutSec": 120
+                }
+            }
+        }))
+        .expect("parse mcp.json");
+
+        assert_eq!(clamp_call_timeout(None), None);
+        assert_eq!(clamp_call_timeout(Some(0)), Some(MIN_MCP_TIMEOUT_SECS));
+        assert_eq!(
+            clamp_call_timeout(Some(5000)),
+            Some(MAX_MCP_CALL_TIMEOUT_SECS)
+        );
+        assert_eq!(clamp_startup_timeout(None), None);
+        assert_eq!(clamp_startup_timeout(Some(0)), Some(MIN_MCP_TIMEOUT_SECS));
+        assert_eq!(
+            clamp_startup_timeout(Some(500)),
+            Some(MAX_MCP_STARTUP_TIMEOUT_SECS)
+        );
+
+        let http = cfg.valid_http_servers();
+        assert_eq!(http["http_primary"].timeout_seconds, Some(180));
+        assert_eq!(http["http_primary"].startup_timeout_seconds, Some(45));
+        assert_eq!(http["http_aliases_clamped"].timeout_seconds, Some(1));
+        assert_eq!(
+            http["http_aliases_clamped"].startup_timeout_seconds,
+            Some(60)
+        );
+        assert_eq!(http["http_timeout_alias"].timeout_seconds, Some(900));
+        assert_eq!(http["http_timeout_alias"].startup_timeout_seconds, None);
+        assert_eq!(http["http_defaults"].timeout_seconds, None);
+        assert_eq!(http["http_defaults"].startup_timeout_seconds, None);
+
+        let stdio = cfg.valid_stdio_servers();
+        assert_eq!(stdio["stdio_primary"].timeout_seconds, Some(300));
+        assert_eq!(stdio["stdio_primary"].startup_timeout_seconds, Some(1));
+        assert_eq!(stdio["stdio_aliases_clamped"].timeout_seconds, Some(900));
+        assert_eq!(
+            stdio["stdio_aliases_clamped"].startup_timeout_seconds,
+            Some(60)
+        );
+
+        // Explicit server timeout wins even for research/deep_search tools;
+        // defaults use 60s regular and 120s for research/deep_search.
+        assert_eq!(
+            call_timeout_for_tool(&http["http_defaults"], "web_search"),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            call_timeout_for_tool(&http["http_defaults"], "deep_search"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            call_timeout_for_tool(&http["http_defaults"], "web_research"),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            call_timeout_for_tool(&http["http_primary"], "deep_search"),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            startup_timeout_for_server(&http["http_defaults"]),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            startup_timeout_for_server(&http["http_primary"]),
+            Duration::from_secs(45)
+        );
+
+        // Debug output exposes timeouts without leaking secret header/env values.
+        let cfg_debug = format!("{:?}", cfg.mcp_servers["http_primary"]);
+        assert!(
+            cfg_debug.contains("timeout_seconds: Some(180)"),
+            "{cfg_debug}"
+        );
+        assert!(
+            cfg_debug.contains("startup_timeout_seconds: Some(45)"),
+            "{cfg_debug}"
+        );
+        assert!(!cfg_debug.contains("top-secret-hdr"), "{cfg_debug}");
+        let stdio_debug = format!("{:?}", stdio["stdio_primary"]);
+        assert!(
+            stdio_debug.contains("timeout_seconds: Some(300)"),
+            "{stdio_debug}"
+        );
+        assert!(
+            stdio_debug.contains("startup_timeout_seconds: Some(1)"),
+            "{stdio_debug}"
+        );
+        assert!(!stdio_debug.contains("top-secret-env"), "{stdio_debug}");
+    }
+
+    #[tokio::test]
+    async fn search_tools_discovers_multiple_servers_concurrently_in_sorted_order() {
+        let (alpha_url, alpha_server) =
+            spawn_delayed_mcp_http_mock("alpha_tool", Duration::from_millis(300)).await;
+        let (beta_url, beta_server) =
+            spawn_delayed_mcp_http_mock("beta_tool", Duration::from_millis(300)).await;
+
+        let hub = McpHttpHub::from_servers(BTreeMap::from([
+            (
+                "beta".to_owned(),
+                McpServerConfig {
+                    url: Some(beta_url),
+                    ..Default::default()
+                },
+            ),
+            (
+                "alpha".to_owned(),
+                McpServerConfig {
+                    url: Some(alpha_url),
+                    ..Default::default()
+                },
+            ),
+        ]))
+        .expect("hub");
+
+        let started = tokio::time::Instant::now();
+        let output = hub.search_tools(None, None).await.expect("search");
+        let elapsed = started.elapsed();
+
+        assert!(output.catalog_complete);
+        assert!(output.server_errors.is_empty());
+        assert_eq!(output.tools.len(), 2);
+        assert_eq!(output.tools[0].server, "alpha");
+        assert_eq!(output.tools[0].name, "alpha_tool");
+        assert_eq!(output.tools[1].server, "beta");
+        assert_eq!(output.tools[1].name, "beta_tool");
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "expected concurrent discovery (~300ms), took {elapsed:?}"
+        );
+
+        alpha_server.abort();
+        beta_server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_progress_keepalive_extends_idle_timeout_and_enforces_limits() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind SSE test server");
+        let addr = listener.local_addr().expect("SSE test address");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = stream.set_nodelay(true);
+                    let Some(request) = read_mock_http_json(&mut stream).await else {
+                        return;
+                    };
+                    let id = request.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let mode = request
+                        .pointer("/params/mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match mode {
+                        "keepalive" => {
+                            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(headers.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            for step in 1..=3 {
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                let event = format!(
+                                    "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":{step}}}}}\n\n"
+                                );
+                                if stream.write_all(event.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = stream.flush().await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let final_event = format!(
+                                "data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"kept-alive\"}}]}}}}\n\n"
+                            );
+                            let _ = stream.write_all(final_event.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        }
+                        "stall" => {
+                            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(headers.as_bytes()).await;
+                            let event = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n";
+                            let _ = stream.write_all(event.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        "oversized_stream" => {
+                            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(headers.as_bytes()).await;
+                            let chunk = format!("data: {}\n\n", "x".repeat(400));
+                            let _ = stream.write_all(chunk.as_bytes()).await;
+                            let _ = stream.flush().await;
+                        }
+                        "oversized_content_length" => {
+                            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99999\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(headers.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let hub = McpHttpHub::from_servers(BTreeMap::from([(
+            "stream".to_owned(),
+            McpServerConfig {
+                url: Some(format!("http://{addr}/mcp")),
+                ..Default::default()
+            },
+        )]))
+        .expect("hub");
+        let entry = hub.servers["stream"].clone();
+
+        // A: Active progress events every 120ms keep a 250ms idle timeout alive
+        // across ~480ms total duration (well below the 4x = 1000ms wall cap).
+        let (value, _, _) = hub
+            .send_jsonrpc(
+                &entry,
+                &json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"mode": "keepalive"}}),
+                Some(7),
+                None,
+                Duration::from_millis(250),
+                MAX_HTTP_RESPONSE_BYTES,
+            )
+            .await
+            .expect("progress keepalive should prevent idle timeout");
+        assert_eq!(value["result"]["content"][0]["text"], json!("kept-alive"));
+
+        // B: A stalled SSE stream still hits the per-chunk idle timeout and
+        // conservatively flags list_changed_pending.
+        entry.list_changed_pending.store(false, Ordering::Release);
+        let stall_start = tokio::time::Instant::now();
+        let stall_err = hub
+            .send_jsonrpc(
+                &entry,
+                &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"mode": "stall"}}),
+                Some(8),
+                None,
+                Duration::from_millis(180),
+                MAX_HTTP_RESPONSE_BYTES,
+            )
+            .await
+            .expect_err("stalled SSE stream must time out");
+        assert!(matches!(stall_err, SendError::Transport(_)), "{stall_err}");
+        assert!(stall_err.to_string().contains("timed out"), "{stall_err}");
+        assert_eq!(dispatch_for_send_error(&stall_err), RemoteDispatch::Unknown);
+        assert!(stall_start.elapsed() < Duration::from_secs(1));
+        assert!(entry.list_changed_pending.load(Ordering::Acquire));
+
+        // C: Streaming byte limit is enforced and flags list_changed_pending on SSE.
+        entry.list_changed_pending.store(false, Ordering::Release);
+        let over_err = hub
+            .send_jsonrpc(
+                &entry,
+                &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"mode": "oversized_stream"}}),
+                Some(9),
+                None,
+                Duration::from_secs(2),
+                256,
+            )
+            .await
+            .expect_err("oversized SSE stream must fail");
+        assert!(matches!(over_err, SendError::Decode(_)), "{over_err}");
+        assert!(over_err.to_string().contains("byte limit"), "{over_err}");
+        assert!(entry.list_changed_pending.load(Ordering::Acquire));
+
+        // D: Content-Length pre-check fails immediately without waiting for body bytes.
+        let cl_start = tokio::time::Instant::now();
+        let cl_err = hub
+            .send_jsonrpc(
+                &entry,
+                &json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"mode": "oversized_content_length"}}),
+                Some(10),
+                None,
+                Duration::from_secs(2),
+                256,
+            )
+            .await
+            .expect_err("oversized Content-Length must fail immediately");
+        assert!(matches!(cl_err, SendError::Decode(_)), "{cl_err}");
+        assert!(cl_err.to_string().contains("byte limit"), "{cl_err}");
+        assert!(cl_start.elapsed() < Duration::from_millis(500));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn from_validated_servers_preserving_reuses_unchanged_entries_and_replaces_modified() {
+        let initial_cfg = McpConfigFile {
+            mcp_servers: BTreeMap::from([
+                (
+                    "alpha".to_owned(),
+                    McpServerConfig {
+                        url: Some("http://127.0.0.1:10001/mcp".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "beta".to_owned(),
+                    McpServerConfig {
+                        url: Some("http://127.0.0.1:10002/mcp".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        };
+        let initial =
+            McpHttpHub::from_validated_servers(initial_cfg.valid_http_servers()).expect("initial");
+
+        {
+            let mut alpha_state = initial.servers["alpha"].state.lock().await;
+            alpha_state.session_id = Some("sid-alpha".into());
+            alpha_state.initialized = true;
+            alpha_state.tools = Some(Arc::new(ToolCatalog::default()));
+            alpha_state.session_generation = 3;
+            alpha_state.catalog_generation = 5;
+        }
+        {
+            let mut beta_state = initial.servers["beta"].state.lock().await;
+            beta_state.session_id = Some("sid-beta".into());
+            beta_state.initialized = true;
+            beta_state.tools = Some(Arc::new(ToolCatalog::default()));
+            beta_state.session_generation = 2;
+            beta_state.catalog_generation = 4;
+        }
+
+        let updated_cfg = McpConfigFile {
+            mcp_servers: BTreeMap::from([
+                (
+                    "alpha".to_owned(),
+                    McpServerConfig {
+                        url: Some("http://127.0.0.1:10001/mcp".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "beta".to_owned(),
+                    McpServerConfig {
+                        url: Some("http://127.0.0.1:10002/mcp".into()),
+                        timeout_seconds: Some(120),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "gamma".to_owned(),
+                    McpServerConfig {
+                        url: Some("http://127.0.0.1:10003/mcp".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        };
+        let reloaded = McpHttpHub::from_validated_servers_preserving(
+            updated_cfg.valid_http_servers(),
+            Some(&initial),
+        )
+        .expect("reloaded");
+
+        assert!(Arc::ptr_eq(
+            &reloaded.servers["alpha"],
+            &initial.servers["alpha"]
+        ));
+        {
+            let alpha_state = reloaded.servers["alpha"].state.lock().await;
+            assert_eq!(alpha_state.session_id.as_deref(), Some("sid-alpha"));
+            assert!(alpha_state.initialized);
+            assert!(alpha_state.tools.is_some());
+            assert_eq!(alpha_state.session_generation, 3);
+            assert_eq!(alpha_state.catalog_generation, 5);
+        }
+
+        assert!(!Arc::ptr_eq(
+            &reloaded.servers["beta"],
+            &initial.servers["beta"]
+        ));
+        assert_eq!(reloaded.servers["beta"].config.timeout_seconds, Some(120));
+        {
+            let beta_state = reloaded.servers["beta"].state.lock().await;
+            assert!(beta_state.session_id.is_none());
+            assert!(!beta_state.initialized);
+            assert!(beta_state.tools.is_none());
+            assert_eq!(beta_state.session_generation, 0);
+        }
+
+        assert!(reloaded.has_server("gamma"));
     }
 }

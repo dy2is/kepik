@@ -12,7 +12,7 @@
 use super::mcp_http::{
     match_rank, mcp_descriptors, McpCallError, McpCallOutput, McpConfigFile, McpHttpHub,
     McpSearchOutput, McpToolInfo, ReadOnlySnapshot, RemoteDispatch, ValidatedStdioServer,
-    MAX_SEARCH_RESULTS,
+    MAX_OTHER_NAMES_BYTES, MAX_OTHER_NAMES_PER_SERVER, MAX_SEARCH_RESULTS,
 };
 use super::mcp_stdio_hub::StdioMcpHub;
 use super::sandbox::SandboxConfig;
@@ -47,18 +47,38 @@ impl McpHub {
         kepik_home: &Path,
         sandbox: Option<&SandboxConfig>,
     ) -> Option<Arc<Self>> {
+        Self::reload_from_kepik_home(None, kepik_home, sandbox)
+    }
+
+    /// Load `<kepik_home>/mcp.json` and surgically preserve unchanged HTTP
+    /// server entries (live sessions/catalogs) and unchanged stdio server
+    /// entries (live children/catalogs) from `previous`.
+    pub fn reload_from_kepik_home(
+        previous: Option<&Arc<Self>>,
+        kepik_home: &Path,
+        sandbox: Option<&SandboxConfig>,
+    ) -> Option<Arc<Self>> {
         let config = McpConfigFile::load_from_kepik_home(kepik_home)?;
         let valid_http = config.valid_http_servers();
         let http = if valid_http.is_empty() {
             None
         } else {
-            McpHttpHub::from_validated_servers(valid_http)
-                .ok()
-                .map(Arc::new)
+            McpHttpHub::from_validated_servers_preserving(
+                valid_http,
+                previous.and_then(|prev| prev.http.as_deref()),
+            )
+            .ok()
+            .map(Arc::new)
         };
         let stdio = sandbox.and_then(|sandbox| {
             let valid = config.valid_stdio_servers();
-            (!valid.is_empty()).then(|| Arc::new(StdioMcpHub::new(valid, sandbox)))
+            (!valid.is_empty()).then(|| {
+                Arc::new(StdioMcpHub::from_validated_preserving(
+                    valid,
+                    sandbox,
+                    previous.and_then(|prev| prev.stdio.as_deref()),
+                ))
+            })
         });
         if http.is_none() && stdio.is_none() {
             return None;
@@ -163,9 +183,9 @@ impl McpHub {
             (Some(http), None) => http.search_tools(query, None).await,
             (None, Some(stdio)) => stdio.search(query, None).await,
             (Some(http), Some(stdio)) => {
-                let http_output = http.search_tools(query, None).await?;
-                let stdio_output = stdio.search(query, None).await?;
-                Ok(merge_search_outputs(http_output, stdio_output, query))
+                let (http_output, stdio_output) =
+                    tokio::join!(http.search_tools(query, None), stdio.search(query, None));
+                Ok(merge_search_outputs(http_output?, stdio_output?, query))
             }
             (None, None) => Err("no MCP servers are configured".to_owned()),
         }
@@ -255,11 +275,9 @@ fn merge_search_outputs(
         })
         .collect();
     ranked.sort_by_key(|(rank, _)| *rank);
-    let tools: Vec<McpToolInfo> = ranked
-        .into_iter()
-        .take(MAX_SEARCH_RESULTS)
-        .map(|(_, tool)| tool)
-        .collect();
+    let mut ranked_iter = ranked.into_iter().map(|(_, tool)| tool);
+    let tools: Vec<McpToolInfo> = ranked_iter.by_ref().take(MAX_SEARCH_RESULTS).collect();
+    let displaced: Vec<McpToolInfo> = ranked_iter.collect();
 
     let total_matched = http.total_matched.saturating_add(stdio.total_matched);
     let catalog_tools_seen = http
@@ -269,9 +287,38 @@ fn merge_search_outputs(
     configured_servers.extend(stdio.configured_servers);
     configured_servers.sort();
     configured_servers.dedup();
-    let mut other_tool_names = http.other_tool_names;
+    let mut other_tool_names = BTreeMap::<String, Vec<String>>::new();
+    let mut other_bytes = 2usize; // JSON object braces
+    for tool in &displaced {
+        try_push_other_name(
+            &mut other_tool_names,
+            &mut other_bytes,
+            &tools,
+            &tool.server,
+            &tool.name,
+        );
+    }
+    for (server, names) in http.other_tool_names {
+        for name in names {
+            try_push_other_name(
+                &mut other_tool_names,
+                &mut other_bytes,
+                &tools,
+                &server,
+                &name,
+            );
+        }
+    }
     for (server, names) in stdio.other_tool_names {
-        other_tool_names.entry(server).or_default().extend(names);
+        for name in names {
+            try_push_other_name(
+                &mut other_tool_names,
+                &mut other_bytes,
+                &tools,
+                &server,
+                &name,
+            );
+        }
     }
     let mut server_errors = http.server_errors;
     server_errors.extend(stdio.server_errors);
@@ -291,6 +338,43 @@ fn merge_search_outputs(
         other_tool_names,
         omitted_tool_names,
         server_errors,
+    }
+}
+
+fn try_push_other_name(
+    hints: &mut BTreeMap<String, Vec<String>>,
+    bytes: &mut usize,
+    returned: &[McpToolInfo],
+    server: &str,
+    name: &str,
+) {
+    let existing = hints.get(server);
+    if existing.is_some_and(|values| values.len() >= MAX_OTHER_NAMES_PER_SERVER) {
+        return;
+    }
+    if name.len() > 256
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+        || returned
+            .iter()
+            .any(|tool| tool.server == server && tool.name == name)
+        || existing.is_some_and(|values| values.iter().any(|existing_name| existing_name == name))
+    {
+        return;
+    }
+    let key_bytes = if existing.is_none() {
+        2 * server.len() + 6
+    } else {
+        0
+    };
+    let cost = key_bytes + name.len() + 3;
+    if *bytes + cost <= MAX_OTHER_NAMES_BYTES {
+        *bytes += cost;
+        hints
+            .entry(server.to_owned())
+            .or_default()
+            .push(name.to_owned());
     }
 }
 
@@ -586,6 +670,385 @@ mod tests {
         assert_eq!(call.meta["server"], json!("local"));
         assert_eq!(call.meta["remote_dispatch"], json!("responded"));
 
+        http_server.abort();
+    }
+
+    async fn spawn_counting_http_mock(
+        tool_name: &'static str,
+        list_delay: std::time::Duration,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counting mock HTTP server");
+        let address = listener.local_addr().expect("counting mock address");
+        let list_count = Arc::new(AtomicUsize::new(0));
+        let counter = list_count.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(read) = stream.read(&mut buffer).await {
+                        if read == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buffer[..read]);
+                        if header_end.is_none() {
+                            if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(position + 4);
+                                let head = String::from_utf8_lossy(&raw[..position]);
+                                for line in head.lines().skip(1) {
+                                    if let Some((key, value)) = line.split_once(':') {
+                                        if key.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = value.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(end) = header_end else { return };
+                    let body = &raw[end..raw.len().min(end + content_len)];
+                    let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "notifications/initialized" {
+                        let response = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
+                    let id = request.get("id").cloned();
+                    let payload = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "counting-mock", "version": "1.0"}
+                            }
+                        }),
+                        "tools/list" => {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if !list_delay.is_zero() {
+                                tokio::time::sleep(list_delay).await;
+                            }
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": tool_name,
+                                        "description": "Counting mock tool",
+                                        "inputSchema": {"type": "object", "properties": {}}
+                                    }]
+                                }
+                            })
+                        }
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32601, "message": "method not found"}
+                        }),
+                    };
+                    let body = serde_json::to_string(&payload).unwrap();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{address}/mcp"), list_count, handle)
+    }
+
+    #[test]
+    fn merge_search_outputs_moves_displaced_tools_into_other_tool_names() {
+        let make_tools = |server: &str, count: usize| -> Vec<McpToolInfo> {
+            (0..count)
+                .map(|idx| McpToolInfo {
+                    server: server.to_owned(),
+                    name: format!("{server}_tool_{idx}"),
+                    description: "test tool".to_owned(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    read_only_hint: false,
+                })
+                .collect()
+        };
+
+        let http = McpSearchOutput {
+            configured_servers: vec!["docs".into()],
+            server_filter: None,
+            catalog_complete: true,
+            catalog_tools_seen: 7,
+            total_matched: 7,
+            truncated: false,
+            tools: make_tools("docs", 7),
+            other_tool_names: BTreeMap::new(),
+            omitted_tool_names: 0,
+            server_errors: BTreeMap::new(),
+        };
+        let stdio = McpSearchOutput {
+            configured_servers: vec!["local".into()],
+            server_filter: None,
+            catalog_complete: true,
+            catalog_tools_seen: 7,
+            total_matched: 7,
+            truncated: false,
+            tools: make_tools("local", 7),
+            other_tool_names: BTreeMap::new(),
+            omitted_tool_names: 0,
+            server_errors: BTreeMap::new(),
+        };
+
+        let merged = merge_search_outputs(http, stdio, None);
+        assert_eq!(merged.tools.len(), MAX_SEARCH_RESULTS);
+        assert!(merged.truncated);
+        assert_eq!(merged.total_matched, 14);
+        assert_eq!(merged.catalog_tools_seen, 14);
+        let displaced_names = merged
+            .other_tool_names
+            .get("local")
+            .expect("displaced stdio tools should appear in other_tool_names");
+        assert_eq!(
+            displaced_names,
+            &vec![
+                "local_tool_3".to_owned(),
+                "local_tool_4".to_owned(),
+                "local_tool_5".to_owned(),
+                "local_tool_6".to_owned(),
+            ]
+        );
+        assert_eq!(merged.omitted_tool_names, 0);
+        for (server, names) in &merged.other_tool_names {
+            for name in names {
+                assert!(!merged
+                    .tools
+                    .iter()
+                    .any(|tool| tool.server == *server && tool.name == *name));
+            }
+        }
+
+        // Verify per-server cap (12) and byte budget (1024) are respected when
+        // combining displaced tools with existing other_tool_names.
+        let large_http = McpSearchOutput {
+            configured_servers: vec!["docs".into()],
+            server_filter: None,
+            catalog_complete: true,
+            catalog_tools_seen: 30,
+            total_matched: 30,
+            truncated: true,
+            tools: make_tools("docs", MAX_SEARCH_RESULTS),
+            other_tool_names: BTreeMap::from([(
+                "docs".to_owned(),
+                (0..MAX_OTHER_NAMES_PER_SERVER)
+                    .map(|idx| format!("docs_extra_{}_{idx}", "x".repeat(40)))
+                    .collect(),
+            )]),
+            omitted_tool_names: 8,
+            server_errors: BTreeMap::new(),
+        };
+        let large_stdio = McpSearchOutput {
+            configured_servers: vec!["local".into()],
+            server_filter: None,
+            catalog_complete: true,
+            catalog_tools_seen: 30,
+            total_matched: 30,
+            truncated: true,
+            tools: make_tools("local", MAX_SEARCH_RESULTS),
+            other_tool_names: BTreeMap::from([(
+                "local".to_owned(),
+                (0..MAX_OTHER_NAMES_PER_SERVER)
+                    .map(|idx| format!("local_extra_{}_{idx}", "y".repeat(40)))
+                    .collect(),
+            )]),
+            omitted_tool_names: 8,
+            server_errors: BTreeMap::new(),
+        };
+        let bounded = merge_search_outputs(large_http, large_stdio, None);
+        assert_eq!(bounded.tools.len(), MAX_SEARCH_RESULTS);
+        assert!(bounded
+            .other_tool_names
+            .values()
+            .all(|names| names.len() <= MAX_OTHER_NAMES_PER_SERVER));
+        assert!(
+            serde_json::to_vec(&bounded.other_tool_names).unwrap().len() <= MAX_OTHER_NAMES_BYTES
+        );
+        let other_count: usize = bounded.other_tool_names.values().map(Vec::len).sum();
+        assert_eq!(
+            bounded.tools.len() + other_count + bounded.omitted_tool_names,
+            bounded.catalog_tools_seen
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_from_kepik_home_preserves_unchanged_http_server_state() {
+        use std::sync::atomic::Ordering;
+
+        let home = tempdir().unwrap();
+        let (alpha_url, alpha_lists, alpha_server) =
+            spawn_counting_http_mock("alpha_tool", std::time::Duration::ZERO).await;
+        let (beta_url, beta_lists, beta_server) =
+            spawn_counting_http_mock("beta_tool", std::time::Duration::ZERO).await;
+
+        std::fs::write(
+            home.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "alpha": {"type": "streamable-http", "url": alpha_url}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hub1 = McpHub::reload_from_kepik_home(None, home.path(), None).expect("hub1");
+        let first = hub1.search(None, None).await.expect("first search");
+        assert_eq!(first.tools.len(), 1);
+        assert_eq!(alpha_lists.load(Ordering::SeqCst), 1);
+
+        // Add beta while leaving alpha untouched: alpha must stay warm.
+        std::fs::write(
+            home.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "alpha": {"type": "streamable-http", "url": alpha_url},
+                    "beta": {"type": "streamable-http", "url": beta_url}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hub2 = McpHub::reload_from_kepik_home(Some(&hub1), home.path(), None).expect("hub2");
+        let second = hub2.search(None, None).await.expect("second search");
+        assert_eq!(second.tools.len(), 2);
+        assert_eq!(
+            alpha_lists.load(Ordering::SeqCst),
+            1,
+            "unchanged alpha should keep its cached catalog"
+        );
+        assert_eq!(beta_lists.load(Ordering::SeqCst), 1);
+
+        // Modify alpha's timeout while leaving beta untouched: alpha rebuilds, beta stays warm.
+        std::fs::write(
+            home.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "alpha": {"type": "streamable-http", "url": alpha_url, "timeoutSeconds": 120},
+                    "beta": {"type": "streamable-http", "url": beta_url}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hub3 = McpHub::reload_from_kepik_home(Some(&hub2), home.path(), None).expect("hub3");
+        let third = hub3.search(None, None).await.expect("third search");
+        assert_eq!(third.tools.len(), 2);
+        assert_eq!(
+            alpha_lists.load(Ordering::SeqCst),
+            2,
+            "modified alpha should be rediscovered"
+        );
+        assert_eq!(
+            beta_lists.load(Ordering::SeqCst),
+            1,
+            "unchanged beta should keep its cached catalog"
+        );
+
+        alpha_server.abort();
+        beta_server.abort();
+    }
+
+    #[tokio::test]
+    async fn unfiltered_search_runs_http_and_stdio_concurrently() {
+        let Some(mock) = test_support::mock() else {
+            return;
+        };
+        let slow_script = mock._workspace.path().join("slow_mcp.py");
+        std::fs::write(
+            &slow_script,
+            r#"
+import json, sys, time
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "slow-stdio", "version": "1.0"}}}
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        time.sleep(0.5)
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"tools": [{"name": "slow_stdio_tool", "description": "Slow stdio tool", "inputSchema": {"type": "object", "properties": {}}}]}}
+    else:
+        if request_id is None:
+            continue
+        reply = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "method not found"}}
+    print(json.dumps(reply), flush=True)
+"#,
+        )
+        .unwrap();
+
+        let (http_url, _http_lists, http_server) =
+            spawn_counting_http_mock("slow_http_tool", std::time::Duration::from_millis(500)).await;
+        std::fs::write(
+            mock.home.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "docs": {"type": "streamable-http", "url": http_url},
+                    "local": {
+                        "type": "stdio",
+                        "command": "/usr/bin/python3",
+                        "args": [slow_script.to_string_lossy()]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hub = McpHub::from_kepik_home(mock.home.path(), Some(&mock.sandbox)).expect("hub");
+        let started = tokio::time::Instant::now();
+        let output = hub.search(None, None).await.expect("concurrent search");
+        let elapsed = started.elapsed();
+
+        assert!(output
+            .tools
+            .iter()
+            .any(|tool| tool.server == "docs" && tool.name == "slow_http_tool"));
+        assert!(output
+            .tools
+            .iter()
+            .any(|tool| tool.server == "local" && tool.name == "slow_stdio_tool"));
+        assert!(
+            elapsed < std::time::Duration::from_millis(950),
+            "expected concurrent HTTP + stdio search (~500ms), took {elapsed:?}"
+        );
+
+        drop(hub);
         http_server.abort();
     }
 }

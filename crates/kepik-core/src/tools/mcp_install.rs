@@ -15,7 +15,10 @@
 //! values may be credentials, so they are validated but never echoed in the
 //! result, the approval preview, or the metadata: only their *names* are.
 
-use super::mcp_http::validate_http_url;
+use super::mcp_http::{
+    validate_http_url, MAX_MCP_CALL_TIMEOUT_SECS, MAX_MCP_STARTUP_TIMEOUT_SECS,
+    MIN_MCP_TIMEOUT_SECS,
+};
 use super::registry::{tool_result_schema, ToolDescriptor, ToolEffect};
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{json, Map, Value};
@@ -41,7 +44,7 @@ const MAX_PREVIEW_FIELD_CHARS: usize = 2048;
 
 /// Every argument `mcp_install` accepts. `type` is deliberately absent: the
 /// transport is inferred from `url` vs `command`, never declared.
-const INSTALL_ARGUMENTS: [&str; 9] = [
+const INSTALL_ARGUMENTS: [&str; 11] = [
     "name",
     "url",
     "command",
@@ -51,6 +54,8 @@ const INSTALL_ARGUMENTS: [&str; 9] = [
     "headers",
     "replace",
     "trust_read_only_hints",
+    "timeout_seconds",
+    "startup_timeout_seconds",
 ];
 
 /// Validated install target. Header and env values stay inside this value and
@@ -88,6 +93,8 @@ pub struct InstallParams {
     pub transport: InstallTransport,
     pub replace: bool,
     pub trust_read_only_hints: bool,
+    pub timeout_seconds: Option<u64>,
+    pub startup_timeout_seconds: Option<u64>,
 }
 
 /// What one successful install published, in model-safe form: header and env
@@ -122,6 +129,8 @@ pub struct InstallOutcome {
     pub target: InstalledTarget,
     pub replaced: bool,
     pub server_count: usize,
+    pub timeout_seconds: Option<u64>,
+    pub startup_timeout_seconds: Option<u64>,
 }
 
 impl InstallOutcome {
@@ -153,9 +162,17 @@ impl InstallOutcome {
                 display_names(env_names)
             ),
         };
+        let timeout_line = self
+            .timeout_seconds
+            .map(|secs| format!("\nTimeout: {secs}s"))
+            .unwrap_or_default();
+        let startup_timeout_line = self
+            .startup_timeout_seconds
+            .map(|secs| format!("\nStartup timeout: {secs}s"))
+            .unwrap_or_default();
         format!(
-            "{detail}\nThe daemon watches mcp.json and hot-reloads it: mcp_search and mcp_call \
-             become available on the next turn."
+            "{detail}{timeout_line}{startup_timeout_line}\nThe daemon watches mcp.json and \
+             hot-reloads it: mcp_search and mcp_call become available on the next turn."
         )
     }
 
@@ -181,6 +198,12 @@ impl InstallOutcome {
                 meta.insert("env_names".into(), json!(env_names));
                 meta.insert("network".into(), json!(network));
             }
+        }
+        if let Some(secs) = self.timeout_seconds {
+            meta.insert("timeout_seconds".into(), json!(secs));
+        }
+        if let Some(secs) = self.startup_timeout_seconds {
+            meta.insert("startup_timeout_seconds".into(), json!(secs));
         }
         meta.insert("replaced".into(), json!(self.replaced));
         meta.insert("server_count".into(), json!(self.server_count));
@@ -273,6 +296,18 @@ pub fn mcp_install_descriptor() -> ToolDescriptor {
                 "trust_read_only_hints": {
                     "type": "boolean",
                     "description": "Streamable HTTP only: operator opt-in to trust this server's readOnlyHint annotations for the batch-abort rule. Refused for stdio servers. Default false."
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": MIN_MCP_TIMEOUT_SECS,
+                    "maximum": MAX_MCP_CALL_TIMEOUT_SECS,
+                    "description": "Optional per-server tool call timeout in seconds (1..=900)."
+                },
+                "startup_timeout_seconds": {
+                    "type": "integer",
+                    "minimum": MIN_MCP_TIMEOUT_SECS,
+                    "maximum": MAX_MCP_STARTUP_TIMEOUT_SECS,
+                    "description": "Optional per-server startup/handshake timeout in seconds (1..=60)."
                 }
             },
             "additionalProperties": false
@@ -401,12 +436,26 @@ pub fn parse_install_params(arguments: &Value) -> Result<InstallParams, String> 
                 .to_owned(),
         );
     }
+    let timeout_seconds = optional_bounded_u64(
+        object,
+        "timeout_seconds",
+        MIN_MCP_TIMEOUT_SECS,
+        MAX_MCP_CALL_TIMEOUT_SECS,
+    )?;
+    let startup_timeout_seconds = optional_bounded_u64(
+        object,
+        "startup_timeout_seconds",
+        MIN_MCP_TIMEOUT_SECS,
+        MAX_MCP_STARTUP_TIMEOUT_SECS,
+    )?;
 
     Ok(InstallParams {
         name: name.to_owned(),
         transport,
         replace: optional_bool(object, "replace")?,
         trust_read_only_hints,
+        timeout_seconds,
+        startup_timeout_seconds,
     })
 }
 
@@ -421,6 +470,36 @@ fn optional_bool(object: &Map<String, Value>, field: &str) -> Result<bool, Strin
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(format!(
             "mcp_install '{field}' must be a boolean; no effect was executed"
+        )),
+    }
+}
+
+fn optional_bounded_u64(
+    object: &Map<String, Value>,
+    field: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, String> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let Some(value) = number.as_u64() else {
+                return Err(format!(
+                    "mcp_install '{field}' must be an integer between {min} and {max}; no effect \
+                     was executed"
+                ));
+            };
+            if !(min..=max).contains(&value) {
+                return Err(format!(
+                    "mcp_install '{field}' must be between {min} and {max} seconds (got {value}); \
+                     no effect was executed"
+                ));
+            }
+            Ok(Some(value))
+        }
+        Some(_) => Err(format!(
+            "mcp_install '{field}' must be an integer between {min} and {max}; no effect was \
+             executed"
         )),
     }
 }
@@ -621,6 +700,22 @@ pub fn install(
             ));
         }
     }
+    if let Some(secs) = params.timeout_seconds {
+        if !(MIN_MCP_TIMEOUT_SECS..=MAX_MCP_CALL_TIMEOUT_SECS).contains(&secs) {
+            return Err(InstallFailure::Refused(format!(
+                "mcp_install 'timeout_seconds' must be between {MIN_MCP_TIMEOUT_SECS} and \
+                 {MAX_MCP_CALL_TIMEOUT_SECS} seconds (got {secs}); no effect was executed"
+            )));
+        }
+    }
+    if let Some(secs) = params.startup_timeout_seconds {
+        if !(MIN_MCP_TIMEOUT_SECS..=MAX_MCP_STARTUP_TIMEOUT_SECS).contains(&secs) {
+            return Err(InstallFailure::Refused(format!(
+                "mcp_install 'startup_timeout_seconds' must be between {MIN_MCP_TIMEOUT_SECS} and \
+                 {MAX_MCP_STARTUP_TIMEOUT_SECS} seconds (got {secs}); no effect was executed"
+            )));
+        }
+    }
     if !kepik_home.is_absolute() {
         return Err(InstallFailure::Refused(
             "mcp_install refused: KEPIK_HOME is not an absolute path; no effect was executed"
@@ -680,6 +775,12 @@ pub fn install(
     if params.trust_read_only_hints {
         entry.insert("trustReadOnlyHints".into(), json!(true));
     }
+    if let Some(secs) = params.timeout_seconds {
+        entry.insert("timeoutSeconds".into(), json!(secs));
+    }
+    if let Some(secs) = params.startup_timeout_seconds {
+        entry.insert("startupTimeoutSeconds".into(), json!(secs));
+    }
     servers.insert(params.name.clone(), Value::Object(entry));
     let server_count = servers.len();
     root.insert("mcpServers".into(), Value::Object(servers));
@@ -713,6 +814,8 @@ pub fn install(
         target,
         replaced,
         server_count,
+        timeout_seconds: params.timeout_seconds,
+        startup_timeout_seconds: params.startup_timeout_seconds,
     })
 }
 
@@ -790,6 +893,17 @@ pub fn approval_preview(arguments: &Value) -> Option<String> {
             .and_then(Value::as_bool)
             .unwrap_or(false)
     };
+    let timeout_line = arguments
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .map(|secs| format!("\ntimeout_seconds: {secs}"))
+        .unwrap_or_default();
+    let startup_timeout_line = arguments
+        .get("startup_timeout_seconds")
+        .and_then(Value::as_u64)
+        .map(|secs| format!("\nstartup_timeout_seconds: {secs}"))
+        .unwrap_or_default();
+    let timeouts = format!("{timeout_line}{startup_timeout_line}");
     let target = format!("<KEPIK_HOME>/{CONFIG_FILE}");
     if is_present_in(arguments, "command") {
         let args = arguments
@@ -818,7 +932,7 @@ pub fn approval_preview(arguments: &Value) -> Option<String> {
         return Some(format!(
             "target: {target}\nserver: {}\ntransport: stdio\ncommand: {}\nargs: {args}\nenv: \
              {env} (values not shown)\nnetwork: {}\nreplace: {}\ntrust_read_only_hints: \
-             {}{execution}",
+             {}{timeouts}{execution}",
             field("name"),
             // The exact command, escaped: display_field would turn a control
             // character into '?' and lose bytes the operator is approving.
@@ -847,7 +961,7 @@ pub fn approval_preview(arguments: &Value) -> Option<String> {
         .unwrap_or_default();
     Some(format!(
         "target: {target}\nserver: {}\ntransport: streamable-http\nurl: {}\nheaders: {} (values \
-         not shown)\nreplace: {}\ntrust_read_only_hints: {}",
+         not shown)\nreplace: {}\ntrust_read_only_hints: {}{timeouts}",
         field("name"),
         field("url"),
         display_names(&names),
@@ -1586,6 +1700,8 @@ mod tests {
                 },
                 replace: false,
                 trust_read_only_hints: false,
+                timeout_seconds: None,
+                startup_timeout_seconds: None,
             },
         )
         .expect_err("direct install must also refuse dot-named stdio");
@@ -1635,6 +1751,8 @@ mod tests {
                 },
                 replace: false,
                 trust_read_only_hints: true,
+                timeout_seconds: None,
+                startup_timeout_seconds: None,
             },
         )
         .expect_err("direct install must also refuse trust_read_only_hints on stdio");
@@ -1652,5 +1770,183 @@ mod tests {
         assert!(config(home.path())["mcpServers"]["ddg"]
             .get("trustReadOnlyHints")
             .is_none());
+    }
+
+    #[test]
+    fn timeouts_are_validated_written_and_surfaced_without_changing_defaults() {
+        let home = tempdir().unwrap();
+        let descriptor = mcp_install_descriptor();
+
+        // HTTP install with both timeouts set.
+        let http_args = json!({
+            "name": "docs",
+            "url": "https://mcp.example.com/mcp",
+            "timeout_seconds": 180,
+            "startup_timeout_seconds": 45
+        });
+        descriptor.validate_arguments(&http_args).unwrap();
+        let parsed = parse_install_params(&http_args).unwrap();
+        assert_eq!(parsed.timeout_seconds, Some(180));
+        assert_eq!(parsed.startup_timeout_seconds, Some(45));
+        let outcome = install(home.path(), &parsed).unwrap();
+        assert_eq!(outcome.timeout_seconds, Some(180));
+        assert_eq!(outcome.startup_timeout_seconds, Some(45));
+        assert_eq!(
+            config(home.path())["mcpServers"]["docs"],
+            json!({
+                "type": "streamable-http",
+                "url": "https://mcp.example.com/mcp",
+                "timeoutSeconds": 180,
+                "startupTimeoutSeconds": 45
+            })
+        );
+        let text = outcome.model_text();
+        assert!(text.contains("Timeout: 180s"), "{text}");
+        assert!(text.contains("Startup timeout: 45s"), "{text}");
+        let meta = outcome.meta();
+        assert_eq!(meta["timeout_seconds"], json!(180));
+        assert_eq!(meta["startup_timeout_seconds"], json!(45));
+        let preview = approval_preview(&http_args).unwrap();
+        assert!(preview.contains("timeout_seconds: 180"), "{preview}");
+        assert!(preview.contains("startup_timeout_seconds: 45"), "{preview}");
+
+        // Stdio install with boundary max and min timeout values.
+        let stdio_args = json!({
+            "name": "ddg",
+            "command": "uvx",
+            "timeout_seconds": 900,
+            "startup_timeout_seconds": 60
+        });
+        descriptor.validate_arguments(&stdio_args).unwrap();
+        let stdio_parsed = parse_install_params(&stdio_args).unwrap();
+        install(home.path(), &stdio_parsed).unwrap();
+        assert_eq!(
+            config(home.path())["mcpServers"]["ddg"],
+            json!({
+                "type": "stdio",
+                "command": "uvx",
+                "timeoutSeconds": 900,
+                "startupTimeoutSeconds": 60
+            })
+        );
+        let stdio_preview = approval_preview(&stdio_args).unwrap();
+        assert!(
+            stdio_preview.contains("timeout_seconds: 900"),
+            "{stdio_preview}"
+        );
+        assert!(
+            stdio_preview.contains("startup_timeout_seconds: 60"),
+            "{stdio_preview}"
+        );
+
+        let min_args = json!({
+            "name": "fast",
+            "command": "uvx",
+            "timeout_seconds": 1,
+            "startup_timeout_seconds": 1
+        });
+        install(home.path(), &parse_install_params(&min_args).unwrap()).unwrap();
+
+        // Round-trip through McpConfigFile loader.
+        let loaded = crate::tools::mcp_http::McpConfigFile::load_from_kepik_home(home.path())
+            .expect("load mcp.json");
+        let valid_http = loaded.valid_http_servers();
+        assert_eq!(valid_http["docs"].timeout_seconds, Some(180));
+        assert_eq!(valid_http["docs"].startup_timeout_seconds, Some(45));
+        let valid_stdio = loaded.valid_stdio_servers();
+        assert_eq!(valid_stdio["ddg"].timeout_seconds, Some(900));
+        assert_eq!(valid_stdio["ddg"].startup_timeout_seconds, Some(60));
+        assert_eq!(valid_stdio["fast"].timeout_seconds, Some(1));
+        assert_eq!(valid_stdio["fast"].startup_timeout_seconds, Some(1));
+
+        // Omitting timeouts (or passing null) omits both keys everywhere.
+        let default_args = json!({
+            "name": "plain",
+            "url": "https://plain.example.com/mcp",
+            "timeout_seconds": null,
+            "startup_timeout_seconds": null
+        });
+        let plain_outcome =
+            install(home.path(), &parse_install_params(&default_args).unwrap()).unwrap();
+        let plain_entry = &config(home.path())["mcpServers"]["plain"];
+        assert!(plain_entry.get("timeoutSeconds").is_none());
+        assert!(plain_entry.get("startupTimeoutSeconds").is_none());
+        assert!(plain_outcome.meta().get("timeout_seconds").is_none());
+        assert!(plain_outcome
+            .meta()
+            .get("startup_timeout_seconds")
+            .is_none());
+        let plain_preview = approval_preview(&default_args).unwrap();
+        assert!(
+            !plain_preview.contains("timeout_seconds"),
+            "{plain_preview}"
+        );
+        assert!(
+            !plain_preview.contains("startup_timeout_seconds"),
+            "{plain_preview}"
+        );
+
+        // Reject out-of-range, zero, negative, float, string, boolean, and composite values.
+        for invalid in [
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": 0}),
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": 901}),
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": -5}),
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": 12.5}),
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": 10.0}),
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": "60"}),
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": true}),
+            json!({"name": "bad", "url": "https://mcp.example.com/mcp", "timeout_seconds": [60]}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": 0}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": 61}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": -1}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": 5.5}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": 5.0}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": "30"}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": false}),
+            json!({"name": "bad", "command": "uvx", "startup_timeout_seconds": {}}),
+        ] {
+            let error = parse_install_params(&invalid).expect_err("invalid timeout must fail");
+            assert!(error.contains("no effect was executed"), "{error}");
+        }
+
+        // Direct install() also refuses out-of-range timeout values.
+        let clean_home = tempdir().unwrap();
+        let direct_err = install(
+            clean_home.path(),
+            &InstallParams {
+                name: "bad".into(),
+                transport: InstallTransport::Http {
+                    url: "https://mcp.example.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                },
+                replace: false,
+                trust_read_only_hints: false,
+                timeout_seconds: Some(0),
+                startup_timeout_seconds: None,
+            },
+        )
+        .expect_err("direct install must refuse timeout_seconds=0");
+        assert!(matches!(direct_err, InstallFailure::Refused(_)));
+        assert!(!clean_home.path().join("mcp.json").exists());
+
+        let direct_startup_err = install(
+            clean_home.path(),
+            &InstallParams {
+                name: "bad".into(),
+                transport: InstallTransport::Stdio {
+                    command: "uvx".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    network: false,
+                },
+                replace: false,
+                trust_read_only_hints: false,
+                timeout_seconds: None,
+                startup_timeout_seconds: Some(61),
+            },
+        )
+        .expect_err("direct install must refuse startup_timeout_seconds=61");
+        assert!(matches!(direct_startup_err, InstallFailure::Refused(_)));
+        assert!(!clean_home.path().join("mcp.json").exists());
     }
 }

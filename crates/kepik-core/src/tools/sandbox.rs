@@ -509,6 +509,24 @@ impl SandboxConfig {
     pub fn default_network(&self) -> NetworkMode {
         self.network
     }
+
+    /// Whether `other` imposes the same MCP spawn/sandbox policy as `self`
+    /// (excluding `machine`, which does not govern stdio MCP servers).
+    pub fn same_mcp_policy(&self, other: &Self) -> bool {
+        let same_common = self.workspace == other.workspace
+            && self.kepik_home == other.kepik_home
+            && self.bwrap == other.bwrap
+            && self.windows_mode == other.windows_mode
+            && self.network == other.network;
+        #[cfg(windows)]
+        {
+            same_common && self.native == other.native
+        }
+        #[cfg(not(windows))]
+        {
+            same_common
+        }
+    }
 }
 
 /// A project's tools share their normal per-user data across commands.
@@ -1082,5 +1100,44 @@ env"#,
             trusted.windows_execution_mode(),
             WindowsExecutionMode::TrustedHost
         );
+    }
+
+    #[test]
+    fn same_mcp_policy_compares_mcp_relevant_fields() {
+        let workspace = tempdir().unwrap();
+        let other_workspace = tempdir().unwrap();
+        let kepik_home = tempdir().unwrap();
+        let base = SandboxConfig::with_bwrap(
+            workspace.path(),
+            kepik_home.path(),
+            None,
+            NetworkMode::Isolated,
+        )
+        .unwrap();
+        let identical = SandboxConfig::with_bwrap(
+            workspace.path(),
+            kepik_home.path(),
+            None,
+            NetworkMode::Isolated,
+        )
+        .unwrap();
+        assert!(base.same_mcp_policy(&identical));
+
+        let different_network =
+            SandboxConfig::with_bwrap(workspace.path(), kepik_home.path(), None, NetworkMode::Full)
+                .unwrap();
+        assert!(!base.same_mcp_policy(&different_network));
+
+        let different_workspace = SandboxConfig::with_bwrap(
+            other_workspace.path(),
+            kepik_home.path(),
+            None,
+            NetworkMode::Isolated,
+        )
+        .unwrap();
+        assert!(!base.same_mcp_policy(&different_workspace));
+
+        let different_mode = base.clone().with_trusted_host();
+        assert!(!base.same_mcp_policy(&different_mode));
     }
 }

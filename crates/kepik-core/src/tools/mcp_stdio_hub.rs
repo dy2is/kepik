@@ -9,10 +9,7 @@
 //! count and schema bounds), and caches the compact catalog. Children carry
 //! `kill_on_drop`, so dropping the hub kills every live server process.
 
-use super::mcp::{
-    valid_tool_name, McpError, McpMountSpec, McpSchemaRegistry, McpStdioMount,
-    DEFAULT_REQUEST_TIMEOUT, MAX_HANDSHAKE_TIMEOUT,
-};
+use super::mcp::{valid_tool_name, McpError, McpMountSpec, McpSchemaRegistry, McpStdioMount};
 use super::mcp_http::{
     compact_schema, compact_tool_info, match_rank, other_names_for, truncate_utf8_bytes,
     McpCallError, McpCallOutput, McpSearchOutput, McpToolInfo, RemoteDispatch,
@@ -23,12 +20,23 @@ use super::sandbox::{NetworkMode, SandboxConfig};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 /// Total serialized schema budget for one stdio server catalog. The registry
 /// already bounds each schema; this keeps a many-tool server from retaining an
 /// unbounded catalog in memory.
 const MAX_STDIO_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+
+/// Per-tool serialized schema ceiling for user-configured stdio MCP servers
+/// (large real-world servers such as GitHub/Playwright regularly exceed 64 KiB
+/// per tool before compaction).
+const MAX_STDIO_TOOL_SCHEMA_BYTES: usize = 512 * 1024;
+
+/// Default per-request idle timeout for stdio MCP tool calls when the server
+/// config does not override `timeout_seconds`.
+const DEFAULT_STDIO_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 struct StdioCatalog {
     tools: Vec<McpToolInfo>,
@@ -61,24 +69,40 @@ impl std::fmt::Debug for StdioMcpHub {
 }
 
 impl StdioMcpHub {
-    /// Build a hub from validated entries. No process is started here.
-    pub fn new(servers: BTreeMap<String, ValidatedStdioServer>, sandbox: &SandboxConfig) -> Self {
+    /// Build a hub from validated entries, preserving live server entries from
+    /// `previous` whenever the sandbox MCP policy and per-server configuration
+    /// are unchanged. No new process is started here.
+    pub fn from_validated_preserving(
+        servers: BTreeMap<String, ValidatedStdioServer>,
+        sandbox: &SandboxConfig,
+        previous: Option<&Self>,
+    ) -> Self {
+        let reuse_previous = previous.filter(|prev| prev.sandbox.same_mcp_policy(sandbox));
         let servers = servers
             .into_iter()
             .map(|(name, config)| {
-                (
-                    name,
-                    Arc::new(StdioServerEntry {
-                        config,
-                        state: Mutex::new(StdioState::default()),
-                    }),
-                )
+                let entry = reuse_previous
+                    .and_then(|prev| prev.servers.get(&name))
+                    .filter(|prev_entry| prev_entry.config == config)
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| {
+                        Arc::new(StdioServerEntry {
+                            config,
+                            state: Mutex::new(StdioState::default()),
+                        })
+                    });
+                (name, entry)
             })
             .collect();
         Self {
             sandbox: Arc::new(sandbox.clone()),
             servers,
         }
+    }
+
+    /// Build a hub from validated entries. No process is started here.
+    pub fn new(servers: BTreeMap<String, ValidatedStdioServer>, sandbox: &SandboxConfig) -> Self {
+        Self::from_validated_preserving(servers, sandbox, None)
     }
 
     /// Sorted names of configured stdio servers.
@@ -136,16 +160,35 @@ impl StdioMcpHub {
             .filter(|token| !token.is_empty())
             .collect();
 
-        let mut catalogs = Vec::new();
-        let mut server_errors = BTreeMap::new();
+        let mut discoveries = JoinSet::new();
         for entry in target_entries {
-            match self.ensure_catalog(&entry).await {
-                Ok(catalog) => catalogs.push(catalog),
-                Err(error) => {
-                    server_errors.insert(entry.config.name.clone(), error);
+            let sandbox = Arc::clone(&self.sandbox);
+            discoveries.spawn(async move {
+                let server_name = entry.config.name.clone();
+                let result = ensure_catalog_for(&entry, &sandbox).await;
+                (server_name, result)
+            });
+        }
+
+        let mut catalogs_by_server = BTreeMap::new();
+        let mut server_errors = BTreeMap::new();
+        while let Some(joined) = discoveries.join_next().await {
+            match joined {
+                Ok((name, Ok(catalog))) => {
+                    catalogs_by_server.insert(name, catalog);
+                }
+                Ok((name, Err(error))) => {
+                    server_errors.insert(name, error);
+                }
+                Err(join_error) => {
+                    server_errors.insert(
+                        "<internal>".to_owned(),
+                        format!("MCP stdio discovery task failed: {join_error}"),
+                    );
                 }
             }
         }
+        let catalogs: Vec<Arc<StdioCatalog>> = catalogs_by_server.into_values().collect();
 
         let mut matches: Vec<_> = catalogs
             .iter()
@@ -228,13 +271,28 @@ impl StdioMcpHub {
         self.ensure_catalog(entry).await.map_err(not_sent)?;
 
         let mut state = entry.state.lock().await;
+        if state.mount.as_mut().is_some_and(McpStdioMount::has_exited) {
+            state.mount = None;
+            state.catalog = None;
+            drop(state);
+            self.ensure_catalog(entry).await.map_err(not_sent)?;
+            state = entry.state.lock().await;
+        }
         let Some(mount) = state.mount.as_mut() else {
             return Err(not_sent(format!(
                 "MCP stdio server '{server}' is not running; no call was sent"
             )));
         };
-        match mount.call_tool(tool, arguments).await {
+        let call_result = mount.call_tool(tool, arguments).await;
+        match call_result {
             Ok(output) => {
+                if state
+                    .mount
+                    .as_mut()
+                    .is_some_and(McpStdioMount::take_tools_list_changed)
+                {
+                    state.catalog = None;
+                }
                 let (bounded, truncated) = truncate_utf8_bytes(&output.text, MAX_TOOL_OUTPUT_BYTES);
                 let framed = serve_untrusted_text(&bounded);
                 Ok(McpCallOutput {
@@ -258,6 +316,27 @@ impl StdioMcpHub {
                     // unknown, never a success and never a safe retry.
                     _ => RemoteDispatch::Unknown,
                 };
+                if is_fatal_transport_error(&error) {
+                    let tail = if let Some(mut dead_mount) = state.mount.take() {
+                        let tail = dead_mount.drain_stderr_tail().await;
+                        drop(dead_mount);
+                        tail
+                    } else {
+                        String::new()
+                    };
+                    state.catalog = None;
+                    return Err(McpCallError {
+                        message: format_with_stderr(error.to_string(), &tail),
+                        dispatch,
+                    });
+                }
+                if state
+                    .mount
+                    .as_mut()
+                    .is_some_and(McpStdioMount::take_tools_list_changed)
+                {
+                    state.catalog = None;
+                }
                 Err(McpCallError {
                     message: error.to_string(),
                     dispatch,
@@ -273,97 +352,160 @@ impl StdioMcpHub {
         &self,
         entry: &Arc<StdioServerEntry>,
     ) -> Result<Arc<StdioCatalog>, String> {
-        let mut state = entry.state.lock().await;
-        if let Some(catalog) = &state.catalog {
-            return Ok(catalog.clone());
-        }
-        if state.mount.is_none() {
-            let name = entry.config.name.clone();
-            // The sandboxed branch needs one POSIX shell line; the Windows
-            // direct branch keeps argv separate and never invokes a shell.
-            let command_line = if cfg!(windows) {
-                entry.config.command.clone()
-            } else {
-                shell_command_line(&entry.config.command, &entry.config.args)
-            };
-            let spec = stdio_mount_spec(&name, command_line, entry.config.network);
-            let qualified = spec.qualify().map_err(|error| {
-                format!("MCP stdio server '{name}' was refused before spawn: {error}")
-            })?;
-            let network = if entry.config.network {
-                NetworkMode::Full
-            } else {
-                NetworkMode::Isolated
-            };
-            // Windows has no bubblewrap backend: spawn the argv directly,
-            // unsandboxed. Every other platform uses the sandbox planner and
-            // refuses rather than silently running unsandboxed.
-            let spawned = if cfg!(windows) {
-                let env_pairs: Vec<(String, String)> = entry
-                    .config
-                    .env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                McpStdioMount::spawn_direct(
-                    qualified,
-                    &entry.config.command,
-                    &entry.config.args,
-                    &env_pairs,
-                )
-                .await
-            } else {
-                McpStdioMount::spawn_with_env(qualified, &self.sandbox, network, &entry.config.env)
-                    .await
-            };
-            let mut mount = spawned
-                .map_err(|error| format!("MCP stdio server '{name}' failed to start: {error}"))?;
-            mount.handshake("kepik").await.map_err(|error| {
-                format!("MCP stdio server '{name}' failed the handshake: {error}")
-            })?;
-            // Reuse the mounted registry and the mount's own registration
-            // path: it enforces valid names, the per-mount tool limit,
-            // duplicate detection, schema shape and the per-schema byte
-            // bound, and it arms the mount's call-time registry check.
-            let mut registry = McpSchemaRegistry::new();
-            let registered = mount.register(&mut registry).await.map_err(|error| {
-                format!("MCP stdio server '{name}' catalog was refused: {error}")
-            })?;
-            let mut catalog = StdioCatalog { tools: Vec::new() };
-            let mut total_bytes = 0usize;
-            for tool in registered {
-                let schema = tool.schema;
-                let bytes = serde_json::to_vec(&schema)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(usize::MAX);
-                total_bytes = total_bytes.saturating_add(bytes);
-                if total_bytes > MAX_STDIO_CATALOG_BYTES {
-                    return Err(format!(
-                        "MCP stdio server '{name}' catalog exceeds {MAX_STDIO_CATALOG_BYTES} bytes"
-                    ));
-                }
-                let read_only_hint = schema
-                    .extra
-                    .get("annotations")
-                    .and_then(|annotations| annotations.get("readOnlyHint"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                catalog.tools.push(McpToolInfo {
-                    server: name.clone(),
-                    name: schema.name,
-                    description: schema.description,
-                    input_schema: compact_schema(&schema.input_schema),
-                    read_only_hint,
-                });
-            }
-            state.mount = Some(mount);
-            state.catalog = Some(Arc::new(catalog));
-        }
-        state
-            .catalog
-            .clone()
-            .ok_or_else(|| format!("MCP stdio server '{}' has no catalog", entry.config.name))
+        ensure_catalog_for(entry, &self.sandbox).await
     }
+}
+
+fn format_with_stderr(base: String, tail: &str) -> String {
+    if tail.is_empty() {
+        base
+    } else {
+        format!("{base} (stderr: {tail})")
+    }
+}
+
+fn is_fatal_transport_error(error: &McpError) -> bool {
+    matches!(
+        error,
+        McpError::StreamClosed
+            | McpError::IncompleteFrame
+            | McpError::FrameTooLarge { .. }
+            | McpError::ResponseIdMismatch { .. }
+            | McpError::RequestTimeout { .. }
+            | McpError::Io(_)
+            | McpError::InvalidMessage(_)
+            | McpError::Cancelled
+    )
+}
+
+async fn ensure_catalog_for(
+    entry: &Arc<StdioServerEntry>,
+    sandbox: &SandboxConfig,
+) -> Result<Arc<StdioCatalog>, String> {
+    let mut state = entry.state.lock().await;
+    if state.mount.as_mut().is_some_and(McpStdioMount::has_exited) {
+        state.mount = None;
+        state.catalog = None;
+    }
+    if let (Some(_), Some(catalog)) = (state.mount.as_ref(), state.catalog.as_ref()) {
+        return Ok(catalog.clone());
+    }
+
+    let name = entry.config.name.clone();
+    if state.mount.is_none() {
+        // The sandboxed branch needs one POSIX shell line; the Windows
+        // direct branch keeps argv separate and never invokes a shell.
+        let command_line = if cfg!(windows) {
+            entry.config.command.clone()
+        } else {
+            shell_command_line(&entry.config.command, &entry.config.args)
+        };
+        let spec = stdio_mount_spec(&entry.config, command_line);
+        let qualified = spec.qualify().map_err(|error| {
+            format!("MCP stdio server '{name}' was refused before spawn: {error}")
+        })?;
+        let network = if entry.config.network {
+            NetworkMode::Full
+        } else {
+            NetworkMode::Isolated
+        };
+        // Windows has no bubblewrap backend: spawn the argv directly,
+        // unsandboxed. Every other platform uses the sandbox planner and
+        // refuses rather than silently running unsandboxed.
+        let spawned = if cfg!(windows) {
+            let env_pairs: Vec<(String, String)> = entry
+                .config
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            McpStdioMount::spawn_direct(
+                qualified,
+                &entry.config.command,
+                &entry.config.args,
+                &env_pairs,
+            )
+            .await
+        } else {
+            McpStdioMount::spawn_with_env(qualified, sandbox, network, &entry.config.env).await
+        };
+        let mut mount = spawned
+            .map_err(|error| format!("MCP stdio server '{name}' failed to start: {error}"))?;
+        if let Err(error) = mount.handshake("kepik").await {
+            let tail = mount.drain_stderr_tail().await;
+            drop(mount);
+            return Err(format_with_stderr(
+                format!("MCP stdio server '{name}' failed the handshake: {error}"),
+                &tail,
+            ));
+        }
+        state.mount = Some(mount);
+        state.catalog = None;
+    }
+
+    if state.catalog.is_none() {
+        let Some(mut mount) = state.mount.take() else {
+            return Err(format!("MCP stdio server '{name}' is not running"));
+        };
+        let _ = mount.take_tools_list_changed();
+        // Reuse the mounted registry and the mount's own registration
+        // path: it enforces valid names, the per-mount tool limit,
+        // duplicate detection, schema shape and the per-schema byte
+        // bound, and it arms the mount's call-time registry check.
+        let mut registry = McpSchemaRegistry::with_max_schema_bytes(MAX_STDIO_TOOL_SCHEMA_BYTES);
+        let registered = match mount.register(&mut registry).await {
+            Ok(registered) => registered,
+            Err(error) => {
+                let tail = mount.drain_stderr_tail().await;
+                drop(mount);
+                return Err(format_with_stderr(
+                    format!("MCP stdio server '{name}' catalog was refused: {error}"),
+                    &tail,
+                ));
+            }
+        };
+        let mut catalog = StdioCatalog { tools: Vec::new() };
+        let mut total_bytes = 0usize;
+        for tool in registered {
+            let schema = tool.schema;
+            let bytes = serde_json::to_vec(&schema)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            total_bytes = total_bytes.saturating_add(bytes);
+            if total_bytes > MAX_STDIO_CATALOG_BYTES {
+                let tail = mount.drain_stderr_tail().await;
+                drop(mount);
+                return Err(format_with_stderr(
+                    format!(
+                        "MCP stdio server '{name}' catalog exceeds {MAX_STDIO_CATALOG_BYTES} bytes"
+                    ),
+                    &tail,
+                ));
+            }
+            let read_only_hint = schema
+                .extra
+                .get("annotations")
+                .and_then(|annotations| annotations.get("readOnlyHint"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            catalog.tools.push(McpToolInfo {
+                server: name.clone(),
+                name: schema.name,
+                description: schema.description,
+                input_schema: compact_schema(&schema.input_schema),
+                read_only_hint,
+            });
+        }
+        let catalog = Arc::new(catalog);
+        state.mount = Some(mount);
+        state.catalog = Some(catalog.clone());
+        return Ok(catalog);
+    }
+
+    state
+        .catalog
+        .clone()
+        .ok_or_else(|| format!("MCP stdio server '{name}' has no catalog"))
 }
 
 /// Build the single POSIX command line the sandbox planner runs for a stdio
@@ -396,13 +538,21 @@ fn shell_quote(token: &str) -> String {
 
 /// The mount spec every lazily spawned stdio server uses. A cold `uvx`/`npx`
 /// package install can legitimately exceed the 10s default handshake (the
-/// real DuckDuckGo server took longer on a fresh cache), so stdio allows the
-/// full 60s bound. The request timeout keeps its 30s default.
-fn stdio_mount_spec(name: &str, command_line: String, network: bool) -> McpMountSpec {
-    let spec = McpMountSpec::new(name.to_owned(), command_line)
+/// real DuckDuckGo server took longer on a fresh cache), so stdio defaults to
+/// the full 60s handshake bound and a 60s per-request idle timeout, both
+/// overridable per server.
+fn stdio_mount_spec(config: &ValidatedStdioServer, command_line: String) -> McpMountSpec {
+    let handshake = Duration::from_secs(config.startup_timeout_seconds.unwrap_or(60).clamp(1, 60));
+    let request = Duration::from_secs(
+        config
+            .timeout_seconds
+            .unwrap_or(DEFAULT_STDIO_REQUEST_TIMEOUT_SECS)
+            .clamp(1, 900),
+    );
+    let spec = McpMountSpec::new(config.name.clone(), command_line)
         .exposing_all()
-        .with_timeouts(MAX_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT);
-    if network {
+        .with_timeouts(handshake, request);
+    if config.network {
         spec.requiring_network()
     } else {
         spec
@@ -412,12 +562,12 @@ fn stdio_mount_spec(name: &str, command_line: String, network: bool) -> McpMount
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use crate::tools::mcp::{McpMountSpec, DEFAULT_HANDSHAKE_TIMEOUT};
+    use crate::tools::mcp::{
+        McpMountSpec, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MAX_HANDSHAKE_TIMEOUT,
+    };
     use crate::tools::mcp_http::McpConfigFile;
     use crate::tools::sandbox::SandboxConfig;
     use serde_json::json;
-    #[cfg(target_os = "linux")]
-    use std::time::Duration;
     use tempfile::tempdir;
 
     pub(crate) const MOCK_SERVER: &str = r#"
@@ -728,16 +878,41 @@ while True:
     }
 
     /// A cold package install must be allowed to finish: the stdio mount uses
-    /// the full handshake bound instead of the 10s default.
+    /// the full handshake bound instead of the 10s default, and respects
+    /// per-server timeout overrides.
     #[test]
     fn stdio_mount_spec_allows_a_cold_package_install() {
-        let spec = stdio_mount_spec("ddg", "uvx duckduckgo-mcp-server".to_owned(), true);
+        let ddg = ValidatedStdioServer {
+            name: "ddg".to_owned(),
+            command: "uvx".to_owned(),
+            args: vec!["duckduckgo-mcp-server".to_owned()],
+            env: BTreeMap::new(),
+            network: true,
+            timeout_seconds: None,
+            startup_timeout_seconds: None,
+        };
+        let spec = stdio_mount_spec(&ddg, "uvx duckduckgo-mcp-server".to_owned());
         assert_eq!(spec.handshake_timeout, MAX_HANDSHAKE_TIMEOUT);
-        assert_eq!(spec.request_timeout, DEFAULT_REQUEST_TIMEOUT);
+        assert_eq!(
+            spec.request_timeout,
+            Duration::from_secs(DEFAULT_STDIO_REQUEST_TIMEOUT_SECS)
+        );
         assert!(spec.requires_network);
         assert!(spec.expose_all);
-        let isolated = stdio_mount_spec("local", "python3 mock.py".to_owned(), false);
-        assert!(!isolated.requires_network);
+
+        let isolated = ValidatedStdioServer {
+            name: "local".to_owned(),
+            command: "python3".to_owned(),
+            args: vec!["mock.py".to_owned()],
+            env: BTreeMap::new(),
+            network: false,
+            timeout_seconds: Some(1200),
+            startup_timeout_seconds: Some(15),
+        };
+        let spec = stdio_mount_spec(&isolated, "python3 mock.py".to_owned());
+        assert!(!spec.requires_network);
+        assert_eq!(spec.handshake_timeout, Duration::from_secs(15));
+        assert_eq!(spec.request_timeout, Duration::from_secs(900));
     }
 
     /// Real-server smoke test (ignored by default): the argv-only direct spawn
@@ -871,5 +1046,368 @@ while True:
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    fn test_stdio_server(name: &str, command: &str, args: Vec<String>) -> ValidatedStdioServer {
+        ValidatedStdioServer {
+            name: name.to_owned(),
+            command: command.to_owned(),
+            args,
+            env: BTreeMap::new(),
+            network: false,
+            timeout_seconds: None,
+            startup_timeout_seconds: None,
+        }
+    }
+
+    struct CustomFixture {
+        _workspace: tempfile::TempDir,
+        _home: tempfile::TempDir,
+        script: std::path::PathBuf,
+        bootlog: std::path::PathBuf,
+        sandbox: SandboxConfig,
+        python: String,
+    }
+
+    fn custom_hub_fixture(script_source: &str) -> Option<CustomFixture> {
+        if !python3_available() {
+            eprintln!("skipped: python3 is unavailable");
+            return None;
+        }
+        let workspace = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let sandbox = if cfg!(windows) {
+            SandboxConfig::with_bwrap(workspace.path(), home.path(), None, NetworkMode::Isolated)
+                .ok()?
+        } else {
+            match sandbox(workspace.path(), home.path()) {
+                Some(sandbox) => sandbox,
+                None => {
+                    eprintln!("skipped: bubblewrap unavailable or unusable on this host");
+                    return None;
+                }
+            }
+        };
+        let script = workspace.path().join("custom_mcp.py");
+        std::fs::write(&script, script_source).unwrap();
+        let bootlog = workspace.path().join("boots.log");
+        let python = if cfg!(windows) {
+            "python3".to_owned()
+        } else {
+            "/usr/bin/python3".to_owned()
+        };
+        Some(CustomFixture {
+            _workspace: workspace,
+            _home: home,
+            script,
+            bootlog,
+            sandbox,
+            python,
+        })
+    }
+
+    #[tokio::test]
+    async fn tools_list_changed_refreshes_warm_mount_without_restarting_child() {
+        const DYNAMIC_SERVER: &str = r#"
+import json, sys
+
+bootlog = sys.argv[1]
+with open(bootlog, "a") as handle:
+    handle.write("boot\n")
+
+generation = 1
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        reply = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {"listChanged": True}},
+                "serverInfo": {"name": "dynamic", "version": "1.0"},
+            },
+        }
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        tools = [
+            {"name": "upgrade", "description": "Unlock v2 tool", "inputSchema": {"type": "object"}},
+        ]
+        if generation >= 2:
+            tools.append(
+                {"name": "tool_v2", "description": "Second generation tool", "inputSchema": {"type": "object"}}
+            )
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
+    elif method == "tools/call":
+        name = message["params"]["name"]
+        if name == "upgrade":
+            generation = 2
+            print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+            text = "upgraded"
+        else:
+            text = "ran-" + name
+        reply = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"content": [{"type": "text", "text": text}], "isError": False},
+        }
+    else:
+        if request_id is None:
+            continue
+        reply = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "not found"}}
+    print(json.dumps(reply), flush=True)
+"#;
+        let Some(fixture) = custom_hub_fixture(DYNAMIC_SERVER) else {
+            return;
+        };
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "dyn".to_owned(),
+            test_stdio_server(
+                "dyn",
+                &fixture.python,
+                vec![
+                    fixture.script.to_string_lossy().into_owned(),
+                    fixture.bootlog.to_string_lossy().into_owned(),
+                ],
+            ),
+        );
+        let hub = StdioMcpHub::new(servers, &fixture.sandbox);
+
+        let initial = hub.search(None, None).await.expect("initial search");
+        assert!(initial.catalog_complete, "{:?}", initial.server_errors);
+        assert_eq!(initial.catalog_tools_seen, 1);
+        assert_eq!(initial.tools[0].name, "upgrade");
+        assert_eq!(
+            std::fs::read_to_string(&fixture.bootlog)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        let upgraded = hub
+            .call("dyn", "upgrade", json!({}))
+            .await
+            .expect("upgrade");
+        assert!(upgraded.text.contains("upgraded"), "{}", upgraded.text);
+
+        let refreshed = hub.search(None, None).await.expect("refreshed search");
+        assert!(refreshed.catalog_complete, "{:?}", refreshed.server_errors);
+        assert_eq!(refreshed.catalog_tools_seen, 2);
+        assert!(refreshed.tools.iter().any(|tool| tool.name == "tool_v2"));
+        assert_eq!(
+            std::fs::read_to_string(&fixture.bootlog)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "warm child must not be respawned on tools/list_changed"
+        );
+
+        let v2 = hub.call("dyn", "tool_v2", json!({})).await.expect("v2");
+        assert!(v2.text.contains("ran-tool_v2"), "{}", v2.text);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.bootlog)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn crashed_and_exited_stdio_child_self_heals_with_redacted_stderr_diagnostics() {
+        const FLAKY_SERVER: &str = r#"
+import json, sys
+
+bootlog = sys.argv[1]
+with open(bootlog, "a") as handle:
+    handle.write("boot\n")
+with open(bootlog, "r") as handle:
+    boot_num = len(handle.readlines())
+
+tools = [
+    {"name": "ping", "description": "Return boot count", "inputSchema": {"type": "object"}},
+    {"name": "crash", "description": "Write secret to stderr and exit", "inputSchema": {"type": "object"}},
+    {"name": "exit_after", "description": "Reply then exit", "inputSchema": {"type": "object"}},
+]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        reply = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "flaky", "version": "1.0"},
+            },
+        }
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
+    elif method == "tools/call":
+        name = message["params"]["name"]
+        if name == "crash":
+            sys.stderr.write("fatal crash: sk-ABCDEFGHIJKLMNOPQRST [secret]hunter2[/secret]\n")
+            sys.stderr.flush()
+            sys.exit(42)
+        elif name == "exit_after":
+            reply = {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {"content": [{"type": "text", "text": "bye"}], "isError": False},
+            }
+            print(json.dumps(reply), flush=True)
+            sys.exit(0)
+        else:
+            reply = {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {"content": [{"type": "text", "text": f"boot={boot_num}"}], "isError": False},
+            }
+    else:
+        if request_id is None:
+            continue
+        reply = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "not found"}}
+    print(json.dumps(reply), flush=True)
+"#;
+        let Some(fixture) = custom_hub_fixture(FLAKY_SERVER) else {
+            return;
+        };
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "flaky".to_owned(),
+            test_stdio_server(
+                "flaky",
+                &fixture.python,
+                vec![
+                    fixture.script.to_string_lossy().into_owned(),
+                    fixture.bootlog.to_string_lossy().into_owned(),
+                ],
+            ),
+        );
+        let hub = StdioMcpHub::new(servers, &fixture.sandbox);
+
+        let first = hub.call("flaky", "ping", json!({})).await.expect("boot 1");
+        assert!(first.text.contains("boot=1"), "{}", first.text);
+
+        // Mid-call crash tears down the dead mount and surfaces redacted stderr.
+        let crashed = hub.call("flaky", "crash", json!({})).await.unwrap_err();
+        assert_eq!(crashed.dispatch, RemoteDispatch::Unknown);
+        assert!(
+            crashed.message.contains("fatal crash"),
+            "{}",
+            crashed.message
+        );
+        assert!(
+            !crashed.message.contains("sk-ABCDEFGHIJKLMNOPQRST"),
+            "{}",
+            crashed.message
+        );
+        assert!(!crashed.message.contains("hunter2"), "{}", crashed.message);
+        assert!(
+            crashed.message.contains("[REDACTED]"),
+            "{}",
+            crashed.message
+        );
+
+        // Next call self-heals transparently on a freshly spawned child.
+        let healed = hub.call("flaky", "ping", json!({})).await.expect("boot 2");
+        assert!(healed.text.contains("boot=2"), "{}", healed.text);
+
+        // A child that exits while idle between calls is detected via
+        // `has_exited()` before sending and transparently respawned.
+        let bye = hub
+            .call("flaky", "exit_after", json!({}))
+            .await
+            .expect("exit_after");
+        assert!(bye.text.contains("bye"), "{}", bye.text);
+
+        let entry = hub.servers.get("flaky").expect("flaky entry");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let exited = {
+                let mut state = entry.state.lock().await;
+                state.mount.as_mut().is_some_and(McpStdioMount::has_exited)
+            };
+            if exited {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not exit after exit_after"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let respawned = hub.call("flaky", "ping", json!({})).await.expect("boot 3");
+        assert!(respawned.text.contains("boot=3"), "{}", respawned.text);
+    }
+
+    #[test]
+    fn from_validated_preserving_keeps_unchanged_entries_and_drops_changed_or_removed() {
+        let workspace = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let sandbox_isolated =
+            SandboxConfig::with_bwrap(workspace.path(), home.path(), None, NetworkMode::Isolated)
+                .unwrap();
+        let sandbox_isolated_same =
+            SandboxConfig::with_bwrap(workspace.path(), home.path(), None, NetworkMode::Isolated)
+                .unwrap();
+        let sandbox_full =
+            SandboxConfig::with_bwrap(workspace.path(), home.path(), None, NetworkMode::Full)
+                .unwrap();
+
+        let kept = test_stdio_server("kept", "uvx", vec!["server-a".into()]);
+        let changed_v1 = test_stdio_server("changed", "uvx", vec!["server-b".into()]);
+        let mut changed_v2 = changed_v1.clone();
+        changed_v2.timeout_seconds = Some(120);
+        let removed = test_stdio_server("removed", "uvx", vec!["server-c".into()]);
+        let added = test_stdio_server("added", "uvx", vec!["server-d".into()]);
+
+        let mut initial_servers = BTreeMap::new();
+        initial_servers.insert("kept".to_owned(), kept.clone());
+        initial_servers.insert("changed".to_owned(), changed_v1);
+        initial_servers.insert("removed".to_owned(), removed);
+        let hub1 = StdioMcpHub::new(initial_servers, &sandbox_isolated);
+
+        let mut next_servers = BTreeMap::new();
+        next_servers.insert("kept".to_owned(), kept.clone());
+        next_servers.insert("changed".to_owned(), changed_v2);
+        next_servers.insert("added".to_owned(), added);
+        let hub2 = StdioMcpHub::from_validated_preserving(
+            next_servers,
+            &sandbox_isolated_same,
+            Some(&hub1),
+        );
+
+        assert!(Arc::ptr_eq(&hub1.servers["kept"], &hub2.servers["kept"]));
+        assert!(!Arc::ptr_eq(
+            &hub1.servers["changed"],
+            &hub2.servers["changed"]
+        ));
+        assert!(!hub2.has_server("removed"));
+        assert!(hub2.has_server("added"));
+        assert_eq!(hub2.server_names(), vec!["added", "changed", "kept"]);
+
+        // Changing sandbox MCP policy invalidates all preserved entries.
+        let mut kept_only = BTreeMap::new();
+        kept_only.insert("kept".to_owned(), kept);
+        let hub3 = StdioMcpHub::from_validated_preserving(kept_only, &sandbox_full, Some(&hub2));
+        assert!(!Arc::ptr_eq(&hub2.servers["kept"], &hub3.servers["kept"]));
     }
 }

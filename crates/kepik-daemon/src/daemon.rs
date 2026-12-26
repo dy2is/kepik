@@ -1651,7 +1651,7 @@ impl Daemon {
         let current_stamp = mcp_json_stamp(&self.config.kepik_home);
         let mut cache = self.mcp_hub.lock().expect("mcp hub cache lock poisoned");
         if cache.stamp != current_stamp {
-            cache.hub = current_stamp.as_ref().and_then(|_| {
+            let next_hub = current_stamp.as_ref().and_then(|_| {
                 // `mcp_disabled` is the daemon's stdio quarantine. HTTP
                 // servers load regardless; stdio entries are only eligible
                 // when the policy allows a sandboxed child.
@@ -1660,8 +1660,13 @@ impl Daemon {
                 } else {
                     self.mcp_sandbox_config()
                 };
-                McpHub::from_kepik_home(&self.config.kepik_home, sandbox.as_ref())
+                McpHub::reload_from_kepik_home(
+                    cache.hub.as_ref(),
+                    &self.config.kepik_home,
+                    sandbox.as_ref(),
+                )
             });
+            cache.hub = next_hub;
             cache.stamp = current_stamp;
         }
         cache.hub.clone()
@@ -8148,6 +8153,182 @@ mod effects_host_tests {
 
         std::fs::remove_file(state.path().join("mcp.json")).unwrap();
         assert!(daemon.current_mcp_hub().is_none());
+    }
+
+    #[tokio::test]
+    async fn current_mcp_hub_surgical_hot_reload_preserves_unchanged_server_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_counting_mock(
+            tool_name: &'static str,
+        ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock MCP server");
+            let addr = listener.local_addr().expect("mock MCP address");
+            let list_count = Arc::new(AtomicUsize::new(0));
+            let counter = list_count.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let counter = counter.clone();
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut buffer = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(read) = stream.read(&mut buffer).await {
+                            if read == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buffer[..read]);
+                            if header_end.is_none() {
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let head = String::from_utf8_lossy(&raw[..pos]);
+                                    for line in head.lines().skip(1) {
+                                        if let Some((key, value)) = line.split_once(':') {
+                                            if key.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = value.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if raw.len() >= end + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(end) = header_end else { return };
+                        let body = &raw[end..raw.len().min(end + content_len)];
+                        let request: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+                        if method == "notifications/initialized" {
+                            let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        let id = request.get("id").cloned();
+                        let payload = match method {
+                            "initialize" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "daemon-mock", "version": "1.0"}
+                                }
+                            }),
+                            "tools/list" => {
+                                counter.fetch_add(1, Ordering::SeqCst);
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [{
+                                            "name": tool_name,
+                                            "description": "Daemon hot-reload test tool",
+                                            "inputSchema": {"type": "object", "properties": {}}
+                                        }]
+                                    }
+                                })
+                            }
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32601, "message": "method not found"}
+                            }),
+                        };
+                        let body = serde_json::to_string(&payload).unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://{addr}/mcp"), list_count, handle)
+        }
+
+        let state = tempdir().unwrap();
+        let daemon = Daemon::new(DaemonConfig::loopback(state.path())).unwrap();
+        let (docs_url, docs_lists, docs_server) = spawn_counting_mock("docs_tool").await;
+        let (api_url, api_lists, api_server) = spawn_counting_mock("api_tool").await;
+
+        std::fs::write(
+            state.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "docs": {"type": "streamable-http", "url": docs_url}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hub1 = daemon.current_mcp_hub().expect("hub1");
+        hub1.search(None, None).await.expect("first search");
+        assert_eq!(docs_lists.load(Ordering::SeqCst), 1);
+
+        // Add api while keeping docs unchanged: docs stays warm across reload.
+        std::fs::write(
+            state.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "docs": {"type": "streamable-http", "url": docs_url},
+                    "api": {"type": "streamable-http", "url": api_url}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hub2 = daemon.current_mcp_hub().expect("hub2");
+        assert!(!Arc::ptr_eq(&hub1, &hub2));
+        assert_eq!(hub2.server_names(), vec!["api", "docs"]);
+        hub2.search(None, None).await.expect("second search");
+        assert_eq!(
+            docs_lists.load(Ordering::SeqCst),
+            1,
+            "unchanged docs server must stay warm across daemon hot-reload"
+        );
+        assert_eq!(api_lists.load(Ordering::SeqCst), 1);
+
+        // Modify docs while keeping api unchanged: docs reloads, api stays warm.
+        std::fs::write(
+            state.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "docs": {"type": "streamable-http", "url": docs_url, "timeoutSeconds": 120},
+                    "api": {"type": "streamable-http", "url": api_url}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hub3 = daemon.current_mcp_hub().expect("hub3");
+        assert!(!Arc::ptr_eq(&hub2, &hub3));
+        hub3.search(None, None).await.expect("third search");
+        assert_eq!(
+            docs_lists.load(Ordering::SeqCst),
+            2,
+            "modified docs server must reload cleanly"
+        );
+        assert_eq!(
+            api_lists.load(Ordering::SeqCst),
+            1,
+            "unchanged api server must stay warm across daemon hot-reload"
+        );
+
+        docs_server.abort();
+        api_server.abort();
     }
 
     /// The daemon wires the unified loader: while `mcp_disabled` quarantines

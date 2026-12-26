@@ -31,15 +31,19 @@ use super::redact;
 use super::sandbox::{NetworkMode, SandboxConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::task::JoinHandle;
+use tokio::time::{timeout, Instant};
 
 /// Protocol version this client requests when a mount does not pin one.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -57,7 +61,7 @@ pub const MAX_TOOLS_PER_MOUNT: usize = 512;
 pub const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
-pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -65,13 +69,25 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// precede the awaited response before the connection fails closed.
 const MAX_SKIPPED_MESSAGES: usize = 64;
 
+/// Upper bound on `notifications/progress` frames accepted during a single
+/// request before failing closed.
+const MAX_PROGRESS_NOTIFICATIONS: usize = 4096;
+
 /// Upper bound on `tools/list` pages fetched for one catalog refresh.
 const MAX_LIST_PAGES: usize = 8;
+
+/// Bounded per-child stderr diagnostic ring buffer size in bytes.
+const MAX_STDERR_RING_BYTES: usize = 4096;
+
+/// Maximum UTF-8 characters surfaced from the redacted stderr tail.
+const MAX_STDERR_TAIL_CHARS: usize = 512;
 
 const JSONRPC_VERSION: &str = "2.0";
 const METHOD_INITIALIZE: &str = "initialize";
 const METHOD_INITIALIZED: &str = "notifications/initialized";
 const METHOD_CANCELLED: &str = "notifications/cancelled";
+const METHOD_PROGRESS: &str = "notifications/progress";
+const METHOD_TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
 const METHOD_LIST_TOOLS: &str = "tools/list";
 const METHOD_CALL_TOOL: &str = "tools/call";
 const CODE_METHOD_NOT_FOUND: i64 = -32601;
@@ -115,7 +131,7 @@ pub enum MountRefusal {
     UnsupportedProtocolVersion(String),
     #[error("mount handshake timeout must be 1 ms..=60 s")]
     InvalidHandshakeTimeout,
-    #[error("mount request timeout must be 1 ms..=300 s")]
+    #[error("mount request timeout must be 1 ms..=900 s")]
     InvalidRequestTimeout,
     #[error("MCP network access was requested without an operator opt-in")]
     NetworkNotPermitted,
@@ -445,14 +461,30 @@ struct RegisteredMount {
 
 /// The mounted schema registry. It knows only what a mount declared and what
 /// that mount's server actually returned; nothing else is reachable.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct McpSchemaRegistry {
     mounts: BTreeMap<String, RegisteredMount>,
+    max_schema_bytes: usize,
+}
+
+impl Default for McpSchemaRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl McpSchemaRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_schema_bytes(MAX_SCHEMA_BYTES)
+    }
+
+    /// Construct a registry with a custom per-tool schema byte bound, clamped
+    /// to `1..=MAX_FRAME_BYTES`.
+    pub fn with_max_schema_bytes(limit: usize) -> Self {
+        Self {
+            mounts: BTreeMap::new(),
+            max_schema_bytes: limit.clamp(1, MAX_FRAME_BYTES),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -501,7 +533,7 @@ impl McpSchemaRegistry {
                     tool: tool.name,
                 });
             }
-            validate_tool_schema(&tool)?;
+            validate_tool_schema(&tool, self.max_schema_bytes)?;
             validated.insert(tool.name.clone(), tool);
         }
         let registered = validated
@@ -563,7 +595,10 @@ impl McpSchemaRegistry {
     }
 }
 
-fn validate_tool_schema(tool: &McpToolSchema) -> Result<(), RegistryError> {
+fn validate_tool_schema(
+    tool: &McpToolSchema,
+    max_schema_bytes: usize,
+) -> Result<(), RegistryError> {
     validate_object_schema(&tool.name, "inputSchema", &tool.input_schema)?;
     if let Some(output) = &tool.output_schema {
         validate_object_schema(&tool.name, "outputSchema", output)?;
@@ -574,11 +609,11 @@ fn validate_tool_schema(tool: &McpToolSchema) -> Result<(), RegistryError> {
             reason: format!("schema is not serializable: {error}"),
         })?
         .len();
-    if bytes > MAX_SCHEMA_BYTES {
+    if bytes > max_schema_bytes {
         return Err(RegistryError::SchemaTooLarge {
             tool: tool.name.clone(),
             bytes,
-            limit: MAX_SCHEMA_BYTES,
+            limit: max_schema_bytes,
         });
     }
     Ok(())
@@ -739,6 +774,7 @@ pub struct McpConnection<R, W> {
     cancelled: BTreeSet<u64>,
     partial: Vec<u8>,
     max_frame_bytes: usize,
+    tools_list_changed: bool,
 }
 
 impl<R, W> McpConnection<R, W>
@@ -756,6 +792,7 @@ where
             cancelled: BTreeSet::new(),
             partial: Vec::new(),
             max_frame_bytes: MAX_FRAME_BYTES,
+            tools_list_changed: false,
         }
     }
 
@@ -776,6 +813,12 @@ where
 
     pub fn max_frame_bytes(&self) -> usize {
         self.max_frame_bytes
+    }
+
+    /// Return whether a `notifications/tools/list_changed` notification was
+    /// observed since the previous call, resetting the flag to `false`.
+    pub fn take_tools_list_changed(&mut self) -> bool {
+        std::mem::replace(&mut self.tools_list_changed, false)
     }
 
     /// Send `initialize`, validate the answer, then send
@@ -806,7 +849,7 @@ where
         });
         self.write_request(id, METHOD_INITIALIZE, Some(params))
             .await?;
-        let result = match timeout(limit, self.read_response(id, METHOD_INITIALIZE)).await {
+        let result = match timeout(limit, self.read_response(id, METHOD_INITIALIZE, None)).await {
             Ok(result) => result?,
             Err(_) => return Err(McpError::HandshakeTimeout),
         };
@@ -987,13 +1030,14 @@ where
         }
         let id = self.take_id();
         self.write_request(id, method, params).await?;
+        let hard_window = limit
+            .saturating_mul(4)
+            .min(Duration::from_secs(1800))
+            .max(limit.min(Duration::from_secs(86_400)));
+        let hard_deadline = Instant::now() + hard_window;
+        let progress_timeouts = Some((limit, hard_deadline));
         let Some(cancel) = cancel else {
-            return match timeout(limit, self.read_response(id, method)).await {
-                Ok(result) => result,
-                Err(_) => Err(McpError::RequestTimeout {
-                    method: method.to_owned(),
-                }),
-            };
+            return self.read_response(id, method, progress_timeouts).await;
         };
         let mut cancelled = false;
         let result = {
@@ -1004,12 +1048,7 @@ where
                     cancelled = true;
                     Err(McpError::Cancelled)
                 }
-                result = timeout(limit, self.read_response(id, method)) => match result {
-                    Ok(inner) => inner,
-                    Err(_) => Err(McpError::RequestTimeout {
-                        method: method.to_owned(),
-                    }),
-                },
+                result = self.read_response(id, method, progress_timeouts) => result,
             }
         };
         if cancelled {
@@ -1026,10 +1065,35 @@ where
         result
     }
 
-    async fn read_response(&mut self, expected_id: u64, method: &str) -> Result<Value, McpError> {
+    async fn read_response(
+        &mut self,
+        expected_id: u64,
+        method: &str,
+        progress_timeouts: Option<(Duration, Instant)>,
+    ) -> Result<Value, McpError> {
         let mut skipped = 0usize;
+        let mut progress_count = 0usize;
+        let mut frame_deadline = progress_timeouts
+            .map(|(idle_limit, hard_deadline)| (Instant::now() + idle_limit).min(hard_deadline));
         loop {
-            let line = self.read_frame_line().await?;
+            let line = if let Some(deadline) = frame_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(McpError::RequestTimeout {
+                        method: method.to_owned(),
+                    });
+                }
+                match timeout(remaining, self.read_frame_line()).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(McpError::RequestTimeout {
+                            method: method.to_owned(),
+                        });
+                    }
+                }
+            } else {
+                self.read_frame_line().await?
+            };
             let message: Value = serde_json::from_slice(&line)
                 .map_err(|error| McpError::InvalidMessage(format!("frame is not JSON: {error}")))?;
             let object = message.as_object().ok_or_else(|| {
@@ -1053,15 +1117,13 @@ where
                 .get("method")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            match (message_id, message_method) {
-                (Some(id), Some(method)) => {
+            match (message_id, message_method.as_deref()) {
+                (Some(id), Some(server_method)) => {
                     // Server-initiated request: refused, never served.
-                    self.write_error_response(
-                        id,
-                        CODE_METHOD_NOT_FOUND,
-                        &format!("client does not serve server-initiated method '{method}'"),
-                    )
-                    .await?;
+                    let err_msg =
+                        format!("client does not serve server-initiated method '{server_method}'");
+                    self.write_error_response(id, CODE_METHOD_NOT_FOUND, &err_msg)
+                        .await?;
                     skipped += 1;
                 }
                 (Some(id), None) => {
@@ -1094,6 +1156,23 @@ where
                             actual,
                         });
                     }
+                }
+                (None, Some(METHOD_PROGRESS)) => {
+                    if let Some((idle_limit, hard_deadline)) = progress_timeouts {
+                        progress_count += 1;
+                        if progress_count > MAX_PROGRESS_NOTIFICATIONS {
+                            return Err(McpError::InvalidMessage(format!(
+                                "more than {MAX_PROGRESS_NOTIFICATIONS} progress notifications while awaiting '{method}'"
+                            )));
+                        }
+                        frame_deadline = Some((Instant::now() + idle_limit).min(hard_deadline));
+                        continue;
+                    }
+                    skipped += 1;
+                }
+                (None, Some(METHOD_TOOLS_LIST_CHANGED)) => {
+                    self.tools_list_changed = true;
+                    skipped += 1;
                 }
                 (None, Some(_)) => skipped += 1,
                 (None, None) => {
@@ -1255,6 +1334,10 @@ where
         self.connection.is_initialized()
     }
 
+    pub fn take_tools_list_changed(&mut self) -> bool {
+        self.connection.take_tools_list_changed()
+    }
+
     pub async fn handshake(&mut self, client_name: &str) -> Result<McpHandshake, McpError> {
         let protocol_version = self.mount.protocol_version().to_owned();
         let limit = self.mount.handshake_timeout();
@@ -1330,6 +1413,46 @@ where
     }
 }
 
+fn json_value_matches_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        _ => true,
+    }
+}
+
+fn validate_property_type(name: &str, value: &Value, property: &Value) -> Result<(), String> {
+    match property.get("type") {
+        Some(Value::String(expected)) => {
+            if !json_value_matches_type(value, expected) {
+                return Err(format!(
+                    "argument '{name}' has the wrong type; expected {expected}"
+                ));
+            }
+        }
+        Some(Value::Array(expected_types)) => {
+            let types: Vec<&str> = expected_types.iter().filter_map(Value::as_str).collect();
+            if !types.is_empty()
+                && !types
+                    .iter()
+                    .any(|expected| json_value_matches_type(value, expected))
+            {
+                return Err(format!(
+                    "argument '{name}' has the wrong type; expected one of {}",
+                    types.join(", ")
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_tool_arguments(schema: &McpToolSchema, arguments: &Value) -> Result<(), String> {
     let object = arguments
         .as_object()
@@ -1338,10 +1461,13 @@ fn validate_tool_arguments(schema: &McpToolSchema, arguments: &Value) -> Result<
         .input_schema
         .as_object()
         .ok_or_else(|| "input schema must be a JSON object".to_owned())?;
-    let properties = schema_object
-        .get("properties")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "input schema properties must be an object".to_owned())?;
+    let empty_properties = Map::new();
+    let properties = match schema_object.get("properties") {
+        Some(value) => value
+            .as_object()
+            .ok_or_else(|| "input schema properties must be an object".to_owned())?,
+        None => &empty_properties,
+    };
     if let Some(required) = schema_object.get("required").and_then(Value::as_array) {
         for name in required.iter().filter_map(Value::as_str) {
             if !object.contains_key(name) {
@@ -1350,34 +1476,92 @@ fn validate_tool_arguments(schema: &McpToolSchema, arguments: &Value) -> Result<
         }
     }
     for (name, value) in object {
-        let property = properties
-            .get(name)
-            .ok_or_else(|| format!("unknown argument '{name}' is not in the schema"))?;
-        if let Some(expected) = property.get("type").and_then(Value::as_str) {
-            let valid = match expected {
-                "null" => value.is_null(),
-                "boolean" => value.is_boolean(),
-                "object" => value.is_object(),
-                "array" => value.is_array(),
-                "string" => value.is_string(),
-                "number" => value.is_number(),
-                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-                _ => true,
-            };
-            if !valid {
-                return Err(format!(
-                    "argument '{name}' has the wrong type; expected {expected}"
-                ));
+        if let Some(property) = properties.get(name) {
+            validate_property_type(name, value, property)?;
+        } else {
+            match schema_object.get("additionalProperties") {
+                Some(Value::Bool(true)) => {}
+                Some(additional @ Value::Object(_)) => {
+                    validate_property_type(name, value, additional)?;
+                }
+                _ => {
+                    return Err(format!("unknown argument '{name}' is not in the schema"));
+                }
             }
         }
     }
     Ok(())
 }
 
+fn push_stderr_chunk(ring: &mut VecDeque<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_STDERR_RING_BYTES {
+        ring.clear();
+        let tail = &chunk[chunk.len() - MAX_STDERR_RING_BYTES..];
+        ring.extend(tail.iter().copied());
+        return;
+    }
+    let overflow = (ring.len() + chunk.len()).saturating_sub(MAX_STDERR_RING_BYTES);
+    if overflow > 0 {
+        ring.drain(..overflow);
+    }
+    ring.extend(chunk.iter().copied());
+}
+
+fn format_stderr_tail(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let redacted = redact::redact_text(trimmed);
+    let count = redacted.chars().count();
+    if count <= MAX_STDERR_TAIL_CHARS {
+        return redacted;
+    }
+    let keep = MAX_STDERR_TAIL_CHARS - 3;
+    let start = redacted
+        .char_indices()
+        .nth(count - keep)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    format!("...{}", &redacted[start..])
+}
+
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> (Arc<Mutex<VecDeque<u8>>>, JoinHandle<()>) {
+    let ring = Arc::new(Mutex::new(VecDeque::with_capacity(
+        MAX_STDERR_RING_BYTES.min(1024),
+    )));
+    let ring_writer = Arc::clone(&ring);
+    let task = tokio::spawn(async move {
+        let mut buffer = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if let Ok(mut guard) = ring_writer.lock() {
+                        push_stderr_chunk(&mut guard, &buffer[..read]);
+                    }
+                }
+            }
+        }
+    });
+    (ring, task)
+}
+
 /// A qualified MCP mount running as a sandboxed child process with piped stdio.
 pub struct McpStdioMount {
     mount: McpMount<BufReader<ChildStdout>, ChildStdin>,
     child: Child,
+    stderr_ring: Arc<Mutex<VecDeque<u8>>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for McpStdioMount {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for McpStdioMount {
@@ -1393,8 +1577,8 @@ impl std::fmt::Debug for McpStdioMount {
 
 impl McpStdioMount {
     /// Spawn a qualified mount through the shared sandbox planner and the
-    /// shared environment/process constructor. Server stderr is discarded: it
-    /// is never model-visible and never retained.
+    /// shared environment/process constructor. Server stderr is drained into a
+    /// bounded, redacted diagnostic ring buffer.
     ///
     /// `network` may only be `Full` for a mount that explicitly declared
     /// `requiring_network()`; anything else is refused before planning.
@@ -1412,8 +1596,9 @@ impl McpStdioMount {
     /// a literal argv element and can never become shell syntax.
     ///
     /// The daemon environment is inherited; `env` is applied on top. Values may
-    /// be credentials and are never logged. stderr is discarded, stdin/stdout
-    /// are piped for JSON-RPC, and the child is killed on drop.
+    /// be credentials and are never logged. stderr is drained into a bounded,
+    /// redacted diagnostic ring buffer, stdin/stdout are piped for JSON-RPC,
+    /// and the child is killed on drop.
     pub async fn spawn_direct(
         mount: QualifiedMount,
         command: &str,
@@ -1426,20 +1611,24 @@ impl McpStdioMount {
         process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = process.spawn()?;
         let stdin = child.stdin.take().ok_or(McpError::StdioUnavailable)?;
         let stdout = child.stdout.take().ok_or(McpError::StdioUnavailable)?;
+        let stderr = child.stderr.take().ok_or(McpError::StdioUnavailable)?;
+        let (stderr_ring, stderr_task) = spawn_stderr_drain(stderr);
         Ok(Self {
             mount: McpMount::new(mount, BufReader::new(stdout), stdin),
             child,
+            stderr_ring,
+            stderr_task: Some(stderr_task),
         })
     }
 
     /// Spawn a qualified mount through the shared sandbox planner and the
-    /// shared environment/process constructor. Server stderr is discarded: it
-    /// is never model-visible and never retained.
+    /// shared environment/process constructor. Server stderr is drained into a
+    /// bounded, redacted diagnostic ring buffer.
     ///
     /// `network` may only be `Full` for a mount that explicitly declared
     /// `requiring_network()`; anything else is refused before planning.
@@ -1491,14 +1680,18 @@ impl McpStdioMount {
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true);
             let mut child = command.spawn()?;
             let stdin = child.stdin.take().ok_or(McpError::StdioUnavailable)?;
             let stdout = child.stdout.take().ok_or(McpError::StdioUnavailable)?;
+            let stderr = child.stderr.take().ok_or(McpError::StdioUnavailable)?;
+            let (stderr_ring, stderr_task) = spawn_stderr_drain(stderr);
             Ok(Self {
                 mount: McpMount::new(mount, BufReader::new(stdout), stdin),
                 child,
+                stderr_ring,
+                stderr_task: Some(stderr_task),
             })
         }
     }
@@ -1517,6 +1710,44 @@ impl McpStdioMount {
 
     pub fn is_initialized(&self) -> bool {
         self.mount.is_initialized()
+    }
+
+    pub fn take_tools_list_changed(&mut self) -> bool {
+        self.mount.take_tools_list_changed()
+    }
+
+    /// Return the redacted tail (up to 512 UTF-8 chars) of bytes drained from
+    /// the child's stderr pipe, or an empty string if nothing was captured.
+    pub fn stderr_tail(&self) -> String {
+        let bytes: Vec<u8> = match self.stderr_ring.lock() {
+            Ok(guard) => guard.iter().copied().collect(),
+            Err(poisoned) => poisoned.into_inner().iter().copied().collect(),
+        };
+        format_stderr_tail(&bytes)
+    }
+
+    /// Briefly wait for the stderr drainer to observe EOF after a fatal
+    /// failure, then return the redacted tail.
+    pub(crate) async fn drain_stderr_tail(&mut self) -> String {
+        if !self.has_exited() {
+            tokio::task::yield_now().await;
+        }
+        if self.has_exited() {
+            if let Some(handle) = self.stderr_task.as_mut() {
+                if timeout(Duration::from_millis(100), handle).await.is_ok() {
+                    self.stderr_task = None;
+                }
+            }
+        } else if self.stderr_tail().is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        self.stderr_tail()
+    }
+
+    /// Non-blocking liveness probe: returns `true` when the child has exited
+    /// or can no longer be polled, and `false` while it is still running.
+    pub fn has_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     pub async fn handshake(&mut self, client_name: &str) -> Result<McpHandshake, McpError> {
@@ -1756,5 +1987,289 @@ mod tests {
             "files"
         );
         assert_eq!(registry.all_tools().len(), 1);
+    }
+
+    #[test]
+    fn registry_with_custom_schema_limit_accepts_large_schema_while_default_rejects_it() {
+        let mount = McpMountSpec::new("large", "cmd")
+            .exposing_all()
+            .with_timeouts(MAX_HANDSHAKE_TIMEOUT, Duration::from_secs(900))
+            .qualify()
+            .expect("900s request timeout qualifies");
+        assert_eq!(
+            McpMountSpec::new("large", "cmd")
+                .exposing_all()
+                .with_timeouts(MAX_HANDSHAKE_TIMEOUT, Duration::from_secs(901))
+                .qualify(),
+            Err(MountRefusal::InvalidRequestTimeout)
+        );
+
+        let mut large = McpToolSchema::new("complex_tool");
+        large.input_schema = json!({
+            "type": "object",
+            "properties": {
+                "payload": {
+                    "type": "string",
+                    "description": "x".repeat(180 * 1024)
+                }
+            }
+        });
+
+        let mut default_registry = McpSchemaRegistry::new();
+        assert!(matches!(
+            default_registry.register_mount(&mount, vec![large.clone()]),
+            Err(RegistryError::SchemaTooLarge {
+                limit: MAX_SCHEMA_BYTES,
+                ..
+            })
+        ));
+
+        let mut large_registry = McpSchemaRegistry::with_max_schema_bytes(512 * 1024);
+        let registered = large_registry
+            .register_mount(&mount, vec![large])
+            .expect("custom 512 KiB limit accepts ~180 KiB schema");
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].provider_name, "mcp.large.complex_tool");
+    }
+
+    #[test]
+    fn validate_tool_arguments_supports_real_world_json_schema_forms() {
+        // 0-arg tool whose inputSchema omits `properties`.
+        let mut zero_arg = McpToolSchema::new("ping");
+        zero_arg.input_schema = json!({"type": "object"});
+        assert_eq!(validate_tool_arguments(&zero_arg, &json!({})), Ok(()));
+        assert!(validate_tool_arguments(&zero_arg, &json!({"extra": 1})).is_err());
+
+        // Present but non-object `properties` must still fail cleanly.
+        let mut bad_props = McpToolSchema::new("bad");
+        bad_props.input_schema = json!({"type": "object", "properties": []});
+        assert!(validate_tool_arguments(&bad_props, &json!({})).is_err());
+
+        // `additionalProperties: true` allows extra keys; `false` rejects them.
+        let mut open = McpToolSchema::new("open");
+        open.input_schema = json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "additionalProperties": true
+        });
+        assert_eq!(
+            validate_tool_arguments(&open, &json!({"id": "abc", "extra": 42, "flag": true})),
+            Ok(())
+        );
+        let mut open_typed = McpToolSchema::new("open_typed");
+        open_typed.input_schema = json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "additionalProperties": {"type": "number"}
+        });
+        assert_eq!(
+            validate_tool_arguments(&open_typed, &json!({"id": "abc", "extra": 42})),
+            Ok(())
+        );
+        assert!(
+            validate_tool_arguments(&open_typed, &json!({"id": "abc", "extra": "no"})).is_err()
+        );
+
+        let mut closed = McpToolSchema::new("closed");
+        closed.input_schema = json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "additionalProperties": false
+        });
+        assert!(validate_tool_arguments(&closed, &json!({"id": "abc", "extra": 42})).is_err());
+
+        // Union types such as FastMCP/Pydantic `["string", "null"]`.
+        let mut union = McpToolSchema::new("search");
+        union.input_schema = json!({
+            "type": "object",
+            "properties": {
+                "filter": {"type": ["string", "null"]}
+            }
+        });
+        assert_eq!(
+            validate_tool_arguments(&union, &json!({"filter": "docs"})),
+            Ok(())
+        );
+        assert_eq!(
+            validate_tool_arguments(&union, &json!({"filter": null})),
+            Ok(())
+        );
+        assert!(validate_tool_arguments(&union, &json!({"filter": 123})).is_err());
+    }
+
+    #[test]
+    fn stderr_ring_and_tail_bound_redact_and_truncate_safely() {
+        let mut ring = VecDeque::new();
+        push_stderr_chunk(&mut ring, &vec![b'a'; MAX_STDERR_RING_BYTES + 128]);
+        assert_eq!(ring.len(), MAX_STDERR_RING_BYTES);
+        push_stderr_chunk(
+            &mut ring,
+            b"tail secret sk-ABCDEFGHIJKLMNOPQRST [secret]hunter2[/secret] ok",
+        );
+        assert_eq!(ring.len(), MAX_STDERR_RING_BYTES);
+        let bytes: Vec<u8> = ring.iter().copied().collect();
+        let tail = format_stderr_tail(&bytes);
+        assert!(tail.chars().count() <= MAX_STDERR_TAIL_CHARS);
+        assert!(!tail.contains("sk-ABCDEFGHIJKLMNOPQRST"), "{tail}");
+        assert!(!tail.contains("hunter2"), "{tail}");
+        assert!(tail.contains("[REDACTED]"), "{tail}");
+        assert!(tail.ends_with("ok"), "{tail}");
+
+        // Multi-byte UTF-8 truncation must never panic and stays <= 512 chars.
+        let multibyte = "é".repeat(600);
+        let truncated = format_stderr_tail(multibyte.as_bytes());
+        assert_eq!(truncated.chars().count(), MAX_STDERR_TAIL_CHARS);
+        assert!(truncated.starts_with("..."));
+    }
+
+    async fn duplex_send(writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, value: Value) {
+        let mut encoded = serde_json::to_vec(&value).unwrap();
+        encoded.push(b'\n');
+        writer.write_all(&encoded).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    async fn duplex_recv(
+        reader: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    ) -> Value {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).await.unwrap();
+        assert!(read > 0, "duplex closed unexpectedly");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn progress_notifications_extend_idle_timeout_and_still_timeout_when_stalled() {
+        let mount_spec = McpMountSpec::new("progress", "fake")
+            .exposing(["slow"])
+            .with_timeouts(Duration::from_millis(500), Duration::from_millis(250))
+            .qualify()
+            .expect("qualify");
+        let (client_stream, server_stream) = tokio::io::duplex(128 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, mut server_write) = tokio::io::split(server_stream);
+        let mut server_read = BufReader::new(server_read);
+        let mut mount = McpMount::new(mount_spec, BufReader::new(client_read), client_write);
+
+        let server = tokio::spawn(async move {
+            let init = duplex_recv(&mut server_read).await;
+            duplex_send(
+                &mut server_write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "progress-mock", "version": "1.0"}
+                    }
+                }),
+            )
+            .await;
+            let _initialized = duplex_recv(&mut server_read).await;
+
+            let list = duplex_recv(&mut server_read).await;
+            duplex_send(
+                &mut server_write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": list["id"],
+                    "result": {
+                        "tools": [{
+                            "name": "slow",
+                            "description": "Emits progress",
+                            "inputSchema": {"type": "object"}
+                        }]
+                    }
+                }),
+            )
+            .await;
+
+            // Call 1: emit 70 progress notifications (> MAX_SKIPPED_MESSAGES=64)
+            // spanning > 250ms total elapsed time, then succeed. Also emit
+            // notifications/tools/list_changed to verify flag tracking.
+            let call1 = duplex_recv(&mut server_read).await;
+            for burst in 0..7usize {
+                for step in 0..10usize {
+                    duplex_send(
+                        &mut server_write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": METHOD_PROGRESS,
+                            "params": {
+                                "progressToken": "tok",
+                                "progress": burst * 10 + step + 1,
+                                "total": 70
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                if burst < 6 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            duplex_send(
+                &mut server_write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": METHOD_TOOLS_LIST_CHANGED
+                }),
+            )
+            .await;
+            duplex_send(
+                &mut server_write,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": call1["id"],
+                    "result": {
+                        "content": [{"type": "text", "text": "completed"}],
+                        "isError": false
+                    }
+                }),
+            )
+            .await;
+
+            // Call 2: emit two progress updates then stall; client must time out.
+            let _call2 = duplex_recv(&mut server_read).await;
+            for step in 1..=2 {
+                duplex_send(
+                    &mut server_write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": METHOD_PROGRESS,
+                        "params": {"progressToken": "tok2", "progress": step}
+                    }),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        mount.handshake("kepik-test").await.expect("handshake");
+        let mut registry = McpSchemaRegistry::new();
+        mount.register(&mut registry).await.expect("register");
+
+        let started = Instant::now();
+        let output = mount
+            .call_tool("slow", json!({}))
+            .await
+            .expect("progress notifications kept request alive");
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "expected elapsed >= request_timeout, got {:?}",
+            started.elapsed()
+        );
+        assert_eq!(output.text, "completed");
+        assert!(mount.take_tools_list_changed());
+        assert!(!mount.take_tools_list_changed());
+
+        let stalled = mount.call_tool("slow", json!({})).await.unwrap_err();
+        assert!(matches!(
+            stalled,
+            McpError::RequestTimeout { ref method } if method == METHOD_CALL_TOOL
+        ));
+        server.abort();
     }
 }
