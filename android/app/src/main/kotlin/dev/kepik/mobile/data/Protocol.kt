@@ -170,6 +170,7 @@ data class QueueItem(
   val text: String,
   val mode: String = "seam",
   val state: String = "queued",
+  val attachments: List<AttachmentItem> = emptyList(),
 )
 
 /** Live subagent status tracked from `subagent_spawn` / `subagent_progress` / `subagent_finish`. */
@@ -674,7 +675,14 @@ fun parseQueueItem(element: JsonElement?): QueueItem? {
   val text = obj.stringOrNull("text") ?: ""
   val mode = obj.stringOrNull("mode") ?: "seam"
   val state = obj.stringOrNull("state") ?: "queued"
-  return QueueItem(qid = qid, text = text, mode = mode, state = state)
+  val attachments = (obj["attachments"] as? JsonArray)?.mapNotNull(::parseAttachmentItem).orEmpty()
+  return QueueItem(
+    qid = qid,
+    text = text,
+    mode = mode,
+    state = state,
+    attachments = attachments,
+  )
 }
 
 fun parseQueueList(element: JsonElement?): List<QueueItem> {

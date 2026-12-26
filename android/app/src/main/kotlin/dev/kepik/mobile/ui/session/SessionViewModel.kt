@@ -1,16 +1,21 @@
 package dev.kepik.mobile.ui.session
 
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.kepik.mobile.R
 import dev.kepik.mobile.data.ApprovalDecision
 import dev.kepik.mobile.data.AttachmentItem
 import dev.kepik.mobile.data.AttachmentPreviewResult
+import dev.kepik.mobile.data.AttachmentUploadMessages
 import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.KepikApi
+import dev.kepik.mobile.data.KepikClient
+import dev.kepik.mobile.data.KepikException
 import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.PendingUpload
 import dev.kepik.mobile.data.PermissionsState
@@ -18,6 +23,7 @@ import dev.kepik.mobile.data.ProviderStatusSnapshot
 import dev.kepik.mobile.data.SessionSummary
 import dev.kepik.mobile.data.WireEvent
 import dev.kepik.mobile.data.uploadSelection
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -67,6 +73,54 @@ data class SessionUiState(
         (draft.isNotBlank() || pendingAttachments.isNotEmpty())
 }
 
+/** Localized session UI messages; defaults remain Android-free for JVM unit tests. */
+data class SessionMessages(
+  val connectionFailed: () -> String = {
+    sessionLocalized(
+      "Connection failed. Check the daemon URL in settings.",
+      "Échec de la connexion. Vérifiez l’URL du démon dans les paramètres.",
+    )
+  },
+  val notConnected: () -> String = {
+    sessionLocalized(
+      "Not connected to the Kepik daemon.",
+      "Non connecté au démon Kepik.",
+    )
+  },
+  val operatorNoteEmpty: () -> String = {
+    sessionLocalized(
+      "Enter an operator note before sending.",
+      "Saisissez une note opérateur avant d’envoyer.",
+    )
+  },
+  val queueExpired: () -> String = {
+    sessionLocalized(
+      KepikClient.DEFAULT_EXPIRED_MESSAGE_EN,
+      KepikClient.DEFAULT_EXPIRED_MESSAGE_FR,
+    )
+  },
+) {
+  companion object {
+    val Default: SessionMessages = SessionMessages()
+
+    fun fromContext(context: Context): SessionMessages {
+      val connFailed = context.getString(R.string.error_connection_failed)
+      val notConn = context.getString(R.string.connection_error_not_connected)
+      val noteEmpty = context.getString(R.string.error_operator_note_empty)
+      val expired = context.getString(R.string.error_queue_expired)
+      return SessionMessages(
+        connectionFailed = { connFailed },
+        notConnected = { notConn },
+        operatorNoteEmpty = { noteEmpty },
+        queueExpired = { expired },
+      )
+    }
+  }
+}
+
+private fun sessionLocalized(en: String, fr: String): String =
+  if (Locale.getDefault().language.equals("fr", ignoreCase = true)) fr else en
+
 /**
  * Owns the session lifecycle: attach, replay, live tail, live frames, composer
  * and gate actions.
@@ -79,6 +133,7 @@ class SessionViewModel(
   private val client: KepikApi,
   val sessionId: String,
   private val reducer: SessionReducer = SessionReducer(),
+  private val messages: SessionMessages = SessionMessages.Default,
 ) : ViewModel() {
 
   private val _state = MutableStateFlow(SessionUiState(sessionId = sessionId))
@@ -142,7 +197,7 @@ class SessionViewModel(
         _state.value =
           _state.value.copy(
             loading = false,
-            attachError = "Connection failed. Check the daemon URL in settings.",
+            attachError = messages.connectionFailed(),
           )
       ConnectionState.Idle -> needsAttach = true
     }
@@ -266,7 +321,7 @@ class SessionViewModel(
     }
     if (!snapshot.connected) {
       _state.value =
-        snapshot.copy(composerError = "Not connected to the Kepik daemon.")
+        snapshot.copy(composerError = messages.notConnected())
       return
     }
     sendJob =
@@ -278,7 +333,7 @@ class SessionViewModel(
               _state.value =
                 _state.value.copy(
                   sending = false,
-                  composerError = "Enter an operator note before sending.",
+                  composerError = messages.operatorNoteEmpty(),
                 )
               return@launch
             }
@@ -306,27 +361,48 @@ class SessionViewModel(
         } catch (cancellation: CancellationException) {
           throw cancellation
         } catch (failure: Throwable) {
+          val errorText =
+            when {
+              failure is KepikException &&
+                failure.code == KepikClient.CODE_EXPIRED &&
+                KepikClient.isDefaultExpiredMessage(failure.message) ->
+                messages.queueExpired()
+              failure is KepikException && failure.code == KepikClient.CODE_NOT_CONNECTED ->
+                messages.notConnected()
+              else -> failure.message ?: failure.toString()
+            }
           _state.value =
             _state.value.copy(
               sending = false,
-              composerError = failure.message ?: failure.toString(),
+              composerError = errorText,
             )
         }
       }
   }
 
-  fun uploadAndStageAttachments(files: List<PendingUpload>) {
+  fun uploadAndStageAttachments(
+    files: List<PendingUpload>,
+    uploadMessages: AttachmentUploadMessages = AttachmentUploadMessages.Default,
+  ) {
     if (_state.value.uploadingAttachments || _state.value.sending) return
     viewModelScope.launch {
       _state.value = _state.value.copy(uploadingAttachments = true, composerError = null)
       try {
-        client.uploadSelection(sessionId, _state.value.pendingAttachments, files) { item ->
+        client.uploadSelection(
+          sessionId = sessionId,
+          pending = _state.value.pendingAttachments,
+          files = files,
+          messages = uploadMessages,
+        ) { item ->
           _state.value = _state.value.copy(pendingAttachments = _state.value.pendingAttachments + item)
         }
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Exception) {
-        _state.value = _state.value.copy(composerError = failure.message ?: failure.toString())
+        _state.value =
+          _state.value.copy(
+            composerError = failure.message?.takeIf { it.isNotBlank() } ?: uploadMessages.uploadFailed,
+          )
       } finally {
         _state.value = _state.value.copy(uploadingAttachments = false)
       }
@@ -360,7 +436,11 @@ class SessionViewModel(
         } catch (cancellation: CancellationException) {
           throw cancellation
         } catch (failure: Throwable) {
-          addLocalNotice("Interrupt failed: ${failure.message ?: failure}", error = true)
+          val detail = failure.message ?: failure.toString()
+          addLocalNotice(
+            sessionLocalized("Interrupt failed: $detail", "Échec de l’interruption : $detail"),
+            error = true,
+          )
         } finally {
           _state.value = _state.value.copy(interrupting = false)
         }
@@ -383,7 +463,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(gateBusy = _state.value.gateBusy - gateId)
-        addLocalNotice("Approval failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Approval failed: $detail", "Échec de l’approbation : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -408,7 +492,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(gateBusy = _state.value.gateBusy - gateId)
-        addLocalNotice("Answer failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Answer failed: $detail", "Échec de l’envoi de la réponse : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -428,7 +516,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(gateBusy = _state.value.gateBusy - gateId)
-        addLocalNotice("Dismiss failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Dismiss failed: $detail", "Échec du refus : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -464,7 +556,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(loadingModels = false)
-        addLocalNotice("Settings load failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Settings load failed: $detail", "Échec du chargement des réglages : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -489,7 +585,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(actionBusy = false)
-        addLocalNotice("Model switch failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Model switch failed: $detail", "Échec du changement de modèle : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -508,7 +608,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(actionBusy = false)
-        addLocalNotice("Reasoning update failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Reasoning update failed: $detail", "Échec de la mise à jour de la réflexion : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -527,7 +631,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(actionBusy = false)
-        addLocalNotice("Permissions update failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Permissions update failed: $detail", "Échec de la mise à jour des autorisations : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -547,7 +655,11 @@ class SessionViewModel(
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
-        addLocalNotice("Queue edit failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Queue edit failed: $detail", "Échec de la modification du message en file : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -568,7 +680,11 @@ class SessionViewModel(
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
-        addLocalNotice("Queue cancel failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Queue cancel failed: $detail", "Échec de l’annulation du message en file : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -595,7 +711,11 @@ class SessionViewModel(
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
-        addLocalNotice("Edit turn failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Edit turn failed: $detail", "Échec de la modification du message : $detail"),
+          error = true,
+        )
       } finally {
         _state.value = _state.value.copy(actionBusy = false)
       }
@@ -616,7 +736,11 @@ class SessionViewModel(
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
-        addLocalNotice("Override failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Override failed: $detail", "Échec du forçage de réponse : $detail"),
+          error = true,
+        )
       } finally {
         _state.value = _state.value.copy(actionBusy = false)
       }
@@ -648,7 +772,11 @@ class SessionViewModel(
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
-        addLocalNotice("Resume failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Resume failed: $detail", "Échec de la reprise du tour : $detail"),
+          error = true,
+        )
       } finally {
         _state.value = _state.value.copy(actionBusy = false)
       }
@@ -676,7 +804,11 @@ class SessionViewModel(
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
-        addLocalNotice("Capabilities load failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Capabilities load failed: $detail", "Échec du chargement des capacités : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -702,7 +834,11 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(actionBusy = false)
-        addLocalNotice("Provider model switch failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Provider model switch failed: $detail", "Échec du changement de modèle : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -735,7 +871,14 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(actionBusy = false)
-        addLocalNotice("Global permissions update failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized(
+            "Global permissions update failed: $detail",
+            "Échec de la mise à jour des autorisations globales : $detail",
+          ),
+          error = true,
+        )
       }
     }
   }
@@ -750,13 +893,20 @@ class SessionViewModel(
         if (!url.isNullOrBlank()) {
           onIssueUrl(url)
         } else {
-          addLocalNotice("Diagnostic report generated.", error = false)
+          addLocalNotice(
+            sessionLocalized("Diagnostic report generated.", "Rapport de diagnostic généré."),
+            error = false,
+          )
         }
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(actionBusy = false)
-        addLocalNotice("Report failed: ${failure.message ?: failure}", error = true)
+        val detail = failure.message ?: failure.toString()
+        addLocalNotice(
+          sessionLocalized("Report failed: $detail", "Échec du rapport : $detail"),
+          error = true,
+        )
       }
     }
   }
@@ -838,8 +988,12 @@ class SessionViewModel(
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(loadingEarlier = false)
+        val detail = failure.message ?: failure.toString()
         addLocalNotice(
-          "Earlier messages failed: ${failure.message ?: failure}",
+          sessionLocalized(
+            "Earlier messages failed: $detail",
+            "Échec du chargement des messages précédents : $detail",
+          ),
           error = true,
         )
       }

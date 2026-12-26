@@ -1015,8 +1015,9 @@ impl Conversation {
     /// Always request a full attach. Replay and live_tail share journal positions.
     /// Sorting by that common cursor places text BEFORE the tool it introduced.
     pub fn attach(&mut self, result: &Value) {
-        let project_root = result["session"]["cwd"]
-            .as_str()
+        let project_root = (result["session"]["folderless"] != true)
+            .then(|| result["session"]["cwd"].as_str())
+            .flatten()
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
         *self = Self {

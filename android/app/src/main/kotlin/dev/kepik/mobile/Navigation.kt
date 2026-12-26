@@ -29,8 +29,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.kepik.mobile.data.AppSettings
 import dev.kepik.mobile.data.AttachmentItem
+import dev.kepik.mobile.data.AttachmentUploadMessages
 import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
+import dev.kepik.mobile.data.KepikClient
+import dev.kepik.mobile.data.KepikException
 import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.PendingUpload
 import dev.kepik.mobile.data.ProviderStatusSnapshot
@@ -46,6 +49,9 @@ import dev.kepik.mobile.ui.workspace.KepikDrawerSheet
 import dev.kepik.mobile.ui.workspace.WelcomeWorkspace
 import dev.kepik.mobile.ui.workspace.WorkspaceTopCallbacks
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 @Composable
@@ -104,6 +110,8 @@ private fun KepikWorkspaceRoot(
   var selectedProvider by rememberSaveable { mutableStateOf<String?>(null) }
   var selectedModel by rememberSaveable { mutableStateOf<String?>(null) }
   var modelsCatalog by remember { mutableStateOf<ModelsCatalog?>(null) }
+  var loadingLegacyModels by remember { mutableStateOf(false) }
+  var modelsJob by remember { mutableStateOf<Job?>(null) }
   var providerStatus by remember { mutableStateOf<ProviderStatusSnapshot?>(null) }
   var capabilities by remember { mutableStateOf<CapabilitiesSnapshot?>(null) }
   var defaultPermissionMode by remember { mutableStateOf("ask") }
@@ -111,35 +119,63 @@ private fun KepikWorkspaceRoot(
   var welcomeDraft by rememberSaveable { mutableStateOf("") }
   var welcomeAttachments by remember { mutableStateOf<List<AttachmentItem>>(emptyList()) }
   var welcomeUploading by remember { mutableStateOf(false) }
+  var welcomeUploadJob by remember { mutableStateOf<Job?>(null) }
   var welcomeSending by remember { mutableStateOf(false) }
   var welcomeError by remember { mutableStateOf<String?>(null) }
 
+  fun cancelWelcomeUpload() {
+    welcomeUploadJob?.cancel()
+    welcomeUploadJob = null
+    welcomeUploading = false
+  }
+
+  fun resetToWelcome() {
+    cancelWelcomeUpload()
+    activeSessionId = null
+    selectedFolder = null
+    welcomeAttachments = emptyList()
+    welcomeError = null
+  }
+
   LaunchedEffect(pendingSessionId) {
     val targetSessionId = pendingSessionId?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+    cancelWelcomeUpload()
     activeSessionId = targetSessionId
     onConsumePendingSession()
   }
 
   fun loadModels() {
     if (app.client.state.value != ConnectionState.Connected) return
-    scope.launch {
-      runCatching { app.client.modelsCatalog("") }
-        .onSuccess { catalog ->
-          modelsCatalog = catalog
-          if (selectedModel.isNullOrBlank() && catalog.current.isNotBlank()) {
-            selectedModel = catalog.current
+    if (modelsJob?.isActive == true) return
+    modelsJob =
+      scope.launch {
+        loadingLegacyModels = true
+        try {
+          coroutineScope {
+            val catalogDeferred = async { runCatching { app.client.modelsCatalog("") }.getOrNull() }
+            val statusDeferred = async { runCatching { app.client.providersStatus() }.getOrNull() }
+            val capsDeferred = async { runCatching { app.client.capabilities() }.getOrNull() }
+
+            catalogDeferred.await()?.let { catalog ->
+              modelsCatalog = catalog
+              if (selectedModel.isNullOrBlank() && catalog.current.isNotBlank()) {
+                selectedModel = catalog.current
+              }
+            }
+            statusDeferred.await()?.let { status ->
+              providerStatus = status
+              if (selectedModel.isNullOrBlank() && !status.defaultModel.isNullOrBlank()) {
+                selectedModel = status.defaultModel
+              }
+            }
+            capsDeferred.await()?.let { caps ->
+              capabilities = caps
+            }
           }
+        } finally {
+          loadingLegacyModels = false
         }
-      runCatching { app.client.providersStatus() }
-        .onSuccess { status ->
-          providerStatus = status
-          if (selectedModel.isNullOrBlank() && !status.defaultModel.isNullOrBlank()) {
-            selectedModel = status.defaultModel
-          }
-        }
-      runCatching { app.client.capabilities() }
-        .onSuccess { caps -> capabilities = caps }
-    }
+      }
   }
 
   LaunchedEffect(connection) {
@@ -160,10 +196,7 @@ private fun KepikWorkspaceRoot(
     if (drawerState.isOpen) {
       scope.launch { drawerState.close() }
     } else if (activeSessionId != null) {
-      activeSessionId = null
-      selectedFolder = null
-      welcomeAttachments = emptyList()
-      welcomeError = null
+      resetToWelcome()
     }
   }
 
@@ -177,10 +210,7 @@ private fun KepikWorkspaceRoot(
       WorkspaceTopCallbacks(
         onOpenDrawer = { scope.launch { drawerState.open() } },
         onNewConversation = {
-          activeSessionId = null
-          selectedFolder = null
-          welcomeAttachments = emptyList()
-          welcomeError = null
+          resetToWelcome()
         },
         onOpenSettings = { showSettings = true },
         onReconnect = {
@@ -193,19 +223,33 @@ private fun KepikWorkspaceRoot(
 
   fun uploadWelcomeAttachments(files: List<PendingUpload>) {
     if (welcomeUploading || welcomeSending || files.isEmpty()) return
-    scope.launch {
-      welcomeUploading = true
-      welcomeError = null
-      try {
-        app.client.uploadSelection(null, welcomeAttachments, files) { item ->
-          welcomeAttachments = welcomeAttachments + item
+    val job =
+      scope.launch {
+        welcomeUploading = true
+        welcomeError = null
+        try {
+          app.client.uploadSelection(
+            sessionId = null,
+            pending = welcomeAttachments,
+            files = files,
+            messages = AttachmentUploadMessages.fromContext(context),
+          ) { item ->
+            welcomeAttachments = welcomeAttachments + item
+          }
+        } catch (cancellation: CancellationException) {
+          throw cancellation
+        } catch (failure: Exception) {
+          welcomeError =
+            failure.message?.takeIf { it.isNotBlank() }
+              ?: context.getString(R.string.attachment_error_upload_failed)
+        } finally {
+          welcomeUploading = false
         }
-      } catch (cancellation: CancellationException) {
-        throw cancellation
-      } catch (failure: Exception) {
-        welcomeError = failure.message ?: context.getString(R.string.connection_error_unreachable)
-      } finally {
-        welcomeUploading = false
+      }
+    welcomeUploadJob = job
+    job.invokeOnCompletion {
+      if (welcomeUploadJob === job) {
+        welcomeUploadJob = null
       }
     }
   }
@@ -244,7 +288,18 @@ private fun KepikWorkspaceRoot(
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Exception) {
-        welcomeError = failure.message ?: context.getString(R.string.connection_error_unreachable)
+        welcomeError =
+          when {
+            failure is KepikException &&
+              failure.code == KepikClient.CODE_EXPIRED &&
+              KepikClient.isDefaultExpiredMessage(failure.message) ->
+              context.getString(R.string.error_queue_expired)
+            failure is KepikException && failure.code == KepikClient.CODE_NOT_CONNECTED ->
+              context.getString(R.string.connection_error_not_connected)
+            else ->
+              failure.message?.takeIf { it.isNotBlank() }
+                ?: context.getString(R.string.connection_error_unreachable)
+          }
       } finally {
         welcomeSending = false
       }
@@ -261,12 +316,10 @@ private fun KepikWorkspaceRoot(
         connection = connection,
         onNewConversation = {
           scope.launch { drawerState.close() }
-          activeSessionId = null
-          selectedFolder = null
-          welcomeAttachments = emptyList()
-          welcomeError = null
+          resetToWelcome()
         },
         onSelectSession = { sid ->
+          cancelWelcomeUpload()
           scope.launch { drawerState.close() }
           activeSessionId = sid
         },
@@ -330,6 +383,7 @@ private fun KepikWorkspaceRoot(
           onSelectPermissionMode = { permissionOverride = it },
           onLoadModels = ::loadModels,
           topCallbacks = topCallbacks,
+          loadingLegacyModels = loadingLegacyModels,
           client = app.client,
           selectedProvider = selectedProvider,
           providerStatus = providerStatus,
@@ -357,6 +411,7 @@ private fun KepikWorkspaceRoot(
             topCallbacks = topCallbacks,
             onOpenSession = { newSessionId ->
               if (newSessionId.isNotBlank()) {
+                cancelWelcomeUpload()
                 activeSessionId = newSessionId
               }
             },

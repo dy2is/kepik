@@ -2,13 +2,15 @@
 //! materialization (`upload_attachment`, `attachment_preview`, and chat/queue
 //! attachment resolution).
 
-use super::{create_private_dir, create_private_dir_all, is_managed_conversation_path, Daemon};
+use super::{create_private_dir, create_private_dir_all, Daemon};
 use crate::wire::{invalid, session_id_from};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use kepik_core::provider::MediaPart;
+use kepik_core::Journal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -21,6 +23,8 @@ const MAX_ATTACHMENTS_PER_TURN: usize = 16;
 const MAX_UPLOAD_TEXT_PREVIEW_CHARS: usize = 400;
 const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
 const MAX_PROMPT_EXCERPT_CHARS: usize = 4000;
+const MAX_OUTSIDE_CWD_PROMPT_EXCERPT_CHARS: usize = 16_000;
+const MAX_DIR_SIZE_WALK_ENTRIES: usize = 512;
 const MAX_FILENAME_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -59,6 +63,7 @@ pub(crate) fn parse_attachments_param(params: &Value) -> io::Result<Vec<Value>> 
     }
     let mut normalized = Vec::with_capacity(items.len());
     let mut images = 0;
+    let mut seen_staged = BTreeSet::new();
     for item in items {
         if item.get("data_base64").is_some() {
             return Err(invalid("Use upload_attachment before sending a message."));
@@ -68,6 +73,9 @@ pub(crate) fn parse_attachments_param(params: &Value) -> io::Result<Vec<Value>> 
         parsed.name = sanitize_attachment_filename(&parsed.name)?;
         if let Some(id) = &parsed.staged_id {
             validate_upload_id(id)?;
+            if !seen_staged.insert(id.to_ascii_lowercase()) {
+                return Err(invalid("Duplicate staged attachment id."));
+            }
             parsed.relative_path = None;
         } else {
             let rel = parsed
@@ -215,30 +223,88 @@ fn validate_import_path(rel: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn confined_entry(root: &Path, rel: &Path, allow_dir: bool) -> io::Result<PathBuf> {
-    let root = root
-        .canonicalize()
-        .map_err(|_| invalid("Attachment storage is unavailable."))?;
+fn try_confined_entry(root: &Path, rel: &Path, allow_dir: bool) -> io::Result<Option<PathBuf>> {
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid("Attachment storage is unavailable.")),
+    };
     let file = root.join(rel);
+    let meta = match std::fs::symlink_metadata(&file) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid("Attachment not found.")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(invalid("Attachment links are not allowed."));
+    }
     let canonical = file
         .canonicalize()
         .map_err(|_| invalid("Attachment not found."))?;
     if canonical != file || !canonical.starts_with(&root) {
         return Err(invalid("Attachment links are not allowed."));
     }
-    let meta = std::fs::symlink_metadata(&canonical)?;
     if meta.is_file() || (allow_dir && meta.is_dir()) {
-        Ok(canonical)
+        Ok(Some(canonical))
     } else {
         Err(invalid("Attachment is not a regular file."))
     }
 }
 
+fn confined_entry(root: &Path, rel: &Path, allow_dir: bool) -> io::Result<PathBuf> {
+    try_confined_entry(root, rel, allow_dir)?.ok_or_else(|| invalid("Attachment not found."))
+}
+
+fn bounded_dir_size(root: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut visited: usize = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= MAX_DIR_SIZE_WALK_ENTRIES {
+                return total;
+            }
+            visited += 1;
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x0400 != 0 {
+                    continue;
+                }
+            }
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
 fn save_upload(root: &Path, batch: &str, name: &str, bytes: &[u8]) -> io::Result<()> {
     let dir = root.join(batch);
     create_private_dir(&dir)?;
-    let mut file = std::fs::File::create_new(dir.join(name))?;
-    file.write_all(bytes)
+    let file_path = dir.join(name);
+    let write_result = (|| {
+        let mut file = std::fs::File::create_new(&file_path)?;
+        file.write_all(bytes)
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn read_attachment(path: &Path) -> io::Result<Vec<u8>> {
@@ -342,7 +408,7 @@ impl Daemon {
     /// A client-supplied cwd is never a grant to write into that directory.
     /// Without a verified project or a private managed folder, keep uploads
     /// with the session and share text excerpts and images with the model.
-    pub(super) fn attachment_root(&self, journal: &kepik_core::Journal) -> io::Result<PathBuf> {
+    fn attachment_storage_root(&self, journal: &Journal) -> io::Result<(PathBuf, bool)> {
         let meta = journal.meta();
         if let Some(cwd) = meta
             .get("cwd")
@@ -352,19 +418,66 @@ impl Daemon {
             let path = Path::new(cwd);
             let project = self.config.project_files_for(path)?;
             if let Some(files) = project {
-                return Ok(files.workspace_root().to_owned());
+                return Ok((files.workspace_root().to_owned(), true));
             }
-            if is_managed_conversation_path(&self.config.kepik_home, cwd)
+            if self.is_managed_conversation_cwd(cwd)
+                && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
                 && path
                     .canonicalize()
-                    .is_ok_and(|actual| super::session_cwd_matches(&actual.to_string_lossy(), cwd))
+                    .is_ok_and(|actual| self.is_managed_conversation_cwd(&actual.to_string_lossy()))
             {
-                return Ok(path.to_owned());
+                return Ok((path.to_owned(), true));
             }
         }
-        let dir = journal.session_dir().join("uploads");
-        create_private_dir_all(&dir)?;
-        Ok(dir)
+        Ok((journal.session_dir().join("uploads"), false))
+    }
+
+    pub(super) fn attachment_root(&self, journal: &Journal) -> io::Result<PathBuf> {
+        let (root, in_cwd) = self.attachment_storage_root(journal)?;
+        if !in_cwd {
+            create_private_dir_all(&root)?;
+        }
+        Ok(root)
+    }
+
+    /// Resolve an already-imported attachment (after `validate_import_path`),
+    /// returning `(canonical_path, stored_inside_cwd)`.
+    fn resolve_existing_attachment(
+        &self,
+        journal: &Journal,
+        rel: &Path,
+        allow_dir: bool,
+    ) -> io::Result<(PathBuf, bool)> {
+        let (primary_root, primary_in_cwd) = self.attachment_storage_root(journal)?;
+        if let Some(found) = try_confined_entry(&primary_root, rel, allow_dir)? {
+            return Ok((found, primary_in_cwd));
+        }
+        if !primary_in_cwd && !self.config.folderless {
+            let meta = journal.meta();
+            if let Some(cwd) = meta
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let cwd_path = Path::new(cwd);
+                if cwd_path.is_absolute() && cwd_path.is_dir() {
+                    if let (Ok(canonical_cwd), Ok(canonical_home)) = (
+                        cwd_path.canonicalize(),
+                        self.config.kepik_home.canonicalize(),
+                    ) {
+                        if !canonical_cwd.starts_with(&canonical_home)
+                            && !canonical_home.starts_with(&canonical_cwd)
+                        {
+                            if let Some(found) = try_confined_entry(&canonical_cwd, rel, allow_dir)?
+                            {
+                                return Ok((found, true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(invalid("Attachment not found."))
     }
 
     pub(super) fn upload_attachment(&self, params: &Value) -> io::Result<Value> {
@@ -393,7 +506,7 @@ impl Daemon {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let (rel_path, staged_id) = if ["session_id", "session", "sid"]
             .iter()
-            .any(|key| params.get(key).is_some())
+            .any(|key| params.get(key).is_some_and(|v| !v.is_null()))
         {
             let sid = session_id_from(params, "upload_attachment")?;
             let journal = self.open_client_journal(sid)?;
@@ -431,7 +544,7 @@ impl Daemon {
             .ok_or_else(|| invalid("attachment_preview requires relative_path"))?;
         let journal = self.open_client_journal(session_id)?;
         let rel_path = validate_import_path(rel)?;
-        let canonical_file = confined_entry(&self.attachment_root(&journal)?, &rel_path, false)?;
+        let (canonical_file, _) = self.resolve_existing_attachment(&journal, &rel_path, false)?;
         let file_meta = std::fs::metadata(&canonical_file)?;
         let size_bytes = file_meta.len();
         let name = canonical_file
@@ -473,22 +586,27 @@ impl Daemon {
 
     pub(crate) fn resolve_turn_attachments(
         &self,
-        root: &Path,
+        journal: &Journal,
         raw_prompt: &str,
         attachments: &[Value],
     ) -> io::Result<ResolvedTurnAttachments> {
+        let (write_root, write_in_cwd) = self.attachment_storage_root(journal)?;
         let mut effective_prompt = raw_prompt.to_owned();
         let mut media_parts = Vec::new();
         let mut attachment_metas = Vec::with_capacity(attachments.len());
         let mut pending = Vec::new();
+        let mut seen_staged = BTreeSet::new();
         for raw in attachments {
             let parsed: AttachmentInput = serde_json::from_value(raw.clone())
                 .map_err(|_| invalid("Invalid attachment metadata."))?;
             let name = sanitize_attachment_filename(&parsed.name)?;
             let media_type = infer_mime_type(&name, parsed.media_type.as_deref());
             let is_image = is_image_mime(&media_type);
-            let (path, rel) = if let Some(id) = &parsed.staged_id {
+            let (path, rel, stored_inside_cwd) = if let Some(id) = &parsed.staged_id {
                 validate_upload_id(id)?;
+                if !seen_staged.insert(id.to_ascii_lowercase()) {
+                    return Err(invalid("Duplicate staged attachment id."));
+                }
                 if self.config.paired_read_only() {
                     return Err(invalid("This project is read-only."));
                 }
@@ -496,28 +614,35 @@ impl Daemon {
                 let path = confined_entry(&staging, &Path::new(id).join(&name), false)?;
                 let batch = format!("attachments-{id}");
                 let rel = format!("{batch}/{name}");
-                (path, rel)
+                (path, rel, write_in_cwd)
             } else {
                 let rel = parsed
                     .relative_path
                     .ok_or_else(|| invalid("Missing attachment path."))?;
-                let path = confined_entry(
-                    root,
-                    &validate_import_path(&rel)?,
+                let rel_path = validate_import_path(&rel)?;
+                let (path, stored_inside_cwd) = self.resolve_existing_attachment(
+                    journal,
+                    &rel_path,
                     media_type == "inode/directory",
                 )?;
-                (path, rel)
+                (path, rel, stored_inside_cwd)
             };
-            let mut size_bytes = 0;
             let mut text_preview = None;
-            if path.is_dir() {
-                effective_prompt.push_str(&format!("\n\n[Attached folder: {rel}]"));
+            let size_bytes: u64 = if path.is_dir() {
+                if stored_inside_cwd {
+                    effective_prompt.push_str(&format!("\n\n[Attached folder: {rel}]"));
+                } else {
+                    effective_prompt.push_str(&format!(
+                        "\n\n[Attached folder: {name}, stored in session uploads outside project workspace]"
+                    ));
+                }
+                bounded_dir_size(&path)
             } else {
                 let bytes = read_attachment(&path)?;
-                size_bytes = bytes.len();
+                let len = bytes.len() as u64;
                 if is_image {
                     if media_parts.len() >= MAX_IMAGES_PER_TURN
-                        || size_bytes > MAX_IMAGE_MEDIA_BYTES
+                        || bytes.len() > MAX_IMAGE_MEDIA_BYTES
                     {
                         return Err(invalid("A turn allows up to six images of 8 MiB each."));
                     }
@@ -526,9 +651,17 @@ impl Daemon {
                         data: BASE64_STANDARD.encode(&bytes),
                     });
                 } else {
-                    let size = format_byte_size(size_bytes as u64);
-                    effective_prompt.push_str(&format!("\n\n[Attached file: {rel} ({size})]"));
-                    if let Some(excerpt) = extract_utf8_preview(&bytes, MAX_PROMPT_EXCERPT_CHARS) {
+                    let size = format_byte_size(len);
+                    let excerpt_limit = if stored_inside_cwd {
+                        effective_prompt.push_str(&format!("\n\n[Attached file: {rel} ({size})]"));
+                        MAX_PROMPT_EXCERPT_CHARS
+                    } else {
+                        effective_prompt.push_str(&format!(
+                            "\n\n[Attached file: {name} ({size}), stored in session uploads outside project workspace]"
+                        ));
+                        MAX_OUTSIDE_CWD_PROMPT_EXCERPT_CHARS
+                    };
+                    if let Some(excerpt) = extract_utf8_preview(&bytes, excerpt_limit) {
                         text_preview = Some(
                             excerpt
                                 .chars()
@@ -543,7 +676,8 @@ impl Daemon {
                 if let Some(id) = parsed.staged_id {
                     pending.push((id, path, name.clone(), bytes));
                 }
-            }
+                len
+            };
             attachment_metas.push(json!({
                 "name": name,
                 "relative_path": rel,
@@ -554,13 +688,26 @@ impl Daemon {
             }));
         }
         // Validate the entire batch before consuming any staged draft.
-        for (id, _, name, bytes) in &pending {
-            save_upload(root, &format!("attachments-{id}"), name, bytes)?;
-        }
-        for (_, path, _, _) in pending {
-            let _ = std::fs::remove_file(&path);
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::remove_dir(dir);
+        if !pending.is_empty() {
+            if !write_in_cwd {
+                create_private_dir_all(&write_root)?;
+            }
+            let mut created_dirs = Vec::with_capacity(pending.len());
+            for (id, _, name, bytes) in &pending {
+                let batch = format!("attachments-{id}");
+                if let Err(err) = save_upload(&write_root, &batch, name, bytes) {
+                    for dir in created_dirs.into_iter().rev() {
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                    return Err(err);
+                }
+                created_dirs.push(write_root.join(&batch));
+            }
+            for (_, path, _, _) in pending {
+                let _ = std::fs::remove_file(&path);
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
             }
         }
 
@@ -701,6 +848,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let d = Daemon::new(DaemonConfig::loopback(home.path())).unwrap();
         let session = d.new_session(&json!({"model":"fixture"})).unwrap();
+        let journal = d.open_client_journal(&session.session_id).unwrap();
         let root = Path::new(&session.cwd);
         std::fs::write(root.join("other.txt"), "not imported").unwrap();
         let refuse = |rel: &str| {
@@ -709,7 +857,7 @@ mod tests {
                 .is_err());
             assert!(d
                 .resolve_turn_attachments(
-                    root,
+                    &journal,
                     "",
                     &[json!({"name":"other.txt","relative_path":rel})]
                 )
@@ -762,11 +910,12 @@ mod tests {
         assert!(staged.get("staged_path").is_none());
 
         let created = d.new_session(&json!({"model": "fixture"})).unwrap();
+        let journal = d.open_client_journal(&created.session_id).unwrap();
         let session_cwd = PathBuf::from(&created.cwd);
 
         let resolved = d
             .resolve_turn_attachments(
-                &session_cwd,
+                &journal,
                 "",
                 &[json!({
                     "name": "sample.txt",
@@ -815,5 +964,218 @@ mod tests {
             .error
             .unwrap();
         assert!(err.message.contains("cwd is not a directory"));
+    }
+
+    #[tokio::test]
+    async fn desktop_project_attachment_previews_and_resolves_on_standalone_daemon() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let d = Daemon::new(DaemonConfig::loopback(home.path())).unwrap();
+
+        let session = d
+            .new_session(&json!({"model": "fixture", "cwd": project.path()}))
+            .unwrap();
+        let journal = d.open_client_journal(&session.session_id).unwrap();
+
+        // Simulate a Desktop-imported project file and directory under <cwd>.
+        let slot_file = project
+            .path()
+            .join("attachments-abcdef1234")
+            .join("1")
+            .join("doc.txt");
+        std::fs::create_dir_all(slot_file.parent().unwrap()).unwrap();
+        std::fs::write(&slot_file, b"desktop project doc").unwrap();
+
+        let slot_dir = project
+            .path()
+            .join("attachments-abcdef1234")
+            .join("2")
+            .join("bundle");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        std::fs::write(slot_dir.join("a.txt"), b"12345").unwrap();
+        std::fs::write(project.path().join("unrelated.txt"), b"nope").unwrap();
+
+        // Preview works for Desktop-imported slot file, while unrelated files stay blocked.
+        let preview = d
+            .attachment_preview(&json!({
+                "session_id": session.session_id,
+                "relative_path": "attachments-abcdef1234/1/doc.txt"
+            }))
+            .unwrap();
+        assert_eq!(preview["name"], "doc.txt");
+        assert_eq!(preview["text_preview"], "desktop project doc");
+        assert!(d
+            .attachment_preview(&json!({
+                "session_id": session.session_id,
+                "relative_path": "unrelated.txt"
+            }))
+            .is_err());
+
+        // Turn resolution formats inside-cwd file with relative_path and computes non-zero dir size.
+        let resolved_desktop = d
+            .resolve_turn_attachments(
+                &journal,
+                "inspect",
+                &[
+                    json!({
+                        "name": "doc.txt",
+                        "relative_path": "attachments-abcdef1234/1/doc.txt"
+                    }),
+                    json!({
+                        "name": "bundle",
+                        "relative_path": "attachments-abcdef1234/2/bundle",
+                        "media_type": "inode/directory"
+                    }),
+                ],
+            )
+            .unwrap();
+        assert!(resolved_desktop
+            .effective_prompt
+            .contains("[Attached file: attachments-abcdef1234/1/doc.txt (19 B)]"));
+        assert!(resolved_desktop
+            .effective_prompt
+            .contains("[Attached folder: attachments-abcdef1234/2/bundle]"));
+        assert_eq!(resolved_desktop.attachment_metas[1]["size_bytes"], 5);
+
+        // Mobile upload on an unbound external session stays in session uploads (never writes to project)
+        // and injects truthful outside-workspace prompt framing with up to 16,000-char excerpt.
+        let long_body = "x".repeat(6000);
+        let uploaded = d
+            .upload_attachment(&json!({
+                "session_id": session.session_id,
+                "name": "notes.txt",
+                "data_base64": BASE64_STANDARD.encode(long_body.as_bytes())
+            }))
+            .unwrap();
+        let rel = uploaded["relative_path"].as_str().unwrap();
+        assert!(!project.path().join(rel).exists());
+
+        let resolved_upload = d
+            .resolve_turn_attachments(
+                &journal,
+                "review",
+                &[json!({"name": "notes.txt", "relative_path": rel})],
+            )
+            .unwrap();
+        assert!(resolved_upload.effective_prompt.contains(
+            "[Attached file: notes.txt (5.9 KB), stored in session uploads outside project workspace]"
+        ));
+        assert!(!resolved_upload
+            .effective_prompt
+            .contains(&format!("[Attached file: {rel}")));
+        assert!(resolved_upload.effective_prompt.contains(&long_body));
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_with_null_session_id_stages_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let d = Daemon::new(DaemonConfig::loopback(root.path())).unwrap();
+
+        let req = RpcRequest::new(
+            "1",
+            "upload_attachment",
+            json!({
+                "session_id": null,
+                "name": "draft.txt",
+                "data_base64": BASE64_STANDARD.encode(b"null sid ok")
+            }),
+        );
+        assert!(d.mutation_target_session(&req).is_none());
+
+        let res = d.handle_request(req).await;
+        assert!(res.error.is_none(), "{res:?}");
+        let result = res.result.unwrap();
+        let staged_id = result["staged_id"].as_str().unwrap();
+        assert!(root
+            .path()
+            .join("staged_uploads")
+            .join(staged_id)
+            .join("draft.txt")
+            .is_file());
+    }
+
+    #[tokio::test]
+    async fn staged_attachments_reject_duplicates_and_roll_back_on_partial_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let d = Daemon::new(DaemonConfig::loopback(root.path())).unwrap();
+
+        let s1 = d
+            .upload_attachment(&json!({
+                "name": "first.txt",
+                "data_base64": BASE64_STANDARD.encode(b"one")
+            }))
+            .unwrap()["staged_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let s2 = d
+            .upload_attachment(&json!({
+                "name": "second.txt",
+                "data_base64": BASE64_STANDARD.encode(b"two")
+            }))
+            .unwrap()["staged_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Duplicate staged_id is rejected at both param parsing and turn resolution.
+        let dup_params = json!({
+            "attachments": [
+                {"name": "first.txt", "staged_id": s1},
+                {"name": "first.txt", "staged_id": s1.to_ascii_uppercase()}
+            ]
+        });
+        assert!(parse_attachments_param(&dup_params).is_err());
+
+        let created = d.new_session(&json!({"model": "fixture"})).unwrap();
+        let journal = d.open_client_journal(&created.session_id).unwrap();
+        let session_cwd = PathBuf::from(&created.cwd);
+
+        assert!(d
+            .resolve_turn_attachments(
+                &journal,
+                "",
+                &[
+                    json!({"name": "first.txt", "staged_id": s1}),
+                    json!({"name": "first.txt", "staged_id": s1}),
+                ],
+            )
+            .is_err());
+
+        // Induce a partial failure on the second staged file and verify rollback + clean retry.
+        let blocker = session_cwd.join(format!("attachments-{s2}"));
+        std::fs::create_dir(&blocker).unwrap();
+
+        let batch = vec![
+            json!({"name": "first.txt", "staged_id": s1}),
+            json!({"name": "second.txt", "staged_id": s2}),
+        ];
+        assert!(d.resolve_turn_attachments(&journal, "", &batch).is_err());
+        assert!(
+            !session_cwd.join(format!("attachments-{s1}")).exists(),
+            "earlier created batch dir must be rolled back on partial failure"
+        );
+        assert!(root
+            .path()
+            .join("staged_uploads")
+            .join(&s1)
+            .join("first.txt")
+            .is_file());
+        assert!(root
+            .path()
+            .join("staged_uploads")
+            .join(&s2)
+            .join("second.txt")
+            .is_file());
+
+        std::fs::remove_dir(&blocker).unwrap();
+        let resolved = d.resolve_turn_attachments(&journal, "", &batch).unwrap();
+        assert_eq!(resolved.attachment_metas.len(), 2);
+        assert!(session_cwd
+            .join(format!("attachments-{s1}/first.txt"))
+            .is_file());
+        assert!(session_cwd
+            .join(format!("attachments-{s2}/second.txt"))
+            .is_file());
     }
 }

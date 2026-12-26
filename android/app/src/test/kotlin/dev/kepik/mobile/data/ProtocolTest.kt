@@ -398,4 +398,64 @@ class ProtocolTest {
     assertEquals(listOf("web-search"), caps.mcpHttpServers)
     assertEquals(listOf("pdf", "rust"), caps.skills)
   }
+
+  @Test
+  fun parseQueueItemParsesAttachmentsIncludingAttachmentOnlyItems() {
+    val withTextAndAttachments =
+      parseQueueItem(
+        obj(
+          """
+          {
+            "qid": "q_att_1",
+            "text": "Review these files",
+            "mode": "seam",
+            "state": "queued",
+            "attachments": [
+              {"id": "a1", "name": "shot.png", "relative_path": "attachments-1/shot.png", "media_type": "image/png", "size_bytes": 2048, "is_image": true},
+              {"id": "a2", "name": "config.toml", "relative_path": "attachments-1/config.toml", "media_type": "application/toml", "size_bytes": 512, "is_image": false}
+            ]
+          }
+          """
+            .trimIndent()
+        )
+      )
+    assertNotNull(withTextAndAttachments)
+    withTextAndAttachments!!
+    assertEquals("q_att_1", withTextAndAttachments.qid)
+    assertEquals("Review these files", withTextAndAttachments.text)
+    assertEquals(2, withTextAndAttachments.attachments.size)
+    assertEquals("shot.png", withTextAndAttachments.attachments[0].name)
+    assertTrue(withTextAndAttachments.attachments[0].isImage)
+    assertEquals("config.toml", withTextAndAttachments.attachments[1].name)
+    assertEquals(512L, withTextAndAttachments.attachments[1].sizeBytes)
+
+    val attachmentOnly =
+      parseQueueItem(
+        obj(
+          """
+          {
+            "qid": "q_att_2",
+            "text": "",
+            "state": "queued",
+            "attachments": [
+              {"name": "diagram.png", "relative_path": "attachments-2/diagram.png", "media_type": "image/png", "size_bytes": 4096, "is_image": true}
+            ]
+          }
+          """
+            .trimIndent()
+        )
+      )
+    assertNotNull(attachmentOnly)
+    attachmentOnly!!
+    assertEquals("q_att_2", attachmentOnly.qid)
+    assertEquals("", attachmentOnly.text)
+    assertEquals(1, attachmentOnly.attachments.size)
+    assertEquals("diagram.png", attachmentOnly.attachments.single().name)
+    assertEquals("attachments-2/diagram.png", attachmentOnly.attachments.single().relativePath)
+    assertTrue(attachmentOnly.attachments.single().isImage)
+
+    val noAttachments = parseQueueItem(obj("""{"qid": "q_plain", "text": "Plain prompt"}"""))
+    assertNotNull(noAttachments)
+    assertTrue(noAttachments!!.attachments.isEmpty())
+  }
 }

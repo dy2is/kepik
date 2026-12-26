@@ -19,6 +19,7 @@ import dev.kepik.mobile.data.parseQueueItem
 import dev.kepik.mobile.data.parseQueueList
 import dev.kepik.mobile.data.parseReasoningState
 import dev.kepik.mobile.data.parseWorkingNotes
+import dev.kepik.mobile.ui.sessions.isManagedConversationPath
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -273,7 +274,12 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
     next = applyAll(next, snapshot.liveTail)
     next = next.copy(
       provider = snapshot.provider ?: next.provider,
-      cwd = if (snapshot.session.managedSpace) null else next.cwd,
+      cwd =
+        if (snapshot.session.managedSpace || next.cwd?.let(::isManagedConversationPath) == true) {
+          null
+        } else {
+          next.cwd
+        },
     )
     next = syncGates(next, snapshot.pendingGates)
     if (snapshot.recoveryRequired) {
@@ -830,8 +836,23 @@ class SessionReducer(private val maxToolOutput: Int = DEFAULT_TOOL_OUTPUT_LIMIT)
 
   private fun applyMeta(state: SessionTranscript, event: WireEvent): SessionTranscript {
     val model = event.payload.str("model")?.takeIf { it.isNotBlank() }
-    val cwd = event.payload.str("cwd")?.takeIf { it.isNotBlank() }
-    return state.copy(model = model ?: state.model, cwd = cwd ?: state.cwd)
+    val provider =
+      event.payload.str("connection", "provider", "custom_provider_id")?.takeIf { it.isNotBlank() }
+    val rawCwd = event.payload.str("cwd")?.takeIf { it.isNotBlank() }
+    val isManaged =
+      event.payload.bool("managed_space") == true ||
+        (rawCwd != null && isManagedConversationPath(rawCwd))
+    val nextCwd =
+      when {
+        isManaged -> null
+        rawCwd != null -> rawCwd
+        else -> state.cwd
+      }
+    return state.copy(
+      model = model ?: state.model,
+      provider = provider ?: state.provider,
+      cwd = nextCwd,
+    )
   }
 
   private fun applyTodo(state: SessionTranscript, event: WireEvent): SessionTranscript {

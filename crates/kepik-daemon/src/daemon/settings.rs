@@ -101,9 +101,26 @@ fn selected_steps(request: &Value, configured: Option<u32>) -> io::Result<u32> {
     }
 }
 
+pub(super) fn parse_mobile_providers_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub(super) fn mobile_providers_from_env(control: Option<&str>) -> bool {
+    if control.is_some_and(|c| !c.is_empty()) {
+        return false;
+    }
+    parse_mobile_providers_flag(std::env::var("KEPIK_MOBILE_PROVIDERS").ok().as_deref())
+}
+
 impl Settings {
     pub fn new(home: &Path, control: Option<String>) -> Self {
-        let mobile = !cfg!(test) && std::env::var("KEPIK_MOBILE_PROVIDERS").as_deref() == Ok("1");
+        let mobile = !cfg!(test)
+            && parse_mobile_providers_flag(std::env::var("KEPIK_MOBILE_PROVIDERS").ok().as_deref());
         Self::with_mobile_providers(home, control, mobile)
     }
 

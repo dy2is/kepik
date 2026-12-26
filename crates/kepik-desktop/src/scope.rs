@@ -251,11 +251,11 @@ impl Desktop {
 
     fn switch_draft(&mut self, id: &str, project: Option<PathBuf>, carry: bool) {
         let key = if self.session.is_empty() {
-            &self.scratch
+            self.scratch.clone()
         } else {
-            &self.session
+            self.session.clone()
         };
-        if id == key && project == self.project {
+        if id == key.as_str() && project == self.project {
             return;
         }
         self.edit_warning = None;
@@ -266,7 +266,7 @@ impl Desktop {
             && !self.drafts.contains_key(id)
             && !self.draft_attachments.contains_key(id)
             && (self.attachments.is_empty() || self.project == project);
-        self.preview_attachment = None;
+        self.close_preview();
         self.pending_override = None;
         self.override_indeterminate_block = false;
         self.override_note_inflight = None;
@@ -532,6 +532,7 @@ impl Desktop {
         self.permissions =
             permissions::SessionPermissions::with_default(self.prefs.permission_mode);
         self.conversation = Default::default();
+        self.conversation.share_thumbnails(&self.thumbnails);
         self.threads = Default::default();
         self.review = None;
         self.library.reveal = None;
@@ -564,6 +565,7 @@ impl Desktop {
         self.carry_draft = false;
         self.edit_draft = None;
         self.stopping = false;
+        self.close_preview();
         self.online = true;
         self.offline = false;
         self.library.reset_requests();

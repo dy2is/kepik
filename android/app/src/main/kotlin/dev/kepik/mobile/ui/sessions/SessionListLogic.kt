@@ -44,10 +44,10 @@ fun isManagedConversationPath(cwd: String?): Boolean {
  */
 fun projectName(cwd: String): String {
     val trimmed = cwd.trim().trimEnd('/', '\\')
-    if (trimmed.isEmpty()) return "Unknown project"
+    if (trimmed.isEmpty()) return ""
     if (isManagedConversationPath(trimmed)) return ""
     val segment = trimmed.substringAfterLast('/').substringAfterLast('\\')
-    return segment.ifBlank { "Unknown project" }
+    return segment.trim()
 }
 
 /**

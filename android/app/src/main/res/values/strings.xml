@@ -251,6 +251,7 @@
     <string name="providers_no_connections">Add a connection to choose a model.</string>
     <string name="providers_reload">Reload models</string>
     <string name="providers_search_hint">Search providers or models…</string>
+    <string name="providers_mobile_opt_in_hint">Enable KEPIK_MOBILE_PROVIDERS=1 on your PC daemon to manage all providers.</string>
     <string name="reasoning_off">Off</string>
 
     <!-- Attachments & Desktop-identical + menu -->
@@ -266,6 +267,15 @@
     <string name="attachment_preview_title">Attachment preview</string>
     <string name="attachment_uploading">Uploading…</string>
     <string name="attachment_binary_note">Preview unavailable for this file type. Kepik can still inspect it.</string>
+    <string name="attachment_error_max_files">Attach at most 16 files per message.</string>
+    <string name="attachment_error_max_images">Attach at most 6 images per message.</string>
+    <string name="attachment_error_unreadable">Could not read file %1$d. Select a readable image or a file up to 10 MiB.</string>
+    <string name="attachment_error_upload_failed">Attachment upload failed.</string>
+    <string name="queue_attachment_one">1 file</string>
+    <string name="queue_attachment_many">%1$d files</string>
+    <string name="error_operator_note_empty">Enter an operator note before sending.</string>
+    <string name="error_connection_failed">Connection failed. Check the daemon URL in settings.</string>
+    <string name="error_queue_expired">The queued message expired before delivery. Check the conversation before retrying.</string>
 
     <!-- Subagents, Resume, Operator note, MCP & Appearance -->
     <string name="subagent_sheet_title">Sub-agent activity</string>

@@ -88,6 +88,7 @@ impl Desktop {
         }
         if self.attachments.len() >= crate::attachments::MAX_ATTACHMENTS {
             self.error = tr("Up to 12 attachments per message.").into();
+            self.panel = None;
             return;
         }
         let dialog = rfd::FileDialog::new();
@@ -108,8 +109,9 @@ impl Desktop {
         let Some(root) = self.project.clone() else {
             return;
         };
-        if self.attachments.len() + paths.len() > attachments::MAX_ATTACHMENTS {
-            self.error = tr("Up to 12 attachments per message.").into();
+        if let Err(message) = attachments::precheck_import_paths(&self.attachments, &paths) {
+            self.error = message.into();
+            self.panel = None;
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -129,10 +131,11 @@ impl Desktop {
         match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return,
             Ok(Ok(paths)) => {
-                let batch = self.project.as_deref().and_then(|root| {
+                let root = self.project.clone();
+                let batch = root.as_deref().and_then(|root| {
                     paths
-                        .into_iter()
-                        .map(|path| attachments::from_imported_path(root, path))
+                        .iter()
+                        .map(|path| attachments::from_imported_path(root, path.clone()))
                         .collect::<Option<Vec<_>>>()
                 });
                 if let Some(batch) = batch {
@@ -140,9 +143,15 @@ impl Desktop {
                     self.attachments.extend(batch);
                     if let Err(message) = attachments::validate_limits(&self.attachments) {
                         self.attachments.truncate(before);
+                        if let Some(root) = root.as_deref() {
+                            imports::cleanup_batch(root, &paths);
+                        }
                         self.error = message.into();
                     }
                 } else {
+                    if let Some(root) = root.as_deref() {
+                        imports::cleanup_batch(root, &paths);
+                    }
                     self.error = tr(
                         "Could not attach. Check access, links and limits (1 GiB, 10,000 entries).",
                     )

@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex};
 pub(crate) const MAX_ATTACHMENTS: usize = 12;
 const MAX_PREVIEW_CHARS: usize = 400;
 const MAX_MODAL_TEXT_BYTES: usize = 32 * 1024;
-const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;
-const MAX_IMAGES: usize = 6;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;
+pub(crate) const MAX_IMAGES: usize = 6;
 const MAX_CACHE_ENTRIES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub struct Attachment {
     pub id: String,
     pub name: String,
     pub relative_path: String,
-    pub abs_path: PathBuf,
+    pub abs_path: Option<PathBuf>,
     pub media_type: String,
     pub size_bytes: u64,
     pub is_image: bool,
@@ -38,8 +38,15 @@ pub struct Attachment {
 
 impl Attachment {
     pub fn belongs_to(&self, root: Option<&Path>) -> bool {
+        let Some(abs_path) = self.abs_path.as_deref() else {
+            return false;
+        };
         root.and_then(|path| safe_join(path, &self.relative_path))
-            .is_some_and(|path| path == self.abs_path && imports::checked(&path).is_ok())
+            .is_some_and(|path| path == abs_path && imports::checked(&path).is_ok())
+    }
+
+    pub fn local_exists(&self) -> bool {
+        self.abs_path.as_deref().is_some_and(Path::exists)
     }
 
     pub fn to_wire_json(&self) -> Value {
@@ -57,12 +64,56 @@ impl Attachment {
     }
 }
 
+pub fn validate_attachment_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains(['\\', ':']) || rel.chars().any(char::is_control) {
+        return false;
+    }
+    let mut parts = rel.split('/');
+    let Some(batch) = parts.next() else {
+        return false;
+    };
+    let Some(id) = batch.strip_prefix("attachments-") else {
+        return false;
+    };
+    if !matches!(id.len(), 10 | 32) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let leaf = match parts.next() {
+        Some(leaf)
+            if first.bytes().all(|b| b.is_ascii_digit())
+                && !first.starts_with('0')
+                && first
+                    .parse::<usize>()
+                    .is_ok_and(|n| (1..=MAX_ATTACHMENTS).contains(&n)) =>
+        {
+            leaf
+        }
+        None => first,
+        _ => return false,
+    };
+    if parts.next().is_some() || leaf.is_empty() {
+        return false;
+    }
+    let key = leaf.trim_end_matches(['.', ' ']);
+    if key.is_empty()
+        || matches!(key, "." | "..")
+        || key.eq_ignore_ascii_case(".kepik")
+        || key.eq_ignore_ascii_case(".kern")
+    {
+        return false;
+    }
+    true
+}
+
 pub fn from_wire_json(project_root: Option<&Path>, val: &Value) -> Option<Attachment> {
     let obj = val.as_object()?;
     let relative_path = obj
         .get("relative_path")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?
+        .filter(|s| validate_attachment_rel_path(s))?
         .to_owned();
     let name = obj
         .get("name")
@@ -76,7 +127,7 @@ pub fn from_wire_json(project_root: Option<&Path>, val: &Value) -> Option<Attach
                 .unwrap_or(&relative_path)
                 .to_owned()
         });
-    let abs_path = safe_join(project_root?, &relative_path)?;
+    let abs_path = project_root.and_then(|root| safe_join(root, &relative_path));
     let (detected_mime, detected_image) = detect_mime(&name);
     let media_type = obj
         .get("media_type")
@@ -119,13 +170,14 @@ pub fn from_imported_path(project_root: &Path, relative_path: String) -> Option<
     let (_, _held) = imports::checked(&abs_path).ok()?;
     let meta = fs::symlink_metadata(&abs_path).ok()?;
     if meta.is_dir() {
+        let size_bytes = bounded_dir_size(&abs_path);
         return Some(Attachment {
             id,
             name,
             relative_path,
-            abs_path: abs_path.clone(),
+            abs_path: Some(abs_path),
             media_type: "inode/directory".to_owned(),
-            size_bytes: bounded_dir_size(&abs_path),
+            size_bytes,
             is_image: false,
             text_preview: None,
         });
@@ -146,12 +198,55 @@ pub fn from_imported_path(project_root: &Path, relative_path: String) -> Option<
         id,
         name,
         relative_path,
-        abs_path,
+        abs_path: Some(abs_path),
         media_type: media_type.to_owned(),
         size_bytes,
         is_image,
         text_preview,
     })
+}
+
+pub(crate) fn precheck_import_paths(
+    existing: &[Attachment],
+    paths: &[PathBuf],
+) -> Result<(), &'static str> {
+    if existing.len().saturating_add(paths.len()) > MAX_ATTACHMENTS {
+        return Err(tr("Up to 12 attachments per message."));
+    }
+    let mut images = existing.iter().filter(|a| a.is_image).count();
+    let mut image_too_large = false;
+    let mut file_too_large = false;
+    for path in paths {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_image = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| detect_mime(name).1);
+        if is_image {
+            images += 1;
+            if meta.len() > MAX_IMAGE_BYTES {
+                image_too_large = true;
+            }
+        }
+        if meta.len() > MAX_FILE_BYTES {
+            file_too_large = true;
+        }
+    }
+    if images > MAX_IMAGES {
+        return Err(tr("Up to 6 images per message."));
+    }
+    if image_too_large {
+        return Err(tr("Each image must be 8 MiB or smaller."));
+    }
+    if file_too_large {
+        return Err(tr("Each file must be 12 MiB or smaller."));
+    }
+    Ok(())
 }
 
 pub fn validate_limits(items: &[Attachment]) -> Result<(), &'static str> {
@@ -178,24 +273,8 @@ pub fn validate_limits(items: &[Attachment]) -> Result<(), &'static str> {
 
 // Desktop imports use a numbered slot. Mobile uploads live directly under the batch.
 // Resolve no filesystem entries during replay. Recheck all ancestors at preview time.
-fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
-    let mut parts = rel.split('/');
-    let batch = parts.next()?;
-    let id = batch.strip_prefix("attachments-")?;
-    if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let first = parts.next()?;
-    let leaf = match parts.next() {
-        Some(leaf) if first.parse::<usize>().is_ok_and(|n| n > 0) => leaf,
-        None => first,
-        _ => return None,
-    };
-    if parts.next().is_some()
-        || leaf.is_empty()
-        || matches!(leaf, "." | "..")
-        || leaf.contains(['\\', ':'])
-    {
+pub(crate) fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !validate_attachment_rel_path(rel) {
         return None;
     }
     let mut path = root.to_path_buf();
@@ -377,30 +456,39 @@ fn read_text_excerpt(path: &Path, max_chars: usize) -> Option<String> {
     Some(excerpt)
 }
 
-pub fn format_size(bytes: u64) -> String {
+fn format_size_for(bytes: u64, french: bool) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let (u_b, u_kb, u_mb, u_gb) = if french {
+        ("o", "Ko", "Mo", "Go")
+    } else {
+        ("B", "KB", "MB", "GB")
+    };
     let b = bytes as f64;
     if bytes < 1024 {
-        format!("{bytes} B")
+        format!("{bytes} {u_b}")
     } else if b < MB {
         let kb = b / KB;
         if kb >= 100.0 || (kb - kb.round()).abs() < 0.05 {
-            format!("{:.0} KB", kb)
+            format!("{kb:.0} {u_kb}")
         } else {
-            format!("{:.1} KB", kb)
+            format!("{kb:.1} {u_kb}")
         }
     } else if b < GB {
         let mb = b / MB;
         if mb >= 100.0 || (mb - mb.round()).abs() < 0.05 {
-            format!("{:.0} MB", mb)
+            format!("{mb:.0} {u_mb}")
         } else {
-            format!("{:.1} MB", mb)
+            format!("{mb:.1} {u_mb}")
         }
     } else {
-        format!("{:.1} GB", b / GB)
+        format!("{:.1} {u_gb}", b / GB)
     }
+}
+
+pub fn format_size(bytes: u64) -> String {
+    format_size_for(bytes, crate::preferences::locale::is_french())
 }
 
 fn short_type_label(att: &Attachment) -> String {
@@ -416,7 +504,7 @@ fn short_type_label(att: &Attachment) -> String {
         "text/plain" => "TXT".to_owned(),
         "text/markdown" => "MD".to_owned(),
         "application/json" => "JSON".to_owned(),
-        _ => "FILE".to_owned(),
+        _ => tr("File").to_uppercase(),
     }
 }
 
@@ -470,6 +558,208 @@ fn attachment_glyph(att: &Attachment) -> &'static str {
 }
 
 #[derive(Clone)]
+pub enum PreviewRemoteState {
+    Loading,
+    Image(TextureHandle, Vec2),
+    Text { content: String, truncated: bool },
+    Unavailable,
+}
+
+pub struct RemotePreview {
+    request_id: Option<u64>,
+    session_id: String,
+    relative_path: String,
+    state: Arc<Mutex<PreviewRemoteState>>,
+}
+
+struct RemoteDecodeGuard {
+    state: Arc<Mutex<PreviewRemoteState>>,
+    ctx: Context,
+    finished: bool,
+}
+
+impl Drop for RemoteDecodeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut slot = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = PreviewRemoteState::Unavailable;
+            drop(slot);
+            self.ctx.request_repaint();
+        }
+    }
+}
+
+impl RemotePreview {
+    pub fn loading(request_id: u64, session_id: String, relative_path: String) -> Self {
+        Self {
+            request_id: Some(request_id),
+            session_id,
+            relative_path,
+            state: Arc::new(Mutex::new(PreviewRemoteState::Loading)),
+        }
+    }
+
+    pub fn unavailable(session_id: String, relative_path: String) -> Self {
+        Self {
+            request_id: None,
+            session_id,
+            relative_path,
+            state: Arc::new(Mutex::new(PreviewRemoteState::Unavailable)),
+        }
+    }
+
+    pub fn matches(&self, request_id: u64, session_id: &str, relative_path: &str) -> bool {
+        self.request_id == Some(request_id)
+            && self.session_id == session_id
+            && self.relative_path == relative_path
+    }
+
+    pub fn cancel_pending(&mut self) {
+        if self.request_id.take().is_some() {
+            let mut slot = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*slot, PreviewRemoteState::Loading) {
+                *slot = PreviewRemoteState::Unavailable;
+            }
+        }
+    }
+
+    pub fn settle(&mut self, ctx: &Context, att: &Attachment, result: Result<Value, String>) {
+        self.request_id = None;
+        let Ok(value) = result else {
+            self.set_state(PreviewRemoteState::Unavailable);
+            ctx.request_repaint();
+            return;
+        };
+        if att.is_image {
+            let Some(b64) = value["data_base64"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                self.set_state(PreviewRemoteState::Unavailable);
+                ctx.request_repaint();
+                return;
+            };
+            let state = self.state.clone();
+            let ctx = ctx.clone();
+            let tex_name = format!("attachment-remote:{}", att.relative_path);
+            std::thread::spawn(move || {
+                let mut guard = RemoteDecodeGuard {
+                    state,
+                    ctx,
+                    finished: false,
+                };
+                let next = decode_base64_bounded(&b64, MAX_IMAGE_BYTES as usize)
+                    .and_then(|bytes| decode_image_bytes(&guard.ctx, tex_name, bytes, true))
+                    .map_or(PreviewRemoteState::Unavailable, |(tex, dims)| {
+                        PreviewRemoteState::Image(tex, dims)
+                    });
+                let mut slot = guard
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = next;
+                drop(slot);
+                guard.finished = true;
+                guard.ctx.request_repaint();
+            });
+            return;
+        }
+        if let Some(text) = value["text_preview"].as_str().filter(|s| !s.is_empty()) {
+            let size_bytes = value["size_bytes"].as_u64().unwrap_or(att.size_bytes);
+            let truncated = size_bytes > MAX_MODAL_TEXT_BYTES as u64;
+            self.set_state(PreviewRemoteState::Text {
+                content: text.replace("\r\n", "\n"),
+                truncated,
+            });
+        } else {
+            self.set_state(PreviewRemoteState::Unavailable);
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn state(&self) -> PreviewRemoteState {
+        self.state
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or(PreviewRemoteState::Unavailable)
+    }
+
+    fn set_state(&self, next: PreviewRemoteState) {
+        let mut slot = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = next;
+    }
+}
+
+fn decode_base64_bounded(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let decoded_len = (bytes.len() / 4).checked_mul(3)?.checked_sub(pad)?;
+    if decoded_len > max_bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity(decoded_len);
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let last = idx + 1 == total_chunks;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if last && chunk[2] == b'=' && chunk[3] == b'=' {
+            if b & 0x0f != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if last && chunk[3] == b'=' {
+            let c = val(chunk[2])?;
+            if c & 0x03 != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone)]
 enum CacheEntry {
     Loading,
     Loaded(TextureHandle, Vec2),
@@ -482,6 +772,28 @@ struct CacheInner {
     decoding: bool,
 }
 
+struct DecodeGuard {
+    inner: Arc<Mutex<CacheInner>>,
+    key: (PathBuf, bool),
+    ctx: Context,
+    finished: bool,
+}
+
+impl Drop for DecodeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut cache = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.decoding = false;
+            cache.entries.insert(self.key.clone(), CacheEntry::Failed);
+            drop(cache);
+            self.ctx.request_repaint();
+        }
+    }
+}
+
 /// Lazily decodes and caches image textures by `(abs_path, full_size)`.
 #[derive(Clone, Default)]
 pub struct ThumbnailCache {
@@ -489,6 +801,12 @@ pub struct ThumbnailCache {
 }
 
 impl ThumbnailCache {
+    pub fn clear_full_size(&self) {
+        if let Ok(mut cache) = self.inner.lock() {
+            cache.entries.retain(|(_, full), _| !full);
+        }
+    }
+
     // At most one decode is in flight per window. On completion the repaint lets
     // the next visible card start, without queueing work for scrolled-away rows.
     fn get(&self, ctx: &Context, abs_path: &Path, full_size: bool) -> CacheEntry {
@@ -507,11 +825,18 @@ impl ThumbnailCache {
         let inner = self.inner.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let entry = match decode_image_texture(&ctx, &key.0, full_size) {
-                Some((tex, dims)) => CacheEntry::Loaded(tex, dims),
-                None => CacheEntry::Failed,
+            let mut decode_guard = DecodeGuard {
+                inner,
+                key,
+                ctx,
+                finished: false,
             };
-            if let Ok(mut cache) = inner.lock() {
+            let entry =
+                match decode_image_texture(&decode_guard.ctx, &decode_guard.key.0, full_size) {
+                    Some((tex, dims)) => CacheEntry::Loaded(tex, dims),
+                    None => CacheEntry::Failed,
+                };
+            if let Ok(mut cache) = decode_guard.inner.lock() {
                 cache.decoding = false;
                 if full_size {
                     cache.entries.retain(|(_, full), _| !full);
@@ -519,27 +844,23 @@ impl ThumbnailCache {
                 if cache.entries.len() >= MAX_CACHE_ENTRIES {
                     cache.entries.clear();
                 }
-                cache.entries.insert(key, entry);
+                cache.entries.insert(decode_guard.key.clone(), entry);
+                decode_guard.finished = true;
             }
-            ctx.request_repaint();
+            if decode_guard.finished {
+                decode_guard.ctx.request_repaint();
+            }
         });
         CacheEntry::Loading
     }
 }
 
-fn decode_image_texture(
+fn decode_image_bytes(
     ctx: &Context,
-    abs_path: &Path,
+    texture_name: String,
+    bytes: Vec<u8>,
     full_size: bool,
 ) -> Option<(TextureHandle, Vec2)> {
-    let file = preview_file(abs_path)?;
-    if file.metadata().ok()?.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
@@ -564,12 +885,29 @@ fn decode_image_texture(
         return None;
     }
     let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    let tex = ctx.load_texture(
-        format!("attachment:{}:{}", abs_path.display(), full_size),
-        color_image,
-        TextureOptions::LINEAR,
-    );
+    let tex = ctx.load_texture(texture_name, color_image, TextureOptions::LINEAR);
     Some((tex, vec2(size[0] as f32, size[1] as f32)))
+}
+
+fn decode_image_texture(
+    ctx: &Context,
+    abs_path: &Path,
+    full_size: bool,
+) -> Option<(TextureHandle, Vec2)> {
+    let file = preview_file(abs_path)?;
+    if file.metadata().ok()?.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    decode_image_bytes(
+        ctx,
+        format!("attachment:{}:{}", abs_path.display(), full_size),
+        bytes,
+        full_size,
+    )
 }
 
 fn cover_uv(tex_size: Vec2, target_size: Vec2) -> Rect {
@@ -677,8 +1015,10 @@ pub fn render_composer_strip(
                         let card_state = Interaction::sample(&card_resp, t);
                         if att.is_image {
                             let radius = CornerRadius::same(shape::MEDIUM);
-                            if let CacheEntry::Loaded(tex, tex_size) =
-                                cache.get(ui.ctx(), &att.abs_path, false)
+                            if let Some(CacheEntry::Loaded(tex, tex_size)) = att
+                                .abs_path
+                                .as_deref()
+                                .map(|path| cache.get(ui.ctx(), path, false))
                             {
                                 paint_rounded_cover_image(ui, card_rect, radius, &tex, tex_size);
                             } else {
@@ -734,7 +1074,7 @@ pub fn render_composer_strip(
                             );
 
                             let text_x = badge.right() + 10.;
-                            let text_w = (card_rect.right() - text_x - 16.).max(12.);
+                            let text_w = (card_rect.right() - text_x - 24.).max(12.);
                             let snippet = att
                                 .text_preview
                                 .as_deref()
@@ -857,8 +1197,10 @@ pub fn render_bubble_attachments(
                         WidgetInfo::labeled(WidgetType::Button, resp.enabled(), &att.name)
                     });
                     let radius = CornerRadius::same(shape::MEDIUM);
-                    if let CacheEntry::Loaded(tex, tex_size) =
-                        cache.get(ui.ctx(), &att.abs_path, false)
+                    if let Some(CacheEntry::Loaded(tex, tex_size)) = att
+                        .abs_path
+                        .as_deref()
+                        .map(|path| cache.get(ui.ctx(), path, false))
                     {
                         paint_rounded_cover_image(ui, rect, radius, &tex, tex_size);
                     } else {
@@ -984,6 +1326,7 @@ pub fn render_preview_modal(
     ctx: &Context,
     t: Theme,
     preview: &mut Option<Attachment>,
+    remote: &mut Option<RemotePreview>,
     cache: &ThumbnailCache,
 ) {
     let Some(att) = preview.clone() else {
@@ -1003,6 +1346,7 @@ pub fn render_preview_modal(
         .inner_margin(Margin::same(20));
     let mut close = false;
     let modal = Modal::new(Id::new("attachment-preview-modal"))
+        .area(Modal::default_area(Id::new("attachment-preview-modal-area")).fade_in(false))
         .backdrop_color(t.scrim.gamma_multiply(0.55))
         .frame(frame)
         .show(ctx, |ui| {
@@ -1015,10 +1359,10 @@ pub fn render_preview_modal(
             let now = ui.input(|i| i.time);
             let path_copied = ui
                 .data(|d| d.get_temp::<f64>(copied_path_id))
-                .is_some_and(|until| now < until);
+                .is_some_and(|until| crate::design::motion::before_deadline(ctx, until));
             let text_copied = ui
                 .data(|d| d.get_temp::<f64>(copied_text_id))
-                .is_some_and(|until| now < until);
+                .is_some_and(|until| crate::design::motion::before_deadline(ctx, until));
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.;
@@ -1089,7 +1433,13 @@ pub fn render_preview_modal(
                     if control(ui, t, copy_glyph, copy_label, Kind::Tonal, vec2(btn_w, 36.))
                         .clicked()
                     {
-                        ctx.copy_text(scope::display_path(&att.abs_path));
+                        let copied_value = att
+                            .abs_path
+                            .as_deref()
+                            .filter(|p| p.exists())
+                            .map(scope::display_path)
+                            .unwrap_or_else(|| att.relative_path.clone());
+                        ctx.copy_text(copied_value);
                         ui.data_mut(|d| d.insert_temp(copied_path_id, now + 1.5));
                         ctx.request_repaint();
                     }
@@ -1107,87 +1457,98 @@ pub fn render_preview_modal(
             // Body
             if att.is_image {
                 let avail = ui.available_size();
-                let max_img_w = avail.x.clamp(64., 720.);
-                let max_img_h = avail.y.clamp(64., 520.);
-                match cache.get(ctx, &att.abs_path, true) {
-                    CacheEntry::Loaded(tex, tex_size) => {
-                        let scale = (max_img_w / tex_size.x)
-                            .min(max_img_h / tex_size.y)
-                            .min(1.0);
-                        let fit = tex_size * scale;
-                        ui.allocate_ui_with_layout(
-                            avail,
-                            Layout::centered_and_justified(Direction::TopDown),
-                            |ui| {
-                                let (img_rect, _) = ui.allocate_exact_size(fit, Sense::hover());
-                                egui::Image::from_texture((tex.id(), fit))
-                                    .corner_radius(CornerRadius::same(shape::MEDIUM))
-                                    .paint_at(ui, img_rect);
-                                ui.painter().rect_stroke(
-                                    img_rect,
-                                    CornerRadius::same(shape::MEDIUM),
-                                    Stroke::new(1.0_f32, t.outline.gamma_multiply(0.45)),
-                                    StrokeKind::Inside,
-                                );
-                            },
+                if let Some(remote_preview) = remote.as_ref() {
+                    match remote_preview.state() {
+                        PreviewRemoteState::Image(tex, tex_size) => {
+                            render_fitted_image(ui, t, avail, &tex, tex_size);
+                        }
+                        PreviewRemoteState::Loading => {
+                            render_centered_waiting(ui, t, tr("Loading preview…"));
+                        }
+                        PreviewRemoteState::Text { .. } | PreviewRemoteState::Unavailable => {
+                            render_metadata_card(
+                                ui,
+                                t,
+                                &att,
+                                Some(tr("Image preview unavailable.")),
+                            );
+                        }
+                    }
+                } else if let Some(abs_path) = att.abs_path.as_deref() {
+                    match cache.get(ctx, abs_path, true) {
+                        CacheEntry::Loaded(tex, tex_size) => {
+                            render_fitted_image(ui, t, avail, &tex, tex_size);
+                        }
+                        CacheEntry::Loading => {
+                            render_centered_waiting(ui, t, tr("Loading preview…"));
+                        }
+                        CacheEntry::Failed => render_metadata_card(
+                            ui,
+                            t,
+                            &att,
+                            Some(tr("Image preview unavailable.")),
+                        ),
+                    }
+                } else {
+                    render_metadata_card(ui, t, &att, Some(tr("Image preview unavailable.")));
+                }
+            } else if let Some(remote_preview) = remote.as_ref() {
+                match remote_preview.state() {
+                    PreviewRemoteState::Loading => {
+                        render_centered_waiting(ui, t, tr("Loading preview…"));
+                    }
+                    PreviewRemoteState::Text { content, truncated } => {
+                        render_modal_text_body(
+                            ui,
+                            ctx,
+                            t,
+                            &att,
+                            &content,
+                            truncated,
+                            copied_text_id,
+                            text_copied,
+                            now,
                         );
                     }
-                    CacheEntry::Loading => {
-                        crate::design::motion::waiting(ui, t, tr("Loading preview…"))
-                    }
-                    CacheEntry::Failed => {
-                        render_metadata_card(ui, t, &att, Some(tr("Image preview unavailable.")))
+                    PreviewRemoteState::Image(_, _) | PreviewRemoteState::Unavailable => {
+                        if let Some(excerpt) = att.text_preview.as_deref().filter(|s| !s.is_empty())
+                        {
+                            render_modal_text_body(
+                                ui,
+                                ctx,
+                                t,
+                                &att,
+                                excerpt,
+                                false,
+                                copied_text_id,
+                                text_copied,
+                                now,
+                            );
+                        } else {
+                            render_metadata_card(
+                                ui,
+                                t,
+                                &att,
+                                (att.media_type != "inode/directory")
+                                    .then(|| tr("Binary or non-text file")),
+                            );
+                        }
                     }
                 }
             } else {
                 let cached_text = modal_text_cached(ctx, &att);
                 if let Some((content, truncated)) = cached_text {
-                    ui.horizontal(|ui| {
-                        if truncated {
-                            ui.label(
-                                RichText::new("32 KB")
-                                    .font(ty::label_small())
-                                    .color(t.muted),
-                            );
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (glyph, label) = if text_copied {
-                                (ic::CHECK, tr("Copied"))
-                            } else {
-                                (ic::COPY, tr("Copy"))
-                            };
-                            if control(ui, t, glyph, label, Kind::Soft, vec2(96., 32.)).clicked() {
-                                ctx.copy_text(content.clone());
-                                ui.data_mut(|d| d.insert_temp(copied_text_id, now + 1.5));
-                                ctx.request_repaint();
-                            }
-                        });
-                    });
-                    ui.add_space(6.);
-                    Frame::NONE
-                        .fill(t.paper)
-                        .stroke(Stroke::new(1.0_f32, t.outline.gamma_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(shape::MEDIUM))
-                        .inner_margin(Margin::same(14))
-                        .show(ui, |ui| {
-                            let body_h = ui.available_height().max(80.);
-                            ui.set_min_width(ui.available_width());
-                            ScrollArea::vertical()
-                                .id_salt(("att-modal-text", &att.id))
-                                .max_height(body_h)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&content)
-                                                .font(ty::code_small())
-                                                .color(t.text),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                });
-                        });
+                    render_modal_text_body(
+                        ui,
+                        ctx,
+                        t,
+                        &att,
+                        &content,
+                        truncated,
+                        copied_text_id,
+                        text_copied,
+                        now,
+                    );
                 } else {
                     render_metadata_card(
                         ui,
@@ -1202,17 +1563,125 @@ pub fn render_preview_modal(
 
     if close || modal.should_close() {
         *preview = None;
+        *remote = None;
+        cache.clear_full_size();
     }
 }
 
+fn render_fitted_image(ui: &mut Ui, t: Theme, avail: Vec2, tex: &TextureHandle, tex_size: Vec2) {
+    let max_img_w = avail.x.clamp(64., 720.);
+    let max_img_h = avail.y.clamp(64., 520.);
+    let scale = (max_img_w / tex_size.x)
+        .min(max_img_h / tex_size.y)
+        .min(1.0);
+    let fit = tex_size * scale;
+    ui.allocate_ui_with_layout(
+        avail,
+        Layout::centered_and_justified(Direction::TopDown),
+        |ui| {
+            let (img_rect, _) = ui.allocate_exact_size(fit, Sense::hover());
+            egui::Image::from_texture((tex.id(), fit))
+                .corner_radius(CornerRadius::same(shape::MEDIUM))
+                .paint_at(ui, img_rect);
+            ui.painter().rect_stroke(
+                img_rect,
+                CornerRadius::same(shape::MEDIUM),
+                Stroke::new(1.0_f32, t.outline.gamma_multiply(0.45)),
+                StrokeKind::Inside,
+            );
+        },
+    );
+}
+
+fn render_centered_waiting(ui: &mut Ui, t: Theme, label: &str) {
+    let avail = ui.available_size().max(Vec2::splat(1.));
+    let label_size = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            t.muted,
+        )
+        .size();
+    let content_w = (32. + ui.spacing().item_spacing.x + label_size.x + 8.).min(avail.x);
+    let content_h = label_size.y.max(32.).min(avail.y);
+    let (body_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+    let slot = Rect::from_center_size(body_rect.center(), vec2(content_w, content_h));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+        crate::design::motion::waiting(ui, t, label);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_modal_text_body(
+    ui: &mut Ui,
+    ctx: &Context,
+    t: Theme,
+    att: &Attachment,
+    content: &str,
+    truncated: bool,
+    copied_text_id: Id,
+    text_copied: bool,
+    now: f64,
+) {
+    ui.horizontal(|ui| {
+        if truncated {
+            ui.label(
+                RichText::new(format_size(MAX_MODAL_TEXT_BYTES as u64))
+                    .font(ty::label_small())
+                    .color(t.muted),
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (glyph, label) = if text_copied {
+                (ic::CHECK, tr("Copied"))
+            } else {
+                (ic::COPY, tr("Copy"))
+            };
+            if control(ui, t, glyph, label, Kind::Soft, vec2(96., 32.)).clicked() {
+                ctx.copy_text(content.to_owned());
+                ui.data_mut(|d| d.insert_temp(copied_text_id, now + 1.5));
+                ctx.request_repaint();
+            }
+        });
+    });
+    ui.add_space(6.);
+    Frame::NONE
+        .fill(t.paper)
+        .stroke(Stroke::new(1.0_f32, t.outline.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(shape::MEDIUM))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            let body_h = ui.available_height().max(80.);
+            ui.set_min_width(ui.available_width());
+            ScrollArea::vertical()
+                .id_salt(("att-modal-text", &att.id))
+                .max_height(body_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(content).font(ty::code_small()).color(t.text),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+        });
+}
+
 fn modal_text_cached(ctx: &Context, att: &Attachment) -> Option<(String, bool)> {
-    let key = Id::new(("att-modal-text-cache", &att.abs_path));
+    let key = Id::new(("att-modal-text-cache", &att.id, att.abs_path.as_deref()));
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<(String, bool)>>(key)) {
         return cached;
     }
-    let loaded = if is_text_candidate(&att.name, &att.media_type) {
-        read_utf8_bounded(&att.abs_path, MAX_MODAL_TEXT_BYTES)
-            .or_else(|| att.text_preview.as_ref().map(|s| (s.clone(), false)))
+    let loaded = if let Some(path) = att.abs_path.as_deref() {
+        if is_text_candidate(&att.name, &att.media_type) {
+            read_utf8_bounded(path, MAX_MODAL_TEXT_BYTES)
+                .or_else(|| att.text_preview.as_ref().map(|s| (s.clone(), false)))
+        } else {
+            att.text_preview.as_ref().map(|s| (s.clone(), false))
+        }
     } else {
         att.text_preview.as_ref().map(|s| (s.clone(), false))
     };
@@ -1284,7 +1753,7 @@ mod tests {
     #[test]
     fn imported_paths_detect_mime_text_preview_and_wire_round_trip() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("attachments-abc/1");
+        let dir = root.path().join("attachments-abcdef1234/1");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("main.rs"),
@@ -1294,17 +1763,20 @@ mod tests {
         fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G', 0, 1, 2]).unwrap();
         fs::write(dir.join("doc.pdf"), b"%PDF-1.7\x00binary").unwrap();
 
-        let rs = from_imported_path(root.path(), "attachments-abc/1/main.rs".into()).unwrap();
+        let rs =
+            from_imported_path(root.path(), "attachments-abcdef1234/1/main.rs".into()).unwrap();
         assert!(!rs.is_image);
         assert_eq!(rs.media_type, "text/x-rust");
         assert!(rs.text_preview.as_deref().unwrap().contains("fn main()"));
 
-        let png = from_imported_path(root.path(), "attachments-abc/1/shot.png".into()).unwrap();
+        let png =
+            from_imported_path(root.path(), "attachments-abcdef1234/1/shot.png".into()).unwrap();
         assert!(png.is_image);
         assert_eq!(png.media_type, "image/png");
         assert!(png.text_preview.is_none());
 
-        let pdf = from_imported_path(root.path(), "attachments-abc/1/doc.pdf".into()).unwrap();
+        let pdf =
+            from_imported_path(root.path(), "attachments-abcdef1234/1/doc.pdf".into()).unwrap();
         assert!(!pdf.is_image);
         assert_eq!(pdf.media_type, "application/pdf");
         assert!(pdf.text_preview.is_none());
@@ -1312,8 +1784,8 @@ mod tests {
         let wire = rs.to_wire_json();
         let back = from_wire_json(Some(root.path()), &wire).unwrap();
         assert_eq!(back.name, "main.rs");
-        assert_eq!(back.relative_path, "attachments-abc/1/main.rs");
-        assert_eq!(back.abs_path, dir.join("main.rs"));
+        assert_eq!(back.relative_path, "attachments-abcdef1234/1/main.rs");
+        assert_eq!(back.abs_path, Some(dir.join("main.rs")));
         assert_eq!(back.media_type, "text/x-rust");
         assert_eq!(back.size_bytes, rs.size_bytes);
         assert!(!back.is_image);
@@ -1321,40 +1793,137 @@ mod tests {
     }
 
     #[test]
-    fn attachment_paths_require_a_workspace_and_an_imported_file() {
+    fn folderless_wire_attachments_validate_lexically_and_reject_traversal() {
         let root = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        let wire = json!({"relative_path":"attachments-abc/notes.txt"});
-        assert!(from_wire_json(None, &wire).is_none());
+        let wire = json!({"relative_path":"attachments-abcdef1234/notes.txt"});
+        let folderless = from_wire_json(None, &wire).unwrap();
+        assert!(folderless.abs_path.is_none());
+        assert_eq!(folderless.name, "notes.txt");
+        assert!(!folderless.belongs_to(None));
+        assert!(!folderless.belongs_to(Some(root.path())));
+
+        let mobile_wire = json!({
+            "relative_path": "attachments-0123456789abcdef0123456789abcdef/photo.png",
+            "size_bytes": 1024
+        });
+        let mobile = from_wire_json(None, &mobile_wire).unwrap();
+        assert!(mobile.abs_path.is_none());
+        assert!(mobile.is_image);
+        assert_eq!(mobile.media_type, "image/png");
+
         for path in [
-            "../notes.txt",
+            "../secret.txt",
             "notes.txt",
             "/tmp/file",
-            "attachments-abc/../file",
-            "attachments-abc/1/../../file",
-            "attachments-abc/1/.kepik",
-            "attachments-abc/1/a:b",
+            "attachments-abc/notes.txt",
+            "attachments-abcdef1234/../file",
+            "attachments-abcdef1234/0/file",
+            "attachments-abcdef1234/13/file",
+            "attachments-abcdef1234/1/../../file",
+            "attachments-abcdef1234/1/.kepik",
+            "attachments-abcdef1234/1/.kern ",
+            "attachments-abcdef1234/1/a:b",
+            "attachments-abcdef1234\\1\\file.txt",
+            "attachments-abcdef1234/1/bad\nname.txt",
         ] {
             assert!(
-                from_wire_json(Some(root.path()), &json!({"relative_path":path})).is_none(),
-                "{path}"
+                from_wire_json(None, &json!({"relative_path": path})).is_none(),
+                "folderless accepted unsafe {path}"
+            );
+            assert!(
+                from_wire_json(Some(root.path()), &json!({"relative_path": path})).is_none(),
+                "workspace accepted unsafe {path}"
             );
         }
+
         let att = from_wire_json(Some(root.path()), &wire).unwrap();
-        fs::create_dir(root.path().join("attachments-abc")).unwrap();
-        fs::write(&att.abs_path, "original").unwrap();
+        let abs = att.abs_path.as_ref().unwrap();
+        fs::create_dir(root.path().join("attachments-abcdef1234")).unwrap();
+        fs::write(abs, "original").unwrap();
         assert!(att.belongs_to(Some(root.path())));
         assert!(!att.belongs_to(Some(other.path())));
         assert!(!att.belongs_to(None));
         #[cfg(unix)]
         {
-            fs::remove_file(&att.abs_path).unwrap();
+            fs::remove_file(abs).unwrap();
             let outside = other.path().join("private.txt");
             fs::write(&outside, "outside").unwrap();
-            std::os::unix::fs::symlink(outside, &att.abs_path).unwrap();
+            std::os::unix::fs::symlink(outside, abs).unwrap();
             assert!(!att.belongs_to(Some(root.path())));
-            assert!(read_utf8_bounded(&att.abs_path, 64).is_none());
+            assert!(read_utf8_bounded(abs, 64).is_none());
         }
+    }
+
+    #[test]
+    fn decode_guard_recovers_state_on_unfinished_drop_and_clear_full_size_frees_full_entries() {
+        let ctx = Context::default();
+        let cache = ThumbnailCache::default();
+        let key = (PathBuf::from("panic-fixture.png"), true);
+        {
+            let mut inner = cache.inner.lock().unwrap();
+            inner.decoding = true;
+        }
+        {
+            let _guard = DecodeGuard {
+                inner: cache.inner.clone(),
+                key: key.clone(),
+                ctx: ctx.clone(),
+                finished: false,
+            };
+        }
+        let inner = cache.inner.lock().unwrap();
+        assert!(!inner.decoding);
+        assert!(matches!(inner.entries.get(&key), Some(CacheEntry::Failed)));
+        drop(inner);
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("shot.png");
+        image::RgbImage::new(32, 32).save(&path).unwrap();
+        let (thumb_tex, thumb_dims) = decode_image_texture(&ctx, &path, false).unwrap();
+        let (full_tex, full_dims) = decode_image_texture(&ctx, &path, true).unwrap();
+        {
+            let mut inner = cache.inner.lock().unwrap();
+            inner.entries.insert(
+                (path.clone(), false),
+                CacheEntry::Loaded(thumb_tex, thumb_dims),
+            );
+            inner.entries.insert(
+                (path.clone(), true),
+                CacheEntry::Loaded(full_tex, full_dims),
+            );
+        }
+        cache.clear_full_size();
+        let inner = cache.inner.lock().unwrap();
+        assert!(inner.entries.contains_key(&(path.clone(), false)));
+        assert!(!inner.entries.contains_key(&(path, true)));
+    }
+
+    #[test]
+    fn base64_decoder_round_trips_and_enforces_bounds() {
+        assert_eq!(
+            decode_base64_bounded("SGVsbG8=", 16),
+            Some(b"Hello".to_vec())
+        );
+        assert_eq!(decode_base64_bounded("YQ==", 16), Some(b"a".to_vec()));
+        assert_eq!(decode_base64_bounded("YWI=", 16), Some(b"ab".to_vec()));
+        assert_eq!(decode_base64_bounded("YWJj", 16), Some(b"abc".to_vec()));
+        assert!(decode_base64_bounded("SGVsbG8=", 4).is_none());
+        assert!(decode_base64_bounded("bad", 16).is_none());
+        assert!(decode_base64_bounded("****", 16).is_none());
+        assert!(decode_base64_bounded("", 16).is_none());
+    }
+
+    #[test]
+    fn size_formatting_localizes_units() {
+        assert_eq!(format_size_for(512, false), "512 B");
+        assert_eq!(format_size_for(512, true), "512 o");
+        assert_eq!(format_size_for(32 * 1024, false), "32 KB");
+        assert_eq!(format_size_for(32 * 1024, true), "32 Ko");
+        assert_eq!(format_size_for(2 * 1024 * 1024, false), "2 MB");
+        assert_eq!(format_size_for(2 * 1024 * 1024, true), "2 Mo");
+        assert_eq!(format_size_for(2 * 1024 * 1024 * 1024, false), "2.0 GB");
+        assert_eq!(format_size_for(2 * 1024 * 1024 * 1024, true), "2.0 Go");
     }
 
     #[test]
@@ -1379,7 +1948,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let att = from_wire_json(
             Some(root.path()),
-            &json!({"relative_path":"attachments-abc/note.txt"}),
+            &json!({"relative_path":"attachments-abcdef1234/note.txt"}),
         )
         .unwrap();
         let ctx = Context::default();
@@ -1434,23 +2003,48 @@ mod tests {
     #[test]
     fn composer_strip_bubble_and_modal_render_without_panics() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("attachments-def/1");
+        let dir = root.path().join("attachments-def0123456/1");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("notes.md"), "# Heading\nSome markdown content").unwrap();
-        let att = from_imported_path(root.path(), "attachments-def/1/notes.md".into()).unwrap();
+        let att =
+            from_imported_path(root.path(), "attachments-def0123456/1/notes.md".into()).unwrap();
+        let folderless_att = from_wire_json(
+            None,
+            &json!({
+                "relative_path": "attachments-0123456789abcdef0123456789abcdef/shot.png",
+                "size_bytes": 2048
+            }),
+        )
+        .unwrap();
         let ctx = Context::default();
         crate::design::fonts(&ctx);
         let t = Theme::new(egui::Color32::from_rgb(112, 76, 185), false, false);
         let cache = ThumbnailCache::default();
         let mut preview = Some(att.clone());
+        let mut remote = None;
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = render_composer_strip(ui, t, std::slice::from_ref(&att), &cache, true);
                 ui.set_max_width(110.);
-                let _ = render_bubble_attachments(ui, t, &[att.clone(), att.clone()], &cache);
+                let _ = render_bubble_attachments(
+                    ui,
+                    t,
+                    &[att.clone(), folderless_att.clone()],
+                    &cache,
+                );
             });
-            render_preview_modal(ctx, t, &mut preview, &cache);
+            render_preview_modal(ctx, t, &mut preview, &mut remote, &cache);
+        });
+
+        let mut remote_preview = Some(folderless_att);
+        let mut remote_state = Some(RemotePreview::loading(
+            1,
+            "s1".into(),
+            "attachments-0123456789abcdef0123456789abcdef/shot.png".into(),
+        ));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            render_preview_modal(ctx, t, &mut remote_preview, &mut remote_state, &cache);
         });
     }
 }

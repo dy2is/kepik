@@ -37,10 +37,11 @@ async fn async_main() -> io::Result<()> {
         error
     })?;
     diagnostics::stderr(format_args!(
-        "kepik-daemon starting on {} effects_posture={} approval_timeout_s={}",
+        "kepik-daemon starting on {} effects_posture={} approval_timeout_s={} mobile_providers={}",
         config.bind,
         config.effects_posture(),
         config.approval_timeout_secs(),
+        Daemon::mobile_providers_from_env(),
     ));
     diagnostics::stderr(format_args!(
         "kepik-daemon shutdown signal handler: installed"

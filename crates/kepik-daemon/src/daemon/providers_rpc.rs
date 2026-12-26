@@ -24,7 +24,7 @@ impl Daemon {
 
         let op = p["op"].as_str();
         if op == Some("status") {
-            return Ok(self.with_default_provider(self.settings.account_info()));
+            return Ok(self.mobile_provider_snapshot(self.settings.account_info()));
         }
 
         let _guard = self
@@ -51,7 +51,7 @@ impl Daemon {
                 | "auto_switch"),
             ) => self.settings.account_action(p, id, action).await?,
             Some("connect") if id.is_empty() => {
-                let mut info = self.with_default_provider(self.settings.account_info());
+                let mut info = self.mobile_provider_snapshot(self.settings.account_info());
                 if info["default_available"] != true {
                     return Err(invalid("Default connection unavailable."));
                 }
@@ -71,7 +71,15 @@ impl Daemon {
             Some("switch_model") => return self.providers_switch_model(p, id).await,
             _ => return Err(invalid("Unknown providers action.")),
         };
-        Ok(self.with_default_provider(info))
+        Ok(self.mobile_provider_snapshot(info))
+    }
+
+    fn mobile_provider_snapshot(&self, info: Value) -> Value {
+        let mut info = self.with_default_provider(info);
+        // `providers` does not expose `compatible_template`, so never advertise
+        // importing the daemon's default compatible endpoint to mobile clients.
+        info["can_import"] = json!(false);
+        info
     }
 
     fn providers_start_session(&self, p: &Value, id: &str) -> io::Result<Value> {
@@ -286,7 +294,7 @@ mod tests {
         for snapshot in [default, saved, forgotten] {
             assert_eq!(snapshot["default_available"], true);
             assert!(snapshot["default_model"].is_string());
-            assert_eq!(snapshot["can_import"], true);
+            assert_eq!(snapshot["can_import"], false);
             let public = snapshot.to_string();
             assert!(!public.contains("synthetic-default-key"));
             assert!(!public.contains("synthetic-other-key"));
@@ -470,5 +478,55 @@ mod tests {
             .await
             .is_err());
         let _: Value = d.providers_request(&json!({"op": "status"})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_providers_flag_accepts_truthy_values_and_hides_can_import() {
+        use super::super::settings::parse_mobile_providers_flag;
+
+        for truthy in ["1", "true", "TRUE", " True ", "yes", "YES", "on", " ON "] {
+            assert!(
+                parse_mobile_providers_flag(Some(truthy)),
+                "expected {truthy:?} to enable KEPIK_MOBILE_PROVIDERS"
+            );
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("2"),
+        ] {
+            assert!(
+                !parse_mobile_providers_flag(falsy),
+                "expected {falsy:?} to disable KEPIK_MOBILE_PROVIDERS"
+            );
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        for flag in ["true", "1"] {
+            let mut d = Daemon::new(DaemonConfig::loopback(root.path())).unwrap();
+            d.config.provider_base_url = "https://example.test/v1".into();
+            d.config.provider_api_key = "synthetic-default-key".into();
+            d.settings = Arc::new(Settings::with_mobile_providers(
+                root.path(),
+                None,
+                parse_mobile_providers_flag(Some(flag)),
+            ));
+
+            let res = d
+                .handle_request(RpcRequest::new("1", "providers", json!({"op": "status"})))
+                .await;
+            assert!(res.error.is_none(), "flag={flag}: {res:?}");
+            let result = res.result.unwrap();
+            assert_eq!(result["default_available"], true);
+            assert_eq!(result["can_import"], false);
+
+            // Desktop settings helper keeps can_import=true untouched.
+            let desktop_info = d.with_default_provider(d.settings.account_info());
+            assert_eq!(desktop_info["can_import"], true);
+        }
     }
 }

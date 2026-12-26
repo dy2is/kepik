@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
@@ -896,15 +897,50 @@ fun ModelReasoningSheetContent(
       }
     }
 
-    if (providerNotice != null) {
-      Column {
-        Text(
-          text = providerNotice,
-          style = MaterialTheme.typography.bodySmall,
-          color = colors.onSurfaceVariant,
-        )
-        TextButton(onClick = onRetryProviders, enabled = connected) {
-          Text(stringResource(R.string.action_retry))
+    if (!providerNotice.isNullOrBlank()) {
+      val isOptInHint = providerNotice.contains("KEPIK_MOBILE_PROVIDERS", ignoreCase = true)
+      val displayNotice =
+        if (isOptInHint) stringResource(R.string.providers_mobile_opt_in_hint)
+        else providerNotice
+      val containerColor =
+        if (isOptInHint) colors.secondaryContainer else colors.surfaceContainerHigh
+      val contentColor =
+        if (isOptInHint) colors.onSecondaryContainer else colors.onSurfaceVariant
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = containerColor,
+        contentColor = contentColor,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Row(
+          modifier =
+            Modifier.fillMaxWidth()
+              .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          KepikSymbol(
+            glyph = if (isOptInHint) KepikIcons.INFO else KepikIcons.WARNING,
+            contentDescription = null,
+            size = 18.dp,
+            tint = contentColor,
+          )
+          Text(
+            text = displayNotice,
+            style = MaterialTheme.typography.bodySmall,
+            color = contentColor,
+            modifier = Modifier.weight(1f),
+          )
+          TextButton(
+            onClick = onRetryProviders,
+            enabled = connected,
+            colors =
+              ButtonDefaults.textButtonColors(
+                contentColor = if (isOptInHint) colors.onSecondaryContainer else colors.primary,
+              ),
+          ) {
+            Text(stringResource(R.string.action_retry))
+          }
         }
       }
     }

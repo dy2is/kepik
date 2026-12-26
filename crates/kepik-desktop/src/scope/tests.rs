@@ -491,13 +491,17 @@ fn attachments_join_the_current_draft_without_a_turn_or_scope_switch() {
     app.draft = "Compare".into();
     let workspace = tempfile::tempdir().unwrap();
     app.project = Some(workspace.path().to_owned());
-    std::fs::create_dir_all(workspace.path().join("attachments-abc/1")).unwrap();
-    std::fs::write(workspace.path().join("attachments-abc/1/file.csv"), "a,b").unwrap();
-    std::fs::create_dir_all(workspace.path().join("attachments-abc/2/data")).unwrap();
+    std::fs::create_dir_all(workspace.path().join("attachments-abcdef1234/1")).unwrap();
+    std::fs::write(
+        workspace.path().join("attachments-abcdef1234/1/file.csv"),
+        "a,b",
+    )
+    .unwrap();
+    std::fs::create_dir_all(workspace.path().join("attachments-abcdef1234/2/data")).unwrap();
     assert!(!app.can_navigate());
     tx.send(Ok(vec![
-        "attachments-abc/1/file.csv".into(),
-        "attachments-abc/2/data".into(),
+        "attachments-abcdef1234/1/file.csv".into(),
+        "attachments-abcdef1234/2/data".into(),
     ]))
     .unwrap();
     app.poll_import();
@@ -520,4 +524,143 @@ fn attachments_join_the_current_draft_without_a_turn_or_scope_switch() {
         app.scope.proposal.unwrap().destination,
         Destination::Blank { carry: false }
     ));
+}
+
+#[test]
+fn oversized_file_or_seventh_image_is_rejected_without_orphaned_batch_dir() {
+    let (ctx, mut app, _peer) = desktop();
+    let workspace = tempfile::tempdir().unwrap();
+    let sources = tempfile::tempdir().unwrap();
+    app.project = Some(workspace.path().to_owned());
+
+    // 1. Oversized regular file (> 12 MiB) is rejected pre-import with zero disk copies.
+    let huge = sources.path().join("archive.bin");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(attachments::MAX_FILE_BYTES + 1)
+        .unwrap();
+    app.panel = Some(Panel::Folder);
+    app.import_paths(&ctx, vec![huge]);
+    assert!(app.importing.is_none());
+    assert!(app.panel.is_none());
+    assert_eq!(app.error, tr("Each file must be 12 MiB or smaller."));
+    assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
+
+    // 2. Oversized image (> 8 MiB) is rejected pre-import with zero disk copies.
+    let huge_img = sources.path().join("huge.png");
+    std::fs::File::create(&huge_img)
+        .unwrap()
+        .set_len(attachments::MAX_IMAGE_BYTES + 1)
+        .unwrap();
+    app.panel = Some(Panel::Folder);
+    app.import_paths(&ctx, vec![huge_img]);
+    assert!(app.importing.is_none());
+    assert!(app.panel.is_none());
+    assert_eq!(app.error, tr("Each image must be 8 MiB or smaller."));
+    assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
+
+    // 3. A 7th image is rejected pre-import with zero new batch directories.
+    let img_batch = workspace.path().join("attachments-1122334455");
+    for i in 1..=attachments::MAX_IMAGES {
+        let slot = img_batch.join(i.to_string());
+        std::fs::create_dir_all(&slot).unwrap();
+        let file = format!("img{i}.png");
+        std::fs::write(slot.join(&file), [0x89, b'P', b'N', b'G']).unwrap();
+        app.attachments.push(
+            attachments::from_imported_path(
+                workspace.path(),
+                format!("attachments-1122334455/{i}/{file}"),
+            )
+            .unwrap(),
+        );
+    }
+    let seventh = sources.path().join("seventh.png");
+    std::fs::write(&seventh, [0x89, b'P', b'N', b'G']).unwrap();
+    app.panel = Some(Panel::Folder);
+    app.import_paths(&ctx, vec![seventh]);
+    assert!(app.importing.is_none());
+    assert!(app.panel.is_none());
+    assert_eq!(app.error, tr("Up to 6 images per message."));
+    assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
+
+    // 4. Defense-in-depth: if validate_limits fails in poll_import, the orphaned batch dir is removed.
+    let orphan_batch = workspace.path().join("attachments-deadbeef01");
+    let orphan_slot = orphan_batch.join("1");
+    std::fs::create_dir_all(&orphan_slot).unwrap();
+    let orphan_file = orphan_slot.join("grew.bin");
+    std::fs::File::create(&orphan_file)
+        .unwrap()
+        .set_len(attachments::MAX_FILE_BYTES + 1)
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.importing = Some(rx);
+    tx.send(Ok(vec!["attachments-deadbeef01/1/grew.bin".into()]))
+        .unwrap();
+    app.poll_import();
+    assert_eq!(app.attachments.len(), attachments::MAX_IMAGES);
+    assert_eq!(app.error, tr("Each file must be 12 MiB or smaller."));
+    assert!(!orphan_batch.exists());
+}
+
+#[test]
+fn folderless_attachment_preview_rpc_fetches_and_ignores_stale_replies() {
+    let (ctx, mut app, mut peer) = desktop();
+    let rel = "attachments-0123456789abcdef0123456789abcdef/notes.txt";
+    let mut snap = snapshot("folderless-s1", None);
+    snap["replay"][1]["attachments"] = json!([{
+        "name": "notes.txt",
+        "relative_path": rel,
+        "media_type": "text/plain",
+        "size_bytes": 42,
+        "is_image": false
+    }]);
+    app.accept_snapshot(&snap, None, false);
+
+    let att = attachments::from_wire_json(None, &snap["replay"][1]["attachments"][0]).unwrap();
+    assert!(att.abs_path.is_none());
+
+    app.open_preview(&ctx, att.clone());
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attachment_preview");
+    assert_eq!(
+        params,
+        json!({"session_id": "folderless-s1", "relative_path": rel})
+    );
+    peer.reply(
+        id,
+        "attachment_preview",
+        Ok(json!({
+            "name": "notes.txt",
+            "relative_path": rel,
+            "media_type": "text/plain",
+            "size_bytes": 42,
+            "is_image": false,
+            "data_base64": null,
+            "text_preview": "Full remote preview text"
+        })),
+    );
+    app.receive(&ctx);
+    assert!(matches!(
+        app.preview_remote
+            .as_ref()
+            .map(attachments::RemotePreview::state),
+        Some(attachments::PreviewRemoteState::Text {
+            content,
+            truncated: false
+        }) if content == "Full remote preview text"
+    ));
+
+    // Stale reply after closing preview must be ignored.
+    app.open_preview(&ctx, att);
+    let (stale_id, method, _) = peer.next().unwrap();
+    assert_eq!(method, "attachment_preview");
+    app.close_preview();
+    peer.reply(
+        stale_id,
+        "attachment_preview",
+        Ok(json!({"text_preview": "Stale text"})),
+    );
+    app.receive(&ctx);
+    assert!(app.preview_attachment.is_none());
+    assert!(app.preview_remote.is_none());
 }

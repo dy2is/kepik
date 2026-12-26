@@ -1195,14 +1195,89 @@ fun QueuedItemsStrip(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           Box(modifier = Modifier.size(6.dp).background(colors.primary, CircleShape))
-          Text(
-            text = item.text,
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurface,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-          )
+          when {
+            item.text.isBlank() && item.attachments.isNotEmpty() -> {
+              val firstName = item.attachments.first().name
+              val extraCount = item.attachments.size - 1
+              val label = if (extraCount > 0) "$firstName (+$extraCount)" else firstName
+              Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+              ) {
+                KepikSymbol(
+                  glyph = KepikIcons.PAPERCLIP,
+                  contentDescription = null,
+                  size = 14.dp,
+                  tint = colors.onSurfaceVariant,
+                )
+                Text(
+                  text = label,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = colors.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+              }
+            }
+
+            item.text.isNotBlank() && item.attachments.isNotEmpty() -> {
+              val count = item.attachments.size
+              val attachDesc =
+                if (count == 1) stringResource(R.string.queue_attachment_one)
+                else stringResource(R.string.queue_attachment_many, count)
+              Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Text(
+                  text = item.text,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = colors.onSurface,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+                Surface(
+                  shape = CircleShape,
+                  color = colors.secondaryContainer,
+                  contentColor = colors.onSecondaryContainer,
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                  ) {
+                    KepikSymbol(
+                      glyph = KepikIcons.PAPERCLIP,
+                      contentDescription = attachDesc,
+                      size = 12.dp,
+                      tint = colors.onSecondaryContainer,
+                    )
+                    Text(
+                      text = count.toString(),
+                      style = MaterialTheme.typography.labelSmall,
+                      color = colors.onSecondaryContainer,
+                      maxLines = 1,
+                    )
+                  }
+                }
+              }
+            }
+
+            else -> {
+              Text(
+                text = item.text,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+              )
+            }
+          }
           IconButton(
             onClick = { editingTarget = item },
             modifier = Modifier.size(32.dp),

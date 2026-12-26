@@ -77,6 +77,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.kepik.mobile.R
 import dev.kepik.mobile.data.AttachmentItem
 import dev.kepik.mobile.data.AttachmentPreviewResult
+import dev.kepik.mobile.data.AttachmentUploadMessages
 import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikApi
@@ -88,6 +89,7 @@ import dev.kepik.mobile.data.formatContextPercent
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.components.KepikWelcomeMascot
+import dev.kepik.mobile.ui.session.SessionMessages
 import dev.kepik.mobile.ui.session.SessionUiState
 import dev.kepik.mobile.ui.session.SessionViewModel
 import dev.kepik.mobile.ui.session.TranscriptEntry
@@ -168,6 +170,7 @@ fun WelcomeWorkspace(
   onLoadModels: () -> Unit,
   topCallbacks: WorkspaceTopCallbacks,
   modifier: Modifier = Modifier,
+  loadingLegacyModels: Boolean = false,
   client: KepikApi? = null,
   selectedProvider: String? = null,
   providerStatus: ProviderStatusSnapshot? = null,
@@ -218,7 +221,7 @@ fun WelcomeWorkspace(
         currentModel = resolvedModel,
         currentProvider = selectedProvider,
         legacyModels = modelsCatalog,
-        loadingLegacyModels = modelsCatalog == null,
+        loadingLegacyModels = loadingLegacyModels,
         onSelectLegacyModel = onSelectModel,
         initialStatus = providerStatus,
         reasoning = null,
@@ -228,12 +231,13 @@ fun WelcomeWorkspace(
         onSelectReasoning = {},
         onStatusUpdated = onProviderStatusUpdated,
         onDismiss = { showModelSheet = false },
+        onReloadLegacyModels = onLoadModels,
       )
     } else {
       ModelReasoningSheet(
         currentModel = resolvedModel,
         modelsCatalog = modelsCatalog,
-        loadingModels = modelsCatalog == null,
+        loadingModels = loadingLegacyModels,
         reasoning = null,
         connected = connection == ConnectionState.Connected,
         busy = sending,
@@ -383,15 +387,17 @@ fun ActiveSessionWorkspace(
   active: Boolean = true,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
   val viewModel: SessionViewModel =
-    viewModel(key = "session:$sessionId") { SessionViewModel(client, sessionId) }
+    viewModel(key = "session:$sessionId") {
+      SessionViewModel(client, sessionId, messages = SessionMessages.fromContext(context))
+    }
   val state by viewModel.state.collectAsStateWithLifecycle()
   DisposableEffect(viewModel, active) {
     viewModel.setActive(active)
     onDispose { viewModel.setActive(false) }
   }
   val clipboard = LocalClipboard.current
-  val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
   LaunchedEffect(state.connected) {
@@ -436,7 +442,9 @@ fun ActiveSessionWorkspace(
         onSelectModel = viewModel::selectModel,
         onSelectReasoning = viewModel::selectReasoning,
         onSelectPermissionMode = viewModel::selectPermissionMode,
-        onUploadAttachments = viewModel::uploadAndStageAttachments,
+        onUploadAttachments = { files ->
+          viewModel.uploadAndStageAttachments(files, AttachmentUploadMessages.fromContext(context))
+        },
         onRemoveAttachment = viewModel::removePendingAttachment,
         onLoadAttachmentPreview = { relPath -> viewModel.loadAttachmentPreview(relPath) },
         onLoadProvidersAndCapabilities = viewModel::loadProvidersAndCapabilities,
@@ -553,6 +561,7 @@ fun ActiveSessionWorkspaceContent(
         onSelectReasoning = actions.onSelectReasoning,
         onStatusUpdated = { updated -> statusOverride = updated },
         onDismiss = { showModelSheet = false },
+        onReloadLegacyModels = actions.onLoadModelsAndSettings,
       )
     } else {
       ModelReasoningSheet(
@@ -653,12 +662,26 @@ fun ActiveSessionWorkspaceContent(
   }
 
   previewTarget?.let { att ->
+    val needsRemotePreview =
+      state.connected &&
+        att.previewBase64 == null &&
+        !att.relativePath.isNullOrBlank() &&
+        actions.onLoadAttachmentPreview != null
     var loadedPreview by remember(att) { mutableStateOf<AttachmentPreviewResult?>(null) }
-    var loadingPreview by remember(att) { mutableStateOf(false) }
+    var loadingPreview by remember(att) { mutableStateOf(needsRemotePreview) }
     LaunchedEffect(att, state.connected) {
-      val path = att.relativePath?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-      val loader = actions.onLoadAttachmentPreview ?: return@LaunchedEffect
-      if (!state.connected || att.previewBase64 != null) return@LaunchedEffect
+      val path = att.relativePath?.takeIf { it.isNotBlank() } ?: run {
+        loadingPreview = false
+        return@LaunchedEffect
+      }
+      val loader = actions.onLoadAttachmentPreview ?: run {
+        loadingPreview = false
+        return@LaunchedEffect
+      }
+      if (!state.connected || att.previewBase64 != null) {
+        loadingPreview = false
+        return@LaunchedEffect
+      }
       loadingPreview = true
       try {
         loadedPreview = loader(path)

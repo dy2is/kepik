@@ -257,6 +257,7 @@ struct Desktop {
     attachments: Vec<attachments::Attachment>,
     draft_attachments: BTreeMap<String, Vec<attachments::Attachment>>,
     preview_attachment: Option<attachments::Attachment>,
+    preview_remote: Option<attachments::RemotePreview>,
     thumbnails: attachments::ThumbnailCache,
     focus: bool,
     panel: Option<Panel>,
@@ -361,6 +362,9 @@ impl Desktop {
         self.permissions.pending = None;
         self.global_permissions_pending = None;
         self.report_pending = None;
+        if let Some(remote) = &mut self.preview_remote {
+            remote.cancel_pending();
+        }
         self.online = false;
         self.offline = false;
         self.send_on_attach = false;
@@ -409,6 +413,7 @@ impl Desktop {
             attachments: Vec::new(),
             draft_attachments: BTreeMap::new(),
             preview_attachment: None,
+            preview_remote: None,
             thumbnails: Default::default(),
             focus: true,
             panel: None,
@@ -669,6 +674,57 @@ impl Desktop {
                     .collect(),
             );
         }
+    }
+
+    pub(crate) fn open_preview(&mut self, ctx: &Context, att: attachments::Attachment) {
+        self.thumbnails.clear_full_size();
+        let remote = if att.local_exists() {
+            None
+        } else if att.media_type == "inode/directory" || !self.online || self.session.is_empty() {
+            Some(attachments::RemotePreview::unavailable(
+                self.session.clone(),
+                att.relative_path.clone(),
+            ))
+        } else if let Some(id) = self.request(
+            "attachment_preview",
+            json!({
+                "session_id": self.session,
+                "relative_path": att.relative_path,
+            }),
+        ) {
+            Some(attachments::RemotePreview::loading(
+                id,
+                self.session.clone(),
+                att.relative_path.clone(),
+            ))
+        } else {
+            Some(attachments::RemotePreview::unavailable(
+                self.session.clone(),
+                att.relative_path.clone(),
+            ))
+        };
+        self.preview_attachment = Some(att);
+        self.preview_remote = remote;
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn close_preview(&mut self) {
+        self.preview_attachment = None;
+        self.preview_remote = None;
+        self.thumbnails.clear_full_size();
+    }
+
+    fn attachment_preview_reply(&mut self, ctx: &Context, id: u64, result: Result<Value, String>) {
+        let Some(att) = self.preview_attachment.as_ref() else {
+            return;
+        };
+        let Some(remote) = self.preview_remote.as_mut() else {
+            return;
+        };
+        if !remote.matches(id, &self.session, &att.relative_path) {
+            return;
+        }
+        remote.settle(ctx, att, result);
     }
 
     fn submit(&mut self) {
@@ -1187,6 +1243,9 @@ impl Desktop {
                 Notice::Response { id, method, result } if method == report::METHOD => {
                     self.report_reply(ctx, id, result)
                 }
+                Notice::Response { id, method, result } if method == "attachment_preview" => {
+                    self.attachment_preview_reply(ctx, id, result)
+                }
                 Notice::Response { id, method, result } => self.response(id, &method, result),
                 Notice::Frame(value) => {
                     if value["event"] == "reasoning"
@@ -1268,6 +1327,9 @@ impl Desktop {
                         permissions::SessionPermissions::with_default(self.prefs.permission_mode);
                     self.global_permissions_pending = None;
                     self.report_pending = None;
+                    if let Some(remote) = &mut self.preview_remote {
+                        remote.cancel_pending();
+                    }
                 }
             }
         }
@@ -1327,7 +1389,7 @@ impl eframe::App for Desktop {
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.cancel_picker_requests();
-            self.preview_attachment = None;
+            self.close_preview();
             self.panel = Some(Panel::Exit);
         }
         if self.panel == Some(Panel::Review)
@@ -1416,6 +1478,7 @@ impl Desktop {
             ctx,
             self.theme,
             &mut self.preview_attachment,
+            &mut self.preview_remote,
             &self.thumbnails,
         );
     }

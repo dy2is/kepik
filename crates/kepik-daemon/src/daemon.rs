@@ -789,6 +789,18 @@ impl Daemon {
         self.serve_listener(listener).await
     }
 
+    pub fn mobile_providers_from_env() -> bool {
+        settings::mobile_providers_from_env(std::env::var("KEPIK_UI_CONTROL").ok().as_deref())
+    }
+
+    pub(crate) fn is_managed_conversation_cwd(&self, cwd: &str) -> bool {
+        is_managed_conversation_path(
+            &self.config.kepik_home,
+            self.config.effects_workspace(),
+            cwd,
+        )
+    }
+
     /// Warm the `/v1/models` catalog cache asynchronously in the background so
     /// the first turn has the provider's reported `context_window` without
     /// delaying daemon startup or blocking live requests.
@@ -1156,7 +1168,7 @@ impl Daemon {
                     .filter(|session| cwd.is_none_or(|cwd| session_cwd_matches(&session.cwd, cwd)))
                     .map(|session| {
                         let is_managed = !self.config.folderless
-                            && is_managed_conversation_path(&self.config.kepik_home, &session.cwd);
+                            && self.is_managed_conversation_cwd(&session.cwd);
                         let mut value = json!(session);
                         value["managed_space"] = json!(is_managed);
                         value
@@ -1196,8 +1208,8 @@ impl Daemon {
             }
             "new" => match self.new_session(&request.params) {
                 Ok(session) => {
-                    let is_managed = !self.config.folderless
-                        && is_managed_conversation_path(&self.config.kepik_home, &session.cwd);
+                    let is_managed =
+                        !self.config.folderless && self.is_managed_conversation_cwd(&session.cwd);
                     let mut result = json!({
                         "session": session,
                         "attached": true,
@@ -2058,13 +2070,13 @@ impl Daemon {
             }
             return Ok((
                 path.to_owned(),
-                is_managed_conversation_path(&self.config.kepik_home, cwd),
+                self.is_managed_conversation_cwd(&path.to_string_lossy()),
             ));
         }
         // A bound launcher cannot grant a different project via session metadata.
         if let Some(root) = self.config.skills_workspace_root() {
             if self.config.project_files_for(root)?.is_some() {
-                if is_managed_conversation_path(&self.config.kepik_home, &root.to_string_lossy()) {
+                if self.is_managed_conversation_cwd(&root.to_string_lossy()) {
                     return Ok((root.to_owned(), true));
                 }
                 return Err(invalid("This daemon is bound to a project. Select its launch folder or use a standalone daemon."));
@@ -2080,13 +2092,14 @@ impl Daemon {
             self.config.kepik_home.join("conversations")
         };
         create_private_dir_all(&base)?;
-        let base = base.canonicalize()?;
+        let canonical_base = base.canonicalize()?;
         if self.config.read_only_slice {
             let home = self.config.kepik_home.canonicalize()?;
-            if base.starts_with(&home) || home.starts_with(&base) {
+            if canonical_base.starts_with(&home) || home.starts_with(&canonical_base) {
                 return Err(invalid("Conversation storage overlaps daemon state."));
             }
         }
+        let base = strip_verbatim_prefix(canonical_base);
         let dir = base.join(uuid::Uuid::new_v4().simple().to_string());
         create_private_dir(&dir)?;
         Ok((dir, true))
@@ -2313,7 +2326,7 @@ impl Daemon {
         }
         let is_managed = !self.config.folderless
             && (meta.get("managed_space").and_then(Value::as_bool) == Some(true)
-                || is_managed_conversation_path(&self.config.kepik_home, &session_cwd));
+                || self.is_managed_conversation_cwd(&session_cwd));
         result["reasoning"] = reasoning;
         result["permissions"] = self.permissions_state(session_id, &meta);
         result["session"]["folderless"] = json!(self.config.folderless);
@@ -4760,7 +4773,7 @@ impl Daemon {
             || (request.method == "upload_attachment"
                 && ["session_id", "session", "sid"]
                     .iter()
-                    .any(|key| request.params.get(key).is_some()))
+                    .any(|key| request.params.get(key).is_some_and(|v| !v.is_null())))
         {
             return Some(
                 session_id_from(&request.params, &request.method)
@@ -5697,8 +5710,7 @@ impl Daemon {
         let (effective_prompt, media_parts, attachment_metas) = if attachments.is_empty() {
             (prompt.clone(), Vec::new(), Vec::new())
         } else {
-            let root = self.attachment_root(&lease_journal)?;
-            let resolved = self.resolve_turn_attachments(&root, &prompt, &attachments)?;
+            let resolved = self.resolve_turn_attachments(&lease_journal, &prompt, &attachments)?;
             (
                 resolved.effective_prompt,
                 resolved.media_parts,
@@ -7775,6 +7787,84 @@ mod effects_host_tests {
     }
 
     #[test]
+    fn strip_verbatim_prefix_removes_drive_and_unc_prefixes_cleanly() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\Dysis\Conversations")),
+            PathBuf::from(r"C:\Users\Dysis\Conversations")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/tmp/conversations")),
+            PathBuf::from("/tmp/conversations")
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_effects_managed_space_is_consistent_across_new_sessions_and_attach() {
+        let state = tempdir().unwrap();
+        let work = tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(state.path());
+        config.enable_staged_effects(work.path()).unwrap();
+        let daemon = Daemon::new(config).unwrap();
+
+        let created = daemon
+            .handle_request(RpcRequest::new("1", "new", json!({})))
+            .await;
+        assert!(created.error.is_none(), "{created:?}");
+        let created_result = created.result.unwrap();
+        assert_eq!(created_result["managed_space"], true);
+        assert_eq!(created_result["session"]["managed_space"], true);
+        let sid = created_result["session"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cwd = created_result["session"]["cwd"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            !cwd.starts_with(r"\\?\"),
+            "managed session cwd must strip Windows verbatim prefix: {cwd}"
+        );
+        assert!(Path::new(&cwd).is_dir());
+
+        let sessions = daemon
+            .handle_request(RpcRequest::new("2", "sessions", json!({})))
+            .await
+            .result
+            .unwrap();
+        let listed = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == sid)
+            .expect("new staged session must appear in sessions list");
+        assert_eq!(listed["managed_space"], true);
+
+        let attached = daemon
+            .handle_request(RpcRequest::new("3", "attach", json!({"session_id": sid})))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(attached["managed_space"], true);
+        assert_eq!(attached["session"]["managed_space"], true);
+
+        // Uploads into the staged managed conversation land inside its workspace directory.
+        let uploaded = daemon
+            .upload_attachment(&json!({
+                "session_id": sid,
+                "name": "staged.txt",
+                "data_base64": "aGk="
+            }))
+            .unwrap();
+        let rel = uploaded["relative_path"].as_str().unwrap();
+        assert!(Path::new(&cwd).join(rel).is_file());
+    }
+
+    #[test]
     fn scoped_effects_tool_host_forwards_mcp_hub_to_subagents() {
         let state = tempdir().unwrap();
         let workspace = tempdir().unwrap();
@@ -8233,13 +8323,16 @@ fn desktop_conversations_dir() -> Option<PathBuf> {
         .map(|p| p.join("Kepik/Conversations"))
 }
 
-pub(crate) fn is_managed_conversation_path(kepik_home: &Path, cwd: &str) -> bool {
+pub(crate) fn is_managed_conversation_path(
+    kepik_home: &Path,
+    effects_workspace: Option<&Path>,
+    cwd: &str,
+) -> bool {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
         return false;
     }
     let norm = normalize_cwd_for_match(trimmed);
-    let home_convs = normalize_cwd_for_match(&kepik_home.join("conversations").to_string_lossy());
     let path = Path::new(&norm);
     let is_32_hex = path
         .file_name()
@@ -8248,12 +8341,63 @@ pub(crate) fn is_managed_conversation_path(kepik_home: &Path, cwd: &str) -> bool
     if !is_32_hex {
         return false;
     }
-    if path.parent() == Some(Path::new(&home_convs)) {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let canonical_parent = Path::new(trimmed)
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| normalize_cwd_for_match(&strip_verbatim_prefix(p).to_string_lossy()));
+
+    let matches_base = |base: &Path| {
+        let raw_base = normalize_cwd_for_match(&base.to_string_lossy());
+        if parent == Path::new(&raw_base) {
+            return true;
+        }
+        let canonical_base = base.canonicalize().ok().or_else(|| {
+            let parent_dir = base.parent()?.canonicalize().ok()?;
+            let leaf = base.file_name()?;
+            Some(parent_dir.join(leaf))
+        });
+        if let Some(canon) = canonical_base {
+            let canon_base =
+                normalize_cwd_for_match(&strip_verbatim_prefix(canon).to_string_lossy());
+            if parent == Path::new(&canon_base)
+                || canonical_parent.as_deref().is_some_and(|p| p == canon_base)
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    if matches_base(&kepik_home.join("conversations")) {
         return true;
     }
-    desktop_conversations_dir().is_some_and(|base| {
-        path.parent() == Some(Path::new(&normalize_cwd_for_match(&base.to_string_lossy())))
-    })
+    if effects_workspace.is_some_and(|root| matches_base(&root.join("conversations"))) {
+        return true;
+    }
+    desktop_conversations_dir().is_some_and(|base| matches_base(&base))
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    if rest
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+    {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+    if rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':' {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 /// Compare two session `cwd` strings tolerating Windows `\\?\` verbatim

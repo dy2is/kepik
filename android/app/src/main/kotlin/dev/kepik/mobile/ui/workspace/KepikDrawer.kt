@@ -480,8 +480,10 @@ private fun DrawerSessionRow(
     if (isActive) colors.onSecondaryContainer.copy(alpha = 0.78f) else colors.onSurfaceVariant
 
   val subtitle =
-    remember(session.cwd, session.model) {
-      val project = projectName(session.cwd).takeIf { it.isNotBlank() }
+    remember(session.cwd, session.model, session.managedSpace) {
+      val project =
+        if (session.managedSpace) null
+        else projectName(session.cwd).takeIf { it.isNotBlank() }
       val shortModel = formatShortModel(session.model).takeIf { it.isNotBlank() }
       listOfNotNull(project, shortModel).joinToString(" · ")
     }
@@ -547,13 +549,15 @@ private fun DrawerSessionRow(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        Text(
-          text = subtitle,
-          style = MaterialTheme.typography.bodySmall,
-          color = subtitleColor,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        if (subtitle.isNotBlank()) {
+          Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = subtitleColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
 
       Box {

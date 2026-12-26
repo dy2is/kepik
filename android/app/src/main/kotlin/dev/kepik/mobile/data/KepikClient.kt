@@ -1,6 +1,7 @@
 package dev.kepik.mobile.data
 
 import android.util.Log
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -401,10 +402,12 @@ class KepikClient(
       val item = result.arrayOrNull("queue")
         ?.filterIsInstance<JsonObject>()
         ?.firstOrNull { qid != null && it.stringOrNull("qid") == qid }
+      val detail =
+        item?.stringOrNull("detail")?.takeIf { it.isNotBlank() }
+          ?: result.stringOrNull("message")?.takeIf { it.isNotBlank() }
       throw KepikException(
-        "expired",
-        item?.stringOrNull("detail") ?: result.stringOrNull("message")
-          ?: "The queued message expired before delivery. Check the conversation before retrying.",
+        CODE_EXPIRED,
+        detail ?: defaultExpiredQueueMessage(),
       )
     }
   }
@@ -1057,6 +1060,21 @@ class KepikClient(
     const val CODE_TRANSPORT: String = "transport"
     const val CODE_DISCONNECTED: String = "disconnected"
     const val CODE_PROTOCOL: String = "protocol"
+    const val CODE_EXPIRED: String = "expired"
+
+    internal const val DEFAULT_EXPIRED_MESSAGE_EN: String =
+      "The queued message expired before delivery. Check the conversation before retrying."
+    internal const val DEFAULT_EXPIRED_MESSAGE_FR: String =
+      "Le message en file a expiré avant son envoi. Vérifiez la conversation avant de réessayer."
+
+    internal fun defaultExpiredQueueMessage(): String =
+      if (Locale.getDefault().language.equals("fr", ignoreCase = true)) DEFAULT_EXPIRED_MESSAGE_FR
+      else DEFAULT_EXPIRED_MESSAGE_EN
+
+    internal fun isDefaultExpiredMessage(message: String?): Boolean =
+      message.isNullOrBlank() ||
+        message == DEFAULT_EXPIRED_MESSAGE_EN ||
+        message == DEFAULT_EXPIRED_MESSAGE_FR
 
     private fun defaultHttpClient(): OkHttpClient =
       OkHttpClient.Builder()

@@ -253,6 +253,47 @@ pub(super) fn import(root: &Path, sources: &[PathBuf]) -> io::Result<Vec<String>
     result
 }
 
+/// Remove newly imported `<root>/attachments-<hex>` batch directories after
+/// post-import validation rejects them. Every path is strictly validated via
+/// `safe_join`, prefix checks, and symlink-free ancestor verification.
+pub(super) fn cleanup_batch(root: &Path, relative_paths: &[String]) {
+    let Ok((real_root, root_held)) = checked(root) else {
+        return;
+    };
+    if protected(&real_root, false) {
+        return;
+    }
+    let mut batches = std::collections::BTreeSet::new();
+    for rel in relative_paths {
+        if crate::attachments::safe_join(root, rel).is_none() {
+            continue;
+        }
+        if let Some(batch) = rel
+            .split('/')
+            .next()
+            .filter(|b| b.starts_with("attachments-"))
+        {
+            batches.insert(batch);
+        }
+    }
+    drop(root_held);
+    for batch in batches {
+        let candidate = real_root.join(batch);
+        let Ok((real_batch, held)) = checked(&candidate) else {
+            continue;
+        };
+        if real_batch.parent() != Some(real_root.as_path())
+            || real_batch.file_name().and_then(|n| n.to_str()) != Some(batch)
+            || protected(&real_batch, false)
+            || !fs::symlink_metadata(&real_batch).is_ok_and(|m| m.is_dir())
+        {
+            continue;
+        }
+        drop(held);
+        let _ = fs::remove_dir_all(&real_batch);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

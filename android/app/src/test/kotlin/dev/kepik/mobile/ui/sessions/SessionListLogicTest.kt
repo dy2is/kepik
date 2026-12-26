@@ -39,10 +39,11 @@ class SessionListLogicTest {
   }
 
   @Test
-  fun `project name falls back for blank paths`() {
-    assertEquals("Unknown project", projectName(""))
-    assertEquals("Unknown project", projectName("   "))
-    assertEquals("Unknown project", projectName("/"))
+  fun `project name returns empty for blank paths`() {
+    assertEquals("", projectName(""))
+    assertEquals("", projectName("   "))
+    assertEquals("", projectName("/"))
+    assertEquals("", projectName("\\"))
   }
 
   @Test

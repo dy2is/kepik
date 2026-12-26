@@ -585,8 +585,7 @@ impl Desktop {
                                     self.dismiss_ask(&gate_id);
                                 }
                                 crate::conversation::MessageAction::PreviewAttachment(att) => {
-                                    self.preview_attachment = Some(att);
-                                    ui.ctx().request_repaint();
+                                    self.open_preview(ui.ctx(), att);
                                 }
                             }
                         }
@@ -1191,14 +1190,13 @@ impl Desktop {
                 if idx < self.attachments.len() {
                     let removed = self.attachments.remove(idx);
                     if self.preview_attachment.as_ref() == Some(&removed) {
-                        self.preview_attachment = None;
+                        self.close_preview();
                     }
                     ui.ctx().request_repaint();
                 }
             } else if let Some(idx) = strip_action.preview_index {
-                if let Some(att) = self.attachments.get(idx) {
-                    self.preview_attachment = Some(att.clone());
-                    ui.ctx().request_repaint();
+                if let Some(att) = self.attachments.get(idx).cloned() {
+                    self.open_preview(ui.ctx(), att);
                 }
             }
         }

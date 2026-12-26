@@ -126,6 +126,7 @@ fun ProviderModelPickerSheet(
   onStatusUpdated: (ProviderStatusSnapshot) -> Unit,
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
+  onReloadLegacyModels: () -> Unit = {},
 ) {
   val sheetState =
     rememberBottomSheetState(
@@ -138,7 +139,7 @@ fun ProviderModelPickerSheet(
   var status by remember { mutableStateOf(initialStatus) }
   var route by remember { mutableStateOf<ProviderSheetRoute>(ProviderSheetRoute.Sources) }
 
-  var loadingStatus by remember { mutableStateOf(false) }
+  var loadingStatus by remember { mutableStateOf(initialStatus == null && connected) }
   var statusError by remember { mutableStateOf<String?>(null) }
 
   var modelsQuery by rememberSaveable { mutableStateOf("") }
@@ -148,7 +149,10 @@ fun ProviderModelPickerSheet(
 
   var statusAttempt by remember { mutableStateOf(0) }
   LaunchedEffect(client, connected, statusAttempt) {
-    if (!connected) return@LaunchedEffect
+    if (!connected) {
+      loadingStatus = false
+      return@LaunchedEffect
+    }
     loadingStatus = true
     statusError = null
     try {
@@ -188,7 +192,10 @@ fun ProviderModelPickerSheet(
         },
         onSelectReasoning = onSelectReasoning,
         providerNotice = statusError,
-        onRetryProviders = { statusAttempt++ },
+        onRetryProviders = {
+          statusAttempt++
+          onReloadLegacyModels()
+        },
       )
       return@ModalBottomSheet
     }
@@ -233,11 +240,15 @@ fun ProviderModelPickerSheet(
           // Keep the catalogue and its request tied to one source, including during
           // outgoing animations. A late reply cannot populate a different source.
           var models by remember(currentRoute) { mutableStateOf<List<ProviderModelItem>>(emptyList()) }
-          var loadingModels by remember(currentRoute) { mutableStateOf(false) }
+          var loadingModels by remember(currentRoute) { mutableStateOf(connected && models.isEmpty()) }
           var modelsError by remember(currentRoute) { mutableStateOf<String?>(null) }
+          var modelsNotice by remember(currentRoute) { mutableStateOf<String?>(null) }
           var reload by remember(currentRoute) { mutableStateOf(0) }
           LaunchedEffect(client, connected, route, reload) {
-            if (!connected || route != currentRoute) return@LaunchedEffect
+            if (!connected || route != currentRoute) {
+              loadingModels = false
+              return@LaunchedEffect
+            }
             loadingModels = true
             modelsError = null
             try {
@@ -251,10 +262,12 @@ fun ProviderModelPickerSheet(
               status = result.status
               onStatusUpdated(result.status)
               models = result.models
+              modelsNotice = result.notice?.takeIf { it.isNotBlank() }
             } catch (cancellation: CancellationException) {
               throw cancellation
             } catch (failure: Exception) {
               models = emptyList()
+              modelsNotice = null
               modelsError = failure.message ?: failure.toString()
             } finally {
               loadingModels = false
@@ -289,6 +302,7 @@ fun ProviderModelPickerSheet(
             onBack = {
               route = ProviderSheetRoute.Sources
             },
+            notice = modelsNotice,
             modifier =
               Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding(),
           )
@@ -726,6 +740,7 @@ internal fun ProviderModelsView(
   onOpenConnections: () -> Unit,
   onBack: () -> Unit,
   modifier: Modifier = Modifier,
+  notice: String? = null,
 ) {
   val colors = MaterialTheme.colorScheme
   val sortedModels =
@@ -815,6 +830,14 @@ internal fun ProviderModelsView(
       onQueryChange = onQueryChange,
       placeholder = workspaceLocalizedText("Search models…", "Rechercher un modèle…"),
     )
+
+    if (!notice.isNullOrBlank()) {
+      Text(
+        text = notice,
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant,
+      )
+    }
 
     when {
       loading && models.isEmpty() -> {

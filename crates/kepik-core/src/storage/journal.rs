@@ -1873,6 +1873,7 @@ impl Journal {
         if child.turn_is_open() {
             child.emit("turn_end", serde_json::json!({"reason":"fork"}))?;
         }
+        copy_session_uploads(&self.session_dir, &child.session_dir)?;
         Ok(child)
     }
 
@@ -2181,6 +2182,146 @@ fn create_dir_all_durable(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     sync_parent(path)
+}
+
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn is_valid_upload_batch_name(name: &str) -> bool {
+    name.strip_prefix("attachments-").is_some_and(|hex| {
+        matches!(hex.len(), 10 | 32) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn is_valid_upload_slot_name(name: &str) -> bool {
+    name.parse::<usize>()
+        .is_ok_and(|slot| (1..=12).contains(&slot))
+}
+
+fn ensure_private_dir(path: &Path, created: &mut bool) -> io::Result<()> {
+    if !*created {
+        create_private_dir(path)?;
+        *created = true;
+    }
+    Ok(())
+}
+
+fn copy_regular_file_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut read_opts = OpenOptions::new();
+    read_opts.read(true);
+    #[cfg(unix)]
+    read_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut reader = match read_opts.open(src) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let meta = reader.metadata()?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return Ok(());
+    }
+    let mut write_opts = OpenOptions::new();
+    write_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    write_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut writer = write_opts.open(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn copy_session_uploads(src_session_dir: &Path, dst_session_dir: &Path) -> io::Result<()> {
+    let src_uploads = src_session_dir.join("uploads");
+    let src_meta = match fs::symlink_metadata(&src_uploads) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if is_symlink_or_reparse_point(&src_meta) || !src_meta.is_dir() {
+        return Ok(());
+    }
+
+    let dst_uploads = dst_session_dir.join("uploads");
+    let mut uploads_created = false;
+
+    for batch_entry in fs::read_dir(&src_uploads)? {
+        let batch_entry = batch_entry?;
+        let batch_name = batch_entry.file_name();
+        let Some(batch_str) = batch_name.to_str() else {
+            continue;
+        };
+        if !is_valid_upload_batch_name(batch_str) {
+            continue;
+        }
+        let src_batch = batch_entry.path();
+        let batch_meta = fs::symlink_metadata(&src_batch)?;
+        if is_symlink_or_reparse_point(&batch_meta) || !batch_meta.is_dir() {
+            continue;
+        }
+
+        let dst_batch = dst_uploads.join(&batch_name);
+        let mut batch_created = false;
+
+        for item_entry in fs::read_dir(&src_batch)? {
+            let item_entry = item_entry?;
+            let item_name = item_entry.file_name();
+            let src_item = item_entry.path();
+            let item_meta = fs::symlink_metadata(&src_item)?;
+            if is_symlink_or_reparse_point(&item_meta) {
+                continue;
+            }
+            if item_meta.is_file() {
+                ensure_private_dir(&dst_uploads, &mut uploads_created)?;
+                ensure_private_dir(&dst_batch, &mut batch_created)?;
+                copy_regular_file_no_follow(&src_item, &dst_batch.join(&item_name))?;
+            } else if item_meta.is_dir()
+                && item_name.to_str().is_some_and(is_valid_upload_slot_name)
+            {
+                let dst_slot = dst_batch.join(&item_name);
+                let mut slot_created = false;
+                for leaf_entry in fs::read_dir(&src_item)? {
+                    let leaf_entry = leaf_entry?;
+                    let leaf_name = leaf_entry.file_name();
+                    let src_leaf = leaf_entry.path();
+                    let leaf_meta = fs::symlink_metadata(&src_leaf)?;
+                    if is_symlink_or_reparse_point(&leaf_meta) || !leaf_meta.is_file() {
+                        continue;
+                    }
+                    ensure_private_dir(&dst_uploads, &mut uploads_created)?;
+                    ensure_private_dir(&dst_batch, &mut batch_created)?;
+                    ensure_private_dir(&dst_slot, &mut slot_created)?;
+                    copy_regular_file_no_follow(&src_leaf, &dst_slot.join(&leaf_name))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ensure_checkpoint_directory(path: &Path) -> io::Result<()> {
@@ -3905,6 +4046,83 @@ mod tests {
         let error = parent.fork("invalid-child", Some(99)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(!root.path().join("sessions/invalid-child").exists());
+    }
+
+    #[test]
+    fn fork_preserves_session_uploads_and_skips_unsafe_entries() {
+        let root = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let mut parent =
+            Journal::create_session(root.path(), "parent", workspace.path(), None, "m").unwrap();
+        parent
+            .emit("user", serde_json::json!({"text": "check attachment"}))
+            .unwrap();
+
+        let batch = "attachments-0123456789abcdef0123456789abcdef";
+        let parent_batch = parent.session_dir().join("uploads").join(batch);
+        fs::create_dir_all(&parent_batch).unwrap();
+        fs::write(parent_batch.join("note.txt"), b"hello upload").unwrap();
+
+        let slot_batch = "attachments-abcdef1234";
+        let parent_slot = parent
+            .session_dir()
+            .join("uploads")
+            .join(slot_batch)
+            .join("1");
+        fs::create_dir_all(&parent_slot).unwrap();
+        fs::write(parent_slot.join("doc.md"), b"slot doc").unwrap();
+
+        let ignored = parent.session_dir().join("uploads").join("unrelated");
+        fs::create_dir_all(&ignored).unwrap();
+        fs::write(ignored.join("secret.txt"), b"do not copy").unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = root.path().join("outside.txt");
+            fs::write(&target, b"outside").unwrap();
+            std::os::unix::fs::symlink(&target, parent_batch.join("link.txt")).unwrap();
+        }
+
+        let child = parent.fork("child", None).unwrap();
+        let child_note = child
+            .session_dir()
+            .join("uploads")
+            .join(batch)
+            .join("note.txt");
+        assert_eq!(fs::read(&child_note).unwrap(), b"hello upload");
+        let child_slot = child
+            .session_dir()
+            .join("uploads")
+            .join(slot_batch)
+            .join("1")
+            .join("doc.md");
+        assert_eq!(fs::read(&child_slot).unwrap(), b"slot doc");
+        assert!(!child
+            .session_dir()
+            .join("uploads")
+            .join("unrelated")
+            .exists());
+
+        #[cfg(unix)]
+        {
+            assert!(!child
+                .session_dir()
+                .join("uploads")
+                .join(batch)
+                .join("link.txt")
+                .exists());
+            let uploads_mode = fs::metadata(child.session_dir().join("uploads"))
+                .unwrap()
+                .mode()
+                & 0o777;
+            assert_eq!(uploads_mode, 0o700);
+        }
+
+        // Sessions without uploads do not create an empty uploads directory on fork.
+        let plain =
+            Journal::create_session(root.path(), "plain", workspace.path(), None, "m").unwrap();
+        let plain_child = plain.fork("plain-child", None).unwrap();
+        assert!(!plain_child.session_dir().join("uploads").exists());
     }
 
     #[test]

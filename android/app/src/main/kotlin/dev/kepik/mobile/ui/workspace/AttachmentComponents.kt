@@ -1,15 +1,18 @@
 package dev.kepik.mobile.ui.workspace
 
 import android.content.ClipData
+import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,7 +21,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,7 +46,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -120,20 +121,7 @@ suspend fun readAttachmentFromUri(context: Context, uri: Uri): DecodedUploadPayl
         }
 
     if (isImage) {
-      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-      resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-      if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-        return@withContext null
-      }
-      val longest = max(bounds.outWidth, bounds.outHeight)
-      var sampleSize = 1
-      while (longest / (sampleSize * 2) >= MAX_IMAGE_EDGE_PX) {
-        sampleSize *= 2
-      }
-      val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-      val decoded =
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-          ?: return@withContext null
+      val decoded = decodeImageFromUri(resolver, uri, MAX_IMAGE_EDGE_PX) ?: return@withContext null
 
       val scaled = downscaleIfNeeded(decoded, MAX_IMAGE_EDGE_PX)
       val compressed = compressBitmap(scaled, preferPng = mediaType == "image/png")
@@ -251,8 +239,8 @@ private fun ComposerImageCard(
   onPreview: () -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
-  val bitmap by rememberAttachmentBitmap(
-    cacheKey = item.id,
+  val bitmapState by rememberAttachmentBitmap(
+    cacheKey = item.id.ifBlank { item.relativePath ?: item.localUri ?: item.name },
     base64 = item.previewBase64,
     uriString = item.localUri,
   )
@@ -267,22 +255,25 @@ private fun ComposerImageCard(
           .clip(RoundedCornerShape(14.dp))
           .clickable(onClick = onPreview),
     ) {
-      val decodedBitmap = bitmap
-      if (decodedBitmap != null) {
-        Image(
-          bitmap = decodedBitmap,
-          contentDescription = item.name,
-          contentScale = ContentScale.Crop,
-          modifier = Modifier.fillMaxSize(),
-        )
-      } else {
-        Box(contentAlignment = Alignment.Center) {
-          KepikSymbol(
-            glyph = KepikIcons.EYE,
+      when (val current = bitmapState) {
+        is BitmapLoadState.Loaded -> {
+          Image(
+            bitmap = current.bitmap,
             contentDescription = item.name,
-            size = 20.dp,
-            tint = colors.onSurfaceVariant,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
           )
+        }
+        is BitmapLoadState.Loading,
+        is BitmapLoadState.Failed -> {
+          Box(contentAlignment = Alignment.Center) {
+            KepikSymbol(
+              glyph = KepikIcons.EYE,
+              contentDescription = item.name,
+              size = 20.dp,
+              tint = colors.onSurfaceVariant,
+            )
+          }
         }
       }
     }
@@ -418,8 +409,8 @@ fun UserBubbleAttachments(
   ) {
     attachments.forEach { item ->
       if (item.isImage) {
-        val bitmap by rememberAttachmentBitmap(
-          cacheKey = item.relativePath ?: item.id,
+        val bitmapState by rememberAttachmentBitmap(
+          cacheKey = item.relativePath?.takeIf { it.isNotBlank() } ?: item.id.ifBlank { item.localUri ?: item.name },
           base64 = item.previewBase64,
           uriString = item.localUri,
           loadPreview = loadPreview,
@@ -434,27 +425,33 @@ fun UserBubbleAttachments(
               .clip(RoundedCornerShape(14.dp))
               .clickable { onPreview(item) },
         ) {
-          val decodedBitmap = bitmap
-          if (decodedBitmap != null) {
-            Image(
-              bitmap = decodedBitmap,
-              contentDescription = item.name,
-              contentScale = ContentScale.Crop,
-              modifier = Modifier.fillMaxSize(),
-            )
-          } else {
-            Box(contentAlignment = Alignment.Center) {
-              KepikSymbol(
-                glyph = KepikIcons.EYE,
+          when (val current = bitmapState) {
+            is BitmapLoadState.Loaded -> {
+              Image(
+                bitmap = current.bitmap,
                 contentDescription = item.name,
-                size = 22.dp,
-                tint = colors.onSurfaceVariant,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
               )
+            }
+            is BitmapLoadState.Loading,
+            is BitmapLoadState.Failed -> {
+              Box(contentAlignment = Alignment.Center) {
+                KepikSymbol(
+                  glyph = KepikIcons.EYE,
+                  contentDescription = item.name,
+                  size = 22.dp,
+                  tint = colors.onSurfaceVariant,
+                )
+              }
             }
           }
         }
       } else {
+        val ext = item.name.substringAfterLast('.', "").uppercase(Locale.ROOT)
         val sizeText = formatAttachmentSize(item.sizeBytes)
+        val meta = listOfNotNull(ext.takeIf { it.isNotBlank() }, sizeText).joinToString(" · ")
+        val isCode = ext.lowercase(Locale.ROOT) in CODE_EXTENSIONS
         Surface(
           shape = RoundedCornerShape(12.dp),
           color = colors.surfaceContainerHigh,
@@ -469,7 +466,7 @@ fun UserBubbleAttachments(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             KepikSymbol(
-              glyph = KepikIcons.DRAFT,
+              glyph = if (isCode) KepikIcons.TERMINAL else KepikIcons.DRAFT,
               contentDescription = null,
               size = 16.dp,
               tint = colors.primary,
@@ -482,11 +479,13 @@ fun UserBubbleAttachments(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
-              if (sizeText != null) {
+              if (meta.isNotBlank()) {
                 Text(
-                  text = sizeText,
+                  text = meta,
                   style = MaterialTheme.typography.labelSmall,
                   color = colors.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
                 )
               }
             }
@@ -523,9 +522,11 @@ fun AttachmentPreviewDialog(
   val resolvedBase64 = loadedPreview?.dataBase64 ?: attachment.previewBase64
   val resolvedText = loadedPreview?.textPreview ?: attachment.textPreview
 
-  val imageBitmap by rememberAttachmentBitmap(
-    cacheKey = "${attachment.id}:${resolvedBase64?.length ?: 0}",
-    base64 = resolvedBase64,
+  val bitmapState by rememberAttachmentBitmap(
+    cacheKey =
+      attachment.relativePath?.takeIf { it.isNotBlank() }
+        ?: attachment.id.ifBlank { attachment.localUri ?: resolvedName },
+    base64 = resolvedBase64.takeIf { resolvedIsImage },
     uriString = attachment.localUri.takeIf { resolvedIsImage },
     maxEdge = MAX_IMAGE_EDGE_PX,
   )
@@ -609,24 +610,22 @@ fun AttachmentPreviewDialog(
               .padding(16.dp),
           contentAlignment = Alignment.Center,
         ) {
+          val currentBitmapState = bitmapState
           when {
-            loading -> {
+            loading || (resolvedIsImage && currentBitmapState is BitmapLoadState.Loading) -> {
               CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
             }
 
-            resolvedIsImage && imageBitmap != null -> {
-              val decodedImage = imageBitmap
-              if (decodedImage != null) {
-                Image(
-                  bitmap = decodedImage,
-                  contentDescription = resolvedName,
-                  contentScale = ContentScale.Fit,
-                  modifier =
-                    Modifier.fillMaxWidth()
-                      .heightIn(min = 180.dp, max = 480.dp)
-                      .clip(RoundedCornerShape(14.dp)),
-                )
-              }
+            resolvedIsImage && currentBitmapState is BitmapLoadState.Loaded -> {
+              Image(
+                bitmap = currentBitmapState.bitmap,
+                contentDescription = resolvedName,
+                contentScale = ContentScale.Fit,
+                modifier =
+                  Modifier.fillMaxWidth()
+                    .heightIn(min = 180.dp, max = 480.dp)
+                    .clip(RoundedCornerShape(14.dp)),
+              )
             }
 
             !resolvedText.isNullOrBlank() -> {
@@ -686,6 +685,41 @@ fun AttachmentPreviewDialog(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+private sealed interface BitmapLoadState {
+  data object Loading : BitmapLoadState
+  data class Loaded(val bitmap: ImageBitmap) : BitmapLoadState
+  data object Failed : BitmapLoadState
+}
+
+private object AttachmentBitmapCache {
+  private val cache = LruCache<String, ImageBitmap>(32)
+
+  fun get(key: String): ImageBitmap? = synchronized(cache) { cache.get(key) }
+
+  fun put(key: String, bitmap: ImageBitmap) {
+    synchronized(cache) { cache.put(key, bitmap) }
+  }
+}
+
+private fun buildBitmapCacheKey(
+  cacheKey: String,
+  base64: String?,
+  remotePath: String?,
+  uriString: String?,
+  maxEdgePx: Int,
+): String {
+  val primary =
+    when {
+      !remotePath.isNullOrBlank() -> "remote:$remotePath"
+      cacheKey.isNotBlank() -> "key:$cacheKey"
+      !uriString.isNullOrBlank() -> "uri:$uriString"
+      else -> "anon"
+    }
+  val dataSuffix =
+    if (!base64.isNullOrBlank()) ":b64:${base64.length}:${base64.hashCode()}" else ""
+  return "$primary$dataSuffix:$maxEdgePx"
+}
+
 @Composable
 private fun rememberAttachmentBitmap(
   cacheKey: String,
@@ -694,21 +728,92 @@ private fun rememberAttachmentBitmap(
   loadPreview: (suspend (String) -> AttachmentPreviewResult?)? = null,
   remotePath: String? = null,
   maxEdge: Int = 320,
-): State<ImageBitmap?> {
+): State<BitmapLoadState> {
   val context = LocalContext.current
-  return produceState<ImageBitmap?>(initialValue = null, cacheKey, base64, uriString, loadPreview != null) {
-    value = null
+  val fullCacheKey = buildBitmapCacheKey(cacheKey, base64, remotePath, uriString, maxEdge)
+  val hasSource =
+    !base64.isNullOrBlank() ||
+      !uriString.isNullOrBlank() ||
+      (!remotePath.isNullOrBlank() && loadPreview != null)
+  val state =
+    remember(fullCacheKey, hasSource) {
+      val cached = AttachmentBitmapCache.get(fullCacheKey)
+      mutableStateOf<BitmapLoadState>(
+        when {
+          cached != null -> BitmapLoadState.Loaded(cached)
+          !hasSource -> BitmapLoadState.Failed
+          else -> BitmapLoadState.Loading
+        },
+      )
+    }
+
+  LaunchedEffect(fullCacheKey, hasSource, loadPreview != null) {
+    if (state.value is BitmapLoadState.Loaded) return@LaunchedEffect
+    val cached = AttachmentBitmapCache.get(fullCacheKey)
+    if (cached != null) {
+      state.value = BitmapLoadState.Loaded(cached)
+      return@LaunchedEffect
+    }
+    if (!hasSource) {
+      state.value = BitmapLoadState.Failed
+      return@LaunchedEffect
+    }
+    state.value = BitmapLoadState.Loading
     val encoded =
-      if (base64.isNullOrBlank() && uriString == null && !remotePath.isNullOrBlank()) {
+      if (base64.isNullOrBlank() && uriString.isNullOrBlank() && !remotePath.isNullOrBlank()) {
         loadPreview?.invoke(remotePath)?.dataBase64
       } else {
         base64
       }
-    value =
+    val decoded =
       withContext(Dispatchers.IO) {
         decodeAttachmentBitmap(context, encoded, uriString, maxEdge)
       }
+    if (decoded != null) {
+      AttachmentBitmapCache.put(fullCacheKey, decoded)
+      state.value = BitmapLoadState.Loaded(decoded)
+    } else {
+      state.value = BitmapLoadState.Failed
+    }
   }
+  return state
+}
+
+private fun decodeImageFromUri(
+  resolver: ContentResolver,
+  uri: Uri,
+  maxEdge: Int,
+): Bitmap? {
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    val modernDecoded =
+      runCatching {
+        val source = ImageDecoder.createSource(resolver, uri)
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+          decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          val width = info.size.width
+          val height = info.size.height
+          val longest = max(width, height)
+          if (longest > maxEdge && width > 0 && height > 0) {
+            val ratio = maxEdge.toFloat() / longest.toFloat()
+            val targetW = (width * ratio).roundToInt().coerceAtLeast(1)
+            val targetH = (height * ratio).roundToInt().coerceAtLeast(1)
+            decoder.setTargetSize(targetW, targetH)
+          }
+        }
+      }.getOrNull()
+    if (modernDecoded != null) return modernDecoded
+  }
+
+  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+  resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+  if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+  val longest = max(bounds.outWidth, bounds.outHeight)
+  var sampleSize = 1
+  while (longest / (sampleSize * 2) >= maxEdge) {
+    sampleSize *= 2
+  }
+  val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+  return resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
 }
 
 private fun decodeAttachmentBitmap(
@@ -739,11 +844,7 @@ private fun decodeAttachmentBitmap(
     val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
     val decoded =
       runCatching {
-        sampled { options ->
-          context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, options)
-          }
-        }
+        decodeImageFromUri(context.contentResolver, uri, maxEdge)
       }.getOrNull()
     if (decoded != null) return decoded.asImageBitmap()
   }

@@ -946,6 +946,16 @@ mod tests {
             "Open a conversation before reporting a problem.",
             "Other answer...",
             "Dismiss",
+            "Loading preview…",
+            "Image preview unavailable.",
+            "Binary or non-text file",
+            "Remove attachment",
+            "An attachment is unavailable. Remove it or attach it again.",
+            "Up to 6 images per message.",
+            "Each image must be 8 MiB or smaller.",
+            "Each file must be 12 MiB or smaller.",
+            "Up to 12 attachments per message.",
+            "File",
         ] {
             assert_ne!(french(label), label, "missing French arm for {label:?}");
         }

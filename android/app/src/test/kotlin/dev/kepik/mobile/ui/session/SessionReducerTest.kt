@@ -490,6 +490,73 @@ class SessionReducerTest {
   }
 
   @Test
+  fun `meta preserves null cwd for managed spaces and updates provider from connection`() {
+    val managedByFlag =
+      reducer.apply(
+        SessionTranscript(),
+        event(
+          "meta",
+          eventN = 1,
+          fields =
+            mapOf(
+              "model" to JsonPrimitive("gpt-5.4"),
+              "connection" to JsonPrimitive("openai"),
+              "cwd" to JsonPrimitive("/private/opaque"),
+              "managed_space" to JsonPrimitive(true),
+            ),
+        ),
+      )
+    assertEquals("gpt-5.4", managedByFlag.model)
+    assertEquals("openai", managedByFlag.provider)
+    assertNull(managedByFlag.cwd)
+
+    val managedByPath =
+      reducer.apply(
+        managedByFlag,
+        event(
+          "meta",
+          eventN = 2,
+          fields =
+            mapOf(
+              "connection" to JsonPrimitive("openrouter"),
+              "cwd" to JsonPrimitive("/home/alex/.kepik/conversations/0123456789abcdef0123456789abcdef"),
+            ),
+        ),
+      )
+    assertEquals("openrouter", managedByPath.provider)
+    assertNull(managedByPath.cwd)
+
+    val explicitWorkspace =
+      reducer.apply(
+        managedByPath,
+        event(
+          "meta",
+          eventN = 3,
+          fields =
+            mapOf(
+              "connection" to JsonPrimitive("anthropic"),
+              "cwd" to JsonPrimitive("/work/kepik"),
+            ),
+        ),
+      )
+    assertEquals("anthropic", explicitWorkspace.provider)
+    assertEquals("/work/kepik", explicitWorkspace.cwd)
+
+    val partialMeta =
+      reducer.apply(
+        explicitWorkspace,
+        event(
+          "meta",
+          eventN = 4,
+          fields = mapOf("model" to JsonPrimitive("claude-opus-4.1")),
+        ),
+      )
+    assertEquals("claude-opus-4.1", partialMeta.model)
+    assertEquals("anthropic", partialMeta.provider)
+    assertEquals("/work/kepik", partialMeta.cwd)
+  }
+
+  @Test
   fun `tool output is bounded`() {
     val boundedReducer = SessionReducer(maxToolOutput = 8)
     var state = callTool("c1", reducer = boundedReducer)

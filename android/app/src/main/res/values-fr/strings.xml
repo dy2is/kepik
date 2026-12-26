@@ -251,6 +251,7 @@
     <string name="providers_no_connections">Ajoutez une connexion pour choisir un modèle.</string>
     <string name="providers_reload">Actualiser les modèles</string>
     <string name="providers_search_hint">Rechercher un provider ou un modèle…</string>
+    <string name="providers_mobile_opt_in_hint">Activez KEPIK_MOBILE_PROVIDERS=1 sur votre démon PC pour gérer tous les providers.</string>
     <string name="reasoning_off">Désactivé</string>
 
     <!-- Pièces jointes et menu + identique au PC -->
@@ -266,6 +267,15 @@
     <string name="attachment_preview_title">Aperçu de la pièce jointe</string>
     <string name="attachment_uploading">Envoi…</string>
     <string name="attachment_binary_note">Aperçu indisponible pour ce format. Kepik peut tout de même l\u2019analyser.</string>
+    <string name="attachment_error_max_files">Vous pouvez joindre au maximum 16 fichiers par message.</string>
+    <string name="attachment_error_max_images">Vous pouvez joindre au maximum 6 images par message.</string>
+    <string name="attachment_error_unreadable">Impossible de lire le fichier %1$d. Sélectionnez une image valide ou un fichier de 10 Mo maximum.</string>
+    <string name="attachment_error_upload_failed">Échec de l\u2019envoi de la pièce jointe.</string>
+    <string name="queue_attachment_one">1 fichier</string>
+    <string name="queue_attachment_many">%1$d fichiers</string>
+    <string name="error_operator_note_empty">Saisissez une note opérateur avant d\u2019envoyer.</string>
+    <string name="error_connection_failed">Échec de la connexion. Vérifiez l\u2019URL du démon dans les paramètres.</string>
+    <string name="error_queue_expired">Le message en file a expiré avant son envoi. Vérifiez la conversation avant de réessayer.</string>
 
     <!-- Sous-agents, reprise, note opérateur, MCP et apparence -->
     <string name="subagent_sheet_title">Activité du sous-agent</string>

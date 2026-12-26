@@ -46,13 +46,27 @@ impl Queue {
                 if !matches!(state, "queued" | "injecting") {
                     return None;
                 }
+                let raw_text = item["text"].as_str().filter(|s| !s.trim().is_empty());
+                let attachments = item["attachments"].as_array();
+                let att_count = attachments.map_or(0, Vec::len);
+                let label = match (raw_text, att_count) {
+                    (Some(text), 0) => text.to_owned(),
+                    (Some(text), n) => format!("{} (+{n})", text.trim()),
+                    (None, 0) => return None,
+                    (None, 1) => attachments?
+                        .iter()
+                        .find_map(|a| a["name"].as_str().filter(|s| !s.is_empty()))?
+                        .to_owned(),
+                    (None, n) => {
+                        let first = attachments?
+                            .iter()
+                            .find_map(|a| a["name"].as_str().filter(|s| !s.is_empty()))?;
+                        format!("{first} (+{})", n - 1)
+                    }
+                };
                 Some(Entry {
                     id: item["qid"].as_str().filter(|id| !id.is_empty())?.into(),
-                    text: item["text"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| item["attachments"][0]["name"].as_str())?
-                        .into(),
+                    text: label,
                     claimed: state == "injecting",
                 })
             })
@@ -574,4 +588,37 @@ fn queued_cancel_tracks_message_identity_at_compact_width() {
     assert_eq!(frame("a", "queued"), Some(first));
     assert_ne!(frame("b", "queued").unwrap(), first);
     assert!(frame("b", "injecting").is_none());
+}
+
+#[test]
+fn queue_formats_attachment_only_and_mixed_labels() {
+    let mut queue = Queue::default();
+    queue.update(&json!({
+        "queue": [
+            {"qid": "q1", "text": "Plain text", "state": "queued"},
+            {
+                "qid": "q2",
+                "text": "",
+                "state": "queued",
+                "attachments": [{"name": "spec.pdf"}]
+            },
+            {
+                "qid": "q3",
+                "text": "   ",
+                "state": "queued",
+                "attachments": [{"name": "a.png"}, {"name": "b.png"}, {"name": "c.png"}]
+            },
+            {
+                "qid": "q4",
+                "text": "Compare these",
+                "state": "queued",
+                "attachments": [{"name": "a.csv"}, {"name": "b.csv"}]
+            }
+        ]
+    }));
+    let labels: Vec<&str> = queue.waiting.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["Plain text", "spec.pdf", "a.png (+2)", "Compare these (+2)",]
+    );
 }
