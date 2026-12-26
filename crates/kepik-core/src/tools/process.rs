@@ -652,15 +652,34 @@ impl SupervisedCommand {
         };
         let output = format_capture(&stdout_text, &stderr_text);
         let path_evidence = self.outputs.finish();
-        let mut supervision_failed = capture.is_err()
-            || matches!(
-                &wait,
-                Err(_) | Ok(WaitResult::Cancelled { status: Err(_), .. })
-            );
+        let wait_exited = matches!(&wait, Ok(WaitResult::Exited(_)));
+        let mut supervision_failed = matches!(
+            &wait,
+            Err(_) | Ok(WaitResult::Cancelled { status: Err(_), .. })
+        );
         let mut outcome = ProcessOutcome::from_wait(wait, command, &stderr_text, &path_evidence);
-        if let Err(error) = capture {
-            output_truncated = true;
-            outcome.record_failure(format!("process output may be incomplete: {error}"));
+        match capture {
+            CaptureOutcome::Drained => {}
+            CaptureOutcome::DetachedPipesOpen if wait_exited => {
+                // Main process exited cleanly with a known OS exit code and we
+                // already drained its output for CAPTURE_DRAIN_TIMEOUT. A
+                // detached background helper (e.g. `adb fork-server`, Gradle
+                // daemon) holding inherited pipe handles open is not a
+                // supervision failure and must not downgrade a clean exit.
+            }
+            CaptureOutcome::DetachedPipesOpen => {
+                supervision_failed = true;
+                output_truncated = true;
+                outcome.record_failure(
+                    "process output may be incomplete: output pipes did not drain after process exit"
+                        .into(),
+                );
+            }
+            CaptureOutcome::Failed(error) => {
+                supervision_failed = true;
+                output_truncated = true;
+                outcome.record_failure(format!("process output may be incomplete: {error}"));
+            }
         }
         match tokio::fs::write(&self.output_path, output.as_bytes()).await {
             Ok(()) => outcome.output_path = Some(self.output_path.to_string_lossy().into_owned()),
@@ -810,11 +829,17 @@ pub(crate) async fn terminate_process_group_pid(pid: Option<u32>) -> io::Result<
     Ok(())
 }
 
+enum CaptureOutcome {
+    Drained,
+    DetachedPipesOpen,
+    Failed(io::Error),
+}
+
 async fn finish_capture_tasks(
     mut stdout_task: tokio::task::JoinHandle<io::Result<()>>,
     mut stderr_task: tokio::task::JoinHandle<io::Result<()>>,
     guard: &ProcessTreeGuard,
-) -> io::Result<()> {
+) -> CaptureOutcome {
     // Drain both streams against one deadline. Their buffers survive a task
     // error so an error in one stream doesn't discard the other's diagnostics.
     let drained = tokio::time::timeout(CAPTURE_DRAIN_TIMEOUT, async {
@@ -825,18 +850,18 @@ async fn finish_capture_tasks(
         stdout_task.abort();
         stderr_task.abort();
         let _ = guard.terminate().await;
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "output pipes did not drain after process exit",
-        ));
+        return CaptureOutcome::DetachedPipesOpen;
     };
     for (name, result) in [("stdout", stdout), ("stderr", stderr)] {
-        result
+        let outcome = result
             .map_err(io::Error::other)
             .and_then(|r| r)
-            .map_err(|error| io::Error::other(format!("{name} capture failed: {error}")))?;
+            .map_err(|error| io::Error::other(format!("{name} capture failed: {error}")));
+        if let Err(error) = outcome {
+            return CaptureOutcome::Failed(error);
+        }
     }
-    Ok(())
+    CaptureOutcome::Drained
 }
 
 #[cfg(not(windows))]
@@ -1890,6 +1915,32 @@ mod tests {
         assert!(result.output_truncated);
         let reason = result.outcome.postcondition_reason.unwrap();
         assert!(reason.contains("stderr capture failed") && reason.contains("broken pipe fixture"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_background_child_holding_pipes_preserves_clean_exit() {
+        let (supervisor, _workspace, _home, _output) = fixture_supervisor();
+        let run = supervisor
+            .run_shell(
+                "printf ok; sleep 4 &",
+                Some(Duration::from_secs(10)),
+                NetworkMode::Isolated,
+                &TurnCancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            run.supervision >= CAPTURE_DRAIN_TIMEOUT - Duration::from_millis(100),
+            "expected capture drain timeout to trigger, got {:?}",
+            run.supervision
+        );
+        assert_eq!(run.stdout, "ok");
+        assert_eq!(run.outcome.exit_code, Some(0));
+        assert!(!run.supervision_failed);
+        assert!(!run.outcome.supervision_failed);
+        assert!(!run.output_truncated);
+        assert_eq!(run.outcome.classify_status(), "succeeded");
     }
 
     #[test]

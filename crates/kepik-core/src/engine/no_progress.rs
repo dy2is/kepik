@@ -298,14 +298,27 @@ fn inspection_tool(result: &ToolResult) -> Option<&'static str> {
         "list_dir" => "list_dir",
         "glob" => "glob",
         "grep" => "grep",
+        "mcp_search" => "mcp_search",
         _ => return None,
     };
-    let observed = (result.executed
-        && matches!(
-            result.status,
-            ToolStatus::Succeeded | ToolStatus::BenignNoMatch
-        ))
-        || (tool == "read" && result.status == ToolStatus::Slate);
+    let observed = match tool {
+        "mcp_search" => result.executed && result.status == ToolStatus::Succeeded,
+        "read" => {
+            (result.executed
+                && matches!(
+                    result.status,
+                    ToolStatus::Succeeded | ToolStatus::BenignNoMatch
+                ))
+                || result.status == ToolStatus::Slate
+        }
+        _ => {
+            result.executed
+                && matches!(
+                    result.status,
+                    ToolStatus::Succeeded | ToolStatus::BenignNoMatch
+                )
+        }
+    };
     (observed
         && result.error_kind.is_none()
         && result.meta["truncated"] != true
@@ -316,6 +329,14 @@ fn inspection_tool(result: &ToolResult) -> Option<&'static str> {
         && result.meta["redacted_view"] != true
         && result.meta["redacted"].is_null())
     .then_some(tool)
+}
+
+fn plan_is_completed(plan: &PlanSnapshot) -> bool {
+    !plan.items.is_empty()
+        && plan
+            .items
+            .iter()
+            .all(|item| item.status == PlanStepStatus::Done)
 }
 
 /// Mask the parts of a canonical argument fingerprint that change on every
@@ -368,6 +389,11 @@ pub(crate) struct NoProgress {
     plan_items: Vec<PlanStep>,
     plan_since: u32,
     prior_plan_steps: u32,
+    plan_completed: bool,
+    steps_since_plan_complete: usize,
+    batches_without_effect: usize,
+    batch_had_effect: bool,
+    batch_had_exploration: bool,
     command_batches: u32,
     command_seen: bool,
     batch_failed: bool,
@@ -475,10 +501,12 @@ impl NoProgress {
                 command.last_receipt.clone_from(&result.receipt_id);
             }
         }
+        let mut had_effect = false;
         if Self::published(result) {
             self.commands.clear();
             self.near.clear();
             self.reset_command_advice();
+            had_effect = true;
         }
         // Exit zero alone does not establish a file change. Track batches,
         // not shell syntax or intent. This is advisory even for long builds.
@@ -487,15 +515,22 @@ impl NoProgress {
                 == kepik_types::command::FileChecks::Confirmed
             {
                 self.reset_command_advice();
+                had_effect = true;
             } else {
                 self.command_seen = true;
             }
         }
-        self.record_inspection(fingerprint, result);
+        if had_effect {
+            self.batch_had_effect = true;
+        }
+        let repeat_owned = self.record_inspection(fingerprint, result);
+        if !had_effect && !repeat_owned {
+            self.batch_had_exploration = true;
+        }
         self.record_redundant_read(result);
     }
 
-    fn record_inspection(&mut self, fingerprint: &str, result: &ToolResult) {
+    fn record_inspection(&mut self, fingerprint: &str, result: &ToolResult) -> bool {
         if result.name == "read" && result.status == ToolStatus::Cached {
             // Preserve a pre-resume inspection link so resuming onto an
             // unchanged cached file still reports the pre-resume receipt.
@@ -505,12 +540,13 @@ impl NoProgress {
                 .filter(|item| item.prior_receipt.is_some())
             {
                 item.frequency.record(self.batch);
+                return item.frequency.count > REPEAT_TOLERANCE;
             }
-            return;
+            return false;
         }
         let Some(tool) = inspection_tool(result) else {
             self.inspections.remove(fingerprint);
-            return;
+            return false;
         };
         let digest: [u8; 32] = Sha256::digest(result.text.as_bytes()).into();
         let item = self
@@ -528,6 +564,7 @@ impl NoProgress {
             item.frequency = Frequency::default();
         }
         item.frequency.record(self.batch);
+        item.frequency.count > REPEAT_TOLERANCE
     }
 
     fn record_redundant_read(&mut self, result: &ToolResult) {
@@ -638,6 +675,9 @@ impl NoProgress {
         self.read_coverage.remove(&path);
         self.redundant_reads.remove(&path);
         self.redundant_read_batch.remove(&path);
+        self.batch_had_effect = true;
+        self.batches_without_effect = 0;
+        self.steps_since_plan_complete = 0;
         // Bound both retained state and the scan at the end of each batch.
         if self.mutations.len() >= 128 && !self.mutations.contains_key(&path) {
             return;
@@ -670,6 +710,8 @@ impl NoProgress {
         self.batch_failed = false;
         self.recovery = None;
         self.failed_batches = 0;
+        self.batch_had_effect = false;
+        self.batch_had_exploration = false;
         self.command_history.clear();
         self.mutations.clear();
         self.reset_command_advice();
@@ -751,7 +793,7 @@ impl NoProgress {
             // Only trusted vocabulary and journal sequence numbers may
             // appear in this short reminder. Bodies stay in the journal.
             let category = match result.name.as_str() {
-                "read" | "list_dir" | "glob" | "grep" => {
+                "read" | "list_dir" | "glob" | "grep" | "mcp_search" => {
                     self.record_inspection(key, &result);
                     if let Some(item) = self.inspections.get_mut(key) {
                         item.prior_receipt = Some(n);
@@ -838,6 +880,8 @@ impl NoProgress {
         }
         self.plan_items.clone_from(&plan.items);
         self.prior_plan_steps = since_update.unwrap_or(steps);
+        self.plan_completed = plan_is_completed(plan);
+        self.steps_since_plan_complete = 0;
     }
 
     /// Count logical steps, not HTTP attempts. Reposting the same checklist
@@ -847,6 +891,8 @@ impl NoProgress {
             self.plan_items.clone_from(&plan.items);
             self.plan_since = step;
             self.prior_plan_steps = 0;
+            self.plan_completed = plan_is_completed(plan);
+            self.steps_since_plan_complete = 0;
         }
         if plan.items.iter().any(|item| {
             matches!(
@@ -868,6 +914,8 @@ impl NoProgress {
         self.redundant_read_batch.clear();
         self.command_batches = 0;
         self.command_seen = false;
+        self.steps_since_plan_complete = 0;
+        self.batches_without_effect = 0;
     }
 
     /// Hints last for one prepared request (including transport retries).
@@ -995,6 +1043,38 @@ impl NoProgress {
                 .unwrap_or_else(|| "this file".to_owned());
             hint = format!(
                 "Redundant inspection: you already hold {display} in context ({count} repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
+            );
+        }
+        let batch_had_effect = std::mem::take(&mut self.batch_had_effect);
+        let batch_had_exploration = std::mem::take(&mut self.batch_had_exploration);
+        if batch_had_effect {
+            self.steps_since_plan_complete = 0;
+            self.batches_without_effect = 0;
+        } else {
+            if self.plan_completed {
+                self.steps_since_plan_complete = self.steps_since_plan_complete.saturating_add(1);
+            }
+            if batch_had_exploration {
+                self.batches_without_effect = self.batches_without_effect.saturating_add(1);
+            }
+        }
+        if hint.is_empty()
+            && self.plan_completed
+            && self.steps_since_plan_complete >= 4
+            && self.steps_since_plan_complete.is_multiple_of(4)
+        {
+            hint = format!(
+                "All plan steps are already done, yet {} more exploration batches ran without edits. Answer the user directly now, or call update_plan if new work is genuinely needed.",
+                self.steps_since_plan_complete
+            );
+        }
+        if hint.is_empty()
+            && self.batches_without_effect >= 16
+            && self.batches_without_effect.is_multiple_of(8)
+        {
+            hint = format!(
+                "You have run {} exploratory batches without concluding or making changes. Synthesize your verified findings and answer the user directly unless one specific missing fact is strictly required.",
+                self.batches_without_effect
             );
         }
         (!hint.is_empty()).then_some(hint)
@@ -1930,5 +2010,207 @@ mod tests {
             shifted_hint,
             "Redundant inspection: you already hold src/engine.rs in context (2 repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
         );
+    }
+
+    #[test]
+    fn mcp_search_repeats_trigger_inspection_advice() {
+        let mut tracker = NoProgress::new();
+        let search = observation("mcp_search", "private catalog entries");
+        for batch in 1..=3 {
+            tracker.after_result("mcp_search:docs:query", &search);
+            let hint = tracker.finish_batch(true);
+            if batch == 3 {
+                let hint = hint.expect("third identical mcp_search must trigger inspection advice");
+                assert!(hint.contains("3 identical mcp_search"), "{hint}");
+                assert!(!hint.contains("private") && !hint.contains("docs"));
+            } else {
+                assert!(hint.is_none(), "unexpected hint on batch {batch}: {hint:?}");
+            }
+        }
+
+        // Failed or unexecuted mcp_search calls must not count as repeats.
+        tracker.reset_advice();
+        let mut failed = search.clone();
+        failed.status = ToolStatus::Failed;
+        for _ in 0..3 {
+            tracker.after_result("mcp_search:docs:query", &failed);
+            let hint = tracker.finish_batch(true).unwrap_or_default();
+            assert!(!hint.contains("identical mcp_search"), "{hint}");
+        }
+        tracker.reset_advice();
+        let mut unexecuted = search.clone();
+        unexecuted.executed = false;
+        for _ in 0..3 {
+            tracker.after_result("mcp_search:docs:query", &unexecuted);
+            assert!(tracker.finish_batch(true).is_none());
+        }
+
+        // ProgressWindow also deduplicates repeated mcp_search calls.
+        let mut window = ProgressWindow::default();
+        window.observe(
+            0,
+            "mcp_search:docs:query",
+            &json!({"server": "docs", "query": "query"}),
+            &search,
+        );
+        assert_eq!(window.last_progress(), 1);
+        window.observe(
+            1,
+            "mcp_search:docs:query",
+            &json!({"server": "docs", "query": "query"}),
+            &search,
+        );
+        assert_eq!(window.last_progress(), 1);
+    }
+
+    #[test]
+    fn completed_plan_nudges_model_to_conclude_after_extra_exploration() {
+        let mut tracker = NoProgress::new();
+        let done_plan = PlanSnapshot {
+            items: vec![
+                PlanStep {
+                    id: "s1".into(),
+                    text: "Inspect".into(),
+                    status: PlanStepStatus::Done,
+                    done_when: None,
+                },
+                PlanStep {
+                    id: "s2".into(),
+                    text: "Verify".into(),
+                    status: PlanStepStatus::Done,
+                    done_when: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(tracker.plan_age(&done_plan, 0), 0);
+        for step in 1..=8 {
+            assert_eq!(tracker.plan_age(&done_plan, step), 0);
+            tracker.after_result(
+                &format!("read-{step}"),
+                &observation("read", &format!("evidence {step}")),
+            );
+            let hint = tracker.finish_batch(true);
+            if step == 4 || step == 8 {
+                let hint = hint.expect("completed plan must nudge every 4 exploration batches");
+                assert_eq!(
+                    hint,
+                    format!(
+                        "All plan steps are already done, yet {step} more exploration batches ran without edits. Answer the user directly now, or call update_plan if new work is genuinely needed."
+                    )
+                );
+            } else {
+                assert!(hint.is_none(), "unexpected hint at step {step}: {hint:?}");
+            }
+        }
+
+        // A published edit resets the counter without firing on the edit batch.
+        let edit = observation("edit", "updated file");
+        tracker.after_result("edit-1", &edit);
+        assert!(tracker.finish_batch(true).is_none());
+        for step in 9..=11 {
+            tracker.after_result(
+                &format!("read-{step}"),
+                &observation("read", &format!("evidence {step}")),
+            );
+            assert!(tracker.finish_batch(true).is_none());
+        }
+        tracker.after_result("read-12", &observation("read", "evidence 12"));
+        assert!(tracker
+            .finish_batch(true)
+            .expect("fourth exploration batch after edit must nudge again")
+            .contains("yet 4 more exploration batches"));
+
+        // Steering resets the post-completion exploration counter.
+        tracker.reset_advice();
+        for step in 13..=15 {
+            tracker.after_result(
+                &format!("read-{step}"),
+                &observation("read", &format!("evidence {step}")),
+            );
+            assert!(tracker.finish_batch(true).is_none());
+        }
+
+        // Reopening the plan with an active step clears plan_completed.
+        let active_plan = PlanSnapshot {
+            items: vec![PlanStep {
+                id: "s3".into(),
+                text: "Follow-up".into(),
+                status: PlanStepStatus::Active,
+                done_when: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(tracker.plan_age(&active_plan, 16), 0);
+        for step in 17..=20 {
+            tracker.after_result(
+                &format!("read-{step}"),
+                &observation("read", &format!("evidence {step}")),
+            );
+            assert!(tracker.finish_batch(true).is_none());
+        }
+    }
+
+    #[test]
+    fn prolonged_pure_exploration_emits_convergence_nudge() {
+        let mut tracker = NoProgress::new();
+        for n in 1..=24 {
+            tracker.after_result(
+                &format!("read-{n}"),
+                &observation("read", &format!("distinct observation {n}")),
+            );
+            let hint = tracker.finish_batch(true);
+            if n == 16 || n == 24 {
+                let hint = hint.expect("prolonged exploration must emit convergence nudge");
+                assert_eq!(
+                    hint,
+                    format!(
+                        "You have run {n} exploratory batches without concluding or making changes. Synthesize your verified findings and answer the user directly unless one specific missing fact is strictly required."
+                    )
+                );
+            } else {
+                assert!(hint.is_none(), "unexpected hint on batch {n}: {hint:?}");
+            }
+        }
+
+        // Published edit resets the pure-exploration counter.
+        tracker.after_result("write-1", &observation("write", "saved"));
+        assert!(tracker.finish_batch(true).is_none());
+        for n in 1..=15 {
+            tracker.after_result(
+                &format!("grep-{n}"),
+                &observation("grep", &format!("match {n}")),
+            );
+            assert!(tracker.finish_batch(true).is_none());
+        }
+        tracker.after_result("grep-16", &observation("grep", "match 16"));
+        assert!(tracker
+            .finish_batch(true)
+            .expect("16th batch after edit must emit convergence nudge")
+            .contains("You have run 16 exploratory batches"));
+
+        // Confirmed exec mutation also resets the counter.
+        let mut confirmed = observation("exec", "built");
+        confirmed.meta = json!({"postcondition": "landed", "path_evidence": [{"changed": true}]});
+        tracker.after_result("exec-confirmed", &confirmed);
+        assert!(tracker.finish_batch(true).is_none());
+        for n in 1..=15 {
+            tracker.after_result(
+                &format!("mcp-{n}"),
+                &observation("mcp_search", &format!("doc {n}")),
+            );
+            assert!(tracker.finish_batch(true).is_none());
+        }
+
+        // User steering via reset_advice resets the counter too.
+        tracker.reset_advice();
+        for n in 1..=15 {
+            tracker.after_result(
+                &format!("glob-{n}"),
+                &observation("glob", &format!("files {n}")),
+            );
+            assert!(tracker.finish_batch(true).is_none());
+        }
     }
 }
