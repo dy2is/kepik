@@ -10,6 +10,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -58,6 +59,12 @@ pub struct Bridge {
     offline: Cell<bool>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
+}
+
+static RETIRED_WORKERS: OnceLock<Mutex<Vec<JoinHandle<()>>>> = OnceLock::new();
+
+fn retired_workers() -> &'static Mutex<Vec<JoinHandle<()>>> {
+    RETIRED_WORKERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// Startup-only preferences. Managed conversations require explicit network consent.
@@ -226,10 +233,32 @@ impl Bridge {
     }
 
     /// During an idle handoff, let the old worker finish its bounded child
-    /// drain off the render thread. The active bridge still joins on exit.
+    /// drain off the render thread, while tracking it so Desktop exit still
+    /// waits for every retired daemon before launching an updater.
     pub fn retire(mut self) {
         self.stop_worker();
-        drop(self.worker.take());
+        if let Some(handle) = self.worker.take() {
+            let mut workers = retired_workers()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            workers.retain(|h| !h.is_finished());
+            workers.push(handle);
+        }
+    }
+
+    /// Wait for every previously retired bridge worker to finish draining its
+    /// daemon process before Desktop exits or starts an installer.
+    pub fn join_retired() {
+        let handles = {
+            let Some(lock) = RETIRED_WORKERS.get() else {
+                return;
+            };
+            let mut workers = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *workers)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 
     fn stop_worker(&mut self) {
@@ -444,9 +473,12 @@ async fn supervise(
         prefs,
     );
     let expected = LaunchScope::configured(&command, prefs.access);
+    command.kill_on_drop(true);
     let mut child = command
         .spawn()
         .map_err(|_| "Cannot start kepik-daemon. Install it next to kepik-desktop.")?;
+    #[cfg(windows)]
+    let child_job = child.id().and_then(child_job::ChildJob::attach);
     let output = child.stdout.take().ok_or("Missing daemon startup pipe.")?;
     // Child::wait closes stdin unless it is taken out explicitly. Holding
     // this write end is also what makes abrupt desktop exit drain the daemon.
@@ -475,6 +507,8 @@ async fn supervise(
     ) {
         let _ = child.kill().await;
     }
+    #[cfg(windows)]
+    drop(child_job);
     result
 }
 
@@ -785,6 +819,233 @@ async fn pump(
                 _ => return Err(DISCONNECTED.into()),
             }
         }
+    }
+}
+
+#[cfg(windows)]
+mod child_job {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{from_ref, null, null_mut};
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: u32,
+            info: *const c_void,
+            length: u32,
+        ) -> Bool;
+        fn OpenProcess(access: u32, inherit_handles: Bool, pid: u32) -> Handle;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+        fn CloseHandle(object: Handle) -> Bool;
+    }
+
+    /// Owns a Windows Job Object configured with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the kernel terminates the
+    /// daemon if `kepik-desktop` crashes or exits abruptly.
+    pub(super) struct ChildJob {
+        handle: Handle,
+    }
+
+    // SAFETY: A Windows Job Object handle is process-wide kernel state and may
+    // be closed from whichever thread drops `supervise`'s future.
+    unsafe impl Send for ChildJob {}
+    unsafe impl Sync for ChildJob {}
+
+    impl Drop for ChildJob {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is a valid handle returned by `CreateJobObjectW`.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    impl ChildJob {
+        /// Creates an anonymous kill-on-close Job Object.
+        pub(super) fn create_kill_on_close() -> Option<Self> {
+            // SAFETY: Null attributes and null name create an anonymous job object.
+            let handle = unsafe { CreateJobObjectW(null_mut(), null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Self { handle };
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let len = u32::try_from(size_of::<JobObjectExtendedLimitInformation>()).ok()?;
+            // SAFETY: `job.handle` is valid and `info` matches Win32
+            // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` for class 9.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    from_ref(&info).cast(),
+                    len,
+                )
+            };
+            (ok != 0).then_some(job)
+        }
+
+        /// Best-effort attachment of `pid` to a kill-on-close Job Object.
+        /// Never fails daemon startup if Windows refuses nested assignment.
+        pub(super) fn attach(pid: u32) -> Option<Self> {
+            let job = Self::create_kill_on_close()?;
+            // SAFETY: Plain Win32 handle lookup for the spawned child PID.
+            let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if process.is_null() {
+                return None;
+            }
+            // SAFETY: Both `job.handle` and `process` are valid non-null kernel handles.
+            let assigned = unsafe { AssignProcessToJobObject(job.handle, process) };
+            // SAFETY: `process` is owned locally and no longer needed after assignment.
+            unsafe {
+                let _ = CloseHandle(process);
+            }
+            (assigned != 0).then_some(job)
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn test_bridge(worker_fn: impl FnOnce(oneshot::Receiver<()>) + Send + 'static) -> Bridge {
+        let (requests, _queue) = mpsc::channel(1);
+        let (_notices, inbox) = sync_channel(1);
+        let (stop, stopped) = oneshot::channel();
+        let worker = thread::Builder::new()
+            .name("kepik-bridge-test".into())
+            .spawn(move || worker_fn(stopped))
+            .ok();
+        Bridge {
+            next: Cell::new(1),
+            requests,
+            inbox: Some(inbox),
+            offline: Cell::new(false),
+            stop: Some(stop),
+            worker,
+        }
+    }
+
+    #[test]
+    fn retire_tracks_prunes_completed_and_joins_on_exit() {
+        let first_done = Arc::new(AtomicBool::new(false));
+        let first_done_worker = Arc::clone(&first_done);
+        let first = test_bridge(move |stopped| {
+            let _ = stopped.blocking_recv();
+            first_done_worker.store(true, Ordering::Release);
+        });
+        first.retire();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = first_done.load(Ordering::Acquire)
+                && retired_workers()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .all(JoinHandle::is_finished);
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first retired worker did not finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let second_done = Arc::new(AtomicBool::new(false));
+        let second_done_worker = Arc::clone(&second_done);
+        let second = test_bridge(move |stopped| {
+            let _ = stopped.blocking_recv();
+            thread::sleep(Duration::from_millis(50));
+            second_done_worker.store(true, Ordering::Release);
+        });
+        second.retire();
+
+        let tracked = retired_workers()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(tracked, 1, "completed retired workers should be pruned");
+
+        Bridge::join_retired();
+        assert!(second_done.load(Ordering::Acquire));
+        assert!(retired_workers()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_job_layout_and_creation_succeed() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<child_job::JobObjectExtendedLimitInformation>(),
+            144
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(
+            std::mem::size_of::<child_job::JobObjectExtendedLimitInformation>(),
+            112
+        );
+        assert!(child_job::ChildJob::create_kill_on_close().is_some());
     }
 }
 

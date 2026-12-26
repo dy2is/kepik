@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 const VERSION: &str = kepik_updates::build_version();
 const MARKER: &str = ".kepik-version";
@@ -70,6 +71,14 @@ pub fn verify_source(source: &Path) -> io::Result<()> {
     Package(PACKAGE).verify(source)
 }
 
+/// Controls how [`apply_with_retry`] waits for target file locks during upgrades.
+pub struct PublishWait<F> {
+    pub timeout: Duration,
+    pub poll_interval: Duration,
+    pub grace_period: Duration,
+    pub on_grace_elapsed: F,
+}
+
 pub fn apply(
     source: &Path,
     target: &Path,
@@ -77,6 +86,27 @@ pub fn apply(
     progress: impl FnMut(f32),
 ) -> io::Result<()> {
     Package(PACKAGE).apply_from(source, target, expected_mode, progress, crate::EMBEDDED)
+}
+
+/// Stages once and retries only lock acquisition and publish swapping up to `wait.timeout`.
+pub fn apply_with_retry(
+    source: &Path,
+    target: &Path,
+    expected_mode: Mode,
+    progress: impl FnMut(f32),
+    wait: PublishWait<impl FnMut(&Path)>,
+) -> io::Result<()> {
+    Package(PACKAGE).apply_from_with_retry(
+        source,
+        target,
+        expected_mode,
+        progress,
+        crate::EMBEDDED,
+        RetryPlan {
+            wait,
+            target_unlocked: target_files_unlocked,
+        },
+    )
 }
 
 #[derive(Debug)]
@@ -268,8 +298,35 @@ impl Package<'_> {
         source: &Path,
         target: &Path,
         expected: Mode,
+        progress: impl FnMut(f32),
+        embedded: &[&[u8]],
+    ) -> io::Result<()> {
+        self.apply_from_with_retry(
+            source,
+            target,
+            expected,
+            progress,
+            embedded,
+            RetryPlan {
+                wait: PublishWait {
+                    timeout: Duration::ZERO,
+                    poll_interval: Duration::ZERO,
+                    grace_period: Duration::ZERO,
+                    on_grace_elapsed: |_: &Path| {},
+                },
+                target_unlocked: target_files_unlocked,
+            },
+        )
+    }
+
+    fn apply_from_with_retry(
+        &self,
+        source: &Path,
+        target: &Path,
+        expected: Mode,
         mut progress: impl FnMut(f32),
         embedded: &[&[u8]],
+        mut plan: RetryPlan<impl FnMut(&Path), impl FnMut(&Path) -> io::Result<()>>,
     ) -> io::Result<()> {
         self.check_pins()?;
         if embedded.is_empty() {
@@ -280,11 +337,40 @@ impl Package<'_> {
         check_directory(target)?;
         fs::create_dir_all(target)?;
         check_directory(target)?;
-        let _lock = acquire_lock(target)?;
+
+        let mut remaining_budget = plan.wait.timeout;
+        let lock_wait_start = Instant::now();
+        let _lock = loop {
+            match acquire_lock(target) {
+                Ok(lock) => break lock,
+                Err(err)
+                    if is_lock_error(&err)
+                        && !remaining_budget.is_zero()
+                        && lock_wait_start.elapsed() < remaining_budget =>
+                {
+                    let left = remaining_budget.saturating_sub(lock_wait_start.elapsed());
+                    if left.is_zero() {
+                        return Err(err);
+                    }
+                    std::thread::sleep(plan.wait.poll_interval.min(left));
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        remaining_budget = remaining_budget.saturating_sub(lock_wait_start.elapsed());
+
         if self.inspect(target)? != expected {
             return Err(invalid("Installation changed since inspection"));
         }
-        progress(0.0);
+        let mut last_progress = -1.0_f32;
+        let mut emit = |value: f32| {
+            let clamped = value.clamp(0.0, 1.0);
+            if clamped > last_progress {
+                last_progress = clamped;
+                progress(clamped);
+            }
+        };
+        emit(0.0);
         if expected != Mode::Current {
             check_directory(target)?;
             // The same volume allows renames in both directions. Never open
@@ -312,7 +398,7 @@ impl Package<'_> {
                 }
                 dst.sync_all()?;
                 copied += length;
-                progress(0.8 * copied as f32 / total as f32);
+                emit(0.8 * copied as f32 / total as f32);
             }
             check_directory(stage.path())?;
             let mut marker = File::create_new(stage.path().join(MARKER))?;
@@ -323,11 +409,80 @@ impl Package<'_> {
             if self.inspect(target)? != expected {
                 return Err(invalid("Installation changed while staging"));
             }
-            publish(stage, target)?;
+
+            let mut stage = Some(stage);
+            let publish_wait_start = Instant::now();
+            let mut grace_fired = false;
+            let mut last_wait_progress = 0.8_f32;
+            loop {
+                let attempt = (plan.target_unlocked)(target)
+                    .and_then(|()| publish_staged(&mut stage, target));
+                match attempt {
+                    Ok(()) => break,
+                    Err(err) if is_lock_error(&err) => {
+                        let elapsed = publish_wait_start.elapsed();
+                        if remaining_budget.is_zero() || elapsed >= remaining_budget {
+                            return Err(err);
+                        }
+                        if !grace_fired && elapsed >= plan.wait.grace_period {
+                            grace_fired = true;
+                            (plan.wait.on_grace_elapsed)(target);
+                        }
+                        let frac = (elapsed.as_secs_f32() / remaining_budget.as_secs_f32())
+                            .clamp(0.0, 1.0);
+                        let wait_progress = 0.8 + 0.12 * frac;
+                        if wait_progress >= last_wait_progress + 0.005 {
+                            last_wait_progress = wait_progress;
+                            emit(wait_progress);
+                        }
+                        let left = remaining_budget.saturating_sub(elapsed);
+                        if left.is_zero() {
+                            return Err(err);
+                        }
+                        std::thread::sleep(plan.wait.poll_interval.min(left));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
-        progress(1.0);
+        emit(1.0);
         Ok(())
     }
+}
+
+struct RetryPlan<F, U> {
+    wait: PublishWait<F>,
+    target_unlocked: U,
+}
+
+fn is_lock_error(err: &Error) -> bool {
+    if err.kind() == ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    false
+}
+
+fn target_files_unlocked(target: &Path) -> io::Result<()> {
+    check_directory(target)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        for name in NAMES.into_iter().chain([MARKER]) {
+            let path = target.join(name);
+            if file_info(&path)?.is_some() {
+                OpenOptions::new()
+                    .write(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .map_err(|e| Error::new(ErrorKind::WouldBlock, e))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn acquire_lock(target: &Path) -> io::Result<File> {
@@ -354,9 +509,24 @@ fn acquire_lock(target: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(test)]
 fn publish(stage: tempfile::TempDir, target: &Path) -> io::Result<()> {
-    let backup = stage.path().join("previous");
-    fs::create_dir(&backup)?;
+    publish_staged(&mut Some(stage), target)
+}
+
+fn publish_staged(stage: &mut Option<tempfile::TempDir>, target: &Path) -> io::Result<()> {
+    let stage_ref = stage
+        .as_ref()
+        .ok_or_else(|| invalid("Missing staging directory"))?;
+    let backup = stage_ref.path().join("previous");
+    if !backup.try_exists()? {
+        fs::create_dir(&backup)?;
+    } else if !backup
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !is_link(&m))
+    {
+        return Err(invalid("Unexpected backup entry in staging directory"));
+    }
     let mut saved = Vec::new();
     let mut added = Vec::new();
     let files = NAMES.into_iter().chain([MARKER]);
@@ -382,7 +552,7 @@ fn publish(stage: tempfile::TempDir, target: &Path) -> io::Result<()> {
             }
         }
         for name in files {
-            fs::rename(stage.path().join(name), target.join(name))?;
+            fs::rename(stage_ref.path().join(name), target.join(name))?;
             if !saved.contains(&name) {
                 added.push(name);
             }
@@ -399,7 +569,8 @@ fn publish(stage: tempfile::TempDir, target: &Path) -> io::Result<()> {
         }
         if failed {
             // Never let TempDir cleanup erase the only surviving originals.
-            return Err(Error::other(Failure::Rollback(error, stage.keep())));
+            let kept = stage.take().expect("staging dir present").keep();
+            return Err(Error::other(Failure::Rollback(error, kept)));
         }
         return Err(error);
     }

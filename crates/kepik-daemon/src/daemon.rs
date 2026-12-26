@@ -881,7 +881,9 @@ impl Daemon {
     async fn drain(&self, timeout: std::time::Duration) -> io::Result<()> {
         self.draining.store(true, Ordering::Release);
         let deadline = tokio::time::Instant::now() + timeout;
+        let actor_hard_deadline = deadline + std::time::Duration::from_millis(250);
         let mut forced = 0_usize;
+        let mut failed_passes = 0_usize;
         // An actor created while the drain was running would otherwise be
         // missed: it would keep a turn alive past the shutdown. The draining
         // flag refuses new actor creation, so re-reading the registry until it
@@ -901,23 +903,44 @@ impl Daemon {
             for actor in actors {
                 drains.spawn(async move {
                     let (response, receive) = oneshot::channel();
-                    actor
-                        .tx
-                        .send(SessionActorCommand::Drain { deadline, response })
-                        .await
-                        .map_err(|_| {
+                    tokio::time::timeout_at(actor_hard_deadline, async {
+                        actor
+                            .tx
+                            .send(SessionActorCommand::Drain { deadline, response })
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::BrokenPipe, "session actor stopped")
+                            })?;
+                        receive.await.map_err(|_| {
                             io::Error::new(io::ErrorKind::BrokenPipe, "session actor stopped")
-                        })?;
-                    receive.await.map_err(|_| {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "session actor stopped")
+                        })
                     })
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "session actor drain timed out")
+                    })?
                 });
             }
+            let mut pass_failed = false;
             while let Some(result) = drains.join_next().await {
                 match result {
                     Ok(Ok(DrainOutcome::Idle | DrainOutcome::Completed)) => {}
-                    Ok(Ok(DrainOutcome::Forced)) | Ok(Err(_)) | Err(_) => forced += 1,
+                    Ok(Ok(DrainOutcome::Forced)) => forced += 1,
+                    Ok(Err(_)) | Err(_) => {
+                        forced += 1;
+                        pass_failed = true;
+                    }
                 }
+            }
+            if forced > 0 && tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            if pass_failed {
+                failed_passes += 1;
+                if failed_passes >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
         }
 
@@ -941,6 +964,18 @@ impl Daemon {
                 break;
             }
         }
+
+        // Shut down any cached MCP hub (and its stdio child processes) after
+        // actors and connections have finished so no lingering children survive.
+        let cached_hub = {
+            let mut cache = self.mcp_hub.lock().expect("mcp hub cache lock poisoned");
+            cache.stamp = None;
+            cache.hub.take()
+        };
+        if let Some(hub) = cached_hub {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), hub.shutdown()).await;
+        }
+
         if forced != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -1645,11 +1680,14 @@ impl Daemon {
     }
 
     pub(crate) fn current_mcp_hub(&self) -> Option<Arc<McpHub>> {
-        if self.config.folderless || self.config.paired_read_only() {
+        if self.is_draining() || self.config.folderless || self.config.paired_read_only() {
             return None;
         }
         let current_stamp = mcp_json_stamp(&self.config.kepik_home);
         let mut cache = self.mcp_hub.lock().expect("mcp hub cache lock poisoned");
+        if self.is_draining() {
+            return None;
+        }
         if cache.stamp != current_stamp {
             let next_hub = current_stamp.as_ref().and_then(|_| {
                 // `mcp_disabled` is the daemon's stdio quarantine. HTTP
@@ -8476,6 +8514,150 @@ mod effects_host_tests {
         std::fs::remove_dir_all(root.path().join("sessions/s_cached")).unwrap();
         assert!(daemon.sessions().is_empty());
         assert!(daemon.session_summary_cache.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn current_mcp_hub_returns_none_once_draining_and_drain_clears_cached_hub() {
+        let state = tempdir().unwrap();
+        std::fs::write(
+            state.path().join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"streamable_http","url":"https://docs.example.test/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(DaemonConfig::loopback(state.path())).unwrap();
+        assert!(daemon.current_mcp_hub().is_some());
+        assert!(daemon.mcp_hub.lock().unwrap().hub.is_some());
+
+        daemon.drain_for_test(Duration::from_secs(2)).await.unwrap();
+        assert!(daemon.is_draining());
+        assert!(daemon.mcp_hub.lock().unwrap().hub.is_none());
+        assert!(daemon.mcp_hub.lock().unwrap().stamp.is_none());
+        assert!(daemon.current_mcp_hub().is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_shuts_down_cached_stdio_mcp_hub_within_bounded_time() {
+        let python_ok = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !python_ok {
+            return;
+        }
+
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let marker = workspace.path().join("mcp_started");
+        let script = workspace.path().join("mock_mcp_ignore_eof.py");
+        std::fs::write(
+            &script,
+            r#"
+import json, sys, time
+
+marker = sys.argv[1]
+with open(marker, "w") as handle:
+    handle.write("started")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock", "version": "1.0"}}}
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        reply = {"jsonrpc": "2.0", "id": request_id, "result": {"tools": [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}]}}
+    else:
+        if request_id is None:
+            continue
+        reply = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "method not found"}}
+    print(json.dumps(reply), flush=True)
+
+while True:
+    time.sleep(1)
+"#,
+        )
+        .unwrap();
+
+        let python_cmd = if cfg!(windows) {
+            "python3"
+        } else {
+            "/usr/bin/python3"
+        };
+        std::fs::write(
+            state.path().join("mcp.json"),
+            json!({
+                "mcpServers": {
+                    "local": {
+                        "type": "stdio",
+                        "command": python_cmd,
+                        "args": [script.to_string_lossy(), marker.to_string_lossy()]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut config = DaemonConfig::loopback(state.path());
+        config.mcp_disabled = false;
+        let daemon = Daemon::new(config).unwrap();
+        let Some(hub) = daemon.current_mcp_hub() else {
+            return;
+        };
+        let search = hub.search(None, None).await.expect("search");
+        if !search.catalog_complete {
+            // Bubblewrap may be unavailable on the host; skip cleanly.
+            return;
+        }
+        assert!(marker.exists(), "stdio MCP child should have started");
+
+        let started = std::time::Instant::now();
+        daemon.drain_for_test(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "daemon drain took too long to shut down stdio MCP hub: {:?}",
+            started.elapsed()
+        );
+        assert!(daemon.mcp_hub.lock().unwrap().hub.is_none());
+        assert!(daemon.current_mcp_hub().is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_breaks_out_when_wedged_actor_fails_to_deregister() {
+        let state = tempdir().unwrap();
+        let daemon = Daemon::new(DaemonConfig::loopback(state.path())).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        daemon.session_actors.lock().unwrap().insert(
+            "wedged-session".to_owned(),
+            SessionActorHandle {
+                generation: 1,
+                running: Arc::new(AtomicBool::new(false)),
+                snapshot: Arc::new(Mutex::new(ActorSnapshot::default())),
+                tx,
+                lease: Arc::new(()),
+            },
+        );
+
+        let started = std::time::Instant::now();
+        let err = daemon
+            .drain_for_test(Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drain spun instead of breaking out on wedged actor: {:?}",
+            started.elapsed()
+        );
     }
 }
 

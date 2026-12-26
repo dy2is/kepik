@@ -95,12 +95,44 @@ mod path_logic {
         }
         removed.then(|| kept.join(";"))
     }
+
+    pub(crate) fn image_matches_target_file(
+        image_path: &Path,
+        target_dir: &Path,
+        file_name: &str,
+    ) -> bool {
+        let Some(image_raw) = image_path.to_str() else {
+            return false;
+        };
+        let Some(target_raw) = target_dir.to_str() else {
+            return false;
+        };
+        let file_clean = file_name.trim();
+        if file_clean.is_empty() || file_clean.contains(['\\', '/']) {
+            return false;
+        }
+        let image_trimmed = image_raw.trim();
+        if image_trimmed.ends_with(['\\', '/']) {
+            return false;
+        }
+        let target_key = normalize_path_key(target_raw);
+        if target_key.is_empty() {
+            return false;
+        }
+        let image_key = normalize_path_key(image_trimmed);
+        let expected = if target_key.ends_with('\\') {
+            format!("{target_key}{}", file_clean.to_lowercase())
+        } else {
+            format!("{target_key}\\{}", file_clean.to_lowercase())
+        };
+        image_key == expected
+    }
 }
 
 #[cfg(windows)]
-use path_logic::{add_to_path, clean_path_dir, remove_from_path};
+use path_logic::{add_to_path, clean_path_dir, image_matches_target_file, remove_from_path};
 #[cfg(all(not(windows), test))]
-use path_logic::{add_to_path, remove_from_path};
+use path_logic::{add_to_path, image_matches_target_file, remove_from_path};
 
 pub fn uninstaller_path(local: &Path) -> PathBuf {
     local.join("Kepik/Setup/KepikSetup.exe")
@@ -670,6 +702,154 @@ mod platform {
             ])
             .spawn();
     }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(h_process: isize, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct KernelHandle(isize);
+    impl KernelHandle {
+        fn open_snapshot() -> Option<Self> {
+            // SAFETY: Creating a system process snapshot takes no pointers.
+            let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            (handle != 0 && handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+        }
+
+        fn open_process(access: u32, pid: u32) -> Option<Self> {
+            // SAFETY: Pure kernel handle lookup for `pid`.
+            let handle = unsafe { OpenProcess(access, 0, pid) };
+            (handle != 0 && handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+        }
+    }
+    impl Drop for KernelHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned handle from kernel32.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn query_process_image_path(handle: &KernelHandle, buf: &mut [u16]) -> Option<PathBuf> {
+        let mut len = buf.len() as u32;
+        // SAFETY: `handle.0` is a valid process handle and `buf` has `len` elements.
+        let ok = unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let slice = &buf[..(len as usize).min(buf.len())];
+        Some(PathBuf::from(OsString::from_wide(slice)))
+    }
+
+    fn enumerate_process_images() -> Vec<(u32, PathBuf)> {
+        let Some(snapshot) = KernelHandle::open_snapshot() else {
+            return Vec::new();
+        };
+        let self_pid = std::process::id();
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+        let mut buf = vec![0u16; 32768];
+        let mut results = Vec::new();
+        // SAFETY: `snapshot.0` is a valid snapshot handle and `entry.dw_size` is initialized.
+        let mut has_next = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+        while has_next {
+            let pid = entry.th32_process_id;
+            if pid != 0 && pid != self_pid {
+                if let Some(proc_handle) =
+                    KernelHandle::open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid)
+                {
+                    if let Some(path) = query_process_image_path(&proc_handle, &mut buf) {
+                        results.push((pid, path));
+                    }
+                }
+            }
+            // SAFETY: `snapshot.0` is a valid snapshot handle and `entry.dw_size` remains set.
+            has_next = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+        }
+        results
+    }
+
+    /// Terminates orphaned `kepik-daemon.exe` processes inside `target`, but only if
+    /// `kepik-desktop.exe` inside `target` is no longer running.
+    pub fn terminate_orphaned_target_daemons(target: &Path) {
+        let canonical_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let matches = |image: &Path, name: &str| {
+            image_matches_target_file(image, &canonical_target, name)
+                || image_matches_target_file(image, target, name)
+                || same_path(image, &canonical_target.join(name))
+        };
+        let processes = enumerate_process_images();
+        if processes
+            .iter()
+            .any(|(_, path)| matches(path, crate::NAMES[0]))
+        {
+            return;
+        }
+        let mut verify_buf = vec![0u16; 32768];
+        for (pid, path) in processes {
+            if matches(&path, crate::NAMES[1]) {
+                if let Some(proc_handle) = KernelHandle::open_process(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    pid,
+                ) {
+                    // Re-verify the image path on the live handle to eliminate PID-reuse races.
+                    if query_process_image_path(&proc_handle, &mut verify_buf)
+                        .is_some_and(|live_path| matches(&live_path, crate::NAMES[1]))
+                    {
+                        // SAFETY: `proc_handle.0` is opened with `PROCESS_TERMINATE` for a verified
+                        // orphaned target daemon after confirming desktop in `target` is not running.
+                        unsafe {
+                            let _ = TerminateProcess(proc_handle.0, 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -711,6 +891,8 @@ pub fn installed_location_from_registry() -> Option<PathBuf> {
 pub fn schedule_uninstaller_self_cleanup(_: &Path) {}
 #[cfg(not(windows))]
 pub fn schedule_staging_dir_cleanup(_: &Path) {}
+#[cfg(not(windows))]
+pub fn terminate_orphaned_target_daemons(_: &Path) {}
 
 pub fn location() -> io::Result<(PathBuf, PathBuf)> {
     let profile = std::env::var_os("USERPROFILE")
@@ -794,5 +976,46 @@ mod path_tests {
         );
         assert_eq!(remove_from_path(r"C:\Tools;D:\Bin", r"C:\Kepik"), None);
         assert_eq!(remove_from_path("", r"C:\Kepik"), None);
+    }
+
+    #[test]
+    fn image_matches_target_file_matches_exact_dir_and_rejects_other_dirs() {
+        let target = Path::new(r"C:\Users\Dysis\.local\bin");
+        assert!(image_matches_target_file(
+            Path::new(r"C:\Users\Dysis\.local\bin\kepik-daemon.exe"),
+            target,
+            "kepik-daemon.exe",
+        ));
+        assert!(image_matches_target_file(
+            Path::new(r"c:/users/dysis/.local/bin/Kepik-Daemon.EXE"),
+            Path::new(r"C:\Users\Dysis\.local\bin\"),
+            "kepik-daemon.exe",
+        ));
+        assert!(image_matches_target_file(
+            Path::new(r"\\?\C:\Users\Dysis\.local\bin\kepik-daemon.exe"),
+            target,
+            "kepik-daemon.exe",
+        ));
+        assert!(image_matches_target_file(
+            Path::new(r"C:\Users\Dysis\.local\bin\kepik-daemon.exe"),
+            Path::new(r"\\?\C:\Users\Dysis\.local\bin\"),
+            "kepik-daemon.exe",
+        ));
+
+        assert!(!image_matches_target_file(
+            Path::new(r"C:\Users\Dysis\kepik-bin\kepik-daemon.exe"),
+            target,
+            "kepik-daemon.exe",
+        ));
+        assert!(!image_matches_target_file(
+            Path::new(r"C:\Users\Dysis\.local\bin\kepik-desktop.exe"),
+            target,
+            "kepik-daemon.exe",
+        ));
+        assert!(!image_matches_target_file(
+            Path::new(r"C:\Users\Dysis\.local\bin\nested\kepik-daemon.exe"),
+            target,
+            "kepik-daemon.exe",
+        ));
     }
 }

@@ -12,7 +12,9 @@ fn main() -> io::Result<()> {
         .max_blocking_threads(16)
         .enable_all()
         .build()?;
-    runtime.block_on(async_main())
+    let result = runtime.block_on(async_main());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
 }
 
 async fn async_main() -> io::Result<()> {

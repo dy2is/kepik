@@ -401,3 +401,148 @@ fn uninstall_rejects_invalid_or_traversing_paths() {
     let err = uninstall(Path::new("relative/Kepik"), |_| {}).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidData);
 }
+
+#[test]
+fn apply_with_retry_stages_once_with_monotonic_progress_and_fires_grace_once() {
+    let f = Fixture::new();
+    f.apply(Mode::Install).unwrap();
+    fs::write(f.target.join(NAMES[0]), b"previous").unwrap();
+    fs::write(f.target.join(MARKER), "0.0.1").unwrap();
+    assert_eq!(f.inspect().unwrap(), Mode::Update);
+
+    let mut progress = Vec::new();
+    let grace_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut probe_calls = 0usize;
+    Package(&f.pins())
+        .apply_from_with_retry(
+            &f.source,
+            &f.target,
+            Mode::Update,
+            |p| progress.push(p),
+            &[],
+            RetryPlan {
+                wait: PublishWait {
+                    timeout: Duration::from_secs(2),
+                    poll_interval: Duration::from_millis(10),
+                    grace_period: Duration::from_millis(25),
+                    on_grace_elapsed: |dir: &Path| {
+                        assert_eq!(dir, f.target.as_path());
+                        grace_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    },
+                },
+                target_unlocked: |_: &Path| {
+                    probe_calls += 1;
+                    if grace_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Err(Error::new(ErrorKind::WouldBlock, "locked"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            },
+        )
+        .unwrap();
+
+    assert_eq!(grace_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(probe_calls >= 2);
+    assert_eq!(progress.first(), Some(&0.0));
+    assert_eq!(progress.last(), Some(&1.0));
+    assert!(progress.windows(2).all(|p| p[0] < p[1]));
+    assert_eq!(progress.iter().filter(|&&p| p == 0.0).count(), 1);
+    assert_eq!(
+        progress.iter().filter(|&&p| p < 0.8 - 1e-5).count(),
+        NAMES.len()
+    );
+    assert_eq!(
+        progress.iter().filter(|&&p| (p - 0.8).abs() < 1e-5).count(),
+        1
+    );
+    assert_eq!(f.inspect().unwrap(), Mode::Current);
+}
+
+#[test]
+fn apply_with_retry_returns_would_block_after_budget_without_restaging() {
+    let f = Fixture::new();
+    f.apply(Mode::Install).unwrap();
+    fs::write(f.target.join(NAMES[0]), b"previous").unwrap();
+    fs::write(f.target.join(MARKER), "0.0.1").unwrap();
+
+    let mut progress = Vec::new();
+    let mut grace_calls = 0usize;
+    let err = Package(&f.pins())
+        .apply_from_with_retry(
+            &f.source,
+            &f.target,
+            Mode::Update,
+            |p| progress.push(p),
+            &[],
+            RetryPlan {
+                wait: PublishWait {
+                    timeout: Duration::from_millis(60),
+                    poll_interval: Duration::from_millis(10),
+                    grace_period: Duration::from_millis(20),
+                    on_grace_elapsed: |_: &Path| grace_calls += 1,
+                },
+                target_unlocked: |_: &Path| Err(Error::new(ErrorKind::WouldBlock, "still locked")),
+            },
+        )
+        .unwrap_err();
+
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    assert_eq!(grace_calls, 1);
+    assert_eq!(progress.first(), Some(&0.0));
+    assert!(progress.windows(2).all(|p| p[0] < p[1]));
+    assert!(*progress.last().unwrap() < 1.0);
+    assert_eq!(progress.iter().filter(|&&p| p == 0.0).count(), 1);
+    assert_eq!(
+        progress.iter().filter(|&&p| p < 0.8 - 1e-5).count(),
+        NAMES.len()
+    );
+    assert_eq!(
+        progress.iter().filter(|&&p| (p - 0.8).abs() < 1e-5).count(),
+        1
+    );
+    assert_eq!(fs::read(f.target.join(NAMES[0])).unwrap(), b"previous");
+    let leftovers = fs::read_dir(&f.target)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with(".kepik-setup-"));
+    assert!(!leftovers);
+}
+
+#[test]
+fn apply_with_retry_waits_for_setup_lock_before_staging() {
+    let f = Fixture::new();
+    let guard = acquire_lock(&f.target).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        drop(guard);
+    });
+
+    let mut progress = Vec::new();
+    let mut grace_calls = 0usize;
+    Package(&f.pins())
+        .apply_from_with_retry(
+            &f.source,
+            &f.target,
+            Mode::Install,
+            |p| progress.push(p),
+            &[],
+            RetryPlan {
+                wait: PublishWait {
+                    timeout: Duration::from_secs(2),
+                    poll_interval: Duration::from_millis(10),
+                    grace_period: Duration::from_millis(10),
+                    on_grace_elapsed: |_: &Path| grace_calls += 1,
+                },
+                target_unlocked: target_files_unlocked,
+            },
+        )
+        .unwrap();
+    releaser.join().unwrap();
+
+    assert_eq!(grace_calls, 0);
+    assert_eq!(progress.first(), Some(&0.0));
+    assert_eq!(progress.last(), Some(&1.0));
+    assert!(progress.windows(2).all(|p| p[0] < p[1]));
+    assert_eq!(f.inspect().unwrap(), Mode::Current);
+}

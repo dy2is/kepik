@@ -1558,6 +1558,7 @@ pub struct McpStdioMount {
 
 impl Drop for McpStdioMount {
     fn drop(&mut self) {
+        let _ = self.child.start_kill();
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
@@ -1785,7 +1786,8 @@ impl McpStdioMount {
     }
 
     /// Close stdin, then wait for the child to exit. A child that ignores the
-    /// close is killed by `kill_on_drop` and reported as a close timeout.
+    /// close is killed by `start_kill()` / `kill_on_drop` and reported as a
+    /// close timeout.
     pub async fn close(mut self, limit: Duration) -> Result<(), McpError> {
         self.mount.shutdown().await?;
         match timeout(limit, self.child.wait()).await {
@@ -1793,6 +1795,7 @@ impl McpStdioMount {
             Ok(Err(error)) => Err(McpError::Io(error)),
             Err(_) => {
                 let _ = self.child.start_kill();
+                let _ = timeout(Duration::from_millis(100), self.child.wait()).await;
                 Err(McpError::CloseTimeout)
             }
         }

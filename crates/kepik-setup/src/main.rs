@@ -408,24 +408,21 @@ fn run(task: Task, target: &Path, mut progress: impl FnMut(f32)) -> Result<Event
             if install::inspect(target).map_err(Problem::from_io)? != Mode::Update {
                 return Err(Problem::Folder);
             }
-            // Allow up to 10s (40 x 250ms) for kepik-desktop and kepik-daemon to exit cleanly.
-            const MAX_RETRIES: usize = 40;
-            let mut applied = false;
-            for attempt in 0..=MAX_RETRIES {
-                match install::apply(&source, target, Mode::Update, &mut progress) {
-                    Ok(()) => {
-                        applied = true;
-                        break;
-                    }
-                    Err(err) if is_lock_error(&err) && attempt < MAX_RETRIES => {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    Err(err) => return Err(Problem::from_io(err)),
-                }
-            }
-            if !applied {
-                return Err(Problem::Locked);
-            }
+            // Stage once, then allow up to 10s (200ms poll) for kepik-desktop and
+            // kepik-daemon to exit cleanly, terminating orphaned target daemons after 3s.
+            install::apply_with_retry(
+                &source,
+                target,
+                Mode::Update,
+                progress,
+                install::PublishWait {
+                    timeout: std::time::Duration::from_secs(10),
+                    poll_interval: std::time::Duration::from_millis(200),
+                    grace_period: std::time::Duration::from_secs(3),
+                    on_grace_elapsed: native::terminate_orphaned_target_daemons,
+                },
+            )
+            .map_err(Problem::from_io)?;
             let _ = remember(target);
             let _ = native::register_path(target);
             let size_kb = install::installed_size_kb(target);

@@ -157,9 +157,11 @@ impl eframe::App for AppShell {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         if let Some(mut app) = self.0.take() {
             let mut updates = std::mem::take(&mut app.updates);
-            // Drop Desktop (and thus its Bridge) first so kepik-daemon.exe
-            // drains and exits cleanly before KepikSetup.exe launches.
+            // Drop Desktop (and thus its Bridge) and join any previously
+            // retired bridges so every kepik-daemon.exe drains and exits
+            // cleanly before KepikSetup.exe launches.
             drop(app);
+            Bridge::join_retired();
             updates.finish();
         }
     }

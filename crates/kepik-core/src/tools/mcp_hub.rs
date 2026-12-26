@@ -152,6 +152,13 @@ impl McpHub {
             || self.stdio.as_ref().is_some_and(|hub| hub.has_server(name))
     }
 
+    /// Shut down any mounted stdio MCP child processes cleanly.
+    pub async fn shutdown(&self) {
+        if let Some(stdio) = &self.stdio {
+            stdio.shutdown_all().await;
+        }
+    }
+
     /// The two compact anti-bloat meta-tool descriptors (`mcp_search`,
     /// `mcp_call`) for the union of configured names.
     pub fn tool_descriptors(&self) -> Vec<super::registry::ToolDescriptor> {
@@ -1050,5 +1057,30 @@ for line in sys.stdin:
 
         drop(hub);
         http_server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_stdio_children_within_bounded_time() {
+        let Some(mock) = test_support::mock() else {
+            return;
+        };
+        test_support::write_config(&mock, false);
+        let hub = McpHub::from_kepik_home(mock.home.path(), Some(&mock.sandbox)).expect("hub");
+        let output = hub.search(None, None).await.expect("search starts child");
+        assert!(output.catalog_complete, "{:?}", output.server_errors);
+        assert!(mock.pidfile.exists());
+
+        let started = std::time::Instant::now();
+        hub.shutdown().await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "McpHub::shutdown took too long: {:?}",
+            started.elapsed()
+        );
+
+        let second = std::time::Instant::now();
+        hub.shutdown().await;
+        assert!(second.elapsed() < std::time::Duration::from_millis(250));
+        assert!(hub.search(None, None).await.is_err());
     }
 }

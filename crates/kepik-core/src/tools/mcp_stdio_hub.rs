@@ -19,6 +19,7 @@ use super::redact::serve_untrusted_text;
 use super::sandbox::{NetworkMode, SandboxConfig};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -57,6 +58,7 @@ struct StdioServerEntry {
 pub struct StdioMcpHub {
     sandbox: Arc<SandboxConfig>,
     servers: BTreeMap<String, Arc<StdioServerEntry>>,
+    shut_down: AtomicBool,
 }
 
 impl std::fmt::Debug for StdioMcpHub {
@@ -97,6 +99,7 @@ impl StdioMcpHub {
         Self {
             sandbox: Arc::new(sandbox.clone()),
             servers,
+            shut_down: AtomicBool::new(false),
         }
     }
 
@@ -112,6 +115,32 @@ impl StdioMcpHub {
 
     pub fn has_server(&self, name: &str) -> bool {
         self.servers.contains_key(name)
+    }
+
+    /// Shut down all mounted stdio child processes with a short bounded
+    /// timeout per mount, falling back to `start_kill()` on timeout or drop.
+    pub async fn shutdown_all(&self) {
+        const PER_MOUNT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+        const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(250);
+        self.shut_down.store(true, Ordering::Release);
+        let mut closers = JoinSet::new();
+        for entry in self.servers.values().cloned() {
+            closers.spawn(async move {
+                let mount = {
+                    let Ok(mut state) =
+                        tokio::time::timeout(LOCK_ACQUIRE_TIMEOUT, entry.state.lock()).await
+                    else {
+                        return;
+                    };
+                    state.catalog = None;
+                    state.mount.take()
+                };
+                if let Some(mount) = mount {
+                    let _ = mount.close(PER_MOUNT_SHUTDOWN_TIMEOUT).await;
+                }
+            });
+        }
+        while closers.join_next().await.is_some() {}
     }
 
     /// The two compact anti-bloat meta-tool descriptors for this hub alone.
@@ -137,6 +166,9 @@ impl StdioMcpHub {
         query: Option<&str>,
         server_filter: Option<&str>,
     ) -> Result<McpSearchOutput, String> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err("MCP stdio hub is shut down".to_owned());
+        }
         let configured = self.server_names();
         let server_filter = server_filter.map(str::trim).filter(|s| !s.is_empty());
         let target_entries: Vec<Arc<StdioServerEntry>> = if let Some(filter) = server_filter {
@@ -352,6 +384,9 @@ impl StdioMcpHub {
         &self,
         entry: &Arc<StdioServerEntry>,
     ) -> Result<Arc<StdioCatalog>, String> {
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err("MCP stdio hub is shut down".to_owned());
+        }
         ensure_catalog_for(entry, &self.sandbox).await
     }
 }
@@ -1409,5 +1444,48 @@ for line in sys.stdin:
         kept_only.insert("kept".to_owned(), kept);
         let hub3 = StdioMcpHub::from_validated_preserving(kept_only, &sandbox_full, Some(&hub2));
         assert!(!Arc::ptr_eq(&hub2.servers["kept"], &hub3.servers["kept"]));
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_kills_unresponsive_stdio_child_and_is_idempotent() {
+        let Some(mock) = mock() else { return };
+        write_config(&mock, false);
+        let hub = StdioMcpHub::new(stdio_servers(&mock), &mock.sandbox);
+        let search = hub.search(None, None).await.expect("search starts child");
+        assert!(search.catalog_complete, "{:?}", search.server_errors);
+        assert!(mock.pidfile.exists());
+
+        #[cfg(target_os = "linux")]
+        let proc_path = {
+            let pid = hub.child_id("local").await.expect("live stdio child");
+            let path = format!("/proc/{pid}");
+            assert!(std::path::Path::new(&path).exists());
+            path
+        };
+
+        let started = std::time::Instant::now();
+        hub.shutdown_all().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "shutdown_all took too long: {:?}",
+            started.elapsed()
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::path::Path::new(&proc_path).exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "stdio child survived shutdown_all"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        let second = std::time::Instant::now();
+        hub.shutdown_all().await;
+        assert!(second.elapsed() < Duration::from_millis(250));
+        assert!(hub.search(None, None).await.is_err());
     }
 }
