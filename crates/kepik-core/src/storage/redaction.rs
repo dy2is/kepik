@@ -117,7 +117,7 @@ fn redact_high_entropy_tokens(text: &str) -> String {
     let mut out = token
         .replace_all(text, |captures: &regex::Captures<'_>| {
             let value = captures.get(0).expect("token capture").as_str();
-            if is_high_entropy_token(value) {
+            if !is_dotted_package_or_class(value) && is_high_entropy_token(value) {
                 PATTERN_MARKER.to_owned()
             } else {
                 value.to_owned()
@@ -128,13 +128,15 @@ fn redact_high_entropy_tokens(text: &str) -> String {
     // general charset to include it rewrote functional file paths (`output_path`
     // became `[redacted-by-kepik]` in the durable journal). Match the narrow
     // shape instead: a long run of pure base64, which cannot contain `.` or `-`
-    // and therefore cannot be a path with an extension or a kebab-case segment.
+    // and therefore cannot be a path with an extension or a kebab-case segment,
+    // while still exempting slash-separated filesystem paths without embedded
+    // high-entropy secret segments.
     static BASE64: OnceLock<Regex> = OnceLock::new();
     let base64 = BASE64.get_or_init(|| Regex::new(r"[A-Za-z0-9+/=]{40,}").unwrap());
     out = base64
         .replace_all(&out, |captures: &regex::Captures<'_>| {
             let value = captures.get(0).expect("base64 capture").as_str();
-            if is_high_entropy_token(value) {
+            if !is_slash_separated_path(value) && is_high_entropy_token(value) {
                 PATTERN_MARKER.to_owned()
             } else {
                 value.to_owned()
@@ -144,32 +146,138 @@ fn redact_high_entropy_tokens(text: &str) -> String {
     out
 }
 
-fn is_high_entropy_token(value: &str) -> bool {
-    if value.len() < 32 {
+fn is_lowercase_ident_segment(segment: &str) -> bool {
+    (2..=24).contains(&segment.len())
+        && segment
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase())
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn is_random_token_segment(segment: &str) -> bool {
+    // Android `/data/app/~~.../com.example.app-<16-byte-base64-nonce>==/`
+    // appends a <=24-char install nonce after `-` on the final package segment.
+    // Strip a lowercase package prefix before `-` so the package name does not
+    // push a 24-char install nonce past the 28-char cutoff, while still
+    // flagging a >=28-char random token after `-` or any token whose pre-dash
+    // part is itself mixed-case/random.
+    let candidate = match segment.split_once('-') {
+        Some((prefix, suffix)) if is_lowercase_ident_segment(prefix) => suffix,
+        _ => segment,
+    };
+    if candidate.len() < 28 {
         return false;
     }
-    // UUIDs and hex digests are identifiers. They are single-case; a credential
-    // needs mixed case plus digits to survive this gate.
+    has_mixed_case_and_digit(candidate) && shannon_entropy(candidate) >= 3.5
+}
+
+fn is_dotted_package_or_class(value: &str) -> bool {
+    let trimmed = value.trim_matches('.');
+    // Allow leading `<ident>=` from unquoted key/attribute assignments
+    // (e.g. `package=com.example.app.Widget44Provider`) while keeping trailing
+    // `==` install-nonce padding intact and rejecting `=` inside the value.
+    let core = trimmed
+        .split_once('=')
+        .filter(|&(lhs, rhs)| {
+            !rhs.is_empty() && !rhs.starts_with('=') && is_lowercase_ident_segment(lhs)
+        })
+        .map_or(trimmed, |(_, rhs)| rhs);
+    if core.starts_with("eyJ")
+        || core.contains('+')
+        || core.contains("..")
+        || core.trim_end_matches('=').contains('=')
+        || core.matches('.').count() < 2
+    {
+        return false;
+    }
+    let segments: Vec<&str> = core.split('.').collect();
+    if !segments
+        .first()
+        .copied()
+        .is_some_and(is_lowercase_ident_segment)
+    {
+        return false;
+    }
+    let ident_segments = segments
+        .iter()
+        .copied()
+        .filter(|segment| is_lowercase_ident_segment(segment))
+        .count();
+    ident_segments >= 2 && !segments.iter().copied().any(is_random_token_segment)
+}
+
+fn is_normal_path_segment(segment: &str) -> bool {
+    if !has_mixed_case_and_digit(segment) {
+        return true;
+    }
+    let len = segment.len();
+    let lower = segment.bytes().filter(u8::is_ascii_lowercase).count();
+    let upper = segment.bytes().filter(u8::is_ascii_uppercase).count();
+    let digits = segment.bytes().filter(u8::is_ascii_digit).count();
+    lower * 2 >= len && upper * 4 <= len && digits * 4 <= len
+}
+
+fn is_slash_separated_path(value: &str) -> bool {
+    if !value.contains('/') || value.contains('+') || value.contains('=') {
+        return false;
+    }
+    let segments: Vec<&str> = value
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    if segments.iter().copied().any(is_high_entropy_token) {
+        return false;
+    }
+    let normal_segments = segments
+        .iter()
+        .copied()
+        .filter(|segment| is_normal_path_segment(segment))
+        .count();
+    normal_segments * 2 >= segments.len()
+}
+
+fn has_mixed_case_and_digit(value: &str) -> bool {
     let has_lower = value.bytes().any(|byte| byte.is_ascii_lowercase());
     let has_upper = value.bytes().any(|byte| byte.is_ascii_uppercase());
     let has_digit = value.bytes().any(|byte| byte.is_ascii_digit());
-    if !(has_lower && has_upper && has_digit) {
-        return false;
+    has_lower && has_upper && has_digit
+}
+
+fn shannon_entropy(value: &str) -> f64 {
+    if value.is_empty() {
+        return 0.0;
     }
     let mut counts = [0usize; 256];
     for byte in value.bytes() {
         counts[byte as usize] += 1;
     }
     let len = value.len() as f64;
-    let entropy = counts
+    counts
         .iter()
         .filter(|count| **count != 0)
         .map(|count| {
             let probability = *count as f64 / len;
             -probability * probability.log2()
         })
-        .sum::<f64>();
-    entropy >= 3.5
+        .sum()
+}
+
+fn is_high_entropy_token(value: &str) -> bool {
+    if value.len() < 32 {
+        return false;
+    }
+    // UUIDs and hex digests are identifiers. They are single-case; a credential
+    // needs mixed case plus digits to survive this gate.
+    if !has_mixed_case_and_digit(value) {
+        return false;
+    }
+    shannon_entropy(value) >= 3.5
 }
 
 /// Fail-closed vendor-prefix detector. The structural rules above are precise;
@@ -612,6 +720,79 @@ mod tests {
         assert_eq!(
             redact_for_diagnostics("credential sk-abcdefghijklmnop1234"),
             format!("credential {LEGACY_TOOL_MARKER}")
+        );
+    }
+
+    #[test]
+    fn serving_preserves_android_packages_class_names_and_smali_paths() {
+        let benign_cases = [
+            r#"android:name="com.bubblesoft.android.bubbleupnp.Widget44Provider""#,
+            "package:/data/app/~~m9XPpL90ABF2J0WjKQMXPQ==/com.bubblesoft.android.bubbleupnp-AbCdEf123456==/base.apk",
+            "package:/data/app/~~m9XPpL90ABF2J0WjKQMXPQ==/com.bubblesoft.android.bubbleupnp-m9XPpL90ABF2J0WjKQMXPQ==/base.apk",
+            "reverted apk_dbg2/smali_classes2/AndroidUpnpService.smali",
+            "reverted apk_dbg2/smali/com/bubblesoft/android/bubbleupnp/AndroidUpnpService.smali",
+            "src/main/java/com/example/Widget44Provider",
+            "com.bubblesoft.android.bubbleupnp_4.6.7.1-3000933",
+            "com.bubblesoft.android.BubbleUPnP_4.6.7.1-3000933",
+        ];
+        for text in benign_cases {
+            assert_eq!(
+                redact_text_serving(text),
+                text,
+                "normal identifier/path must not be redacted: {text}"
+            );
+            assert!(
+                !contains_secret_pattern(text),
+                "normal identifier/path must not trip secret probe: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn serving_still_redacts_jwts_base64_secrets_and_embedded_secret_segments() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        assert!(!is_dotted_package_or_class(jwt));
+        assert_eq!(redact_text_serving(jwt), PATTERN_MARKER);
+        assert!(contains_secret_pattern(jwt));
+
+        let base64_with_slash_plus_pad =
+            ["AbCdEfGhIjKlMnOpQr", "/StUvWxYz0123456789", "+AbCdE="].concat();
+        assert!(!is_slash_separated_path(&base64_with_slash_plus_pad));
+        assert_eq!(
+            redact_text_serving(&base64_with_slash_plus_pad),
+            PATTERN_MARKER
+        );
+
+        let base64_with_plus_pad =
+            ["AbCdEfGhIjKlMnOpQr", "StUvWxYz0123456789", "+AbCdEf="].concat();
+        assert_eq!(redact_text_serving(&base64_with_plus_pad), PATTERN_MARKER);
+
+        let base64_with_slashes_only =
+            ["aB3dE5gH7jK9mN1p", "/Q3sT5vX7zA9cD1fG", "/hI2jK4lM6nO8pQ"].concat();
+        assert!(!is_slash_separated_path(&base64_with_slashes_only));
+        assert_eq!(
+            redact_text_serving(&base64_with_slashes_only),
+            PATTERN_MARKER
+        );
+
+        let synthetic_token = ["aB3dE5gH7jK9mN1p", "Q3sT5vX7zA9cD1fG"].concat();
+        let embedded_path = format!("foo/{synthetic_token}/bar");
+        assert!(!is_slash_separated_path(&embedded_path));
+        assert_eq!(
+            redact_text_serving(&embedded_path),
+            format!("foo/{PATTERN_MARKER}/bar")
+        );
+
+        let dotted_secret = format!("prefix.{synthetic_token}.suffix");
+        assert!(!is_dotted_package_or_class(&dotted_secret));
+        assert_eq!(redact_text_serving(&dotted_secret), PATTERN_MARKER);
+
+        let package_with_secret_suffix =
+            format!("com.bubblesoft.android.bubbleupnp-{synthetic_token}");
+        assert!(!is_dotted_package_or_class(&package_with_secret_suffix));
+        assert_eq!(
+            redact_text_serving(&package_with_secret_suffix),
+            PATTERN_MARKER
         );
     }
 }

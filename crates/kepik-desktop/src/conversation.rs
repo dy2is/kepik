@@ -83,6 +83,72 @@ fn error_notice(event: &Value) -> String {
     format!("{hint} ({code})")
 }
 
+const PROGRESS_LOOP_NOTICE: &str =
+    "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach.";
+const REPEATED_ERROR_NOTICE: &str =
+    "Kepik stopped after repeating the same error ({}). Fix the blocker or guide the next step.";
+
+fn budget_error_signature(event: &Value) -> Option<&str> {
+    event["error_signature"]
+        .as_str()
+        .or_else(|| event["budget"]["error_signature"].as_str())
+        .or_else(|| event["details"]["error_signature"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn budget_note(event: &Value, turn_error_signature: Option<&str>) -> String {
+    match event["axis"].as_str() {
+        Some("progress") => {
+            if let Some(sig) = budget_error_signature(event).or(turn_error_signature) {
+                tr(REPEATED_ERROR_NOTICE).replacen("{}", sig, 1)
+            } else {
+                tr(PROGRESS_LOOP_NOTICE).into()
+            }
+        }
+        axis => tr(kepik_types::turn_limit_label(axis)).into(),
+    }
+}
+
+/// Strip the internal `approval rule ... for family '<family>': ` prefix
+/// added by the approval broker/policy layer so approval cards display the
+/// human-readable action description without raw rule/family codes.
+fn clean_approval_description(mut raw: &str) -> &str {
+    loop {
+        let trimmed = raw.trim();
+        let Some(after_prefix) = trimmed.strip_prefix("approval rule ") else {
+            return trimmed;
+        };
+        let marker = ["for family '", "family rule for '"]
+            .into_iter()
+            .filter_map(|needle| after_prefix.find(needle).map(|idx| (idx, needle.len())))
+            .min_by_key(|(idx, _)| *idx);
+        let Some((idx, len)) = marker else {
+            return trimmed;
+        };
+        if after_prefix[..idx].contains([':', '\n', '\r']) {
+            return trimmed;
+        }
+        let after_family = &after_prefix[idx + len..];
+        let Some(close_quote) = after_family.find('\'') else {
+            return trimmed;
+        };
+        if close_quote == 0 || after_family[..close_quote].contains(['\n', '\r']) {
+            return trimmed;
+        }
+        let after_quote = &after_family[close_quote + 1..];
+        let Some(inner) = after_quote
+            .strip_prefix("): ")
+            .or_else(|| after_quote.strip_prefix(": "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return trimmed;
+        };
+        raw = inner;
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Branch {
     pub turn: String,
@@ -161,6 +227,13 @@ impl PendingApproval {
             .to_owned();
         let description = v["description"]
             .as_str()
+            .map(|s| {
+                if kind == "ask" {
+                    s
+                } else {
+                    clean_approval_description(s)
+                }
+            })
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Action")
             .to_owned();
@@ -294,6 +367,7 @@ pub struct Conversation {
     /// only on this turn: the daemon refuses every older target.
     latest_closed_turn: Option<String>,
     resumable: bool,
+    budget_error_signature: Option<String>,
     turn_starts: Vec<(String, usize)>,
     message_rows: HashMap<u64, usize>,
     reveal: Option<render::Reveal>,
@@ -1205,6 +1279,7 @@ impl Conversation {
                     });
                 self.turn = turn.map(str::to_owned);
                 self.resumable = false;
+                self.budget_error_signature = None;
                 self.failed_end = false;
                 self.turn_start = self.rows.len();
                 // Keep anonymous boundaries too, so no search can land in a
@@ -1271,6 +1346,7 @@ impl Conversation {
                     }
                     self.latest_closed_turn = self.turn.clone().filter(|turn| !turn.is_empty());
                 }
+                let budget_sig = self.budget_error_signature.take();
                 self.running = false;
                 self.ended = true;
                 self.finish_pending();
@@ -1288,10 +1364,9 @@ impl Conversation {
                         "interrupted" | "cancelled" => {
                             self.rows.push(Row::Note(tr("Stopped").into()))
                         }
-                        "budget" => {
-                            let label = kepik_types::turn_limit_label(event["axis"].as_str());
-                            self.rows.push(Row::Note(tr(label).into()))
-                        }
+                        "budget" => self
+                            .rows
+                            .push(Row::Note(budget_note(event, budget_sig.as_deref()))),
                         "unverified" => self.rows.push(Row::Note(tr("Kepik could not verify the reported result. Check it before relying on it.").into())),
                         _ if matches!(self.rows[self.turn_start..].last(), Some(Row::Error { .. })) => {}
                         "" => self
@@ -1436,6 +1511,11 @@ impl Conversation {
             "subagent_progress" => self.progress(event),
             "subagent_spawn" | "subagent_finish" | "subagent_terminal" => {
                 self.activity(event, true)
+            }
+            "budget" if matches!(event["axis"].as_str(), None | Some("progress")) => {
+                if let Some(sig) = budget_error_signature(event) {
+                    self.budget_error_signature = Some(sig.to_owned());
+                }
             }
             "note" if !text.is_empty() => self.rows.push(Row::Note(tr(text).into())),
             _ => {}

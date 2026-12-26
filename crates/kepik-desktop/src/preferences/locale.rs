@@ -624,6 +624,8 @@ pub(crate) fn french(label: &str) -> &str {
         "Turn time limit reached" => "Durée maximale du tour atteinte",
         "Token limit reached" => "Limite de jetons atteinte",
         "Paused after repeated steps without new evidence" => "Pause après plusieurs étapes sans nouvel élément vérifiable",
+        "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach." => "Kepik s'est arrêté pour éviter de tourner en rond sans progrès. Précisez la suite ou changez d'approche.",
+        "Kepik stopped after repeating the same error ({}). Fix the blocker or guide the next step." => "Kepik s'est arrêté après avoir répété la même erreur ({}). Corrigez le blocage ou indiquez la suite.",
         "Turn limit reached" => "Limite du tour atteinte",
         "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time." => "Le fournisseur a mis trop de temps à répondre (HTTP 524). Kepik réessaie automatiquement. Cliquez sur « Arrêter » pour annuler.",
         "Untitled conversation" => "Conversation sans titre",
@@ -910,6 +912,8 @@ mod tests {
             "Turn time limit reached",
             "Token limit reached",
             "Paused after repeated steps without new evidence",
+            "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach.",
+            "Kepik stopped after repeating the same error ({}). Fix the blocker or guide the next step.",
             "model request",
             "model requests",
             "No text reply was recorded.",
@@ -964,6 +968,20 @@ mod tests {
         assert_eq!(french("Code"), "Code");
         assert_eq!(french("web"), "web");
         assert_eq!(french("Zoom"), "Zoom");
+        for label in [
+            "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach.",
+            "Kepik stopped after repeating the same error ({}). Fix the blocker or guide the next step.",
+        ] {
+            let translated = french(label);
+            assert!(
+                !translated.contains('—'),
+                "em-dash not allowed in French loop notice: {translated:?}"
+            );
+        }
+        assert!(french(
+            "Kepik stopped after repeating the same error ({}). Fix the blocker or guide the next step."
+        )
+        .contains("{}"));
     }
 
     #[test]

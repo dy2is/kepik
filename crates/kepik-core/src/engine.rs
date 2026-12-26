@@ -1466,6 +1466,7 @@ impl Engine {
             steering,
             true,
         )
+        .map(|engine| engine.with_local_endpoint(is_loopback_base_url(base_url)))
     }
 
     /// Daemon-owned spine decision: the product config resolves
@@ -1489,6 +1490,7 @@ impl Engine {
             SteeringQueue::default(),
             use_spine,
         )
+        .map(|engine| engine.with_local_endpoint(is_loopback_base_url(base_url)))
     }
 
     /// Provider-explicit variant of [`Self::new_with_workspace_spine`].
@@ -1773,6 +1775,7 @@ impl Engine {
             steering,
             use_spine,
         )
+        .map(|engine| engine.with_local_endpoint(is_loopback_base_url(base_url)))
     }
 
     /// Build the selected provider exactly once after validating the journal.
@@ -2090,6 +2093,16 @@ impl Engine {
         // taught the model to re-observe forever.
         if let (Some(window), Some(spine)) = (self.context_window, &self.context_spine) {
             spine.set_catalog_window(window);
+        }
+        self
+    }
+
+    /// Mark whether this engine targets a local loopback provider endpoint
+    /// (`127.0.0.1`, `localhost`, `[::1]`), capping unpinned default economic
+    /// targets at `65,536` tokens so local GPUs stay responsive.
+    pub fn with_local_endpoint(self, is_local: bool) -> Self {
+        if let Some(spine) = &self.context_spine {
+            spine.set_local_endpoint(is_local);
         }
         self
     }
@@ -3178,6 +3191,20 @@ impl Engine {
                     serde_json::json!({
                         "steps": iteration,
                         "steps_without_progress": IDLE_STALL_STEPS,
+                    }),
+                    requests,
+                    receipts,
+                    &mut emit,
+                );
+            }
+            if let Some((sig, count)) = no_progress.repeated_error_stall() {
+                return self.stop_for_budget(
+                    turn_id,
+                    "progress",
+                    serde_json::json!({
+                        "steps": iteration,
+                        "error_signature": sig,
+                        "error_repeats": count,
                     }),
                     requests,
                     receipts,
@@ -5521,10 +5548,12 @@ impl Engine {
         self.journal.emit("budget", payload)?;
         // H1 observation: the terminal is decided; Closing precedes turn_end.
         self.observe_phase(emit, TurnPhase::Closing, receipts)?;
-        self.journal.emit(
-            "turn_end",
-            serde_json::json!({"reason": "budget", "axis": axis, "turn_id": turn_id}),
-        )?;
+        let mut turn_end =
+            serde_json::json!({"reason": "budget", "axis": axis, "turn_id": turn_id});
+        if let Some(sig) = extra.get("error_signature").and_then(Value::as_str) {
+            turn_end["error_signature"] = Value::String(sig.to_owned());
+        }
+        self.journal.emit("turn_end", turn_end)?;
         emit(EngineEvent::TurnEnded {
             reason: "budget".into(),
             axis: Some(axis),
@@ -5713,6 +5742,23 @@ impl Engine {
         self.observe_phase(emit, TurnPhase::Failed, receipts)?;
         Err(error)
     }
+}
+
+/// Return true when `base_url` points to a local loopback endpoint
+/// (`127.0.0.1`, `localhost`, `[::1]`, or any loopback IP address).
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "[::1]" || host == "::1" {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -6312,5 +6358,148 @@ mod effects_scope_advertisement_tests {
             assert!(decision.is_unverified(), "{sid}: {decision:?}");
             assert_eq!(decision.reasons(), &["missing_check_receipt".to_owned()]);
         }
+    }
+
+    #[test]
+    fn is_loopback_base_url_detects_local_endpoints_only() {
+        assert!(super::is_loopback_base_url("http://127.0.0.1:11434/v1"));
+        assert!(super::is_loopback_base_url("http://localhost:1234/v1"));
+        assert!(super::is_loopback_base_url("http://LOCALHOST:8000"));
+        assert!(super::is_loopback_base_url("http://[::1]:11434/v1"));
+        assert!(!super::is_loopback_base_url("https://api.anthropic.com"));
+        assert!(!super::is_loopback_base_url("https://api.openai.com/v1"));
+        assert!(!super::is_loopback_base_url("http://localhost.example.com"));
+        assert!(!super::is_loopback_base_url("not-a-url"));
+    }
+
+    #[tokio::test]
+    async fn repeated_error_stall_terminates_cleanly_with_budget_progress_and_signature() {
+        use super::tests::{Response, ScriptedProvider};
+        use super::{Engine, EngineEvent};
+        use crate::journal::Journal;
+        use crate::provider::{ProviderClient, ProviderProtocol, ToolCall};
+        use crate::tools::{FsTool, ToolCallEnvelope, ToolHost, ToolResult, ToolStatus};
+        use serde_json::json;
+        use std::pin::Pin;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tempfile::tempdir;
+
+        struct MaskedAdbFailureHost {
+            dispatches: Arc<AtomicUsize>,
+        }
+        impl ToolHost for MaskedAdbFailureHost {
+            fn execute<'a>(
+                &'a self,
+                call: &'a ToolCall,
+            ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+                self.dispatches.fetch_add(1, Ordering::SeqCst);
+                let envelope = ToolCallEnvelope::from_provider(call, "");
+                let mut result = ToolResult::new(
+                    &envelope,
+                    ToolStatus::Succeeded,
+                    true,
+                    "Performing Streamed Install\nadb: failed to install app.apk: Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]".into(),
+                );
+                result.meta = json!({"exit_code": 0});
+                Box::pin(async move { result })
+            }
+        }
+
+        let commands = [
+            "Write-Host 'try 1'; adb install -r app.apk 2>&1 | Out-String",
+            "adb install -r -d app.apk 2>&1 | Out-String",
+            "adb install -t -r app.apk 2>&1 | Out-String",
+            "adb -s emulator-5554 install -g app.apk 2>&1 | Out-String",
+            "cmd /c adb install --bypass-low-target-sdk-block app.apk 2>&1 | Out-String",
+            "adb install --instant app.apk 2>&1 | Out-String",
+            "adb install --abi arm64-v8a app.apk 2>&1 | Out-String",
+        ];
+        let replies: Vec<Response> = commands
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| {
+                let args = json!({"cmd": cmd}).to_string();
+                let call = json!({
+                    "index": 0,
+                    "id": format!("exec-{i}"),
+                    "function": {"name": "exec", "arguments": args},
+                });
+                let body = format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices": [{"delta": {"tool_calls": [call]}}]}),
+                    json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+                );
+                Response::sse(body)
+            })
+            .collect();
+
+        let provider = ScriptedProvider::start(replies).await;
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Journal::new(home.path(), "s-err-stall").unwrap();
+        let fs = FsTool::new(workspace.path()).unwrap();
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let mut engine = Engine::with_parts(
+            journal,
+            fs,
+            ProviderClient::with_protocol(provider.url(), "test-key", ProviderProtocol::OpenAi),
+            Box::new(MaskedAdbFailureHost {
+                dispatches: Arc::clone(&dispatches),
+            }),
+            "fixture-model",
+        );
+
+        let mut events = Vec::new();
+        engine
+            .chat_events("Install the APK onto the device.", |event| {
+                events.push(event)
+            })
+            .await
+            .expect("repeated-error stall terminates cleanly as budget stop");
+
+        drop(provider);
+        assert_eq!(
+            dispatches.load(Ordering::SeqCst),
+            5,
+            "turn must stop after 5 error batches before billing request 6"
+        );
+
+        let rows = Journal::new(home.path(), "s-err-stall")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let provider_requests = rows
+            .iter()
+            .filter(|row| row.kind() == Some("provider_request"))
+            .count();
+        assert_eq!(provider_requests, 5);
+        let budget = rows
+            .iter()
+            .find(|row| row.kind() == Some("budget"))
+            .expect("budget row must be journaled");
+        assert_eq!(budget.get("axis"), Some(&json!("progress")));
+        assert_eq!(budget.get("requests"), Some(&json!(5)));
+        assert_eq!(
+            budget.get("error_signature"),
+            Some(&json!("INSTALL_FAILED_USER_RESTRICTED"))
+        );
+        assert_eq!(budget.get("error_repeats"), Some(&json!(5)));
+        assert_eq!(budget.get("stopped_before_billing"), Some(&json!(true)));
+
+        let turn_end = rows.last().expect("turn_end row");
+        assert_eq!(turn_end.kind(), Some("turn_end"));
+        assert_eq!(turn_end.get("reason"), Some(&json!("budget")));
+        assert_eq!(turn_end.get("axis"), Some(&json!("progress")));
+
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                EngineEvent::TurnEnded { reason, axis: Some("progress") } if reason == "budget"
+            )),
+            "EngineEvent::TurnEnded must report reason=budget, axis=progress"
+        );
     }
 }

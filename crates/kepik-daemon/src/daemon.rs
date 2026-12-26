@@ -5652,6 +5652,7 @@ impl Daemon {
                 .or_else(|| self.model_catalog.cached_context_window(&endpoint, &model))
                 .or_else(|| kepik_core::context_budget::known_model_context_window(&model)),
         )
+        .with_local_endpoint(kepik_core::engine::is_loopback_base_url(&endpoint.base_url))
         // B4(b1): the same resolved subagent gate on every engine branch.
         .with_session_tools(self.config.session_tools && !text_only && !deepthink_controller_active)
         .with_subagents(self.config.subagents && !text_only)

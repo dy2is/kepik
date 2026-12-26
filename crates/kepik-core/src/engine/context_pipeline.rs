@@ -1211,8 +1211,10 @@ const DEFAULT_TARGET_INPUT_TOKENS: usize = 65_536;
 pub(crate) fn default_target_for_window(window: usize) -> usize {
     if window <= 131_072 {
         DEFAULT_TARGET_INPUT_TOKENS
+    } else if window <= 262_144 {
+        (window / 2).clamp(DEFAULT_TARGET_INPUT_TOKENS, 131_072)
     } else {
-        (window / 4).clamp(DEFAULT_TARGET_INPUT_TOKENS, 262_144)
+        ((window as u128) * 2 / 5).clamp(131_072, 262_144) as usize
     }
 }
 
@@ -1265,6 +1267,10 @@ struct PipelineState {
     /// `KEPIK_CONTEXT_TARGET_INPUT_TOKENS` env override or an explicit setter;
     /// large catalog windows only scale the unpinned default target.
     target_from_env: bool,
+    /// True when the active provider targets a local loopback endpoint
+    /// (Ollama, LM Studio, local vLLM, etc.). Unpinned default targets cap at
+    /// [`DEFAULT_TARGET_INPUT_TOKENS`] so local GPUs stay responsive.
+    local_endpoint: bool,
     /// Live session `FileSlate` shared with tool execution so assembly can
     /// populate `KnownState.slate` and immediately evict cleared `call_id`s.
     file_slate: Option<std::sync::Arc<std::sync::Mutex<crate::memory::file_slate::FileSlate>>>,
@@ -1278,6 +1284,18 @@ struct PipelineState {
     fail_assembly: bool,
     #[cfg(test)]
     rehearse_episode_write: bool,
+}
+
+impl PipelineState {
+    fn recompute_default_target(&mut self) {
+        if !self.target_from_env && self.target_input_tokens.is_some() {
+            let mut target = default_target_for_window(self.window.min(usize::MAX as u64) as usize);
+            if self.local_endpoint {
+                target = target.min(DEFAULT_TARGET_INPUT_TOKENS);
+            }
+            self.target_input_tokens = Some(target as u64);
+        }
+    }
 }
 
 /// The context spine pipeline: durable history → memory-context assembly →
@@ -1386,6 +1404,7 @@ impl ContextPipeline {
                 window_from_env,
                 target_input_tokens,
                 target_from_env,
+                local_endpoint: false,
                 file_slate: None,
                 turn_budget: None,
                 assemble_calls: 0,
@@ -1619,11 +1638,18 @@ impl ContextPipeline {
             if !guard.window_from_env {
                 guard.window = window.max(2048);
             }
-            if !guard.target_from_env && guard.target_input_tokens.is_some() {
-                guard.target_input_tokens = Some(default_target_for_window(
-                    guard.window.min(usize::MAX as u64) as usize,
-                ) as u64);
-            }
+            guard.recompute_default_target();
+        }
+    }
+
+    /// Mark whether the active provider targets a local loopback endpoint
+    /// (`127.0.0.1`, `localhost`, `[::1]`). Unpinned default targets cap at
+    /// `65,536` tokens on local endpoints to keep local GPUs fast and light on
+    /// VRAM while preserving full scaling for hosted cloud endpoints.
+    pub fn set_local_endpoint(&self, is_local: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.local_endpoint = is_local;
+            guard.recompute_default_target();
         }
     }
 
@@ -2534,9 +2560,10 @@ mod scratch_writer_tests {
     fn default_target_scales_with_large_catalog_window_unless_env_pinned() {
         assert_eq!(default_target_for_window(32_768), 65_536);
         assert_eq!(default_target_for_window(131_072), 65_536);
-        assert_eq!(default_target_for_window(200_000), 65_536);
-        assert_eq!(default_target_for_window(400_000), 100_000);
-        assert_eq!(default_target_for_window(1_000_000), 250_000);
+        assert_eq!(default_target_for_window(200_000), 100_000);
+        assert_eq!(default_target_for_window(262_144), 131_072);
+        assert_eq!(default_target_for_window(400_000), 160_000);
+        assert_eq!(default_target_for_window(1_000_000), 262_144);
         assert_eq!(default_target_for_window(1_048_576), 262_144);
         assert_eq!(default_target_for_window(2_000_000), 262_144);
 
@@ -2582,9 +2609,23 @@ mod scratch_writer_tests {
             guard.window_from_env = false;
             guard.target_input_tokens = Some(DEFAULT_TARGET_INPUT_TOKENS as u64);
             guard.target_from_env = false;
+            guard.local_endpoint = false;
         }
 
-        spine.set_catalog_window(1_048_576);
+        // Smooth per-model scaling across 200k, 400k, and 1M windows.
+        spine.set_catalog_window(200_000);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(100_000),
+            "200k catalog window scales default target to 100,000"
+        );
+        spine.set_catalog_window(400_000);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(160_000),
+            "400k catalog window scales default target to 160,000"
+        );
+        spine.set_catalog_window(1_000_000);
         assert_eq!(
             spine.state.lock().unwrap().target_input_tokens,
             Some(262_144),
@@ -2607,6 +2648,26 @@ mod scratch_writer_tests {
             .unwrap();
         assert_eq!(scaled.stats.pressure.economic_target, Some(262_144));
 
+        // Local loopback endpoint caps unpinned default target at 65,536 even for 1M windows.
+        spine.set_local_endpoint(true);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(65_536),
+            "local endpoint must cap 1M default target to 65,536"
+        );
+        spine.set_catalog_window(1_048_576);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(65_536),
+            "subsequent catalog update on local endpoint must keep 65,536 cap"
+        );
+        spine.set_local_endpoint(false);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(262_144),
+            "clearing local_endpoint restores scaled 262,144 target"
+        );
+
         // Windows <= 131,072 stay at 65,536.
         spine.set_catalog_window(131_072);
         assert_eq!(
@@ -2614,7 +2675,16 @@ mod scratch_writer_tests {
             Some(65_536)
         );
 
-        // Explicit pin (env or setter) resists catalog window scaling.
+        // Explicit pin (env or setter) resists both catalog window scaling and local cap.
+        spine.set_target_input_tokens(Some(180_000));
+        spine.set_local_endpoint(true);
+        spine.set_catalog_window(1_048_576);
+        assert_eq!(
+            spine.state.lock().unwrap().target_input_tokens,
+            Some(180_000),
+            "pinned target must resist local endpoint cap and catalog scaling"
+        );
+        spine.set_local_endpoint(false);
         spine.set_target_input_tokens(Some(65_536));
         spine.set_catalog_window(1_048_576);
         assert_eq!(
@@ -2639,8 +2709,9 @@ mod scratch_writer_tests {
             .unwrap();
         assert_eq!(pinned.stats.pressure.economic_target, Some(65_536));
 
-        // Explicit disable (`0` -> None) stays disabled across catalog updates.
+        // Explicit disable (`0` -> None) stays disabled across local & catalog updates.
         spine.set_target_input_tokens(None);
+        spine.set_local_endpoint(true);
         spine.set_catalog_window(1_048_576);
         assert_eq!(spine.state.lock().unwrap().target_input_tokens, None);
     }

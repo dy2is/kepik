@@ -1511,6 +1511,59 @@ fn bounded_excerpt_with_limit(
     excerpt
 }
 
+fn next_ascii_token(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(|ch: char| ch.is_ascii_whitespace()) {
+        Some(index) => Some((&trimmed[..index], &trimmed[index..])),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn strip_matching_quotes(text: &str) -> Option<&str> {
+    for quote in ['"', '\''] {
+        if let Some(inner) = text
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+            .filter(|inner| !inner.contains(quote))
+        {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+fn is_benign_adb_shell_command(mut rest: &str) -> bool {
+    while let Some((word, after)) = next_ascii_token(rest) {
+        rest = after;
+        match word {
+            "-s" | "-t" | "-H" | "-P" => {
+                let Some((_, after_arg)) = next_ascii_token(rest) else {
+                    return false;
+                };
+                rest = after_arg;
+            }
+            "-d" | "-e" => {}
+            "shell" => {
+                let remote = rest.trim();
+                if remote.is_empty() {
+                    return false;
+                }
+                let unwrapped = strip_matching_quotes(remote).unwrap_or(remote);
+                let Some((first, _)) = next_ascii_token(unwrapped) else {
+                    return false;
+                };
+                let first = strip_matching_quotes(first).unwrap_or(first);
+                return matches!(first, "pidof" | "pgrep");
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn is_benign_exit_command(command: &str) -> bool {
     // The first word cannot explain the exit status of a script, redirect
     // or pipeline. Prefer an unclassified exit to a false no-match verdict.
@@ -1519,13 +1572,16 @@ fn is_benign_exit_command(command: &str) -> bool {
     ]) {
         return false;
     }
-    let mut words = command.split_ascii_whitespace();
-    match words.next() {
-        Some("grep" | "rg") => true,
-        Some("git") => matches!(words.next(), Some("diff" | "grep")),
+    let Some((first, rest)) = next_ascii_token(command) else {
+        return false;
+    };
+    match first {
+        "grep" | "rg" | "pidof" | "pgrep" => true,
+        "git" => matches!(next_ascii_token(rest), Some(("diff" | "grep", _))),
+        "adb" | "adb.exe" => is_benign_adb_shell_command(rest),
         // PowerShell aliases (notably diff) have different semantics. Unix
         // find returns zero for no matches and nonzero for actual errors.
-        Some("diff" | "test" | "[") => cfg!(unix),
+        "diff" | "test" | "[" => cfg!(unix),
         _ => false,
     }
 }
@@ -1814,6 +1870,89 @@ mod tests {
         }
         assert!(!is_benign_exit_command("find missing"));
         assert!(!is_benign_exit_command("./scripts/test x"));
+    }
+
+    #[cfg(any(unix, windows))]
+    fn exit_status_with_code(code: u8) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(i32::from(code) << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(u32::from(code))
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn pidof_pgrep_and_adb_shell_exit_one_classify_as_benign_observation() {
+        for command in [
+            "pidof com.example.app",
+            "pidof -s com.example.app",
+            "pgrep -f com.example.app",
+            r#"adb shell "pidof com.example.app""#,
+            "adb shell 'pgrep -f com.example.app'",
+            "adb shell pidof com.example.app",
+            "adb shell pgrep com.example.app",
+            r#"adb -s emulator-5554 shell "pidof com.example.app""#,
+            "adb -s 192.168.1.10:5555 shell pgrep -f com.example.app",
+            r#"adb.exe -s emulator-5554 shell "pidof com.example.app""#,
+        ] {
+            let outcome = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(1))),
+                command,
+                "",
+                &[],
+            );
+            assert!(outcome.benign_exit, "{command}");
+            assert_eq!(outcome.classify_status(), "benign_no_match", "{command}");
+
+            // Exit code >= 2 must remain a failure.
+            let exit_two = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(2))),
+                command,
+                "",
+                &[],
+            );
+            assert!(!exit_two.benign_exit, "exit 2: {command}");
+            assert_eq!(exit_two.classify_status(), "failed", "exit 2: {command}");
+
+            // Non-empty stderr must remain a failure.
+            let with_stderr = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(1))),
+                command,
+                "error: device offline",
+                &[],
+            );
+            assert!(!with_stderr.benign_exit, "stderr: {command}");
+            assert_eq!(with_stderr.classify_status(), "failed", "stderr: {command}");
+        }
+
+        // Compound, mutating, or malformed commands must never classify as benign.
+        for command in [
+            "pidof foo && rm bar",
+            "pidof foo; rm bar",
+            "pgrep foo | xargs kill",
+            r#"adb shell "pidof foo && rm bar""#,
+            r#"adb shell "pidof foo; am force-stop com.example.app""#,
+            r#"adb shell "am force-stop com.example.app""#,
+            "adb shell",
+            "adb -s shell pidof com.example.app",
+            r#"adb shell "pidof com.example.app"#,
+            "pkill com.example.app",
+        ] {
+            let outcome = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(1))),
+                command,
+                "",
+                &[],
+            );
+            assert!(!outcome.benign_exit, "non-benign: {command}");
+            assert_eq!(outcome.classify_status(), "failed", "non-benign: {command}");
+        }
     }
 
     #[cfg(unix)]

@@ -29,6 +29,252 @@ pub(crate) const NEAR_TOLERANCE: u32 = 5;
 /// a file it edited. A command can legitimately be repeated after an edit.
 const EFFECTFUL: &[&str] = &["write", "edit", "exec", "py", "proc"];
 
+struct ErrorSignatureRule {
+    regex: regex::Regex,
+    capture_group: usize,
+    high_confidence: bool,
+}
+
+fn error_signature_rules() -> &'static [ErrorSignatureRule] {
+    static RULES: std::sync::OnceLock<Vec<ErrorSignatureRule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        let specs: &[(&str, usize, bool)] = &[
+            // Priority 1: Android / ADB error codes.
+            (r"INSTALL_FAILED_[A-Z0-9_]+", 0, true),
+            (r"INSTALL_PARSE_FAILED_[A-Z0-9_]+", 0, true),
+            (r"DELETE_FAILED_[A-Z0-9_]+", 0, true),
+            (r"Failure \[([A-Z0-9_]+)", 1, true),
+            // Priority 2: Specific hard runtime / OS / build error classes.
+            (r"Resources\$NotFoundException", 0, true),
+            (
+                r#"ModuleNotFoundError: (?:No module named )?[A-Za-z0-9_.'"]+"#,
+                0,
+                true,
+            ),
+            (r#"No module named [A-Za-z0-9_.'"]+"#, 0, false),
+            (r"CommandNotFoundException", 0, false),
+            (r"Permission denied", 0, true),
+            (r"No such file or directory", 0, true),
+            (r"Directory not empty", 0, true),
+            (r"error\[E\d{4}\]", 0, false),
+            (r"mv: bad", 0, true),
+        ];
+        specs
+            .iter()
+            .map(
+                |&(pattern, capture_group, high_confidence)| ErrorSignatureRule {
+                    regex: regex::Regex::new(pattern).expect("exec error signature regex"),
+                    capture_group,
+                    high_confidence,
+                },
+            )
+            .collect()
+    })
+}
+
+/// Extract a normalized, high-signal recurring failure signature from an `exec`
+/// result body, even when a wrapper (such as PowerShell `2>&1 | Out-String`)
+/// masks `exit_code == Some(0)`. Lower-confidence patterns require a non-zero
+/// or absent exit code.
+pub(crate) fn extract_exec_error_signature(text: &str, exit_code: Option<i64>) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let non_zero = exit_code != Some(0);
+    for rule in error_signature_rules() {
+        if !non_zero && !rule.high_confidence {
+            continue;
+        }
+        if let Some(caps) = rule.regex.captures(text) {
+            if let Some(matched) = caps.get(rule.capture_group) {
+                let sig = matched.as_str().trim();
+                if !sig.is_empty() {
+                    return Some(sig.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Split a shell command into pipeline/chain segments outside single and
+/// double quotes.
+fn split_shell_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = command.as_bytes();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let sep_len = match b {
+                b';' | b'\n' => 1,
+                b'|' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => 2,
+                _ => 0,
+            };
+            if sep_len > 0 {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                i += sep_len;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = command[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
+/// Return true if a shell segment contains an unquoted file output redirection
+/// (ignoring benign stderr-to-stdout / null redirects like `2>&1` or `2>$null`).
+fn segment_has_output_redirect(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'>' && !in_single && !in_double {
+            let rest = segment[i + 1..].trim_start();
+            let is_stderr_benign = i > 0
+                && bytes[i - 1] == b'2'
+                && (rest.starts_with("&1")
+                    || rest.starts_with("/dev/null")
+                    || rest.to_ascii_lowercase().starts_with("$null"));
+            if !is_stderr_benign {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when `command` is purely a read-only source search/inspection command
+/// (e.g. `Select-String`, `Get-Content`, `rg`, `grep`, `cat`, `git grep`),
+/// optionally chained with `cd`/`Set-Location` or stdout filters. Used to avoid
+/// false positives when a clean (`exit_code == 0`) source read prints error
+/// strings from source code.
+fn is_pure_source_read_command(command: &str) -> bool {
+    let segments = split_shell_segments(command);
+    if segments.is_empty() {
+        return false;
+    }
+    let mut has_reader = false;
+    for segment in segments {
+        if segment_has_output_redirect(segment) {
+            return false;
+        }
+        let mut tokens = segment.split_whitespace();
+        let mut head = None;
+        for token in tokens.by_ref() {
+            let trimmed = token.trim_matches(['(', ')', '"', '\'']);
+            if trimmed.is_empty() || trimmed == "&" {
+                continue;
+            }
+            if !trimmed.starts_with('-') && trimmed.contains('=') {
+                continue;
+            }
+            head = Some(trimmed);
+            break;
+        }
+        let Some(head) = head else {
+            return false;
+        };
+        let basename = head
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(head)
+            .to_ascii_lowercase();
+        let cmd = basename.strip_suffix(".exe").unwrap_or(&basename);
+        if cmd == "git" {
+            let sub = tokens
+                .next()
+                .map(|t| t.trim_matches(['"', '\'']).to_ascii_lowercase());
+            if matches!(sub.as_deref(), Some("grep" | "show" | "diff" | "log")) {
+                has_reader = true;
+            } else {
+                return false;
+            }
+        } else if matches!(
+            cmd,
+            "rg" | "grep"
+                | "egrep"
+                | "fgrep"
+                | "ag"
+                | "ack"
+                | "select-string"
+                | "sls"
+                | "get-content"
+                | "gc"
+                | "cat"
+                | "type"
+                | "head"
+                | "tail"
+                | "sed"
+                | "findstr"
+                | "bat"
+                | "less"
+                | "more"
+        ) {
+            has_reader = true;
+        } else if matches!(
+            cmd,
+            "cd" | "set-location"
+                | "sl"
+                | "push-location"
+                | "pushd"
+                | "out-string"
+                | "select-object"
+                | "select"
+                | "where-object"
+                | "where"
+                | "format-table"
+                | "ft"
+                | "format-list"
+                | "fl"
+                | "measure-object"
+                | "measure"
+                | "sort-object"
+                | "sort"
+                | "wc"
+                | "cut"
+                | "uniq"
+        ) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    has_reader
+}
+
 /// Normalize a path key for per-file read-coverage and redundant-read tracking.
 fn coverage_path_key(path: &str) -> Option<String> {
     let trimmed = path.trim();
@@ -399,6 +645,10 @@ pub(crate) struct NoProgress {
     batch_failed: bool,
     recovery: Option<&'static str>,
     failed_batches: u32,
+    error_signatures: BTreeMap<String, usize>,
+    batch_error_signatures: BTreeSet<String>,
+    last_repeated_error: Option<(String, usize)>,
+    edited_since_error: bool,
 }
 
 struct Inspection {
@@ -628,6 +878,26 @@ impl NoProgress {
             {
                 self.record_verification_check();
             }
+            let exit_code = result.meta["exit_code"].as_i64();
+            let pure_read = is_pure_source_read_command(command);
+            let signature = if exit_code == Some(0) && pure_read {
+                None
+            } else {
+                extract_exec_error_signature(&result.text, exit_code)
+            };
+            if let Some(sig) = signature {
+                self.batch_error_signatures.insert(sig);
+                self.edited_since_error = false;
+            } else if exit_code == Some(0)
+                && result.status == ToolStatus::Succeeded
+                && !pure_read
+                && self.edited_since_error
+            {
+                self.error_signatures.clear();
+                self.batch_error_signatures.clear();
+                self.last_repeated_error = None;
+                self.edited_since_error = false;
+            }
             self.command_history
                 .entry(Sha256::digest(command.as_bytes()).into())
                 .or_default()
@@ -714,6 +984,10 @@ impl NoProgress {
         self.batch_had_exploration = false;
         self.command_history.clear();
         self.mutations.clear();
+        self.error_signatures.clear();
+        self.batch_error_signatures.clear();
+        self.last_repeated_error = None;
+        self.edited_since_error = false;
         self.reset_command_advice();
     }
 
@@ -835,6 +1109,9 @@ impl NoProgress {
                 hint.push_str(&format!(" ev:{n} {category}."));
             }
         }
+        // Never import the previous turn's hard error-stall counters.
+        self.batch_error_signatures.clear();
+        self.edited_since_error = false;
     }
 
     /// Replay only the linked objective. Only completed provider replies count,
@@ -916,6 +1193,24 @@ impl NoProgress {
         self.command_seen = false;
         self.steps_since_plan_complete = 0;
         self.batches_without_effect = 0;
+        if !self.error_signatures.is_empty() || !self.batch_error_signatures.is_empty() {
+            self.edited_since_error = true;
+        }
+    }
+
+    /// Return `Some((sig, count))` when any normalized `exec` error signature
+    /// has recurred across 5 or more distinct batches in this turn.
+    pub(crate) fn repeated_error_stall(&self) -> Option<(String, usize)> {
+        if let Some((sig, count)) = &self.last_repeated_error {
+            if *count >= 5 && self.error_signatures.get(sig).copied().unwrap_or(0) >= 5 {
+                return Some((sig.clone(), *count));
+            }
+        }
+        self.error_signatures
+            .iter()
+            .filter(|(_, count)| **count >= 5)
+            .max_by_key(|(_, count)| **count)
+            .map(|(sig, count)| (sig.clone(), *count))
     }
 
     /// Hints last for one prepared request (including transport retries).
@@ -970,9 +1265,35 @@ impl NoProgress {
             })
             .max_by_key(|(_, count)| **count)
             .map(|(path, count)| (path.clone(), *count));
+        let mut batch_repeated_error: Option<(String, usize)> = None;
+        for sig in std::mem::take(&mut self.batch_error_signatures) {
+            if self.error_signatures.len() >= 128 && !self.error_signatures.contains_key(&sig) {
+                continue;
+            }
+            let count = self.error_signatures.entry(sig.clone()).or_default();
+            *count = count.saturating_add(1);
+            let total = *count;
+            if total >= 3
+                && batch_repeated_error
+                    .as_ref()
+                    .is_none_or(|(_, best)| total > *best)
+            {
+                batch_repeated_error = Some((sig, total));
+            }
+        }
+        if let Some(repeated_err) = &batch_repeated_error {
+            self.last_repeated_error = Some(repeated_err.clone());
+        }
+        let error_advisory = batch_repeated_error
+            .as_ref()
+            .filter(|(_, count)| matches!(*count, 3 | 4));
         self.batch = self.batch.saturating_add(1);
         let mut hint = String::new();
-        if let Some(item) = repeated {
+        if let Some((sig, count)) = error_advisory {
+            hint = format!(
+                "STOP retrying variations of the same failing command: '{sig}' occurred {count} times across separate batches. This is an external/environment blocker or wrong approach — switch to a fundamentally different strategy or ask the user to resolve the prerequisite."
+            );
+        } else if let Some(item) = repeated {
             hint = format!(
                 "{} identical {} outputs for the same arguments in separate batches. Reuse visible evidence if still relevant. Choose a different check or report the concrete blocker.",
                 item.frequency.count, item.tool
@@ -1032,7 +1353,10 @@ impl NoProgress {
                 hint.push(' ');
             }
             hint.push_str(step);
-        } else if self.failed_batches >= 2 && self.failed_batches.is_power_of_two() {
+        } else if error_advisory.is_none()
+            && self.failed_batches >= 2
+            && self.failed_batches.is_power_of_two()
+        {
             if !hint.is_empty() {
                 hint.push(' ');
             }
@@ -2212,5 +2536,241 @@ mod tests {
             );
             assert!(tracker.finish_batch(true).is_none());
         }
+    }
+
+    #[test]
+    fn repeated_error_signature_advises_at_three_and_stalls_at_five_even_with_varied_flags_and_masked_exit(
+    ) {
+        // Direct signature extraction covers Android/ADB and runtime/OS/build error classes.
+        assert_eq!(
+            extract_exec_error_signature(
+                "Performing Streamed Install\nadb: failed to install app.apk: Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]",
+                Some(0),
+            ),
+            Some("INSTALL_FAILED_USER_RESTRICTED".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature(
+                "Failure [INSTALL_PARSE_FAILED_NO_CERTIFICATES: missing sig]",
+                Some(0),
+            ),
+            Some("INSTALL_PARSE_FAILED_NO_CERTIFICATES".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature("Failure [DELETE_FAILED_INTERNAL_ERROR]", Some(0)),
+            Some("DELETE_FAILED_INTERNAL_ERROR".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature("Failure [CUSTOM_ADB_BLOCK: denied]", Some(0)),
+            Some("CUSTOM_ADB_BLOCK".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature(
+                "android.content.res.Resources$NotFoundException: String resource ID #0x7f110001",
+                Some(0),
+            ),
+            Some("Resources$NotFoundException".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature(
+                "ModuleNotFoundError: No module named 'pydantic'",
+                Some(0),
+            ),
+            Some("ModuleNotFoundError: No module named 'pydantic'".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature("error[E0425]: cannot find value `x`", Some(0)),
+            None
+        );
+        assert_eq!(
+            extract_exec_error_signature("error[E0425]: cannot find value `x`", Some(101)),
+            Some("error[E0425]".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature("CommandNotFoundException", Some(0)),
+            None
+        );
+        assert_eq!(
+            extract_exec_error_signature("CommandNotFoundException", Some(1)),
+            Some("CommandNotFoundException".to_owned())
+        );
+        assert_eq!(
+            extract_exec_error_signature("mv: bad '/sdcard/a': cross-device", Some(0)),
+            Some("mv: bad".to_owned())
+        );
+
+        let mut tracker = NoProgress::new();
+        let commands = [
+            "Write-Host 'try 1'; adb install -r app.apk 2>&1 | Out-String",
+            "adb install -r -d app.apk 2>&1 | Out-String",
+            "adb install -t -r app.apk 2>&1 | Out-String",
+            "adb -s emulator-5554 install -g app.apk 2>&1 | Out-String",
+            "cmd /c adb install --bypass-low-target-sdk-block app.apk 2>&1 | Out-String",
+        ];
+        let masked_adb_error = |attempt: usize| {
+            let mut res = observation(
+                "exec",
+                &format!(
+                    "Attempt {attempt}\nadb: failed to install app.apk: Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]"
+                ),
+            );
+            // PowerShell `2>&1 | Out-String` masks exit_code to 0 and status to Succeeded.
+            res.status = ToolStatus::Succeeded;
+            res.meta = json!({"exit_code": 0});
+            res
+        };
+
+        // Batch 1: two sibling calls in the same batch deduplicate to +1.
+        let r1 = masked_adb_error(1);
+        tracker.record_command(commands[0], &r1);
+        tracker.record_command("adb install -r -t app.apk 2>&1 | Out-String", &r1);
+        tracker.after_result("fp-1a", &r1);
+        tracker.after_result("fp-1b", &r1);
+        assert!(tracker.finish_batch(true).is_none());
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // An intervening clean exec WITHOUT a file edit (e.g. `adb devices`)
+        // must NOT reset the repeated error counter.
+        let mut devices = observation("exec", "List of devices attached\nemulator-5554\tdevice\n");
+        devices.meta = json!({"exit_code": 0});
+        tracker.record_command("adb devices", &devices);
+        tracker.after_result("fp-dev", &devices);
+        assert!(tracker.finish_batch(true).is_none());
+
+        // Batch 2 -> count = 2, still no advisory or stall.
+        let r2 = masked_adb_error(2);
+        tracker.record_command(commands[1], &r2);
+        tracker.after_result("fp-2", &r2);
+        assert!(tracker.finish_batch(true).is_none());
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // Batch 3 -> count = 3 -> emits exact high-priority advisory, no stall yet.
+        let r3 = masked_adb_error(3);
+        tracker.record_command(commands[2], &r3);
+        tracker.after_result("fp-3", &r3);
+        let hint3 = tracker
+            .finish_batch(true)
+            .expect("count 3 must emit repeated-error advisory");
+        assert_eq!(
+            hint3,
+            "STOP retrying variations of the same failing command: 'INSTALL_FAILED_USER_RESTRICTED' occurred 3 times across separate batches. This is an external/environment blocker or wrong approach — switch to a fundamentally different strategy or ask the user to resolve the prerequisite."
+        );
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // Batch 4 -> count = 4 -> emits exact high-priority advisory again, no stall yet.
+        let r4 = masked_adb_error(4);
+        tracker.record_command(commands[3], &r4);
+        tracker.after_result("fp-4", &r4);
+        let hint4 = tracker
+            .finish_batch(true)
+            .expect("count 4 must emit repeated-error advisory");
+        assert!(
+            hint4.contains("'INSTALL_FAILED_USER_RESTRICTED' occurred 4 times"),
+            "{hint4}"
+        );
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // Batch 5 -> count = 5 -> hard stall fires!
+        let r5 = masked_adb_error(5);
+        tracker.record_command(commands[4], &r5);
+        tracker.after_result("fp-5", &r5);
+        let _ = tracker.finish_batch(true);
+        assert_eq!(
+            tracker.repeated_error_stall(),
+            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
+        );
+
+        // A real file edit followed by a clean exec clears the error-signature state.
+        let edit = observation("edit", "patched build.gradle");
+        tracker.after_result("fp-edit", &edit);
+        assert!(tracker.finish_batch(true).is_none());
+        // Still set until a clean exec verifies the edit resolved the failure.
+        assert_eq!(
+            tracker.repeated_error_stall(),
+            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
+        );
+        let mut clean_install = observation("exec", "Success\n");
+        clean_install.meta = json!({"exit_code": 0});
+        tracker.record_command("adb install -r app.apk", &clean_install);
+        tracker.after_result("fp-ok", &clean_install);
+        assert!(tracker.finish_batch(true).is_none());
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // User steering (`reset_advice`) also clears immediately.
+        for i in 0..5 {
+            let r = masked_adb_error(10 + i);
+            tracker.record_command(&format!("adb install --flag-{i} app.apk"), &r);
+            tracker.after_result(&format!("fp-s-{i}"), &r);
+            let _ = tracker.finish_batch(true);
+        }
+        assert_eq!(
+            tracker.repeated_error_stall(),
+            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
+        );
+        tracker.reset_advice();
+        assert_eq!(tracker.repeated_error_stall(), None);
+    }
+
+    #[test]
+    fn clean_source_grep_mentioning_error_string_does_not_trip_error_signature() {
+        let mut tracker = NoProgress::new();
+        let source_lines = "no_progress.rs:12: INSTALL_FAILED_USER_RESTRICTED | Permission denied | Resources$NotFoundException | ModuleNotFoundError: No module named 'foo' | No such file or directory";
+        let read_cmds = [
+            "Select-String -Path crates\\kepik-core\\src\\engine\\no_progress.rs -Pattern INSTALL_FAILED",
+            "Get-Content crates\\kepik-core\\src\\engine\\no_progress.rs",
+            "rg INSTALL_FAILED_USER_RESTRICTED crates/",
+            "grep -rn \"Permission denied\" crates/",
+            "Get-Content src/lib.rs | Select-String INSTALL_FAILED",
+            "git grep INSTALL_FAILED_USER_RESTRICTED",
+        ];
+        for (i, cmd) in read_cmds.iter().enumerate() {
+            let mut res = observation("exec", source_lines);
+            res.meta = json!({"exit_code": 0});
+            tracker.record_command(cmd, &res);
+            tracker.after_result(&format!("fp-grep-{i}"), &res);
+            assert!(
+                tracker.finish_batch(true).is_none(),
+                "clean source read must not trigger error-signature advice: {cmd}"
+            );
+            assert_eq!(
+                tracker.repeated_error_stall(),
+                None,
+                "clean source read must not trip error stall: {cmd}"
+            );
+        }
+
+        // Non-zero exit from a grep/cat on a missing path IS a real failure and still tracks.
+        let mut failed_grep = observation("exec", "grep: missing.rs: No such file or directory");
+        failed_grep.status = ToolStatus::Failed;
+        failed_grep.meta = json!({"exit_code": 2});
+        for i in 0..5 {
+            tracker.record_command(&format!("grep foo missing_{i}.rs"), &failed_grep);
+            tracker.after_result(&format!("fp-miss-{i}"), &failed_grep);
+            let _ = tracker.finish_batch(true);
+        }
+        assert_eq!(
+            tracker.repeated_error_stall(),
+            Some(("No such file or directory".to_owned(), 5))
+        );
+
+        // A non-read command piped into Select-String (masked exit 0) still tracks.
+        tracker.reset_advice();
+        let mut masked_pipe = observation(
+            "exec",
+            "Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]",
+        );
+        masked_pipe.meta = json!({"exit_code": 0});
+        for i in 0..5 {
+            tracker.record_command(
+                &format!("adb install -r --try-{i} app.apk 2>&1 | Select-String INSTALL_FAILED"),
+                &masked_pipe,
+            );
+            tracker.after_result(&format!("fp-pipe-{i}"), &masked_pipe);
+            let _ = tracker.finish_batch(true);
+        }
+        assert_eq!(
+            tracker.repeated_error_stall(),
+            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
+        );
     }
 }

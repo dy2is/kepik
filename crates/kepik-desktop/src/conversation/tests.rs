@@ -17,7 +17,7 @@ fn turn_budget_labels_match_live_and_replay_without_guessing_the_axis() {
         (Some("tokens"), "Token limit reached"),
         (
             Some("progress"),
-            "Paused after repeated steps without new evidence",
+            "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach.",
         ),
         (Some("unknown"), "Turn limit reached"),
         (None, "Turn limit reached"),
@@ -1750,4 +1750,195 @@ fn cached_and_slate_read_statuses_map_honestly() {
         [Row::Activity(first), Row::Activity(second)]
             if first.status == Status::Succeeded && second.status == Status::Cached
     ));
+}
+
+#[test]
+fn budget_progress_turn_end_explains_loop_stop_cleanly() {
+    let generic = tr(
+        "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach.",
+    );
+    let sig = "exec:exit:1:E0308";
+    let repeated = tr(
+        "Kepik stopped after repeating the same error ({}). Fix the blocker or guide the next step.",
+    )
+    .replacen("{}", sig, 1);
+
+    // 1. Generic progress stop (absent or blank error_signature), live and replay.
+    for extra in [json!({}), json!({"error_signature": "   "})] {
+        let mut live = attached();
+        let start =
+            json!({"session":"project","event":"turn_start","turn_id":"t-loop","journal_n":1});
+        let mut end = json!({
+            "session":"project",
+            "event":"turn_end",
+            "turn_id":"t-loop",
+            "reason":"budget",
+            "axis":"progress",
+            "journal_n":2
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                end[k] = v.clone();
+            }
+        }
+        live.frame(&start);
+        live.frame(&end);
+        let mut replay = attached();
+        replay.attach(&json!({"session":{"session_id":"project"},"replay":[start, end]}));
+        for c in [&live, &replay] {
+            assert!(!c.busy());
+            assert!(!c.failed_end);
+            assert!(
+                c.rows
+                    .iter()
+                    .any(|r| matches!(r, Row::Note(s) if s == generic)),
+                "expected generic loop-stop note"
+            );
+            assert!(c.rows.iter().all(|r| !matches!(r, Row::Error { .. })));
+        }
+    }
+
+    // 2. Repeated-error stop carried directly on turn_end or nested in budget/details, live and replay.
+    for end_payload in [
+        json!({
+            "session":"project",
+            "event":"turn_end",
+            "turn_id":"t-err",
+            "reason":"budget",
+            "axis":"progress",
+            "error_signature": sig,
+            "journal_n":2
+        }),
+        json!({
+            "session":"project",
+            "event":"turn_end",
+            "turn_id":"t-err",
+            "reason":"budget",
+            "axis":"progress",
+            "budget": {"error_signature": sig},
+            "journal_n":2
+        }),
+    ] {
+        let mut live = attached();
+        let start =
+            json!({"session":"project","event":"turn_start","turn_id":"t-err","journal_n":1});
+        live.frame(&start);
+        live.frame(&end_payload);
+        let mut replay = attached();
+        replay.attach(&json!({"session":{"session_id":"project"},"replay":[start, end_payload]}));
+        for c in [&live, &replay] {
+            assert!(!c.busy());
+            assert!(!c.failed_end);
+            assert!(
+                c.rows
+                    .iter()
+                    .any(|r| matches!(r, Row::Note(s) if s == repeated.as_str())),
+                "expected repeated-error loop-stop note"
+            );
+        }
+    }
+
+    // 3. Journal replay where error_signature sits on the preceding `budget` row:
+    //    applies to that turn's `turn_end` and does not leak into the next turn.
+    let history = vec![
+        json!({"session":"project","event":"turn_start","turn_id":"t1","journal_n":1}),
+        json!({"session":"project","event":"budget","turn_id":"t1","axis":"progress","error_signature":sig,"journal_n":2}),
+        json!({"session":"project","event":"turn_end","turn_id":"t1","reason":"budget","axis":"progress","journal_n":3}),
+        json!({"session":"project","event":"turn_start","turn_id":"t2","journal_n":4}),
+        json!({"session":"project","event":"turn_end","turn_id":"t2","reason":"budget","axis":"progress","journal_n":5}),
+    ];
+    let mut live = attached();
+    for event in &history {
+        live.frame(event);
+    }
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"replay":history}));
+    for c in [&live, &replay] {
+        assert!(matches!(
+            &c.rows[..],
+            [Row::Note(first), Row::Note(second)]
+                if first == repeated.as_str() && second == generic
+        ));
+    }
+}
+
+#[test]
+fn destructive_exec_approval_displays_clean_description_without_raw_code() {
+    let raw_desc = "Destructive command requires confirmation: rm -rf target/tmp";
+    for wire_desc in [
+        raw_desc.to_owned(),
+        format!("approval rule prompt for family 'exec:destructive': {raw_desc}"),
+        format!("approval rule prompt (no family rule for 'exec:destructive'): {raw_desc}"),
+        format!(
+            "approval rule prompt for family 'exec:destructive': approval rule prompt (no family rule for 'exec:destructive'): {raw_desc}"
+        ),
+    ] {
+        let mut c = attached();
+        send(
+            &mut c,
+            "approve_request",
+            json!({
+                "gate_id": "g-destr",
+                "gate_kind": "approval",
+                "family": "exec:destructive",
+                "description": wire_desc,
+                "preview": "rm -rf target/tmp"
+            }),
+        );
+        assert_eq!(c.pending_approvals.len(), 1);
+        assert_eq!(c.pending_approvals[0].description, raw_desc);
+        assert!(!c.pending_approvals[0].description.contains("approval rule"));
+        assert!(!c.pending_approvals[0].description.contains("exec:destructive"));
+
+        let ctx = egui::Context::default();
+        crate::design::fonts(&ctx);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(540., 400.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    c.show(
+                        ui,
+                        &crate::design::Theme::new(egui::Color32::BLUE, false, false),
+                        true,
+                    );
+                });
+            },
+        );
+        let painted_texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted_texts.contains(&raw_desc),
+            "expected clean destructive description in approval card, got {painted_texts:?}"
+        );
+        assert!(
+            painted_texts
+                .iter()
+                .all(|t| !t.contains("approval rule") && !t.contains("exec:destructive")),
+            "raw rule/family code leaked into approval card: {painted_texts:?}"
+        );
+    }
+
+    // Ask gates keep their prompt text verbatim.
+    let ask = PendingApproval::from_value(&json!({
+        "gate_id": "g-ask-verbatim",
+        "gate_kind": "ask",
+        "description": "approval rule prompt for family 'exec:destructive': keep this question?"
+    }))
+    .expect("ask gate");
+    assert_eq!(
+        ask.description,
+        "approval rule prompt for family 'exec:destructive': keep this question?"
+    );
 }

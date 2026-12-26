@@ -4874,7 +4874,7 @@ impl ContextAssembler {
         mission_sources: Option<&MissionSources<'_>>,
     ) -> std::io::Result<(Projection, ContextStats)> {
         let prefix_tools = inputs.settings.tools;
-        self.assemble_inner(inputs, mission_sources, prefix_tools)
+        self.assemble_inner(inputs, mission_sources, prefix_tools, false)
     }
 
     /// The provider adapter sends the catalog separately. Budget the schemas
@@ -4883,7 +4883,7 @@ impl ContextAssembler {
         &mut self,
         inputs: AssembleInputs<'_>,
     ) -> std::io::Result<(Projection, ContextStats)> {
-        self.assemble_inner(inputs, None, &[])
+        self.assemble_inner(inputs, None, &[], true)
     }
 
     fn assemble_inner(
@@ -4891,6 +4891,7 @@ impl ContextAssembler {
         inputs: AssembleInputs<'_>,
         mission_sources: Option<&MissionSources<'_>>,
         prefix_tools: &[Value],
+        stable_native_prefix: bool,
     ) -> std::io::Result<(Projection, ContextStats)> {
         let AssembleInputs {
             events,
@@ -5007,11 +5008,31 @@ impl ContextAssembler {
             .max(keystone.chars().count());
 
         // ---- Step 1: StaticPrefix (tools → system → anchor) ----
-        let anchor_body = task.render_anchor_body(
-            anchor_chars as usize,
-            settings.prior_session,
-            settings.constraints,
-        );
+        // In the native engine spine (`stable_native_prefix`), `<work-anchor>`
+        // sits at the front of the prompt before all conversation history.
+        // Embedding mutable per-task `done-when:` / `verified done:` lines
+        // from `task.tasks` into `<work-anchor>` mutates the static prefix on
+        // every `update_plan` (`todo` event), invalidating the entire KV-cache
+        // down to the system prompt (~3k tokens) and shifting `prefix_bytes` ->
+        // `tool_chars`. Active tasks, `done-when:` criteria, and verification
+        // status already live in the volatile tail `<work-state>` keystone, so
+        // keep the native static anchor strictly objective + constraints +
+        // prior_session.
+        let anchor_body = if stable_native_prefix {
+            let mut stable_task = TaskProjection::default();
+            stable_task.objective = task.objective.clone();
+            stable_task.render_anchor_body(
+                anchor_chars as usize,
+                settings.prior_session,
+                settings.constraints,
+            )
+        } else {
+            task.render_anchor_body(
+                anchor_chars as usize,
+                settings.prior_session,
+                settings.constraints,
+            )
+        };
         let prefix = StaticPrefix::new(
             prefix_tools,
             settings.system,
@@ -5244,18 +5265,25 @@ impl ContextAssembler {
                     }
                     // Dedup scans the FULL view including the tail slots (they
                     // are part of the render Python's `_with_pins` already sees).
-                    if let Some(text) = &known_text {
+                    // In the native engine spine (`stable_native_prefix`), omit
+                    // volatile tail slots (`known_text`, `keystone`) from early
+                    // pin dedup so `update_plan` (`todo`) or `FileSlate` changes
+                    // in the tail cannot mutate or drop `<pinned-facts>` at
+                    // index `static_prefix_len()` and invalidate the KV-cache.
+                    if !stable_native_prefix {
+                        if let Some(text) = &known_text {
+                            view.push(ContextMessage {
+                                role: "system".into(),
+                                text: text.clone(),
+                                ..Default::default()
+                            });
+                        }
                         view.push(ContextMessage {
                             role: "system".into(),
-                            text: text.clone(),
+                            text: keystone.clone(),
                             ..Default::default()
                         });
                     }
-                    view.push(ContextMessage {
-                        role: "system".into(),
-                        text: keystone.clone(),
-                        ..Default::default()
-                    });
                     // The seat stays "right after the anchor" IN THE PROJECTION;
                     // in the SLICED view the anchor is index 0, one past it.
                     let seat = prefix_len - start;
@@ -22744,6 +22772,173 @@ mod tests {
                 .any(|m| m.tool_call_id.as_deref() == Some("cur-read")
                     && m.text.contains("CUR_READ_MARKER")),
             "current-turn read body stays intact in projection"
+        );
+    }
+
+    #[test]
+    fn native_update_plan_todo_preserves_cache_prefix_with_done_when_and_pins() {
+        let root = tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let shared_pin = "always verify release APK signing before shipping";
+        let atoms = vec![json!({
+            "id": "eeeeeeeeeeeeee88",
+            "text": shared_pin,
+            "pinned": true,
+            "ts": 1700000001.0,
+            "source": "user",
+            "importance": 3,
+            "access_count": 0,
+            "kind": "semantic"
+        })];
+        let memory = seed_store(&home, &cwd, &atoms, &[]);
+
+        let mut events = vec![
+            json!({"n": 0, "kind": "turn_start", "turn_id": "t1"}),
+            json!({"n": 1, "kind": "objective", "text": "Build and verify Android release APK"}),
+            json!({"n": 2, "kind": "user", "text": "Build and verify Android release APK"}),
+            json!({
+                "n": 3,
+                "kind": "todo",
+                "items": [
+                    {"id": "s1", "text": "Compile release", "status": "active", "done_when": "gradlew assembleRelease exits 0 and emits app-release.apk"},
+                    {"id": "s2", "text": "Sign APK", "status": "pending", "done_when": "apksigner verify succeeds with zero warnings"},
+                    {"id": "s3", "text": "Install APK", "status": "pending", "done_when": "adb install returns Success on target device"},
+                    {"id": "s4", "text": "Smoke test", "status": "pending", "done_when": "MainActivity launches without crash in logcat"}
+                ],
+                "notes": []
+            }),
+            json!({
+                "n": 4,
+                "kind": "assistant",
+                "text": "Plan recorded.",
+                "tool_calls": [{"id": "c1", "name": "read", "arguments": {"path": "build.gradle"}}]
+            }),
+            json!({
+                "n": 5,
+                "kind": "action",
+                "protocol": "kepik.receipt.v1",
+                "call_id": "c1",
+                "tool": "read",
+                "arguments": {"path": "build.gradle"}
+            }),
+            json!({
+                "n": 6,
+                "kind": "tool_result",
+                "protocol": crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id": "c1",
+                "tool": "read",
+                "action_id": "ev:5",
+                "status": "succeeded",
+                "text": "build.gradle  (1 lines, showing 1-1)\n    1\tapply plugin: 'com.android.application'"
+            }),
+        ];
+
+        let mut assembler = ContextAssembler::new();
+        let render = |assembler: &mut ContextAssembler, events: &[Value]| {
+            let task = TaskProjection::reduce(&native_events(events)).unwrap();
+            let settings = local_settings("t1");
+            assembler
+                .assemble_with_native_tools(AssembleInputs {
+                    events,
+                    task: &task,
+                    memory: &memory,
+                    known: KnownState::default(),
+                    scratch: &MemoryScratch::new(),
+                    staged: None,
+                    profile: &evidence_large_profile(),
+                    settings: &settings,
+                })
+                .unwrap()
+        };
+
+        let (p1, s1) = render(&mut assembler, &events);
+        let p1_msgs = p1.messages();
+        assert_eq!(s1.pin_count, 1);
+        assert_eq!(s1.pins_seated_at, Some(3));
+        assert!(
+            !p1_msgs[2].text.contains("done-when:"),
+            "native static anchor must not embed volatile done-when lines: {}",
+            p1_msgs[2].text
+        );
+
+        // Simulate `update_plan` completing 3 steps (dropping 3 done_when entries)
+        // AND adding a plan note echoing the pinned fact in the volatile keystone.
+        events.push(json!({
+            "n": 7,
+            "kind": "assistant",
+            "text": "Updating plan.",
+            "tool_calls": [{"id": "c2", "name": "update_plan", "arguments": {"steps": []}}]
+        }));
+        events.push(json!({
+            "n": 8,
+            "kind": "action",
+            "call_id": "c2",
+            "name": "update_plan",
+            "arguments": {"steps": []}
+        }));
+        events.push(json!({
+            "n": 9,
+            "kind": "todo",
+            "items": [
+                {"id": "s1", "text": "Compile release", "status": "done", "done_when": "gradlew assembleRelease exits 0 and emits app-release.apk"},
+                {"id": "s2", "text": "Sign APK", "status": "done", "done_when": "apksigner verify succeeds with zero warnings"},
+                {"id": "s3", "text": "Install APK", "status": "done", "done_when": "adb install returns Success on target device"},
+                {"id": "s4", "text": "Smoke test", "status": "active", "done_when": "MainActivity launches without crash in logcat"}
+            ],
+            "notes": [{"id": 1, "text": shared_pin, "kind": "finding"}]
+        }));
+        events.push(json!({
+            "n": 10,
+            "kind": "tool_result",
+            "protocol": crate::tools::model::TOOL_RESULT_PROTOCOL,
+            "call_id": "c2",
+            "name": "update_plan",
+            "status": "succeeded",
+            "text": "Plan updated: 4 steps (1 active, 3 done)."
+        }));
+
+        let (p2, s2) = render(&mut assembler, &events);
+        let p2_msgs = p2.messages();
+        assert_eq!(
+            s1.anchor_version, s2.anchor_version,
+            "anchor version must stay byte-identical across update_plan todo changes"
+        );
+        assert_eq!(
+            s2.pin_count, 1,
+            "early-prefix pin must not vanish when keystone echoes it"
+        );
+        assert_eq!(s2.pins_seated_at, Some(3));
+        assert_eq!(
+            s1.budgets.tool_chars, s2.budgets.tool_chars,
+            "prefix_bytes-derived tool_chars must not jitter on update_plan"
+        );
+
+        let stable_end = s1.breakpoints.volatile_tail_start;
+        assert_eq!(
+            p1_msgs[..stable_end],
+            p2_msgs[..stable_end],
+            "entire prefix + prior history up to volatile_tail_start must stay byte-identical after update_plan"
+        );
+        assert!(
+            s2.h130.messages >= stable_end,
+            "h130 stable message count {} must cover entire prior prefix + history {}",
+            s2.h130.messages,
+            stable_end
+        );
+
+        let tail_keystone = p2_msgs
+            .iter()
+            .find(|m| m.text.starts_with("<work-state>"))
+            .expect("volatile work-state keystone present");
+        assert!(
+            tail_keystone
+                .text
+                .contains("done-when: MainActivity launches without crash in logcat"),
+            "updated done-when still renders in the volatile tail keystone: {}",
+            tail_keystone.text
         );
     }
 

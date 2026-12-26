@@ -154,6 +154,8 @@ const DESTRUCTIVE_PROGRAMS: &[&str] = &[
     "reg",
     "regedit",
     "bcdedit",
+    "set-mppreference",
+    "add-mppreference",
     "cipher",
     "sdelete",
     "shred",
@@ -340,16 +342,38 @@ fn extract_network_host(prog: &str, args: &[String]) -> Option<String> {
     None
 }
 
+fn is_non_allowlistable_family(family: &str) -> bool {
+    matches!(family, "exec:destructive" | "mcp:install" | "mcp:config")
+}
+
+fn extract_approval_rule_family(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let after_prefix = trimmed.strip_prefix("approval rule ")?;
+    for marker in ["for family '", "no family rule for '"] {
+        if let Some(marker_idx) = after_prefix.find(marker) {
+            let after_marker = &after_prefix[marker_idx + marker.len()..];
+            if let Some(close_quote) = after_marker.find('\'') {
+                return Some(&after_marker[..close_quote]);
+            }
+        }
+    }
+    None
+}
+
 fn strip_approval_rule_header(mut raw: &str) -> &str {
     loop {
         let trimmed = raw.trim();
         let Some(after_prefix) = trimmed.strip_prefix("approval rule ") else {
             return trimmed;
         };
-        let Some(family_idx) = after_prefix.find("for family '") else {
+        let Some((marker_idx, marker_len)) = ["for family '", "no family rule for '"]
+            .into_iter()
+            .filter_map(|marker| after_prefix.find(marker).map(|idx| (idx, marker.len())))
+            .min_by_key(|&(idx, _)| idx)
+        else {
             return trimmed;
         };
-        let after_family = &after_prefix[family_idx + "for family '".len()..];
+        let after_family = &after_prefix[marker_idx + marker_len..];
         let Some(close_quote) = after_family.find('\'') else {
             return trimmed;
         };
@@ -411,14 +435,49 @@ fn normalize_parent_dir(path_str: &str) -> String {
 }
 
 impl ApprovalScopeKey {
+    /// Extract a safe, deterministic session allowlist key when the approval family is known.
+    /// Destructive execution (`exec:destructive`) and MCP configuration approvals are NEVER
+    /// eligible for "Always allow similar" session allowlisting.
+    pub(crate) fn from_approval(
+        family: &str,
+        description: &str,
+        preview: Option<&str>,
+    ) -> Option<Self> {
+        if is_non_allowlistable_family(family) {
+            return None;
+        }
+        if extract_approval_rule_family(description).is_some_and(is_non_allowlistable_family) {
+            return None;
+        }
+        Self::from_stripped_description_and_preview(
+            strip_approval_rule_header(description),
+            preview,
+        )
+    }
+
     /// Extract a safe, deterministic session allowlist key from a gate description and optional preview.
     /// Returns `None` for destructive, chained, or ambiguous commands so they are NEVER auto-allowed.
     pub(crate) fn from_description_and_preview(
         description: &str,
         preview: Option<&str>,
     ) -> Option<Self> {
-        let desc = strip_approval_rule_header(description);
+        let family = extract_approval_rule_family(description).unwrap_or("");
+        Self::from_approval(family, description, preview)
+    }
+
+    fn from_stripped_description_and_preview(desc: &str, preview: Option<&str>) -> Option<Self> {
         let lower = desc.to_ascii_lowercase();
+        if lower.starts_with("irreversible action")
+            || lower.starts_with("install mcp server")
+            || kepik_core::tools::policy::irreversible_destructive_command_reason(desc).is_some()
+        {
+            return None;
+        }
+        if preview.is_some_and(|prev| {
+            kepik_core::tools::policy::irreversible_destructive_command_reason(prev).is_some()
+        }) {
+            return None;
+        }
 
         // 1. File effects: `write <path>` or `edit <path>` (or `write: <path>`).
         for tool in ["write", "edit"] {
@@ -458,6 +517,9 @@ impl ApprovalScopeKey {
     }
 
     pub(crate) fn from_command(command: &str) -> Option<Self> {
+        if kepik_core::tools::policy::irreversible_destructive_command_reason(command).is_some() {
+            return None;
+        }
         let tokens = tokenize_command(command.trim())?;
         let first = tokens.first()?;
         let prog = canonical_program(first);
@@ -897,6 +959,116 @@ mod tests {
                 ApprovalScopeKey::from_command(forbidden).is_none(),
                 "expected destructive/chained command to be rejected: {forbidden}"
             );
+        }
+    }
+
+    #[test]
+    fn destructive_exec_approvals_never_generate_session_allowlist_scope() {
+        // Explicit `exec:destructive` and `mcp:install`/`mcp:config` families are never
+        // allowlistable, even if the description/preview looks benign.
+        assert!(ApprovalScopeKey::from_approval(
+            "exec:destructive",
+            "exec: adb devices",
+            Some("adb devices")
+        )
+        .is_none());
+        assert!(ApprovalScopeKey::from_approval(
+            "mcp:install",
+            "install MCP server 'docs' at https://mcp.example.com/mcp",
+            None
+        )
+        .is_none());
+        assert!(ApprovalScopeKey::from_approval(
+            "mcp:config",
+            "install MCP server 'docs' at https://mcp.example.com/mcp",
+            None
+        )
+        .is_none());
+
+        // Wrapped approval-rule descriptions naming `exec:destructive` are never allowlistable.
+        assert!(ApprovalScopeKey::from_description_and_preview(
+            "approval rule prompt (no family rule for 'exec:destructive'): exec execution",
+            Some("adb devices"),
+        )
+        .is_none());
+
+        // Direct irreversible commands (including `adb shell pm uninstall`) never yield a scope key.
+        for destructive_cmd in [
+            "adb shell pm uninstall com.example",
+            r#"adb shell "pm uninstall com.example""#,
+            "adb uninstall com.example",
+            "adb shell pm clear com.example",
+            "adb shell settings put global package_verifier_enable -1",
+            "fastboot erase userdata",
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+        ] {
+            assert!(
+                ApprovalScopeKey::from_command(destructive_cmd).is_none(),
+                "destructive command must never produce a session allowlist key: {destructive_cmd}"
+            );
+            assert!(
+                ApprovalScopeKey::from_description_and_preview(
+                    "exec execution",
+                    Some(destructive_cmd)
+                )
+                .is_none(),
+                "destructive preview must never produce a session allowlist key: {destructive_cmd}"
+            );
+        }
+
+        // End-to-end check across Ask (`PerEffect`), Auto (`Granted`), and FullAccess (`Granted`
+        // + network): `exec:destructive` still demands approval and produces `None` scope key.
+        let call = kepik_core::ToolCallEnvelope {
+            protocol: "kepik.tool.v1".into(),
+            call_id: "c-destructive".into(),
+            session_id: "s-destructive".into(),
+            tool: "exec".into(),
+            arguments: json!({"cmd": "adb shell pm uninstall com.example"}),
+            turn_start_event: None,
+            deadline_ms: None,
+            parent_call_id: None,
+            extra: Map::new(),
+        };
+        let contexts = [
+            kepik_core::tools::PolicyContext {
+                workspace_write: true,
+                mutation_approval: kepik_core::tools::MutationApproval::PerEffect,
+                ..kepik_core::tools::PolicyContext::default()
+            },
+            kepik_core::tools::PolicyContext {
+                workspace_write: true,
+                mutation_approval: kepik_core::tools::MutationApproval::Granted,
+                ..kepik_core::tools::PolicyContext::default()
+            },
+            kepik_core::tools::PolicyContext {
+                workspace_write: true,
+                mutation_approval: kepik_core::tools::MutationApproval::Granted,
+                network: true,
+                network_hosts: vec!["*".into()],
+                ..kepik_core::tools::PolicyContext::default()
+            },
+        ];
+        for context in contexts {
+            match kepik_core::tools::PolicyEngine.evaluate(&call, context) {
+                kepik_core::tools::PolicyDecision::RequireApproval {
+                    family,
+                    description,
+                } => {
+                    assert_eq!(family, "exec:destructive");
+                    assert!(ApprovalScopeKey::from_approval(
+                        &family,
+                        &description,
+                        Some("adb shell pm uninstall com.example")
+                    )
+                    .is_none());
+                    assert!(ApprovalScopeKey::from_description_and_preview(
+                        &description,
+                        Some("adb shell pm uninstall com.example")
+                    )
+                    .is_none());
+                }
+                other => panic!("expected exec:destructive approval, got {other:?}"),
+            }
         }
     }
 

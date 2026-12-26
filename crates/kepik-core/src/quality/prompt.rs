@@ -14,8 +14,10 @@
 /// gives folderless chats their own no-tools MCP rule (`prompt/mcp_folderless.md`);
 /// version 5 teaches both MCP transports: Streamable HTTP and stdio; version 6
 /// gives folderless chats their own reply-only clarification rule
-/// (`prompt/clarification_folderless.md`) with no `ask` tool or assumption gate.
-pub const PROMPT_VERSION: u32 = 6;
+/// (`prompt/clarification_folderless.md`) with no `ask` tool or assumption gate;
+/// version 7 adds irreversible-action confirmation (`prompt/effects.md`) and
+/// pipeline-failure honesty / retry-cap rules (`prompt/task.md`).
+pub const PROMPT_VERSION: u32 = 7;
 
 /// Which composition a call site needs. All variants share the same modules
 /// except for the one that names their access limits or question policy.
@@ -153,18 +155,18 @@ mod tests {
     fn prompt_version_is_stable_and_rule_changes_bump_it() {
         // Changing a rule changes a digest. Bump PROMPT_VERSION and update
         // these three digests in the same commit; never edit a digest alone.
-        assert_eq!(PROMPT_VERSION, 6);
+        assert_eq!(PROMPT_VERSION, 7);
         assert_eq!(
             sha256_hex(PROJECT),
-            "134d1880dadd41f57f69d0985d81d72e484654a779ab4723c7e72d1417aafaf2"
+            "fd5e0cbc00afcf3c0e5addd23af2740858be201bd0a19f748bc3d2304737a8ee"
         );
         assert_eq!(
             sha256_hex(FOLDERLESS),
-            "906140ccd828b91ae26cd619e640f5a78ae253d6d926280175e00cf27bd604cb"
+            "a48fb0c60c67bfc2fcbae11974f2211faacfffebdbfb231cff0388d890bbc228"
         );
         assert_eq!(
             sha256_hex(SUBAGENT),
-            "bc04b6d2f1df234c797661c12443ece283330dc29274ee5c802eab15fe75bd24"
+            "c8d8f67ca9b448f1b9395cb79dcb5a4f777836cb05d0af811efbb52228b7210c"
         );
     }
 
@@ -302,7 +304,7 @@ mod tests {
             let chars = prompt.chars().count();
             let estimate = chars / 4;
             assert!(
-                estimate <= 900,
+                estimate <= 1100,
                 "{name} prompt is {estimate} estimated tokens ({chars} chars)"
             );
         }
