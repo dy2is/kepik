@@ -209,15 +209,54 @@ fn is_dotted_package_or_class(value: &str) -> bool {
     ident_segments >= 2 && !segments.iter().copied().any(is_random_token_segment)
 }
 
-fn is_normal_path_segment(segment: &str) -> bool {
-    if !has_mixed_case_and_digit(segment) {
-        return true;
-    }
+fn is_lowercase_path_segment(segment: &str) -> bool {
+    (1..=32).contains(&segment.len())
+        && segment
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase())
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn is_camel_or_pascal_path_segment(segment: &str) -> bool {
     let len = segment.len();
+    if !(2..=40).contains(&len)
+        || !segment
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic())
+    {
+        return false;
+    }
     let lower = segment.bytes().filter(u8::is_ascii_lowercase).count();
     let upper = segment.bytes().filter(u8::is_ascii_uppercase).count();
     let digits = segment.bytes().filter(u8::is_ascii_digit).count();
-    lower * 2 >= len && upper * 4 <= len && digits * 4 <= len
+    if lower == 0 || lower * 5 < len * 3 || upper * 3 > len || digits * 4 > len {
+        return false;
+    }
+    let char_class = |byte: u8| -> u8 {
+        if byte.is_ascii_lowercase() {
+            0
+        } else if byte.is_ascii_uppercase() {
+            1
+        } else {
+            2
+        }
+    };
+    let transitions = segment
+        .as_bytes()
+        .windows(2)
+        .filter(|pair| char_class(pair[0]) != char_class(pair[1]))
+        .count();
+    transitions <= 6 && (len <= 5 || transitions * 5 <= len * 2)
+}
+
+fn is_clean_path_segment(segment: &str) -> bool {
+    is_lowercase_path_segment(segment)
+        || is_camel_or_pascal_path_segment(segment)
+        || ((1..=8).contains(&segment.len()) && segment.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn is_slash_separated_path(value: &str) -> bool {
@@ -231,15 +270,29 @@ fn is_slash_separated_path(value: &str) -> bool {
     if segments.len() < 2 {
         return false;
     }
-    if segments.iter().copied().any(is_high_entropy_token) {
+    if !segments.iter().copied().all(is_clean_path_segment) {
         return false;
     }
-    let normal_segments = segments
+    let lowercase_words = segments
         .iter()
         .copied()
-        .filter(|segment| is_normal_path_segment(segment))
+        .filter(|segment| segment.len() >= 2 && is_lowercase_path_segment(segment))
         .count();
-    normal_segments * 2 >= segments.len()
+    if lowercase_words >= 2 {
+        return true;
+    }
+    // Also permit deeper TitleCase/PascalCase directory hierarchies (e.g.
+    // `Users/Alice/Documents/Projects/Android2/MainActivity`) when overall
+    // uppercase density stays at natural identifier levels (<= 25%).
+    let total_upper: usize = segments
+        .iter()
+        .map(|segment| segment.bytes().filter(u8::is_ascii_uppercase).count())
+        .sum();
+    let total_alpha: usize = segments
+        .iter()
+        .map(|segment| segment.bytes().filter(u8::is_ascii_alphabetic).count())
+        .sum();
+    segments.len() >= 4 && total_alpha > 0 && total_upper * 4 <= total_alpha
 }
 
 fn has_mixed_case_and_digit(value: &str) -> bool {
@@ -732,6 +785,8 @@ mod tests {
             "reverted apk_dbg2/smali_classes2/AndroidUpnpService.smali",
             "reverted apk_dbg2/smali/com/bubblesoft/android/bubbleupnp/AndroidUpnpService.smali",
             "src/main/java/com/example/Widget44Provider",
+            "work/src/sources/com/bubblesoft/android/bubbleupnp/BubbleUPnPService",
+            "Users/Alice/Documents/Projects/Android2/MyAppActivity",
             "com.bubblesoft.android.bubbleupnp_4.6.7.1-3000933",
             "com.bubblesoft.android.BubbleUPnP_4.6.7.1-3000933",
         ];
@@ -774,6 +829,16 @@ mod tests {
             redact_text_serving(&base64_with_slashes_only),
             PATTERN_MARKER
         );
+
+        let aws_secret_shape = ["wJalrXUtn", "FEMI/K7M", "DENG/bPxR", "fiCYEXAMPLEKEY"].concat();
+        assert!(!is_slash_separated_path(&aws_secret_shape));
+        assert_eq!(redact_text_serving(&aws_secret_shape), PATTERN_MARKER);
+        assert!(contains_secret_pattern(&aws_secret_shape));
+
+        let embedded_aws_secret = format!("secrets/prod/{aws_secret_shape}");
+        assert!(!is_slash_separated_path(&embedded_aws_secret));
+        assert_eq!(redact_text_serving(&embedded_aws_secret), PATTERN_MARKER);
+        assert!(contains_secret_pattern(&embedded_aws_secret));
 
         let synthetic_token = ["aB3dE5gH7jK9mN1p", "Q3sT5vX7zA9cD1fG"].concat();
         let embedded_path = format!("foo/{synthetic_token}/bar");
