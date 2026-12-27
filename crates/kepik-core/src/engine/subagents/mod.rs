@@ -74,21 +74,22 @@ use crate::memory::slate_legacy::SubagentRuntimeEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Default child steps cap (`max(5, min(max_steps or 50, 120))`). Python
-/// `max_steps or 50` treats an explicit 0 as falsy, so `Some(0)` is 50.
+/// Default child steps cap (`max(5, min(max_steps or 80, 300))`). Python
+/// `max_steps or 80` treats an explicit 0 as falsy, so `Some(0)` is 80.
 pub(crate) fn steps_cap(max_steps: Option<i64>) -> i64 {
     let raw = match max_steps {
-        None | Some(0) => 50,
+        None | Some(0) => 80,
         Some(value) => value,
     };
-    raw.clamp(5, 120)
+    raw.clamp(5, 300)
 }
 
 /// Floor for an explicit child token cap. A cap below one full request
-/// cycle (system + tools + first exchange is already ~2k tokens) kills the
-/// child before its first answer — the steps cap is floored at 5 for the
-/// same reason, so token caps get a viable minimum instead of a refusal.
-pub(crate) const MIN_CHILD_TOKEN_CAP: u64 = 8192;
+/// cycle (system + tools + initial reasoning/exchange easily exceeds 8k–16k
+/// tokens) kills the child before its first answer — the steps cap is floored
+/// at 5 for the same reason, so token caps get a viable minimum (32_768)
+/// instead of a step-1 kill.
+pub(crate) const MIN_CHILD_TOKEN_CAP: u64 = 32_768;
 
 /// The zombie-guard error a child cancelled before it ever acquired a permit
 /// reports (`run_subagent` finally).
@@ -183,7 +184,7 @@ pub(crate) fn spawn_row(row: &SubagentSpawnRow) -> Value {
     map.insert("model".to_owned(), Value::String(row.model.clone()));
     map.insert(
         "max_steps".to_owned(),
-        Value::Number(row.max_steps.unwrap_or(50).into()),
+        Value::Number(row.max_steps.unwrap_or(80).into()),
     );
     if let Some(timeout_s) = row.timeout_s {
         if let Some(number) = serde_json::Number::from_f64(timeout_s) {
@@ -851,5 +852,60 @@ mod vnext_unit_tests {
             err.failures[0],
             EvidenceVerificationFailure::DigestMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn steps_cap_and_min_child_token_cap_support_long_autonomous_subagents() {
+        assert_eq!(steps_cap(None), 80);
+        assert_eq!(steps_cap(Some(0)), 80);
+        assert_eq!(steps_cap(Some(1)), 5);
+        assert_eq!(steps_cap(Some(200)), 200);
+        assert_eq!(steps_cap(Some(999)), 300);
+
+        assert_eq!(MIN_CHILD_TOKEN_CAP, 32_768);
+        for small_cap in [450_u64, 800, 8192, 16_384] {
+            let SpawnResolution::Spawned {
+                steps_cap,
+                max_tokens,
+                ..
+            } = resolve_spawn(
+                "sub_1",
+                "investigate",
+                "",
+                "",
+                "ro",
+                0,
+                0,
+                None,
+                None,
+                Some(small_cap),
+            )
+            else {
+                panic!("expected spawn to succeed for cap {small_cap}");
+            };
+            assert_eq!(steps_cap, 80);
+            assert_eq!(max_tokens, Some(32_768));
+        }
+        let SpawnResolution::Spawned {
+            steps_cap,
+            max_tokens,
+            ..
+        } = resolve_spawn(
+            "sub_2",
+            "deep task",
+            "",
+            "",
+            "rw",
+            0,
+            0,
+            Some(250),
+            None,
+            Some(65_536),
+        )
+        else {
+            panic!("expected spawn to succeed");
+        };
+        assert_eq!(steps_cap, 250);
+        assert_eq!(max_tokens, Some(65_536));
     }
 }

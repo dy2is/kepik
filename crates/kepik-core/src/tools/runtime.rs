@@ -458,7 +458,7 @@ impl RuntimeToolHost {
             sessions_dir.parent().map(std::path::Path::to_path_buf)
         });
         let skills = kepik_home
-            .as_ref()
+            .as_deref()
             .map(|home| SkillCatalog::discover(home, Some(fs.workspace_root())))
             .filter(|catalog| !catalog.is_empty())
             .map(Arc::new);
@@ -527,7 +527,10 @@ impl RuntimeToolHost {
     /// `mcp_install` tool. Only the trusted daemon boundary supplies this; the
     /// journal-derived home is the fallback for hosts built without it.
     pub fn with_kepik_home(mut self, kepik_home: impl Into<std::path::PathBuf>) -> Self {
-        self.kepik_home = Some(kepik_home.into());
+        let kepik_home = kepik_home.into();
+        let catalog = SkillCatalog::discover(&kepik_home, Some(self.fs.workspace_root()));
+        self.skills = (!catalog.is_empty()).then(|| Arc::new(catalog));
+        self.kepik_home = Some(kepik_home);
         self
     }
 
@@ -5879,5 +5882,118 @@ line-two-v2
         assert_eq!(r6.status, ToolStatus::Succeeded, "{}", r6.text);
         assert!(r6.executed);
         assert!(r6.text.contains("line-03-v3"), "{}", r6.text);
+    }
+
+    #[tokio::test]
+    async fn write_invalidates_file_slate_cache() {
+        let (host, _journal, workspace) = project_file_host();
+        std::fs::write(workspace.path().join("doc.txt"), "alpha\nbeta\n").unwrap();
+
+        let r1 = host
+            .execute(&call("read", serde_json::json!({"path": "doc.txt"})))
+            .await;
+        assert_eq!(r1.status, ToolStatus::Succeeded);
+        let r2 = host
+            .execute(&ToolCall {
+                id: "read-cached".into(),
+                ..call("read", serde_json::json!({"path": "doc.txt"}))
+            })
+            .await;
+        assert_eq!(r2.status, ToolStatus::Cached);
+
+        let write = host
+            .execute(&call(
+                "write",
+                serde_json::json!({
+                    "path": "doc.txt",
+                    "expected": "alpha\nbeta\n",
+                    "content": "gamma\ndelta\n",
+                }),
+            ))
+            .await;
+        assert_eq!(write.status, ToolStatus::Succeeded, "{}", write.text);
+
+        let r3 = host
+            .execute(&ToolCall {
+                id: "read-after-write".into(),
+                ..call("read", serde_json::json!({"path": "doc.txt"}))
+            })
+            .await;
+        assert_eq!(r3.status, ToolStatus::Succeeded, "{}", r3.text);
+        assert!(r3.executed);
+        assert!(r3.text.contains("gamma"), "{}", r3.text);
+        assert!(!r3.text.contains("alpha"), "{}", r3.text);
+    }
+
+    #[tokio::test]
+    async fn edit_mismatch_error_surfaces_closest_match_hint_and_leaves_file_unchanged() {
+        let (host, _journal, workspace) = project_file_host();
+        let target = workspace.path().join("drift.rs");
+        let original = "fn compute() {\n        let total = 10;\n        return total;\n}\n";
+        std::fs::write(&target, original).unwrap();
+
+        let res = host
+            .execute(&call(
+                "edit",
+                serde_json::json!({
+                    "path": "drift.rs",
+                    "old_str": "fn compute() {\n    let total = 10;\n    return total;\n}",
+                    "new_str": "fn compute() {\n    return 20;\n}",
+                }),
+            ))
+            .await;
+        assert_eq!(res.status, ToolStatus::Failed);
+        assert!(!res.executed);
+        assert_eq!(res.meta["file_publication"], "not_published");
+        assert!(res.text.contains("old_str not found"), "{}", res.text);
+        assert!(
+            res.text.contains("Closest match (lines 1-4):"),
+            "{}",
+            res.text
+        );
+        assert!(res.text.contains("        let total = 10;"), "{}", res.text);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn with_kepik_home_refreshes_global_and_builtin_skills() {
+        let workspace = tempdir().unwrap();
+        let journal_home = tempdir().unwrap();
+        let custom_home = tempdir().unwrap();
+        let skill_dir = custom_home.path().join("skills").join("custom-guide");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: custom-guide\ndescription: Custom global guide\n---\nFollow custom steps.\n",
+        )
+        .unwrap();
+
+        let journal = Arc::new(Mutex::new(
+            Journal::new(journal_home.path(), "skill-refresh").unwrap(),
+        ));
+        let initial = RuntimeToolHost::new(journal, workspace.path(), "skill-refresh").unwrap();
+        assert!(!initial.has_skills());
+
+        // Binding a new KEPIK_HOME refreshes global skills from <kepik_home>/skills.
+        let refreshed = initial.with_kepik_home(custom_home.path());
+        assert!(refreshed.has_skills());
+        let custom_res = refreshed
+            .execute(&ToolCall {
+                id: "call-load-custom".into(),
+                ..call("load_skill", serde_json::json!({"name": "custom-guide"}))
+            })
+            .await;
+        assert_eq!(
+            custom_res.status,
+            ToolStatus::Succeeded,
+            "{}",
+            custom_res.text
+        );
+        assert_eq!(custom_res.meta["source"], "global");
+        assert!(
+            custom_res.text.contains("Follow custom steps."),
+            "{}",
+            custom_res.text
+        );
     }
 }

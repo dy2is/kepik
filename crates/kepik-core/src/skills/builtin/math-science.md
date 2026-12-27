@@ -18,5 +18,5 @@ description: Derivations, units, edge cases and numerical checks.
 - Verify numerical stability (cancellation, overflow/underflow, conditioning) when proposing algorithms.
 
 ## 4. Rigorous Honesty
-- Clearly distinguish proven steps and exact results from approximations, heuristics, empirical rules of thumb, or unverified conjectures.
+- Distinguish proven steps and exact results from approximations, heuristics, empirical rules of thumb, or conjectures in plain prose.
 - State exact conditions under which a theorem, bound, or model holds; never invent citations, constants, or experimental outcomes.

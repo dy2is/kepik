@@ -208,6 +208,17 @@ fn note_list_active(state: &TaskProjection) -> Vec<&NoteProjectionRecord> {
     rows
 }
 
+fn note_priority(kind: &str) -> u8 {
+    match kind {
+        "constraint" => 5,
+        "ruled_out" => 4,
+        "pitfall" => 3,
+        "hypothesis" => 2,
+        "decision" => 1,
+        _ => 0,
+    }
+}
+
 /// A named pair of competing active decisions (flag only, never resolved).
 type ClaimPair<'a> = (&'a DecisionProjectionRecord, &'a DecisionProjectionRecord);
 
@@ -630,7 +641,7 @@ impl TaskProjection {
         ));
         if !stale_opens.is_empty() {
             out.push(format!(
-                "stale: {} open tasks from earlier work lines (before ev:{since}) — not current; note(action=\"list\", kind=\"task\") to inspect",
+                "stale: {} open tasks from earlier work lines (before ev:{since}) — not current",
                 stale_opens.len()
             ));
         }
@@ -794,13 +805,11 @@ impl TaskProjection {
             if !stub.is_empty() {
                 out.push(truncate_chars(&format!("    · {stub}"), 170));
             }
-            out.push(
-                "    list them: note(action=\"list\", kind=\"attempt\", pattern=\"…\")".to_owned(),
-            );
+            out.push("    (remaining dead-ends omitted for brevity)".to_owned());
         }
         if !arch_dead.is_empty() {
             out.push(format!(
-                "--- {} earlier dead-ends from previous work lines ({}) — not shown; note(action=\"list\", kind=\"attempt\", pattern=\"…\") to search ---",
+                "--- {} earlier dead-ends from previous work lines ({}) — not shown ---",
                 arch_dead.len(),
                 class_breakdown(&arch_dead)
             ));
@@ -843,7 +852,7 @@ impl TaskProjection {
             }
             if pairs.len() > 3 {
                 out.push(format!(
-                    "  +{} more — note(action=\"list\", kind=\"decision\") to review them",
+                    "  +{} more competing claims omitted",
                     pairs.len() - 3
                 ));
             }
@@ -894,7 +903,7 @@ impl TaskProjection {
             lines.push(line);
         }
         let hyp_census = format!(
-            "{} open hypotheses{} — note(action='list', kind='hypothesis')",
+            "{} open hypotheses{}",
             hyps.len(),
             if arch_hyps > 0 {
                 format!(" (+{arch_hyps} from earlier lines)")
@@ -912,7 +921,7 @@ impl TaskProjection {
         ));
         if hyps.is_empty() && arch_hyps > 0 {
             out.push(format!(
-                "hypotheses: {arch_hyps} open, all from earlier work lines — note(action='list', kind='hypothesis') to inspect"
+                "hypotheses: {arch_hyps} open, all from earlier work lines"
             ));
         }
 
@@ -960,42 +969,66 @@ impl TaskProjection {
         ));
         if cur_decs.is_empty() && arch_decs > 0 {
             out.push(format!(
-                "decisions: {arch_decs} active, all from earlier work lines — note(action=\"list\", kind=\"decision\") to inspect"
+                "decisions: {arch_decs} active, all from earlier work lines"
             ));
         }
 
-        // 7 — notes (durable findings, session-wide)
+        // 7 — notes (durable findings, session-wide; budget-packed by priority + recency,
+        // never collapsed all-or-nothing into "N notes")
         let notes = note_list_active(self);
-        let lines: Vec<String> = notes
-            .iter()
-            .map(|n| {
-                format!(
-                    "- {} [{}] {} (ev:{})",
-                    n.id,
-                    n.kind,
-                    one_line(&n.text, 180),
-                    n.ev
-                )
-            })
-            .collect();
-        let stale = self.notes.values().filter(|n| n.status == "stale").count();
-        let note_census = format!(
-            "{} notes{}",
-            notes.len(),
-            if stale > 0 {
-                format!(" (+{stale} trimmed)")
-            } else {
-                String::new()
+        if !notes.is_empty() {
+            let head = "notes (durable findings — do NOT re-derive these):";
+            let head_len = head.chars().count();
+            let line_cap = 220_usize;
+            let cap_chars = ((budget as f64 * 0.18) as usize).max(line_cap + head_len + 4);
+            let formatted: Vec<String> = notes
+                .iter()
+                .map(|n| {
+                    let line = format!(
+                        "- {} [{}] {} (ev:{})",
+                        n.id,
+                        n.kind,
+                        one_line(&n.text, 180),
+                        n.ev
+                    );
+                    truncate_chars(&line, line_cap)
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..notes.len()).collect();
+            order.sort_by(|&a, &b| {
+                let na = notes[a];
+                let nb = notes[b];
+                note_priority(&nb.kind)
+                    .cmp(&note_priority(&na.kind))
+                    .then_with(|| nb.ev.cmp(&na.ev))
+                    .then_with(|| nb.id.cmp(&na.id))
+            });
+            let mut used = head_len;
+            let mut chosen: Vec<usize> = Vec::new();
+            for &idx in &order {
+                let line_cost = formatted[idx].chars().count() + 2;
+                let remaining_after = notes.len().saturating_sub(chosen.len() + 1);
+                let footer_cost = if remaining_after > 0 {
+                    format!(" (+{remaining_after} older)").chars().count() + 1
+                } else {
+                    0
+                };
+                if !chosen.is_empty() && used + line_cost + footer_cost > cap_chars {
+                    continue;
+                }
+                used += line_cost;
+                chosen.push(idx);
             }
-        );
-        out.extend(section(
-            "notes (durable findings — do NOT re-derive these)",
-            &lines,
-            (budget as f64 * 0.18) as usize,
-            8,
-            220,
-            &note_census,
-        ));
+            chosen.sort_unstable();
+            out.push(head.to_owned());
+            for &idx in &chosen {
+                out.push(format!(" {}", formatted[idx]));
+            }
+            let omitted = notes.len().saturating_sub(chosen.len());
+            if omitted > 0 {
+                out.push(format!(" (+{omitted} older)"));
+            }
+        }
 
         // 8 — held index census (NO watermark here on purpose: byte-stability)
         if !self.held.is_empty() {
@@ -1594,9 +1627,7 @@ mod tests {
             " - a7 exec `pytest tests/test_watchdog.py -k case7` → FAILED (exit=1) ×1 ev:16"
         ));
         assert!(out.contains("--- 7 more dead-ends not shown (7 exec) ---"));
-        assert!(
-            out.contains("    list them: note(action=\"list\", kind=\"attempt\", pattern=\"…\")")
-        );
+        assert!(!out.contains("note(action="));
 
         let out2 = state.render_state(
             4800,
@@ -1687,8 +1718,8 @@ mod tests {
             }
         }
         let out_many = many.render_state(4800, "", &super::RenderInputs::default());
-        assert!(out_many
-            .contains("  +1 more — note(action=\"list\", kind=\"decision\") to review them"));
+        assert!(out_many.contains("  +1 more competing claims omitted"));
+        assert!(!out_many.contains("note(action="));
 
         // Gate: >24 active decisions and zero conflicts -> no pairwise scan.
         let mut big = TaskProjection::default();
@@ -1812,5 +1843,73 @@ mod tests {
         // Empty projection: compass returns "" (never panics).
         let empty = TaskProjection::default();
         assert_eq!(empty.compass(200, &super::RenderInputs::default()), "");
+    }
+
+    #[test]
+    fn twelve_notes_render_without_all_or_nothing_collapse_and_omit_legacy_note_tool() {
+        use crate::memory::workstate_projection::NoteProjectionRecord;
+
+        let mut state = TaskProjection::default();
+        state.objective_ev = 1;
+        state.watermark = 100;
+        for i in 1..=9_i64 {
+            state.notes.insert(
+                i.to_string(),
+                NoteProjectionRecord {
+                    id: i,
+                    text: format!("older finding {i} about module internals"),
+                    kind: "finding".into(),
+                    status: "active".into(),
+                    ev: i as u64,
+                    wseq: i as u64,
+                },
+            );
+        }
+        state.notes.insert(
+            "10".into(),
+            NoteProjectionRecord {
+                id: 10,
+                text: "never modify migration checksums".into(),
+                kind: "constraint".into(),
+                status: "active".into(),
+                ev: 10,
+                wseq: 10,
+            },
+        );
+        state.notes.insert(
+            "11".into(),
+            NoteProjectionRecord {
+                id: 11,
+                text: "hypothesis about port 8080 was falsified".into(),
+                kind: "ruled_out".into(),
+                status: "active".into(),
+                ev: 11,
+                wseq: 11,
+            },
+        );
+        state.notes.insert(
+            "12".into(),
+            NoteProjectionRecord {
+                id: 12,
+                text: "avoid calling sync API inside async task".into(),
+                kind: "pitfall".into(),
+                status: "active".into(),
+                ev: 12,
+                wseq: 12,
+            },
+        );
+
+        let out = state.render_state(4800, "", &super::RenderInputs::default());
+        assert!(!out.contains("12 notes"), "{out}");
+        assert!(!out.contains("note(action="), "{out}");
+        assert!(out.contains("[constraint] never modify migration checksums"));
+        assert!(out.contains("[ruled_out] hypothesis about port 8080 was falsified"));
+        assert!(out.contains("[pitfall] avoid calling sync API inside async task"));
+
+        let tight = state.render_state(1200, "", &super::RenderInputs::default());
+        assert!(!tight.contains("12 notes"), "{tight}");
+        assert!(tight.contains("[constraint] never modify migration checksums"));
+        assert!(tight.contains("(+"));
+        assert!(tight.contains("older)"));
     }
 }

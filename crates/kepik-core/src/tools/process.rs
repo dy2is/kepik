@@ -1582,6 +1582,16 @@ fn is_benign_exit_command(command: &str) -> bool {
         // PowerShell aliases (notably diff) have different semantics. Unix
         // find returns zero for no matches and nonzero for actual errors.
         "diff" | "test" | "[" => cfg!(unix),
+        _ if first.eq_ignore_ascii_case("rg.exe")
+            || first.eq_ignore_ascii_case("grep.exe")
+            || first.eq_ignore_ascii_case("findstr")
+            || first.eq_ignore_ascii_case("findstr.exe")
+            || first.eq_ignore_ascii_case("where")
+            || first.eq_ignore_ascii_case("where.exe")
+            || first.eq_ignore_ascii_case("select-string") =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -1952,6 +1962,72 @@ mod tests {
             );
             assert!(!outcome.benign_exit, "non-benign: {command}");
             assert_eq!(outcome.classify_status(), "failed", "non-benign: {command}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn read_only_search_commands_exit_one_with_empty_stderr_classify_as_benign_observation() {
+        for command in [
+            "rg needle src/",
+            "rg.exe --line-number needle src/",
+            "grep -rn needle src/",
+            "grep.exe needle file.txt",
+            "findstr /S /I needle *.rs",
+            "FINDSTR.EXE needle file.txt",
+            "where /Q nonexistent_tool",
+            "where.exe /Q nonexistent_tool",
+            "Select-String -Pattern needle -Path src/*.rs",
+            "select-string -Quiet -Pattern needle -Path file.txt",
+        ] {
+            let outcome = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(1))),
+                command,
+                "",
+                &[],
+            );
+            assert!(outcome.benign_exit, "{command}");
+            assert_eq!(outcome.classify_status(), "benign_no_match", "{command}");
+
+            let exit_two = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(2))),
+                command,
+                "",
+                &[],
+            );
+            assert!(!exit_two.benign_exit, "exit 2: {command}");
+            assert_eq!(exit_two.classify_status(), "failed", "exit 2: {command}");
+
+            let with_stderr = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(1))),
+                command,
+                "rg: missing.txt: No such file or directory",
+                &[],
+            );
+            assert!(!with_stderr.benign_exit, "stderr: {command}");
+            assert_eq!(with_stderr.classify_status(), "failed", "stderr: {command}");
+        }
+
+        for unsafe_command in [
+            "rg needle | head -n 5",
+            "grep needle file.txt && rm file.txt",
+            "findstr needle file.txt > out.txt",
+            "where git; Remove-Item x",
+            "Select-String needle file.txt | Out-File out.txt",
+            "Select-String needle file.txt; echo done",
+        ] {
+            let outcome = ProcessOutcome::from_wait(
+                Ok(WaitResult::Exited(exit_status_with_code(1))),
+                unsafe_command,
+                "",
+                &[],
+            );
+            assert!(!outcome.benign_exit, "non-benign: {unsafe_command}");
+            assert_eq!(
+                outcome.classify_status(),
+                "failed",
+                "non-benign: {unsafe_command}"
+            );
         }
     }
 

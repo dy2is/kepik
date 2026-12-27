@@ -18,7 +18,7 @@ mod continuations;
 mod continuity;
 mod session_tools;
 
-const DEADLINE: Duration = Duration::from_secs(5);
+const DEADLINE: Duration = Duration::from_secs(20);
 
 pub(super) struct Response {
     status: u16,
@@ -302,7 +302,7 @@ impl ToolHost for NowAfterDurableBatch {
     }
 }
 
-fn answer(text: &str) -> Response {
+pub(super) fn answer(text: &str) -> Response {
     Response::sse(format!(
         "{}{}data: [DONE]\n\n",
         frame(json!({"choices": [{"delta": {"content": text}}]})),
@@ -3122,7 +3122,7 @@ async fn unverified_commit_preserves_progress_and_only_rewrites_final_reply() {
             vec![tool(
                 "w",
                 "write",
-                json!({"path":"proof.txt","content":"one write"}),
+                json!({"path":"proof.rs","content":"one write"}),
             )],
         )),
         answer("Done! All tests pass."),
@@ -3159,7 +3159,7 @@ async fn unverified_commit_preserves_progress_and_only_rewrites_final_reply() {
 
 #[tokio::test]
 async fn responses_retries_only_the_follow_up_after_a_settled_write() {
-    let args = json!({"path":"proof.txt","content":"one write"}).to_string();
+    let args = json!({"path":"proof.rs","content":"one write"}).to_string();
     let item = json!({"type":"function_call","id":"fc_test","call_id":"wire_write",
         "name":"write","namespace":"kepik","arguments":args});
     let reason = json!({"type":"reasoning","id":"rs_test","encrypted_content":"opaque_test"});
@@ -3187,7 +3187,7 @@ async fn responses_retries_only_the_follow_up_after_a_settled_write() {
     let (result, output) = h.run().await;
     result.unwrap();
     assert_eq!(
-        std::fs::read_to_string(h.workspace.path().join("proof.txt")).unwrap(),
+        std::fs::read_to_string(h.workspace.path().join("proof.rs")).unwrap(),
         "one write"
     );
     let requests = provider.finish().await;

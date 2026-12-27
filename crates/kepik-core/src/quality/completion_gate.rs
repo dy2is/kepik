@@ -124,10 +124,10 @@ impl CompletionHonestyDecision {
 pub struct CompletionHonestyGate;
 
 impl CompletionHonestyGate {
-    /// Evaluate the open turn before its `turn_end`. A resumed turn or a
-    /// mid-turn user message retains all effects since the previous terminal.
-    /// Only current checks can verify a new mutation, and they must cover the
-    /// cumulative workspace, including any earlier unresolved effects.
+    /// Evaluate the open turn before its `turn_end`. Evaluates the current
+    /// turn's workspace changes without pulling in closed clean mutations from
+    /// earlier turns, while still failing closed if any earlier unresolved
+    /// `uncertain_paths` remain on the session.
     pub fn evaluate_turn(
         events: &[JournalEvent],
         final_narrative: &str,
@@ -142,7 +142,13 @@ impl CompletionHonestyGate {
             return Self::evaluate(&changes, &[], final_narrative);
         }
         if start > 0 {
-            changes = ChangeSet::from_journal_events(events);
+            let prior = ChangeSet::from_journal_events(&events[..start]);
+            if !prior.uncertain_paths.is_empty() {
+                changes.uncertain_paths.extend(prior.uncertain_paths);
+                changes.protected_touches.extend(prior.protected_touches);
+                changes.protected_touches.sort();
+                changes.protected_touches.dedup();
+            }
         }
         Self::evaluate_fold(&fold_check_receipts(changes, turn), final_narrative)
     }
@@ -201,7 +207,13 @@ impl CompletionHonestyGate {
             },
             CompletionEvidenceVerdict::Verified => CompletionHonestyOutcome::Verified,
             CompletionEvidenceVerdict::Unverified { reasons } => {
-                if claims_completion {
+                if is_non_code_export_only(change_set)
+                    && reasons
+                        .iter()
+                        .all(|reason| reason == "missing_check_receipt")
+                {
+                    CompletionHonestyOutcome::NotApplicable
+                } else if claims_completion {
                     CompletionHonestyOutcome::Unverified {
                         reasons: reasons.clone(),
                         downgraded_narrative: downgrade_unverified_narrative(
@@ -224,19 +236,69 @@ impl CompletionHonestyGate {
     }
 }
 
-fn downgrade_unverified_narrative(original: &str, reasons: &[String]) -> String {
-    let reason_summary = if reasons.is_empty() {
-        "missing_check_receipt".to_owned()
-    } else {
-        reasons.join(", ")
+fn is_non_code_artifact_path(path: &str) -> bool {
+    let Some(file_name) = path.rsplit('/').next().filter(|name| !name.is_empty()) else {
+        return false;
     };
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "csv" | "tsv" | "log" | "rst" | "adoc" | "asciidoc"
+    )
+}
+
+fn is_non_code_export_only(change_set: &ChangeSet) -> bool {
+    !change_set.is_empty()
+        && !change_set.has_uncertain()
+        && !change_set.has_protected_touches()
+        && change_set
+            .entries
+            .keys()
+            .all(|path| is_non_code_artifact_path(path))
+}
+
+fn humanize_unverified_reasons(reasons: &[String]) -> String {
+    if reasons.is_empty() {
+        return "no verification check was run after the latest edits (missing_check_receipt)"
+            .to_owned();
+    }
+    reasons
+        .iter()
+        .map(|reason| {
+            if reason == "missing_check_receipt" {
+                "no verification check was run after the latest edits (missing_check_receipt)"
+                    .to_owned()
+            } else if reason.starts_with("stale_change_set_sha256") {
+                format!("the latest check predates subsequent edits ({reason})")
+            } else if reason.starts_with("zero_collected_tests:") {
+                format!("the test command collected zero tests ({reason})")
+            } else if reason.starts_with("non_authoritative_exit_status:") {
+                format!(
+                    "the command exit status was masked by a shell pipeline or fallback ({reason})"
+                )
+            } else if reason.starts_with("nonzero_exit_code:") {
+                format!("the verification command exited with a failure status ({reason})")
+            } else if reason.starts_with("missing_collected_count:") {
+                format!("no test count was observed in the command output ({reason})")
+            } else if reason.starts_with("malformed_check_receipt:") {
+                format!("a recorded check receipt was incomplete ({reason})")
+            } else {
+                reason.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn downgrade_unverified_narrative(original: &str, reasons: &[String]) -> String {
+    let explanation = humanize_unverified_reasons(reasons);
     let trimmed = original.trim();
     if trimmed.is_empty() {
-        format!(
-            "[Unverified] Completion cannot be verified without a fresh authoritative check receipt ({reason_summary})."
-        )
+        format!("[Unverified] Completion could not be verified: {explanation}.")
     } else {
-        format!("[Unverified] Changes lack a current check ({reason_summary}).\n\n{trimmed}")
+        format!("[Unverified] Could not verify these changes: {explanation}.\n\n{trimmed}")
     }
 }
 
@@ -253,10 +315,14 @@ mod tests {
     }
 
     fn write(call: &str) -> [JournalEvent; 2] {
+        write_path(call, "src/lib.rs")
+    }
+
+    fn write_path(call: &str, path: &str) -> [JournalEvent; 2] {
         [
             row(json!({
                 "kind": "action", "call_id": call, "tool": "write",
-                "arguments": {"path": "src/lib.rs", "content": call}
+                "arguments": {"path": path, "content": call}
             })),
             row(json!({
                 "kind": "tool_result", "call_id": call, "tool": "write",
@@ -299,18 +365,21 @@ mod tests {
         events.push(row(json!({"kind": "quality_check"})));
         events.push(row(json!({"kind": "turn_end"})));
         events.push(row(json!({"kind": "turn_start"})));
+        let turn_start_idx = events.len();
         let next = write("second");
-        let partial = ChangeSet::from_journal_events(&next);
         events.extend(next);
         events.push(row(json!({"kind": "user", "text": "Continue"})));
-        let cumulative = ChangeSet::from_journal_events(&events);
+        let third = write("third");
+        let partial = ChangeSet::from_journal_events(&third);
+        events.extend(third);
+        let turn_cumulative = ChangeSet::from_journal_events(&events[turn_start_idx..]);
         events.push(check(&partial));
         let stale = CompletionHonestyGate::evaluate_turn(&events, "Done!");
         assert!(stale.is_unverified());
-        assert_eq!(stale.change_set_sha256, cumulative.digest());
+        assert_eq!(stale.change_set_sha256, turn_cumulative.digest());
         assert_eq!(stale.matched_receipt_count, 0);
 
-        events.push(check(&cumulative));
+        events.push(check(&turn_cumulative));
         let verified = CompletionHonestyGate::evaluate_turn(&events, "Done!");
         assert!(verified.is_verified());
         assert_eq!(verified.matched_receipt_count, 1);
@@ -319,6 +388,75 @@ mod tests {
         let malformed = CompletionHonestyGate::evaluate_turn(&events, "Done!");
         assert!(malformed.is_unverified());
         assert_eq!(malformed.reasons(), &["malformed_check_receipt:1"]);
+    }
+
+    #[test]
+    fn closed_prior_turn_unverified_edit_does_not_bleed_into_verified_new_turn() {
+        let mut events = write_path("t1_w", "src/old.rs").to_vec();
+        events.push(row(json!({"kind": "turn_end"})));
+        events.push(row(json!({"kind": "turn_start"})));
+        let turn_two = write_path("t2_w", "src/new.rs");
+        let turn_two_changes = ChangeSet::from_journal_events(&turn_two);
+        events.extend(turn_two);
+        events.push(check(&turn_two_changes));
+
+        let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+        assert!(decision.is_verified(), "{decision:?}");
+        assert_eq!(decision.change_set_sha256, turn_two_changes.digest());
+        assert_eq!(decision.matched_receipt_count, 1);
+    }
+
+    #[test]
+    fn non_code_export_artifacts_are_exempt_from_missing_check_receipt() {
+        for path in [
+            "docs/transcript.md",
+            "exports/summary.markdown",
+            "out/report.csv",
+            "logs/session.log",
+            "notes/guide.rst",
+            "notes/spec.adoc",
+        ] {
+            let events = write_path("doc1", path).to_vec();
+            let decision = CompletionHonestyGate::evaluate_turn(&events, "Done! Exported.");
+            assert!(
+                decision.is_not_applicable(),
+                "expected NotApplicable for {path}, got {decision:?}"
+            );
+            assert_eq!(decision.stop_reason(), None);
+            assert_eq!(
+                decision.effective_narrative("Done! Exported."),
+                "Done! Exported."
+            );
+        }
+
+        // Source, build, config, and mixed turns still require a check receipt.
+        for path in [
+            "Cargo.toml",
+            "package.json",
+            "src/lib.rs",
+            "scripts/check.py",
+            "app/index.ts",
+            "app/index.js",
+            "app/Main.kt",
+            "app/App.java",
+            "main.go",
+            "main.c",
+            "main.cpp",
+            "run.sh",
+            "build.ps1",
+            "config.yaml",
+            "config.toml",
+            "Patch.smali",
+            "AndroidManifest.xml",
+            "CLAUDE.md",
+        ] {
+            let events = write_path("code1", path).to_vec();
+            let decision = CompletionHonestyGate::evaluate_turn(&events, "Done!");
+            assert!(
+                decision.is_unverified(),
+                "expected Unverified for {path}, got {decision:?}"
+            );
+        }
     }
 
     #[test]

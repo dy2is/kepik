@@ -1323,60 +1323,136 @@ impl TaskProjection {
     }
 
     fn fold_note_field(&mut self, event: &Map<String, Value>, ev: u64, field: &str) {
-        let Some(items) = event.get(field).and_then(Value::as_array) else {
+        let has_list = event.get(field).and_then(Value::as_array);
+        let retire = event.get("retire_notes").and_then(Value::as_array);
+        let adds = event.get("add_notes").and_then(Value::as_array);
+        if has_list.is_none() && retire.is_none() && adds.is_none() {
             return;
-        };
-        let mut active = HashSet::new();
-        for raw in items.iter().filter_map(Value::as_object) {
-            let Some(id) = py_note_id(raw.get("id")) else {
-                continue;
-            };
-            let text = one_line(&py_truthy_str(raw.get("text")), 220);
-            if text.is_empty() {
-                continue;
-            }
-            let key = id.to_string();
-            active.insert(key.clone());
-            // Python `str(raw.get("kind") or (old.kind if old else "finding"))`.
-            let kind = {
-                let coerced = py_truthy_str(raw.get("kind"));
-                if !coerced.is_empty() {
-                    coerced
-                } else {
-                    self.notes
-                        .get(&key)
-                        .map(|x| x.kind.clone())
-                        .unwrap_or_else(|| "finding".to_owned())
+        }
+        if let Some(items) = has_list {
+            let mut active = HashSet::new();
+            for raw in items.iter().filter_map(Value::as_object) {
+                let Some(id) = py_note_id(raw.get("id")) else {
+                    continue;
+                };
+                let text = one_line(&py_truthy_str(raw.get("text")), 220);
+                if text.is_empty() {
+                    continue;
                 }
-            };
-            if let Some(old) = self.notes.get_mut(&key) {
-                // Update: text/kind/status/ev move; wseq is preserved (oracle
-                // :569 updates only those four fields).
-                old.text = text;
-                old.kind = kind;
-                old.status = "active".into();
-                old.ev = ev;
-            } else {
-                // Create: always bump the global counter; a payload wseq is
-                // ignored here (oracle :567 uses `_bump_wseq()`, not honoring).
-                self.wseq += 1;
-                let wseq = self.wseq;
-                self.notes.insert(
-                    key,
-                    NoteProjectionRecord {
-                        id,
-                        text,
-                        kind,
-                        status: "active".into(),
-                        ev,
-                        wseq,
-                    },
-                );
+                let key = id.to_string();
+                active.insert(key.clone());
+                // Python `str(raw.get("kind") or (old.kind if old else "finding"))`.
+                let kind = {
+                    let coerced = py_truthy_str(raw.get("kind"));
+                    if !coerced.is_empty() {
+                        coerced
+                    } else {
+                        self.notes
+                            .get(&key)
+                            .map(|x| x.kind.clone())
+                            .unwrap_or_else(|| "finding".to_owned())
+                    }
+                };
+                if let Some(old) = self.notes.get_mut(&key) {
+                    // Update: text/kind/status/ev move; wseq is preserved (oracle
+                    // :569 updates only those four fields).
+                    old.text = text;
+                    old.kind = kind;
+                    old.status = "active".into();
+                    old.ev = ev;
+                } else {
+                    // Create: always bump the global counter; a payload wseq is
+                    // ignored here (oracle :567 uses `_bump_wseq()`, not honoring).
+                    self.wseq += 1;
+                    let wseq = self.wseq;
+                    self.notes.insert(
+                        key,
+                        NoteProjectionRecord {
+                            id,
+                            text,
+                            kind,
+                            status: "active".into(),
+                            ev,
+                            wseq,
+                        },
+                    );
+                }
+            }
+            for (id, note) in self.notes.iter_mut() {
+                if !active.contains(id) && note.status == "active" {
+                    note.status = "stale".into();
+                }
             }
         }
-        for (id, note) in self.notes.iter_mut() {
-            if !active.contains(id) && note.status == "active" {
-                note.status = "stale".into();
+        if let Some(retire_items) = retire {
+            for raw_id in retire_items {
+                if let Some(id) = py_note_id(Some(raw_id)) {
+                    let key = id.to_string();
+                    if let Some(note) = self.notes.get_mut(&key) {
+                        if note.status == "active" {
+                            note.status = "stale".into();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(add_items) = adds {
+            let mut next_id = self
+                .notes
+                .values()
+                .map(|n| n.id)
+                .filter(|&id| id > 0)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            for raw in add_items.iter().filter_map(Value::as_object) {
+                let id = match py_note_id(raw.get("id")) {
+                    Some(id) if id > 0 => id,
+                    _ => {
+                        let allocated = next_id;
+                        next_id += 1;
+                        allocated
+                    }
+                };
+                if id >= next_id {
+                    next_id = id + 1;
+                }
+                let text = one_line(&py_truthy_str(raw.get("text")), 220);
+                if text.is_empty() {
+                    continue;
+                }
+                let key = id.to_string();
+                let kind = {
+                    let coerced = py_truthy_str(raw.get("kind"));
+                    if !coerced.is_empty() {
+                        coerced
+                    } else {
+                        self.notes
+                            .get(&key)
+                            .map(|x| x.kind.clone())
+                            .unwrap_or_else(|| "finding".to_owned())
+                    }
+                };
+                if let Some(old) = self.notes.get_mut(&key) {
+                    old.text = text;
+                    old.kind = kind;
+                    old.status = "active".into();
+                    old.ev = ev;
+                } else {
+                    self.wseq += 1;
+                    let wseq = self.wseq;
+                    self.notes.insert(
+                        key,
+                        NoteProjectionRecord {
+                            id,
+                            text,
+                            kind,
+                            status: "active".into(),
+                            ev,
+                            wseq,
+                        },
+                    );
+                }
             }
         }
     }
@@ -6227,5 +6303,38 @@ mod tests {
             assert_eq!(recovered.projection, projection);
             assert_eq!(std::fs::read(&cache).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn ruled_out_notes_and_incremental_note_fields_fold_cleanly() {
+        let root = tempdir().unwrap();
+        let mut journal = mw_journal(root.path());
+        append_obj(
+            &mut journal,
+            "todo",
+            serde_json::json!({
+                "items": [],
+                "notes": [
+                    {"id": 1, "kind": "ruled_out", "text": "Port 8080 is not the blocker"},
+                    {"id": 2, "kind": "finding", "text": "Config lives in app.toml"}
+                ]
+            }),
+        );
+        append_obj(
+            &mut journal,
+            "todo",
+            serde_json::json!({
+                "retire_notes": [2],
+                "add_notes": [
+                    {"text": "Use TLS 1.3 only", "kind": "constraint"}
+                ]
+            }),
+        );
+        let state = TaskProjection::reduce(journal.events()).unwrap();
+        assert_eq!(state.notes["1"].kind, "ruled_out");
+        assert_eq!(state.notes["1"].status, "active");
+        assert_eq!(state.notes["2"].status, "stale");
+        assert_eq!(state.notes["3"].kind, "constraint");
+        assert_eq!(state.notes["3"].status, "active");
     }
 }

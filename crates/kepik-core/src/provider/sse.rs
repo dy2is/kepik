@@ -5,6 +5,7 @@
 pub(super) struct Frames {
     partial: Vec<u8>,
     data: Option<String>,
+    heartbeat: bool,
 }
 
 impl Frames {
@@ -26,11 +27,19 @@ impl Frames {
             };
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let blank = line.is_empty();
-            if !blank && !line.starts_with(b":") {
-                // Activity includes framing (event, id, empty data), never
-                // comment pings. A silent provider must still time out.
-                *activity = true;
-                append_data(&mut self.data, line)?;
+            if !blank {
+                if line.starts_with(b":") {
+                    // Valid complete SSE comment/heartbeat lines (e.g. `: keepalive`,
+                    // `: ping`) keep the stream alive during long reasoning pauses
+                    // without counting as content activity.
+                    if std::str::from_utf8(line).is_ok() {
+                        self.heartbeat = true;
+                    }
+                } else {
+                    // Activity includes framing (event, id, empty data).
+                    *activity = true;
+                    append_data(&mut self.data, line)?;
+                }
             }
             self.partial.clear();
             if blank && self.data.is_some() {
@@ -40,6 +49,11 @@ impl Frames {
         self.partial.extend_from_slice(input);
         *input = &[];
         Ok(None)
+    }
+
+    /// Consume any valid SSE comment heartbeat observed since the last call.
+    pub(super) fn take_heartbeat(&mut self) -> bool {
+        std::mem::take(&mut self.heartbeat)
     }
 
     /// The provider adapters accept a final data line without a separator.
@@ -106,5 +120,26 @@ mod tests {
         assert!(activity);
         assert_eq!(rest, b"data: \xff\n\n");
         assert!(frames.next(&mut rest, &mut activity).is_err());
+    }
+
+    #[test]
+    fn valid_sse_comment_heartbeats_are_tracked_only_when_complete() {
+        let mut frames = Frames::default();
+        let mut activity = false;
+        let mut partial = &b": keep"[..];
+        assert!(frames.next(&mut partial, &mut activity).unwrap().is_none());
+        assert!(!activity);
+        assert!(!frames.take_heartbeat());
+
+        let mut complete = &b"alive\n\n"[..];
+        assert!(frames.next(&mut complete, &mut activity).unwrap().is_none());
+        assert!(!activity);
+        assert!(frames.take_heartbeat());
+        assert!(!frames.take_heartbeat());
+
+        let mut ping = &b": ping\r\n\r\n"[..];
+        assert!(frames.next(&mut ping, &mut activity).unwrap().is_none());
+        assert!(!activity);
+        assert!(frames.take_heartbeat());
     }
 }

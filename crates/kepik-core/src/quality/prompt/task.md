@@ -1,8 +1,9 @@
 ## Task
 
-- Inspect the relevant files and conventions first; use tools before guessing. Turn rough goals into verifiable outcomes.
-- For substantial work, load_skill when a listed skill matches.
-- Batch independent reads and reuse unchanged evidence; fix the cause and check related cases.
-- Done means every requested outcome is checked. Report the actual result and any remaining uncertainty.
-- Difficulty or unfamiliar code is not a blocker. If blocked, finish other permitted work and report what was asked, what you tried, the exact blocker and what would resolve it.
-- Never mask failures in shell pipelines (check $LASTEXITCODE in PowerShell; never let Out-String or echo hide a non-zero exit), never fake broken build assets unless asked, and stop retrying after 2-3 identical environment/permission errors to ask the user.
+- Inspect files and conventions first; use tools before guessing. Load a matching skill (`load_skill`) when it fits.
+- Infer intent on casual ("vibe") prompts: take sensible, reversible defaults and act; ask only on irreversible forks or missing external facts.
+- Batch reads; keep edits surgical and idiomatic without unrelated churn.
+- Fix root causes structurally across sibling paths; skip band-aids, swallowed errors, fake mocks, dead wrappers, speculative abstractions, or stubs (`todo!()`, `unimplemented!()`).
+- Work autonomously to verified completion without offloading mechanical steps. When an approach fails repeatedly, diagnose and pivot instead of retrying blindly; stop after 2-3 identical env/permission blocks.
+- Never mask pipeline exits (`$LASTEXITCODE`; no `Out-String`/`echo` hiding errors) or fake broken assets.
+- Done means outcomes are checked. Difficulty is not a blocker. If blocked, finish safe work and report what was asked, what you tried, the blocker and the fix.

@@ -171,11 +171,12 @@ impl ProviderError {
         }
     }
 
-    /// Only typed Responses failures can retry a follow-up. The decoder
-    /// never releases calls from a failed response. Earlier calls must all
-    /// have settled. Other adapters keep the original turn-wide barrier.
+    /// Retrying a dropped or stalled stream before executing any tool call from
+    /// the failed attempt cannot duplicate earlier tool side effects once all
+    /// previously accepted tool calls have settled (`calls == settled`). Only an
+    /// unsettled prior call (`calls != settled`) carries effect risk.
     pub(crate) fn effect_risk(&self, calls: usize, settled: usize) -> bool {
-        calls != 0 && (!matches!(self, Self::Responses(_)) || calls != settled)
+        calls != settled
     }
 
     /// A bare 429 can mean a daily limit. Give a fresh request one chance
@@ -257,6 +258,9 @@ pub struct RetryBudget {
     /// Retries already spent on this objective before the turn started.
     /// Seeded from the journal so a resume cannot reset the storm.
     prior_retries: u32,
+    /// Retries already retired after subsequent healthy requests within the
+    /// same turn, still counted toward the monotonic objective ceiling.
+    retired_retries: u32,
     /// Set when `claim_for` refused because the objective ceiling was hit.
     ceiling_hit: bool,
 }
@@ -271,7 +275,7 @@ impl RetryBudget {
     /// Retries allowed for one objective, counted across resumes. The journal
     /// is the source of truth, so this ceiling is monotonic for the objective
     /// and cannot be re-armed by `Continue` or by a recovery resume.
-    pub const OBJECTIVE_MAX_RETRIES: u32 = 24;
+    pub const OBJECTIVE_MAX_RETRIES: u32 = 120;
 
     pub fn new(max_retries: u8) -> Self {
         Self {
@@ -281,6 +285,7 @@ impl RetryBudget {
             setup_timeouts: 0,
             setup_timeout_step: 0,
             prior_retries: 0,
+            retired_retries: 0,
             ceiling_hit: false,
         }
     }
@@ -363,8 +368,21 @@ impl RetryBudget {
     }
 
     pub(crate) fn total_retries(self) -> u32 {
-        self.setup_timeouts
+        self.retired_retries
+            .saturating_add(self.setup_timeouts)
             .saturating_add(u32::from(self.retries_used) + u32::from(self.setup_server_extra_used))
+    }
+
+    /// Record a healthy request completion so isolated transient hiccups across
+    /// a 200-300 step autonomous turn do not exhaust the per-burst allowance,
+    /// while still preserving those retries against `OBJECTIVE_MAX_RETRIES`.
+    pub fn note_healthy_request(&mut self) {
+        let burst = u32::from(self.retries_used) + u32::from(self.setup_server_extra_used);
+        if burst > 0 {
+            self.retired_retries = self.retired_retries.saturating_add(burst);
+            self.retries_used = 0;
+            self.setup_server_extra_used = 0;
+        }
     }
 
     pub(crate) fn begin_request(&mut self) {
@@ -484,12 +502,18 @@ mod tests {
     #[test]
     fn setup_server_extra_budget_extends_shared_budget_by_two() {
         let mut budget = RetryBudget::for_turn();
-        assert_eq!(budget.claim(), Some(0));
-        assert_eq!(budget.claim(), Some(1));
-        assert_eq!(budget.claim(), Some(2));
+        for expected in 0..RetryBudget::DEFAULT_MAX_RETRIES {
+            assert_eq!(budget.claim(), Some(expected));
+        }
         assert!(!budget.can_retry(false));
-        assert_eq!(budget.claim_setup_server_extra(), Some(3));
-        assert_eq!(budget.claim_setup_server_extra(), Some(4));
+        assert_eq!(
+            budget.claim_setup_server_extra(),
+            Some(RetryBudget::DEFAULT_MAX_RETRIES)
+        );
+        assert_eq!(
+            budget.claim_setup_server_extra(),
+            Some(RetryBudget::DEFAULT_MAX_RETRIES + 1)
+        );
         assert_eq!(budget.claim_setup_server_extra(), None);
     }
 
@@ -573,19 +597,26 @@ mod tests {
         let mut budget = RetryBudget::for_turn();
         let timeout = RetryStage::SetupTimeout;
         let server = RetryClass::Server;
-        for _ in 0..5 {
+        for _ in 0..RetryBudget::DEFAULT_MAX_RETRIES {
             assert!(budget.claim_for(RetryStage::Setup, server, false));
             assert!(budget.claim_for(timeout, server, false));
         }
-        assert_eq!(budget.delay_step(timeout), 5);
+        let setup_claims = u32::from(RetryBudget::DEFAULT_MAX_RETRIES);
+        assert_eq!(budget.delay_step(timeout), RetryBudget::DEFAULT_MAX_RETRIES);
         budget.begin_request();
         // The per-request count restarts, but the ramp cannot fall back below
         // what this objective already paid: otherwise every request 524s at 1s.
-        assert_eq!(budget.next_setup_timeout(), 6);
-        assert_eq!(budget.delay_step(timeout), 5);
+        assert_eq!(budget.next_setup_timeout(), setup_claims + 1);
+        assert_eq!(budget.delay_step(timeout), RetryBudget::DEFAULT_MAX_RETRIES);
         assert!(budget.has_setup_timeouts());
-        assert_eq!(budget.total_retries(), 10);
-        assert_eq!(budget.delay_step(RetryStage::Setup), 3);
+        assert_eq!(budget.total_retries(), setup_claims * 2);
+        assert_eq!(
+            budget.delay_step(RetryStage::Setup),
+            RetryBudget::DEFAULT_MAX_RETRIES
+        );
+        for _ in 0..RetryBudget::SETUP_SERVER_EXTRA_MAX {
+            assert!(budget.claim_for(RetryStage::Setup, server, false));
+        }
         assert!(!budget.claim_for(RetryStage::Setup, server, false));
         assert!(!budget.claim_for(timeout, server, true));
         let error = ProviderError::Http {
@@ -676,5 +707,53 @@ mod tests {
         assert_eq!(budget.claim(), Some(1));
         assert_eq!(budget.claim(), None);
         assert!(!budget.can_retry(true));
+    }
+
+    #[test]
+    fn effect_risk_allows_retries_when_all_prior_calls_are_settled() {
+        let stall = ProviderError::Stall {
+            phase: "next content",
+            seconds: 90,
+        };
+        let http_502 = ProviderError::Http {
+            retry_after: None,
+            status: 502,
+            body: "bad gateway".into(),
+        };
+        let incomplete = ProviderError::Incomplete("dropped".into());
+
+        // Settled prior tool calls (`calls == settled`) carry zero effect risk
+        // across all providers (non-Responses and Responses alike) when the
+        // stream fails before executing any new tool call.
+        for error in [&stall, &http_502, &incomplete] {
+            assert!(!error.effect_risk(0, 0));
+            assert!(!error.effect_risk(5, 5));
+            assert!(error.effect_risk(5, 4));
+            assert!(error.effect_risk(1, 0));
+        }
+    }
+
+    #[test]
+    fn healthy_requests_refresh_burst_budget_while_preserving_objective_ceiling() {
+        let mut budget = RetryBudget::for_turn();
+        for _ in 0..20 {
+            assert!(budget.claim_for(RetryStage::Stream, RetryClass::Stall, false));
+            assert!(budget.claim_for(RetryStage::Stream, RetryClass::Server, false));
+            budget.note_healthy_request();
+            assert_eq!(budget.retries_used(), 0);
+            assert_eq!(budget.remaining(), RetryBudget::DEFAULT_MAX_RETRIES);
+        }
+        assert_eq!(budget.total_retries(), 40);
+        assert!(!budget.objective_ceiling_reached());
+
+        // Fast fail on non-retryable 4xx statuses stays intact.
+        for status in [400_u16, 401, 402, 403] {
+            let err = ProviderError::Http {
+                retry_after: None,
+                status,
+                body: "client error".into(),
+            };
+            assert_eq!(err.retry_class(), None);
+        }
     }
 }

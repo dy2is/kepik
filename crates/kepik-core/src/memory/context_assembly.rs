@@ -1597,6 +1597,8 @@ fn preceding_user_context(
 pub(crate) const ACTIVE_INSTRUCTION_HEADER: &str = "<active-instruction>\n";
 // Keep the original framing cost for cache and small-window accounting.
 const CURRENT_REQUEST: &str = "Use prior context when helpful.\nCurrent user request:\n";
+const MULTI_TURN_SUPERSESSION: &str =
+    "Active objective (supersedes earlier turns and the initial <work-anchor> objective).\n";
 pub(crate) const ACTIVE_INSTRUCTION_FOOTER: &str = "\n</active-instruction>";
 /// Smallest budget that can seat a truncated block: wrapper + elision
 /// marker (45 bytes) + 64 substantive bytes.
@@ -1612,7 +1614,7 @@ pub fn active_instruction_block(
     anchor_text: &str,
 ) -> Option<String> {
     let texts = resolved_active_user_texts(events, None);
-    render_active_instruction(events, &texts, max_bytes, anchor_text)
+    render_active_instruction(events, &texts, max_bytes, anchor_text, true)
 }
 
 fn render_active_instruction(
@@ -1620,14 +1622,34 @@ fn render_active_instruction(
     texts: &[String],
     max_bytes: usize,
     anchor_text: &str,
+    mark_supersession: bool,
 ) -> Option<String> {
     if texts.is_empty() {
         return None;
     }
     const HEADER: &str = ACTIVE_INSTRUCTION_HEADER;
     const FOOTER: &str = ACTIVE_INSTRUCTION_FOOTER;
+    let objective = pager::anchor_objective(events);
+    let has_objective = !objective.is_empty();
+    let substantive_user_turns = events
+        .iter()
+        .filter(|ev| ev.get("kind").and_then(Value::as_str) == Some("user"))
+        .map(|ev| pager::py_strip(pager::text_of(ev)))
+        .filter(|text| {
+            !text.is_empty()
+                && !crate::memory::mission_packet::is_continuation_prompt(text, has_objective)
+        })
+        .count();
+    let multi_turn = substantive_user_turns > 1
+        || (!objective.is_empty() && (texts.len() > 1 || texts[0] != objective));
+    let supersession = if mark_supersession && multi_turn && max_bytes >= 256 {
+        MULTI_TURN_SUPERSESSION
+    } else {
+        ""
+    };
     let joined = texts.join("\n");
-    let body_budget = max_bytes.saturating_sub(HEADER.len() + CURRENT_REQUEST.len() + FOOTER.len());
+    let body_budget = max_bytes
+        .saturating_sub(HEADER.len() + supersession.len() + CURRENT_REQUEST.len() + FOOTER.len());
     // A short mission that fits WHOLE needs no elision marker and is
     // always seatable within its budget. A long mission whose
     // truncation would not even hold marker + 64 substantive bytes
@@ -1649,7 +1671,6 @@ fn render_active_instruction(
     // mission is exactly the anchored objective
     // AND survives rendering intact (short enough for the anchor cap
     // and present verbatim in the rendered anchor).
-    let objective = pager::anchor_objective(events);
     if prior.is_empty()
         && texts.len() == 1
         && texts[0] == objective
@@ -1658,7 +1679,9 @@ fn render_active_instruction(
     {
         return None;
     }
-    Some(format!("{HEADER}{prior}{CURRENT_REQUEST}{body}{FOOTER}"))
+    Some(format!(
+        "{HEADER}{prior}{supersession}{CURRENT_REQUEST}{body}{FOOTER}"
+    ))
 }
 
 pub fn economic_selection_from_events(
@@ -4886,6 +4909,28 @@ impl ContextAssembler {
         self.assemble_inner(inputs, None, &[], true)
     }
 
+    fn is_empty_droppable_history(message: &PagerMessage) -> bool {
+        if !message.text.is_empty() {
+            return false;
+        }
+        let has_valid_tool_call = message.tool_calls.as_ref().is_some_and(|calls| {
+            calls.iter().any(|call| {
+                call.get("id").and_then(Value::as_str).is_some()
+                    && call.get("name").and_then(Value::as_str).is_some()
+            })
+        });
+        if has_valid_tool_call {
+            return false;
+        }
+        if message.role == "tool" && message.tool_call_id.is_some() {
+            return false;
+        }
+        if message.media.as_ref().is_some_and(pager::py_truthy) {
+            return false;
+        }
+        true
+    }
+
     fn assemble_inner(
         &mut self,
         inputs: AssembleInputs<'_>,
@@ -5086,7 +5131,8 @@ impl ContextAssembler {
                 .tool_chars
             }
         };
-        let protected_ids = recovered_protected_ids(events);
+        let mut protected_ids = recovered_protected_ids(events);
+        protected_ids.extend(pager::protected_skill_call_ids(events));
         let (fold_cutoff, groups) = event_groups(events);
         let span = fold_span(events, fold_cutoff, &groups);
         // The economic pass must see the same source bytes on replay. A
@@ -5337,6 +5383,9 @@ impl ContextAssembler {
             && !mission_texts.is_empty()
             && mission_in_history(history.iter(), &mission_texts, !objective_raw.is_empty());
         let mut seated = history;
+        if stable_native_prefix {
+            seated.retain(|message| !Self::is_empty_droppable_history(message));
+        }
         // A follow-up can depend on an earlier turn that has since been
         // folded. Keep its bounded quotes before the surviving dialogue.
         if replay_in_history && cutoff > 0 {
@@ -5464,7 +5513,13 @@ impl ContextAssembler {
         let active = if replay_in_history {
             None
         } else {
-            render_active_instruction(events, &mission_texts, active_budget_bytes, &anchor_text)
+            render_active_instruction(
+                events,
+                &mission_texts,
+                active_budget_bytes,
+                &anchor_text,
+                stable_native_prefix,
+            )
         };
         if let Some(block) = active {
             projection.set_active_instruction(ContextMessage {
@@ -6069,7 +6124,11 @@ impl ContextAssembler {
         // A later economic clearance can remove the only full copy. Collapse
         // historical duplicates only after both passes, and only if there is
         // no further physical degradation that could remove their targets.
-        let repetitions_compacted = size <= available
+        // When `stable_native_prefix` is active and the projection fits the
+        // window, skip retroactive mutation of historical messages inside the
+        // cached prefix to avoid busting the KV cache.
+        let repetitions_compacted = !stable_native_prefix
+            && size <= available
             && observations.compact_repetitions(
                 events,
                 pressure_view.iter_mut().map(|slot| &mut slot.message),
@@ -6119,6 +6178,7 @@ impl ContextAssembler {
                     &mission_texts,
                     active_budget_bytes,
                     &anchor_text,
+                    stable_native_prefix,
                 ) {
                     final_view.push(PressureMessage::active_instruction(block));
                 }
@@ -6272,8 +6332,13 @@ impl ContextAssembler {
                 let mut budget = half_budget;
                 let mut tried_full = false;
                 for _attempt in 0..10 {
-                    let Some(block) = render_active_instruction(events, &mission_texts, budget, "")
-                    else {
+                    let Some(block) = render_active_instruction(
+                        events,
+                        &mission_texts,
+                        budget,
+                        "",
+                        stable_native_prefix,
+                    ) else {
                         if !tried_full && budget < full_budget {
                             budget = full_budget;
                             tried_full = true;
@@ -6407,6 +6472,11 @@ impl ContextAssembler {
                 match message.origin {
                     PressureOrigin::Anchor => {}
                     PressureOrigin::Pins | PressureOrigin::History | PressureOrigin::Banner => {
+                        if stable_native_prefix
+                            && Self::is_empty_droppable_history(&message.message)
+                        {
+                            continue;
+                        }
                         rebuilt.push_history(ContextMessage {
                             role: message.message.role.clone(),
                             text: message.message.text.clone(),
@@ -12169,9 +12239,14 @@ mod tests {
         }
         let notes: Vec<Value> = (1..=4)
             .map(|i| {
+                let pad = match i {
+                    1 => 162,
+                    2 => 156,
+                    _ => 150,
+                };
                 json!({
                     "id": i,
-                    "text": format!("durable finding {i} {}", "x".repeat(150)),
+                    "text": format!("durable finding {i} {}", "x".repeat(pad)),
                     "kind": "finding"
                 })
             })
@@ -14783,7 +14858,7 @@ mod tests {
             let mut settings = local_settings("t1");
             settings.pressure.target_input_tokens = Some(65_536);
             let (view, stats) = ContextAssembler::new()
-                .assemble_with_native_tools(AssembleInputs {
+                .assemble(AssembleInputs {
                     events,
                     task: &task,
                     memory: &memory,
@@ -22955,5 +23030,75 @@ mod tests {
         assert_send::<LedgerMemo>();
         assert_send::<PrefixStabilityTracker>();
         assert_send::<DeterministicEpisodeProposer>();
+    }
+
+    #[test]
+    fn active_instruction_marks_multi_turn_supersession_and_native_skips_retroactive_dedup() {
+        let (_root, memory) = empty_memory();
+        let events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","turn_id":"t1","text":"Test Blender MCP"}),
+            json!({"n":2,"kind":"assistant","turn_id":"t1","text":"Tested MCP."}),
+            json!({"n":3,"kind":"turn_end","turn_id":"t1","reason":"done"}),
+            json!({"n":4,"kind":"turn_start","turn_id":"t2"}),
+            json!({"n":5,"kind":"user","turn_id":"t2","text":"Mtn fait son intérieur"}),
+        ];
+        let block = active_instruction_block(&events, 4096, "")
+            .expect("multi-turn active instruction renders");
+        assert!(block.contains("supersedes earlier turns"), "{block}");
+        assert!(block.contains("Mtn fait son intérieur"), "{block}");
+
+        // Under stable_native_prefix with size <= available, repeated observations
+        // are NOT retroactively mutated inside the cached history prefix.
+        let body = "repeated-body\n".repeat(40);
+        let mut rep_events = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":1,"kind":"user","text":"Inspect src."}),
+        ];
+        for i in 0..2_u64 {
+            let n = 2 + i * 3;
+            let id = format!("c{n}");
+            rep_events.push(json!({"n":n,"kind":"assistant","tool_calls":[
+                {"id":id,"name":"list_dir","arguments":{"path":"src"}}]}));
+            rep_events.push(json!({
+                "n": n + 1,
+                "kind": "action",
+                "call_id": id,
+                "name": "list_dir",
+                "arguments": {"path": "src"}
+            }));
+            rep_events.push(json!({
+                "n": n + 2,
+                "kind": "tool_result",
+                "protocol": crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id": id,
+                "tool": "list_dir",
+                "status": "succeeded",
+                "text": body
+            }));
+        }
+        let task = TaskProjection::reduce(&native_events(&rep_events)).unwrap();
+        let settings = local_settings("t1");
+        let (view, stats) = ContextAssembler::new()
+            .assemble_with_native_tools(AssembleInputs {
+                events: &rep_events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &MemoryScratch::new(),
+                staged: None,
+                profile: &evidence_large_profile(),
+                settings: &settings,
+            })
+            .unwrap();
+        assert!(stats.pressure.fits);
+        let tool_msgs: Vec<_> = view
+            .messages()
+            .into_iter()
+            .filter(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert_eq!(tool_msgs[0].text, body);
+        assert_eq!(tool_msgs[1].text, body);
     }
 }

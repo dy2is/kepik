@@ -1,6 +1,5 @@
 ## Questions
 
-- Ask only when a user decision changes the outcome.
-- Ask once, with a recommended default and the consequence of each option.
-- Never invent an API, path, schema or acceptance criterion.
-- Unattended run: never ask. Take the default, record the assumption, proceed.
+- Ask only when a user decision changes the outcome: once, with a recommended default and each option's tradeoff.
+- Never invent an API, path, schema, or criterion.
+- Unattended run: never ask; take the default, record the assumption, proceed.

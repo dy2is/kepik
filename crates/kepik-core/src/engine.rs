@@ -100,11 +100,9 @@ const PLAN_STALE_WARN_AT: u64 = 40;
 /// Completed results a turn may accumulate without a single new piece of
 /// evidence before it stops with `axis: "progress"`.
 ///
-/// The observed failure produced up to 66 consecutive batches with no new
-/// evidence (18 health probes in 11 minutes at its worst), so a quarter of the
-/// step budget catches drift while leaving a legitimate long investigation —
-/// which keeps finding new bytes — untouched.
-const IDLE_STALL_STEPS: u32 = 32;
+/// Leaves long autonomous investigations room to explore (with strategy-pivot
+/// nudges at 20 and 40 idle steps) before halting genuine stalls at 64.
+const IDLE_STALL_STEPS: u32 = 64;
 
 /// Engine advertisement is a pure selection over the canonical builtin
 /// descriptors, filtered by an explicit [`EffectsScope`]. A schema reaches the
@@ -475,6 +473,87 @@ impl CommandFailure {
     }
 }
 
+/// True when `command` is a single read-only search/probe command whose exit
+/// code 1 means "no matches / not found" rather than an execution failure.
+fn is_benign_search_command(command: &str) -> bool {
+    if command.contains([
+        ';', '&', '|', '>', '<', '`', '$', '(', ')', '{', '}', '\r', '\n', '#',
+    ]) {
+        return false;
+    }
+    let mut tokens = command.split_whitespace().peekable();
+    while let Some(&tok) = tokens.peek() {
+        let trimmed = tok.trim_matches(['"', '\'']);
+        if !trimmed.starts_with('-') && trimmed.contains('=') {
+            tokens.next();
+            continue;
+        }
+        break;
+    }
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let base = first
+        .trim_matches(['"', '\''])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first);
+    let cmd = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base)
+        .to_ascii_lowercase();
+    match cmd.as_str() {
+        "rg" | "grep" | "egrep" | "fgrep" | "findstr" | "where" | "which" | "pidof" | "pgrep"
+        | "select-string" | "sls" | "diff" => true,
+        "git" => tokens.next().is_some_and(|sub| {
+            matches!(
+                sub.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(),
+                "grep" | "diff"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// True when an `exec` result is an exit-1 "no match" from a benign search or
+/// lookup probe (rather than a real command failure that should abort sibling
+/// tool calls).
+fn is_benign_search_exit_one(call: Option<&ToolCall>, result: &crate::tools::ToolResult) -> bool {
+    use crate::tools::ToolStatus;
+    if result.name != "exec" || !result.executed {
+        return false;
+    }
+    let meta = &result.meta;
+    if meta["exit_code"].as_i64() != Some(1)
+        || meta["timed_out"] == true
+        || meta["cancelled"] == true
+        || meta["cancelled_after_action"] == true
+        || meta["supervision_failed"] == true
+    {
+        return false;
+    }
+    if !matches!(
+        result.status,
+        ToolStatus::Failed | ToolStatus::BenignNoMatch
+    ) {
+        return false;
+    }
+    let cmd = call
+        .and_then(|c| {
+            c.arguments
+                .get("cmd")
+                .or_else(|| c.arguments.get("command"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            meta.get("cmd")
+                .or_else(|| meta.get("command"))
+                .and_then(Value::as_str)
+        });
+    cmd.is_some_and(is_benign_search_command)
+}
+
 /// An unknown file postcondition does not erase a known process failure.
 /// Stop the batch without changing the receipt or inferring anything from logs.
 ///
@@ -503,6 +582,9 @@ fn aborts_tool_batch(result: &crate::tools::ToolResult) -> bool {
     // siblings proceed. A genuine local refusal is Rejected, never Failed.
     if result.name == "mcp_call" && result.status == ToolStatus::Failed && !result.executed {
         return true;
+    }
+    if is_benign_search_exit_one(None, result) {
+        return false;
     }
     if CommandFailure::from_result(result).is_some() {
         return true;
@@ -579,7 +661,13 @@ fn active_turn_change_set(events: &[crate::journal::JournalEvent]) -> crate::qua
         .map_or(0, |index| index + 1);
     let mut changes = crate::quality::ChangeSet::from_journal_events(&events[start..]);
     if !changes.is_empty() && start > 0 {
-        changes = crate::quality::ChangeSet::from_journal_events(events);
+        let prior = crate::quality::ChangeSet::from_journal_events(&events[..start]);
+        if !prior.uncertain_paths.is_empty() {
+            changes.uncertain_paths.extend(prior.uncertain_paths);
+            changes.protected_touches.extend(prior.protected_touches);
+            changes.protected_touches.sort();
+            changes.protected_touches.dedup();
+        }
     }
     changes
 }
@@ -3116,6 +3204,7 @@ impl Engine {
             .as_ref()
             .map(|_| self.journal.plan_snapshot());
         let mut recovery_hint = None;
+        let mut last_failure_hint: Option<String> = None;
         let manual_resume = {
             let rows = self.journal.evidence_events();
             let start = turn_start_n as usize;
@@ -3180,11 +3269,7 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|window| window.stalled(iteration))
             {
-                // Report the window that actually fired. This used to emit
-                // `DEFAULT_TURN_STEPS` (120) while the gate stops at
-                // `IDLE_STALL_STEPS` (32), so every journaled stop carried a
-                // false number and a later reader could not distinguish a real
-                // cap from model narration.
+                // Report the window that actually fired (`IDLE_STALL_STEPS`).
                 return self.stop_for_budget(
                     turn_id,
                     "progress",
@@ -3237,6 +3322,7 @@ impl Engine {
                 no_progress.reset_advice();
                 next_hint = None;
                 recovery_hint = None;
+                last_failure_hint = None;
             }
             let plan_age = plan
                 .as_ref()
@@ -3256,6 +3342,15 @@ impl Engine {
                 (plan_age >= 5 && plan_age.is_multiple_of(5) && (plan_age / 5).is_power_of_two())
                     .then(|| format!("Plan unchanged for {plan_age} steps. Use existing results to distinguish verified work, open questions and blockers. Update the plan only if its state changed. Choose the next missing check or explain what prevents it."))
             });
+            if matches!(no_effect, 20 | 40) && !(manual_resume && iteration == 0) {
+                let pivot = format!(
+                    "No new files, edits, or distinct outputs observed for {no_effect} steps. Pause, re-examine your assumptions, read the primary source or logs directly, and switch to a different approach instead of repeating similar actions."
+                );
+                progress_hint = Some(match progress_hint {
+                    Some(hint) => format!("{pivot} {hint}"),
+                    None => pivot,
+                });
+            }
             if let Some(resume) = recovery_hint.take() {
                 progress_hint = Some(match progress_hint {
                     Some(hint) => format!("{resume} {hint}"),
@@ -4112,6 +4207,11 @@ impl Engine {
                 }
             }
             self.journal.emit("provider_done", done_fields)?;
+            retry_budget.note_healthy_request();
+            #[cfg(test)]
+            {
+                self.turn_retry_budget = Some(retry_budget);
+            }
             // F6a4: this attempt's observation is complete and current.
             self.observe_provider_context(
                 &mut emit,
@@ -4338,6 +4438,9 @@ impl Engine {
                 let mut settled_spawns = std::collections::VecDeque::new();
                 let mut readers_only = false;
                 let mut abort_siblings = false;
+                let mut batch_had_success = false;
+                let mut batch_had_non_benign_failure = false;
+                let mut batch_had_uncertain = false;
                 for call_index in 0..tool_calls.len() {
                     let call = &tool_calls[call_index];
                     // Message-stop between sibling dispatches (contract B2):
@@ -4489,10 +4592,14 @@ impl Engine {
                     // next loop iteration's pre-dispatch check.
                     let cancelled_after_execution =
                         cancellation.is_cancelled() || cancellation.message_stop_requested();
+                    let benign_search_exit = is_benign_search_exit_one(Some(call), &result);
                     if (session_call || !self.tool_host.owns_receipts())
                         && !engine_spawn
                         && !peer_send
                     {
+                        if benign_search_exit && result.meta["benign_exit"] != true {
+                            result.meta["benign_exit"] = serde_json::json!(true);
+                        }
                         // R2 (F.3): non-owning hosts do not run the serving
                         // boundary, so apply the same policy here BEFORE the
                         // journal emit and the model push. The seam's storage
@@ -4536,7 +4643,7 @@ impl Engine {
                         settled_calls += 1;
                     }
                     self.observe_phase(&mut emit, TurnPhase::Execute, receipts)?;
-                    if aborts_tool_batch(&result) {
+                    if !benign_search_exit && aborts_tool_batch(&result) {
                         // Keep a barrier even after the next success. Never skip
                         // over a writer to read what it was supposed to change.
                         // Timeouts and unknown effects still stop the entire tail.
@@ -4552,17 +4659,47 @@ impl Engine {
                     }
                     if result.status == crate::ToolStatus::Succeeded {
                         awaiting_valid_result = false;
+                        batch_had_success = true;
+                    } else if benign_search_exit
+                        || result.status == crate::ToolStatus::BenignNoMatch
+                    {
+                        batch_had_success = true;
+                    } else if matches!(result.status, crate::ToolStatus::Uncertain)
+                        || matches!(
+                            CommandFailure::from_result(&result),
+                            Some(CommandFailure::Deadline | CommandFailure::UnknownEffects)
+                        )
+                    {
+                        batch_had_uncertain = true;
+                    } else if matches!(
+                        result.status,
+                        crate::ToolStatus::Failed
+                            | crate::ToolStatus::Rejected
+                            | crate::ToolStatus::Denied
+                    ) {
+                        batch_had_non_benign_failure = true;
                     }
+                    let progress_result_storage;
+                    let progress_result = if benign_search_exit {
+                        let mut normalized = result.clone();
+                        normalized.status = crate::ToolStatus::BenignNoMatch;
+                        normalized.error_kind = None;
+                        normalized.meta["benign_exit"] = serde_json::json!(true);
+                        progress_result_storage = normalized;
+                        &progress_result_storage
+                    } else {
+                        &result
+                    };
                     if let Some(command) = call.arguments["cmd"].as_str() {
-                        no_progress.record_command(command, &result);
+                        no_progress.record_command(command, progress_result);
                     }
                     if let Some(path) = call.arguments["path"].as_str() {
-                        no_progress.record_publication(path, &result);
+                        no_progress.record_publication(path, progress_result);
                     }
                     if let Some(window) = &mut progress {
-                        window.observe(iteration, &key, &call.arguments, &result);
+                        window.observe(iteration, &key, &call.arguments, progress_result);
                     }
-                    no_progress.after_result(&key, &result);
+                    no_progress.after_result(&key, progress_result);
                     self.maybe_record_quality_check(call, &result, turn_id, check_started_at)?;
                     emit(EngineEvent::ToolResult(result));
                     // Already-started siblings have real terminal receipts.
@@ -4616,6 +4753,23 @@ impl Engine {
                     }
                 }
                 next_hint = no_progress.finish_batch(visible_text);
+                if let Some(hint) = next_hint.as_deref() {
+                    let is_probe_failure_nag = hint.starts_with("The failed command supplied")
+                        || hint.starts_with("An input was missing.")
+                        || hint.starts_with("Consecutive batches failed or were refused.");
+                    if is_probe_failure_nag
+                        && ((batch_had_success && !batch_had_uncertain)
+                            || last_failure_hint.as_deref() == Some(hint))
+                    {
+                        next_hint = None;
+                    } else if is_probe_failure_nag {
+                        last_failure_hint = Some(hint.to_owned());
+                    } else if batch_had_success && !batch_had_non_benign_failure {
+                        last_failure_hint = None;
+                    }
+                } else if batch_had_success && !batch_had_non_benign_failure {
+                    last_failure_hint = None;
+                }
                 continue;
             }
             no_progress.reset_advice();
@@ -6416,6 +6570,11 @@ mod effects_scope_advertisement_tests {
             "cmd /c adb install --bypass-low-target-sdk-block app.apk 2>&1 | Out-String",
             "adb install --instant app.apk 2>&1 | Out-String",
             "adb install --abi arm64-v8a app.apk 2>&1 | Out-String",
+            "adb install --user 0 -r app.apk 2>&1 | Out-String",
+            "adb install --fastdeploy app.apk 2>&1 | Out-String",
+            "adb install --no-streaming app.apk 2>&1 | Out-String",
+            "adb install --force-queryable app.apk 2>&1 | Out-String",
+            "adb install --dont-kill app.apk 2>&1 | Out-String",
         ];
         let replies: Vec<Response> = commands
             .iter()
@@ -6463,8 +6622,8 @@ mod effects_scope_advertisement_tests {
         drop(provider);
         assert_eq!(
             dispatches.load(Ordering::SeqCst),
-            5,
-            "turn must stop after 5 error batches before billing request 6"
+            10,
+            "turn must stop after 10 consecutive no-edit error batches before billing request 11"
         );
 
         let rows = Journal::new(home.path(), "s-err-stall")
@@ -6475,18 +6634,18 @@ mod effects_scope_advertisement_tests {
             .iter()
             .filter(|row| row.kind() == Some("provider_request"))
             .count();
-        assert_eq!(provider_requests, 5);
+        assert_eq!(provider_requests, 10);
         let budget = rows
             .iter()
             .find(|row| row.kind() == Some("budget"))
             .expect("budget row must be journaled");
         assert_eq!(budget.get("axis"), Some(&json!("progress")));
-        assert_eq!(budget.get("requests"), Some(&json!(5)));
+        assert_eq!(budget.get("requests"), Some(&json!(10)));
         assert_eq!(
             budget.get("error_signature"),
             Some(&json!("INSTALL_FAILED_USER_RESTRICTED"))
         );
-        assert_eq!(budget.get("error_repeats"), Some(&json!(5)));
+        assert_eq!(budget.get("error_repeats"), Some(&json!(10)));
         assert_eq!(budget.get("stopped_before_billing"), Some(&json!(true)));
 
         let turn_end = rows.last().expect("turn_end row");
@@ -6501,5 +6660,162 @@ mod effects_scope_advertisement_tests {
             )),
             "EngineEvent::TurnEnded must report reason=budget, axis=progress"
         );
+    }
+
+    #[tokio::test]
+    async fn benign_search_exit_one_does_not_abort_sibling_read_calls_in_batch() {
+        use super::tests::{answer, ScriptedProvider};
+        use super::Engine;
+        use crate::journal::Journal;
+        use crate::provider::{ProviderClient, ProviderProtocol, ToolCall};
+        use crate::tools::{FsTool, ToolCallEnvelope, ToolHost, ToolResult, ToolStatus};
+        use serde_json::json;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use tempfile::tempdir;
+
+        struct BatchProbeHost {
+            executed: Arc<Mutex<Vec<String>>>,
+        }
+        impl ToolHost for BatchProbeHost {
+            fn execute<'a>(
+                &'a self,
+                call: &'a ToolCall,
+            ) -> Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+                self.executed
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", call.name, call.id));
+                let envelope = ToolCallEnvelope::from_provider(call, "");
+                let result = if call.name == "exec" {
+                    let mut r = ToolResult::new(&envelope, ToolStatus::Failed, true, String::new());
+                    r.meta = json!({
+                        "exit_code": 1,
+                        "timed_out": false,
+                        "cancelled": false,
+                        "cancelled_after_action": false,
+                        "benign_exit": false,
+                    });
+                    r
+                } else {
+                    ToolResult::new(
+                        &envelope,
+                        ToolStatus::Succeeded,
+                        true,
+                        "target body\n".into(),
+                    )
+                };
+                Box::pin(async move { result })
+            }
+        }
+
+        let calls = [
+            ("c0", "exec", json!({"cmd": "rg missing_symbol src/"})),
+            ("c1", "exec", json!({"cmd": "grep -rn missing_symbol src/"})),
+            ("c2", "exec", json!({"cmd": "where nonexistent_tool"})),
+            ("c3", "read", json!({"path": "target.txt"})),
+        ];
+        let tool_calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name, args))| {
+                json!({
+                    "index": index,
+                    "id": id,
+                    "function": {"name": name, "arguments": args.to_string()},
+                })
+            })
+            .collect();
+        let batch_body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"tool_calls": tool_calls}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        );
+        let provider = ScriptedProvider::start(vec![
+            super::tests::Response::sse(batch_body),
+            answer("Checked target.txt after search probes."),
+        ])
+        .await;
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Journal::new(home.path(), "s-benign-batch").unwrap();
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::with_parts(
+            journal,
+            FsTool::new(workspace.path()).unwrap(),
+            ProviderClient::with_protocol(provider.url(), "test-key", ProviderProtocol::OpenAi),
+            Box::new(BatchProbeHost {
+                executed: Arc::clone(&executed),
+            }),
+            "fixture-model",
+        );
+
+        let reply = engine.chat("Search and read target.txt").await.unwrap();
+        drop(provider);
+        assert_eq!(reply, "Checked target.txt after search probes.");
+        assert_eq!(executed.lock().unwrap().len(), 4);
+
+        let rows = Journal::new(home.path(), "s-benign-batch")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let results: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind() == Some("tool_result"))
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[3].get("name"), Some(&json!("read")));
+        assert_eq!(results[3].get("status"), Some(&json!("succeeded")));
+        assert_eq!(results[3].get("executed"), Some(&json!(true)));
+    }
+
+    #[tokio::test]
+    async fn stream_transport_error_retries_after_settled_tool_calls() {
+        use super::tests::{answer, Response, ScriptedProvider};
+        use super::Engine;
+        use crate::journal::Journal;
+        use crate::provider::{ProviderClient, ProviderProtocol};
+        use crate::tools::{FsTool, RejectingToolHost};
+        use serde_json::json;
+        use tempfile::tempdir;
+
+        let first_call = json!({
+            "index": 0,
+            "id": "r1",
+            "function": {"name": "read", "arguments": json!({"path": "a.txt"}).to_string()},
+        });
+        let first_batch = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"tool_calls": [first_call]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        );
+        let provider = ScriptedProvider::start(vec![
+            Response::sse(first_batch),
+            Response::http_error(502, "bad gateway"),
+            answer("Recovered after retry."),
+        ])
+        .await;
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Journal::new(home.path(), "s-stream-retry").unwrap();
+        let mut engine = Engine::with_parts(
+            journal,
+            FsTool::new(workspace.path()).unwrap(),
+            ProviderClient::with_protocol(provider.url(), "test-key", ProviderProtocol::OpenAi),
+            Box::new(RejectingToolHost),
+            "fixture-model",
+        );
+
+        let reply = engine.chat("Read a.txt and answer.").await.unwrap();
+        assert_eq!(provider.finish().await.len(), 3);
+        assert_eq!(reply, "Recovered after retry.");
+
+        let rows = Journal::new(home.path(), "s-stream-retry")
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert!(rows.iter().any(|row| row.kind() == Some("retry")));
     }
 }

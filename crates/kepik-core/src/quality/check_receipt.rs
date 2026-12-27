@@ -7,7 +7,9 @@
 //! [`CompletionEvidenceVerdict`] states (`Verified`, `Unverified`, `Blocked`).
 
 use crate::journal::JournalEvent;
-use crate::memory::evidence::{collected_a_test, exit_status_is_authoritative};
+use crate::memory::evidence::{
+    collected_a_test, exit_status_is_authoritative, is_direct_test_command, is_test_cmd,
+};
 use crate::quality::change_set::ChangeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,7 +52,8 @@ impl CheckReceipt {
     ) -> Self {
         let command = command.into();
         let authoritative_exit_status = exit_status_is_authoritative(&command);
-        let collected_count = if !collected_a_test(output) {
+        let is_test_command = is_test_cmd(&command) && is_direct_test_command(&command);
+        let collected_count = if is_test_command && !collected_a_test(output) {
             Some(0)
         } else {
             parsed_collected_count
@@ -113,8 +116,9 @@ impl CheckReceipt {
             Some(Value::Null) | None => None,
             Some(value) => Some(value.as_u64().ok_or(CheckReceiptError::BadField)?),
         };
+        let is_test_command = is_test_cmd(&command) && is_direct_test_command(&command);
         let collected_count = match event.get("output").and_then(Value::as_str) {
-            Some(output) if !collected_a_test(output) => Some(0),
+            Some(output) if is_test_command && !collected_a_test(output) => Some(0),
             _ => collected_count,
         };
         let started_at = event.get("started_at").and_then(Value::as_u64).unwrap_or(0);
@@ -246,9 +250,23 @@ impl CompletionEvidenceVerdict {
             return Self::Unverified { reasons };
         }
 
+        // Group receipts on `current_digest` by check identity (`check_id` or
+        // identical normalized command) so a later run supersedes an earlier
+        // failed run of the same check on the same ChangeSet, while preserving
+        // any distinct failing check.
+        let mut latest_receipts: Vec<&CheckReceipt> = Vec::with_capacity(current_receipts.len());
+        for receipt in current_receipts {
+            let cmd = receipt.command.trim();
+            latest_receipts.retain(|prior| {
+                prior.check_id != receipt.check_id
+                    && (cmd.is_empty() || prior.command.trim() != cmd)
+            });
+            latest_receipts.push(receipt);
+        }
+
         let mut failures = Vec::new();
         let mut has_fresh = false;
-        for receipt in current_receipts {
+        for receipt in latest_receipts {
             if receipt.is_fresh_for(change_set) {
                 has_fresh = true;
             } else {
@@ -574,5 +592,94 @@ mod tests {
         assert_eq!(fold.completion_verdict, CompletionEvidenceVerdict::Verified);
         assert_eq!(fold.check_receipts.len(), 1);
         assert_eq!(fold.malformed_check_count, 0);
+    }
+
+    #[test]
+    fn later_passing_check_clears_earlier_failure_on_same_change_set() {
+        let cs = sample_change_set();
+        let failed_unit = CheckReceipt::from_command_output(
+            "call_1_0",
+            "cargo test --workspace",
+            1,
+            "test result: FAILED. 0 passed; 1 failed",
+            Some(1),
+            cs.digest(),
+            100,
+            200,
+        );
+        let passed_unit = CheckReceipt::from_command_output(
+            "call_2_0",
+            "cargo test --workspace",
+            0,
+            "running 3 tests\ntest result: ok. 3 passed; 0 failed",
+            Some(3),
+            cs.digest(),
+            300,
+            400,
+        );
+        assert_eq!(
+            CompletionEvidenceVerdict::evaluate(&cs, &[failed_unit.clone(), passed_unit.clone()]),
+            CompletionEvidenceVerdict::Verified
+        );
+
+        // Same check_id re-run also clears earlier failure.
+        let failed_named = CheckReceipt {
+            check_id: "check:unit".into(),
+            ..failed_unit
+        };
+        let passed_named = CheckReceipt {
+            check_id: "check:unit".into(),
+            ..passed_unit.clone()
+        };
+        assert_eq!(
+            CompletionEvidenceVerdict::evaluate(&cs, &[failed_named, passed_named]),
+            CompletionEvidenceVerdict::Verified
+        );
+
+        // Distinct check B whose latest run still failed keeps verdict Unverified.
+        let failed_clippy = CheckReceipt::from_command_output(
+            "call_3_0",
+            "cargo clippy --all-targets",
+            101,
+            "error: unused variable",
+            Some(1),
+            cs.digest(),
+            500,
+            600,
+        );
+        let mixed = CompletionEvidenceVerdict::evaluate(&cs, &[passed_unit, failed_clippy]);
+        assert!(!mixed.is_verified());
+        assert_eq!(mixed.reasons(), &["nonzero_exit_code:call_3_0".to_owned()]);
+    }
+
+    #[test]
+    fn non_test_verification_command_with_zero_passing_output_stays_verified() {
+        let cs = sample_change_set();
+        for (id, cmd, output) in [
+            (
+                "build",
+                "cargo build --workspace",
+                "Compiling kepik-core v0.1.0\n0 passing warnings\nFinished `dev` profile",
+            ),
+            (
+                "clippy",
+                "cargo clippy --all-targets",
+                "no tests run during clippy\nFinished `dev` profile",
+            ),
+            (
+                "rustc",
+                "rustc --crate-type lib src/lib.rs",
+                "note: 0 passing items skipped",
+            ),
+        ] {
+            let receipt =
+                CheckReceipt::from_command_output(id, cmd, 0, output, Some(1), cs.digest(), 10, 20);
+            assert_eq!(receipt.collected_count, Some(1), "{cmd}");
+            assert!(receipt.is_fresh_for(&cs), "{cmd}");
+            assert_eq!(
+                CompletionEvidenceVerdict::evaluate(&cs, &[receipt]),
+                CompletionEvidenceVerdict::Verified
+            );
+        }
     }
 }

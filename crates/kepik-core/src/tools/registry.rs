@@ -342,7 +342,7 @@ pub fn builtin_descriptors_for_access(
             object_schema(
                 &["path"],
                 json!({
-                    "path": bounded_string(1, 4096, "Workspace-relative file path."),
+                    "path": bounded_string(1, 4096, "Workspace-relative file path, or a retained kepik-scratch://... or kepik-output://... handle."),
                     "offset": {
                         "type": "integer",
                         "minimum": 1,
@@ -541,8 +541,13 @@ pub fn builtin_descriptors_for_access(
                         }
                         _ => "File.",
                     };
+                    let handle_note = if tool.name == "read" {
+                        " Retained kepik-scratch://... and kepik-output://... handles are also accepted."
+                    } else {
+                        ""
+                    };
                     tool.input_schema["properties"]["path"]["description"] = json!(format!(
-                        "{location} Relative paths start in the project. Use a local absolute path outside it. Protected state, links and parent traversal are refused."
+                        "{location} Relative paths start in the project. Use a local absolute path outside it. Protected state, links and parent traversal are refused.{handle_note}"
                     ));
                 }
                 "spawn" => {
@@ -638,6 +643,12 @@ pub fn plan_descriptor() -> ToolDescriptor {
         MAX_NOTE_TEXT_CHARS, MAX_STEP_ID_CHARS, MAX_STEP_TEXT_CHARS, MAX_WORKING_NOTES,
     };
 
+    let note_max_chars = MAX_NOTE_TEXT_CHARS.max(600);
+    let note_kind = json!({
+        "type": "string",
+        "maxLength": 32,
+        "description": "decision, finding, hypothesis, ruled_out, constraint, or pitfall"
+    });
     let step = object_schema(
         &["text", "status"],
         json!({
@@ -650,16 +661,26 @@ pub fn plan_descriptor() -> ToolDescriptor {
     let note = object_schema(
         &["text"],
         json!({
-            "text": bounded_string(1, MAX_NOTE_TEXT_CHARS, "A concise, user-visible project note."),
-            "kind": {"type": "string", "description": "decision, finding, hypothesis, constraint, or pitfall"}
+            "text": bounded_string(1, note_max_chars, "A concise, user-visible project note."),
+            "kind": note_kind.clone()
+        }),
+    );
+    let add_note = object_schema(
+        &["text"],
+        json!({
+            "id": {"type": "integer", "minimum": 1, "description": "Optional note ID to update in place; omit to append a new note."},
+            "kind": note_kind,
+            "text": bounded_string(1, note_max_chars, "A concise, user-visible project note.")
         }),
     );
     descriptor(
         "update_plan",
-        "Update the session's visible checklist and durable notes after inspecting the project on multi-step work. Supply steps, notes, or both. Each supplied list replaces its previous contents. Omit a list to keep it or send [] to clear it. Never include secrets or private reasoning.",
+        "Update the session's visible checklist and durable notes after inspecting the project on multi-step work. Supply steps, notes, add_notes, or retire_notes. Supplied steps or notes replace their previous contents (omit to keep, [] to clear); add_notes upserts/appends notes without erasing existing ones; retire_notes removes obsolete note IDs. Never include secrets or private reasoning.",
         object_schema(&[], json!({
             "steps": {"type": "array", "items": step},
-            "notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": note}
+            "notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": note},
+            "add_notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": add_note, "description": "Append new notes or upsert existing notes by id without erasing existing notes."},
+            "retire_notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": {"type": "integer", "minimum": 1}, "description": "Integer IDs of obsolete notes to remove."}
         })),
         tool_result_schema(),
         ToolEffect::ReadOnly,
@@ -921,16 +942,48 @@ mod tests {
             .all(|tool| tool.name != plan.name));
         plan.validate_arguments(&json!({
             "steps": [{"text": "Test", "status": "in_progress"}],
-            "notes": [{"text": "Tests run offline."}]
+            "notes": [{"text": "Tests run offline."}],
+            "add_notes": [
+                {"kind": "ruled_out", "text": "x".repeat(600)},
+                {"id": 2, "kind": "decision", "text": "Updated note"}
+            ],
+            "retire_notes": [1, 3]
         }))
         .unwrap();
         for invalid in [
             json!({"steps": [{"text": "Test"}]}),
             json!({"steps": [{"text":"Test","status":"done","verified":true}]}),
             json!({"notes": [{"text": "Test", "reasoning": "private"}]}),
+            json!({"notes": [{"text": "x".repeat(601)}]}),
+            json!({"add_notes": [{"kind": "finding"}]}),
+            json!({"add_notes": [{"id": 0, "text": "Bad id"}]}),
+            json!({"add_notes": [{"text": "Extra", "unknown": true}]}),
+            json!({"retire_notes": [0]}),
             json!({"notes": [], "other": true}),
         ] {
-            assert!(plan.validate_arguments(&invalid).is_err());
+            assert!(plan.validate_arguments(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn read_path_description_mentions_retained_handles_in_all_access_modes() {
+        for access in [
+            crate::tools::WorkspaceAccess::Project,
+            crate::tools::WorkspaceAccess::MachineFiles,
+            crate::tools::WorkspaceAccess::MachineCommands,
+        ] {
+            let tools = builtin_descriptors_for_access(
+                EffectsScope::WriteEditExec,
+                ToolGates::default(),
+                crate::tools::sandbox::NetworkMode::Isolated,
+                access,
+            );
+            let read = tools.iter().find(|d| d.name == "read").unwrap();
+            let path_desc = read.input_schema["properties"]["path"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(path_desc.contains("kepik-scratch://"), "{path_desc}");
+            assert!(path_desc.contains("kepik-output://"), "{path_desc}");
         }
     }
 

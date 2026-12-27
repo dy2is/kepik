@@ -844,6 +844,59 @@ pub fn micro_compact_to_target(
     )
 }
 
+/// Call IDs of the latest 4 succeeded `load_skill` tool results so
+/// specialist playbooks stay inline across `tool_chars` and micro-compact eviction.
+pub(crate) fn protected_skill_call_ids(events: &[Value]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for ev in events.iter().rev() {
+        if kind(ev) != "tool_result" {
+            continue;
+        }
+        let tool_name = ev
+            .get("tool")
+            .or_else(|| ev.get("name"))
+            .and_then(Value::as_str);
+        if tool_name == Some("load_skill")
+            && ev.get("status").and_then(Value::as_str) == Some("succeeded")
+        {
+            if let Some(cid) = ev
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                ids.insert(cid.to_owned());
+                if ids.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn extract_kepik_output_handles(text: &str) -> Vec<&str> {
+    const PREFIX: &str = "kepik-output://";
+    let mut handles = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find(PREFIX) {
+        let after = &rest[pos..];
+        let tail = &after[PREFIX.len()..];
+        let len = PREFIX.len()
+            + tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+                .unwrap_or(tail.len());
+        let handle = &after[..len];
+        if handle.len() > PREFIX.len() && !handles.contains(&handle) {
+            handles.push(handle);
+            if handles.len() >= 2 {
+                break;
+            }
+        }
+        rest = &after[len..];
+    }
+    handles
+}
+
 #[allow(clippy::too_many_arguments)]
 fn micro_compact_inner(
     msgs: &mut [PagerMessage],
@@ -892,6 +945,7 @@ fn micro_compact_inner(
         }
     }
     let mut total_bytes: u64 = msgs.iter().map(|m| m.text.len() as u64).sum();
+    let skill_protected = protected_skill_call_ids(events);
     for (index, message) in msgs.iter_mut().enumerate() {
         if message.role != "tool" {
             continue;
@@ -908,10 +962,11 @@ fn micro_compact_inner(
         if *n >= protect_n {
             continue;
         }
-        // Enriched/media results and recently recovered bodies are never
-        // evicted: their intact re-rendering is not guaranteed by a
-        // text placeholder, and just-recovered content is working set.
-        if message.media.is_some() || protected_ids.contains(&cid) {
+        // Enriched/media results, recently recovered bodies, and loaded skills
+        // are never evicted: their intact re-rendering is not guaranteed by a
+        // text placeholder, and just-recovered content / skills are working set.
+        if message.media.is_some() || protected_ids.contains(&cid) || skill_protected.contains(&cid)
+        {
             continue;
         }
         let text = message.text.clone();
@@ -950,6 +1005,12 @@ fn micro_compact_inner(
             python_repr(&head)
         ));
         placeholder.push_str(&digest_suffix(&verdict_digest(&text)));
+        if name == "exec" {
+            let handles = extract_kepik_output_handles(&text);
+            if !handles.is_empty() {
+                placeholder.push_str(&format!(" Output handle: {}.", handles.join(", ")));
+            }
+        }
         placeholder.push_str(&format!(
             " read(path='{path}', offset=1, limit=400) brings any part back.]"
         ));
@@ -1409,13 +1470,30 @@ pub fn materialize(
         .map(|(i, _)| i)
         .collect();
     let tb = tool_budget.unwrap_or(RECENT_TOOL_BUDGET);
+    let skill_protected: HashSet<usize> = tool_result_idx
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&i| {
+            let ev = &events[i];
+            let tool_name = ev
+                .get("tool")
+                .or_else(|| ev.get("name"))
+                .and_then(Value::as_str);
+            tool_name == Some("load_skill")
+                && ev.get("status").and_then(Value::as_str) == Some("succeeded")
+        })
+        .take(4)
+        .collect();
     let mut latest = HashSet::new();
     let mut duplicates = HashSet::new();
     let sizes_newest_first: Vec<u64> = tool_result_idx
         .iter()
         .rev()
         .map(|&i| {
-            if observation(&events[i]).is_some_and(|key| !latest.insert(key))
+            if skill_protected.contains(&i) {
+                0
+            } else if observation(&events[i]).is_some_and(|key| !latest.insert(key))
                 && !events[i]["call_id"]
                     .as_str()
                     .is_some_and(|id| inputs.protected_call_ids.contains(id))
@@ -1637,7 +1715,8 @@ pub fn materialize(
                 // (Transport of media itself is a provider-layer limit;
                 // preservation here is about the projected IR.)
                 let enriched = ev.get("media").is_some_and(py_truthy);
-                let protected = inputs.protected_call_ids.contains(cid);
+                let protected =
+                    inputs.protected_call_ids.contains(cid) || skill_protected.contains(&i);
                 if duplicates.contains(&i) && !enriched {
                     msgs.push(PagerMessage::tool(cid, REPEATED_OBSERVATION.to_owned()));
                     continue;
@@ -1718,10 +1797,22 @@ pub fn materialize(
                                 Some(v) => py_display(Some(v)),
                             };
                             let mut cleared = format!(
-                                "[old tool result cleared: {name} — {} bytes -> {path}. Head: {}. Nothing is lost: read(path='{path}') brings any part of it back.]",
+                                "[old tool result cleared: {name} — {} bytes -> {path}. Head: {}.",
                                 thousands(char_len(text)),
                                 python_repr(&head)
                             );
+                            if name == "exec" {
+                                let handles = extract_kepik_output_handles(text);
+                                if !handles.is_empty() {
+                                    cleared.push_str(&format!(
+                                        " Output handle: {}.",
+                                        handles.join(", ")
+                                    ));
+                                }
+                            }
+                            cleared.push_str(&format!(
+                                " Nothing is lost: read(path='{path}') brings any part of it back.]"
+                            ));
                             if let Some(cov) = ev.get("coverage").filter(|v| py_truthy(v)) {
                                 cleared.push_str(&format!("\n[{}]", py_display(Some(cov))));
                             }
@@ -4115,5 +4206,87 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[0].text, "hello");
+    }
+
+    #[test]
+    fn load_skill_results_are_protected_and_exec_kepik_output_handles_preserved() {
+        let skill_body = format!("Skill playbook:\n{}", "step ".repeat(500));
+        let exec_body = format!(
+            "output prefix {}\n[... output truncated; retrieve without re-running: read {{\"path\":\"kepik-output://process-42\",\"offset\":10}} ...]",
+            "line\n".repeat(400)
+        );
+        let events = vec![
+            serde_json::json!({
+                "n": 0, "kind": "assistant", "text": "",
+                "tool_calls": [{"id": "c_skill", "name": "load_skill", "arguments": {"name": "blender"}}]
+            }),
+            serde_json::json!({
+                "n": 1, "kind": "action", "call_id": "c_skill", "name": "load_skill",
+                "arguments": {"name": "blender"}
+            }),
+            serde_json::json!({
+                "n": 2, "kind": "tool_result", "protocol": crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id": "c_skill", "tool": "load_skill", "status": "succeeded", "text": skill_body
+            }),
+            serde_json::json!({
+                "n": 3, "kind": "assistant", "text": "",
+                "tool_calls": [{"id": "c_exec", "name": "exec", "arguments": {"cmd": "cargo test"}}]
+            }),
+            serde_json::json!({
+                "n": 4, "kind": "action", "call_id": "c_exec", "name": "exec",
+                "arguments": {"cmd": "cargo test"}
+            }),
+            serde_json::json!({
+                "n": 5, "kind": "tool_result", "protocol": crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id": "c_exec", "tool": "exec", "status": "succeeded", "text": exec_body
+            }),
+            serde_json::json!({
+                "n": 6, "kind": "assistant", "text": "",
+                "tool_calls": [{"id": "c_read", "name": "read", "arguments": {"path": "a.rs"}}]
+            }),
+            serde_json::json!({
+                "n": 7, "kind": "action", "call_id": "c_read", "name": "read",
+                "arguments": {"path": "a.rs"}
+            }),
+            serde_json::json!({
+                "n": 8, "kind": "tool_result", "protocol": crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id": "c_read", "tool": "read", "status": "succeeded", "text": "x".repeat(2000)
+            }),
+        ];
+        let scratch = MemoryScratch::new();
+        // Tiny budget (100 chars): load_skill stays full, exec is evicted with kepik-output:// preserved.
+        let msgs = materialize(&events, &scratch, Some(100), &MaterializeInputs::default());
+        let skill_msg = msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c_skill"))
+            .unwrap();
+        assert_eq!(skill_msg.text, skill_body);
+        let exec_msg = msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c_exec"))
+            .unwrap();
+        assert!(exec_msg.text.contains("old tool result cleared"));
+        assert!(exec_msg.text.contains("kepik-output://process-42"));
+
+        // Also test micro_compact directly when exec is inline and compacted later.
+        let mut full_msgs = materialize(
+            &events,
+            &scratch,
+            Some(100_000),
+            &MaterializeInputs::default(),
+        );
+        let mc = micro_compact(&mut full_msgs, &events, &scratch, 99, 240);
+        assert!(mc.cleared >= 1);
+        let skill_after_mc = full_msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c_skill"))
+            .unwrap();
+        assert_eq!(skill_after_mc.text, skill_body);
+        let exec_after_mc = full_msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c_exec"))
+            .unwrap();
+        assert!(exec_after_mc.text.contains(MARK_CLEARED));
+        assert!(exec_after_mc.text.contains("kepik-output://process-42"));
     }
 }

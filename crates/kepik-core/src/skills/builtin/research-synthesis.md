@@ -17,6 +17,6 @@ description: Verify dates and primary sources, compare claims and explain uncert
 - When sources disagree, trace each to its primary origin, state the discrepancy explicitly, and identify which source is authoritative and why.
 - Never silently average conflicting claims or smooth over ambiguity.
 
-## 4. Separate Verified Facts from Gaps
-- Explicitly distinguish: (a) directly observed/verified facts, (b) reasoned inferences, and (c) unverified gaps or missing evidence.
+## 4. Separate Facts from Gaps Naturally
+- Make clear in natural prose what comes from directly observed sources, what is reasoned inference, and what remains unverified or missing (no robotic audit tags).
 - When evidence is incomplete or a source is inaccessible, state the exact gap instead of extrapolating.

@@ -634,10 +634,14 @@ impl FsTool {
         let original = read_utf8(&mut file)?;
         drop(file);
         let not_found = || {
-            io::Error::new(
-                ErrorKind::AlreadyExists,
-                "edit precondition failed: old_str not found. Read the current lines and match them exactly.",
-            )
+            let mut message =
+                "edit precondition failed: old_str not found. Read the current lines and match them exactly."
+                    .to_owned();
+            if let Some(hint) = closest_match_hint(&original, needle) {
+                message.push('\n');
+                message.push_str(&hint);
+            }
+            io::Error::new(ErrorKind::AlreadyExists, message)
         };
         let multiple_matches = || {
             io::Error::new(
@@ -860,6 +864,181 @@ impl FsTool {
     pub fn max_read_limit() -> usize {
         MAX_READ_LIMIT
     }
+}
+
+/// Find the closest contiguous line window in `content` when `old_str` fails to
+/// match exactly, returning a bounded 1-based snippet so callers can see
+/// indentation or minor token drift without a wasted read round-trip.
+pub(super) fn closest_match_hint(content: &str, old_str: &str) -> Option<String> {
+    const MAX_FILE_BYTES: usize = 200_000;
+    const MAX_NEEDLE_LINES: usize = 40;
+    const MAX_DISPLAY_LINES: usize = 12;
+    const MAX_HINT_CHARS: usize = 800;
+    const ANCHOR_MIN_CHARS: usize = 12;
+
+    if content.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let needle_lines: Vec<&str> = old_str.lines().collect();
+    let n = needle_lines.len();
+    if n == 0 || n > MAX_NEEDLE_LINES {
+        return None;
+    }
+    let non_empty_needle: Vec<&str> = needle_lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty_needle.is_empty() {
+        return None;
+    }
+    let file_lines: Vec<&str> = content.lines().collect();
+    if file_lines.is_empty() {
+        return None;
+    }
+    let file_trimmed: Vec<&str> = file_lines.iter().map(|line| line.trim()).collect();
+
+    let mut needle_masks: std::collections::HashMap<&str, u64> =
+        std::collections::HashMap::with_capacity(non_empty_needle.len());
+    let mut anchor_mask = 0u64;
+    for (idx, line) in non_empty_needle.iter().enumerate() {
+        let bit = 1u64 << idx;
+        *needle_masks.entry(*line).or_insert(0) |= bit;
+        if line.chars().count() >= ANCHOR_MIN_CHARS {
+            anchor_mask |= bit;
+        }
+    }
+
+    let line_masks: Vec<u64> = file_trimmed
+        .iter()
+        .map(|line| needle_masks.get(line).copied().unwrap_or(0))
+        .collect();
+
+    let mut window_sizes = Vec::with_capacity(3);
+    for candidate in [n, n.saturating_sub(1), n + 1] {
+        let clamped = candidate.clamp(1, file_lines.len());
+        if !window_sizes.contains(&clamped) {
+            window_sizes.push(clamped);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct BestWindow {
+        start: usize,
+        end: usize,
+        matched: usize,
+        has_anchor: bool,
+        exact_len: bool,
+        aligned: usize,
+    }
+
+    let mut best: Option<BestWindow> = None;
+    for win_len in window_sizes {
+        let mut nonzero = line_masks[..win_len]
+            .iter()
+            .filter(|&&mask| mask != 0)
+            .count();
+        for start in 0..=file_lines.len() - win_len {
+            if start > 0 {
+                if line_masks[start - 1] != 0 {
+                    nonzero -= 1;
+                }
+                if line_masks[start + win_len - 1] != 0 {
+                    nonzero += 1;
+                }
+            }
+            if nonzero == 0 {
+                continue;
+            }
+            let end = start + win_len;
+            let mut used = 0u64;
+            for &mask in &line_masks[start..end] {
+                let available = mask & !used;
+                if available != 0 {
+                    used |= available & available.wrapping_neg();
+                }
+            }
+            let matched = used.count_ones() as usize;
+            let has_anchor = (used & anchor_mask) != 0;
+            let exact_len = win_len == n;
+            let aligned = usize::from(file_trimmed[start] == non_empty_needle[0])
+                + usize::from(
+                    file_trimmed[end - 1] == non_empty_needle[non_empty_needle.len() - 1],
+                )
+                + if win_len == non_empty_needle.len() {
+                    file_trimmed[start..end]
+                        .iter()
+                        .zip(non_empty_needle.iter())
+                        .filter(|(a, b)| a == b)
+                        .count()
+                } else {
+                    0
+                };
+            let candidate = BestWindow {
+                start,
+                end,
+                matched,
+                has_anchor,
+                exact_len,
+                aligned,
+            };
+            let replaces = match best {
+                None => true,
+                Some(cur) => {
+                    (
+                        candidate.matched,
+                        candidate.has_anchor,
+                        candidate.exact_len,
+                        candidate.aligned,
+                    ) > (cur.matched, cur.has_anchor, cur.exact_len, cur.aligned)
+                }
+            };
+            if replaces {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    let best = best?;
+    if best.matched * 2 < non_empty_needle.len() && !best.has_anchor {
+        return None;
+    }
+
+    // Scrub multi-line [secret]...[/secret] spans on the full text before slicing
+    // so a window boundary never reveals half of a marked secret.
+    let redacted_full;
+    let display_lines: Vec<&str> = if content
+        .as_bytes()
+        .windows(8)
+        .any(|window| window.eq_ignore_ascii_case(b"[secret]"))
+    {
+        redacted_full = crate::storage::redaction::redact_secret_spans(content);
+        redacted_full.lines().collect()
+    } else {
+        file_lines
+    };
+    if best.start >= display_lines.len() {
+        return None;
+    }
+    let display_end = best.end.min(display_lines.len());
+    let shown_end = display_end.min(best.start + MAX_DISPLAY_LINES);
+    let mut raw = format!("Closest match (lines {}-{}):", best.start + 1, display_end);
+    for (offset, line) in display_lines[best.start..shown_end].iter().enumerate() {
+        raw.push_str(&format!("\n{:>5}\t{line}", best.start + 1 + offset));
+    }
+    if display_end > shown_end {
+        raw.push_str(&format!("\n... (+{} more lines)", display_end - shown_end));
+    }
+
+    let safe = crate::storage::redaction::redact_text_serving(&raw);
+    if safe.chars().count() <= MAX_HINT_CHARS {
+        return Some(safe);
+    }
+    let suffix = "\n...";
+    let keep = MAX_HINT_CHARS.saturating_sub(suffix.chars().count());
+    let mut truncated: String = safe.chars().take(keep).collect();
+    truncated.push_str(suffix);
+    Some(truncated)
 }
 
 /// Parse only the host's numbered page header, never file contents. The
@@ -2195,5 +2374,106 @@ mod tests {
             windows_containment::FILE_ATTRIBUTE_DEVICE
         ));
         assert!(!windows_containment::is_device_attribute(0x0000_0080));
+    }
+
+    #[test]
+    fn closest_match_hint_surfaces_indentation_and_token_drift() {
+        let content = "\
+fn unrelated_top() {
+    let alpha = 1;
+}
+
+fn target_handler(ctx: &Context) -> bool {
+        let value = compute_score(ctx, true);
+        if value > 10 {
+            return true;
+        }
+        false
+}
+";
+        // Indentation + minor token drift (compute_score arg differs).
+        let old_str = "\
+fn target_handler(ctx: &Context) -> bool {
+    let value = compute_score(ctx, false);
+    if value > 10 {
+        return true;
+    }
+    false
+}";
+        let hint = closest_match_hint(content, old_str).expect("must return closest match hint");
+        assert!(hint.contains("Closest match (lines 5-11):"), "{hint}");
+        assert!(
+            hint.contains("    6\t        let value = compute_score(ctx, true);"),
+            "{hint}"
+        );
+        assert!(hint.chars().count() <= 800, "{hint}");
+
+        // Distinctive anchor line (>= 12 chars) matches even when < 50% of lines match.
+        let anchor_old = "\
+fn target_handler(ctx: &Context) -> bool {
+    let completely_different_a = 1;
+    let completely_different_b = 2;
+    let completely_different_c = 3;
+}";
+        let anchor_hint =
+            closest_match_hint(content, anchor_old).expect("anchor >= 12 chars must match");
+        assert!(anchor_hint.contains("target_handler"), "{anchor_hint}");
+    }
+
+    #[test]
+    fn closest_match_hint_returns_none_on_unrelated_or_oversized_inputs() {
+        let content = "struct ServerConfig {\n    port: u16,\n    workers: usize,\n}\n";
+        assert!(
+            closest_match_hint(content, "fn completely_different() {\n    call();\n}").is_none()
+        );
+        assert!(closest_match_hint(content, "   \n\t\n").is_none());
+        assert!(closest_match_hint(content, "").is_none());
+
+        let too_many_lines = (0..41)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(closest_match_hint(&too_many_lines, &too_many_lines).is_none());
+
+        let oversized_file = "a\n".repeat(100_005);
+        assert!(oversized_file.len() > 200_000);
+        assert!(closest_match_hint(&oversized_file, "a\na").is_none());
+    }
+
+    #[test]
+    fn closest_match_hint_redacts_secrets_and_bounds_length() {
+        let long_line = format!(
+            "fn leaky_block_identifier() {{\n    let token = \"sk-abcdefghijklmnop1234\";\n    let pad = \"{}\";\n}}",
+            "x".repeat(1000)
+        );
+        let old_str =
+            "fn leaky_block_identifier() {\n    let token = \"other\";\n    let pad = \"y\";\n}";
+        let hint = closest_match_hint(&long_line, old_str).expect("must return bounded hint");
+        assert!(hint.chars().count() <= 800, "len={}", hint.chars().count());
+        assert!(!hint.contains("sk-abcdefghijklmnop1234"), "{hint}");
+    }
+
+    #[test]
+    fn edit_span_not_found_includes_closest_match_hint_without_weakening_exact_match() {
+        let root = tempdir().unwrap();
+        let tool = FsTool::new(root.path()).unwrap();
+        let file = root.path().join("sample.rs");
+        let original = "fn demo() {\n        let x = 1;\n        let y = 2;\n}\n";
+        fs::write(&file, original).unwrap();
+
+        let err = tool
+            .edit_span(
+                "sample.rs",
+                "fn demo() {\n    let x = 1;\n    let y = 2;\n}",
+                "replaced",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let msg = err.to_string();
+        assert!(msg.contains("old_str not found"), "{msg}");
+        assert!(msg.contains("Closest match (lines 1-4):"), "{msg}");
+        assert!(msg.contains("    2\t        let x = 1;"), "{msg}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 }

@@ -61,14 +61,15 @@ impl Peer {
 
     pub(super) fn schema(&self) -> Option<ToolSchema> {
         let seats = self.seats.lock().unwrap();
-        let sender = &seats[self.index];
-        if !sender.live || sender.sent >= MAX_MESSAGES {
-            return None;
-        }
+        // Freeze the schema for the child's entire turn whenever peers
+        // existed at spawn: dropping or mutating `options.tools` mid-turn
+        // (when `sent >= MAX_MESSAGES` or a sibling closes) busts 100% of the
+        // child's KV cache. Runtime checks in `queue()` enforce budget and
+        // live-recipient constraints cleanly.
         let recipients: Vec<_> = seats
             .iter()
             .enumerate()
-            .filter(|(index, seat)| *index != self.index && seat.live)
+            .filter(|(index, _)| *index != self.index)
             .map(|(_, seat)| &seat.name)
             .collect();
         if recipients.is_empty() {
@@ -234,6 +235,7 @@ fn subagent_mailboxes_enforce_group_membership_sender_budget_and_closure() {
         assert!(source.queue(&bad).is_err());
     }
     assert!(peers[1].seats.lock().unwrap()[1].pending.is_empty());
+    let initial_schema = source.schema().expect("peers exist at spawn");
     let note = json!({"to":"Finn","text":"Client checked [secret]fixture[/secret]"});
     for _ in 0..MAX_MESSAGES {
         let sent = source.queue(&note).unwrap();
@@ -242,10 +244,14 @@ fn subagent_mailboxes_enforce_group_membership_sender_budget_and_closure() {
         assert!(!sent.text.contains("fixture"));
     }
     assert!(source.queue(&note).is_err());
-    assert!(source.schema().is_none());
+    // Tool schema remains frozen across message budget exhaustion and sibling closure
+    // to preserve the child's KV cache.
+    assert_eq!(source.schema(), Some(initial_schema));
     assert!(peers[1].pending_or_close(true));
     assert!(!peers[1].pending_or_close(false));
     assert!(!others[1].pending_or_close(true));
-    assert!(others[0].schema().is_none());
+    assert!(others[0].schema().is_some());
     assert!(others[0].queue(&note).is_err());
+    let solo = Peer::group("solo", &[("Alba".into(), "sub_1".into())]);
+    assert!(solo[0].schema().is_none());
 }

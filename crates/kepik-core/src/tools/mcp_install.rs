@@ -236,14 +236,14 @@ impl InstallFailure {
 /// so it is never approval-free.
 pub fn mcp_install_descriptor() -> ToolDescriptor {
     let windows_note = if cfg!(windows) {
-        " On Windows a stdio command runs unsandboxed and its network is not isolated."
+        " Windows stdio runs unsandboxed with unisolated network."
     } else {
         ""
     };
     ToolDescriptor {
         name: MCP_INSTALL_TOOL.to_owned(),
         description: format!(
-            "Install or update one MCP server in the daemon's mcp.json so its tools become callable. Two transports are supported: a Streamable HTTP 'url' (http:// or https://), or a stdio 'command' that runs a local program such as uvx with optional 'args' and 'env'. Exactly one of url and command is required; the entry type is inferred. This is how you add MCP capability yourself: after approval, the daemon hot-reloads mcp.json and mcp_search/mcp_call appear on the next turn. Header and env values are written but never echoed; stdio 'network' defaults to false and grants that local server network access. A duplicate name is refused unless replace=true, and a corrupt mcp.json is never overwritten.{windows_note}"
+            "Add/update an MCP server in mcp.json (hot-reloaded next turn for mcp_search/mcp_call). Pass exactly one of Streamable HTTP 'url' or stdio 'command' (runs a local program). Header/env values are stored, never echoed; stdio network defaults false. Refuses duplicates without replace=true and corrupt mcp.json.{windows_note}"
         ),
         input_schema: json!({
             "type": "object",
@@ -253,61 +253,61 @@ pub fn mcp_install_descriptor() -> ToolDescriptor {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
-                    "description": "Server name used by mcp_search/mcp_call. ASCII letters, digits, '_' or '-' (HTTP servers may also use '.', except '.' and '..'; stdio server names cannot contain '.')."
+                    "description": "Server name ([A-Za-z0-9_-]; HTTP also allows '.', except '.'/'..')."
                 },
                 "url": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 2048,
-                    "description": "Streamable HTTP endpoint, http:// or https://. Mutually exclusive with 'command': exactly one is required."
+                    "description": "Streamable HTTP URL (http:// or https://). Exclusive with 'command'."
                 },
                 "command": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 8192,
-                    "description": "stdio: local program to run, for example uvx. Mutually exclusive with 'url': exactly one is required."
+                    "description": "stdio local program (e.g. uvx). Exclusive with 'url'."
                 },
                 "args": {
                     "type": "array",
                     "maxItems": 64,
                     "items": {"type": "string", "maxLength": 4096},
-                    "description": "stdio only: optional command arguments, for example [\"duckduckgo-mcp-server\"]."
+                    "description": "stdio only: command arguments."
                 },
                 "env": {
                     "type": "object",
                     "maxProperties": 32,
                     "additionalProperties": {"type": "string", "maxLength": 4096},
-                    "description": "stdio only: optional environment variables for the command. Values are stored, never echoed."
+                    "description": "stdio only: env vars (values stored, never echoed)."
                 },
                 "network": {
                     "type": "boolean",
-                    "description": "stdio only: grant the local server network access. Default false; always shown in the approval."
+                    "description": "stdio only: allow network (default false)."
                 },
                 "headers": {
                     "type": "object",
                     "maxProperties": 32,
                     "additionalProperties": {"type": "string"},
-                    "description": "Streamable HTTP only: optional request headers (for example authorization). Values are stored, never echoed."
+                    "description": "HTTP only: request headers (values stored, never echoed)."
                 },
                 "replace": {
                     "type": "boolean",
-                    "description": "Replace an existing entry with this name. Default false; a duplicate is refused."
+                    "description": "Overwrite existing entry (default false)."
                 },
                 "trust_read_only_hints": {
                     "type": "boolean",
-                    "description": "Streamable HTTP only: operator opt-in to trust this server's readOnlyHint annotations for the batch-abort rule. Refused for stdio servers. Default false."
+                    "description": "HTTP only (refused on stdio): trust server readOnlyHint for batch-abort (default false)."
                 },
                 "timeout_seconds": {
                     "type": "integer",
                     "minimum": MIN_MCP_TIMEOUT_SECS,
                     "maximum": MAX_MCP_CALL_TIMEOUT_SECS,
-                    "description": "Optional per-server tool call timeout in seconds (1..=900)."
+                    "description": "Call timeout in seconds (1..=900)."
                 },
                 "startup_timeout_seconds": {
                     "type": "integer",
                     "minimum": MIN_MCP_TIMEOUT_SECS,
                     "maximum": MAX_MCP_STARTUP_TIMEOUT_SECS,
-                    "description": "Optional per-server startup/handshake timeout in seconds (1..=60)."
+                    "description": "Startup timeout in seconds (1..=60)."
                 }
             },
             "additionalProperties": false
@@ -1643,11 +1643,16 @@ mod tests {
         assert!(descriptor.available);
         assert!(descriptor.approval_required);
         assert!(descriptor.reason.is_none());
-        // The model is told that stdio runs a local command.
+        // The model is told that stdio runs a local command, and description stays crisp.
         let description = &descriptor.description;
         assert!(description.contains("Streamable HTTP"), "{description}");
         assert!(description.contains("stdio"), "{description}");
         assert!(description.contains("local program"), "{description}");
+        assert!(
+            description.len() <= 500,
+            "mcp_install description should stay concise ({} bytes): {description}",
+            description.len()
+        );
         // The advertised schema admits both transports and closes unknowns.
         descriptor
             .validate_arguments(&json!({"name": "docs", "url": "https://x.test/mcp"}))

@@ -1,6 +1,6 @@
 //! M7 regressions at the public projection, budget, and engine boundaries.
 
-use kepik_core::context_pipeline::{map_projection, ProjectionError};
+use kepik_core::context_pipeline::map_projection;
 use kepik_core::engine_error::EngineError;
 use kepik_core::memory::context_assembly::{
     AssemblyBudgets, BreakpointReport, ContextStats, H130Report, PressureStats,
@@ -140,7 +140,7 @@ fn projected_cache_prefix_bytes_are_stable_as_dynamic_seats_change() {
 }
 
 #[test]
-fn a_cache_seat_with_only_malformed_tool_calls_fails_closed() {
+fn a_cache_seat_with_only_malformed_tool_calls_omits_volatile_tail_cleanly() {
     let prefix = StaticPrefix::new(&[], "", "Inspect the example.", 256);
     let mut projection = Projection::new(prefix);
     projection.push_history(ContextMessage {
@@ -151,13 +151,16 @@ fn a_cache_seat_with_only_malformed_tool_calls_fails_closed() {
         .tail_mut()
         .set(TailSlot::Keystone, "<work-state>next step</work-state>");
     let report = stats(cache_breakpoints(&projection).into());
-    assert_eq!(
-        map_projection(&projection.messages(), &report).unwrap_err(),
-        ProjectionError::DroppedSeat {
-            seat: "volatile-tail",
-            index: 3
-        }
+    let request = map_projection(&projection.messages(), &report).unwrap();
+    assert!(
+        request
+            .cache_breakpoints
+            .iter()
+            .all(|&idx| idx < request.messages.len()),
+        "breakpoints must stay within projected messages: {:?}",
+        request.cache_breakpoints
     );
+    assert_eq!(request.cache_breakpoints, vec![1]);
 }
 
 #[test]

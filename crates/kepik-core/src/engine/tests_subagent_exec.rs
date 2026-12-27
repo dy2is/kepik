@@ -573,7 +573,7 @@ async fn parent_spawns_one_child_runs_it_and_receives_the_report() {
     // The durable row must state the caps the runner enforced and the terminal
     // word the live frame states. Without them a client replaying the journal
     // would read an uncapped child that never finished.
-    assert_eq!(spawns[0].get("max_steps"), Some(&json!(50)));
+    assert_eq!(spawns[0].get("max_steps"), Some(&json!(80)));
     assert_eq!(finishes[0].get("status"), Some(&json!("completed")));
     assert_eq!(
         finishes[0].get("result").and_then(Value::as_str),
@@ -753,7 +753,7 @@ async fn durable_child_rows_state_the_caps_and_the_terminal_word() {
         .expect("spawn row");
     assert_eq!(spawn.get("max_steps"), Some(&json!(12)));
     assert_eq!(spawn.get("timeout_s"), Some(&json!(30.0)));
-    assert_eq!(spawn.get("max_tokens"), Some(&json!(9_000)));
+    assert_eq!(spawn.get("max_tokens"), Some(&json!(32_768)));
     let finish = finish_row(&rows);
     assert_eq!(finish.get("status"), Some(&json!("completed")));
     assert_eq!(finish.get("report_ok"), Some(&json!(true)));
@@ -1622,14 +1622,14 @@ async fn token_cap_stops_the_child_before_another_request() {
         Response::sse(tool_stream(
             vec![spawn_call(
                 "call-spawn-tokens",
-                json!({"objective": "inspect the fixture", "mode": "ro", "max_tokens": 8192}),
+                json!({"objective": "inspect the fixture", "mode": "ro", "max_tokens": 32_768}),
             )],
             "tool_calls",
         )),
         Response::sse(tool_stream_with_usage(
             vec![read_call("child-read-1", "fixture.txt")],
             "tool_calls",
-            json!({"prompt_tokens": 9000, "completion_tokens": 100, "total_tokens": 9100}),
+            json!({"prompt_tokens": 33_000, "completion_tokens": 100, "total_tokens": 33_100}),
         )),
         Response::sse(text_stream("parent final")),
     ])
@@ -1663,7 +1663,7 @@ async fn token_cap_stops_the_child_before_another_request() {
         .and_then(Value::as_str)
         .unwrap_or_default();
     assert!(
-        error.contains("budget tokens: 9100 used > max_tokens=8192"),
+        error.contains("budget tokens: 33100 used > max_tokens=32768"),
         "finish error: {error:?}"
     );
     assert!(error.contains("A lower cap cannot help"));
@@ -1699,8 +1699,8 @@ async fn token_cap_stops_the_child_before_another_request() {
         .find(|row| row.kind() == Some("budget"))
         .expect("child budget row");
     assert_eq!(budget.get("axis"), Some(&json!("tokens")));
-    assert_eq!(budget.get("tokens_used"), Some(&json!(9100)));
-    assert_eq!(budget.get("max_tokens"), Some(&json!(8192)));
+    assert_eq!(budget.get("tokens_used"), Some(&json!(33_100)));
+    assert_eq!(budget.get("max_tokens"), Some(&json!(32_768)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

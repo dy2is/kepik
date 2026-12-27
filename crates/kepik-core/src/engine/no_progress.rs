@@ -23,6 +23,11 @@ pub(crate) const REPEAT_TOLERANCE: u32 = 2;
 /// volatile digits and whitespace, which a legitimate re-run may also change.
 pub(crate) const NEAR_TOLERANCE: u32 = 5;
 
+/// Maximum consecutive blocked repeat attempts allowed to receive a replan
+/// hint before escalating to `ContinuationExhausted`. Resets on any successful
+/// non-blocked tool call or workspace mutation.
+pub(crate) const MAX_CONSECUTIVE_REPLAN_BLOCKS: usize = 1;
+
 /// Tools whose repetition is a no-progress loop rather than normal inspection.
 ///
 /// `read`/`search` style inspection is excluded: an agent legitimately re-reads
@@ -402,6 +407,41 @@ fn read_result_path(result: &ToolResult) -> Option<String> {
     None
 }
 
+fn normalize_progress_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(4096));
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn normalized_output_digest(result: &ToolResult) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let trimmed = result.text.trim();
+    if !trimmed.is_empty() {
+        hasher.update(normalize_progress_text(trimmed).as_bytes());
+    } else {
+        for field in ["stdout", "stderr", "summary"] {
+            if let Some(val) = result
+                .meta
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                hasher.update(field.as_bytes());
+                hasher.update([0]);
+                hasher.update(normalize_progress_text(val).as_bytes());
+                hasher.update([0]);
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
 /// Only enabled for an explicitly adaptive parent. Track independent evidence,
 /// not model prose, changing tool IDs, elapsed time or transport attempts.
 #[derive(Default)]
@@ -409,11 +449,17 @@ pub(super) struct ProgressWindow {
     last_progress: u32,
     seen: BTreeSet<[u8; 32]>,
     read_coverage: BTreeMap<String, Vec<(usize, usize)>>,
+    edit_epoch: u64,
+    last_file_hash: BTreeMap<String, String>,
 }
 
 impl ProgressWindow {
     pub(super) fn stalled(&self, step: u32) -> bool {
-        step.saturating_sub(self.last_progress) >= super::IDLE_STALL_STEPS
+        self.stalled_with_limit(step, super::IDLE_STALL_STEPS)
+    }
+
+    pub(super) fn stalled_with_limit(&self, step: u32, limit: u32) -> bool {
+        step.saturating_sub(self.last_progress) >= limit
     }
 
     /// Completed tool results since the last independent piece of evidence.
@@ -457,10 +503,14 @@ impl ProgressWindow {
             // Both the observation and its intent must be new. A new page
             // size serving identical bytes is not a discovery. Never age
             // out the fingerprints of a long cycle within the same turn.
-            if !self
-                .seen
-                .insert(Sha256::digest(fingerprint.as_bytes()).into())
-            {
+            let fp_digest: [u8; 32] = Sha256::new()
+                .chain_update(b"inspect-fp")
+                .chain_update(self.edit_epoch.to_le_bytes())
+                .chain_update([0])
+                .chain_update(fingerprint.as_bytes())
+                .finalize()
+                .into();
+            if !self.seen.insert(fp_digest) {
                 return;
             }
             if result.name == "read" {
@@ -491,12 +541,8 @@ impl ProgressWindow {
             if let Some(key) = coverage_path_key(path) {
                 self.read_coverage.remove(&key);
             }
-            if let Some(key) = result
-                .meta
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .and_then(coverage_path_key)
-            {
+            let meta_path = result.meta.get("path").and_then(serde_json::Value::as_str);
+            if let Some(key) = meta_path.and_then(coverage_path_key) {
                 self.read_coverage.remove(&key);
             }
             let Some(hash) = result.meta["content_sha256"]
@@ -505,7 +551,29 @@ impl ProgressWindow {
             else {
                 return;
             };
-            evidence(hash)
+            let effective_path = meta_path.filter(|s| !s.trim().is_empty()).unwrap_or(path);
+            let path_key =
+                coverage_path_key(effective_path).unwrap_or_else(|| effective_path.to_owned());
+            if self
+                .last_file_hash
+                .get(&path_key)
+                .is_some_and(|prev| prev == hash)
+            {
+                // Ignore truly identical consecutive no-op writes on the same file.
+                return;
+            }
+            self.last_file_hash
+                .insert(path_key.clone(), hash.to_owned());
+            self.edit_epoch = self.edit_epoch.saturating_add(1);
+            Sha256::new()
+                .chain_update(b"write")
+                .chain_update(self.edit_epoch.to_le_bytes())
+                .chain_update([0])
+                .chain_update(path_key.as_bytes())
+                .chain_update([0])
+                .chain_update(hash.as_bytes())
+                .finalize()
+                .into()
         } else if result.name == "exec"
             && result.executed
             && result.meta["idempotent_replay"] != true
@@ -517,18 +585,60 @@ impl ProgressWindow {
                 == kepik_types::command::FileChecks::Confirmed;
             if verified {
                 self.read_coverage.clear();
+                self.last_file_hash.clear();
+                self.edit_epoch = self.edit_epoch.saturating_add(1);
             }
             let Some(cmd) = arguments["cmd"].as_str() else {
+                if verified {
+                    let digest: [u8; 32] = Sha256::new()
+                        .chain_update(b"exec-confirmed")
+                        .chain_update(self.edit_epoch.to_le_bytes())
+                        .finalize()
+                        .into();
+                    if self.seen.insert(digest) {
+                        self.last_progress = step.saturating_add(1);
+                    }
+                }
                 return;
             };
-            let test = result.meta["exit_code"].as_i64().is_some()
-                && is_test_cmd(cmd)
-                && is_direct_test_command(cmd)
-                && exit_status_is_authoritative(cmd);
-            if !verified && !test {
-                return;
+            let normalized_cmd = normalize_progress_text(cmd);
+            let output_digest = normalized_output_digest(result);
+            let mut hasher = Sha256::new();
+            hasher.update(b"exec");
+            hasher.update(self.edit_epoch.to_le_bytes());
+            hasher.update([0]);
+            hasher.update(normalized_cmd.as_bytes());
+            hasher.update([0]);
+            match result.meta["exit_code"].as_i64() {
+                Some(code) => {
+                    hasher.update([1]);
+                    hasher.update(code.to_le_bytes());
+                }
+                None => hasher.update([0]),
             }
-            Sha256::digest(cmd.as_bytes()).into()
+            hasher.update([0]);
+            hasher.update(output_digest);
+            hasher.finalize().into()
+        } else if matches!(
+            result.name.as_str(),
+            "mcp_call" | "web" | "spawn" | "update_plan"
+        ) && result.executed
+            && result.status == ToolStatus::Succeeded
+            && result.meta["idempotent_replay"] != true
+            && result.meta["timed_out"] != true
+            && result.meta["cancelled"] != true
+        {
+            let output_digest = normalized_output_digest(result);
+            Sha256::new()
+                .chain_update(b"tool")
+                .chain_update([0])
+                .chain_update(result.name.as_bytes())
+                .chain_update([0])
+                .chain_update(fingerprint.as_bytes())
+                .chain_update([0])
+                .chain_update(output_digest)
+                .finalize()
+                .into()
         } else {
             return;
         };
@@ -623,7 +733,7 @@ pub(crate) struct NoProgress {
     /// counts as the same investigation.
     near: BTreeMap<String, Frequency>,
     commands: BTreeMap<String, CommandAttempts>,
-    replanned: bool,
+    consecutive_replan_blocks: usize,
     inspections: BTreeMap<String, Inspection>,
     read_coverage: BTreeMap<String, Vec<(usize, usize)>>,
     redundant_reads: BTreeMap<String, usize>,
@@ -755,6 +865,7 @@ impl NoProgress {
         if Self::published(result) {
             self.commands.clear();
             self.near.clear();
+            self.seen.retain(|k, _| k == fingerprint);
             self.reset_command_advice();
             had_effect = true;
         }
@@ -764,11 +875,32 @@ impl NoProgress {
             if kepik_types::command::FileChecks::from_meta(&result.meta)
                 == kepik_types::command::FileChecks::Confirmed
             {
+                self.seen.retain(|k, _| k == fingerprint);
                 self.reset_command_advice();
                 had_effect = true;
             } else {
                 self.command_seen = true;
             }
+        }
+        // A newer non-inspection action or workspace mutation succeeding clears
+        // same-batch throwaway command failure flags so we don't keep nagging
+        // about an already-recovered probe.
+        if had_effect
+            || (inspection_tool(result).is_none()
+                && result.executed
+                && result.status == ToolStatus::Succeeded
+                && failure.is_none()
+                && result.meta["idempotent_replay"] != true)
+        {
+            self.batch_failed = false;
+            self.recovery = None;
+        }
+        if had_effect
+            || (result.executed
+                && result.status == ToolStatus::Succeeded
+                && result.meta["idempotent_replay"] != true)
+        {
+            self.consecutive_replan_blocks = 0;
         }
         if had_effect {
             self.batch_had_effect = true;
@@ -1193,22 +1325,27 @@ impl NoProgress {
         self.command_seen = false;
         self.steps_since_plan_complete = 0;
         self.batches_without_effect = 0;
-        if !self.error_signatures.is_empty() || !self.batch_error_signatures.is_empty() {
-            self.edited_since_error = true;
-        }
+        self.consecutive_replan_blocks = 0;
+        // Workspace mutations start a fresh edit cycle: clear consecutive
+        // no-edit error counters so iterative edit-compile debugging never
+        // accumulates across separate fixes.
+        self.error_signatures.clear();
+        self.batch_error_signatures.clear();
+        self.last_repeated_error = None;
+        self.edited_since_error = false;
     }
 
     /// Return `Some((sig, count))` when any normalized `exec` error signature
-    /// has recurred across 5 or more distinct batches in this turn.
+    /// has recurred across 10 or more consecutive batches with zero edits in between.
     pub(crate) fn repeated_error_stall(&self) -> Option<(String, usize)> {
         if let Some((sig, count)) = &self.last_repeated_error {
-            if *count >= 5 && self.error_signatures.get(sig).copied().unwrap_or(0) >= 5 {
+            if *count >= 10 && self.error_signatures.get(sig).copied().unwrap_or(0) >= 10 {
                 return Some((sig.clone(), *count));
             }
         }
         self.error_signatures
             .iter()
-            .filter(|(_, count)| **count >= 5)
+            .filter(|(_, count)| **count >= 10)
             .max_by_key(|(_, count)| **count)
             .map(|(sig, count)| (sig.clone(), *count))
     }
@@ -1273,7 +1410,7 @@ impl NoProgress {
             let count = self.error_signatures.entry(sig.clone()).or_default();
             *count = count.saturating_add(1);
             let total = *count;
-            if total >= 3
+            if total >= 2
                 && batch_repeated_error
                     .as_ref()
                     .is_none_or(|(_, best)| total > *best)
@@ -1286,13 +1423,21 @@ impl NoProgress {
         }
         let error_advisory = batch_repeated_error
             .as_ref()
-            .filter(|(_, count)| matches!(*count, 3 | 4));
+            .filter(|(_, count)| matches!(*count, 2 | 4 | 6));
         self.batch = self.batch.saturating_add(1);
         let mut hint = String::new();
         if let Some((sig, count)) = error_advisory {
-            hint = format!(
-                "STOP retrying variations of the same failing command: '{sig}' occurred {count} times across separate batches. This is an external/environment blocker or wrong approach — switch to a fundamentally different strategy or ask the user to resolve the prerequisite."
-            );
+            hint = match *count {
+                2 => format!(
+                    "Diagnostic nudge: '{sig}' occurred {count} consecutive times with no file edits. Inspect the failing root cause rather than retrying the same command."
+                ),
+                4 => format!(
+                    "Strategy Pivot Directive: '{sig}' occurred {count} consecutive times with no file edits. Record what failed as a ruled_out note in update_plan, read the primary source/logs, and switch to a genuinely different hypothesis."
+                ),
+                _ => format!(
+                    "Reset / Alternative Path Directive: this approach has hit '{sig}' {count} times with no edits; either switch to a fundamentally different method or explain the external blocker clearly."
+                ),
+            };
         } else if let Some(item) = repeated {
             hint = format!(
                 "{} identical {} outputs for the same arguments in separate batches. Reuse visible evidence if still relevant. Choose a different check or report the concrete blocker.",
@@ -1384,8 +1529,8 @@ impl NoProgress {
         }
         if hint.is_empty()
             && self.plan_completed
-            && self.steps_since_plan_complete >= 4
-            && self.steps_since_plan_complete.is_multiple_of(4)
+            && self.steps_since_plan_complete >= 8
+            && self.steps_since_plan_complete.is_multiple_of(8)
         {
             hint = format!(
                 "All plan steps are already done, yet {} more exploration batches ran without edits. Answer the user directly now, or call update_plan if new work is genuinely needed.",
@@ -1393,7 +1538,7 @@ impl NoProgress {
             );
         }
         if hint.is_empty()
-            && self.batches_without_effect >= 16
+            && self.batches_without_effect >= 24
             && self.batches_without_effect.is_multiple_of(8)
         {
             hint = format!(
@@ -1447,13 +1592,17 @@ impl NoProgress {
         })
     }
 
-    /// The allowance belongs to the turn, even across edits or distinct
-    /// command loops. Keep the blocked fingerprint and its count intact.
+    /// Allow `exec` loops to recover with a replan hint up to
+    /// `MAX_CONSECUTIVE_REPLAN_BLOCKS` consecutive blocked repeats;
+    /// `consecutive_replan_blocks` resets on any successful tool call or edit.
     pub(crate) fn take_replan_hint(&mut self, repeat: &Repeat) -> Option<String> {
-        if repeat.tool != "exec" || self.replanned {
+        if repeat.tool != "exec" {
             return None;
         }
-        self.replanned = true;
+        if self.consecutive_replan_blocks >= MAX_CONSECUTIVE_REPLAN_BLOCKS {
+            return None;
+        }
+        self.consecutive_replan_blocks = self.consecutive_replan_blocks.saturating_add(1);
         if repeat.near {
             return Some(
                 "Near-identical probes are not new evidence. Reuse the previous result or change strategy."
@@ -1462,9 +1611,8 @@ impl NoProgress {
         }
         let previous = self
             .commands
-            .get(&repeat.fingerprint)?
-            .last_receipt
-            .as_deref()
+            .get(&repeat.fingerprint)
+            .and_then(|command| command.last_receipt.as_deref())
             .unwrap_or("the previous result");
         Some(format!(
             "Repeated exec blocked. Use {previous} or take a different step."
@@ -2047,6 +2195,12 @@ mod tests {
         assert!(tracker.observe("exec", "build").is_none());
         assert!(tracker.observe("edit", "patch").is_some());
         assert!(tracker.observe("exec", "build").is_none());
+        // After a real edit, consecutive_replan_blocks reset to 0 so replanning works again,
+        // and only escalates to None after MAX_CONSECUTIVE_REPLAN_BLOCKS consecutive ignored blocks.
+        for _ in 0..MAX_CONSECUTIVE_REPLAN_BLOCKS {
+            let blocked = tracker.observe("exec", "build").unwrap();
+            assert!(tracker.take_replan_hint(&blocked).is_some());
+        }
         let blocked = tracker.observe("exec", "build").unwrap();
         assert!(tracker.take_replan_hint(&blocked).is_none());
     }
@@ -2163,12 +2317,16 @@ mod tests {
             tracker.observe(tool, "fp");
             tracker.observe(tool, "fp");
             let blocked = tracker.observe(tool, "fp").expect("repetition must trip");
-            assert_eq!(tracker.take_replan_hint(&blocked).is_some(), tool == "exec");
+            assert_eq!(
+                tracker.take_replan_hint(&blocked).is_some(),
+                tool == "exec",
+                "tool {tool}"
+            );
         }
     }
 
     #[test]
-    fn distinct_repeated_commands_share_one_replan() {
+    fn distinct_repeated_commands_share_replan_budget_before_exhaustion() {
         let mut tracker = NoProgress::new();
         for _ in 0..2 {
             assert!(tracker.observe("exec", "first").is_none());
@@ -2176,6 +2334,7 @@ mod tests {
         }
         let first = tracker.observe("exec", "first").unwrap();
         assert!(tracker.take_replan_hint(&first).is_some());
+        // Consecutive ignored repeat without intervening progress escalates to None.
         let second = tracker.observe("exec", "second").unwrap();
         assert!(tracker.take_replan_hint(&second).is_none());
     }
@@ -2409,15 +2568,15 @@ mod tests {
         };
 
         assert_eq!(tracker.plan_age(&done_plan, 0), 0);
-        for step in 1..=8 {
+        for step in 1..=16 {
             assert_eq!(tracker.plan_age(&done_plan, step), 0);
             tracker.after_result(
                 &format!("read-{step}"),
                 &observation("read", &format!("evidence {step}")),
             );
             let hint = tracker.finish_batch(true);
-            if step == 4 || step == 8 {
-                let hint = hint.expect("completed plan must nudge every 4 exploration batches");
+            if step == 8 || step == 16 {
+                let hint = hint.expect("completed plan must nudge every 8 exploration batches");
                 assert_eq!(
                     hint,
                     format!(
@@ -2433,22 +2592,22 @@ mod tests {
         let edit = observation("edit", "updated file");
         tracker.after_result("edit-1", &edit);
         assert!(tracker.finish_batch(true).is_none());
-        for step in 9..=11 {
+        for step in 17..=23 {
             tracker.after_result(
                 &format!("read-{step}"),
                 &observation("read", &format!("evidence {step}")),
             );
             assert!(tracker.finish_batch(true).is_none());
         }
-        tracker.after_result("read-12", &observation("read", "evidence 12"));
+        tracker.after_result("read-24", &observation("read", "evidence 24"));
         assert!(tracker
             .finish_batch(true)
-            .expect("fourth exploration batch after edit must nudge again")
-            .contains("yet 4 more exploration batches"));
+            .expect("eighth exploration batch after edit must nudge again")
+            .contains("yet 8 more exploration batches"));
 
         // Steering resets the post-completion exploration counter.
         tracker.reset_advice();
-        for step in 13..=15 {
+        for step in 25..=31 {
             tracker.after_result(
                 &format!("read-{step}"),
                 &observation("read", &format!("evidence {step}")),
@@ -2466,8 +2625,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(tracker.plan_age(&active_plan, 16), 0);
-        for step in 17..=20 {
+        assert_eq!(tracker.plan_age(&active_plan, 32), 0);
+        for step in 33..=40 {
             tracker.after_result(
                 &format!("read-{step}"),
                 &observation("read", &format!("evidence {step}")),
@@ -2479,13 +2638,13 @@ mod tests {
     #[test]
     fn prolonged_pure_exploration_emits_convergence_nudge() {
         let mut tracker = NoProgress::new();
-        for n in 1..=24 {
+        for n in 1..=32 {
             tracker.after_result(
                 &format!("read-{n}"),
                 &observation("read", &format!("distinct observation {n}")),
             );
             let hint = tracker.finish_batch(true);
-            if n == 16 || n == 24 {
+            if n == 24 || n == 32 {
                 let hint = hint.expect("prolonged exploration must emit convergence nudge");
                 assert_eq!(
                     hint,
@@ -2501,25 +2660,25 @@ mod tests {
         // Published edit resets the pure-exploration counter.
         tracker.after_result("write-1", &observation("write", "saved"));
         assert!(tracker.finish_batch(true).is_none());
-        for n in 1..=15 {
+        for n in 1..=23 {
             tracker.after_result(
                 &format!("grep-{n}"),
                 &observation("grep", &format!("match {n}")),
             );
             assert!(tracker.finish_batch(true).is_none());
         }
-        tracker.after_result("grep-16", &observation("grep", "match 16"));
+        tracker.after_result("grep-24", &observation("grep", "match 24"));
         assert!(tracker
             .finish_batch(true)
-            .expect("16th batch after edit must emit convergence nudge")
-            .contains("You have run 16 exploratory batches"));
+            .expect("24th batch after edit must emit convergence nudge")
+            .contains("You have run 24 exploratory batches"));
 
         // Confirmed exec mutation also resets the counter.
         let mut confirmed = observation("exec", "built");
         confirmed.meta = json!({"postcondition": "landed", "path_evidence": [{"changed": true}]});
         tracker.after_result("exec-confirmed", &confirmed);
         assert!(tracker.finish_batch(true).is_none());
-        for n in 1..=15 {
+        for n in 1..=23 {
             tracker.after_result(
                 &format!("mcp-{n}"),
                 &observation("mcp_search", &format!("doc {n}")),
@@ -2529,7 +2688,7 @@ mod tests {
 
         // User steering via reset_advice resets the counter too.
         tracker.reset_advice();
-        for n in 1..=15 {
+        for n in 1..=23 {
             tracker.after_result(
                 &format!("glob-{n}"),
                 &observation("glob", &format!("files {n}")),
@@ -2637,75 +2796,94 @@ mod tests {
         tracker.after_result("fp-dev", &devices);
         assert!(tracker.finish_batch(true).is_none());
 
-        // Batch 2 -> count = 2, still no advisory or stall.
+        // Batch 2 -> count = 2 -> concise diagnostic nudge, no stall yet.
         let r2 = masked_adb_error(2);
         tracker.record_command(commands[1], &r2);
         tracker.after_result("fp-2", &r2);
-        assert!(tracker.finish_batch(true).is_none());
-        assert_eq!(tracker.repeated_error_stall(), None);
-
-        // Batch 3 -> count = 3 -> emits exact high-priority advisory, no stall yet.
-        let r3 = masked_adb_error(3);
-        tracker.record_command(commands[2], &r3);
-        tracker.after_result("fp-3", &r3);
-        let hint3 = tracker
+        let hint2 = tracker
             .finish_batch(true)
-            .expect("count 3 must emit repeated-error advisory");
-        assert_eq!(
-            hint3,
-            "STOP retrying variations of the same failing command: 'INSTALL_FAILED_USER_RESTRICTED' occurred 3 times across separate batches. This is an external/environment blocker or wrong approach — switch to a fundamentally different strategy or ask the user to resolve the prerequisite."
+            .expect("count 2 must emit diagnostic nudge");
+        assert!(hint2.contains("Diagnostic nudge:"), "{hint2}");
+        assert!(
+            hint2.contains("'INSTALL_FAILED_USER_RESTRICTED' occurred 2 consecutive times"),
+            "{hint2}"
         );
         assert_eq!(tracker.repeated_error_stall(), None);
 
-        // Batch 4 -> count = 4 -> emits exact high-priority advisory again, no stall yet.
+        // Batch 3 -> count = 3 -> no repeated-error advisory (quiet between 2 and 4).
+        let r3 = masked_adb_error(3);
+        tracker.record_command(commands[2], &r3);
+        tracker.after_result("fp-3", &r3);
+        assert!(tracker.finish_batch(true).is_none());
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // Batch 4 -> count = 4 -> Strategy Pivot Directive, no stall yet.
         let r4 = masked_adb_error(4);
         tracker.record_command(commands[3], &r4);
         tracker.after_result("fp-4", &r4);
         let hint4 = tracker
             .finish_batch(true)
-            .expect("count 4 must emit repeated-error advisory");
-        assert!(
-            hint4.contains("'INSTALL_FAILED_USER_RESTRICTED' occurred 4 times"),
-            "{hint4}"
-        );
+            .expect("count 4 must emit Strategy Pivot Directive");
+        assert!(hint4.contains("Strategy Pivot Directive:"), "{hint4}");
+        assert!(hint4.contains("ruled_out note in update_plan"), "{hint4}");
         assert_eq!(tracker.repeated_error_stall(), None);
 
-        // Batch 5 -> count = 5 -> hard stall fires!
+        // Batch 5 -> count = 5 -> no stall yet.
         let r5 = masked_adb_error(5);
         tracker.record_command(commands[4], &r5);
         tracker.after_result("fp-5", &r5);
+        assert!(tracker.finish_batch(true).is_none());
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // Batch 6 -> count = 6 -> Reset / Alternative Path Directive, no stall yet.
+        let r6 = masked_adb_error(6);
+        tracker.record_command(
+            "adb install -r --abi armeabi-v7a app.apk 2>&1 | Out-String",
+            &r6,
+        );
+        tracker.after_result("fp-6", &r6);
+        let hint6 = tracker
+            .finish_batch(true)
+            .expect("count 6 must emit Reset / Alternative Path Directive");
+        assert!(
+            hint6.contains("Reset / Alternative Path Directive:"),
+            "{hint6}"
+        );
+        assert_eq!(tracker.repeated_error_stall(), None);
+
+        // Batches 7..=9 -> no stall yet; Batch 10 -> hard stall fires!
+        for attempt in 7..=9 {
+            let r = masked_adb_error(attempt);
+            tracker.record_command(&format!("adb install --try-{attempt} app.apk"), &r);
+            tracker.after_result(&format!("fp-{attempt}"), &r);
+            let _ = tracker.finish_batch(true);
+            assert_eq!(tracker.repeated_error_stall(), None);
+        }
+        let r10 = masked_adb_error(10);
+        tracker.record_command("adb install --try-10 app.apk", &r10);
+        tracker.after_result("fp-10", &r10);
         let _ = tracker.finish_batch(true);
         assert_eq!(
             tracker.repeated_error_stall(),
-            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
+            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 10))
         );
 
-        // A real file edit followed by a clean exec clears the error-signature state.
+        // A real file edit immediately clears the no-edit error-signature state.
         let edit = observation("edit", "patched build.gradle");
         tracker.after_result("fp-edit", &edit);
-        assert!(tracker.finish_batch(true).is_none());
-        // Still set until a clean exec verifies the edit resolved the failure.
-        assert_eq!(
-            tracker.repeated_error_stall(),
-            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
-        );
-        let mut clean_install = observation("exec", "Success\n");
-        clean_install.meta = json!({"exit_code": 0});
-        tracker.record_command("adb install -r app.apk", &clean_install);
-        tracker.after_result("fp-ok", &clean_install);
         assert!(tracker.finish_batch(true).is_none());
         assert_eq!(tracker.repeated_error_stall(), None);
 
         // User steering (`reset_advice`) also clears immediately.
-        for i in 0..5 {
-            let r = masked_adb_error(10 + i);
+        for i in 0..10 {
+            let r = masked_adb_error(20 + i);
             tracker.record_command(&format!("adb install --flag-{i} app.apk"), &r);
             tracker.after_result(&format!("fp-s-{i}"), &r);
             let _ = tracker.finish_batch(true);
         }
         assert_eq!(
             tracker.repeated_error_stall(),
-            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
+            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 10))
         );
         tracker.reset_advice();
         assert_eq!(tracker.repeated_error_stall(), None);
@@ -2743,14 +2921,14 @@ mod tests {
         let mut failed_grep = observation("exec", "grep: missing.rs: No such file or directory");
         failed_grep.status = ToolStatus::Failed;
         failed_grep.meta = json!({"exit_code": 2});
-        for i in 0..5 {
+        for i in 0..10 {
             tracker.record_command(&format!("grep foo missing_{i}.rs"), &failed_grep);
             tracker.after_result(&format!("fp-miss-{i}"), &failed_grep);
             let _ = tracker.finish_batch(true);
         }
         assert_eq!(
             tracker.repeated_error_stall(),
-            Some(("No such file or directory".to_owned(), 5))
+            Some(("No such file or directory".to_owned(), 10))
         );
 
         // A non-read command piped into Select-String (masked exit 0) still tracks.
@@ -2760,7 +2938,7 @@ mod tests {
             "Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]",
         );
         masked_pipe.meta = json!({"exit_code": 0});
-        for i in 0..5 {
+        for i in 0..10 {
             tracker.record_command(
                 &format!("adb install -r --try-{i} app.apk 2>&1 | Select-String INSTALL_FAILED"),
                 &masked_pipe,
@@ -2770,7 +2948,224 @@ mod tests {
         }
         assert_eq!(
             tracker.repeated_error_stall(),
-            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 5))
+            Some(("INSTALL_FAILED_USER_RESTRICTED".to_owned(), 10))
         );
+    }
+
+    #[test]
+    fn progress_window_advances_on_post_edit_cargo_test_distinct_exec_tools_and_file_reverts() {
+        let mut window = ProgressWindow::default();
+
+        // Non-test exec commands (cargo check, adb push, git diff, python repro.py) advance progress.
+        let mut check_fail = observation("exec", "error[E0425]: cannot find value `x`");
+        check_fail.status = ToolStatus::Failed;
+        check_fail.meta = json!({"exit_code": 101});
+        window.observe(
+            0,
+            "exec:cargo-check",
+            &json!({"cmd": "cargo check"}),
+            &check_fail,
+        );
+        assert_eq!(window.last_progress(), 1);
+
+        let mut cargo_test_fail = observation("exec", "test foo ... FAILED");
+        cargo_test_fail.status = ToolStatus::Failed;
+        cargo_test_fail.meta = json!({"exit_code": 101});
+        window.observe(
+            1,
+            "exec:cargo-test",
+            &json!({"cmd": "cargo test"}),
+            &cargo_test_fail,
+        );
+        assert_eq!(window.last_progress(), 2);
+
+        // Identical zero-delta exec with no edits does NOT advance progress.
+        window.observe(
+            2,
+            "exec:cargo-test-repeat",
+            &json!({"cmd": "cargo  test"}),
+            &cargo_test_fail,
+        );
+        assert_eq!(window.last_progress(), 2);
+
+        // Distinct exec steps (adb push, git diff) advance progress.
+        let mut adb_push = observation("exec", "1 file pushed");
+        adb_push.meta = json!({"exit_code": 0});
+        window.observe(
+            3,
+            "exec:adb-push",
+            &json!({"cmd": "adb push app.apk /data/local/tmp/"}),
+            &adb_push,
+        );
+        assert_eq!(window.last_progress(), 4);
+
+        // An edit increments edit_epoch, so re-running cargo test (even failing again) advances progress!
+        let mut edit = observation("edit", "patched");
+        edit.meta = json!({"content_sha256": "1".repeat(64)});
+        window.observe(4, "edit-1", &json!({"path": "src/lib.rs"}), &edit);
+        assert_eq!(window.last_progress(), 5);
+
+        window.observe(
+            5,
+            "exec:cargo-test-after-edit",
+            &json!({"cmd": "cargo test"}),
+            &cargo_test_fail,
+        );
+        assert_eq!(window.last_progress(), 6);
+
+        // Identical consecutive no-op write is ignored, but reverting A -> B -> A counts as progress.
+        let mut write_a = observation("write", "state A");
+        write_a.meta = json!({"content_sha256": "a".repeat(64)});
+        window.observe(6, "write-a1", &json!({"path": "src/main.rs"}), &write_a);
+        assert_eq!(window.last_progress(), 7);
+        window.observe(7, "write-a-noop", &json!({"path": "src/main.rs"}), &write_a);
+        assert_eq!(window.last_progress(), 7);
+
+        let mut write_b = observation("write", "state B");
+        write_b.meta = json!({"content_sha256": "b".repeat(64)});
+        window.observe(8, "write-b", &json!({"path": "src/main.rs"}), &write_b);
+        assert_eq!(window.last_progress(), 9);
+        window.observe(
+            9,
+            "write-revert-a",
+            &json!({"path": "src/main.rs"}),
+            &write_a,
+        );
+        assert_eq!(window.last_progress(), 10);
+
+        // mcp_call, web, spawn, and update_plan advance on Succeeded with new args/output, not on exact duplicates.
+        window.observe(
+            10,
+            "mcp_call:docs:1",
+            &json!({"tool": "search", "q": "foo"}),
+            &observation("mcp_call", "result 1"),
+        );
+        assert_eq!(window.last_progress(), 11);
+        window.observe(
+            11,
+            "mcp_call:docs:1",
+            &json!({"tool": "search", "q": "foo"}),
+            &observation("mcp_call", "result 1"),
+        );
+        assert_eq!(window.last_progress(), 11);
+
+        window.observe(
+            12,
+            "web:fetch:1",
+            &json!({"url": "https://example.com"}),
+            &observation("web", "page body"),
+        );
+        assert_eq!(window.last_progress(), 13);
+
+        window.observe(
+            13,
+            "spawn:sub_1",
+            &json!({"objective": "check module"}),
+            &observation("spawn", "subagent report"),
+        );
+        assert_eq!(window.last_progress(), 14);
+
+        window.observe(
+            14,
+            "update_plan:1",
+            &json!({"steps": ["step 1"]}),
+            &observation("update_plan", "ok"),
+        );
+        assert_eq!(window.last_progress(), 15);
+    }
+
+    #[test]
+    fn editing_between_compile_errors_clears_error_signatures() {
+        let mut tracker = NoProgress::new();
+        let mut compile_err = observation("exec", "error[E0425]: cannot find value `x`");
+        compile_err.status = ToolStatus::Failed;
+        compile_err.meta = json!({"exit_code": 101});
+
+        for i in 0..12 {
+            tracker.record_command("cargo check", &compile_err);
+            tracker.after_result(&format!("check-{i}"), &compile_err);
+            let _ = tracker.finish_batch(true);
+            assert_eq!(tracker.repeated_error_stall(), None);
+
+            // An edit between compile checks clears consecutive error_signatures.
+            let mut edit = observation("edit", "fixed typo");
+            edit.meta = json!({"content_sha256": format!("{i:064x}")});
+            tracker.record_publication("src/lib.rs", &edit);
+            tracker.after_result(&format!("edit-{i}"), &edit);
+            if let Some(hint) = tracker.finish_batch(true) {
+                assert!(
+                    !hint.contains("same error") && !hint.contains("Strategy Pivot"),
+                    "editing must clear error advisories: {hint}"
+                );
+            }
+        }
+        assert_eq!(tracker.repeated_error_stall(), None);
+    }
+
+    #[test]
+    fn replan_resets_after_progress_and_allows_file_reverts_while_stopping_stubborn_loops() {
+        let mut tracker = NoProgress::new();
+
+        // Legitimate A -> B -> A revert does not trip ContinuationExhausted.
+        let mut write_a = observation("write", "A");
+        write_a.meta = json!({"content_sha256": "a".repeat(64)});
+        let mut write_b = observation("write", "B");
+        write_b.meta = json!({"content_sha256": "b".repeat(64)});
+
+        assert!(tracker.observe("write", "fp-A").is_none());
+        tracker.after_result("fp-A", &write_a);
+        assert!(tracker.observe("write", "fp-B").is_none());
+        tracker.after_result("fp-B", &write_b);
+        assert!(tracker.observe("write", "fp-A").is_none());
+        tracker.after_result("fp-A", &write_a);
+
+        // Consecutive replan blocks reset after any successful tool call across a long session.
+        for cycle in 0..3 {
+            let fp = format!("fp-exec-{cycle}");
+            for _ in 0..2 {
+                assert!(tracker.observe("exec", &fp).is_none());
+            }
+            for attempt in 0..MAX_CONSECUTIVE_REPLAN_BLOCKS {
+                let repeat = tracker.observe("exec", &fp).unwrap();
+                assert!(
+                    tracker.take_replan_hint(&repeat).is_some(),
+                    "cycle {cycle} attempt {attempt} must return replan hint"
+                );
+            }
+            // A successful read resets consecutive_replan_blocks to 0.
+            tracker.after_result("read-recover", &observation("read", "fresh context"));
+            tracker.after_result("fp-other", &write_b);
+        }
+
+        // Stubbornly slamming the blocked call back-to-back past the consecutive limit escalates to None.
+        for _ in 0..2 {
+            assert!(tracker.observe("exec", "fp-stubborn").is_none());
+        }
+        for _ in 0..MAX_CONSECUTIVE_REPLAN_BLOCKS {
+            let repeat = tracker.observe("exec", "fp-stubborn").unwrap();
+            assert!(tracker.take_replan_hint(&repeat).is_some());
+        }
+        let next = tracker.observe("exec", "fp-stubborn").unwrap();
+        assert!(tracker.take_replan_hint(&next).is_none());
+    }
+
+    #[test]
+    fn recovered_exec_in_same_batch_clears_throwaway_failure_nag() {
+        let mut tracker = NoProgress::new();
+        for n in 0..3 {
+            let mut failed_probe = observation("exec", "");
+            failed_probe.status = ToolStatus::Failed;
+            failed_probe.meta = json!({"exit_code": 1, "console_silent": true});
+            tracker.after_result(&format!("probe-{n}"), &failed_probe);
+
+            let mut ok_exec = observation("exec", "ok");
+            ok_exec.meta = json!({"exit_code": 0});
+            tracker.after_result(&format!("ok-{n}"), &ok_exec);
+
+            assert!(
+                tracker.finish_batch(true).is_none(),
+                "recovered throwaway exec must not trigger failure/recovery nag on batch {n}"
+            );
+        }
     }
 }

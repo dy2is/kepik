@@ -821,6 +821,11 @@ pub const MODEL_CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 /// stays unbounded after headers, exactly as the oracle's per-content stall
 /// clock governs it.
 pub const STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(600);
+/// Inactivity deadline before the first content/event frame arrives.
+/// Deep reasoning models can pause silently for >60s before emitting output.
+const FIRST_CONTENT_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Inactivity deadline between chunks once streaming has begun.
+const NEXT_CONTENT_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 /// Deadline for consuming a non-success response body. Retryable 429/5xx
 /// responses must reach the engine's bounded retry loop even when a proxy sends
 /// headers and then stalls its diagnostic body.
@@ -1345,7 +1350,11 @@ impl ProviderClient {
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
-                let wait = if saw_content { Duration::from_secs(45) } else { Duration::from_secs(60) };
+                let wait = if saw_content {
+                    NEXT_CONTENT_STALL_TIMEOUT
+                } else {
+                    FIRST_CONTENT_STALL_TIMEOUT
+                };
                 let elapsed = last_content.elapsed();
                 let remaining = wait.saturating_sub(elapsed);
                 let next = timeout(remaining, body_stream.next()).await
@@ -1359,11 +1368,15 @@ impl ProviderClient {
                     raw_head.push_str(&String::from_utf8_lossy(&chunk));
                 }
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                // Python `_lines_with_stall`: ANY non-comment line (a decoded
-                // event, a keepalive `data:` frame, an empty-delta heartbeat)
-                // resets the clock; only semantic events used to.
-                if decoder.take_activity() {
+                // Any non-comment line sets `activity`; valid SSE comment
+                // heartbeats (`: keepalive`, `: ping`) reset the inactivity
+                // stall clock without prematurely ending the first-content phase.
+                let has_activity = decoder.take_activity();
+                let has_heartbeat = decoder.take_heartbeat();
+                if has_activity {
                     saw_content = true;
+                    last_content = Instant::now();
+                } else if has_heartbeat {
                     last_content = Instant::now();
                 }
                 for event in decoded {
@@ -1593,7 +1606,11 @@ impl ProviderClient {
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
-                let wait = if saw_content { Duration::from_secs(45) } else { Duration::from_secs(60) };
+                let wait = if saw_content {
+                    NEXT_CONTENT_STALL_TIMEOUT
+                } else {
+                    FIRST_CONTENT_STALL_TIMEOUT
+                };
                 let remaining = wait.saturating_sub(last_content.elapsed());
                 let next = timeout(remaining, body_stream.next()).await
                     .map_err(|_| ProviderError::Stall {
@@ -1603,8 +1620,12 @@ impl ProviderClient {
                 let Some(chunk) = next else { break };
                 let chunk = chunk.map_err(ProviderError::transport)?;
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                if decoder.take_activity() {
+                let has_activity = decoder.take_activity();
+                let has_heartbeat = decoder.take_heartbeat();
+                if has_activity {
                     saw_content = true;
+                    last_content = Instant::now();
+                } else if has_heartbeat {
                     last_content = Instant::now();
                 }
                 for event in decoded { yield event; }
@@ -1740,7 +1761,11 @@ impl ProviderClient {
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
-                let wait = if saw_content { Duration::from_secs(45) } else { Duration::from_secs(60) };
+                let wait = if saw_content {
+                    NEXT_CONTENT_STALL_TIMEOUT
+                } else {
+                    FIRST_CONTENT_STALL_TIMEOUT
+                };
                 let remaining = wait.saturating_sub(last_content.elapsed());
                 let next = timeout(remaining, body_stream.next()).await
                     .map_err(|_| ProviderError::Stall {
@@ -1753,8 +1778,12 @@ impl ProviderClient {
                     raw_head.push_str(&String::from_utf8_lossy(&chunk));
                 }
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                if decoder.take_activity() {
+                let has_activity = decoder.take_activity();
+                let has_heartbeat = decoder.take_heartbeat();
+                if has_activity {
                     saw_content = true;
+                    last_content = Instant::now();
+                } else if has_heartbeat {
                     last_content = Instant::now();
                 }
                 for event in decoded {
@@ -1907,7 +1936,11 @@ impl ProviderClient {
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
-                let wait = if saw_content { Duration::from_secs(45) } else { Duration::from_secs(60) };
+                let wait = if saw_content {
+                    NEXT_CONTENT_STALL_TIMEOUT
+                } else {
+                    FIRST_CONTENT_STALL_TIMEOUT
+                };
                 let remaining = wait.saturating_sub(last_content.elapsed());
                 let next = timeout(remaining, body_stream.next()).await
                     .map_err(|_| ProviderError::Stall {
@@ -1920,8 +1953,12 @@ impl ProviderClient {
                     raw_head.push_str(&String::from_utf8_lossy(&chunk));
                 }
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                if decoder.take_activity() {
+                let has_activity = decoder.take_activity();
+                let has_heartbeat = decoder.take_heartbeat();
+                if has_activity {
                     saw_content = true;
+                    last_content = Instant::now();
+                } else if has_heartbeat {
                     last_content = Instant::now();
                 }
                 for event in decoded { yield event; }
@@ -2139,7 +2176,11 @@ impl ProviderClient {
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
-                let wait = if saw_content { Duration::from_secs(45) } else { Duration::from_secs(60) };
+                let wait = if saw_content {
+                    NEXT_CONTENT_STALL_TIMEOUT
+                } else {
+                    FIRST_CONTENT_STALL_TIMEOUT
+                };
                 let remaining = wait.saturating_sub(last_content.elapsed());
                 let next = timeout(remaining, body_stream.next()).await
                     .map_err(|_| ProviderError::Stall {
@@ -2152,8 +2193,12 @@ impl ProviderClient {
                     raw_head.push_str(&String::from_utf8_lossy(&chunk));
                 }
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                if decoder.take_activity() {
+                let has_activity = decoder.take_activity();
+                let has_heartbeat = decoder.take_heartbeat();
+                if has_activity {
                     saw_content = true;
+                    last_content = Instant::now();
+                } else if has_heartbeat {
                     last_content = Instant::now();
                 }
                 for event in decoded {
@@ -2245,7 +2290,11 @@ impl ProviderClient {
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
-                let wait = if saw_content { Duration::from_secs(45) } else { Duration::from_secs(60) };
+                let wait = if saw_content {
+                    NEXT_CONTENT_STALL_TIMEOUT
+                } else {
+                    FIRST_CONTENT_STALL_TIMEOUT
+                };
                 let remaining = wait.saturating_sub(last_content.elapsed());
                 let next = timeout(remaining, body_stream.next()).await
                     .map_err(|_| ProviderError::Stall {
@@ -2258,8 +2307,12 @@ impl ProviderClient {
                     raw_head.push_str(&String::from_utf8_lossy(&chunk));
                 }
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                if decoder.take_activity() {
+                let has_activity = decoder.take_activity();
+                let has_heartbeat = decoder.take_heartbeat();
+                if has_activity {
                     saw_content = true;
+                    last_content = Instant::now();
+                } else if has_heartbeat {
                     last_content = Instant::now();
                 }
                 for event in decoded { yield event; }
@@ -2314,6 +2367,10 @@ impl SseDecoder {
     fn take_activity(&mut self) -> bool {
         std::mem::take(&mut self.activity)
     }
+
+    fn take_heartbeat(&mut self) -> bool {
+        self.frames.take_heartbeat()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2338,6 +2395,10 @@ struct AnthropicSseDecoder {
 impl AnthropicSseDecoder {
     fn take_activity(&mut self) -> bool {
         std::mem::take(&mut self.activity)
+    }
+
+    fn take_heartbeat(&mut self) -> bool {
+        self.frames.take_heartbeat()
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
@@ -2857,6 +2918,10 @@ impl GeminiSseDecoder {
     fn take_activity(&mut self) -> bool {
         std::mem::take(&mut self.activity)
     }
+
+    fn take_heartbeat(&mut self) -> bool {
+        self.frames.take_heartbeat()
+    }
 }
 
 #[derive(Default)]
@@ -2888,6 +2953,10 @@ struct ResponsesTool {
 impl ResponsesSseDecoder {
     fn take_activity(&mut self) -> bool {
         std::mem::take(&mut self.activity)
+    }
+
+    fn take_heartbeat(&mut self) -> bool {
+        self.frames.take_heartbeat()
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
@@ -7860,6 +7929,33 @@ mod m3_keepalive_parity_tests {
             .feed(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n")
             .unwrap();
         assert!(decoder.take_activity());
+    }
+
+    #[test]
+    fn sse_comment_heartbeats_reset_stall_timer_across_all_decoders() {
+        assert_eq!(FIRST_CONTENT_STALL_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(NEXT_CONTENT_STALL_TIMEOUT, Duration::from_secs(90));
+
+        let mut openai = SseDecoder::default();
+        assert!(openai.feed(b": keepalive\n\n").unwrap().is_empty());
+        assert!(!openai.take_activity());
+        assert!(openai.take_heartbeat());
+        assert!(!openai.take_heartbeat());
+
+        let mut anthropic = AnthropicSseDecoder::default();
+        assert!(anthropic.feed(b": ping\n\n").unwrap().is_empty());
+        assert!(!anthropic.take_activity());
+        assert!(anthropic.take_heartbeat());
+
+        let mut responses = ResponsesSseDecoder::default();
+        assert!(responses.feed(b": keepalive\n\n").unwrap().is_empty());
+        assert!(!responses.take_activity());
+        assert!(responses.take_heartbeat());
+
+        let mut gemini = GeminiSseDecoder::default();
+        assert!(gemini.feed(b": keepalive\n\n").unwrap().is_empty());
+        assert!(!gemini.take_activity());
+        assert!(gemini.take_heartbeat());
     }
 }
 

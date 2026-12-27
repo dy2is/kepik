@@ -107,6 +107,15 @@ const BUILTIN_SKILLS: &[(&str, &str)] = &[
         "research-synthesis",
         include_str!("skills/builtin/research-synthesis.md"),
     ),
+    (
+        "reverse-engineering",
+        include_str!("skills/builtin/reverse-engineering.md"),
+    ),
+    (
+        "security-audit",
+        include_str!("skills/builtin/security-audit.md"),
+    ),
+    ("devops-data", include_str!("skills/builtin/devops-data.md")),
 ];
 
 impl SkillCatalog {
@@ -894,10 +903,8 @@ mod tests {
             PolicyDecision::Allow
         );
 
-        // 2. Empty skills -> RuntimeToolHost advertises NO load_skill descriptor.
-        // A writable journal-backed host still advertises the model-facing
-        // `mcp_install` path (zero configured MCP servers is exactly when it
-        // must be available).
+        // 2. Empty custom skills -> RuntimeToolHost advertises NO load_skill
+        // descriptor (builtin skills are supplemented by Engine session tools).
         let journal_empty = Arc::new(Mutex::new(Journal::new(home.path(), "s-empty").unwrap()));
         let host_empty = RuntimeToolHost::new(journal_empty, workspace.path(), "s-empty").unwrap();
         assert!(!host_empty.has_skills());
@@ -1005,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn builtins_load_all_six_embedded_playbooks() {
+    fn builtins_load_all_nine_embedded_playbooks() {
         assert_eq!(SkillSource::Builtin.as_str(), "builtin");
         assert_eq!(
             serde_json::to_string(&SkillSource::Builtin).unwrap(),
@@ -1013,12 +1020,15 @@ mod tests {
         );
 
         let catalog = SkillCatalog::builtins();
-        assert_eq!(catalog.len(), 6);
+        assert_eq!(catalog.len(), 9);
 
         let expected = [
+            "devops-data",
             "math-science",
             "product-vibe-coding",
             "research-synthesis",
+            "reverse-engineering",
+            "security-audit",
             "software-engineering",
             "systems-debugging",
             "writing-editing",
@@ -1054,7 +1064,7 @@ mod tests {
         let catalog = SkillCatalog::builtins();
         let desc = catalog.tool_description();
         assert!(
-            desc.chars().count() < 900,
+            desc.chars().count() < 950,
             "builtin tool_description too large ({} chars): {desc}",
             desc.chars().count()
         );
@@ -1070,12 +1080,12 @@ mod tests {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
 
-        // Empty filesystem dirs: discover() stays empty while discover_with_builtins() has all 6.
+        // Empty filesystem dirs: discover() stays empty while discover_with_builtins() has all 9.
         let fs_only = SkillCatalog::discover(home.path(), Some(workspace.path()));
         assert!(fs_only.is_empty());
         let with_builtins =
             SkillCatalog::discover_with_builtins(home.path(), Some(workspace.path()));
-        assert_eq!(with_builtins.len(), 6);
+        assert_eq!(with_builtins.len(), 9);
 
         // Global overrides builtin on slug ("math-science") and by case-insensitive name ("Research-Synthesis").
         write_skill(
@@ -1101,7 +1111,7 @@ mod tests {
         );
 
         let merged = SkillCatalog::discover_with_builtins(home.path(), Some(workspace.path()));
-        assert_eq!(merged.len(), 6);
+        assert_eq!(merged.len(), 9);
 
         let math = merged.load("math-science").unwrap();
         assert_eq!(math.source, SkillSource::Workspace);

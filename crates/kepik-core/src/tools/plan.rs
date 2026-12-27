@@ -5,9 +5,9 @@ use crate::storage::redaction::redact_text_full;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const MAX_WORKING_NOTES: usize = 24;
+pub const MAX_WORKING_NOTES: usize = 32;
 pub const MAX_STEP_TEXT_CHARS: usize = 240;
-pub const MAX_NOTE_TEXT_CHARS: usize = 320;
+pub const MAX_NOTE_TEXT_CHARS: usize = 600;
 pub(super) const MAX_STEP_ID_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,12 +43,27 @@ pub struct PlanUpdate {
     pub steps: Option<Vec<PlanStep>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<WorkingNote>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add_notes: Option<Vec<WorkingNote>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retire_notes: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSnapshot {
     pub items: Vec<PlanStep>,
     pub notes: Vec<WorkingNote>,
+}
+
+fn note_kind_priority(kind: Option<&str>) -> u8 {
+    match kind {
+        Some("constraint") => 5,
+        Some("ruled_out") => 4,
+        Some("pitfall") => 3,
+        Some("hypothesis") => 2,
+        Some("decision") => 1,
+        _ => 0,
+    }
 }
 
 impl PlanSnapshot {
@@ -62,6 +77,63 @@ impl PlanSnapshot {
         }
         if let Some(notes) = update.notes {
             self.notes = notes;
+        }
+        if let Some(retire_ids) = update.retire_notes {
+            self.notes.retain(|note| !retire_ids.contains(&note.id));
+        }
+        if let Some(add_notes) = update.add_notes {
+            let mut next_id = self
+                .notes
+                .iter()
+                .map(|n| n.id)
+                .filter(|&id| id > 0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            for mut incoming in add_notes {
+                if incoming.id > 0 {
+                    if let Some(existing) = self.notes.iter_mut().find(|n| n.id == incoming.id) {
+                        existing.text = incoming.text;
+                        if incoming.kind.is_some() {
+                            existing.kind = incoming.kind;
+                        }
+                        continue;
+                    }
+                } else {
+                    incoming.id = next_id;
+                    next_id = next_id.saturating_add(1);
+                }
+                if self.notes.iter().any(|n| n.id == incoming.id) {
+                    incoming.id = next_id;
+                    next_id = next_id.saturating_add(1);
+                } else if incoming.id >= next_id {
+                    next_id = incoming.id.saturating_add(1);
+                }
+                self.notes.push(incoming);
+            }
+            if self.notes.len() > MAX_WORKING_NOTES {
+                let mut order: Vec<usize> = (0..self.notes.len()).collect();
+                order.sort_by(|&a, &b| {
+                    let na = &self.notes[a];
+                    let nb = &self.notes[b];
+                    note_kind_priority(nb.kind.as_deref())
+                        .cmp(&note_kind_priority(na.kind.as_deref()))
+                        .then_with(|| nb.id.cmp(&na.id))
+                        .then_with(|| b.cmp(&a))
+                });
+                order.truncate(MAX_WORKING_NOTES);
+                order.sort_unstable();
+                let mut kept = Vec::with_capacity(MAX_WORKING_NOTES);
+                let drained = std::mem::take(&mut self.notes);
+                let mut keep_iter = order.into_iter().peekable();
+                for (idx, note) in drained.into_iter().enumerate() {
+                    if keep_iter.peek() == Some(&idx) {
+                        keep_iter.next();
+                        kept.push(note);
+                    }
+                }
+                self.notes = kept;
+            }
         }
     }
 }
@@ -131,6 +203,17 @@ fn steps_from(value: &Value) -> Result<Vec<PlanStep>, String> {
     Ok(steps)
 }
 
+fn normalize_note_kind(raw: Option<&Value>) -> Option<String> {
+    raw.and_then(Value::as_str)
+        .map(|kind| kind.trim().to_ascii_lowercase())
+        .filter(|kind| {
+            matches!(
+                kind.as_str(),
+                "decision" | "finding" | "hypothesis" | "constraint" | "pitfall" | "ruled_out"
+            )
+        })
+}
+
 fn notes_from(value: &Value) -> Result<Vec<WorkingNote>, String> {
     let items = value.as_array().ok_or("notes must be an array")?;
     if items.len() > MAX_WORKING_NOTES {
@@ -140,16 +223,7 @@ fn notes_from(value: &Value) -> Result<Vec<WorkingNote>, String> {
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let kind = item
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(|kind| kind.trim().to_ascii_lowercase())
-                .filter(|kind| {
-                    matches!(
-                        kind.as_str(),
-                        "decision" | "finding" | "hypothesis" | "constraint" | "pitfall"
-                    )
-                });
+            let kind = normalize_note_kind(item.get("kind"));
             Ok(WorkingNote {
                 // Only replay carries IDs. The input schema keeps them engine-owned.
                 id: item
@@ -163,15 +237,90 @@ fn notes_from(value: &Value) -> Result<Vec<WorkingNote>, String> {
         .collect()
 }
 
-pub fn parse_plan_update(arguments: &Value) -> Result<PlanUpdate, String> {
-    // Reject undeclared fields before extracting any user-visible content.
-    super::registry::plan_descriptor().validate_arguments(arguments)?;
-    let steps = arguments.get("steps").map(steps_from).transpose()?;
-    let notes = arguments.get("notes").map(notes_from).transpose()?;
-    if steps.is_none() && notes.is_none() {
-        return Err("update_plan requires steps, notes, or both".into());
+fn add_notes_from(value: &Value) -> Result<Vec<WorkingNote>, String> {
+    let items = value.as_array().ok_or("add_notes must be an array")?;
+    if items.len() > MAX_WORKING_NOTES {
+        return Err(format!("add_notes exceeds {MAX_WORKING_NOTES} items"));
     }
-    Ok(PlanUpdate { steps, notes })
+    items
+        .iter()
+        .map(|item| {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| "add_notes items must be JSON objects".to_owned())?;
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "id" | "text" | "kind") {
+                    return Err(format!("unknown note field '{key}'"));
+                }
+            }
+            let id = match obj.get("id") {
+                None => 0,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|&id| id > 0)
+                    .ok_or_else(|| "note id must be a positive integer".to_owned())?,
+            };
+            if let Some(kind_val) = obj.get("kind") {
+                if !kind_val.is_string() {
+                    return Err("note kind must be a string".to_owned());
+                }
+            }
+            let text_val = obj.get("text").unwrap_or(&Value::Null);
+            Ok(WorkingNote {
+                id,
+                text: public_text(text_val, "note text", MAX_NOTE_TEXT_CHARS)?,
+                kind: normalize_note_kind(obj.get("kind")),
+            })
+        })
+        .collect()
+}
+
+fn retire_notes_from(value: &Value) -> Result<Vec<i64>, String> {
+    let items = value.as_array().ok_or("retire_notes must be an array")?;
+    items
+        .iter()
+        .map(|v| {
+            v.as_i64()
+                .ok_or_else(|| "retire_notes items must be integers".to_owned())
+        })
+        .collect()
+}
+
+pub fn parse_plan_update(arguments: &Value) -> Result<PlanUpdate, String> {
+    let obj = arguments
+        .as_object()
+        .ok_or_else(|| "expected a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "steps" | "notes" | "add_notes" | "retire_notes"
+        ) {
+            return Err(format!("unknown argument '{key}'"));
+        }
+    }
+    // Reject undeclared fields on `steps`/`notes` before extracting user-visible content.
+    let mut base = serde_json::Map::new();
+    if let Some(steps) = obj.get("steps") {
+        base.insert("steps".into(), steps.clone());
+    }
+    if let Some(notes) = obj.get("notes") {
+        base.insert("notes".into(), notes.clone());
+    }
+    super::registry::plan_descriptor().validate_arguments(&Value::Object(base))?;
+
+    let steps = obj.get("steps").map(steps_from).transpose()?;
+    let notes = obj.get("notes").map(notes_from).transpose()?;
+    let add_notes = obj.get("add_notes").map(add_notes_from).transpose()?;
+    let retire_notes = obj.get("retire_notes").map(retire_notes_from).transpose()?;
+    if steps.is_none() && notes.is_none() && add_notes.is_none() && retire_notes.is_none() {
+        return Err("update_plan requires steps, notes, add_notes, or retire_notes".into());
+    }
+    Ok(PlanUpdate {
+        steps,
+        notes,
+        add_notes,
+        retire_notes,
+    })
 }
 
 pub fn todo_journal_payload(steps: &[PlanStep], turn_id: Option<&str>) -> Value {
@@ -404,5 +553,75 @@ mod tests {
         ] {
             assert!(parse_plan_update(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn incremental_add_notes_retire_notes_ruled_out_and_600_char_cap() {
+        assert_eq!(MAX_NOTE_TEXT_CHARS, 600);
+        assert_eq!(MAX_WORKING_NOTES, 32);
+
+        let long_text = "x".repeat(600);
+        let mut snapshot = PlanSnapshot::default();
+        snapshot.apply(
+            parse_plan_update(&json!({
+                "notes": [
+                    {"text": long_text, "kind": "ruled_out"},
+                    {"text": "Old finding", "kind": "finding"}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(snapshot.notes.len(), 2);
+        assert_eq!(snapshot.notes[0].kind.as_deref(), Some("ruled_out"));
+        assert_eq!(snapshot.notes[0].text.len(), 600);
+
+        // Incremental add_notes appends without clobbering existing notes,
+        // upserts by id, and retire_notes removes by id.
+        snapshot.apply(
+            parse_plan_update(&json!({
+                "retire_notes": [2],
+                "add_notes": [
+                    {"id": 1, "text": "Updated ruled out hypothesis", "kind": "ruled_out"},
+                    {"text": "Hard constraint", "kind": "constraint"}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(snapshot.notes.len(), 2);
+        assert_eq!(snapshot.notes[0].id, 1);
+        assert_eq!(snapshot.notes[0].text, "Updated ruled out hypothesis");
+        assert_eq!(snapshot.notes[1].id, 2);
+        assert_eq!(snapshot.notes[1].kind.as_deref(), Some("constraint"));
+        assert_eq!(snapshot.notes[1].text, "Hard constraint");
+
+        // Capping at MAX_WORKING_NOTES preserves high-priority notes over older findings.
+        let mut cap_snap = PlanSnapshot::default();
+        let initial_findings: Vec<Value> = (0..31)
+            .map(|i| json!({"text": format!("finding {i}"), "kind": "finding"}))
+            .collect();
+        cap_snap.apply(parse_plan_update(&json!({"notes": initial_findings})).unwrap());
+        cap_snap.apply(
+            parse_plan_update(&json!({
+                "add_notes": [
+                    {"text": "Never touch prod", "kind": "constraint"},
+                    {"text": "Hypothesis A failed", "kind": "ruled_out"},
+                    {"text": "Watch for null bytes", "kind": "pitfall"}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(cap_snap.notes.len(), MAX_WORKING_NOTES);
+        assert!(cap_snap
+            .notes
+            .iter()
+            .any(|n| n.kind.as_deref() == Some("constraint")));
+        assert!(cap_snap
+            .notes
+            .iter()
+            .any(|n| n.kind.as_deref() == Some("ruled_out")));
+        assert!(cap_snap
+            .notes
+            .iter()
+            .any(|n| n.kind.as_deref() == Some("pitfall")));
     }
 }

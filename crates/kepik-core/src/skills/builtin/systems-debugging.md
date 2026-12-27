@@ -12,7 +12,7 @@ description: Reproduce a fault, isolate its cause and verify the repair.
 ## 2. Binary-Search to the Exact Seam
 - Narrow the causal chain systematically from symptom to state transition, boundary, or contract violation.
 - Inspect real state (logs, payloads, process/file/network boundaries, timestamps) rather than guessing.
-- Never repeat a failing command verbatim; form a concrete hypothesis and change what you inspect or test.
+- Never repeat a failing command verbatim; form a concrete hypothesis, change what you inspect or test, and log ruled-out hypotheses and confirmed constraints in `update_plan` notes.
 
 ## 3. Isolate & Fix the Structural Root Cause
 - Identify *why* the invariant broke, not just *where* it crashed.

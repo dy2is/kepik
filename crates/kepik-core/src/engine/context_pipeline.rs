@@ -242,42 +242,20 @@ pub fn map_projection(
     // has two seats (tools + system) and there is NO static seat: the
     // system seat is hoisted, never a cache breakpoint, and an empty
     // system must not fail as a dropped seat.
-    // Presence is structural (prefix length), not textual: a 3-seat
-    // prefix always carries the anchor last — an EMPTY anchor there is
-    // a dropped seat (hard error below), while a 2-seat prefix
-    // legitimately has no static seat at all.
     let static_seat = (static_prefix_end >= 3).then_some(static_prefix_end - 1);
-    // Volatile-tail seat = the last HISTORY block (`volatile_tail_start` is
-    // `prefix_end + history_len`). With no history the seat collapses into the
-    // static seat and is deduped (F6-BRIEF §3.2).
-    let tail_seat = volatile_tail_start.saturating_sub(1);
-    let tail_distinct = match static_seat {
-        Some(seat) => tail_seat != seat,
-        None => volatile_tail_start > static_prefix_end,
-    };
 
-    // A seat outside the view, or pointing at a message the wire will omit,
-    // is a hard ON-path error. Checked up front so no partial mapping is
-    // observable. Tool-call carriers are exempt (see `is_kept_despite_empty_text`).
-    let mut seats: Vec<(&str, usize)> = Vec::new();
     if let Some(seat) = static_seat {
-        seats.push(("static", seat));
-    }
-    if tail_distinct {
-        seats.push(("volatile-tail", tail_seat));
-    }
-    for (seat_name, index) in seats {
-        match view.get(index) {
+        match view.get(seat) {
             None => {
                 return Err(ProjectionError::DroppedSeat {
-                    seat: seat_name,
-                    index,
+                    seat: "static",
+                    index: seat,
                 })
             }
             Some(message) if message.text.is_empty() && !is_kept_despite_empty_text(message) => {
                 return Err(ProjectionError::DroppedSeat {
-                    seat: seat_name,
-                    index,
+                    seat: "static",
+                    index: seat,
                 })
             }
             Some(_) => {}
@@ -287,6 +265,7 @@ pub fn map_projection(
     let mut system = String::new();
     let mut messages: Vec<ChatMessage> = Vec::new();
     let mut cache_breakpoints: Vec<usize> = Vec::new();
+    let mut last_history_ir_index: Option<usize> = None;
 
     for (index, message) in view.iter().enumerate() {
         let seat = classify_seat(
@@ -296,13 +275,11 @@ pub fn map_projection(
             static_prefix_end,
             volatile_tail_start,
         );
-        let is_seat = static_seat == Some(index) || (tail_distinct && index == tail_seat);
+        let is_static_seat = static_seat == Some(index);
 
         // Python filters empty content blocks (`client.py` `_append_user`).
         // The shared predicate exempts tool-call carriers and tool results.
         if message.text.is_empty() && !is_kept_despite_empty_text(message) {
-            // The seat check above already refused a dropped SEAT; any other
-            // empty message is simply omitted.
             continue;
         }
 
@@ -336,11 +313,22 @@ pub fn map_projection(
             reasoning: message.thinking.clone(),
             reasoning_signature: message.thinking_signature.clone(),
         });
-        if is_seat {
-            let ir_index = messages.len() - 1;
-            if !cache_breakpoints.contains(&ir_index) {
-                cache_breakpoints.push(ir_index);
-            }
+        let ir_index = messages.len() - 1;
+        if is_static_seat && !cache_breakpoints.contains(&ir_index) {
+            cache_breakpoints.push(ir_index);
+        }
+        // Track the last surviving non-dropped history message so the
+        // `volatile-tail` breakpoint always lands cleanly on a real wire
+        // message (or is omitted when no history survives), never crashing on
+        // a dropped trailing message.
+        if index >= static_prefix_end && index < volatile_tail_start {
+            last_history_ir_index = Some(ir_index);
+        }
+    }
+
+    if let Some(ir_index) = last_history_ir_index {
+        if !cache_breakpoints.contains(&ir_index) {
+            cache_breakpoints.push(ir_index);
         }
     }
 
@@ -645,26 +633,34 @@ mod tests {
     }
 
     #[test]
-    fn projected_seat_pointing_at_dropped_message_is_a_hard_error() {
+    fn projected_seat_pointing_at_dropped_message_repoints_volatile_tail_cleanly() {
         // The volatile-tail seat is index 8 (the last history block,
-        // `volatile_tail_start - 1`). Empty text => the wire omits it, so the
-        // seat caches nothing. The mapper refuses rather than re-point.
+        // `volatile_tail_start - 1`). Empty text => the wire omits it, so
+        // map_projection cleanly re-points the volatile-tail breakpoint onto the
+        // last surviving history message (view[7] -> ir index 6) instead of
+        // crashing the session.
         let mut view = scenario_view();
         view[8].text = String::new();
-        let error = map_projection(&view, &scenario_stats()).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ProjectionError::DroppedSeat {
-                    seat: "volatile-tail",
-                    index: 8
-                }
-            ),
-            "{error:?}"
-        );
-        assert!(error.to_string().contains("volatile-tail"));
+        let projected = map_projection(&view, &scenario_stats())
+            .expect("dropped message at volatile-tail index must map cleanly");
+        assert_eq!(projected.cache_breakpoints, vec![1, 6]);
+        assert_eq!(projected.messages[6].content, "done");
 
-        // The static seat is the anchor at index 2; same refusal.
+        // When ALL history messages are empty/dropped, the volatile-tail
+        // breakpoint is omitted cleanly without failing.
+        let mut no_history_view = scenario_view();
+        for slot in no_history_view.iter_mut().take(9).skip(3) {
+            *slot = ContextMessage {
+                role: "user".into(),
+                text: String::new(),
+                ..Default::default()
+            };
+        }
+        let no_history_proj = map_projection(&no_history_view, &scenario_stats())
+            .expect("all-dropped history omits volatile-tail cleanly");
+        assert_eq!(no_history_proj.cache_breakpoints, vec![1]);
+
+        // The static seat is the anchor at index 2; empty static anchor still fails.
         let mut view = scenario_view();
         view[2].text = String::new();
         let error = map_projection(&view, &scenario_stats()).unwrap_err();
@@ -758,17 +754,17 @@ mod tests {
             "the tool-call carrier must survive mapping"
         );
 
-        // But a truly empty non-tool-call seat message still raises DroppedSeat.
+        // A plain empty seat message at the volatile-tail index is omitted and
+        // the breakpoint falls back cleanly to the previous surviving history message.
         let mut view2 = scenario_view();
         view2[8] = ContextMessage {
             role: "user".into(),
             text: String::new(),
             ..Default::default()
         };
-        assert!(
-            map_projection(&view2, &scenario_stats()).is_err(),
-            "a plain empty seat message must still raise DroppedSeat"
-        );
+        let fallback = map_projection(&view2, &scenario_stats())
+            .expect("plain empty message at volatile-tail must map cleanly");
+        assert_eq!(fallback.cache_breakpoints, vec![1, 6]);
     }
 
     #[test]

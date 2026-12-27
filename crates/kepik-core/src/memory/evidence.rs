@@ -420,17 +420,53 @@ pub fn claims_successful_completion(text: &str) -> bool {
     });
     for mat in rx.find_iter(&lower) {
         let before = &lower[..mat.start()];
+        let after = &lower[mat.end()..];
         // In "for verified creators", verified qualifies an identity. Skip just
         // this match, keeping any actual claims in the same response in scope.
-        if mat.as_str() == "verified" && describes_identity(before, &lower[mat.end()..]) {
+        if mat.as_str() == "verified" && describes_identity(before, after) {
             continue;
         }
         if clause_prefix_negated(before) {
             continue;
         }
+        if sentence_after_is_partial_or_failing(after) {
+            continue;
+        }
         return true;
     }
     false
+}
+
+/// Detect explicit partial-progress, next-step continuation, or ongoing-failure
+/// qualifiers later in the same sentence so progress updates like
+/// `"I implemented the first part; next I'll..."` or
+/// `"That finished quickly, still failing on..."` are not treated as
+/// completion claims.
+fn sentence_after_is_partial_or_failing(after: &str) -> bool {
+    static PARTIAL_AFTER_RX: OnceLock<Regex> = OnceLock::new();
+    let bytes = after.as_bytes();
+    let mut end = bytes.len();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'\n' | b'!' | b'?') {
+            end = idx;
+            break;
+        }
+        if b == b'.' {
+            let next = bytes.get(idx + 1).copied();
+            if next.is_none_or(|c| c.is_ascii_whitespace()) {
+                end = idx;
+                break;
+            }
+        }
+    }
+    let sentence = after[..end].replace('\u{2019}', "'");
+    let rx = PARTIAL_AFTER_RX.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:first\s+part|part\s+(?:1|one)|step\s+(?:1|one)|first\s+step|partially|so\s+far|for\s+now|incomplete|in\s+progress|not\s+yet|not\s+(?:complete|finished|done|tested|verified|run)|haven't|hasn't|didn't|without\s+(?:testing|verifying)|untested|unverified|next\s+(?:i'll|i\s+will|we'll|we\s+will|up|step)|still\s+(?:need(?:s)?\s+to|have\s+to|failing|fails|failed|broken|blocked)|(?:failing|fails|failed)\s+on|remaining\s+work|left\s+to\s+do)\b|\b(?:next|todo):)",
+        )
+        .expect("static partial-after completion regex")
+    });
+    rx.is_match(&sentence)
 }
 
 /// Replace markdown fenced code blocks (`` ``` `` / `~~~`) and matched inline
@@ -3584,6 +3620,10 @@ mod tests {
             "Built for verified creators.",
             "I edited src/lib.rs; not done yet and not verified.",
             "I haven't verified, or finished it.",
+            "I implemented the first part; next I'll wire the UI.",
+            "That finished quickly, still failing on test_auth.",
+            "Build finished, still failing on the linker step.",
+            "I implemented step 1; next: run integration tests.",
             "[Unverified] Done! All tests pass.",
         ] {
             assert!(
@@ -3596,6 +3636,8 @@ mod tests {
             "Done.",
             "done",
             "Done! All tests pass.",
+            "I implemented and verified the fix.",
+            "All tests pass",
             "I verified the change.",
             "I verified users.",
             "0 tests failed, all tests pass.",

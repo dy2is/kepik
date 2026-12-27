@@ -33,7 +33,8 @@ pub(super) fn plan_context(plan: &PlanSnapshot) -> Option<String> {
     for note in &plan.notes {
         let _ = write!(
             context,
-            "\n{}: {}",
+            "\n#{} {}: {}",
+            note.id,
             note.kind.as_deref().unwrap_or("Note"),
             note.text
         );

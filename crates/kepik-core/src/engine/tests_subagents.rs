@@ -114,7 +114,7 @@ fn spawn_contract_derives_objective_and_defaults() {
             objective: "audit the repo".to_owned(),
             task: "audit the repo".to_owned(),
             deliverable: DEFAULT_DELIVERABLE.to_owned(),
-            steps_cap: 50,
+            steps_cap: 80,
             timeout_s: None,
             max_tokens: None,
         }
@@ -141,7 +141,7 @@ fn spawn_contract_derives_objective_and_defaults() {
             objective: "audit logs".to_owned(),
             task: "audit logs".to_owned(),
             deliverable: DEFAULT_DELIVERABLE.to_owned(),
-            steps_cap: 50,
+            steps_cap: 80,
             timeout_s: None,
             max_tokens: None,
         }
@@ -167,7 +167,7 @@ fn spawn_contract_derives_objective_and_defaults() {
             objective: "t".to_owned(),
             task: "t".to_owned(),
             deliverable: "a findings doc".to_owned(),
-            steps_cap: 50,
+            steps_cap: 80,
             timeout_s: None,
             max_tokens: None,
         }
@@ -177,12 +177,12 @@ fn spawn_contract_derives_objective_and_defaults() {
         resolve_spawn("sub_4", "  ", "", "", "", 0, 0, None, None, None),
         SpawnResolution::Refused(empty_handoff_refusal().to_owned())
     );
-    // steps_cap clamps both ways; Python `or 50` makes an explicit 0 falsy.
-    assert_eq!(steps_cap(None), 50);
-    assert_eq!(steps_cap(Some(0)), 50);
+    // steps_cap clamps both ways; an explicit 0 falls back to the default (80).
+    assert_eq!(steps_cap(None), 80);
+    assert_eq!(steps_cap(Some(0)), 80);
     assert_eq!(steps_cap(Some(1)), 5);
     assert_eq!(steps_cap(Some(64)), 64);
-    assert_eq!(steps_cap(Some(999)), 120);
+    assert_eq!(steps_cap(Some(999)), 300);
     // Unknown mode is refused verbatim (subagents.py:566-568).
     assert_eq!(
         resolve_spawn("sub_5", "t", "", "", "zoom", 0, 0, None, None, None),
@@ -928,7 +928,7 @@ fn replay_rebuilds_registry_and_interrupted_children_say_so() {
     );
     assert_eq!(sub_2.model, "parent-model");
     assert_eq!(sub_2.mode, "rw");
-    assert_eq!(sub_2.max_steps, 50);
+    assert_eq!(sub_2.max_steps, 80);
     assert_eq!(sub_2.objective, "research");
     assert_eq!(sub_2.infra_retry, 0);
     // The unknown-handle finish produced no ghost entry.
